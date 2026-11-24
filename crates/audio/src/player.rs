@@ -3,6 +3,7 @@
 
 //! What the rest of the program plays (`Player`, `Clip`, `Stream`) and the playback thread.
 
+use crate::apm::{AecRefBus, Decimator48To16};
 use crate::backend::Playback;
 use crate::mixer::{MixBus, StreamShared};
 use crate::resample::{Quality, StreamResampler, resample_clip};
@@ -12,6 +13,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Default bounded queue depth for non-dropping voice streams (`gemini-3.8-flash-tts` bursts at
+/// 3–7× real-time; separate from AirPlay's 300 ms live-sync drop rule).
+pub const VOICE_STREAM_MAX_QUEUED: Duration = Duration::from_secs(5);
 
 /// A sound held in memory: mono at [`OUTPUT_RATE`].
 #[derive(Debug, Clone, PartialEq)]
@@ -116,9 +121,39 @@ impl Player {
     }
 
     /// Opens an answer/announcement stream: any rate (8-48 kHz), width 1/2/4, 1-2 channels.
+    ///
+    /// Unbounded queue (never blocks on `push`); live receivers such as AirPlay enforce their
+    /// own latency ceiling (e.g. 300 ms drop rule in `airplay.rs`) separately from voice TTS.
     pub fn open_stream(&self, format: StreamFormat) -> Stream {
+        self.open_stream_inner(format, None)
+    }
+
+    /// Opens a dedicated non-dropping voice stream with a bounded ~5 s queue
+    /// ([`VOICE_STREAM_MAX_QUEUED`]) and instant [`Stream::flush`] for 3–7× real-time TTS bursts
+    /// (e.g. `gemini-3.8-flash-tts`), completely separate from AirPlay's 300 ms drop policy.
+    ///
+    /// When the queue reaches capacity, [`Stream::push`] applies clean backpressure (waiting for
+    /// the playback mixer to drain space rather than dropping spoken words) and unblocks
+    /// immediately on [`Stream::flush`] or [`Stream::abort`].
+    pub fn open_voice_stream(&self, format: StreamFormat) -> Stream {
+        self.open_voice_stream_with_capacity(format, VOICE_STREAM_MAX_QUEUED)
+    }
+
+    /// Opens a non-dropping voice stream with an explicit bounded queue capacity.
+    pub fn open_voice_stream_with_capacity(
+        &self,
+        format: StreamFormat,
+        max_queued: Duration,
+    ) -> Stream {
+        let min_cap = (self.0.rate() as usize / 5).max(1); // at least 200 ms
+        let frames =
+            ((max_queued.as_secs_f64() * self.0.rate() as f64).round() as usize).max(min_cap);
+        self.open_stream_inner(format, Some(frames))
+    }
+
+    fn open_stream_inner(&self, format: StreamFormat, max_frames: Option<usize>) -> Stream {
         let id = self.0.next_id();
-        let shared = Arc::new(StreamShared::default());
+        let shared = Arc::new(StreamShared::new(max_frames));
         let conv = StreamConv {
             format,
             rs: StreamResampler::new(format.rate.max(1), self.0.rate(), Quality::Cubic),
@@ -187,45 +222,108 @@ impl Stream {
     }
 
     /// Interleaved bytes as received: converted, downmixed to mono and resampled into the
-    /// source's buffer. Playback starts once 100 ms are buffered or on `finish`. Never blocks.
+    /// source's buffer. Playback starts once 100 ms are buffered or on `finish`.
+    ///
+    /// For streams opened with [`Player::open_stream`], this never blocks. For bounded voice
+    /// streams ([`Player::open_voice_stream`]), pushes never drop audio: once the ~5 s queue is
+    /// full, `push` waits for the mixer to drain space (or wakes immediately on [`Stream::flush`]
+    /// or [`Stream::abort`]).
     pub fn push(&self, pcm: &[u8]) -> Result<(), Error> {
         if self.done.load(Ordering::Relaxed) {
             return Err(Error::Unsupported(
                 "push after finish/abort on an audio stream".into(),
             ));
         }
-        let mut c = lock(&self.conv);
-        let width = c.format.width as usize;
-        let channels = c.format.channels.max(1) as usize;
-        if !matches!(width, 1 | 2 | 4) {
-            return Err(Error::Unsupported(format!("sample width {width} bytes")));
+        let mut produced = std::collections::VecDeque::new();
+        {
+            let mut c = lock(&self.conv);
+            let width = c.format.width as usize;
+            let channels = c.format.channels.max(1) as usize;
+            if !matches!(width, 1 | 2 | 4) {
+                return Err(Error::Unsupported(format!("sample width {width} bytes")));
+            }
+            let frame_bytes = width * channels;
+            let StreamConv {
+                rs,
+                leftover,
+                scratch,
+                ..
+            } = &mut *c;
+            let joined: Vec<u8>;
+            let data: &[u8] = if leftover.is_empty() {
+                pcm
+            } else {
+                joined = [leftover.as_slice(), pcm].concat();
+                leftover.clear();
+                &joined
+            };
+            let whole = data.len() / frame_bytes * frame_bytes;
+            leftover.extend_from_slice(&data[whole..]);
+            scratch.clear();
+            scratch.extend(data[..whole].chunks_exact(frame_bytes).map(|f| {
+                let sum: f32 = f.chunks_exact(width).map(sample_i16_scale).sum();
+                sum / channels as f32
+            }));
+            rs.push(scratch);
+            rs.drain_into(&mut produced);
         }
-        let frame_bytes = width * channels;
-        let StreamConv {
-            rs,
-            leftover,
-            scratch,
-            ..
-        } = &mut *c;
-        let joined: Vec<u8>;
-        let data: &[u8] = if leftover.is_empty() {
-            pcm
+
+        if let Some(cap) = self.shared.max_frames {
+            let mut b = lock(&self.shared.buf);
+            while !produced.is_empty() {
+                if b.closed || self.done.load(Ordering::Relaxed) {
+                    return Err(Error::Unsupported(
+                        "stream closed while waiting for voice queue capacity".into(),
+                    ));
+                }
+                if b.data.len() < cap {
+                    let room = cap - b.data.len();
+                    let take = room.min(produced.len());
+                    b.data.extend(produced.drain(..take));
+                    if !produced.is_empty() {
+                        self.mixer.wake();
+                    }
+                } else {
+                    self.mixer.wake();
+                    b = self
+                        .shared
+                        .space_cond
+                        .wait(b)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
         } else {
-            joined = [leftover.as_slice(), pcm].concat();
-            leftover.clear();
-            &joined
-        };
-        let whole = data.len() / frame_bytes * frame_bytes;
-        leftover.extend_from_slice(&data[whole..]);
-        scratch.clear();
-        scratch.extend(data[..whole].chunks_exact(frame_bytes).map(|f| {
-            let sum: f32 = f.chunks_exact(width).map(sample_i16_scale).sum();
-            sum / channels as f32
-        }));
-        rs.push(scratch);
-        let mut b = lock(&self.shared.buf);
-        rs.drain_into(&mut b.data);
+            let mut b = lock(&self.shared.buf);
+            b.data.extend(produced);
+        }
         Ok(())
+    }
+
+    /// Instantly discards all queued audio (e.g. on barge-in) without closing the stream,
+    /// resets the resampler state, and immediately unblocks any waiting voice-stream `push`.
+    /// Returns the duration of queued audio that was flushed.
+    pub fn flush(&self) -> Duration {
+        {
+            let mut c = lock(&self.conv);
+            c.leftover.clear();
+            c.rs = StreamResampler::new(c.format.rate.max(1), self.mixer.rate(), Quality::Cubic);
+        }
+        let dropped = {
+            let mut b = lock(&self.shared.buf);
+            let n = b.data.len();
+            b.data.clear();
+            b.flushed = true;
+            n
+        };
+        self.shared.space_cond.notify_all();
+        Duration::from_secs_f64(dropped as f64 / self.mixer.rate() as f64)
+    }
+
+    /// Bounded queue capacity if opened as a voice stream (`None` for unbounded streams).
+    pub fn max_queued(&self) -> Option<Duration> {
+        self.shared
+            .max_frames
+            .map(|n| Duration::from_secs_f64(n as f64 / self.mixer.rate() as f64))
     }
 
     /// No more data: flushes the resampler. `Finished` follows when the last sample has left
@@ -240,12 +338,19 @@ impl Stream {
         c.rs.drain_into(&mut b.data);
         b.finished = true;
         drop(b);
+        self.shared.space_cond.notify_all();
         self.mixer.wake();
     }
 
     /// = `Player::stop(id)`.
     pub fn abort(&self) {
         self.done.store(true, Ordering::Relaxed);
+        {
+            let mut b = lock(&self.shared.buf);
+            b.closed = true;
+            b.data.clear();
+        }
+        self.shared.space_cond.notify_all();
         self.mixer.stop(self.id);
     }
 
@@ -295,6 +400,7 @@ pub(crate) fn playback_thread(
     mut be: Box<dyn Playback>,
     mixer: Arc<MixBus>,
     cfg: PlayThreadCfg,
+    aec_bus: Option<Arc<AecRefBus>>,
     stats: Arc<StatsShared>,
     stop: Arc<AtomicBool>,
     events: EventSink,
@@ -303,7 +409,15 @@ pub(crate) fn playback_thread(
         try_realtime("audio-play");
     }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        playback_loop(&mut *be, &mixer, &cfg, &stats, &stop, &events)
+        playback_loop(
+            &mut *be,
+            &mixer,
+            &cfg,
+            aec_bus.as_deref(),
+            &stats,
+            &stop,
+            &events,
+        )
     }));
     let err = match res {
         Ok(Ok(())) => None,
@@ -325,6 +439,7 @@ fn playback_loop(
     be: &mut dyn Playback,
     mixer: &MixBus,
     cfg: &PlayThreadCfg,
+    aec_bus: Option<&AecRefBus>,
     stats: &StatsShared,
     stop: &AtomicBool,
     events: &EventSink,
@@ -332,6 +447,7 @@ fn playback_loop(
     let ch = be.channels();
     let rate = mixer.rate();
     let mut buf = vec![0i16; be.period_frames() * ch];
+    let mut aec_decimator = aec_bus.map(|_| Decimator48To16::new(rate));
     let mut open = be.is_open();
     stats.pcm_open.store(open, Ordering::Relaxed);
     let mut written: u64 = 0;
@@ -397,6 +513,9 @@ fn playback_loop(
         written += (buf.len() / ch) as u64;
         periods += 1;
         let delay = be.delay_frames();
+        if let (Some(bus), Some(dec)) = (aec_bus, aec_decimator.as_mut()) {
+            bus.push_playback(&buf, ch, r.active_audio, delay, dec);
+        }
         let played = written.saturating_sub(delay.unwrap_or(0).max(0) as u64);
         for id in r.stopped {
             events(AudioEvent::Stopped(id));

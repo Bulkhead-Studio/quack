@@ -139,7 +139,14 @@ fn overlapping_clips_saturate_in_the_output() {
     ));
     audio.stop();
     let (left, _) = read_left(&out);
-    assert!(left[4800..9600].iter().all(|&s| s == i16::MAX));
+    // Two overlapping 30000 clips (60000) are soft-limited to the -2 dBFS ceiling (~26028).
+    assert!(
+        left[4800..9600]
+            .iter()
+            .all(|&s| (26000..=26028).contains(&s)),
+        "expected -2 dBFS soft-limit, got {}",
+        left[4800]
+    );
     assert!(left[..4800].iter().all(|&s| s == 0));
     assert!(left[9600..].iter().all(|&s| s == 0));
 }

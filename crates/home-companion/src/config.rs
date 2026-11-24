@@ -156,6 +156,8 @@ pub struct AudioCfg {
     pub period_ms: u32,
     pub keep_open: bool,
     pub agc: bool,
+    /// Playback-gated 16 kHz WebRTC AEC3-only (requires `webrtc` or `webrtc-system`).
+    pub aec: bool,
     pub realtime: bool,
     pub volume: f32,
     /// The speaker volume (src/volume.rs): the card's mixer control it goes on ("" = the
@@ -339,6 +341,7 @@ impl Default for AudioCfg {
             period_ms: 20,
             keep_open: true,
             agc: false,
+            aec: false,
             realtime: true,
             volume: 1.0,
             volume_control: "Speaker Amp Master".into(),
@@ -895,6 +898,7 @@ impl Config {
             keep_open: a.keep_open,
             idle_close: Duration::from_secs(30),
             agc: a.agc,
+            aec: a.aec,
             realtime: a.realtime,
             volume: a.volume,
             recorder: a.record.enabled.then(|| audio::RecorderConfig {

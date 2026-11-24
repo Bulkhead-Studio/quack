@@ -22,21 +22,37 @@ use std::time::Duration;
 pub(crate) struct StreamBuf {
     pub data: VecDeque<f32>,
     pub finished: bool,
+    /// Set by `Stream::flush()`: tells the mixer to restart buffering cleanly on the next push.
+    pub flushed: bool,
+    /// Set by `Stream::abort()`: unblocks any bounded voice-stream pusher immediately.
+    pub closed: bool,
 }
 
 pub(crate) struct StreamShared {
     pub buf: Mutex<StreamBuf>,
+    /// Notified whenever the mixer drains samples or `flush()`/`abort()` frees capacity.
+    pub space_cond: Condvar,
+    /// Bounded queue capacity in mixer frames for non-dropping voice streams (`None` = unbounded).
+    pub max_frames: Option<usize>,
     /// Gain of this stream alone (f32 bits, 0..1): music ducked under an answer. A change is
     /// ramped over one period.
     pub gain: AtomicU32,
 }
 
-impl Default for StreamShared {
-    fn default() -> Self {
+impl StreamShared {
+    pub fn new(max_frames: Option<usize>) -> Self {
         Self {
             buf: Mutex::new(StreamBuf::default()),
+            space_cond: Condvar::new(),
+            max_frames,
             gain: AtomicU32::new(1f32.to_bits()),
         }
+    }
+}
+
+impl Default for StreamShared {
+    fn default() -> Self {
+        Self::new(None)
     }
 }
 
@@ -101,6 +117,8 @@ pub(crate) struct Rendered {
     pub stopped: Vec<SourceId>,
     /// A started stream ran out of data before its `finish`.
     pub starved: bool,
+    /// True when at least one non-zero output sample was rendered (drives playback-gated AEC3).
+    pub active_audio: bool,
 }
 
 pub(crate) struct MixBus {
@@ -413,11 +431,12 @@ impl MixBus {
         let mut sum = 0f64;
         let mut peak = 0i32;
         for (frame, &a) in out.chunks_exact_mut(channels).zip(acc.iter()) {
-            let s = saturate((a as f32 * vol).round() as i32);
+            let s = soft_limit_minus_2dbfs(a as f32 * vol);
             sum += (s as f64) * (s as f64);
             peak = peak.max((s as i32).abs());
             frame.fill(s);
         }
+        res.active_audio = peak > 0;
         st.pos = p1;
         drop(st);
         self.out_rms.store(
@@ -490,6 +509,10 @@ fn fill(
             shared, started, ..
         } => {
             let mut b = lock(&shared.buf);
+            if b.flushed {
+                b.flushed = false;
+                *started = false;
+            }
             if !*started {
                 if b.finished || b.data.len() >= min_start {
                     *started = true;
@@ -500,6 +523,9 @@ fn fill(
             let k = want.min(b.data.len());
             for (o, s) in out[..k].iter_mut().zip(b.data.drain(..k)) {
                 *o = s;
+            }
+            if k > 0 && shared.max_frames.is_some() {
+                shared.space_cond.notify_all();
             }
             if k < want {
                 if b.finished {
@@ -521,6 +547,30 @@ fn ramp(buf: &mut [f32], from: f32, to: f32) {
     for (i, s) in buf.iter_mut().enumerate() {
         *s *= from + (to - from) * (i + 1) as f32 / n;
     }
+}
+
+/// −2.0 dBFS ceiling in `i16` counts (`32767 * 10^(-2/20) ≈ 26027.7`), preventing ThinkSmart
+/// enclosure rattle distortion and hard clipping on overlapping sources.
+pub(crate) const SOFT_LIMIT_CEIL: f32 = 26_027.7;
+/// −4.0 dBFS soft-knee onset (`32767 * 10^(-4/20) ≈ 20674.0`): signals at or below this level
+/// pass through linearly and bit-exactly.
+pub(crate) const SOFT_LIMIT_KNEE: f32 = 20_674.0;
+const SOFT_LIMIT_HEADROOM: f32 = SOFT_LIMIT_CEIL - SOFT_LIMIT_KNEE;
+
+/// Smooth C¹ soft-knee limiter capping output at −2.0 dBFS (`±26028`) while staying bit-exact
+/// below −4.0 dBFS (`±20674`).
+pub(crate) fn soft_limit_minus_2dbfs(x: f32) -> i16 {
+    if !x.is_finite() {
+        return 0;
+    }
+    let ax = x.abs();
+    let y = if ax <= SOFT_LIMIT_KNEE {
+        x
+    } else {
+        let excess = (ax - SOFT_LIMIT_KNEE) / SOFT_LIMIT_HEADROOM;
+        x.signum() * (SOFT_LIMIT_KNEE + SOFT_LIMIT_HEADROOM * excess.tanh())
+    };
+    saturate(y.round() as i32)
 }
 
 /// i32 mix bus to i16 with saturation (never wraps, never panics).
@@ -575,22 +625,48 @@ mod tests {
 
     #[test]
     fn overlapping_clips_saturate() {
+        let ceil = SOFT_LIMIT_CEIL.round() as i16;
         let m = MixBus::new(48000, 1.0);
         for v in [i16::MAX, i16::MAX, i16::MAX, i16::MIN] {
             let id = m.next_id();
             m.add_clip(id, clip(vec![v; 4800]), 1, Duration::ZERO, None);
         }
         let mut buf = vec![0i16; 480 * 2];
-        m.render(&mut buf, 2);
-        assert!(buf.iter().all(|&s| s == i16::MAX));
+        let r = m.render(&mut buf, 2);
+        assert!(r.active_audio);
+        assert!(
+            buf.iter().all(|&s| s >= ceil - 2 && s <= ceil),
+            "expected -2 dBFS soft-limit near {ceil}, got {}",
+            buf[0]
+        );
         let m = MixBus::new(48000, 1.0);
         for _ in 0..3 {
             let id = m.next_id();
             m.add_clip(id, clip(vec![i16::MIN; 480]), 1, Duration::ZERO, None);
         }
         m.render(&mut buf, 2);
-        assert!(buf.iter().all(|&s| s == i16::MIN));
+        assert!(
+            buf.iter().all(|&s| s <= -ceil + 2 && s >= -ceil),
+            "expected negative -2 dBFS soft-limit near -{ceil}, got {}",
+            buf[0]
+        );
         assert_eq!(saturate(i32::MIN), i16::MIN);
+    }
+
+    #[test]
+    fn soft_limiter_preserves_linear_region_and_caps_at_minus_2_dbfs() {
+        let ceil = SOFT_LIMIT_CEIL.round() as i16;
+        for v in [-20_000, -10_000, -500, 0, 500, 10_000, 20_000] {
+            assert_eq!(soft_limit_minus_2dbfs(v as f32), v, "linear at {v}");
+        }
+        // Monotonic and strictly bounded at -2 dBFS even under massive overload.
+        let mut prev = 20_000i16;
+        for v in [22_000, 26_000, 32_767, 65_535, 200_000] {
+            let out = soft_limit_minus_2dbfs(v as f32);
+            assert!(out >= prev && out <= ceil, "v={v} out={out} prev={prev}");
+            prev = out;
+        }
+        assert_eq!(soft_limit_minus_2dbfs(f32::NAN), 0);
     }
 
     #[test]

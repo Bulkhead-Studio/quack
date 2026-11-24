@@ -186,6 +186,7 @@ fn config(a: &Args) -> Result<AudioConfig, String> {
         keep_open: a.keep_open,
         idle_close: Duration::from_secs(1),
         agc: a.agc,
+        aec: false,
         realtime: a.rt,
         volume: a.volume,
         recorder: a.record.clone().map(|dir| RecorderConfig {

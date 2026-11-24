@@ -242,3 +242,98 @@ fn bad_width_is_an_error() {
     s.abort();
     audio.stop();
 }
+
+#[test]
+fn voice_stream_absorbs_burst_without_dropping_and_bounds_queue() {
+    let dir = tmpdir("voice-burst");
+    let out = dir.join("out.wav");
+    // Non-real-time file backend drains the mixer fast while we push a 6 s burst into a 1 s
+    // bounded voice stream (simulating 6x RT TTS bursts exceeding the queue ceiling).
+    let (audio, rx) = start(&file_cfg(None, Some(out.clone()), false));
+    let p = audio.player();
+    let s = p.open_voice_stream_with_capacity(
+        StreamFormat {
+            rate: 24_000,
+            width: 2,
+            channels: 1,
+        },
+        Duration::from_secs(1),
+    );
+    assert_eq!(s.max_queued(), Some(Duration::from_secs(1)));
+
+    // 6 seconds at 24 kHz mono (constant 6000 so every output sample is non-zero).
+    let total_in = 24_000 * 6;
+    let bytes = bytes16(&vec![6000i16; total_in]);
+    for chunk in bytes.chunks(4800) {
+        s.push(chunk).unwrap();
+    }
+    s.finish();
+    let id = s.id();
+    let mut seen = Vec::new();
+    assert!(wait_event(
+        &rx,
+        &mut seen,
+        Duration::from_secs(20),
+        is_finished(id)
+    ));
+    audio.stop();
+
+    let (left, _) = read_left(&out);
+    let (a, b) = nonzero_span(&left);
+    let expected = (total_in as f64 * 48_000.0 / 24_000.0).round() as i64;
+    assert!(
+        ((b - a) as i64 - expected).abs() <= 2,
+        "voice stream must never drop samples: got {} vs expected {expected}",
+        b - a
+    );
+}
+
+#[test]
+fn voice_stream_flush_clears_queue_instantly_and_unblocks_pusher() {
+    let dir = tmpdir("voice-flush");
+    // Real-time paced file backend so the 5 s queue fills up and blocks on the next push.
+    let (audio, _rx) = start(&file_cfg(None, Some(dir.join("out.wav")), true));
+    let p = audio.player();
+    let s = std::sync::Arc::new(p.open_voice_stream(StreamFormat {
+        rate: 24_000,
+        width: 2,
+        channels: 1,
+    }));
+    assert_eq!(s.max_queued(), Some(audio::VOICE_STREAM_MAX_QUEUED));
+
+    // Push 4 s into the 5 s queue (fits without blocking).
+    let four_sec = bytes16(&vec![4000i16; 24_000 * 4]);
+    s.push(&four_sec).unwrap();
+    assert!(
+        s.queued() > Duration::from_secs(3),
+        "expected >3 s queued, got {:?}",
+        s.queued()
+    );
+
+    // Push another 3 s from a background thread (exceeds 5 s ceiling, so it blocks on backpressure).
+    let s2 = s.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let pusher = std::thread::spawn(move || {
+        let three_sec = bytes16(&vec![4000i16; 24_000 * 3]);
+        let res = s2.push(&three_sec);
+        let _ = done_tx.send(res);
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    // Still blocked because queue is at 5 s ceiling.
+    assert!(done_rx.try_recv().is_err());
+
+    // Instant flush clears queued audio and wakes the blocked pusher immediately.
+    let flushed = s.flush();
+    assert!(flushed > Duration::from_secs(3), "flushed {flushed:?}");
+    let push_res = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("pusher must unblock immediately after flush");
+    assert!(push_res.is_ok());
+    pusher.join().unwrap();
+
+    // Flush again and verify queue empties to ~0 immediately.
+    let _ = s.flush();
+    assert!(s.queued() < Duration::from_millis(50));
+    s.abort();
+    audio.stop();
+}

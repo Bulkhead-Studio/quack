@@ -4,7 +4,7 @@
 //! The capture thread: channel pick, re-chunking to 20 ms, optional AGC, level, recorder tap,
 //! fan-out to the subscribers.
 
-use crate::apm::Agc;
+use crate::apm::{Aec3, AecRefBus, Agc};
 use crate::backend::Capture;
 use crate::stats::{StatsShared, thread_cpu_seconds};
 use crate::wav::pick_frame;
@@ -131,6 +131,7 @@ impl Injector {
 pub(crate) struct CapThreadCfg {
     pub pick: ChannelPick,
     pub agc: Option<Agc>,
+    pub aec: Option<(Aec3, Arc<AecRefBus>)>,
 }
 
 pub(crate) fn capture_thread(
@@ -219,6 +220,9 @@ fn capture_loop(
         while let Some(mut samples) = chunks.next_frame() {
             if let Some(i) = inject.as_mut() {
                 i.replace(&mut samples);
+            }
+            if let Some((aec, bus)) = cfg.aec.as_mut() {
+                aec.process_if_active(&mut samples, bus)?;
             }
             if let Some(agc) = cfg.agc.as_mut() {
                 agc.process(&mut samples)?;

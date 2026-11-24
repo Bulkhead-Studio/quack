@@ -31,7 +31,8 @@ mod resample;
 mod stats;
 pub mod wav;
 
-pub use player::{Clip, Player, Stream, StreamFormat};
+pub use apm::AEC_REVERB_TAIL_MS;
+pub use player::{Clip, Player, Stream, StreamFormat, VOICE_STREAM_MAX_QUEUED};
 pub use recorder::Recorder;
 pub use stats::{Stats, process_cpu_seconds};
 
@@ -120,6 +121,9 @@ pub struct AudioConfig {
     pub idle_close: Duration,
     /// WebRTC AGC2 (features `webrtc` / `webrtc-system`); `Error::Feature` without them.
     pub agc: bool,
+    /// Playback-gated 16 kHz WebRTC AEC3-only (features `webrtc` / `webrtc-system`);
+    /// active only during playback + 450 ms reverb tail (0% CPU when silent).
+    pub aec: bool,
     /// Try SCHED_FIFO 10 on the playback thread; a refusal is logged, not fatal.
     pub realtime: bool,
     /// Software gain on the mix, 0.0..=1.0 (1.0 = 0 dB).
@@ -143,6 +147,7 @@ impl Default for AudioConfig {
             keep_open: true,
             idle_close: Duration::from_secs(30),
             agc: false,
+            aec: false,
             realtime: true,
             volume: 0.8,
             recorder: None,
@@ -246,9 +251,17 @@ impl Audio {
         } else {
             None
         };
+        let aec_proc = if cfg.aec {
+            Some(apm::Aec3::new(CAPTURE_RATE)?)
+        } else {
+            None
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let opened = backend::open(cfg, stop.clone())?;
         let output_rate = opened.output_rate;
+        let aec_bus = aec_proc
+            .as_ref()
+            .map(|_| Arc::new(apm::AecRefBus::new(output_rate)));
         let stats = Arc::new(stats::StatsShared::new());
         let volume = cfg.volume.clamp(0.0, 1.0);
         let mixer = Arc::new(mixer::MixBus::new(output_rate, volume));
@@ -264,12 +277,18 @@ impl Audio {
                 realtime_prio: cfg.realtime,
                 realtime_pacing: opened.realtime,
             };
-            let (m, s, st, ev) = (mixer.clone(), stats.clone(), stop.clone(), events.clone());
+            let (m, s, st, ev, bus) = (
+                mixer.clone(),
+                stats.clone(),
+                stop.clone(),
+                events.clone(),
+                aec_bus.clone(),
+            );
             let be = opened.playback;
             let h = std::thread::Builder::new()
                 .name("audio-play".into())
                 .spawn(move || {
-                    player::playback_thread(be, m, pcfg, s, st, ev);
+                    player::playback_thread(be, m, pcfg, bus, s, st, ev);
                     let _ = done_tx.send(());
                 })?;
             threads.push((h, done_rx));
@@ -279,6 +298,7 @@ impl Audio {
             let ccfg = capture::CapThreadCfg {
                 pick: cfg.capture_channel,
                 agc,
+                aec: aec_proc.zip(aec_bus),
             };
             let (c, s, st, ev, rec) = (
                 capture.clone(),
@@ -297,12 +317,13 @@ impl Audio {
             threads.push((h, done_rx));
         }
         log::info!(
-            "audio: started ({}), output {} Hz, capture {} ch -> {:?}, agc {}, keep_open {}",
+            "audio: started ({}), output {} Hz, capture {} ch -> {:?}, agc {}, aec {}, keep_open {}",
             opened.description,
             output_rate,
             cfg.capture_channels,
             cfg.capture_channel,
             cfg.agc,
+            cfg.aec,
             cfg.keep_open
         );
         Ok(Audio {
