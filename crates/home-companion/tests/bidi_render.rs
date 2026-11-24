@@ -49,13 +49,13 @@ fn render_and_verify<S: Screen>(w: &S) {
     assert_eq!(snapshot.width(), 1280);
     assert_eq!(snapshot.height(), 800);
 
-    // Count bright text pixels inside the desk column (x: 424..1232, y: 112..608) to verify
+    // Count bright text pixels inside the centered column (x: 48..1232, y: 112..608) to verify
     // glyphs actually rasterized (not blank missing-font spaces).
     let pixels = snapshot.as_slice();
     let stride = snapshot.width() as usize;
     let mut bright_in_rows = 0usize;
     for y in 112..608usize {
-        for x in 424..1232usize {
+        for x in 48..1232usize {
             let p = pixels[y * stride + x];
             if p.r > 140 || p.g > 140 || p.b > 140 {
                 bright_in_rows += 1;
@@ -65,6 +65,23 @@ fn render_and_verify<S: Screen>(w: &S) {
     assert!(
         bright_in_rows > 1500,
         "expected visible rendered text across English/Hebrew/Russian/BiDi rows, got {bright_in_rows} bright pixels"
+    );
+
+    // The gold Talk ring must be centered on the physical panel, not the old desk.
+    let mut gold_x = Vec::new();
+    for y in 640..736usize {
+        for x in 0..stride {
+            let p = pixels[y * stride + x];
+            if p.r > 150 && p.g > 100 && p.g < 200 && p.b < 130 {
+                gold_x.push(x);
+            }
+        }
+    }
+    let left = *gold_x.iter().min().expect("visible Talk ring");
+    let right = *gold_x.iter().max().unwrap();
+    assert!(
+        (left + right).abs_diff(1280) <= 2,
+        "Talk ring must center at x=640, got bounds {left}..{right}"
     );
 
     let out_path = std::env::var_os("QUACK_BIDI_SCREENSHOT")

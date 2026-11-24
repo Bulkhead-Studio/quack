@@ -1109,6 +1109,9 @@ export component CompanionWindow inherits Window {
         }
     }
 
+    // Conversation history uses the whole display, without the character stage.
+    property <bool> chat-page-shown: root.desk && root.desk-page == "chat";
+
     // The stage's geometry (Rust reads it to place the mouth).
     out property <length> character-cx: Grid.stage-width / 2;
     // Where the pop-ups over everything are centred: on the desk column while the character is on
@@ -1169,7 +1172,7 @@ export component CompanionWindow inherits Window {
         width: root.pose.height > 0 ? self.height * root.pose.width / root.pose.height : 0px;
         source: root.pose;
         image-fit: fill;
-        visible: root.frame.width == 0;
+        visible: !root.chat-page-shown && root.frame.width == 0;
     }
     Image {
         x: root.frame-x;
@@ -1178,7 +1181,7 @@ export component CompanionWindow inherits Window {
         height: root.frame-height;
         source: root.frame;
         image-fit: fill;
-        visible: root.frame.width > 0;
+        visible: !root.chat-page-shown && root.frame.width > 0;
     }
     // On the floor at the character's right foot, at the night's light by night; it fades in
     // and out with do not disturb.
@@ -1186,8 +1189,8 @@ export component CompanionWindow inherits Window {
         // Not under the control center, which starts a little left of the desk column.
         // While the character is on the stage, whatever it does (a conversation, an animation,
         // a page): the prop is the state's sign, not a decoration of the home.
-        property <bool> shown: root.dnd && root.dnd-prop.width > 0 && !root.starting
-            && !root.control-open;
+        property <bool> shown: !root.chat-page-shown && root.dnd && root.dnd-prop.width > 0
+            && !root.starting && !root.control-open;
         width: 130px;
         height: root.dnd-prop.width > 0 ? self.width * root.dnd-prop.height / root.dnd-prop.width : 0px;
         // Inside the stage (it ends at Grid.stage-width), next to the right shoe.
@@ -1196,15 +1199,15 @@ export component CompanionWindow inherits Window {
         y: root.character-top + root.character-height - (root.night-home ? 38px : 18px) - self.height;
         source: root.dnd-prop;
         image-fit: fill;
-        visible: self.opacity > 0.01;
+        visible: !root.chat-page-shown && self.opacity > 0.01;
         opacity: self.shown ? (root.night-home ? 0.55 : 1.0) : 0.0;
         animate opacity { duration: 400ms; easing: ease-in-out; }
     }
     // The gramophone at the character's left, standing on the stage's floor; notes rise from its
     // horn while the music plays (none in a pause or by night).
     music-prop-img := Image {
-        property <bool> shown: root.music-playing && !root.night-home && root.music-prop.width > 0
-            && !root.starting && !root.control-open;
+        property <bool> shown: !root.chat-page-shown && root.music-playing && !root.night-home
+            && root.music-prop.width > 0 && !root.starting && !root.control-open;
         // About knee high next to the character, on the floor by its left shoe.
         height: 170px;
         width: root.music-prop.height > 0 ? self.height * root.music-prop.width / root.music-prop.height : 0px;
@@ -1212,7 +1215,7 @@ export component CompanionWindow inherits Window {
         y: root.character-top + root.character-height - 18px - self.height;
         source: root.music-prop;
         image-fit: fill;
-        visible: self.opacity > 0.01;
+        visible: !root.chat-page-shown && self.opacity > 0.01;
         opacity: self.shown ? 1.0 : 0.0;
         animate opacity { duration: 400ms; easing: ease-in-out; }
     }
@@ -1232,7 +1235,7 @@ export component CompanionWindow inherits Window {
         visible: self.on;
         opacity: self.on ? (self.t < 0.2 ? self.t / 0.2 : 1 - (self.t - 0.2) / 0.8) * 0.8 : 0;
     }
-    TouchArea {
+    if !root.chat-page-shown: TouchArea {
         width: Grid.stage-width;
         height: root.height;
         pointer-event(event) => {
@@ -2281,10 +2284,15 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Conversations: what was said, newest at the bottom; it scrolls inside the middle band.
-    if root.desk && root.desk-page == "chat": Rectangle {
+    if root.chat-page-shown: chat-page := Rectangle {
+        property <length> margin: 48px;
+        property <length> column-width: root.width - 2 * self.margin;
+        property <length> middle-slot: (root.width - Grid.slot-width) / 2;
+
         PageHeader {
-            x: Grid.col-x;
+            x: chat-page.margin;
             y: Grid.header-y;
+            width: chat-page.column-width;
             title: root.t.conversations;
             clock: root.clock;
             back => {
@@ -2292,9 +2300,9 @@ export component CompanionWindow inherits Window {
             }
         }
         if root.chat.length == 0: Text {
-            x: Grid.col-x;
+            x: chat-page.margin;
             y: Grid.page-y;
-            width: Grid.col-width;
+            width: chat-page.column-width;
             height: Grid.page-height;
             text: root.t.chat-empty;
             font-size: 24px;
@@ -2304,9 +2312,9 @@ export component CompanionWindow inherits Window {
             wrap: word-wrap;
         }
         chat-list := Flickable {
-            x: Grid.col-x;
+            x: chat-page.margin;
             y: Grid.page-y;
-            width: Grid.col-width;
+            width: chat-page.column-width;
             height: Grid.page-height;
             content-height: max(self.height, lines.preferred-height);
             // Newest at the bottom: starts scrolled to the end (a flick replaces this binding).
@@ -2336,14 +2344,14 @@ export component CompanionWindow inherits Window {
         }
         // Older lines fade out under the header (one small gradient, not over the whole list).
         Rectangle {
-            x: Grid.col-x;
+            x: chat-page.margin;
             y: Grid.page-y;
-            width: Grid.col-width;
+            width: chat-page.column-width;
             height: 48px;
             background: @linear-gradient(180deg, Theme.bg 0%, Theme.bg.with-alpha(0) 100%);
         }
         BareButton {
-            x: root.slot-left;
+            x: chat-page.middle-slot - Grid.slot-dx;
             y: Grid.band-y;
             icon: Icons.message-plus-48;
             label: root.t.start-over;
@@ -2352,7 +2360,7 @@ export component CompanionWindow inherits Window {
             }
         }
         PrimaryButton {
-            x: root.slot-mid;
+            x: chat-page.middle-slot;
             y: Grid.band-y;
             icon: Icons.microphone-44;
             label: root.t.talk;
@@ -2361,7 +2369,7 @@ export component CompanionWindow inherits Window {
             }
         }
         BareButton {
-            x: root.slot-right;
+            x: chat-page.middle-slot + Grid.slot-dx;
             y: Grid.band-y;
             icon: Icons.delete-48;
             label: root.t.clear;
@@ -4053,6 +4061,7 @@ export component CompanionWindow inherits Window {
         }
     }
     if root.dialog == "clear": Dialog {
+        centre-x: root.chat-page-shown ? root.width / 2 : Grid.col-cx;
         icon: Icons.delete-48;
         title: root.t.clear-question;
         text: root.t.clear-text;

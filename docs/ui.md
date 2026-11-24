@@ -11,6 +11,10 @@ the names are in `crates/home-companion/tools/shoot-golden.sh`). The rest of the
 
 The words quoted below are the English locale's (`locales/en.toml`); every language has its own file.
 
+The Quack fork gives Conversations the full panel with 48 px side margins.
+The header, messages, action buttons and Clear dialog use the panel center.
+The character stage returns when a live conversation takes over.
+
 ## 1. Direction
 
 1. **Quiet desk**: the character keeps his stage on the left (x 0-512) and nothing is ever drawn over him; everything
