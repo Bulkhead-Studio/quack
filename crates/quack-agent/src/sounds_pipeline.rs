@@ -1,0 +1,1676 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Pure-Rust async `sounds.create` Pack pipeline + zero-overflow hot cache + archive re-hydration.
+//!
+//! Enforces:
+//! - 128 MiB total Pack budget: 16 MiB staging cap + 112 MiB installed cap
+//!   (including 32 MiB reserved for pinned Packs; LRU eviction of unpinned Packs only).
+//! - Compact on-disk Pack format:
+//!   - Visuals validated at full >= 1280x800 landscape 16:10-compatible aspect (`1.45..=1.85`)
+//!     and stored compactly as JPEG (q82) or WebP so hundreds of Packs fit inside 112 MiB.
+//!   - Audio validated for both `OggS` (Opus/Ogg compact container) and `RIFF`/`WAVE` PCM16.
+//! - Deduplication / coalescing of identical pending `(subject, qualifier)` jobs.
+//! - Parallel async visual + audio fetching/generation via pluggable `VisualProvider`
+//!   and `AudioProvider` traits.
+//! - Atomic staging -> installed swap preserving existing working Packs on failure/cancel,
+//!   plus crash-recovery staging cleanup on startup.
+//! - SQLite FTS5 Pack index (`packs` + `packs_fts`) stays synchronized on install, eviction
+//!   (`local_path = NULL`, metadata + `archive_uri` preserved), and archive re-hydration.
+//! - Safe ready prompt fenced by `turn_id` and `presentation_id`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{ImageFormat, Rgb, RgbImage};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
+use crate::session::SessionManager;
+use crate::state::{SoundPackEntry, SoundsCatalog, normalize_subject};
+
+pub const TOTAL_BUDGET_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+pub const STAGING_CAP_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+pub const INSTALLED_CAP_BYTES: u64 = 112 * 1024 * 1024; // 112 MiB
+pub const PINNED_RESERVE_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB reserved for pinned Packs
+
+pub const MIN_VISUAL_WIDTH: u32 = 1280;
+pub const MIN_VISUAL_HEIGHT: u32 = 800;
+pub const MIN_ASPECT_RATIO: f64 = 1.45;
+pub const MAX_ASPECT_RATIO: f64 = 1.85;
+pub const THUMB_WIDTH: u32 = 320;
+pub const THUMB_HEIGHT: u32 = 200;
+
+/// Configurable storage budget (defaults to 128 MiB = 16 MiB staging + 112 MiB installed).
+#[derive(Debug, Clone, Copy)]
+pub struct PackBudget {
+    pub staging_cap_bytes: u64,
+    pub installed_cap_bytes: u64,
+    pub pinned_reserve_bytes: u64,
+}
+
+impl Default for PackBudget {
+    fn default() -> Self {
+        Self {
+            staging_cap_bytes: STAGING_CAP_BYTES,
+            installed_cap_bytes: INSTALLED_CAP_BYTES,
+            pinned_reserve_bytes: PINNED_RESERVE_BYTES,
+        }
+    }
+}
+
+/// Fetched or generated visual payload.
+#[derive(Debug, Clone)]
+pub struct VisualAsset {
+    pub bytes: Vec<u8>,
+    pub extension: String, // "jpg", "webp", "png"
+    pub generated: bool,
+    pub provenance: String,
+}
+
+/// Fetched or generated audio payload (WAV PCM16 or Ogg/Opus).
+#[derive(Debug, Clone)]
+pub struct AudioAsset {
+    pub bytes: Vec<u8>,
+    pub generated: bool,
+    pub provenance: String,
+}
+
+/// Pluggable async visual provider (licensed photos or cloud image generation).
+#[async_trait]
+pub trait VisualProvider: Send + Sync {
+    async fn fetch_visual(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<VisualAsset, String>;
+}
+
+/// Pluggable async audio provider (field recordings or cloud SFX generation).
+#[async_trait]
+pub trait AudioProvider: Send + Sync {
+    async fn fetch_audio(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<AudioAsset, String>;
+}
+
+/// Deterministic local fixture visual provider (generates a valid 1280x800 image in memory).
+pub struct FixtureVisualProvider {
+    pub width: u32,
+    pub height: u32,
+    pub generated: bool,
+}
+
+impl Default for FixtureVisualProvider {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 800,
+            generated: true,
+        }
+    }
+}
+
+#[async_trait]
+impl VisualProvider for FixtureVisualProvider {
+    async fn fetch_visual(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<VisualAsset, String> {
+        let bytes = encode_solid_jpeg(self.width, self.height, [14, 16, 22], 82)?;
+        let label = match qualifier {
+            Some(q) if !q.is_empty() => format!("{subject} ({q})"),
+            _ => subject.to_string(),
+        };
+        Ok(VisualAsset {
+            bytes,
+            extension: "jpg".into(),
+            generated: self.generated,
+            provenance: format!("fixture-visual:{label}"),
+        })
+    }
+}
+
+/// Deterministic local fixture audio provider (generates valid silent/low-tone 16kHz PCM16 WAV).
+pub struct FixtureAudioProvider {
+    pub sample_rate: u32,
+    pub duration_ms: u32,
+    pub generated: bool,
+}
+
+impl Default for FixtureAudioProvider {
+    fn default() -> Self {
+        Self {
+            sample_rate: 16_000,
+            duration_ms: 400,
+            generated: true,
+        }
+    }
+}
+
+#[async_trait]
+impl AudioProvider for FixtureAudioProvider {
+    async fn fetch_audio(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<AudioAsset, String> {
+        let sample_count = (self.sample_rate as u64 * self.duration_ms as u64 / 1000) as usize;
+        let mut pcm = Vec::with_capacity(sample_count);
+        for i in 0..sample_count {
+            let t = i as f32 / self.sample_rate as f32;
+            let sample = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 4000.0) as i16;
+            pcm.push(sample);
+        }
+        let bytes = encode_pcm16_wav(&pcm, self.sample_rate, 1);
+        let label = match qualifier {
+            Some(q) if !q.is_empty() => format!("{subject} ({q})"),
+            _ => subject.to_string(),
+        };
+        Ok(AudioAsset {
+            bytes,
+            generated: self.generated,
+            provenance: format!("fixture-audio:{label}"),
+        })
+    }
+}
+
+/// Bounded HTTP provider ready for licensed media or cloud image/SFX endpoints.
+pub struct BoundedHttpProvider {
+    client: reqwest::Client,
+    visual_endpoint: String,
+    audio_endpoint: String,
+    max_bytes: usize,
+}
+
+impl BoundedHttpProvider {
+    pub fn new(
+        visual_endpoint: impl Into<String>,
+        audio_endpoint: impl Into<String>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| format!("http client init: {e}"))?;
+        Ok(Self {
+            client,
+            visual_endpoint: visual_endpoint.into(),
+            audio_endpoint: audio_endpoint.into(),
+            max_bytes,
+        })
+    }
+}
+
+#[async_trait]
+impl VisualProvider for BoundedHttpProvider {
+    async fn fetch_visual(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<VisualAsset, String> {
+        let resp = self
+            .client
+            .get(&self.visual_endpoint)
+            .query(&[("subject", subject), ("qualifier", qualifier.unwrap_or(""))])
+            .send()
+            .await
+            .map_err(|e| format!("visual http error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("visual http status {}", resp.status()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("visual body error: {e}"))?;
+        if bytes.len() > self.max_bytes {
+            return Err(format!("visual exceeds max_bytes ({})", self.max_bytes));
+        }
+        Ok(VisualAsset {
+            bytes: bytes.to_vec(),
+            extension: "jpg".into(),
+            generated: true,
+            provenance: self.visual_endpoint.clone(),
+        })
+    }
+}
+
+#[async_trait]
+impl AudioProvider for BoundedHttpProvider {
+    async fn fetch_audio(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<AudioAsset, String> {
+        let resp = self
+            .client
+            .get(&self.audio_endpoint)
+            .query(&[("subject", subject), ("qualifier", qualifier.unwrap_or(""))])
+            .send()
+            .await
+            .map_err(|e| format!("audio http error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("audio http status {}", resp.status()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("audio body error: {e}"))?;
+        if bytes.len() > self.max_bytes {
+            return Err(format!("audio exceeds max_bytes ({})", self.max_bytes));
+        }
+        Ok(AudioAsset {
+            bytes: bytes.to_vec(),
+            generated: true,
+            provenance: self.audio_endpoint.clone(),
+        })
+    }
+}
+
+/// On-disk Pack manifest schema verified during staging validation and archive re-hydration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackManifest {
+    pub schema_version: u32,
+    pub id: String,
+    pub subject: String,
+    pub title: String,
+    pub qualifier: Option<String>,
+    pub generated: bool,
+    pub pinned: bool,
+    pub visual_file: String,
+    #[serde(default)]
+    pub thumb_file: Option<String>,
+    pub audio_file: String,
+    #[serde(default = "default_visual_format")]
+    pub visual_format: String,
+    #[serde(default = "default_audio_format")]
+    pub audio_format: String,
+    pub visual_sha256: String,
+    #[serde(default)]
+    pub thumb_sha256: Option<String>,
+    #[serde(default)]
+    pub thumb_bytes: u64,
+    pub audio_sha256: String,
+    pub width: u32,
+    pub height: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_ms: u64,
+    pub provenance_visual: String,
+    pub provenance_audio: String,
+    pub total_bytes: u64,
+    pub last_used_unix: u64,
+}
+
+fn default_visual_format() -> String {
+    "jpeg".to_string()
+}
+
+fn default_audio_format() -> String {
+    "wav".to_string()
+}
+
+/// Ready notification fenced by `turn_id` and `presentation_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadyPromptDecision {
+    SurfacePrompt,
+    BackgroundInstalledFenced,
+}
+
+/// Status of a `sounds.create` job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateJobState {
+    Pending,
+    Installed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateJobRecord {
+    pub job_id: String,
+    pub dedupe_key: String,
+    pub subject: String,
+    pub qualifier: Option<String>,
+    pub origin_turn_id: u64,
+    pub origin_presentation_id: u64,
+    pub state: CreateJobState,
+    pub pack_id: Option<String>,
+    pub ready_decision: Option<ReadyPromptDecision>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Validated WAV audio metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WavInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub data_bytes: usize,
+    pub duration_ms: u64,
+}
+
+/// Validated audio metadata supporting both WAV PCM16 and compact Ogg/Opus containers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioInfo {
+    pub format: String, // "wav" | "opus" | "ogg"
+    pub extension: String, // "wav" | "ogg"
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_ms: u64,
+}
+
+/// Pure-Rust async Pack creation, LRU cache, and archive re-hydration manager.
+pub struct SoundsPipeline {
+    root_dir: PathBuf,
+    archive_dir: Option<PathBuf>,
+    budget: PackBudget,
+    visual_provider: Arc<dyn VisualProvider>,
+    audio_provider: Arc<dyn AudioProvider>,
+    catalog: Arc<SoundsCatalog>,
+    pack_index: Arc<PackIndex>,
+    sessions: Arc<SessionManager>,
+    jobs: Arc<Mutex<HashMap<String, CreateJobRecord>>>,
+    pending_by_key: Arc<Mutex<HashMap<String, String>>>,
+    cancelled_jobs: Arc<Mutex<HashMap<String, bool>>>,
+}
+
+impl SoundsPipeline {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        root_dir: impl Into<PathBuf>,
+        archive_dir: Option<PathBuf>,
+        budget: PackBudget,
+        visual_provider: Arc<dyn VisualProvider>,
+        audio_provider: Arc<dyn AudioProvider>,
+        catalog: Arc<SoundsCatalog>,
+        pack_index: Arc<PackIndex>,
+        sessions: Arc<SessionManager>,
+    ) -> Result<Self, String> {
+        let root_dir = root_dir.into();
+        std::fs::create_dir_all(root_dir.join("staging"))
+            .map_err(|e| format!("create staging dir: {e}"))?;
+        std::fs::create_dir_all(root_dir.join("installed"))
+            .map_err(|e| format!("create installed dir: {e}"))?;
+        if let Some(ref adir) = archive_dir {
+            std::fs::create_dir_all(adir).map_err(|e| format!("create archive dir: {e}"))?;
+        }
+        let pipeline = Self {
+            root_dir,
+            archive_dir,
+            budget,
+            visual_provider,
+            audio_provider,
+            catalog,
+            pack_index,
+            sessions,
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+            pending_by_key: Arc::new(Mutex::new(HashMap::new())),
+            cancelled_jobs: Arc::new(Mutex::new(HashMap::new())),
+        };
+        // Crash recovery: discard any orphaned staging directories left from prior crashes.
+        let _ = pipeline.recover_staging();
+        Ok(pipeline)
+    }
+
+    pub fn staging_dir(&self) -> PathBuf {
+        self.root_dir.join("staging")
+    }
+
+    pub fn installed_dir(&self) -> PathBuf {
+        self.root_dir.join("installed")
+    }
+
+    pub fn archive_dir(&self) -> Option<&Path> {
+        self.archive_dir.as_deref()
+    }
+
+    /// Crash-recovery cleanup: remove all leftover staging directories without touching installed Packs.
+    pub fn recover_staging(&self) -> Result<usize, String> {
+        let staging = self.staging_dir();
+        let mut removed = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&staging) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Enqueue a `sounds.create` job asynchronously, coalescing identical pending `(subject, qualifier)`.
+    pub fn enqueue_create(
+        self: &Arc<Self>,
+        subject: &str,
+        qualifier: Option<&str>,
+        pinned: bool,
+    ) -> Result<(CreateJobRecord, bool), String> {
+        let norm_subject = normalize_subject(subject);
+        if norm_subject.is_empty() {
+            return Err("subject must not be empty".into());
+        }
+        let norm_qual = qualifier.map(normalize_subject).filter(|q| !q.is_empty());
+        let dedupe_key = match &norm_qual {
+            Some(q) => format!("{norm_subject}::{q}"),
+            None => norm_subject.clone(),
+        };
+
+        // Deduplicate / coalesce identical pending requests.
+        {
+            let pending = self.pending_by_key.lock().unwrap();
+            if let Some(existing_job_id) = pending.get(&dedupe_key)
+                && let Some(rec) = self.jobs.lock().unwrap().get(existing_job_id).cloned()
+            {
+                return Ok((rec, true));
+            }
+        }
+
+        let job_id = format!("job-{}", uuid::Uuid::new_v4());
+        let origin_turn_id = self.sessions.current_turn_id();
+        let origin_presentation_id = self.sessions.current_presentation_id();
+        let record = CreateJobRecord {
+            job_id: job_id.clone(),
+            dedupe_key: dedupe_key.clone(),
+            subject: subject.trim().to_string(),
+            qualifier: qualifier
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            origin_turn_id,
+            origin_presentation_id,
+            state: CreateJobState::Pending,
+            pack_id: None,
+            ready_decision: None,
+            error: None,
+            created_at: Utc::now(),
+        };
+
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(job_id.clone(), record.clone());
+        self.pending_by_key
+            .lock()
+            .unwrap()
+            .insert(dedupe_key.clone(), job_id.clone());
+
+        let this = Arc::clone(self);
+        let subj = record.subject.clone();
+        let qual = record.qualifier.clone();
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            this.run_job(&jid, &subj, qual.as_deref(), pinned).await;
+        });
+
+        Ok((record, false))
+    }
+
+    /// Execute a `sounds.create` job directly and wait for completion (useful for tests/CLI).
+    pub async fn create_and_wait(
+        self: &Arc<Self>,
+        subject: &str,
+        qualifier: Option<&str>,
+        pinned: bool,
+    ) -> Result<CreateJobRecord, String> {
+        let (rec, _) = self.enqueue_create(subject, qualifier, pinned)?;
+        for _ in 0..500 {
+            if let Some(cur) = self.job_status(&rec.job_id)
+                && !matches!(cur.state, CreateJobState::Pending)
+            {
+                return Ok(cur);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Err("sounds.create timed out".into())
+    }
+
+    /// Atomically re-hydrate an evicted Pack from the configured archive back into the
+    /// 112 MiB hot cache (verifying manifest + SHA-256 + enforcing LRU budget before swap).
+    pub async fn rehydrate_from_archive(&self, canonical_id: &str) -> Result<PackManifest, String> {
+        let rec = self
+            .pack_index
+            .get(canonical_id)?
+            .ok_or_else(|| format!("pack '{canonical_id}' not found in FTS5 index"))?;
+
+        let archive_path = if let Some(ref uri) = rec.archive_uri {
+            if let Some(path_str) = uri.strip_prefix("file://") {
+                PathBuf::from(path_str)
+            } else {
+                PathBuf::from(uri)
+            }
+        } else if let Some(ref adir) = self.archive_dir {
+            adir.join(canonical_id)
+        } else {
+            return Err("rehydrate_unavailable: no archive configured for pack".into());
+        };
+
+        if !archive_path.is_dir() || !archive_path.join("manifest.json").is_file() {
+            return Err(format!(
+                "rehydrate_unavailable: archive directory '{}' missing",
+                archive_path.display()
+            ));
+        }
+
+        let stage_path = self
+            .staging_dir()
+            .join(format!("rehydrate-{canonical_id}-{}", uuid::Uuid::new_v4()));
+        let res = self
+            .rehydrate_via_staging(&archive_path, &stage_path, canonical_id, &rec.sha256)
+            .await;
+        if stage_path.exists() {
+            let _ = tokio::fs::remove_dir_all(&stage_path).await;
+        }
+        res
+    }
+
+    async fn rehydrate_via_staging(
+        &self,
+        archive_path: &Path,
+        stage_path: &Path,
+        canonical_id: &str,
+        expected_bundle_sha: &str,
+    ) -> Result<PackManifest, String> {
+        copy_dir_files(archive_path, stage_path)?;
+        let mut manifest = verify_staged_pack(stage_path)?;
+        if !expected_bundle_sha.is_empty() && !expected_bundle_sha.starts_with("builtin-") {
+            let actual_bundle_sha = bundle_sha256(&manifest.visual_sha256, &manifest.audio_sha256);
+            if actual_bundle_sha != expected_bundle_sha {
+                return Err(format!(
+                    "archive SHA-256 mismatch for '{canonical_id}': expected {expected_bundle_sha}, got {actual_bundle_sha}"
+                ));
+            }
+        }
+        manifest.last_used_unix = now_unix();
+        let updated_manifest = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| format!("serialize rehydrated manifest: {e}"))?;
+        tokio::fs::write(stage_path.join("manifest.json"), &updated_manifest)
+            .await
+            .map_err(|e| format!("write rehydrated manifest: {e}"))?;
+
+        // Enforce 112 MiB installed cap before atomic swap.
+        self.evict_for_install(manifest.total_bytes, manifest.pinned, &manifest.id)?;
+
+        let dest = self.installed_dir().join(&manifest.id);
+        let backup = self.installed_dir().join(format!(".{}.prev", manifest.id));
+        if backup.exists() {
+            let _ = tokio::fs::remove_dir_all(&backup).await;
+        }
+        let had_existing = dest.exists();
+        if had_existing {
+            tokio::fs::rename(&dest, &backup)
+                .await
+                .map_err(|e| format!("backup existing pack: {e}"))?;
+        }
+        if let Err(e) = tokio::fs::rename(stage_path, &dest).await {
+            if had_existing {
+                let _ = tokio::fs::rename(&backup, &dest).await;
+            }
+            return Err(format!("atomic rehydrate rename failed: {e}"));
+        }
+        if had_existing {
+            let _ = tokio::fs::remove_dir_all(&backup).await;
+        }
+
+        let thumb_path_str = manifest
+            .thumb_file
+            .as_deref()
+            .map(|tf| dest.join(tf).display().to_string());
+        self.pack_index.mark_rehydrated(
+            &manifest.id,
+            &dest.display().to_string(),
+            thumb_path_str.as_deref(),
+            manifest.total_bytes,
+            manifest.last_used_unix,
+        )?;
+        self.catalog.register_pack(SoundPackEntry {
+            id: manifest.id.clone(),
+            subject: manifest.subject.clone(),
+            title: manifest.title.clone(),
+            qualifier: manifest.qualifier.clone(),
+            generated: manifest.generated,
+            pinned: manifest.pinned,
+            visual_path: dest.join(&manifest.visual_file).display().to_string(),
+            takes: vec![format!("{}-take-1", manifest.id)],
+        });
+
+        Ok(manifest)
+    }
+
+    /// Toggle pin status on a Pack in SQLite FTS5, on-disk manifest (if locally installed),
+    /// and live SoundsCatalog so favorites are protected from 112 MiB LRU eviction.
+    pub fn set_pinned(&self, canonical_id: &str, pinned: bool) -> Result<PackRecord, String> {
+        let updated = self.pack_index.set_pinned(canonical_id, pinned)?;
+        let manifest_path = self.installed_dir().join(canonical_id).join("manifest.json");
+        if manifest_path.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&manifest_path)
+            && let Ok(mut manifest) = serde_json::from_str::<PackManifest>(&raw)
+        {
+            manifest.pinned = pinned;
+            if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+                let tmp = manifest_path.with_extension("json.tmp");
+                let _ = std::fs::write(&tmp, bytes);
+                let _ = std::fs::rename(&tmp, &manifest_path);
+            }
+        }
+        if let Some(mut entry) = self.catalog.get_pack(canonical_id) {
+            entry.pinned = pinned;
+            self.catalog.register_pack(entry);
+        }
+        Ok(updated)
+    }
+
+    pub fn cancel_job(&self, job_id: &str) {
+        self.cancelled_jobs
+            .lock()
+            .unwrap()
+            .insert(job_id.to_string(), true);
+    }
+
+    pub fn job_status(&self, job_id: &str) -> Option<CreateJobRecord> {
+        self.jobs.lock().unwrap().get(job_id).cloned()
+    }
+
+    async fn run_job(&self, job_id: &str, subject: &str, qualifier: Option<&str>, pinned: bool) {
+        let stage_path = self.staging_dir().join(job_id);
+        let result = self
+            .execute_pipeline(job_id, &stage_path, subject, qualifier, pinned)
+            .await;
+
+        // Always clean up staging path if still present (failure, cancellation, or leftover).
+        if stage_path.exists() {
+            let _ = tokio::fs::remove_dir_all(&stage_path).await;
+        }
+
+        let mut jobs = self.jobs.lock().unwrap();
+        if let Some(rec) = jobs.get_mut(job_id) {
+            self.pending_by_key.lock().unwrap().remove(&rec.dedupe_key);
+            match result {
+                Ok((manifest, ready_decision)) => {
+                    rec.state = CreateJobState::Installed;
+                    rec.pack_id = Some(manifest.id);
+                    rec.ready_decision = Some(ready_decision);
+                    rec.error = None;
+                }
+                Err(err) if err == "cancelled" => {
+                    rec.state = CreateJobState::Cancelled;
+                    rec.error = Some(err);
+                }
+                Err(err) => {
+                    rec.state = CreateJobState::Failed;
+                    rec.error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn is_cancelled(&self, job_id: &str) -> bool {
+        self.cancelled_jobs
+            .lock()
+            .unwrap()
+            .get(job_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    async fn execute_pipeline(
+        &self,
+        job_id: &str,
+        stage_path: &Path,
+        subject: &str,
+        qualifier: Option<&str>,
+        pinned: bool,
+    ) -> Result<(PackManifest, ReadyPromptDecision), String> {
+        if self.is_cancelled(job_id) {
+            return Err("cancelled".into());
+        }
+
+        // 1. Fetch/generate visual + audio in parallel.
+        let (visual, audio) = tokio::try_join!(
+            self.visual_provider.fetch_visual(subject, qualifier),
+            self.audio_provider.fetch_audio(subject, qualifier),
+        )?;
+
+        if self.is_cancelled(job_id) {
+            return Err("cancelled".into());
+        }
+
+        // 2. Validate decoded image dimensions (MUST be landscape >= 1280x800 & 16:10-compatible),
+        //    compact visual to compressed JPEG (q82) unless already WebP/JPEG, AND generate a
+        //    compact 320x200 JPEG thumbnail (`thumb.jpg`, ~10-25 KB) for the Grid Library.
+        let (width, height, compact_visual_bytes, visual_ext, visual_format, thumb_bytes_vec) =
+            validate_and_compact_visual_with_thumb(&visual.bytes)?;
+        let thumb_bytes = thumb_bytes_vec.len() as u64;
+
+        // 3. Validate audio (supports both Ogg/Opus compact container and RIFF/WAVE PCM16).
+        let audio_info = validate_audio_bytes(&audio.bytes)?;
+
+        // 4. Enforce 16 MiB staging cap BEFORE writing/installing (including thumbnail bytes).
+        let staged_bytes =
+            compact_visual_bytes.len() as u64 + thumb_bytes + audio.bytes.len() as u64 + 4096;
+        let current_staging = dir_size_bytes(&self.staging_dir());
+        if current_staging + staged_bytes > self.budget.staging_cap_bytes {
+            return Err(format!(
+                "staging budget exceeded: {} + {} > {} bytes",
+                current_staging, staged_bytes, self.budget.staging_cap_bytes
+            ));
+        }
+
+        // 5. Write files + thumbnail + manifest into staging and re-verify SHA-256 checksums on disk.
+        tokio::fs::create_dir_all(stage_path)
+            .await
+            .map_err(|e| format!("create stage dir: {e}"))?;
+
+        let visual_file = format!("visual.{visual_ext}");
+        let thumb_file = "thumb.jpg".to_string();
+        let audio_file = format!("audio.{}", audio_info.extension);
+        let visual_sha256 = sha256_hex(&compact_visual_bytes);
+        let thumb_sha256 = sha256_hex(&thumb_bytes_vec);
+        let audio_sha256 = sha256_hex(&audio.bytes);
+
+        let pack_id = match qualifier.map(normalize_subject).filter(|q| !q.is_empty()) {
+            Some(q) => format!("{}-{}", normalize_subject(subject), q),
+            None => normalize_subject(subject),
+        };
+        let title = match qualifier.filter(|q| !q.trim().is_empty()) {
+            Some(q) => format!("{} ({})", title_case(subject), q.trim()),
+            None => title_case(subject),
+        };
+
+        tokio::fs::write(stage_path.join(&visual_file), &compact_visual_bytes)
+            .await
+            .map_err(|e| format!("write staged visual: {e}"))?;
+        tokio::fs::write(stage_path.join(&thumb_file), &thumb_bytes_vec)
+            .await
+            .map_err(|e| format!("write staged thumb: {e}"))?;
+        tokio::fs::write(stage_path.join(&audio_file), &audio.bytes)
+            .await
+            .map_err(|e| format!("write staged audio: {e}"))?;
+
+        let mut manifest = PackManifest {
+            schema_version: 1,
+            id: pack_id.clone(),
+            subject: subject.trim().to_string(),
+            title: title.clone(),
+            qualifier: qualifier
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            generated: visual.generated || audio.generated,
+            pinned,
+            visual_file: visual_file.clone(),
+            thumb_file: Some(thumb_file.clone()),
+            audio_file: audio_file.clone(),
+            visual_format: visual_format.clone(),
+            audio_format: audio_info.format.clone(),
+            visual_sha256: visual_sha256.clone(),
+            thumb_sha256: Some(thumb_sha256),
+            thumb_bytes,
+            audio_sha256: audio_sha256.clone(),
+            width,
+            height,
+            sample_rate: audio_info.sample_rate,
+            channels: audio_info.channels,
+            duration_ms: audio_info.duration_ms,
+            provenance_visual: visual.provenance,
+            provenance_audio: audio.provenance,
+            total_bytes: 0,
+            last_used_unix: now_unix(),
+        };
+        let manifest_bytes =
+            serde_json::to_vec_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
+        manifest.total_bytes = compact_visual_bytes.len() as u64
+            + thumb_bytes
+            + audio.bytes.len() as u64
+            + manifest_bytes.len() as u64;
+        let final_manifest_bytes =
+            serde_json::to_vec_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
+        tokio::fs::write(stage_path.join("manifest.json"), &final_manifest_bytes)
+            .await
+            .map_err(|e| format!("write staged manifest: {e}"))?;
+
+        // Re-verify manifest + checksums from staging disk before atomic swap.
+        verify_staged_pack(stage_path)?;
+
+        if self.is_cancelled(job_id) {
+            return Err("cancelled".into());
+        }
+
+        // 6. Optional archive sync (before moving staging so archive is always complete & verified).
+        let archive_uri = if let Some(ref adir) = self.archive_dir {
+            let arch_dest = adir.join(&pack_id);
+            let arch_tmp = adir.join(format!(".{pack_id}.tmp-{}", uuid::Uuid::new_v4()));
+            copy_dir_files(stage_path, &arch_tmp)?;
+            if arch_dest.exists() {
+                let _ = std::fs::remove_dir_all(&arch_dest);
+            }
+            std::fs::rename(&arch_tmp, &arch_dest)
+                .map_err(|e| format!("atomic archive sync: {e}"))?;
+            Some(format!("file://{}", arch_dest.display()))
+        } else {
+            None
+        };
+
+        // 7. Enforce 112 MiB installed cap (with 32 MiB reserved for pinned Packs) via LRU eviction
+        // of unpinned packs ONLY — preserving SQLite FTS5 rows with `local_path = NULL`!
+        self.evict_for_install(manifest.total_bytes, manifest.pinned, &pack_id)?;
+
+        // 8. Atomic install into `installed/<pack_id>` preserving working packs on error.
+        let dest = self.installed_dir().join(&pack_id);
+        let backup = self.installed_dir().join(format!(".{pack_id}.prev"));
+        if backup.exists() {
+            let _ = tokio::fs::remove_dir_all(&backup).await;
+        }
+        let had_existing = dest.exists();
+        if had_existing {
+            tokio::fs::rename(&dest, &backup)
+                .await
+                .map_err(|e| format!("backup existing pack: {e}"))?;
+        }
+        if let Err(e) = tokio::fs::rename(stage_path, &dest).await {
+            if had_existing {
+                let _ = tokio::fs::rename(&backup, &dest).await;
+            }
+            return Err(format!("atomic install rename failed: {e}"));
+        }
+        if had_existing {
+            let _ = tokio::fs::remove_dir_all(&backup).await;
+        }
+
+        // 9. Update SQLite FTS5 Pack index + live hot Sounds catalog.
+        let (aliases_en, aliases_he, aliases_ru) = multilingual_aliases_for(&manifest.subject);
+        let tags = match &manifest.qualifier {
+            Some(q) => format!("{q} {}", if manifest.generated { "generated" } else { "curated" }),
+            None => if manifest.generated { "generated" } else { "curated" }.to_string(),
+        };
+        self.pack_index.upsert(&PackRecord {
+            canonical_id: manifest.id.clone(),
+            subject: manifest.subject.clone(),
+            title: manifest.title.clone(),
+            aliases_en,
+            aliases_he,
+            aliases_ru,
+            qualifier: manifest.qualifier.clone().unwrap_or_default(),
+            tags,
+            generated: manifest.generated,
+            pinned: manifest.pinned,
+            size_bytes: manifest.total_bytes,
+            last_played_at: manifest.last_used_unix,
+            local_path: Some(dest.display().to_string()),
+            thumb_path: manifest
+                .thumb_file
+                .as_deref()
+                .map(|tf| dest.join(tf).display().to_string()),
+            archive_uri,
+            sha256: bundle_sha256(&manifest.visual_sha256, &manifest.audio_sha256),
+            visual_format: manifest.visual_format.clone(),
+            audio_format: manifest.audio_format.clone(),
+        })?;
+
+        self.catalog.register_pack(SoundPackEntry {
+            id: manifest.id.clone(),
+            subject: manifest.subject.clone(),
+            title: manifest.title.clone(),
+            qualifier: manifest.qualifier.clone(),
+            generated: manifest.generated,
+            pinned: manifest.pinned,
+            visual_path: dest.join(&manifest.visual_file).display().to_string(),
+            takes: vec![format!("{}-take-1", manifest.id)],
+        });
+
+        // 10. Turn-ID & Presentation-ID fencing for Ready prompt.
+        let (orig_turn, orig_pres) = {
+            let jobs = self.jobs.lock().unwrap();
+            let rec = jobs.get(job_id).unwrap();
+            (rec.origin_turn_id, rec.origin_presentation_id)
+        };
+        let decision = if self.sessions.can_surface_async_result(orig_turn, orig_pres) {
+            ReadyPromptDecision::SurfacePrompt
+        } else {
+            ReadyPromptDecision::BackgroundInstalledFenced
+        };
+
+        Ok((manifest, decision))
+    }
+
+    /// Enforce installed cap & pinned reserve by LRU-evicting unpinned local media files only.
+    /// Preserves SQLite `packs` + `packs_fts` metadata rows with `local_path = NULL` (and `archive_uri` intact).
+    fn evict_for_install(
+        &self,
+        incoming_bytes: u64,
+        incoming_pinned: bool,
+        incoming_id: &str,
+    ) -> Result<(), String> {
+        let mut installed = self.load_installed_manifests();
+        installed.retain(|(m, _)| m.id != incoming_id);
+
+        // Reflect live pin toggles from SQLite `pack_index` so pinning protects Packs immediately.
+        for (m, _) in &mut installed {
+            if let Ok(Some(rec)) = self.pack_index.get(&m.id) {
+                m.pinned = rec.pinned;
+            }
+        }
+
+        let pinned_bytes: u64 = installed
+            .iter()
+            .filter(|(m, _)| m.pinned)
+            .map(|(m, _)| m.total_bytes)
+            .sum();
+        let mut unpinned: Vec<(PackManifest, PathBuf)> = installed
+            .into_iter()
+            .filter(|(m, _)| !m.pinned)
+            .collect();
+        let mut unpinned_bytes: u64 = unpinned.iter().map(|(m, _)| m.total_bytes).sum();
+
+        let max_unpinned = self
+            .budget
+            .installed_cap_bytes
+            .saturating_sub(pinned_bytes.max(self.budget.pinned_reserve_bytes));
+
+        if incoming_pinned {
+            if pinned_bytes + incoming_bytes > self.budget.installed_cap_bytes {
+                return Err(format!(
+                    "installed cap exceeded by pinned packs ({} + {} > {})",
+                    pinned_bytes, incoming_bytes, self.budget.installed_cap_bytes
+                ));
+            }
+        } else if incoming_bytes > max_unpinned {
+            return Err(format!(
+                "unpinned pack ({incoming_bytes} B) exceeds unpinned budget ({max_unpinned} B; {} B reserved for pins)",
+                self.budget.pinned_reserve_bytes
+            ));
+        }
+
+        // Oldest last_used_unix first (LRU), enriched by SQLite `last_played_at` if newer.
+        unpinned.sort_by_key(|(m, _)| {
+            let db_ts = self
+                .pack_index
+                .get(&m.id)
+                .ok()
+                .flatten()
+                .map(|r| r.last_played_at)
+                .unwrap_or(0);
+            m.last_used_unix.max(db_ts)
+        });
+
+        let target_total = self.budget.installed_cap_bytes;
+        while (pinned_bytes + unpinned_bytes + incoming_bytes > target_total)
+            || (!incoming_pinned && unpinned_bytes + incoming_bytes > max_unpinned)
+        {
+            if let Some((victim, path)) = unpinned.first().cloned() {
+                let _ = std::fs::remove_dir_all(&path);
+                self.catalog.remove_pack(&victim.id);
+                // Preserve SQLite FTS5 metadata row + archive_uri with local_path = NULL!
+                let _ = self.pack_index.mark_evicted(&victim.id);
+                unpinned_bytes = unpinned_bytes.saturating_sub(victim.total_bytes);
+                unpinned.remove(0);
+            } else {
+                return Err(format!(
+                    "insufficient installed budget: pinned packs ({pinned_bytes} B) cannot be evicted"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_installed_manifests(&self) -> Vec<(PackManifest, PathBuf)> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(self.installed_dir()) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let manifest_path = p.join("manifest.json");
+            if let Ok(raw) = std::fs::read_to_string(&manifest_path)
+                && let Ok(m) = serde_json::from_str::<PackManifest>(&raw)
+            {
+                out.push((m, p));
+            }
+        }
+        out
+    }
+}
+
+/// Validate decoded image dimensions: MUST be landscape >= 1280x800 and 16:10-compatible.
+pub fn validate_visual_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("invalid or undecodable image asset: {e}"))?;
+    let w = img.width();
+    let h = img.height();
+    if w < h {
+        return Err(format!(
+            "visual asset must be landscape, got portrait {w}x{h}"
+        ));
+    }
+    if w < MIN_VISUAL_WIDTH || h < MIN_VISUAL_HEIGHT {
+        return Err(format!(
+            "visual asset {w}x{h} below minimum {MIN_VISUAL_WIDTH}x{MIN_VISUAL_HEIGHT}"
+        ));
+    }
+    let ratio = w as f64 / h as f64;
+    if !(MIN_ASPECT_RATIO..=MAX_ASPECT_RATIO).contains(&ratio) {
+        return Err(format!(
+            "visual asset {w}x{h} aspect ratio {ratio:.2} outside 16:10-compatible range {MIN_ASPECT_RATIO:.2}..={MAX_ASPECT_RATIO:.2}"
+        ));
+    }
+    Ok((w, h))
+}
+
+/// Validate visual dimensions, compact PNGs into JPEG (q82), and generate a 320x200 JPEG thumbnail.
+pub fn validate_and_compact_visual_with_thumb(
+    bytes: &[u8],
+) -> Result<(u32, u32, Vec<u8>, String, String, Vec<u8>), String> {
+    let format = image::guess_format(bytes)
+        .map_err(|e| format!("unknown image format: {e}"))?;
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("invalid or undecodable image asset: {e}"))?;
+    let w = img.width();
+    let h = img.height();
+    if w < h {
+        return Err(format!(
+            "visual asset must be landscape, got portrait {w}x{h}"
+        ));
+    }
+    if w < MIN_VISUAL_WIDTH || h < MIN_VISUAL_HEIGHT {
+        return Err(format!(
+            "visual asset {w}x{h} below minimum {MIN_VISUAL_WIDTH}x{MIN_VISUAL_HEIGHT}"
+        ));
+    }
+    let ratio = w as f64 / h as f64;
+    if !(MIN_ASPECT_RATIO..=MAX_ASPECT_RATIO).contains(&ratio) {
+        return Err(format!(
+            "visual asset {w}x{h} aspect ratio {ratio:.2} outside 16:10-compatible range {MIN_ASPECT_RATIO:.2}..={MAX_ASPECT_RATIO:.2}"
+        ));
+    }
+
+    // Generate compact 320x200 JPEG thumbnail (~10-25 KB) using Triangle resampling.
+    let thumb_rgb = img
+        .resize_to_fill(THUMB_WIDTH, THUMB_HEIGHT, FilterType::Triangle)
+        .to_rgb8();
+    let mut thumb_out = Vec::new();
+    let mut thumb_enc = JpegEncoder::new_with_quality(&mut thumb_out, 80);
+    thumb_enc
+        .encode(
+            thumb_rgb.as_raw(),
+            thumb_rgb.width(),
+            thumb_rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| format!("thumbnail jpeg encode: {e}"))?;
+
+    match format {
+        ImageFormat::WebP => Ok((w, h, bytes.to_vec(), "webp".into(), "webp".into(), thumb_out)),
+        ImageFormat::Jpeg => Ok((w, h, bytes.to_vec(), "jpg".into(), "jpeg".into(), thumb_out)),
+        _ => {
+            let rgb = img.to_rgb8();
+            let mut out = Vec::new();
+            let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
+            enc.encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| format!("compact jpeg encode: {e}"))?;
+            Ok((w, h, out, "jpg".into(), "jpeg".into(), thumb_out))
+        }
+    }
+}
+
+/// Validate visual dimensions and compact PNGs into JPEG (q82) while keeping WebP/JPEG compact.
+pub fn validate_and_compact_visual(
+    bytes: &[u8],
+) -> Result<(u32, u32, Vec<u8>, String, String), String> {
+    let (w, h, compact, ext, fmt, _) = validate_and_compact_visual_with_thumb(bytes)?;
+    Ok((w, h, compact, ext, fmt))
+}
+
+/// Validate audio bytes supporting both compact `OggS` (Opus/Ogg) and `RIFF`/`WAVE` PCM16.
+pub fn validate_audio_bytes(bytes: &[u8]) -> Result<AudioInfo, String> {
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return validate_ogg_opus_bytes(bytes);
+    }
+    let wav = validate_wav_bytes(bytes)?;
+    Ok(AudioInfo {
+        format: "wav".into(),
+        extension: "wav".into(),
+        sample_rate: wav.sample_rate,
+        channels: wav.channels,
+        duration_ms: wav.duration_ms,
+    })
+}
+
+/// Validate compact Ogg/Opus container (`OggS` page capture pattern + `OpusHead` or audio payload).
+pub fn validate_ogg_opus_bytes(bytes: &[u8]) -> Result<AudioInfo, String> {
+    if bytes.len() < 32 || &bytes[0..4] != b"OggS" {
+        return Err("invalid OggS header".into());
+    }
+    if bytes[4] != 0 {
+        return Err(format!("unsupported Ogg version {}", bytes[4]));
+    }
+    let page_segments = bytes[26] as usize;
+    let payload_start = 27 + page_segments;
+    if page_segments == 0 || payload_start >= bytes.len() {
+        return Err("truncated Ogg page segment table".into());
+    }
+    let payload = &bytes[payload_start..];
+    if payload.len() >= 19 && &payload[0..8] == b"OpusHead" {
+        let channels = payload[9].max(1) as u16;
+        let sample_rate = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+        let rate = if sample_rate >= 8000 { sample_rate } else { 48_000 };
+        // Conservative duration estimate from compressed byte size when granule isn't decoded.
+        let est_ms = ((bytes.len() as u64 * 8) / 24).max(100);
+        return Ok(AudioInfo {
+            format: "opus".into(),
+            extension: "ogg".into(),
+            sample_rate: rate,
+            channels,
+            duration_ms: est_ms,
+        });
+    }
+    Ok(AudioInfo {
+        format: "ogg".into(),
+        extension: "ogg".into(),
+        sample_rate: 48_000,
+        channels: 1,
+        duration_ms: ((bytes.len() as u64 * 8) / 24).max(100),
+    })
+}
+
+/// Validate RIFF/WAVE PCM header and non-empty frames.
+pub fn validate_wav_bytes(bytes: &[u8]) -> Result<WavInfo, String> {
+    if bytes.len() < 44 {
+        return Err("WAV payload too short (<44 bytes)".into());
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("invalid WAV magic (expected RIFF/WAVE)".into());
+    }
+    let mut offset = 12usize;
+    let mut sample_rate = 0u32;
+    let mut channels = 0u16;
+    let mut bits_per_sample = 0u16;
+    let mut audio_format = 0u16;
+    let mut data_bytes = 0usize;
+    let mut found_fmt = false;
+    let mut found_data = false;
+
+    while offset + 8 <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_size =
+            u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        offset += 8;
+        if offset + chunk_size > bytes.len() {
+            return Err("truncated WAV chunk".into());
+        }
+        if chunk_id == b"fmt " {
+            if chunk_size < 16 {
+                return Err("invalid WAV fmt chunk".into());
+            }
+            audio_format = u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+            channels = u16::from_le_bytes(bytes[offset + 2..offset + 4].try_into().unwrap());
+            sample_rate = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+            bits_per_sample =
+                u16::from_le_bytes(bytes[offset + 14..offset + 16].try_into().unwrap());
+            found_fmt = true;
+        } else if chunk_id == b"data" {
+            data_bytes = chunk_size;
+            found_data = true;
+        }
+        offset += chunk_size + (chunk_size % 2);
+    }
+
+    if !found_fmt || !found_data {
+        return Err("WAV missing fmt or data chunk".into());
+    }
+    if audio_format != 1 {
+        return Err(format!(
+            "WAV must be linear PCM (format=1), got {audio_format}"
+        ));
+    }
+    if channels == 0 || sample_rate < 8000 || bits_per_sample != 16 {
+        return Err(format!(
+            "unsupported WAV PCM format: rate={sample_rate}, ch={channels}, bits={bits_per_sample}"
+        ));
+    }
+    if data_bytes == 0 || data_bytes % (channels as usize * 2) != 0 {
+        return Err("WAV contains no valid PCM16 frames".into());
+    }
+    let bytes_per_sec = sample_rate as u64 * channels as u64 * 2;
+    let duration_ms = (data_bytes as u64 * 1000) / bytes_per_sec.max(1);
+    if duration_ms == 0 {
+        return Err("WAV duration must be > 0 ms".into());
+    }
+    Ok(WavInfo {
+        sample_rate,
+        channels,
+        bits_per_sample,
+        data_bytes,
+        duration_ms,
+    })
+}
+
+/// Verify staged Pack manifest, file presence, and SHA-256 checksums on disk.
+pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
+    let raw = std::fs::read_to_string(stage_dir.join("manifest.json"))
+        .map_err(|e| format!("read staged manifest: {e}"))?;
+    let manifest: PackManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("parse staged manifest: {e}"))?;
+    if manifest.schema_version != 1 || manifest.id.is_empty() || manifest.subject.is_empty() {
+        return Err("invalid pack manifest schema".into());
+    }
+    let visual_bytes = std::fs::read(stage_dir.join(&manifest.visual_file))
+        .map_err(|e| format!("read staged visual: {e}"))?;
+    let audio_bytes = std::fs::read(stage_dir.join(&manifest.audio_file))
+        .map_err(|e| format!("read staged audio: {e}"))?;
+    if sha256_hex(&visual_bytes) != manifest.visual_sha256 {
+        return Err("visual SHA-256 checksum mismatch".into());
+    }
+    if sha256_hex(&audio_bytes) != manifest.audio_sha256 {
+        return Err("audio SHA-256 checksum mismatch".into());
+    }
+    if let Some(ref tf) = manifest.thumb_file {
+        let tb = std::fs::read(stage_dir.join(tf))
+            .map_err(|e| format!("read staged thumb: {e}"))?;
+        if let Some(ref expected_sha) = manifest.thumb_sha256
+            && sha256_hex(&tb) != *expected_sha
+        {
+            return Err("thumbnail SHA-256 checksum mismatch".into());
+        }
+        let timg = image::load_from_memory(&tb)
+            .map_err(|e| format!("invalid staged thumbnail: {e}"))?;
+        if timg.width() != THUMB_WIDTH || timg.height() != THUMB_HEIGHT {
+            return Err(format!(
+                "thumbnail dimensions {}x{} do not match {THUMB_WIDTH}x{THUMB_HEIGHT}",
+                timg.width(),
+                timg.height()
+            ));
+        }
+    }
+    let (w, h) = validate_visual_bytes(&visual_bytes)?;
+    if w != manifest.width || h != manifest.height {
+        return Err("manifest dimensions do not match decoded visual".into());
+    }
+    let _ = validate_audio_bytes(&audio_bytes)?;
+    Ok(manifest)
+}
+
+/// Encode a solid RGB PNG of arbitrary dimensions.
+pub fn encode_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Result<Vec<u8>, String> {
+    let img = RgbImage::from_pixel(width, height, Rgb(rgb));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png)
+        .map_err(|e| format!("encode png: {e}"))?;
+    Ok(buf.into_inner())
+}
+
+/// Encode a compact JPEG of arbitrary dimensions at `quality` (1..=100).
+pub fn encode_solid_jpeg(
+    width: u32,
+    height: u32,
+    rgb: [u8; 3],
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    let img = RgbImage::from_pixel(width, height, Rgb(rgb));
+    let mut out = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
+    enc.encode(
+        img.as_raw(),
+        width,
+        height,
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| format!("encode jpeg: {e}"))?;
+    Ok(out)
+}
+
+/// Construct a minimal valid Ogg/Opus (`OggS` + `OpusHead`) fixture for compact audio tests.
+pub fn encode_minimal_ogg_opus_fixture(sample_rate: u32, channels: u8, payload_len: usize) -> Vec<u8> {
+    let mut opus_head = Vec::with_capacity(19);
+    opus_head.extend_from_slice(b"OpusHead");
+    opus_head.push(1); // version
+    opus_head.push(channels.max(1));
+    opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+    opus_head.extend_from_slice(&sample_rate.to_le_bytes());
+    opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+    opus_head.push(0); // mapping family
+
+    let extra_len = payload_len.max(64).min(200);
+    let mut out = Vec::with_capacity(28 + opus_head.len() + extra_len);
+    out.extend_from_slice(b"OggS");
+    out.push(0); // version
+    out.push(2); // BOS
+    out.extend_from_slice(&0u64.to_le_bytes()); // granule
+    out.extend_from_slice(&1u32.to_le_bytes()); // serial
+    out.extend_from_slice(&0u32.to_le_bytes()); // seq
+    out.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+    out.push(2); // 2 segments
+    out.push(opus_head.len() as u8);
+    out.push(extra_len as u8);
+    out.extend_from_slice(&opus_head);
+    out.resize(out.len() + extra_len, 0x55);
+    out
+}
+
+/// Encode signed 16-bit PCM samples as a standard RIFF/WAVE file.
+pub fn encode_pcm16_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let byte_rate = sample_rate * channels as u32 * 2;
+    let block_align = channels * 2;
+    let riff_size = 36 + data_bytes;
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn bundle_sha256(visual_sha: &str, audio_sha: &str) -> String {
+    sha256_hex(format!("{visual_sha}:{audio_sha}").as_bytes())
+}
+
+fn copy_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| format!("read dir {}: {e}", src.display()))?
+        .flatten()
+    {
+        let p = entry.path();
+        if p.is_file() {
+            std::fs::copy(&p, dst.join(entry.file_name()))
+                .map_err(|e| format!("copy {}: {e}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_size_bytes(&p);
+            } else if let Ok(meta) = p.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn title_case(s: &str) -> String {
+    let trimmed = s.trim();
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    struct SlowVisualProvider(Duration);
+    #[async_trait]
+    impl VisualProvider for SlowVisualProvider {
+        async fn fetch_visual(
+            &self,
+            _subject: &str,
+            _qualifier: Option<&str>,
+        ) -> Result<VisualAsset, String> {
+            tokio::time::sleep(self.0).await;
+            Ok(VisualAsset {
+                bytes: encode_solid_png(1280, 800, [20, 20, 30])?,
+                extension: "png".into(),
+                generated: true,
+                provenance: "slow-fixture".into(),
+            })
+        }
+    }
+
+    struct OggAudioProvider;
+    #[async_trait]
+    impl AudioProvider for OggAudioProvider {
+        async fn fetch_audio(
+            &self,
+            _subject: &str,
+            _qualifier: Option<&str>,
+        ) -> Result<AudioAsset, String> {
+            Ok(AudioAsset {
+                bytes: encode_minimal_ogg_opus_fixture(48_000, 1, 128),
+                generated: true,
+                provenance: "fixture-ogg-opus".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_portrait_and_small_assets_like_254x660_and_compacts_valid_png_to_jpeg() {
+        let portrait = encode_solid_png(254, 660, [50, 50, 50]).unwrap();
+        let err = validate_visual_bytes(&portrait).unwrap_err();
+        assert!(err.contains("landscape"), "expected landscape error, got: {err}");
+
+        let square = encode_solid_png(1280, 1280, [50, 50, 50]).unwrap();
+        let err = validate_visual_bytes(&square).unwrap_err();
+        assert!(err.contains("aspect ratio"), "expected aspect error, got: {err}");
+
+        let tiny = encode_solid_png(640, 400, [50, 50, 50]).unwrap();
+        let err = validate_visual_bytes(&tiny).unwrap_err();
+        assert!(err.contains("below minimum"), "expected min-size error, got: {err}");
+
+        let ok_png = encode_solid_png(1280, 800, [10, 12, 16]).unwrap();
+        let (w, h, compact, ext, fmt) = validate_and_compact_visual(&ok_png).unwrap();
+        assert_eq!((w, h), (1280, 800));
+        assert_eq!(ext, "jpg");
+        assert_eq!(fmt, "jpeg");
+        assert!(!compact.is_empty());
+
+        let ogg = encode_minimal_ogg_opus_fixture(48_000, 1, 128);
+        let ainfo = validate_audio_bytes(&ogg).unwrap();
+        assert_eq!(ainfo.format, "opus");
+        assert_eq!(ainfo.extension, "ogg");
+    }
+
+    #[tokio::test]
+    async fn deduplicates_pending_jobs_and_fences_ready_prompt() {
+        let dir = tempdir().unwrap();
+        let catalog = Arc::new(SoundsCatalog::with_default_packs());
+        let pack_index = Arc::new(PackIndex::open_in_memory().unwrap());
+        let sessions = Arc::new(SessionManager::default());
+        let _t1 = sessions.begin_turn();
+        let _p1 = sessions.begin_presentation();
+
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                dir.path(),
+                None,
+                PackBudget::default(),
+                Arc::new(SlowVisualProvider(Duration::from_millis(80))),
+                Arc::new(OggAudioProvider),
+                catalog.clone(),
+                pack_index.clone(),
+                sessions.clone(),
+            )
+            .unwrap(),
+        );
+
+        let (j1, coalesced1) = pipeline
+            .enqueue_create("duck", Some("in a cave"), false)
+            .unwrap();
+        let (j2, coalesced2) = pipeline
+            .enqueue_create("Duck", Some("in a cave"), false)
+            .unwrap();
+        assert!(!coalesced1);
+        assert!(coalesced2);
+        assert_eq!(j1.job_id, j2.job_id);
+
+        // Advance turn while job is in flight -> ready prompt MUST be fenced!
+        let _t2 = sessions.begin_turn();
+        let mut done = pipeline.job_status(&j1.job_id).unwrap();
+        for _ in 0..300 {
+            done = pipeline.job_status(&j1.job_id).unwrap();
+            if !matches!(done.state, CreateJobState::Pending) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            matches!(done.state, CreateJobState::Installed),
+            "state={:?} err={:?}",
+            done.state,
+            done.error
+        );
+        assert_eq!(
+            done.ready_decision,
+            Some(ReadyPromptDecision::BackgroundInstalledFenced)
+        );
+        assert!(catalog.find_pack("duck", Some("in a cave")).is_some());
+        // Verify SQLite FTS5 indexed the newly created pack with compact formats.
+        let hit = pack_index
+            .search("in a cave", 5)
+            .unwrap()
+            .matches
+            .into_iter()
+            .find(|m| m.canonical_id == "duck-in-a-cave")
+            .unwrap();
+        assert_eq!(hit.visual_format, "jpeg");
+        assert_eq!(hit.audio_format, "opus");
+    }
+
+    #[tokio::test]
+    async fn lru_eviction_preserves_fts5_metadata_and_archive_rehydrates_cleanly() {
+        let dir = tempdir().unwrap();
+        let archive_dir = dir.path().join("archive");
+        // Create an orphan staging directory to verify crash-recovery cleanup.
+        std::fs::create_dir_all(dir.path().join("staging/orphan-crash")).unwrap();
+        std::fs::write(dir.path().join("staging/orphan-crash/part"), b"junk").unwrap();
+
+        let catalog = Arc::new(SoundsCatalog::with_default_packs());
+        let pack_index = Arc::new(PackIndex::open(&dir.path().join("packs.db")).unwrap());
+        let sessions = Arc::new(SessionManager::default());
+        let _ = sessions.begin_turn();
+
+        // Compact 1280x800 q82 JPEG (~28.5 KiB) + Ogg/Opus (~175 B) + manifest (~650 B) ≈ ~29.5 KiB per pack.
+        // Budget: 100 KiB installed, 35 KiB pinned reserve -> allows 1 pinned + 2 unpinned before LRU eviction!
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                dir.path(),
+                Some(archive_dir.clone()),
+                PackBudget {
+                    staging_cap_bytes: STAGING_CAP_BYTES,
+                    installed_cap_bytes: 115_000,
+                    pinned_reserve_bytes: 38_000,
+                },
+                Arc::new(FixtureVisualProvider::default()),
+                Arc::new(OggAudioProvider),
+                catalog.clone(),
+                pack_index.clone(),
+                sessions,
+            )
+            .unwrap(),
+        );
+        // Orphan staging dir must have been cleaned on startup.
+        assert!(!dir.path().join("staging/orphan-crash").exists());
+
+        // Install 1 pinned pack + 3 unpinned packs, forcing LRU eviction of `frog`.
+        let p_pin = pipeline.create_and_wait("owl", None, true).await.unwrap();
+        assert!(matches!(p_pin.state, CreateJobState::Installed), "{p_pin:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let p_u1 = pipeline.create_and_wait("frog", None, false).await.unwrap();
+        assert!(matches!(p_u1.state, CreateJobState::Installed), "{p_u1:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let p_u2 = pipeline.create_and_wait("whale", None, false).await.unwrap();
+        assert!(matches!(p_u2.state, CreateJobState::Installed), "{p_u2:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let p_u3 = pipeline.create_and_wait("wolf", None, false).await.unwrap();
+        assert!(matches!(p_u3.state, CreateJobState::Installed), "{p_u3:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let p_u4 = pipeline.create_and_wait("alien", Some("underwater"), false).await.unwrap();
+        assert!(matches!(p_u4.state, CreateJobState::Installed), "{p_u4:?}");
+
+        let installed_ids: Vec<String> = pipeline
+            .load_installed_manifests()
+            .into_iter()
+            .map(|(m, _)| m.id)
+            .collect();
+        assert!(
+            installed_ids.contains(&"owl".to_string()),
+            "pinned pack must never be evicted; installed={installed_ids:?}"
+        );
+        assert!(
+            !installed_ids.contains(&"frog".to_string()),
+            "oldest unpinned pack should be LRU-evicted; installed={installed_ids:?}"
+        );
+
+        // CRITICAL: SQLite FTS5 metadata row for evicted `frog` is STILL preserved with local_path = NULL!
+        let frog_row = pack_index.get("frog").unwrap().unwrap();
+        assert!(frog_row.local_path.is_none(), "evicted pack must have local_path = NULL");
+        assert!(frog_row.archive_uri.is_some(), "archive_uri must stay intact");
+
+        let fts_res = pack_index.search("צפרדע", 5).unwrap(); // Hebrew for frog!
+        let frog_hit = fts_res
+            .matches
+            .iter()
+            .find(|m| m.canonical_id == "frog")
+            .expect("FTS5 must still find evicted pack via Hebrew alias");
+        assert!(!frog_hit.local_cached);
+        assert!(frog_hit.archived);
+
+        // Re-hydrate `frog` atomically from archive without regenerating!
+        let rehydrated = pipeline.rehydrate_from_archive("frog").await.unwrap();
+        assert_eq!(rehydrated.id, "frog");
+        let frog_after = pack_index.get("frog").unwrap().unwrap();
+        assert!(frog_after.local_path.is_some(), "local_path restored after rehydration");
+        assert!(catalog.get_pack("frog").is_some());
+    }
+}

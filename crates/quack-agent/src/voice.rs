@@ -1,0 +1,1229 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Voice transport abstraction (`VoiceSession`), `adk-realtime 2.3.0` Gemini Live backend,
+//! raw `tokio-tungstenite` Gemini Live fallback, and silent file-backed live spike runner.
+//!
+//! **100% SILENT BY DESIGN:** This module NEVER opens ALSA/PulseAudio or plays audio on any
+//! physical speaker. All PCM16 audio is read from / written to WAV files on disk and inspected
+//! programmatically (sample count, duration, RMS energy).
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use adk_realtime::audio::{AudioChunk, AudioFormat};
+use adk_realtime::config::{RealtimeConfig, ToolDefinition};
+use adk_realtime::events::{ServerEvent, ToolResponse};
+use adk_realtime::gemini::{GeminiLiveBackend, GeminiRealtimeModel};
+use adk_realtime::{BoxedSession, RealtimeModel};
+use async_trait::async_trait;
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+use crate::policy::CallerPrincipal;
+use crate::sounds_pipeline::encode_pcm16_wav;
+use crate::state::MockHomeAdapter;
+use crate::tools::{QuackRuntime, QuackRuntimeConfig};
+
+/// Default Gemini Live model tested in the spike.
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-2.5-flash-native-audio-latest";
+
+/// Clean internal event enum emitted by any `VoiceSession` implementation.
+#[derive(Debug, Clone)]
+pub enum VoiceEvent {
+    SessionReady,
+    AudioPcm24k(Vec<u8>),
+    TextDelta(String),
+    OutputTranscript(String),
+    InputTranscript(String),
+    ToolCall {
+        call_id: String,
+        name: String,
+        arguments: Value,
+    },
+    Interrupted,
+    TurnComplete,
+    ResumeToken(String),
+    Error(String),
+}
+
+/// Configuration for connecting a `VoiceSession`.
+#[derive(Debug, Clone)]
+pub struct VoiceSessionConfig {
+    pub model: String,
+    pub system_instruction: String,
+    pub voice: String,
+    pub tools: Vec<ToolDefinition>,
+    pub manual_vad: bool,
+}
+
+/// Provider-agnostic bidirectional voice session trait.
+///
+/// Implemented by BOTH `AdkRealtimeVoiceSession` (`adk-realtime 2.3.0`) and
+/// `TungsteniteGeminiLiveSession` (direct WebSocket fallback).
+#[async_trait]
+pub trait VoiceSession: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String>;
+    async fn commit_audio(&self) -> Result<(), String>;
+    async fn send_text(&self, text: &str) -> Result<(), String>;
+    async fn send_tool_response(&self, call_id: &str, name: &str, response: Value)
+    -> Result<(), String>;
+    async fn interrupt(&self) -> Result<(), String>;
+    async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String>;
+    async fn close(&self) -> Result<(), String>;
+}
+
+// ---------------------------------------------------------------------------
+// Backend 1: `adk-realtime 2.3.0` (`GeminiRealtimeModel` / `RealtimeSession`)
+// ---------------------------------------------------------------------------
+
+pub struct AdkRealtimeVoiceSession {
+    session: BoxedSession,
+}
+
+fn ensure_rustls_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+impl AdkRealtimeVoiceSession {
+    pub async fn connect(api_key: &str, cfg: VoiceSessionConfig) -> Result<Self, String> {
+        ensure_rustls_crypto_provider();
+        let backend = GeminiLiveBackend::studio(api_key);
+        let model = GeminiRealtimeModel::new(backend, &cfg.model);
+        let mut rt_cfg = RealtimeConfig::default()
+            .with_instruction(cfg.system_instruction)
+            .with_voice(cfg.voice)
+            .with_modalities(vec!["AUDIO".to_string()])
+            .with_tools(cfg.tools)
+            .with_transcription();
+        if cfg.manual_vad {
+            rt_cfg = rt_cfg.without_vad();
+        }
+        let session = model
+            .connect(rt_cfg)
+            .await
+            .map_err(|e| format!("adk-realtime connect error: {e}"))?;
+        Ok(Self { session })
+    }
+}
+
+#[async_trait]
+impl VoiceSession for AdkRealtimeVoiceSession {
+    fn backend_name(&self) -> &'static str {
+        "adk-realtime-2.3.0"
+    }
+
+    async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+        let chunk = AudioChunk::new(pcm_bytes.to_vec(), AudioFormat::pcm16_16khz());
+        self.session
+            .send_audio(&chunk)
+            .await
+            .map_err(|e| format!("adk-realtime send_audio: {e}"))
+    }
+
+    async fn commit_audio(&self) -> Result<(), String> {
+        self.session
+            .commit_audio()
+            .await
+            .map_err(|e| format!("adk-realtime commit_audio: {e}"))
+    }
+
+    async fn send_text(&self, text: &str) -> Result<(), String> {
+        self.session
+            .send_text(text)
+            .await
+            .map_err(|e| format!("adk-realtime send_text: {e}"))
+    }
+
+    async fn send_tool_response(
+        &self,
+        call_id: &str,
+        _name: &str,
+        response: Value,
+    ) -> Result<(), String> {
+        let resp = ToolResponse {
+            call_id: call_id.to_string(),
+            output: response,
+        };
+        self.session
+            .send_tool_response(resp)
+            .await
+            .map_err(|e| format!("adk-realtime send_tool_response: {e}"))
+    }
+
+    async fn interrupt(&self) -> Result<(), String> {
+        self.session
+            .interrupt()
+            .await
+            .map_err(|e| format!("adk-realtime interrupt: {e}"))
+    }
+
+    async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+        loop {
+            let next = tokio::time::timeout(timeout, self.session.next_event())
+                .await
+                .map_err(|_| "adk-realtime next_event timed out".to_string())?;
+            let Some(evt_res) = next else {
+                let reason = self
+                    .session
+                    .disconnect_reason()
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "eof".into());
+                return Err(format!("adk-realtime stream closed ({reason})"));
+            };
+            let evt = evt_res.map_err(|e| format!("adk-realtime event error: {e}"))?;
+            match evt {
+                ServerEvent::SessionCreated { .. } => return Ok(Some(VoiceEvent::SessionReady)),
+                ServerEvent::AudioDelta { delta, .. } => {
+                    return Ok(Some(VoiceEvent::AudioPcm24k(delta)));
+                }
+                ServerEvent::TextDelta { delta, .. } => {
+                    return Ok(Some(VoiceEvent::TextDelta(delta)));
+                }
+                ServerEvent::TranscriptDelta { delta, .. } => {
+                    return Ok(Some(VoiceEvent::OutputTranscript(delta)));
+                }
+                ServerEvent::InputTranscriptDelta { delta, .. } => {
+                    return Ok(Some(VoiceEvent::InputTranscript(delta)));
+                }
+                ServerEvent::FunctionCallDone {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    let parsed = serde_json::from_str(&arguments).unwrap_or_else(|_| json!({}));
+                    return Ok(Some(VoiceEvent::ToolCall {
+                        call_id,
+                        name,
+                        arguments: parsed,
+                    }));
+                }
+                ServerEvent::ResponseDone { response, .. } => {
+                    if response
+                        .get("serverContent")
+                        .and_then(|sc| sc.get("interrupted"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        return Ok(Some(VoiceEvent::Interrupted));
+                    }
+                    return Ok(Some(VoiceEvent::TurnComplete));
+                }
+                ServerEvent::SessionUpdated { session, .. } => {
+                    if let Some(tok) = session.get("resumeToken").and_then(Value::as_str) {
+                        return Ok(Some(VoiceEvent::ResumeToken(tok.to_string())));
+                    }
+                }
+                ServerEvent::Error { error, .. } => {
+                    return Ok(Some(VoiceEvent::Error(error.message)));
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    async fn close(&self) -> Result<(), String> {
+        self.session
+            .close()
+            .await
+            .map_err(|e| format!("adk-realtime close: {e}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backend 2: Raw `tokio-tungstenite` Gemini Live fallback
+// ---------------------------------------------------------------------------
+// Fixes two known `adk-realtime 2.3.0` Gemini wire gaps if encountered:
+// 1. Includes `name` inside `toolResponse.functionResponses[]` alongside `id` & `response`.
+// 2. Explicitly parses `serverContent.interrupted == true` into `VoiceEvent::Interrupted`.
+// 3. Uses `v1beta` BidiGenerateContent endpoint with clean JSON wire serialization.
+
+type RawWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+pub struct TungsteniteGeminiLiveSession {
+    sink: Mutex<futures_util::stream::SplitSink<RawWs, Message>>,
+    source: Mutex<futures_util::stream::SplitStream<RawWs>>,
+    queue: Mutex<VecDeque<VoiceEvent>>,
+    manual_vad: bool,
+    connected: AtomicBool,
+}
+
+impl TungsteniteGeminiLiveSession {
+    pub async fn connect(api_key: &str, cfg: VoiceSessionConfig) -> Result<Self, String> {
+        ensure_rustls_crypto_provider();
+        let url = format!(
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
+        );
+        let (ws, _) = connect_async(url)
+            .await
+            .map_err(|e| format!("tungstenite connect error: {e}"))?;
+        let (mut sink, source) = ws.split();
+
+        let func_decls: Vec<Value> = cfg
+            .tools
+            .iter()
+            .map(|t| {
+                let mut d = json!({ "name": t.name });
+                if let Some(ref desc) = t.description {
+                    d["description"] = json!(desc);
+                }
+                if let Some(ref params) = t.parameters {
+                    d["parameters"] = params.clone();
+                }
+                d
+            })
+            .collect();
+
+        let mut setup = json!({
+            "model": cfg.model,
+            "systemInstruction": {
+                "parts": [{ "text": cfg.system_instruction }]
+            },
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": { "voiceName": cfg.voice }
+                    }
+                }
+            },
+            "tools": [{ "functionDeclarations": func_decls }],
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {}
+        });
+        if cfg.manual_vad {
+            setup["realtimeInputConfig"] = json!({
+                "automaticActivityDetection": { "disabled": true }
+            });
+        }
+
+        let setup_msg = json!({ "setup": setup }).to_string();
+        sink.send(Message::Text(setup_msg.into()))
+            .await
+            .map_err(|e| format!("tungstenite send setup: {e}"))?;
+
+        Ok(Self {
+            sink: Mutex::new(sink),
+            source: Mutex::new(source),
+            queue: Mutex::new(VecDeque::new()),
+            manual_vad: cfg.manual_vad,
+            connected: AtomicBool::new(true),
+        })
+    }
+
+    async fn send_json(&self, val: &Value) -> Result<(), String> {
+        let mut sink = self.sink.lock().await;
+        sink.send(Message::Text(val.to_string().into()))
+            .await
+            .map_err(|e| format!("tungstenite send: {e}"))
+    }
+
+    fn parse_frame(&self, text: &str) -> Result<Vec<VoiceEvent>, String> {
+        let v: Value =
+            serde_json::from_str(text).map_err(|e| format!("gemini json parse: {e}"))?;
+        let mut events = Vec::new();
+        if v.get("setupComplete").is_some() {
+            events.push(VoiceEvent::SessionReady);
+        }
+        if let Some(sc) = v.get("serverContent") {
+            if let Some(parts) = sc
+                .get("modelTurn")
+                .and_then(|m| m.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    if let Some(b64) = part
+                        .get("inlineData")
+                        .and_then(|d| d.get("data"))
+                        .and_then(Value::as_str)
+                        && let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64)
+                    {
+                        events.push(VoiceEvent::AudioPcm24k(pcm));
+                    }
+                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                        events.push(VoiceEvent::TextDelta(t.to_string()));
+                    }
+                }
+            }
+            if let Some(t) = sc
+                .get("outputTranscription")
+                .and_then(|o| o.get("text"))
+                .and_then(Value::as_str)
+                && !t.is_empty()
+            {
+                events.push(VoiceEvent::OutputTranscript(t.to_string()));
+            }
+            if let Some(t) = sc
+                .get("inputTranscription")
+                .and_then(|o| o.get("text"))
+                .and_then(Value::as_str)
+                && !t.is_empty()
+            {
+                events.push(VoiceEvent::InputTranscript(t.to_string()));
+            }
+            if sc
+                .get("interrupted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                events.push(VoiceEvent::Interrupted);
+            }
+            if sc
+                .get("turnComplete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                events.push(VoiceEvent::TurnComplete);
+            }
+        }
+        if let Some(calls) = v
+            .get("toolCall")
+            .and_then(|tc| tc.get("functionCalls"))
+            .and_then(Value::as_array)
+        {
+            for call in calls {
+                events.push(VoiceEvent::ToolCall {
+                    call_id: call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    name: call
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
+                });
+            }
+        }
+        if let Some(tok) = v
+            .get("sessionResumptionUpdate")
+            .and_then(|u| u.get("newHandle").or_else(|| u.get("resumptionToken")))
+            .and_then(Value::as_str)
+        {
+            events.push(VoiceEvent::ResumeToken(tok.to_string()));
+        }
+        Ok(events)
+    }
+}
+
+#[async_trait]
+impl VoiceSession for TungsteniteGeminiLiveSession {
+    fn backend_name(&self) -> &'static str {
+        "tungstenite-gemini-live-fallback"
+    }
+
+    async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pcm_bytes);
+        self.send_json(&json!({
+            "realtimeInput": {
+                "audio": {
+                    "mimeType": "audio/pcm;rate=16000",
+                    "data": b64
+                }
+            }
+        }))
+        .await
+    }
+
+    async fn commit_audio(&self) -> Result<(), String> {
+        if self.manual_vad {
+            self.send_json(&json!({ "realtimeInput": { "activityEnd": {} } }))
+                .await
+        } else {
+            self.send_json(&json!({ "realtimeInput": { "audioStreamEnd": true } }))
+                .await
+        }
+    }
+
+    async fn send_text(&self, text: &str) -> Result<(), String> {
+        self.send_json(&json!({
+            "clientContent": {
+                "turns": [{
+                    "role": "user",
+                    "parts": [{ "text": text }]
+                }],
+                "turnComplete": true
+            }
+        }))
+        .await
+    }
+
+    async fn send_tool_response(
+        &self,
+        call_id: &str,
+        name: &str,
+        response: Value,
+    ) -> Result<(), String> {
+        let payload = if response.is_object() {
+            response
+        } else {
+            json!({ "result": response })
+        };
+        self.send_json(&json!({
+            "toolResponse": {
+                "functionResponses": [{
+                    "id": call_id,
+                    "name": name,
+                    "response": payload
+                }]
+            }
+        }))
+        .await
+    }
+
+    async fn interrupt(&self) -> Result<(), String> {
+        if self.manual_vad {
+            self.send_json(&json!({ "realtimeInput": { "activityStart": {} } }))
+                .await
+        } else {
+            // Send a brief user audio burst or clientContent turn to interrupt server-VAD output.
+            Ok(())
+        }
+    }
+
+    async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+        loop {
+            if let Some(evt) = self.queue.lock().await.pop_front() {
+                return Ok(Some(evt));
+            }
+            let mut src = self.source.lock().await;
+            let frame = tokio::time::timeout(timeout, src.next())
+                .await
+                .map_err(|_| "tungstenite next_event timed out".to_string())?;
+            match frame {
+                Some(Ok(Message::Text(t))) => {
+                    let parsed = self.parse_frame(&t)?;
+                    let mut q = self.queue.lock().await;
+                    for e in parsed {
+                        q.push_back(e);
+                    }
+                }
+                Some(Ok(Message::Binary(b))) => {
+                    let t = String::from_utf8(b.to_vec())
+                        .map_err(|e| format!("invalid utf8 binary ws frame: {e}"))?;
+                    let parsed = self.parse_frame(&t)?;
+                    let mut q = self.queue.lock().await;
+                    for e in parsed {
+                        q.push_back(e);
+                    }
+                }
+                Some(Ok(Message::Close(cf))) => {
+                    self.connected.store(false, Ordering::SeqCst);
+                    let detail = cf
+                        .map(|c| format!("{}:{}", u16::from(c.code), c.reason))
+                        .unwrap_or_else(|| "close".into());
+                    return Err(format!("tungstenite server closed ws ({detail})"));
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => {
+                    self.connected.store(false, Ordering::SeqCst);
+                    return Err(format!("tungstenite recv error: {e}"));
+                }
+                None => {
+                    self.connected.store(false, Ordering::SeqCst);
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    async fn close(&self) -> Result<(), String> {
+        self.connected.store(false, Ordering::SeqCst);
+        let mut sink = self.sink.lock().await;
+        let _ = sink.send(Message::Close(None)).await;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Silent PCM/WAV analysis helpers & Bounded Live Spike Runner
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WavStats {
+    pub path: String,
+    pub sample_rate: u32,
+    pub sample_count: usize,
+    pub duration_ms: u64,
+    pub rms: f64,
+    pub peak: i16,
+    pub bytes: usize,
+}
+
+/// Inspect PCM16 little-endian bytes and write a standard WAV file to disk (100% silent).
+pub fn write_and_analyze_pcm16_wav(
+    path: &Path,
+    pcm_le_bytes: &[u8],
+    sample_rate: u32,
+) -> Result<WavStats, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create wav out dir: {e}"))?;
+    }
+    let sample_count = pcm_le_bytes.len() / 2;
+    let mut samples = Vec::with_capacity(sample_count);
+    let mut sum_sq = 0.0f64;
+    let mut peak = 0i32;
+    for chunk in pcm_le_bytes.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+        samples.push(s);
+        let f = s as f64 / 32768.0;
+        sum_sq += f * f;
+        peak = peak.max((s as i32).abs());
+    }
+    let rms = if sample_count > 0 {
+        (sum_sq / sample_count as f64).sqrt()
+    } else {
+        0.0
+    };
+    let duration_ms = (sample_count as u64 * 1000) / sample_rate.max(1) as u64;
+    let wav_bytes = encode_pcm16_wav(&samples, sample_rate, 1);
+    std::fs::write(path, &wav_bytes).map_err(|e| format!("write wav {}: {e}", path.display()))?;
+    Ok(WavStats {
+        path: path.display().to_string(),
+        sample_rate,
+        sample_count,
+        duration_ms,
+        rms,
+        peak: peak.min(i16::MAX as i32) as i16,
+        bytes: wav_bytes.len(),
+    })
+}
+
+/// Generate a synthetic 16 kHz mono PCM16 audio fixture (gentle speech-band modulated tone)
+/// for verifying bidirectional PCM framing without any microphone or speaker hardware.
+pub fn synthesize_16k_pcm_fixture(duration_ms: u32) -> Vec<u8> {
+    let n = (16_000u64 * duration_ms as u64 / 1000) as usize;
+    let mut out = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let t = i as f32 / 16_000.0;
+        let env = (2.0 * std::f32::consts::PI * 3.0 * t).sin().abs();
+        let tone = (2.0 * std::f32::consts::PI * 240.0 * t).sin() * 0.5
+            + (2.0 * std::f32::consts::PI * 480.0 * t).sin() * 0.3;
+        let s = (tone * env * 6000.0) as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpikeTurnReport {
+    pub name: String,
+    pub language: String,
+    pub prompt: String,
+    pub ws_ready_ms: u64,
+    pub tool_call_ms: Option<u64>,
+    pub tool_done_ms: Option<u64>,
+    pub first_audio_ms: Option<u64>,
+    pub total_ms: u64,
+    pub tool_calls: Vec<Value>,
+    pub transcript: String,
+    pub wav: Option<WavStats>,
+    pub passed: bool,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveSpikeReport {
+    pub model: String,
+    pub primary_backend: String,
+    pub adk_realtime_direct_ok: bool,
+    pub adk_realtime_blocker: Option<String>,
+    pub active_backend: String,
+    pub api_sessions_opened: u32,
+    pub api_turns_sent: u32,
+    pub audio_in_bytes: usize,
+    pub audio_out_bytes: usize,
+    pub audio_in_secs: f64,
+    pub audio_out_secs: f64,
+    pub estimated_cost_usd: f64,
+    pub turns: Vec<SpikeTurnReport>,
+    pub barge_in_dropped_chunks: u64,
+    pub barge_in_passed: bool,
+}
+
+/// Build Gemini/OpenAI Realtime `ToolDefinition` declarations for EVERY tool permitted
+/// for `CallerPrincipal::FamilyVoice` in `runtime`, mapping dotted canonical tool names
+/// (e.g. `character.list` -> `character_list`, `sounds.search` -> `sounds_search`) so the
+/// live voice agent, inbound MCP server, `quackctl`, and UI all hit the exact same Rust
+/// Tool Registry handlers.
+pub fn voice_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
+    runtime
+        .list_tools(CallerPrincipal::FamilyVoice)
+        .into_iter()
+        .map(|t| {
+            let wire_name = t.name().replace('.', "_");
+            let mut def = ToolDefinition::new(wire_name).with_description(t.description());
+            if let Some(schema) = t.parameters_schema() {
+                def = def.with_parameters(schema);
+            }
+            def
+        })
+        .collect()
+}
+
+fn spike_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition::new("sounds_play")
+            .with_description("Play a sound effect and picture for an animal, vehicle, or object (maps to sounds.play).")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string", "description": "Subject name in English, e.g. duck, dump truck, lion." }
+                },
+                "required": ["subject"]
+            })),
+        ToolDefinition::new("home_set")
+            .with_description("Control an allowlisted home light or device (maps to home.set).")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "entity_id": { "type": "string", "description": "Entity ID, e.g. light.kitchen." },
+                    "action": { "type": "string", "enum": ["on", "off"] }
+                },
+                "required": ["entity_id", "action"]
+            })),
+        ToolDefinition::new("timer_set")
+            .with_description("Set a local on-device kitchen timer in seconds (maps to timer.set).")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "duration_secs": { "type": "integer", "description": "Duration in seconds (e.g. 180 for 3 minutes)." },
+                    "label": { "type": "string", "description": "Optional timer label." }
+                },
+                "required": ["duration_secs"]
+            })),
+    ]
+}
+
+fn spike_system_instruction() -> String {
+    "\
+You are Quack, a concise multilingual smart-display voice assistant speaking English, Hebrew, and Russian.\n\
+Always call the appropriate declared tool immediately instead of only describing the action:\n\
+- For animal/object sounds (e.g. 'What sound does a duck make?'), call `sounds_play` with `subject: \"duck\"`.\n\
+- For kitchen light control (e.g. Hebrew 'כבה את האור במטבח'), call `home_set` with `entity_id: \"light.kitchen\"` and `action: \"off\"`.\n\
+- For timers (e.g. Russian 'Поставь таймер на три минуты'), call `timer_set` with `duration_secs: 180`.\n\
+After receiving the tool response, reply in 1 very short spoken sentence in the user's language.\n"
+        .to_string()
+}
+
+/// Run the bounded, silent Gemini Live validation spike (4 checks in 1 session, fallback if needed).
+pub async fn run_live_spike(
+    api_key: &str,
+    model: &str,
+    out_dir: &Path,
+) -> Result<LiveSpikeReport, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create out_dir: {e}"))?;
+
+    // Set up an isolated runtime with MockHomeAdapter (NEVER touches real HA!).
+    let rt_dir = out_dir.join("runtime_state");
+    let mut rt_cfg = QuackRuntimeConfig::new(&rt_dir);
+    rt_cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
+    rt_cfg.safety.allowed_ha_entities = ["light.kitchen"].into_iter().map(String::from).collect();
+    let runtime = QuackRuntime::new(rt_cfg)?;
+
+    let session_cfg = VoiceSessionConfig {
+        model: model.to_string(),
+        system_instruction: spike_system_instruction(),
+        voice: "Kore".to_string(),
+        tools: spike_tool_definitions(),
+        manual_vad: false,
+    };
+
+    let mut sessions_opened = 0u32;
+    let mut turns_sent = 0u32;
+    let mut total_in_bytes = 0usize;
+    let mut total_out_bytes = 0usize;
+
+    // 1. Try `adk-realtime 2.3.0` FIRST as the primary gate!
+    let mut adk_blocker: Option<String> = None;
+    let primary_run = execute_four_checks_with_backend(
+        "adk-realtime-2.3.0",
+        api_key,
+        session_cfg.clone(),
+        &runtime,
+        out_dir,
+        &mut sessions_opened,
+        &mut turns_sent,
+        &mut total_in_bytes,
+        &mut total_out_bytes,
+    )
+    .await;
+
+    let (adk_direct_ok, active_backend, turns, barge_in_dropped, barge_in_passed) = match primary_run
+    {
+        Ok((turns, dropped, barge_ok))
+            if turns.iter().all(|t| t.passed) && barge_ok =>
+        {
+            (true, "adk-realtime-2.3.0".to_string(), turns, dropped, barge_ok)
+        }
+        Ok((turns, dropped, barge_ok)) => {
+            let reason = format!(
+                "adk-realtime 2.3.0 partial failure: turns_passed={}/{}, barge_in_ok={} ({})",
+                turns.iter().filter(|t| t.passed).count(),
+                turns.len(),
+                barge_ok,
+                turns
+                    .iter()
+                    .filter(|t| !t.passed)
+                    .map(|t| format!("{}: {}", t.name, t.notes))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            adk_blocker = Some(reason);
+            // Fall back to TungsteniteGeminiLiveSession behind the SAME VoiceSession trait!
+            match execute_four_checks_with_backend(
+                "tungstenite-gemini-live-fallback",
+                api_key,
+                session_cfg,
+                &runtime,
+                out_dir,
+                &mut sessions_opened,
+                &mut turns_sent,
+                &mut total_in_bytes,
+                &mut total_out_bytes,
+            )
+            .await
+            {
+                Ok((fb_turns, fb_dropped, fb_barge)) => (
+                    false,
+                    "tungstenite-gemini-live-fallback".to_string(),
+                    fb_turns,
+                    fb_dropped,
+                    fb_barge,
+                ),
+                Err(_) => (false, "adk-realtime-2.3.0".to_string(), turns, dropped, barge_ok),
+            }
+        }
+        Err(err) => {
+            adk_blocker = Some(err);
+            let (fb_turns, fb_dropped, fb_barge) = execute_four_checks_with_backend(
+                "tungstenite-gemini-live-fallback",
+                api_key,
+                session_cfg,
+                &runtime,
+                out_dir,
+                &mut sessions_opened,
+                &mut turns_sent,
+                &mut total_in_bytes,
+                &mut total_out_bytes,
+            )
+            .await?;
+            (
+                false,
+                "tungstenite-gemini-live-fallback".to_string(),
+                fb_turns,
+                fb_dropped,
+                fb_barge,
+            )
+        }
+    };
+
+    // Rough conservative cost estimate for Gemini 2.5 Flash Native Audio Live:
+    // ~25 tokens/sec audio input ($3/1M) + ~25 tokens/sec audio output ($12/1M) + small text overhead.
+    let audio_in_secs = total_in_bytes as f64 / 32_000.0;
+    let audio_out_secs = total_out_bytes as f64 / 48_000.0;
+    let est_in_tokens = audio_in_secs * 32.0 + 400.0 * turns_sent as f64;
+    let est_out_tokens = audio_out_secs * 32.0 + 100.0 * turns_sent as f64;
+    let estimated_cost_usd = (est_in_tokens / 1_000_000.0) * 3.0 + (est_out_tokens / 1_000_000.0) * 12.0;
+
+    Ok(LiveSpikeReport {
+        model: model.to_string(),
+        primary_backend: "adk-realtime-2.3.0".to_string(),
+        adk_realtime_direct_ok: adk_direct_ok,
+        adk_realtime_blocker: adk_blocker,
+        active_backend,
+        api_sessions_opened: sessions_opened,
+        api_turns_sent: turns_sent,
+        audio_in_bytes: total_in_bytes,
+        audio_out_bytes: total_out_bytes,
+        audio_in_secs,
+        audio_out_secs,
+        estimated_cost_usd,
+        turns,
+        barge_in_dropped_chunks: barge_in_dropped,
+        barge_in_passed,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_four_checks_with_backend(
+    backend_kind: &str,
+    api_key: &str,
+    cfg: VoiceSessionConfig,
+    runtime: &Arc<QuackRuntime>,
+    out_dir: &Path,
+    sessions_opened: &mut u32,
+    turns_sent: &mut u32,
+    total_in_bytes: &mut usize,
+    total_out_bytes: &mut usize,
+) -> Result<(Vec<SpikeTurnReport>, u64, bool), String> {
+    let connect_start = Instant::now();
+    let session: Box<dyn VoiceSession> = if backend_kind == "adk-realtime-2.3.0" {
+        Box::new(AdkRealtimeVoiceSession::connect(api_key, cfg).await?)
+    } else {
+        Box::new(TungsteniteGeminiLiveSession::connect(api_key, cfg).await?)
+    };
+    *sessions_opened += 1;
+
+    // Wait for SessionReady (`setupComplete`).
+    loop {
+        match session.next_event(Duration::from_secs(15)).await? {
+            Some(VoiceEvent::SessionReady) => break,
+            Some(VoiceEvent::Error(e)) => return Err(format!("setup error: {e}")),
+            Some(_) => continue,
+            None => return Err("closed before setupComplete".into()),
+        }
+    }
+    let ws_ready_ms = connect_start.elapsed().as_millis() as u64;
+
+    let mut turn_reports = Vec::new();
+
+    // Check (a) + (b): Bidirectional 16kHz PCM16 audio frames + English "What sound does a duck make?"
+    // -> expects `sounds_play(subject="duck")` tool call + tool response + 24kHz PCM16 audio reply.
+    let pcm_fixture = synthesize_16k_pcm_fixture(320); // 320ms @ 16kHz = 10,240 bytes
+    let fixture_path = out_dir.join("input_fixture_16k.wav");
+    let _ = write_and_analyze_pcm16_wav(&fixture_path, &pcm_fixture, 16_000);
+    for chunk in pcm_fixture.chunks(1280) {
+        session.send_pcm16_16k(chunk).await?;
+    }
+    session.commit_audio().await?;
+    *total_in_bytes += pcm_fixture.len();
+
+    let t_en = run_single_live_turn(
+        session.as_ref(),
+        runtime,
+        "en_duck_pcm_and_tool",
+        "en",
+        "What sound does a duck make?",
+        Some("sounds.play"),
+        ws_ready_ms,
+        &out_dir.join("turn1_en_duck_24k.wav"),
+        turns_sent,
+        total_out_bytes,
+    )
+    .await?;
+    turn_reports.push(t_en);
+
+    // Check (c1): Hebrew turn -> expects `home.set` (`light.kitchen`, `off`)
+    let t_he = run_single_live_turn(
+        session.as_ref(),
+        runtime,
+        "he_kitchen_light_off",
+        "he",
+        "כבה את האור במטבח",
+        Some("home.set"),
+        ws_ready_ms,
+        &out_dir.join("turn2_he_kitchen_24k.wav"),
+        turns_sent,
+        total_out_bytes,
+    )
+    .await?;
+    turn_reports.push(t_he);
+
+    // Check (c2): Russian turn -> expects `timer.set` (`duration_secs: 180`)
+    let t_ru = run_single_live_turn(
+        session.as_ref(),
+        runtime,
+        "ru_timer_3min",
+        "ru",
+        "Поставь таймер на три минуты",
+        Some("timer.set"),
+        ws_ready_ms,
+        &out_dir.join("turn3_ru_timer_24k.wav"),
+        turns_sent,
+        total_out_bytes,
+    )
+    .await?;
+    turn_reports.push(t_ru);
+
+    // Check (d): Barge-in / interruption cancellation fenced by monotonic `turn_id`.
+    let old_turn_id = runtime.ctx.sessions.begin_turn();
+    session
+        .send_text("Count slowly from one to twenty in English.")
+        .await?;
+    *turns_sent += 1;
+
+    let mut received_before_barge = 0usize;
+    let mut dropped_stale_chunks = 0u64;
+    let mut active_turn_after_barge = old_turn_id;
+    let mut barged = false;
+    let barge_deadline = Instant::now() + Duration::from_secs(15);
+
+    while Instant::now() < barge_deadline {
+        match session.next_event(Duration::from_secs(6)).await {
+            Ok(Some(VoiceEvent::AudioPcm24k(chunk))) => {
+                *total_out_bytes += chunk.len();
+                if !barged {
+                    received_before_barge += 1;
+                    if received_before_barge >= 2 {
+                        // Trigger barge-in: advance turn_id immediately and interrupt session!
+                        active_turn_after_barge = runtime.ctx.sessions.barge_in();
+                        let _ = session.interrupt().await;
+                        let _ = session.send_text("Stop. Just say OK.").await;
+                        *turns_sent += 1;
+                        barged = true;
+                    }
+                } else if !runtime.ctx.sessions.is_turn_current(old_turn_id) {
+                    // Drop any residual audio chunks belonging to the old turn.
+                    dropped_stale_chunks += 1;
+                    runtime.ctx.traces.record_dropped_stale_audio(1);
+                }
+            }
+            Ok(Some(VoiceEvent::Interrupted)) => {
+                if barged {
+                    break;
+                }
+            }
+            Ok(Some(VoiceEvent::TurnComplete)) => {
+                if barged {
+                    break;
+                }
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    let barge_in_passed =
+        barged && active_turn_after_barge > old_turn_id && !runtime.ctx.sessions.is_turn_current(old_turn_id);
+
+    let _ = session.close().await;
+    Ok((turn_reports, dropped_stale_chunks, barge_in_passed))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_live_turn(
+    session: &dyn VoiceSession,
+    runtime: &Arc<QuackRuntime>,
+    name: &str,
+    lang: &str,
+    prompt: &str,
+    expected_canonical_tool: Option<&str>,
+    ws_ready_ms: u64,
+    out_wav: &PathBuf,
+    turns_sent: &mut u32,
+    total_out_bytes: &mut usize,
+) -> Result<SpikeTurnReport, String> {
+    let start = Instant::now();
+    session.send_text(prompt).await?;
+    *turns_sent += 1;
+
+    let mut pcm_out: Vec<u8> = Vec::new();
+    let mut transcript = String::new();
+    let mut tool_calls = Vec::new();
+    let mut tool_call_ms = None;
+    let mut tool_done_ms = None;
+    let mut first_audio_ms = None;
+    let mut saw_expected_tool = expected_canonical_tool.is_none();
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        match session.next_event(Duration::from_secs(12)).await {
+            Ok(Some(VoiceEvent::AudioPcm24k(chunk))) => {
+                if first_audio_ms.is_none() {
+                    first_audio_ms = Some(start.elapsed().as_millis() as u64);
+                }
+                *total_out_bytes += chunk.len();
+                pcm_out.extend_from_slice(&chunk);
+            }
+            Ok(Some(VoiceEvent::OutputTranscript(t))) | Ok(Some(VoiceEvent::TextDelta(t))) => {
+                transcript.push_str(&t);
+            }
+            Ok(Some(VoiceEvent::ToolCall {
+                call_id,
+                name: tool_name,
+                arguments,
+            })) => {
+                if tool_call_ms.is_none() {
+                    tool_call_ms = Some(start.elapsed().as_millis() as u64);
+                }
+                let res = runtime
+                    .invoke(CallerPrincipal::FamilyVoice, &tool_name, arguments.clone())
+                    .await;
+                tool_done_ms = Some(start.elapsed().as_millis() as u64);
+                if expected_canonical_tool == Some(res.tool.as_str()) {
+                    saw_expected_tool = true;
+                }
+                tool_calls.push(json!({
+                    "call_id": call_id,
+                    "wire_name": tool_name,
+                    "canonical_tool": res.tool,
+                    "arguments": arguments,
+                    "ok": res.ok,
+                    "output": res.output,
+                }));
+                session
+                    .send_tool_response(&call_id, &tool_name, res.output)
+                    .await?;
+            }
+            Ok(Some(VoiceEvent::TurnComplete)) => {
+                // Only finish if we already received audio (or waited past tool response).
+                if !pcm_out.is_empty() || !transcript.is_empty() {
+                    break;
+                }
+            }
+            Ok(Some(VoiceEvent::Error(e))) => {
+                return Err(format!("turn '{name}' server error: {e}"));
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => return Err(format!("turn '{name}' closed unexpectedly")),
+            Err(e) => return Err(format!("turn '{name}' error: {e}")),
+        }
+    }
+
+    let wav = if !pcm_out.is_empty() {
+        Some(write_and_analyze_pcm16_wav(out_wav, &pcm_out, 24_000)?)
+    } else {
+        None
+    };
+
+    let audio_ok = wav
+        .as_ref()
+        .is_some_and(|w| w.sample_count > 0 && w.duration_ms > 0 && w.rms > 0.0005);
+    let passed = audio_ok && saw_expected_tool;
+    let notes = if passed {
+        "ok".to_string()
+    } else {
+        format!(
+            "audio_ok={audio_ok}, saw_expected_tool={saw_expected_tool} (expected {:?}, got {} calls)",
+            expected_canonical_tool,
+            tool_calls.len()
+        )
+    };
+
+    Ok(SpikeTurnReport {
+        name: name.to_string(),
+        language: lang.to_string(),
+        prompt: prompt.to_string(),
+        ws_ready_ms,
+        tool_call_ms,
+        tool_done_ms,
+        first_audio_ms,
+        total_ms: start.elapsed().as_millis() as u64,
+        tool_calls,
+        transcript: transcript.trim().to_string(),
+        wav,
+        passed,
+        notes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sounds_pipeline::encode_solid_png;
+    use tempfile::tempdir;
+
+    #[test]
+    fn silent_wav_fixture_and_rms_analysis() {
+        let dir = tempdir().unwrap();
+        let pcm = synthesize_16k_pcm_fixture(250);
+        let path = dir.path().join("test_16k.wav");
+        let stats = write_and_analyze_pcm16_wav(&path, &pcm, 16_000).unwrap();
+        assert_eq!(stats.sample_count, 4000);
+        assert_eq!(stats.duration_ms, 250);
+        assert!(stats.rms > 0.01);
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn voice_tool_definitions_exposes_family_tools_and_wire_names_invoke_cleanly() {
+        let dir = tempdir().unwrap();
+        let chars_dir = dir.path().join("characters");
+        let alfred_dir = chars_dir.join("alfred");
+        std::fs::create_dir_all(alfred_dir.join("poses")).unwrap();
+        std::fs::write(
+            alfred_dir.join("character.toml"),
+            "format = 1\nid = \"alfred\"\nname = \"Alfred\"\n[colors]\nbackground = \"#03050d\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            alfred_dir.join("poses/idle.png"),
+            encode_solid_png(64, 64, [3, 5, 13]).unwrap(),
+        )
+        .unwrap();
+
+        // 1. No-HA runtime: includes character_list, character_set, sounds_search, sounds_play, sounds_pin;
+        //    omits agent_turn / device_diagnostics / device_snapshot AND all home_* tools.
+        let mut cfg = QuackRuntimeConfig::new(dir.path().join("no_ha"));
+        cfg.characters_dir = Some(chars_dir.clone());
+        let rt_no_ha = QuackRuntime::new(cfg).unwrap();
+        let defs = voice_tool_definitions(&rt_no_ha);
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        for required in [
+            "character_list",
+            "character_set",
+            "character_set_enabled",
+            "character_create",
+            "sounds_search",
+            "sounds_play",
+            "sounds_pin",
+            "timer_set",
+            "media_stop",
+        ] {
+            assert!(
+                names.contains(&required),
+                "voice_tool_definitions missing '{required}'; got: {names:?}"
+            );
+        }
+        assert!(!names.contains(&"agent_turn"));
+        assert!(!names.contains(&"device_diagnostics"));
+        assert!(!names.contains(&"device_snapshot"));
+        assert!(
+            !names.iter().any(|n| n.starts_with("home_")),
+            "home_* must be omitted when HA unconfigured: {names:?}"
+        );
+
+        // Wire-name invocation resolves cleanly through FamilyVoice principal.
+        let cl = rt_no_ha
+            .invoke(CallerPrincipal::FamilyVoice, "character_list", json!({}))
+            .await;
+        assert!(cl.ok, "{:?}", cl.output);
+        assert_eq!(cl.tool, "character.list");
+
+        let cs = rt_no_ha
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "character_set",
+                json!({ "id": "alfred", "visible": true }),
+            )
+            .await;
+        assert!(cs.ok, "{:?}", cs.output);
+        assert_eq!(cs.tool, "character.set");
+        assert_eq!(cs.output["id"], "alfred");
+
+        let ss = rt_no_ha
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds_search",
+                json!({ "query": "ברווז" }),
+            )
+            .await;
+        assert!(ss.ok, "{:?}", ss.output);
+        assert_eq!(ss.tool, "sounds.search");
+        assert_eq!(ss.output["matches"][0]["canonical_id"], "duck");
+
+        // 2. With HA configured: home_* tools are included, agent_turn still omitted.
+        let mut cfg_ha = QuackRuntimeConfig::new(dir.path().join("with_ha"));
+        cfg_ha.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
+        let rt_ha = QuackRuntime::new(cfg_ha).unwrap();
+        let ha_names: Vec<String> = voice_tool_definitions(&rt_ha)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(ha_names.contains(&"home_set".to_string()));
+        assert!(!ha_names.contains(&"agent_turn".to_string()));
+    }
+}

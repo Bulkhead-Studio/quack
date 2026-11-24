@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Session lifecycle management and monotonic `turn_id` / `presentation_id` fencing.
+//!
+//! Live voice APIs (Gemini Live / OpenAI Realtime) enforce 10–15 minute connection
+//! lifetimes. This module tracks connection age, session resumption tokens, idle
+//! shutdown, and monotonic fencing tokens so late tool outputs, async `sounds.create`
+//! completions, or stale audio chunks can never clobber a newer turn or presentation.
+
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use adk_session::InMemorySessionService;
+use serde::{Deserialize, Serialize};
+
+/// Configuration for live voice session lifecycle thresholds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionLifecycleConfig {
+    /// Warm reconnect threshold before provider session limit (default: 9 min for 10–15 min cap).
+    pub warm_reconnect_after_secs: u64,
+    /// Hard maximum session age before forced reconnect (default: 14 min).
+    pub max_session_age_secs: u64,
+    /// Close an idle session after this many seconds without user/model activity.
+    pub idle_close_after_secs: u64,
+}
+
+impl Default for SessionLifecycleConfig {
+    fn default() -> Self {
+        Self {
+            warm_reconnect_after_secs: 9 * 60,
+            max_session_age_secs: 14 * 60,
+            idle_close_after_secs: 120,
+        }
+    }
+}
+
+/// Action recommended by the lifecycle manager at a given moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleAction {
+    Healthy,
+    WarmReconnect,
+    CloseIdle,
+}
+
+/// Snapshot of session lifecycle status for diagnostics and `device.snapshot`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStatus {
+    pub active_turn_id: u64,
+    pub active_presentation_id: u64,
+    pub connected: bool,
+    pub session_age_ms: u64,
+    pub idle_ms: u64,
+    pub reconnect_count: u64,
+    pub has_resume_token: bool,
+    pub recommended_action: LifecycleAction,
+}
+
+#[derive(Debug)]
+struct InnerState {
+    connected: bool,
+    connected_at: Option<Instant>,
+    last_activity_at: Option<Instant>,
+    resume_token: Option<String>,
+    reconnect_count: u64,
+}
+
+/// Coordinates monotonic turn/presentation fencing, ADK session storage, and warm reconnect state.
+pub struct SessionManager {
+    config: SessionLifecycleConfig,
+    turn_id: AtomicU64,
+    presentation_id: AtomicU64,
+    inner: Mutex<InnerState>,
+    adk_sessions: Arc<InMemorySessionService>,
+}
+
+impl SessionManager {
+    pub fn new(config: SessionLifecycleConfig) -> Self {
+        Self {
+            config,
+            turn_id: AtomicU64::new(0),
+            presentation_id: AtomicU64::new(0),
+            inner: Mutex::new(InnerState {
+                connected: false,
+                connected_at: None,
+                last_activity_at: None,
+                resume_token: None,
+                reconnect_count: 0,
+            }),
+            adk_sessions: Arc::new(InMemorySessionService::new()),
+        }
+    }
+
+    /// Expose the underlying `adk-session` service for ADK runners.
+    pub fn adk_session_service(&self) -> Arc<InMemorySessionService> {
+        Arc::clone(&self.adk_sessions)
+    }
+
+    /// Start a new turn and return its monotonic `turn_id`.
+    /// Any in-flight work fenced with an older `turn_id` becomes stale immediately.
+    pub fn begin_turn(&self) -> u64 {
+        self.touch_activity();
+        self.turn_id.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Current active `turn_id`.
+    pub fn current_turn_id(&self) -> u64 {
+        self.turn_id.load(Ordering::SeqCst)
+    }
+
+    /// Check whether `turn_id` is still the current turn.
+    pub fn is_turn_current(&self, turn_id: u64) -> bool {
+        turn_id != 0 && self.turn_id.load(Ordering::SeqCst) == turn_id
+    }
+
+    /// Allocate a new monotonic `presentation_id` (e.g., when opening/changing Sounds).
+    pub fn begin_presentation(&self) -> u64 {
+        self.touch_activity();
+        self.presentation_id.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Current active `presentation_id`.
+    pub fn current_presentation_id(&self) -> u64 {
+        self.presentation_id.load(Ordering::SeqCst)
+    }
+
+    /// Check whether `presentation_id` is still current.
+    pub fn is_presentation_current(&self, presentation_id: u64) -> bool {
+        presentation_id != 0 && self.presentation_id.load(Ordering::SeqCst) == presentation_id
+    }
+
+    /// Fence check for surfacing async work (e.g., `sounds.create` ready prompt):
+    /// only surface if neither a newer turn nor a newer presentation has taken over.
+    pub fn can_surface_async_result(&self, origin_turn_id: u64, origin_presentation_id: u64) -> bool {
+        let cur_turn = self.turn_id.load(Ordering::SeqCst);
+        let cur_pres = self.presentation_id.load(Ordering::SeqCst);
+        cur_turn == origin_turn_id && cur_pres == origin_presentation_id
+    }
+
+    /// Trigger barge-in: advance `turn_id` immediately so stale audio/tool chunks drop.
+    pub fn barge_in(&self) -> u64 {
+        self.begin_turn()
+    }
+
+    /// Mark session as connected (at `now`).
+    pub fn mark_connected(&self) {
+        self.mark_connected_at(Instant::now());
+    }
+
+    pub fn mark_connected_at(&self, now: Instant) {
+        let mut g = self.inner.lock().unwrap();
+        if g.connected_at.is_some() {
+            g.reconnect_count += 1;
+        }
+        g.connected = true;
+        g.connected_at = Some(now);
+        g.last_activity_at = Some(now);
+    }
+
+    /// Record a warm reconnect explicitly.
+    pub fn record_reconnect(&self) {
+        let now = Instant::now();
+        let mut g = self.inner.lock().unwrap();
+        g.reconnect_count += 1;
+        g.connected = true;
+        g.connected_at = Some(now);
+        g.last_activity_at = Some(now);
+    }
+
+    /// Mark session as cleanly closed (e.g., idle shutdown).
+    pub fn mark_closed(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.connected = false;
+    }
+
+    /// Record latest Gemini/provider resumption token.
+    pub fn set_resume_token(&self, token: impl Into<String>) {
+        let mut g = self.inner.lock().unwrap();
+        g.resume_token = Some(token.into());
+    }
+
+    /// Retrieve current resumption token, if any.
+    pub fn resume_token(&self) -> Option<String> {
+        self.inner.lock().unwrap().resume_token.clone()
+    }
+
+    /// Record user or model activity.
+    pub fn touch_activity(&self) {
+        self.touch_activity_at(Instant::now());
+    }
+
+    pub fn touch_activity_at(&self, now: Instant) {
+        let mut g = self.inner.lock().unwrap();
+        g.last_activity_at = Some(now);
+    }
+
+    /// Evaluate lifecycle action at `now`.
+    pub fn evaluate_at(&self, now: Instant) -> LifecycleAction {
+        let g = self.inner.lock().unwrap();
+        if !g.connected {
+            return LifecycleAction::Healthy;
+        }
+        if let Some(last) = g.last_activity_at {
+            if now.saturating_duration_since(last)
+                >= Duration::from_secs(self.config.idle_close_after_secs)
+            {
+                return LifecycleAction::CloseIdle;
+            }
+        }
+        if let Some(started) = g.connected_at {
+            if now.saturating_duration_since(started)
+                >= Duration::from_secs(self.config.warm_reconnect_after_secs)
+            {
+                return LifecycleAction::WarmReconnect;
+            }
+        }
+        LifecycleAction::Healthy
+    }
+
+    pub fn status(&self) -> SessionStatus {
+        let now = Instant::now();
+        let action = self.evaluate_at(now);
+        let g = self.inner.lock().unwrap();
+        let session_age_ms = g
+            .connected_at
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+            .unwrap_or(0);
+        let idle_ms = g
+            .last_activity_at
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+            .unwrap_or(0);
+        SessionStatus {
+            active_turn_id: self.current_turn_id(),
+            active_presentation_id: self.current_presentation_id(),
+            connected: g.connected,
+            session_age_ms,
+            idle_ms,
+            reconnect_count: g.reconnect_count,
+            has_resume_token: g.resume_token.is_some(),
+            recommended_action: action,
+        }
+    }
+}
+
+impl Default for SessionManager {
+    fn default() -> Self {
+        Self::new(SessionLifecycleConfig::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_and_presentation_fencing_blocks_stale_results() {
+        let sm = SessionManager::default();
+        let t1 = sm.begin_turn();
+        let p1 = sm.begin_presentation();
+        assert!(sm.is_turn_current(t1));
+        assert!(sm.is_presentation_current(p1));
+        assert!(sm.can_surface_async_result(t1, p1));
+
+        // Barge-in advances turn_id; old turn is immediately stale.
+        let t2 = sm.barge_in();
+        assert!(t2 > t1);
+        assert!(!sm.is_turn_current(t1));
+        assert!(sm.is_turn_current(t2));
+        assert!(!sm.can_surface_async_result(t1, p1));
+    }
+
+    #[test]
+    fn warm_reconnect_and_idle_close_thresholds() {
+        let sm = SessionManager::new(SessionLifecycleConfig {
+            warm_reconnect_after_secs: 600,
+            max_session_age_secs: 840,
+            idle_close_after_secs: 120,
+        });
+        let t0 = Instant::now();
+        sm.mark_connected_at(t0);
+        assert_eq!(sm.evaluate_at(t0 + Duration::from_secs(30)), LifecycleAction::Healthy);
+
+        // Idle timeout fires before warm reconnect if no activity.
+        assert_eq!(sm.evaluate_at(t0 + Duration::from_secs(125)), LifecycleAction::CloseIdle);
+
+        // Active conversation approaching 10 min triggers warm reconnect.
+        sm.touch_activity_at(t0 + Duration::from_secs(595));
+        assert_eq!(
+            sm.evaluate_at(t0 + Duration::from_secs(605)),
+            LifecycleAction::WarmReconnect
+        );
+
+        sm.set_resume_token("tok_abc123");
+        assert_eq!(sm.resume_token().as_deref(), Some("tok_abc123"));
+        sm.record_reconnect();
+        assert_eq!(sm.status().reconnect_count, 1);
+    }
+}

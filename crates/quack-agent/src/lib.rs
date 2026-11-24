@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Project Quack pure-Rust voice agent, unified tool registry, MCP server, Character catalog,
+//! SQLite FTS5 Pack index, and Sounds Pack pipeline.
+//!
+//! Built on cherry-picked modular `adk-rust 2.3.0` crates (`adk-core`, `adk-realtime`,
+//! `adk-tool`, `adk-plugin`, `adk-session`, `adk-eval`) with zero WebRTC/LiveKit/Opus bloat.
+
+pub mod character;
+pub mod character_pipeline;
+pub mod eval;
+pub mod mcp_server;
+pub mod pack_index;
+pub mod policy;
+pub mod prompt;
+pub mod session;
+pub mod sounds_pipeline;
+pub mod state;
+pub mod tools;
+pub mod trace;
+pub mod voice;
+
+pub use character::{CharacterCatalog, CharacterListItem, CharacterPack, CharacterSwitchResult};
+pub use character_pipeline::{
+    CharacterCreateJobRecord, CharacterKitProvider, CharacterKitRequest, CharacterPipeline,
+    FixtureCharacterKitProvider, GeneratedCharacterKit, SkillCommandCharacterKitProvider,
+};
+pub use pack_index::{PackIndex, PackRecord, PackSearchHit, PackSearchResponse};
+pub use policy::{CallerPrincipal, Gate, SafetyConfig};
+pub use session::{LifecycleAction, SessionLifecycleConfig, SessionManager};
+pub use sounds_pipeline::{PackBudget, SoundsPipeline};
+pub use state::{ClockFace, DeviceSettings, HomeAdapter, LauncherMode, MockHomeAdapter};
+pub use tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
+pub use trace::{DiagnosticsSnapshot, TraceStore, TurnTrace};
+pub use voice::{
+    AdkRealtimeVoiceSession, DEFAULT_GEMINI_LIVE_MODEL, LiveSpikeReport,
+    TungsteniteGeminiLiveSession, VoiceEvent, VoiceSession, VoiceSessionConfig, run_live_spike,
+    voice_tool_definitions,
+};
