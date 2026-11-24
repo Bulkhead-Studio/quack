@@ -603,6 +603,19 @@ fn go<S: Screen>(
         })
         .flatten()
         .map(|v| Box::new(v) as Box<dyn home_companion::voice::VoiceLink>);
+    let sounds_bench = if prepared.kind == Kind::Headless && a.state.is_none() {
+        std::env::var_os("QUACK_SOUNDS_BENCH").and_then(|root| {
+            std::fs::canonicalize(root)
+                .map_err(|e| e.to_string())
+                .and_then(|root| {
+                    home_companion::ui::sounds_bench::Bench::open(root, player.clone())
+                })
+                .map_err(|e| log::error!("Sounds bench: {e}"))
+                .ok()
+        })
+    } else {
+        None
+    };
     let deps = Deps {
         sender,
         player,
@@ -748,6 +761,7 @@ fn go<S: Screen>(
         exit_after: a.exit_after,
         screenshot: a.screenshot.clone(),
         stop_requested: signals::stop_requested,
+        sounds_bench,
         web,
     };
     let ui_result = renderer::run(prepared, ctx);

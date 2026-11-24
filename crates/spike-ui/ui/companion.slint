@@ -600,6 +600,14 @@ export component CompanionWindow inherits Window {
     // From the character: the pose of the current state, already cropped (drawn 740 px tall, so
     // every pose keeps the same scale; dimmed by Rust at night), colours, phrases.
     in property <image> pose;
+    in property <string> sounds-title;
+    in property <color> sounds-background;
+    in property <image> sounds-pose;
+    in property <image> sounds-frame;
+    in property <length> sounds-x;
+    in property <length> sounds-y;
+    in property <length> sounds-width;
+    in property <length> sounds-height;
     // The error pose (the notice when Home Assistant's view cannot open).
     in property <image> error-pose;
     // Do not disturb, on the home: a prop of the character at its feet (the character's
@@ -4878,6 +4886,49 @@ export component CompanionWindow inherits Window {
             clicked => {
                 root.control-open = false;
             }
+        }
+    }
+
+    if root.sounds-title != "": Rectangle {
+        background: root.sounds-background;
+        width: parent.width;
+        height: parent.height;
+        TouchArea {}
+        Text {
+            y: 32px;
+            width: parent.width;
+            text: "Sounds";
+            horizontal-alignment: center;
+            color: #dbe7e4;
+            font-size: 27px;
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: 77px;
+            width: 620px;
+            height: 620px;
+            Image {
+                source: root.sounds-pose;
+                width: parent.width;
+                height: parent.height;
+                image-fit: contain;
+            }
+            Image {
+                source: root.sounds-frame;
+                x: root.sounds-x;
+                y: root.sounds-y;
+                width: root.sounds-width;
+                height: root.sounds-height;
+                image-fit: fill;
+            }
+        }
+        Text {
+            y: 697px;
+            width: parent.width;
+            text: root.sounds-title;
+            horizontal-alignment: center;
+            color: #ffedc8;
+            font-size: 44px;
         }
     }
 

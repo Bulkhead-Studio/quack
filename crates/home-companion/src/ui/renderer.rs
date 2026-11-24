@@ -307,6 +307,7 @@ pub struct UiContext {
     pub exit_after: Option<f64>,
     pub screenshot: Option<PathBuf>,
     pub stop_requested: fn() -> bool,
+    pub sounds_bench: Option<super::sounds_bench::Bench>,
     /// "Casa", Home Assistant's frontend (`[web]`, None = off).
     pub web: Option<super::webview::WebOptions>,
 }
@@ -356,6 +357,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         }
         let (exit_after, screenshot, stop) =
             (ctx.exit_after, ctx.screenshot.clone(), ctx.stop_requested);
+        let mut sounds_bench = ctx.sounds_bench;
         let pressed = Cell::new(false);
         drain.start(TimerMode::Repeated, Duration::from_millis(20), move || {
             while let Ok(cmd) = commands.try_recv() {
@@ -418,6 +420,9 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                 ui.request_screenshot();
             }
             ui.poll();
+            if let Some(bench) = &mut sounds_bench {
+                bench.poll(&ui.screen);
+            }
             let expired = exit_after.is_some_and(|s| start.elapsed().as_secs_f64() >= s);
             if (expired || stop()) && !quit.get() {
                 if let Some(path) = &screenshot {

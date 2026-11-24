@@ -22,6 +22,7 @@ pub mod platform_fb;
 pub mod renderer;
 pub mod screen;
 pub mod sensors;
+pub mod sounds_bench;
 pub mod touch;
 pub mod weather;
 pub mod webview;
@@ -196,6 +197,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn get_dialog(&self) -> String;
     fn set_dialog(&self, s: &str);
     fn set_pose(&self, i: Image);
+    fn set_sounds_view(&self, title: &str, background: Color, pose: Image, rect: [f32; 4]);
+    fn set_sounds_gesture(&self, image: Image);
     fn set_error_pose(&self, i: Image);
     fn set_dnd_prop(&self, i: Image);
     /// An announcement plays (a due reminder stays on the screen under its voice).
@@ -519,6 +522,18 @@ macro_rules! impl_screen {
             }
             fn set_pose(&self, i: Image) {
                 $m::CompanionWindow::set_pose(self, i)
+            }
+            fn set_sounds_view(&self, title: &str, background: Color, pose: Image, rect: [f32; 4]) {
+                self.set_sounds_title(title.into());
+                self.set_sounds_background(background);
+                self.set_sounds_pose(pose);
+                self.set_sounds_x(rect[0]);
+                self.set_sounds_y(rect[1]);
+                self.set_sounds_width(rect[2]);
+                self.set_sounds_height(rect[3]);
+            }
+            fn set_sounds_gesture(&self, image: Image) {
+                self.set_sounds_frame(image);
             }
             fn set_error_pose(&self, i: Image) {
                 $m::CompanionWindow::set_error_pose(self, i)
