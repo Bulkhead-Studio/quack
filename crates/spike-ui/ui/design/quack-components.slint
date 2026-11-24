@@ -1,0 +1,1563 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+// Project Quack native Slint components: Mint obsidian-and-gold palette, 8px grid rhythm,
+// optically centered vector SVG icons, 60 fps spring transitions (still in Night mode).
+
+import { Theme, Grid } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, BareButton, PrimaryButton, Feedback } from "components.slint";
+
+// Consistent quiet circular corner button: 52x52 circle inside a 64x64 touch target.
+export component QuackCornerButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> active: false;
+    in property <bool> glass: false;
+    in property <bool> enabled-touch: true;
+    in property <length> circle-size: 52px;
+    in property <length> icon-size: 24px;
+    callback clicked();
+
+    width: 64px;
+    height: 64px;
+
+    Rectangle {
+        x: (parent.width - root.circle-size) / 2;
+        y: (parent.height - root.circle-size) / 2;
+        width: root.circle-size;
+        height: root.circle-size;
+        border-radius: root.circle-size / 2;
+        background: root.glass
+            ? (touch.pressed ? #151822cc : root.active ? #271f14d4 : #03050d8c)
+            : (touch.pressed ? Theme.surface-2 : root.active ? #1c1710 : #0a0c11);
+        border-width: 1.5px;
+        border-color: root.active
+            ? Theme.accent.with-alpha(0.75)
+            : (root.glass ? #efe9df38 : Theme.line);
+
+        Icon {
+            x: round((parent.width - root.icon-size) / 2 / 1px) * 1px;
+            y: round((parent.height - root.icon-size) / 2 / 1px) * 1px;
+            width: root.icon-size;
+            height: root.icon-size;
+            source: root.icon;
+            color: root.active ? Theme.accent : (root.glass ? Theme.text : Theme.text-2);
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled-touch;
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+// Single obsidian split-flap tile for the Flip Clock face.
+// Uses solid rounded upper/lower halves instead of a clipped gradient so software & GPU renderers
+// both produce razor-clean rounded corners with zero corner bleed.
+export component QuackFlipTile inherits Rectangle {
+    in property <string> digits: "07";
+    in property <bool> compact-stage: false;
+    in property <bool> still: false;
+
+    width: root.compact-stage ? 210px : 248px;
+    height: root.compact-stage ? 194px : 228px;
+    border-radius: root.compact-stage ? 22px : 26px;
+    background: #101218;
+    border-width: 1.5px;
+    border-color: #262420;
+
+    animate width {
+        duration: root.still ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate height {
+        duration: root.still ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate border-radius {
+        duration: root.still ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    // Subtle upper-flap obsidian lift (cleanly rounded inside border).
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: round(parent.height / 2 / 1px) * 1px - 3px;
+        border-top-left-radius: parent.border-radius - 2px;
+        border-top-right-radius: parent.border-radius - 2px;
+        background: #14161f;
+    }
+
+    // Subtle lower-flap deeper obsidian plate.
+    Rectangle {
+        x: 2px;
+        y: round(parent.height / 2 / 1px) * 1px + 2px;
+        width: parent.width - 4px;
+        height: parent.height - self.y - 2px;
+        border-bottom-left-radius: parent.border-radius - 2px;
+        border-bottom-right-radius: parent.border-radius - 2px;
+        background: #0c0e14;
+    }
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.digits;
+        font-family: "Inter Tnum";
+        font-size: root.compact-stage ? 126px : 152px;
+        font-weight: 300;
+        letter-spacing: -3px;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Tactile split-flap horizontal seam across the middle of the tile.
+    Rectangle {
+        x: 2px;
+        y: round((parent.height - 3px) / 2 / 1px) * 1px;
+        width: parent.width - 4px;
+        height: 3px;
+        background: #000000;
+    }
+    Rectangle {
+        x: 2px;
+        y: round((parent.height - 3px) / 2 / 1px) * 1px + 3px;
+        width: parent.width - 4px;
+        height: 1px;
+        background: #ffffff0c;
+    }
+}
+
+// Two split-flap tiles with subtle centered colon dots.
+export component QuackFlipClock inherits Rectangle {
+    in property <string> hours: "07";
+    in property <string> minutes: "24";
+    in property <bool> compact-stage: false;
+    in property <bool> still: false;
+
+    property <length> tile-w: root.compact-stage ? 210px : 248px;
+    property <length> tile-h: root.compact-stage ? 194px : 228px;
+    property <length> gap: root.compact-stage ? 32px : 36px;
+
+    width: self.tile-w * 2 + self.gap;
+    height: self.tile-h;
+
+    animate width {
+        duration: root.still ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate height {
+        duration: root.still ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    QuackFlipTile {
+        x: 0;
+        y: 0;
+        digits: root.hours;
+        compact-stage: root.compact-stage;
+        still: root.still;
+    }
+
+    // Two subtle 8px separator dots centered between the hour and minute tiles.
+    Rectangle {
+        x: root.tile-w + (root.gap - 8px) / 2;
+        y: root.height / 2 - 22px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: #625c54;
+    }
+    Rectangle {
+        x: root.tile-w + (root.gap - 8px) / 2;
+        y: root.height / 2 + 14px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: #625c54;
+    }
+
+    QuackFlipTile {
+        x: root.tile-w + root.gap;
+        y: 0;
+        digits: root.minutes;
+        compact-stage: root.compact-stage;
+        still: root.still;
+    }
+}
+
+// Quiet obsidian hairline tool-result pill shown in Voice Mode (e.g. "Kitchen light · Off | Undo").
+export component QuackVoiceToolPill inherits Rectangle {
+    in property <string> text;
+    in property <bool> ok: true;
+    in property <bool> undo-shown: false;
+    in property <string> undo-label: "Undo";
+    callback undo-clicked();
+
+    height: 54px;
+    width: pill-row.preferred-width;
+    border-radius: 16px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    pill-row := HorizontalLayout {
+        padding-left: 20px;
+        padding-right: root.undo-shown ? 14px : 20px;
+        spacing: 12px;
+        alignment: center;
+
+        Rectangle {
+            width: 10px;
+            height: 54px;
+            Rectangle {
+                x: 0;
+                y: 22px;
+                width: 10px;
+                height: 10px;
+                border-radius: 5px;
+                background: root.ok ? Theme.ok : Theme.accent;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-size: 22px;
+            color: Theme.text-2;
+            vertical-alignment: center;
+        }
+
+        if root.undo-shown: Rectangle {
+            width: 1px;
+            height: 54px;
+            Rectangle {
+                x: 0;
+                y: 15px;
+                width: 1px;
+                height: 24px;
+                background: Theme.line;
+            }
+        }
+
+        if root.undo-shown: Rectangle {
+            width: undo-txt.preferred-width + 16px;
+            height: 54px;
+            border-radius: 10px;
+            background: undo-touch.pressed ? Theme.surface-2 : transparent;
+
+            undo-txt := Text {
+                x: 8px;
+                height: parent.height;
+                text: root.undo-label;
+                font-size: 22px;
+                font-weight: 500;
+                color: Theme.accent;
+                vertical-alignment: center;
+            }
+
+            undo-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.undo-clicked();
+                }
+            }
+        }
+    }
+}
+
+// Icon-only circular glass overlay button for Quack Voices (Sounds).
+component GlassActionButton inherits Rectangle {
+    in property <image> icon;
+    in property <length> diameter: 68px;
+    in property <length> icon-size: 30px;
+    in property <color> fill-color: #03050da8;
+    in property <color> ring-color: #efe9df3d;
+    in property <length> ring-width: 1.5px;
+    in property <color> icon-color: Theme.text;
+    in property <bool> enabled-touch: true;
+    callback clicked();
+
+    width: root.diameter;
+    height: root.diameter;
+    border-radius: root.diameter / 2;
+    background: touch.pressed ? root.fill-color.brighter(0.35) : root.fill-color;
+    border-width: root.ring-width;
+    border-color: root.ring-color;
+
+    Icon {
+        x: round((parent.width - root.icon-size) / 2 / 1px) * 1px;
+        y: round((parent.height - root.icon-size) / 2 / 1px) * 1px;
+        width: root.icon-size;
+        height: root.icon-size;
+        source: root.icon;
+        color: root.icon-color;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled-touch;
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+// Full-bleed 1280x800 Quack Voices (Sounds) overlay.
+// Default playback is ultra-clean: photo, bottom contrast scrim, title + subtitle, optional tiny
+// sparkle badge for AI-generated Packs, and quiet top-right toggle (NO "Recording" badge).
+// Tapping anywhere or pressing the top-right toggle fades in icon-only circular glass controls.
+export component QuackSoundsOverlay inherits Rectangle {
+    in property <image> image;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> generated: false;
+    in property <string> toast;
+    in-out property <bool> controls-visible: false;
+    in property <bool> still: false;
+    callback again();
+    callback different();
+    callback stop();
+    callback back();
+
+    width: 1280px;
+    height: 800px;
+    background: #000000;
+    clip: true;
+
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.image;
+        image-fit: cover;
+    }
+
+    // Subtle top vignette so top-corner icons remain legible over bright skies/water.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 168px;
+        background: @linear-gradient(180deg, #00000066 0%, #00000000 100%);
+    }
+
+    // Smooth dark bottom contrast scrim for high-contrast lower-left typography.
+    Rectangle {
+        x: 0;
+        y: 340px;
+        width: parent.width;
+        height: 460px;
+        background: @linear-gradient(180deg, #00000000 0%, #00000038 34%, #000000ba 74%, #000000eb 100%);
+    }
+
+    // Tap anywhere on the full-bleed photo to toggle icon-only circular controls.
+    TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.controls-visible = !root.controls-visible;
+        }
+    }
+
+    // Top-left circular glass Back button (shown only when controls are visible; exact cy=50px
+    // alignment with the top-right corner toggle and sparkle badge).
+    back-wrap := Rectangle {
+        x: 22px;
+        y: 18px;
+        width: 64px;
+        height: 64px;
+        opacity: root.controls-visible ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate opacity {
+            duration: root.still ? 0ms : 240ms;
+            easing: ease-out;
+        }
+
+        QuackCornerButton {
+            x: 0;
+            y: 0;
+            circle-size: 56px;
+            icon-size: 26px;
+            icon: QuackIcons.arrow-left;
+            glass: true;
+            enabled-touch: root.controls-visible;
+            clicked => {
+                Feedback.back();
+                root.back();
+            }
+        }
+    }
+
+    // Tiny subtle circular AI-generated sparkle badge (ONLY when generated == true; NO "Recording" badge).
+    if root.generated: Rectangle {
+        x: 1136px;
+        y: 28px;
+        width: 44px;
+        height: 44px;
+        border-radius: 22px;
+        background: #03050d8c;
+        border-width: 1.5px;
+        border-color: Theme.accent.with-alpha(0.6);
+
+        Icon {
+            x: 11px;
+            y: 11px;
+            width: 22px;
+            height: 22px;
+            source: QuackIcons.sparkle;
+            color: Theme.accent;
+        }
+    }
+
+    // Consistent quiet top-right corner toggle button.
+    QuackCornerButton {
+        x: 1194px;
+        y: 18px;
+        icon: QuackIcons.sliders;
+        glass: true;
+        active: root.controls-visible;
+        opacity: root.controls-visible ? 1.0 : 0.78;
+        clicked => {
+            root.controls-visible = !root.controls-visible;
+        }
+    }
+
+    // Lower-left title, multilingual subtitle, and optional gold-bordered toast pill.
+    // Anchored inside an explicit bottom-aligned box so coordinates are deterministic in Slint.
+    Rectangle {
+        x: 44px;
+        y: parent.height - 36px - 196px;
+        width: 820px;
+        height: 196px;
+
+        VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: 8px;
+            alignment: end;
+
+            Text {
+                width: parent.width;
+                text: root.title;
+                font-size: 54px;
+                font-weight: 500;
+                letter-spacing: -1px;
+                color: #ffffff;
+                overflow: elide;
+            }
+
+            if root.subtitle != "": Text {
+                width: parent.width;
+                text: root.subtitle;
+                font-size: 24px;
+                color: #efe9dfcc;
+                overflow: elide;
+            }
+
+            if root.toast != "": Rectangle {
+                width: toast-row.preferred-width;
+                height: 40px;
+                border-radius: 20px;
+                background: #03050dc4;
+                border-width: 1.5px;
+                border-color: Theme.accent.with-alpha(0.6);
+
+                toast-row := HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 16px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    Rectangle {
+                        width: 16px;
+                        height: 40px;
+                        Icon {
+                            x: 0;
+                            y: 12px;
+                            width: 16px;
+                            height: 16px;
+                            source: QuackIcons.sparkle;
+                            color: Theme.accent;
+                        }
+                    }
+
+                    Text {
+                        text: root.toast;
+                        font-size: 20px;
+                        font-weight: 500;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    // Lower-right row of 3 circular glass icon-only buttons: Dice (Different), Replay (Again), Stop.
+    controls-row := Rectangle {
+        x: parent.width - 36px - 248px;
+        y: root.controls-visible ? parent.height - 36px - 76px : parent.height - 20px - 76px;
+        width: 248px;
+        height: 76px;
+        opacity: root.controls-visible ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+
+        animate opacity {
+            duration: root.still ? 0ms : 260ms;
+            easing: ease-out;
+        }
+        animate y {
+            duration: root.still ? 0ms : 260ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        // 1. Dice — Different
+        GlassActionButton {
+            x: 0;
+            y: 4px;
+            diameter: 68px;
+            icon-size: 30px;
+            icon: QuackIcons.dice;
+            fill-color: #03050da6;
+            ring-color: #efe9df3d;
+            icon-color: Theme.text;
+            enabled-touch: root.controls-visible;
+            clicked => {
+                root.different();
+            }
+        }
+
+        // 2. Replay — Again (warm obsidian + gold ring)
+        GlassActionButton {
+            x: 86px;
+            y: 0;
+            diameter: 76px;
+            icon-size: 34px;
+            icon: QuackIcons.replay;
+            fill-color: #271f14e6;
+            ring-color: Theme.accent;
+            ring-width: 2px;
+            icon-color: Theme.text;
+            enabled-touch: root.controls-visible;
+            clicked => {
+                root.again();
+            }
+        }
+
+        // 3. Stop square — Stop (muted coral ring & square)
+        GlassActionButton {
+            x: 180px;
+            y: 4px;
+            diameter: 68px;
+            icon-size: 26px;
+            icon: QuackIcons.stop-square;
+            fill-color: #03050da6;
+            ring-color: #e07a5f99;
+            icon-color: Theme.danger;
+            enabled-touch: root.controls-visible;
+            clicked => {
+                root.stop();
+            }
+        }
+    }
+}
+
+// Helper card for the Focus Carousel Arc launcher.
+component CarouselCard inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> meta;
+    in property <int> rank: 0; // 0 = center hero, 1 = near, 2 = far
+    in property <bool> still: false;
+    callback clicked();
+
+    width: root.rank == 0 ? 260px : root.rank == 1 ? 184px : 144px;
+    height: root.rank == 0 ? 286px : root.rank == 1 ? 214px : 168px;
+    border-radius: root.rank == 0 ? 32px : root.rank == 1 ? 26px : 22px;
+    background: touch.pressed ? Theme.surface-2 : root.rank == 0 ? #101218 : root.rank == 1 ? #0e1016 : #0c0e14;
+    border-width: root.rank == 0 ? 2px : 1px;
+    border-color: root.rank == 0 ? Theme.accent.with-alpha(0.75) : #262420;
+    opacity: root.rank == 0 ? 1.0 : root.rank == 1 ? 0.72 : 0.38;
+
+    property <length> ico-sz: root.rank == 0 ? 64px : root.rank == 1 ? 44px : 36px;
+
+    Icon {
+        x: round((root.width - root.ico-sz) / 2 / 1px) * 1px;
+        y: root.rank == 0 ? 62px : root.rank == 1 ? 56px : 44px;
+        width: root.ico-sz;
+        height: root.ico-sz;
+        source: root.icon;
+        color: root.rank == 0 ? Theme.accent : Theme.text-2;
+    }
+
+    Text {
+        x: 16px;
+        y: root.rank == 0 ? 156px : root.rank == 1 ? 124px : 100px;
+        width: parent.width - 32px;
+        text: root.label;
+        font-size: root.rank == 0 ? 30px : root.rank == 1 ? 22px : 19px;
+        font-weight: root.rank == 0 ? 500 : 400;
+        color: root.rank == 0 ? Theme.text : Theme.text-2;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+
+    if root.rank == 0 && root.meta != "": Text {
+        x: 16px;
+        y: 204px;
+        width: parent.width - 32px;
+        text: root.meta;
+        font-size: 19px;
+        color: Theme.text-3;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+// Helper circular pod for the Apple Watch-inspired Obsidian Honeycomb launcher.
+component WatchPod inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <length> diameter: 138px;
+    in property <length> icon-size: 36px;
+    in property <bool> hero: false;
+    in property <bool> satellite: false;
+    callback clicked();
+
+    width: root.diameter;
+    height: root.diameter;
+    border-radius: root.diameter / 2;
+    background: root.satellite ? #090b10 : (touch.pressed ? Theme.surface-2 : root.hero ? #1a150e : Theme.surface);
+    border-width: root.satellite ? 0px : (root.hero ? 2px : 1.5px);
+    border-color: root.hero ? Theme.accent : Theme.line;
+    opacity: root.satellite ? 0.46 : 1.0;
+
+    // Crisp dashed ring for v1 satellite pods (WhatsApp, RTSP).
+    if root.satellite: Icon {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        source: QuackIcons.dashed-ring;
+        color: #5e5952;
+    }
+
+    Icon {
+        x: round((parent.width - root.icon-size) / 2 / 1px) * 1px;
+        y: root.hero ? 42px : root.satellite ? 24px : 32px;
+        width: root.icon-size;
+        height: root.icon-size;
+        source: root.icon;
+        color: root.hero ? Theme.accent : root.satellite ? Theme.text-3 : Theme.text;
+    }
+
+    Text {
+        x: 8px;
+        y: root.hero ? 106px : root.satellite ? 58px : 80px;
+        width: parent.width - 16px;
+        text: root.label;
+        font-size: root.hero ? 24px : root.satellite ? 15px : 20px;
+        font-weight: root.hero ? 500 : 400;
+        color: root.hero ? Theme.text : root.satellite ? Theme.text-3 : Theme.text-2;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        enabled: !root.satellite;
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+// Helper tile for the Quiet Regular Grid launcher.
+component GridAppTile inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> hero: false;
+    callback clicked();
+
+    width: 204px;
+    height: 216px;
+    border-radius: 26px;
+    background: touch.pressed ? Theme.surface-2 : Theme.surface;
+    border-width: root.hero ? 1.5px : 1px;
+    border-color: root.hero ? Theme.accent.with-alpha(0.65) : Theme.line;
+
+    Icon {
+        x: 78px;
+        y: 54px;
+        width: 48px;
+        height: 48px;
+        source: root.icon;
+        color: root.hero ? Theme.accent : Theme.text;
+    }
+
+    Text {
+        x: 16px;
+        y: 132px;
+        width: parent.width - 32px;
+        text: root.label;
+        font-size: 24px;
+        font-weight: root.hero ? 500 : 400;
+        color: Theme.text;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+// Creative Apps Launcher (pure #000000 canvas, NEVER shows character).
+// Cycles smoothly between "carousel", "watch", and "grid" via the top-right switcher.
+export component QuackAppsLauncher inherits Rectangle {
+    in-out property <string> layout-mode: "carousel";
+    in-out property <int> focus-index: 2; // 2 = Sounds centered in 5-item order
+    in property <bool> ha-configured: true;
+    in property <bool> still: false;
+    in property <string> talk-label: "Talk";
+    callback layout-changed(string);
+    callback app-opened(string);
+    callback back();
+    callback sounds-clicked();
+    callback talk-clicked();
+
+    width: 1280px;
+    height: 800px;
+    background: #000000;
+
+    // Top-left Back arrow button (optically centered SVG, symmetric with top-right).
+    QuackCornerButton {
+        x: 22px;
+        y: 18px;
+        icon: QuackIcons.arrow-left;
+        clicked => {
+            Feedback.back();
+            root.back();
+        }
+    }
+
+    // Top-right 4-square view-switcher button cycling carousel -> watch -> grid.
+    QuackCornerButton {
+        x: 1194px;
+        y: 18px;
+        icon: QuackIcons.view-switch;
+        clicked => {
+            if (root.layout-mode == "carousel") {
+                root.layout-mode = "watch";
+            } else if (root.layout-mode == "watch") {
+                root.layout-mode = "grid";
+            } else {
+                root.layout-mode = "carousel";
+            }
+            root.layout-changed(root.layout-mode);
+        }
+    }
+
+    // ---- Mode A: Focus Carousel Arc ----
+    Rectangle {
+        x: 0;
+        y: root.layout-mode == "carousel" ? 0px : 14px;
+        width: parent.width;
+        height: 580px;
+        opacity: root.layout-mode == "carousel" ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: root.still ? 0ms : 280ms; easing: ease-out; }
+        animate y { duration: root.still ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        // Far-left: AirPlay
+        CarouselCard {
+            x: (root.ha-configured ? 208px : 394px) - self.width / 2;
+            y: (root.ha-configured ? 328px : 314px) - self.height / 2;
+            rank: root.ha-configured ? 2 : 1;
+            icon: QuackIcons.airplay;
+            label: "AirPlay";
+            still: root.still;
+            clicked => { root.app-opened("airplay"); }
+        }
+
+        // Near-left: Home (hidden when HA is not configured)
+        if root.ha-configured: CarouselCard {
+            x: 394px - self.width / 2;
+            y: 314px - self.height / 2;
+            rank: 1;
+            icon: QuackIcons.home-house;
+            label: "Home";
+            still: root.still;
+            clicked => { root.app-opened("home"); }
+        }
+
+        // Center Hero: Sounds
+        CarouselCard {
+            x: 640px - self.width / 2;
+            y: 300px - self.height / 2;
+            rank: 0;
+            icon: QuackIcons.sounds-note;
+            label: "Sounds";
+            meta: "Voice & touch packs";
+            still: root.still;
+            clicked => { root.app-opened("sounds"); }
+        }
+
+        // Near-right: YouTube
+        CarouselCard {
+            x: 886px - self.width / 2;
+            y: 314px - self.height / 2;
+            rank: 1;
+            icon: QuackIcons.youtube-play;
+            label: "YouTube";
+            still: root.still;
+            clicked => { root.app-opened("youtube"); }
+        }
+
+        // Far-right: Settings
+        CarouselCard {
+            x: 1072px - self.width / 2;
+            y: 328px - self.height / 2;
+            rank: 2;
+            icon: QuackIcons.settings-cog;
+            label: "Settings";
+            still: root.still;
+            clicked => { root.app-opened("settings"); }
+        }
+
+        // Gold active pill dot indicator
+        HorizontalLayout {
+            x: (parent.width - self.preferred-width) / 2;
+            y: 488px;
+            width: self.preferred-width;
+            height: 8px;
+            spacing: 10px;
+
+            Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #262420; }
+            if root.ha-configured: Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #262420; }
+            Rectangle { width: 28px; height: 8px; border-radius: 4px; background: Theme.accent; }
+            Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #262420; }
+            Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #262420; }
+        }
+    }
+
+    // ---- Mode B: Apple Watch-inspired Obsidian Honeycomb ----
+    Rectangle {
+        x: 0;
+        y: root.layout-mode == "watch" ? 0px : 14px;
+        width: parent.width;
+        height: 580px;
+        opacity: root.layout-mode == "watch" ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: root.still ? 0ms : 280ms; easing: ease-out; }
+        animate y { duration: root.still ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        // Center Hero Pod (180x180)
+        WatchPod {
+            x: 640px - self.width / 2;
+            y: 312px - self.height / 2;
+            diameter: 180px;
+            icon-size: 48px;
+            hero: true;
+            icon: QuackIcons.sounds-note;
+            label: "Sounds";
+            clicked => { root.app-opened("sounds"); }
+        }
+
+        // Upper-left Orbital Pod: Home (only when HA configured)
+        if root.ha-configured: WatchPod {
+            x: 474px - self.width / 2;
+            y: 216px - self.height / 2;
+            diameter: 138px;
+            icon-size: 36px;
+            icon: QuackIcons.home-house;
+            label: "Home";
+            clicked => { root.app-opened("home"); }
+        }
+
+        // Upper-right Orbital Pod: YouTube
+        WatchPod {
+            x: 806px - self.width / 2;
+            y: 216px - self.height / 2;
+            diameter: 138px;
+            icon-size: 36px;
+            icon: QuackIcons.youtube-play;
+            label: "YouTube";
+            clicked => { root.app-opened("youtube"); }
+        }
+
+        // Lower-left Orbital Pod: AirPlay
+        WatchPod {
+            x: 474px - self.width / 2;
+            y: 408px - self.height / 2;
+            diameter: 138px;
+            icon-size: 36px;
+            icon: QuackIcons.airplay;
+            label: "AirPlay";
+            clicked => { root.app-opened("airplay"); }
+        }
+
+        // Lower-right Orbital Pod: Settings
+        WatchPod {
+            x: 806px - self.width / 2;
+            y: 408px - self.height / 2;
+            diameter: 138px;
+            icon-size: 36px;
+            icon: QuackIcons.settings-cog;
+            label: "Settings";
+            clicked => { root.app-opened("settings"); }
+        }
+
+        // Left v1 Satellite Pod: WhatsApp (dashed ring, low opacity)
+        WatchPod {
+            x: 342px - self.width / 2;
+            y: 312px - self.height / 2;
+            diameter: 104px;
+            icon-size: 26px;
+            satellite: true;
+            icon: QuackIcons.whatsapp-bubble;
+            label: "WhatsApp";
+        }
+
+        // Right v1 Satellite Pod: RTSP (dashed ring, low opacity)
+        WatchPod {
+            x: 938px - self.width / 2;
+            y: 312px - self.height / 2;
+            diameter: 104px;
+            icon-size: 26px;
+            satellite: true;
+            icon: QuackIcons.rtsp-cam;
+            label: "RTSP";
+        }
+    }
+
+    // ---- Mode C: Quiet Regular Grid ----
+    Rectangle {
+        x: 0;
+        y: root.layout-mode == "grid" ? 0px : 14px;
+        width: parent.width;
+        height: 580px;
+        opacity: root.layout-mode == "grid" ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: root.still ? 0ms : 280ms; easing: ease-out; }
+        animate y { duration: root.still ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        HorizontalLayout {
+            x: (parent.width - self.preferred-width) / 2;
+            y: 204px;
+            width: self.preferred-width;
+            height: 216px;
+            spacing: 20px;
+
+            GridAppTile {
+                hero: true;
+                icon: QuackIcons.sounds-note;
+                label: "Sounds";
+                clicked => { root.app-opened("sounds"); }
+            }
+
+            if root.ha-configured: GridAppTile {
+                icon: QuackIcons.home-house;
+                label: "Home";
+                clicked => { root.app-opened("home"); }
+            }
+
+            GridAppTile {
+                icon: QuackIcons.youtube-play;
+                label: "YouTube";
+                clicked => { root.app-opened("youtube"); }
+            }
+
+            GridAppTile {
+                icon: QuackIcons.airplay;
+                label: "AirPlay";
+                clicked => { root.app-opened("airplay"); }
+            }
+
+            GridAppTile {
+                icon: QuackIcons.settings-cog;
+                label: "Settings";
+                clicked => { root.app-opened("settings"); }
+            }
+        }
+    }
+
+    // ---- Bottom 3-slot Action Band (centered at x = 640, y = 626) ----
+    BareButton {
+        x: 640px - Grid.slot-dx - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: QuackIcons.sounds-note;
+        label: "Sounds";
+        clicked => { root.sounds-clicked(); }
+    }
+    PrimaryButton {
+        x: 640px - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: Icons.microphone-44;
+        label: root.talk-label;
+        clicked => { root.talk-clicked(); }
+    }
+    BareButton {
+        x: 640px + Grid.slot-dx - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: QuackIcons.clock;
+        label: "Clock";
+        leaves: true;
+        clicked => { root.back(); }
+    }
+}
+
+// One Pack tile in the Quack Voices Grid Library (320x200 thumbnail only — zero full-res RAM decode).
+export struct SoundPackTile {
+    id: string,
+    title: string,
+    subtitle: string,
+    thumb: image,
+    pinned: bool,
+    generated: bool,
+}
+
+// Single 16:10 obsidian card in the Quack Voices Grid Library.
+component SoundLibraryCard inherits Rectangle {
+    in property <SoundPackTile> pack;
+    callback opened(string);
+    callback pin-toggled(string);
+
+    width: 356px;
+    height: 222px;
+    border-radius: 22px;
+    background: #0e1016;
+
+    // Inner clipped media plate (keeps outer rounded hairline crisp in software + GPU renderers).
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 21px;
+        background: #0e1016;
+        clip: true;
+
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.pack.thumb;
+            image-fit: cover;
+        }
+
+        // Subtle top vignette for top-corner badge / pin legibility.
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 68px;
+            background: @linear-gradient(180deg, #00000066 0%, #00000000 100%);
+        }
+
+        // Smooth bottom dark scrim for high-contrast lower-left typography.
+        Rectangle {
+            x: 0;
+            y: parent.height - 118px;
+            width: parent.width;
+            height: 118px;
+            background: @linear-gradient(180deg, #00000000 0%, #00000080 42%, #000000eb 100%);
+        }
+
+        // Tap anywhere on the card body to open full-bleed 1280x800 Quack Voices offline.
+        tile-touch := TouchArea {
+            clicked => {
+                Feedback.tap();
+                root.opened(root.pack.id);
+            }
+        }
+
+        // Tiny subtle gold sparkle badge ONLY on AI-generated Packs (NO "Recording" badge).
+        if root.pack.generated: Rectangle {
+            x: 12px;
+            y: 12px;
+            width: 34px;
+            height: 34px;
+            border-radius: 17px;
+            background: #03050da6;
+            border-width: 1.5px;
+            border-color: Theme.accent.with-alpha(0.65);
+
+            Icon {
+                x: 9px;
+                y: 9px;
+                width: 16px;
+                height: 16px;
+                source: QuackIcons.sparkle;
+                color: Theme.accent;
+            }
+        }
+
+        // Clean circular Pin toggle (warm gold when pinned, muted glass outline when unpinned).
+        Rectangle {
+            x: parent.width - 54px;
+            y: 4px;
+            width: 50px;
+            height: 50px;
+
+            Rectangle {
+                x: 6px;
+                y: 6px;
+                width: 38px;
+                height: 38px;
+                border-radius: 19px;
+                background: root.pack.pinned
+                    ? (pin-touch.pressed ? #3b2d1ae6 : #271f14e6)
+                    : (pin-touch.pressed ? #1a1e28d0 : #03050da6);
+                border-width: 1.5px;
+                border-color: root.pack.pinned ? Theme.accent : #efe9df38;
+
+                Icon {
+                    x: 10px;
+                    y: 10px;
+                    width: 18px;
+                    height: 18px;
+                    source: root.pack.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
+                    color: root.pack.pinned ? Theme.accent : #efe9dfcc;
+                }
+            }
+
+            pin-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.pin-toggled(root.pack.id);
+                }
+            }
+        }
+
+        // Lower-left crisp ivory title + muted multilingual subtitle.
+        Text {
+            x: 16px;
+            y: root.pack.subtitle != "" ? parent.height - 64px : parent.height - 44px;
+            width: parent.width - 32px;
+            text: root.pack.title;
+            font-size: 24px;
+            font-weight: 500;
+            color: #ffffff;
+            overflow: elide;
+        }
+        if root.pack.subtitle != "": Text {
+            x: 16px;
+            y: parent.height - 34px;
+            width: parent.width - 32px;
+            text: root.pack.subtitle;
+            font-size: 16px;
+            color: #efe9dfcc;
+            overflow: elide;
+        }
+    }
+
+    // Anti-aliased outer corner mask so software + GPU renderers both clip bright thumbnails cleanly.
+    Icon {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        source: QuackIcons.card-mask-sound;
+        color: #000000;
+    }
+
+    // Crisp outer border ring drawn above clipped media (warm gold hairline on pinned favorites).
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 22px;
+        border-width: root.pack.pinned ? 1.5px : 1px;
+        border-color: root.pack.pinned ? Theme.accent.with-alpha(0.7) : #262420;
+    }
+}
+
+// Quack Voices Grid Library (pure #000000, NEVER shows character, 320x200 thumbnails only).
+export component QuackSoundsLibrary inherits Rectangle {
+    in property <[SoundPackTile]> packs: [];
+    in property <string> talk-label: "Talk";
+    callback pack-opened(string);
+    callback pin-toggled(string);
+    callback back();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    width: 1280px;
+    height: 800px;
+    background: #000000;
+
+    // Top-left optically centered Back button (cy = 50px).
+    QuackCornerButton {
+        x: 22px;
+        y: 18px;
+        icon: QuackIcons.arrow-left;
+        clicked => {
+            Feedback.back();
+            root.back();
+        }
+    }
+
+    // Quiet centered page title — zero status clutter.
+    Text {
+        x: 120px;
+        y: 26px;
+        width: parent.width - 240px;
+        height: 48px;
+        text: "Sounds";
+        font-size: 32px;
+        font-weight: 400;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // 3-column 16:10 visual grid (pinned favorites first, then recently explored / generated).
+    Flickable {
+        x: 82px;
+        y: 102px;
+        width: 1116px;
+        height: 492px;
+        content-height: max(self.height, ceil(root.packs.length / 3) * 246px - 24px);
+
+        for p[i] in root.packs: SoundLibraryCard {
+            x: mod(i, 3) * (356px + 24px);
+            y: floor(i / 3) * (222px + 24px);
+            pack: p;
+            opened(id) => {
+                root.pack-opened(id);
+            }
+            pin-toggled(id) => {
+                root.pin-toggled(id);
+            }
+        }
+    }
+
+    // Clean 3-slot bottom action band with ~42px safe-area margin above y=800.
+    BareButton {
+        x: 640px - Grid.slot-dx - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: QuackIcons.clock;
+        label: "Clock";
+        leaves: true;
+        clicked => { root.back(); }
+    }
+    PrimaryButton {
+        x: 640px - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: Icons.microphone-44;
+        label: root.talk-label;
+        clicked => { root.talk-clicked(); }
+    }
+    BareButton {
+        x: 640px + Grid.slot-dx - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: QuackIcons.view-switch;
+        label: "Apps";
+        clicked => { root.apps-clicked(); }
+    }
+}
+
+// One installed character Pack tile in the Character Library (compact portrait thumbnail only).
+export struct CharacterTile {
+    id: string,
+    name: string,
+    bg: color,
+    thumb: image,
+    active: bool,
+    enabled: bool,
+}
+
+// Single portrait card in the Character Library grid.
+component CharacterLibraryCard inherits Rectangle {
+    in property <CharacterTile> item;
+    callback selected(string);
+    callback enabled-toggled(string, bool);
+
+    width: 204px;
+    height: 292px;
+    border-radius: 22px;
+    background: root.item.bg;
+
+    // Clipped portrait plate matching the character's declared background (zero box seam).
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 21px;
+        background: root.item.bg;
+        clip: true;
+
+        Image {
+            x: 0;
+            y: 8px;
+            width: parent.width;
+            height: parent.height - 8px;
+            source: root.item.thumb;
+            image-fit: contain;
+            opacity: root.item.enabled ? 1.0 : 0.36;
+        }
+
+        // Smooth bottom dark scrim for crisp lower-left character name & rotation status.
+        Rectangle {
+            x: 0;
+            y: parent.height - 104px;
+            width: parent.width;
+            height: 104px;
+            background: @linear-gradient(180deg, #00000000 0%, #00000099 48%, #000000eb 100%);
+        }
+
+        // Tap card body to select this character live (no restart).
+        card-touch := TouchArea {
+            clicked => {
+                Feedback.tap();
+                root.selected(root.item.id);
+            }
+        }
+
+        // Top-right rotation enable/disable toggle (warm gold check when enabled, muted ring when off).
+        Rectangle {
+            x: parent.width - 48px;
+            y: 4px;
+            width: 44px;
+            height: 44px;
+
+            Rectangle {
+                x: 5px;
+                y: 5px;
+                width: 34px;
+                height: 34px;
+                border-radius: 17px;
+                background: root.item.enabled
+                    ? (toggle-touch.pressed ? #3b2d1ae6 : #271f14e6)
+                    : (toggle-touch.pressed ? #1a1e28d0 : #03050db8);
+                border-width: 1.5px;
+                border-color: root.item.enabled ? Theme.accent : #5e5952;
+
+                if root.item.enabled: Icon {
+                    x: 9px;
+                    y: 9px;
+                    width: 16px;
+                    height: 16px;
+                    source: QuackIcons.check-small;
+                    color: Theme.accent;
+                }
+            }
+
+            toggle-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.enabled-toggled(root.item.id, !root.item.enabled);
+                }
+            }
+        }
+
+        // Lower-left name + active warm-gold indicator dot.
+        HorizontalLayout {
+            x: 16px;
+            y: parent.height - 62px;
+            width: parent.width - 32px;
+            height: 28px;
+            spacing: 8px;
+            alignment: start;
+
+            if root.item.active: Rectangle {
+                width: 8px;
+                height: 28px;
+                Rectangle {
+                    x: 0;
+                    y: 10px;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.accent;
+                }
+            }
+
+            Text {
+                text: root.item.name;
+                font-size: 22px;
+                font-weight: root.item.active ? 500 : 400;
+                color: root.item.enabled ? Theme.text : Theme.text-3;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Text {
+            x: 16px;
+            y: parent.height - 30px;
+            width: parent.width - 32px;
+            text: root.item.active ? "Active" : (root.item.enabled ? "In rotation" : "Off");
+            font-size: 14px;
+            font-weight: root.item.active ? 500 : 400;
+            color: root.item.active ? Theme.accent : (root.item.enabled ? Theme.text-2 : #625c54);
+            overflow: elide;
+        }
+    }
+
+    // Anti-aliased corner mask for razor-sharp rounded corners in software + GPU renderers.
+    Icon {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        source: QuackIcons.card-mask-char;
+        color: #000000;
+    }
+
+    // Crisp outer border ring (warm gold ring when active).
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 22px;
+        border-width: root.item.active ? 2px : 1px;
+        border-color: root.item.active ? Theme.accent : #262420;
+    }
+}
+
+// Character Library (pure #000000, character stage OFF, compact portrait thumbnails).
+export component QuackCharacterLibrary inherits Rectangle {
+    in property <[CharacterTile]> characters: [];
+    in property <string> ready-text: "";
+    in property <string> talk-label: "Talk";
+    callback character-selected(string);
+    callback character-enabled-toggled(string, bool);
+    callback back();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    width: 1280px;
+    height: 800px;
+    background: #000000;
+
+    // Top-left optically centered Back button (cy = 50px).
+    QuackCornerButton {
+        x: 22px;
+        y: 18px;
+        icon: QuackIcons.arrow-left;
+        clicked => {
+            Feedback.back();
+            root.back();
+        }
+    }
+
+    // Quiet centered page header — zero top-bar status chrome.
+    Text {
+        x: 120px;
+        y: 26px;
+        width: parent.width - 240px;
+        height: 48px;
+        text: "Characters";
+        font-size: 32px;
+        font-weight: 400;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Optional subtle ready pill when a background character.create Pack finishes.
+    if root.ready-text != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 92px;
+        width: ready-row.preferred-width;
+        height: 38px;
+        border-radius: 19px;
+        background: #14120e;
+        border-width: 1.5px;
+        border-color: Theme.accent.with-alpha(0.55);
+
+        ready-row := HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 16px;
+            spacing: 8px;
+            alignment: center;
+
+            Rectangle {
+                width: 16px;
+                height: 38px;
+                Icon {
+                    x: 0;
+                    y: 11px;
+                    width: 16px;
+                    height: 16px;
+                    source: QuackIcons.sparkle;
+                    color: Theme.accent;
+                }
+            }
+
+            Text {
+                text: root.ready-text;
+                font-size: 18px;
+                font-weight: 500;
+                color: Theme.accent;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Responsive scrollable 5-column portrait card grid (centers cleanly when <= 5 characters).
+    char-grid := Flickable {
+        x: 90px;
+        y: root.ready-text != "" ? 148px : 118px;
+        width: 1100px;
+        height: root.ready-text != "" ? 448px : 478px;
+        content-height: max(self.height, ceil(root.characters.length / 5) * 316px - 24px);
+
+        property <length> single-row-y: root.characters.length <= 5 ? (self.height - 292px) / 2 : 0px;
+        property <length> row-offset-x: root.characters.length < 5
+            ? (self.width - (root.characters.length * 204px + max(0, root.characters.length - 1) * 20px)) / 2
+            : 0px;
+
+        for c[i] in root.characters: CharacterLibraryCard {
+            x: char-grid.row-offset-x + mod(i, 5) * (204px + 20px);
+            y: char-grid.single-row-y + floor(i / 5) * (292px + 24px);
+            item: c;
+            selected(id) => {
+                root.character-selected(id);
+            }
+            enabled-toggled(id, en) => {
+                root.character-enabled-toggled(id, en);
+            }
+        }
+    }
+
+    // Clean 3-slot bottom action band with ~42px safe-area margin above y=800.
+    BareButton {
+        x: 640px - Grid.slot-dx - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: QuackIcons.clock;
+        label: "Clock";
+        leaves: true;
+        clicked => { root.back(); }
+    }
+    PrimaryButton {
+        x: 640px - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: Icons.microphone-44;
+        label: root.talk-label;
+        clicked => { root.talk-clicked(); }
+    }
+    BareButton {
+        x: 640px + Grid.slot-dx - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: QuackIcons.view-switch;
+        label: "Apps";
+        clicked => { root.apps-clicked(); }
+    }
+}

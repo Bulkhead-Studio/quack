@@ -33,6 +33,36 @@ pub const DEFAULT_RMS_THRESHOLDS: [f32; 3] = [0.08, 0.25, 0.55];
 /// Default RMS envelope window size in milliseconds.
 pub const DEFAULT_FRAME_MS: u32 = 25;
 
+/// Minimum horizontal width (pixels) for a full-bleed 1280×800 Quack Voices pack visual.
+pub const PACK_VISUAL_MIN_WIDTH: u32 = 1280;
+/// Minimum vertical height (pixels) for a full-bleed 1280×800 Quack Voices pack visual.
+pub const PACK_VISUAL_MIN_HEIGHT: u32 = 800;
+/// Accepted landscape aspect-ratio bounds (`width / height`, 16:10 = 1.60).
+pub const PACK_VISUAL_MIN_ASPECT: f32 = 1.45;
+pub const PACK_VISUAL_MAX_ASPECT: f32 = 1.85;
+
+/// Validates that a Quack Voices Pack visual meets the full-bleed 1280×800 16:10 quality gate
+/// (rejecting undersized, portrait, square, or overly stretched assets).
+pub fn validate_pack_visual(width: u32, height: u32) -> Result<(), String> {
+    if width < PACK_VISUAL_MIN_WIDTH || height < PACK_VISUAL_MIN_HEIGHT {
+        return Err(format!(
+            "pack visual {width}x{height} is smaller than minimum {PACK_VISUAL_MIN_WIDTH}x{PACK_VISUAL_MIN_HEIGHT}"
+        ));
+    }
+    if width <= height {
+        return Err(format!(
+            "pack visual {width}x{height} must be landscape (width > height)"
+        ));
+    }
+    let aspect = width as f32 / height as f32;
+    if !(PACK_VISUAL_MIN_ASPECT..=PACK_VISUAL_MAX_ASPECT).contains(&aspect) {
+        return Err(format!(
+            "pack visual {width}x{height} aspect ratio {aspect:.2} is outside 16:10-compatible range {PACK_VISUAL_MIN_ASPECT:.2}..={PACK_VISUAL_MAX_ASPECT:.2}"
+        ));
+    }
+    Ok(())
+}
+
 /// Decoded RGBA image buffer (`Send`, so PNG decoding and matte clamping run off the UI thread).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedRgba {
@@ -969,5 +999,22 @@ mod tests {
         assert_eq!(timeline.pose_at(125), 3, "loud second 100 ms -> pose 3");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_pack_visual_enforces_1280x800_landscape_16_10() {
+        assert!(validate_pack_visual(1280, 800).is_ok());
+        assert!(validate_pack_visual(1920, 1200).is_ok());
+        assert!(validate_pack_visual(1920, 1080).is_ok());
+
+        // Reject undersized, portrait, square, and overly wide assets.
+        assert!(validate_pack_visual(254, 660).is_err());
+        assert!(validate_pack_visual(512, 512).is_err());
+        assert!(validate_pack_visual(1024, 1024).is_err());
+        assert!(validate_pack_visual(1280, 1280).is_err());
+        assert!(validate_pack_visual(800, 1280).is_err());
+        assert!(validate_pack_visual(1279, 800).is_err());
+        assert!(validate_pack_visual(1280, 799).is_err());
+        assert!(validate_pack_visual(2560, 800).is_err());
     }
 }

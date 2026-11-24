@@ -11,6 +11,7 @@ pub mod backlight;
 pub mod bidi;
 pub mod camera;
 pub mod cards;
+pub mod character_switch;
 pub mod control;
 pub mod house;
 pub mod keycombo;
@@ -182,6 +183,28 @@ pub struct MusicView {
     pub artist: String,
     pub album: String,
     pub source: String,
+}
+
+/// One Pack tile of the Quack Voices Grid Library (`320×200` thumbnail only; zero full-res RAM).
+#[derive(Debug, Clone)]
+pub struct SoundPackTileView {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub thumb: Image,
+    pub pinned: bool,
+    pub generated: bool,
+}
+
+/// One installed character Pack tile in the Character Library (compact downscaled portrait thumb).
+#[derive(Debug, Clone)]
+pub struct CharacterTileView {
+    pub id: String,
+    pub name: String,
+    pub bg: Color,
+    pub thumb: Image,
+    pub active: bool,
+    pub enabled: bool,
 }
 
 /// The setters, getters and callbacks of `CompanionWindow` the body uses, with plain Rust
@@ -441,6 +464,48 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_ask_answered(&self, f: impl Fn(bool) + 'static);
     /// Cancel in the question's window (after the yes).
     fn on_ask_cancel(&self, f: impl Fn() + 'static);
+
+    // ---- Project Quack shell controls ----
+    fn set_character_visible(&self, visible: bool);
+    fn get_character_visible(&self) -> bool;
+    fn on_character_visible_changed(&self, f: impl Fn(bool) + 'static);
+    fn set_character_id(&self, id: &str);
+    fn get_character_id(&self) -> String;
+    fn on_character_switch_requested(&self, f: impl Fn(String) + 'static);
+    fn set_outgoing_pose(&self, i: Image);
+    fn set_character_swap_t(&self, t: f32);
+    fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]);
+    fn on_sounds_pack_opened(&self, f: impl Fn(String) + 'static);
+    fn on_sounds_pin_toggled(&self, f: impl Fn(String) + 'static);
+    fn set_character_library_tiles(&self, tiles: &[CharacterTileView]);
+    fn set_character_ready_text(&self, text: &str);
+    fn on_character_enabled_toggled(&self, f: impl Fn(String, bool) + 'static);
+    fn set_clock_face(&self, face: &str);
+    fn get_clock_face(&self) -> String;
+    fn set_apps_layout(&self, layout: &str);
+    fn get_apps_layout(&self) -> String;
+    fn on_apps_layout_changed(&self, f: impl Fn(String) + 'static);
+    fn set_apps_focus(&self, index: i32);
+    fn on_app_opened(&self, f: impl Fn(String) + 'static);
+    fn set_ha_configured(&self, configured: bool);
+    fn set_voice_tool_pill(&self, text: &str, ok: bool, undo_shown: bool);
+    fn on_voice_tool_undo(&self, f: impl Fn() + 'static);
+    fn set_sounds_fullbleed(
+        &self,
+        title: &str,
+        subtitle: &str,
+        image: Image,
+        generated: bool,
+        toast: &str,
+    );
+    fn clear_sounds_fullbleed(&self);
+    fn set_sounds_controls_visible(&self, visible: bool);
+    fn get_sounds_controls_visible(&self) -> bool;
+    fn on_sounds_clicked(&self, f: impl Fn() + 'static);
+    fn on_sounds_again(&self, f: impl Fn() + 'static);
+    fn on_sounds_different(&self, f: impl Fn() + 'static);
+    fn on_sounds_stop(&self, f: impl Fn() + 'static);
+    fn on_sounds_back(&self, f: impl Fn() + 'static);
 }
 
 /// A fact on the "Ricordi" page.
@@ -746,7 +811,11 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_mouth_height(self, h);
             }
             fn set_clock(&self, s: &str) {
-                $m::CompanionWindow::set_clock(self, s.into())
+                $m::CompanionWindow::set_clock(self, s.into());
+                if let Some((hh, mm)) = s.split_once(':') {
+                    $m::CompanionWindow::set_clock_hours(self, hh.into());
+                    $m::CompanionWindow::set_clock_minutes(self, mm.into());
+                }
             }
             fn get_clock(&self) -> String {
                 $m::CompanionWindow::get_clock(self).into()
@@ -1505,6 +1574,149 @@ macro_rules! impl_screen {
             }
             fn on_ha_ok(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_ha_ok(self, f)
+            }
+            fn set_character_visible(&self, visible: bool) {
+                $m::CompanionWindow::set_character_visible(self, visible)
+            }
+            fn get_character_visible(&self) -> bool {
+                $m::CompanionWindow::get_character_visible(self)
+            }
+            fn on_character_visible_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_character_visible_changed(self, f)
+            }
+            fn set_character_id(&self, id: &str) {
+                $m::CompanionWindow::set_character_id(self, id.into())
+            }
+            fn get_character_id(&self) -> String {
+                $m::CompanionWindow::get_character_id(self).into()
+            }
+            fn on_character_switch_requested(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_character_switch_requested(self, move |s| f(s.into()))
+            }
+            fn set_outgoing_pose(&self, i: Image) {
+                $m::CompanionWindow::set_outgoing_pose(self, i)
+            }
+            fn set_character_swap_t(&self, t: f32) {
+                $m::CompanionWindow::set_character_swap_t(self, t)
+            }
+            fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]) {
+                let rows: Vec<$m::SoundPackTile> = packs
+                    .iter()
+                    .map(|p| $m::SoundPackTile {
+                        id: p.id.as_str().into(),
+                        title: p.title.as_str().into(),
+                        subtitle: p.subtitle.as_str().into(),
+                        thumb: p.thumb.clone(),
+                        pinned: p.pinned,
+                        generated: p.generated,
+                    })
+                    .collect();
+                $m::CompanionWindow::set_sounds_library_packs(self, model!(rows))
+            }
+            fn on_sounds_pack_opened(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_sounds_pack_opened(self, move |s| f(s.into()))
+            }
+            fn on_sounds_pin_toggled(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_sounds_pin_toggled(self, move |s| f(s.into()))
+            }
+            fn set_character_library_tiles(&self, tiles: &[CharacterTileView]) {
+                let rows: Vec<$m::CharacterTile> = tiles
+                    .iter()
+                    .map(|t| $m::CharacterTile {
+                        id: t.id.as_str().into(),
+                        name: t.name.as_str().into(),
+                        bg: t.bg,
+                        thumb: t.thumb.clone(),
+                        active: t.active,
+                        enabled: t.enabled,
+                    })
+                    .collect();
+                $m::CompanionWindow::set_character_library_tiles(self, model!(rows))
+            }
+            fn set_character_ready_text(&self, text: &str) {
+                $m::CompanionWindow::set_character_ready_text(self, text.into())
+            }
+            fn on_character_enabled_toggled(&self, f: impl Fn(String, bool) + 'static) {
+                $m::CompanionWindow::on_character_enabled_toggled(self, move |id, en| {
+                    f(id.into(), en)
+                })
+            }
+            fn set_clock_face(&self, face: &str) {
+                $m::CompanionWindow::set_clock_face(self, face.into())
+            }
+            fn get_clock_face(&self) -> String {
+                $m::CompanionWindow::get_clock_face(self).into()
+            }
+            fn set_apps_layout(&self, layout: &str) {
+                $m::CompanionWindow::set_apps_layout(self, layout.into())
+            }
+            fn get_apps_layout(&self) -> String {
+                $m::CompanionWindow::get_apps_layout(self).into()
+            }
+            fn on_apps_layout_changed(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_apps_layout_changed(self, move |s| f(s.into()))
+            }
+            fn set_apps_focus(&self, index: i32) {
+                $m::CompanionWindow::set_apps_focus(self, index)
+            }
+            fn on_app_opened(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_app_opened(self, move |s| f(s.into()))
+            }
+            fn set_ha_configured(&self, configured: bool) {
+                $m::CompanionWindow::set_ha_configured(self, configured)
+            }
+            fn set_voice_tool_pill(&self, text: &str, ok: bool, undo_shown: bool) {
+                $m::CompanionWindow::set_voice_tool_text(self, text.into());
+                $m::CompanionWindow::set_voice_tool_ok(self, ok);
+                $m::CompanionWindow::set_voice_tool_undo_shown(self, undo_shown);
+            }
+            fn on_voice_tool_undo(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_voice_tool_undo(self, f)
+            }
+            fn set_sounds_fullbleed(
+                &self,
+                title: &str,
+                subtitle: &str,
+                image: Image,
+                generated: bool,
+                toast: &str,
+            ) {
+                $m::CompanionWindow::set_sounds_fullbleed(self, true);
+                $m::CompanionWindow::set_sounds_image(self, image);
+                $m::CompanionWindow::set_sounds_subtitle(self, subtitle.into());
+                $m::CompanionWindow::set_sounds_generated(self, generated);
+                $m::CompanionWindow::set_sounds_toast(self, toast.into());
+                $m::CompanionWindow::set_sounds_title(self, title.into());
+            }
+            fn clear_sounds_fullbleed(&self) {
+                $m::CompanionWindow::set_sounds_fullbleed(self, false);
+                $m::CompanionWindow::set_sounds_title(self, "".into());
+                $m::CompanionWindow::set_sounds_subtitle(self, "".into());
+                $m::CompanionWindow::set_sounds_toast(self, "".into());
+                $m::CompanionWindow::set_sounds_generated(self, false);
+                $m::CompanionWindow::set_sounds_controls_visible(self, false);
+                $m::CompanionWindow::set_sounds_image(self, Image::default());
+            }
+            fn set_sounds_controls_visible(&self, visible: bool) {
+                $m::CompanionWindow::set_sounds_controls_visible(self, visible)
+            }
+            fn get_sounds_controls_visible(&self) -> bool {
+                $m::CompanionWindow::get_sounds_controls_visible(self)
+            }
+            fn on_sounds_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_sounds_clicked(self, f)
+            }
+            fn on_sounds_again(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_sounds_again(self, f)
+            }
+            fn on_sounds_different(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_sounds_different(self, f)
+            }
+            fn on_sounds_stop(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_sounds_stop(self, f)
+            }
+            fn on_sounds_back(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_sounds_back(self, f)
             }
         }
     };

@@ -1,0 +1,869 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Headless 1280×800 visual QA renderer and layout verifier for all 13 Project Quack screens.
+//!
+//! Renders PNGs into `<workspace>/out/ui-qa/01..13-*.png` using Slint's software headless renderer
+//! (`Kind::Headless`, zero audio playback) and verifies layout invariants across Clock, Voice Mode,
+//! Full-Bleed Quack Voices (Sounds), and Apps Launcher modes.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use character::{Rgb, State};
+use home_companion::ui::bidi::wrap_rtl_isolate;
+use home_companion::ui::character_switch::{
+    CharacterSwitcher, discover_character_packs, load_portrait_thumbnail,
+};
+use home_companion::ui::renderer::{Kind, prepare_fb};
+use home_companion::ui::screen::{load_pose, save_png};
+use home_companion::ui::sounds_bench::validate_pack_visual;
+use home_companion::ui::{CardView, CharacterTileView, MusicView, Screen, SoundPackTileView};
+use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn load_fullbleed_png(path: &Path) -> Image {
+    let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().expect("png header");
+    let mut data = vec![0u8; reader.output_buffer_size().expect("png buffer size")];
+    let info = reader.next_frame(&mut data).expect("png frame");
+    validate_pack_visual(info.width, info.height)
+        .unwrap_or_else(|e| panic!("{} failed pack visual gate: {e}", path.display()));
+
+    let channels = info.color_type.samples();
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(info.width, info.height);
+    let out = buf.make_mut_slice();
+    for y in 0..info.height {
+        let row = &data[y as usize * info.line_size..];
+        for x in 0..info.width {
+            let p = &row[x as usize * channels..];
+            out[(y * info.width + x) as usize] = match channels {
+                4 => Rgba8Pixel {
+                    r: p[0],
+                    g: p[1],
+                    b: p[2],
+                    a: p[3],
+                },
+                3 => Rgba8Pixel {
+                    r: p[0],
+                    g: p[1],
+                    b: p[2],
+                    a: 255,
+                },
+                _ => Rgba8Pixel {
+                    r: p[0],
+                    g: p[0],
+                    b: p[0],
+                    a: 255,
+                },
+            };
+        }
+    }
+    Image::from_rgba8(buf)
+}
+
+fn tapered_wave(bars: usize, peak: f32) -> Vec<f32> {
+    (0..bars)
+        .map(|i| {
+            let t = i as f32 / (bars.saturating_sub(1).max(1)) as f32;
+            let env = (std::f32::consts::PI * t).sin().powf(1.85);
+            let ripple = 0.58 + 0.42 * ((i as f32 * 0.72).sin().abs());
+            (env * ripple * peak).clamp(0.02, 1.0)
+        })
+        .collect()
+}
+
+fn pixel_at(buf: &SharedPixelBuffer<Rgba8Pixel>, x: usize, y: usize) -> Rgba8Pixel {
+    buf.as_slice()[y * buf.width() as usize + x]
+}
+
+fn count_bright_pixels(
+    buf: &SharedPixelBuffer<Rgba8Pixel>,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    threshold: u8,
+) -> usize {
+    let w = buf.width() as usize;
+    let slice = buf.as_slice();
+    let mut count = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = slice[y * w + x];
+            if p.r >= threshold || p.g >= threshold || p.b >= threshold {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn find_gold_ring_center_x(buf: &SharedPixelBuffer<Rgba8Pixel>) -> usize {
+    find_gold_ring_center_x_in(buf, 0, buf.width() as usize)
+}
+
+fn find_gold_ring_center_x_in(
+    buf: &SharedPixelBuffer<Rgba8Pixel>,
+    x0: usize,
+    x1: usize,
+) -> usize {
+    let w = buf.width() as usize;
+    let slice = buf.as_slice();
+    let mut min_x = usize::MAX;
+    let mut max_x = 0usize;
+    for y in 626..724usize {
+        for x in x0..x1.min(w) {
+            let p = slice[y * w + x];
+            if p.r > 155 && p.g > 110 && p.g < 200 && p.b < 130 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+    }
+    assert!(min_x < max_x, "expected visible warm-gold primary ring");
+    (min_x + max_x) / 2
+}
+
+fn render_and_save<S: Screen>(
+    w: &S,
+    out_dir: &Path,
+    filename: &str,
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    let path = out_dir.join(filename);
+    save_png(w, &path).unwrap_or_else(|e| panic!("save {}: {e}", path.display()));
+    let meta = std::fs::metadata(&path).expect("saved PNG metadata");
+    assert!(
+        meta.len() > 2048,
+        "PNG {} is unexpectedly tiny ({} bytes)",
+        path.display(),
+        meta.len()
+    );
+    let snap = w.window().take_snapshot().expect("snapshot");
+    assert_eq!(snap.width(), 1280);
+    assert_eq!(snap.height(), 800);
+    snap
+}
+
+fn render_all<S: Screen>(w: &S) {
+    let root = repo_root();
+    let out_dir = root.join("out/ui-qa");
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    // Load Alfred character & flattened poses for stage-left screens.
+    let alfred_dir = root.join("characters/alfred");
+    let alfred = character::load(&alfred_dir).expect("load alfred character");
+    let (idle_rel, idle_crop) = alfred.pose(State::Idle);
+    let alfred_idle =
+        load_pose(&alfred_dir.join(idle_rel), idle_crop, alfred.background).expect("idle pose");
+    let (speak_rel, speak_crop) = alfred.pose(State::Speaking);
+    let alfred_speaking = load_pose(&alfred_dir.join(speak_rel), speak_crop, alfred.background)
+        .expect("speaking pose");
+
+    // Load 1280x800 full-bleed Sound Pack fixtures.
+    let sounds_dir = root.join("crates/spike-ui/fixtures/sounds");
+    let duck_img = load_fullbleed_png(&sounds_dir.join("mallard-duck.png"));
+    let alien_img = load_fullbleed_png(&sounds_dir.join("alien-underwater.png"));
+
+    // Base shell setup (still=true so all animations settle immediately for deterministic QA frames).
+    w.set_still(true);
+    w.set_character_name("Alfred");
+    w.set_character_background(Color::from_rgb_u8(0x03, 0x05, 0x0d));
+    w.set_color_listening(Color::from_rgb_u8(0x28, 0xc8, 0xe6));
+    w.set_color_thinking(Color::from_rgb_u8(0x96, 0x6e, 0xf0));
+    w.set_color_speaking(Color::from_rgb_u8(0xf5, 0xaa, 0x3c));
+    w.set_color_error(Color::from_rgb_u8(0xeb, 0x46, 0x46));
+    w.set_phrase_listening("I'm listening…");
+    w.set_clock("07:24");
+    w.set_date("Tuesday 24 November");
+    w.set_weather(Some(("partlycloudy", "Partly cloudy", "21°")));
+    w.set_ha_configured(true);
+    let pasta_cards = vec![CardView {
+        kind: "timer",
+        title: "Pasta".into(),
+        text: String::new(),
+        left: "04:12".into(),
+        remaining: 0.68,
+        paused: false,
+    }];
+    w.set_cards(&pasta_cards);
+
+    // 1. 01-clock-flip-default.png (#000000, character OFF, Flip Clock, unified axis x=640)
+    w.clear_sounds_fullbleed();
+    w.set_night(false, "", false);
+    w.set_character_visible(false);
+    w.set_clock_face("flip");
+    w.set_page("home");
+    w.set_state("home");
+    let s1 = render_and_save(w, &out_dir, "01-clock-flip-default.png");
+    let bg1 = pixel_at(&s1, 16, 16);
+    assert_eq!((bg1.r, bg1.g, bg1.b), (0, 0, 0), "default bg must be #000000");
+    let ring1_cx = find_gold_ring_center_x(&s1);
+    assert!(ring1_cx.abs_diff(640) <= 3, "clock-flip default ring cx={ring1_cx}");
+    assert_eq!(
+        count_bright_pixels(&s1, 300, 772, 980, 798, 40),
+        0,
+        "bottom safe-area margin (y=772..798) must remain clean dark"
+    );
+
+    // 2. 02-clock-flip-alfred.png (#03050d seamless with Alfred stage-left, axis x=840)
+    w.set_pose(alfred_idle.clone());
+    w.set_character_visible(true);
+    let s2 = render_and_save(w, &out_dir, "02-clock-flip-alfred.png");
+    let bg2 = pixel_at(&s2, 4, 4);
+    assert_eq!(
+        (bg2.r, bg2.g, bg2.b),
+        (0x03, 0x05, 0x0d),
+        "character-on bg must be exact #03050d"
+    );
+    let ring2_cx = find_gold_ring_center_x(&s2);
+    assert!(ring2_cx.abs_diff(840) <= 3, "clock-flip alfred ring cx={ring2_cx}");
+    assert!(
+        count_bright_pixels(&s2, 60, 80, 380, 740, 80) > 2500,
+        "Alfred sprite should be visibly painted stage-left"
+    );
+
+    // 3. 03-clock-minimal.png (#000000, Mint Light Minimal Clock)
+    w.set_character_visible(false);
+    w.set_clock_face("minimal");
+    let s3 = render_and_save(w, &out_dir, "03-clock-minimal.png");
+    let bg3 = pixel_at(&s3, 16, 16);
+    assert_eq!((bg3.r, bg3.g, bg3.b), (0, 0, 0));
+    assert!(count_bright_pixels(&s3, 400, 120, 880, 320, 160) > 4000);
+
+    // 4. 04-clock-night.png (#000000, dim #5c5750 clock + alarm 07:00, zero bright chrome)
+    w.set_clock("23:48");
+    w.set_clock_face("night");
+    w.set_night(true, "07:00", true);
+    let s4 = render_and_save(w, &out_dir, "04-clock-night.png");
+    let bg4 = pixel_at(&s4, 16, 16);
+    assert_eq!((bg4.r, bg4.g, bg4.b), (0, 0, 0));
+    assert_eq!(
+        count_bright_pixels(&s4, 0, 0, 1280, 800, 140),
+        0,
+        "Night mode must have ZERO bright pixels >= 140"
+    );
+    assert!(
+        count_bright_pixels(&s4, 380, 240, 900, 520, 50) > 2000,
+        "Night clock and alarm should be softly visible"
+    );
+
+    // Restore daytime clock for subsequent screens
+    w.set_night(false, "", false);
+    w.set_clock("07:24");
+    w.set_clock_face("flip");
+
+    // 5. 05-voice-listening.png (#000000, cyan wave centered at x=640, thin cyan-ring Stop)
+    w.set_character_visible(false);
+    w.set_wave(&tapered_wave(55, 0.78));
+    w.set_heard("");
+    w.set_answer("");
+    w.set_voice_tool_pill("", true, false);
+    w.set_state("listening");
+    let s5 = render_and_save(w, &out_dir, "05-voice-listening.png");
+    let bg5 = pixel_at(&s5, 16, 16);
+    assert_eq!((bg5.r, bg5.g, bg5.b), (0, 0, 0));
+    assert!(
+        count_bright_pixels(&s5, 340, 140, 940, 320, 140) > 1500,
+        "Listening cyan sound waves must render visibly"
+    );
+
+    // 6. 06-voice-hebrew-tool.png (#000000, Hebrew RTL utterance/reply + green-dot Undo pill)
+    w.set_character_visible(false);
+    w.set_wave(&tapered_wave(55, 0.85));
+    w.set_heard(&wrap_rtl_isolate("כבה את האור במטבח"));
+    w.set_answer(&wrap_rtl_isolate("כיביתי את האור במטבח."));
+    w.set_voice_tool_pill("Kitchen light · Off", true, true);
+    w.set_state("speaking");
+    let s6 = render_and_save(w, &out_dir, "06-voice-hebrew-tool.png");
+    assert!(count_bright_pixels(&s6, 260, 300, 1020, 560, 140) > 2000);
+
+    // 7. 07-voice-russian-creating.png (#03050d + Alfred speaking stage-left, Cyrillic + gold creating pill)
+    w.set_pose(alfred_speaking);
+    w.set_character_visible(true);
+    w.set_wave(&tapered_wave(55, 0.82));
+    w.set_heard("Покажи утку в пещере");
+    w.set_answer("Хорошо, создаю утку в пещере…");
+    w.set_voice_tool_pill("Creating \"Duck in a cave\"", false, false);
+    w.set_state("speaking");
+    let s7 = render_and_save(w, &out_dir, "07-voice-russian-creating.png");
+    let bg7 = pixel_at(&s7, 4, 4);
+    assert_eq!((bg7.r, bg7.g, bg7.b), (0x03, 0x05, 0x0d));
+    assert!(count_bright_pixels(&s7, 480, 300, 1200, 560, 140) > 2000);
+
+    // Return to home state before Sounds overlay tests.
+    w.set_state("home");
+    w.set_voice_tool_pill("", true, false);
+    w.set_character_visible(false);
+
+    // 8. 08-sounds-duck-clean.png (Full-bleed 1280x800 Mallard Duck, controls OFF, no Recording badge)
+    let duck_sub = format!("{} · Утка", wrap_rtl_isolate("ברווז"));
+    w.set_sounds_controls_visible(false);
+    w.set_sounds_fullbleed("Mallard Duck", &duck_sub, duck_img.clone(), false, "");
+    let s8 = render_and_save(w, &out_dir, "08-sounds-duck-clean.png");
+    assert!(
+        count_bright_pixels(&s8, 40, 640, 500, 770, 180) > 1500,
+        "Lower-left Mallard Duck title must be bright and legible"
+    );
+
+    // 9. 09-sounds-duck-controls.png (Full-bleed Mallard Duck, controls ON: Back + Dice/Replay/Stop + toast)
+    w.set_sounds_fullbleed(
+        "Mallard Duck",
+        &duck_sub,
+        duck_img,
+        false,
+        "Duck in a cave",
+    );
+    w.set_sounds_controls_visible(true);
+    let s9 = render_and_save(w, &out_dir, "09-sounds-duck-controls.png");
+    assert!(
+        count_bright_pixels(&s9, 980, 680, 1250, 770, 140) > 600,
+        "Lower-right icon-only glass controls must be visible when toggled ON"
+    );
+
+    // 10. 10-sounds-alien-generated.png (Full-bleed Tiny Alien Underwater, generated=true sparkle badge)
+    let alien_sub = format!(
+        "{} · Пришелец под водой",
+        wrap_rtl_isolate("חייזר קטן מתחת למים")
+    );
+    w.set_sounds_controls_visible(false);
+    w.set_sounds_fullbleed("Tiny Alien Underwater", &alien_sub, alien_img, true, "");
+    let s10 = render_and_save(w, &out_dir, "10-sounds-alien-generated.png");
+    assert!(
+        count_bright_pixels(&s10, 1136, 28, 1180, 72, 160) > 40,
+        "AI-generated sparkle badge must be visible at top-right"
+    );
+
+    // Clear Sounds overlay for Apps Launcher tests.
+    w.clear_sounds_fullbleed();
+    // Explicitly leave character_visible=true to verify Apps NEVER renders Alfred or #03050d!
+    w.set_pose(alfred_idle);
+    w.set_character_visible(true);
+    w.set_ha_configured(true);
+    w.set_page("apps");
+
+    // 11. 11-apps-carousel.png
+    w.set_apps_layout("carousel");
+    let s11 = render_and_save(w, &out_dir, "11-apps-carousel.png");
+    let bg11 = pixel_at(&s11, 16, 200);
+    assert_eq!(
+        (bg11.r, bg11.g, bg11.b),
+        (0, 0, 0),
+        "Apps must always use pure #000000 and never show character"
+    );
+    assert!(find_gold_ring_center_x(&s11).abs_diff(640) <= 3);
+
+    // 12. 12-apps-watch.png
+    w.set_apps_layout("watch");
+    let s12 = render_and_save(w, &out_dir, "12-apps-watch.png");
+    let bg12 = pixel_at(&s12, 16, 200);
+    assert_eq!((bg12.r, bg12.g, bg12.b), (0, 0, 0));
+    assert!(find_gold_ring_center_x(&s12).abs_diff(640) <= 3);
+
+    // 13. 13-apps-grid.png
+    w.set_apps_layout("grid");
+    let s13 = render_and_save(w, &out_dir, "13-apps-grid.png");
+    let bg13 = pixel_at(&s13, 16, 200);
+    assert_eq!((bg13.r, bg13.g, bg13.b), (0, 0, 0));
+    assert!(find_gold_ring_center_x(&s13).abs_diff(640) <= 3);
+}
+
+#[test]
+fn render_all_13_quack_ui_screens() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    render_all(&prepared.screen);
+    verify_dynamic_family_character_switching(&prepared.screen);
+    render_sounds_library_grid(&prepared.screen);
+    render_real_family_props_and_character_library(&prepared.screen);
+}
+
+fn write_family_pose_png(path: &Path, width: u32, height: u32) {
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            // Pure #000000 matte background with a stylized obsidian-and-gold portrait silhouette.
+            let cx = width as f32 * 0.5;
+            let dx = x as f32 - cx;
+            let dy_head = y as f32 - height as f32 * 0.24;
+            let in_head = (dx * dx + dy_head * dy_head) <= (width as f32 * 0.13).powi(2);
+            let dy_body = y as f32 - height as f32 * 0.65;
+            let in_torso = y >= (height as f32 * 0.38) as u32
+                && y <= (height as f32 * 0.92) as u32
+                && (dx / (width as f32 * 0.24)).powi(2) + (dy_body / (height as f32 * 0.32)).powi(2)
+                    <= 1.0;
+            let on_collar = y >= (height as f32 * 0.37) as u32
+                && y <= (height as f32 * 0.42) as u32
+                && dx.abs() < width as f32 * 0.08;
+            let (r, g, b) = if on_collar {
+                (0xd4, 0xab, 0x63) // warm gold collar accent
+            } else if in_head {
+                (0xd9, 0xbe, 0xa0) // warm portrait tone
+            } else if in_torso {
+                (0x1c, 0x20, 0x2a) // quiet obsidian coat
+            } else {
+                (0x00, 0x00, 0x00) // exact #000000 matte background
+            };
+            let off = ((y * width + x) * 4) as usize;
+            pixels[off] = r;
+            pixels[off + 1] = g;
+            pixels[off + 2] = b;
+            pixels[off + 3] = 255;
+        }
+    }
+    let file = std::fs::File::create(path).expect("create family pose png");
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().expect("write family png header");
+    writer.write_image_data(&pixels).expect("write family png");
+}
+
+fn create_temp_family_character_pack(root: &Path) {
+    let dir = root.join("family-member");
+    let poses = dir.join("poses");
+    std::fs::create_dir_all(&poses).expect("create temp family poses dir");
+    std::fs::write(
+        dir.join("character.toml"),
+        r##"format = 1
+id = "family-member"
+name = "Noa"
+license = "CC0-1.0"
+authors = ["Project Quack"]
+languages = ["en"]
+wake_word = "Hey Quack"
+crop = [128, 0, 640, 800]
+mouth = [330, 170, 440, 230]
+
+[colors]
+background = "#000000"
+idle = "#d4ab63"
+listening = "#28c8e6"
+thinking = "#966ef0"
+speaking = "#f5aa3c"
+error = "#eb4646"
+
+[phrases.en]
+idle = "Say \"Hey Quack\""
+listening = "I'm listening…"
+thinking = "Thinking…"
+error = "I didn't catch that"
+offline = "Offline"
+"##,
+    )
+    .expect("write family character.toml");
+
+    for state in ["idle", "listening", "thinking", "speaking", "error"] {
+        write_family_pose_png(&poses.join(format!("{state}.png")), 768, 800);
+    }
+}
+
+fn verify_dynamic_family_character_switching<S: Screen>(w: &S) {
+    let root = repo_root();
+    let out_dir = root.join("out/ui-qa");
+    let tmp_chars = std::env::temp_dir().join(format!("quack-family-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_chars);
+    create_temp_family_character_pack(&tmp_chars);
+
+    // Discovery sees both the built-in Alfred pack (#03050d) and the family pack (#000000).
+    let discovered_tmp = discover_character_packs(&tmp_chars);
+    assert_eq!(discovered_tmp.len(), 1);
+    assert_eq!(discovered_tmp[0].id, "family-member");
+    assert_eq!(discovered_tmp[0].background, Rgb(0, 0, 0));
+
+    let mut switcher =
+        CharacterSwitcher::new(vec![root.join("characters"), tmp_chars.clone()]).expect("switcher");
+    assert_eq!(
+        switcher.active_decoded_bytes(),
+        0,
+        "characters start off with zero decoded bitmaps in RAM"
+    );
+
+    // Prepare daytime Flip Clock home screen.
+    w.clear_sounds_fullbleed();
+    w.set_still(true);
+    w.set_night(false, "", false);
+    w.set_clock("07:24");
+    w.set_clock_face("flip");
+    w.set_page("home");
+    w.set_state("home");
+    w.set_character_visible(false);
+
+    // 1. Live switch to Alfred (#03050d) off the UI thread.
+    switcher
+        .request_switch(w, "alfred", "en")
+        .expect("queue alfred");
+    let loaded_id = switcher
+        .wait_and_apply(w, State::Idle, Duration::from_secs(10))
+        .expect("apply alfred");
+    assert_eq!(loaded_id, "alfred");
+    assert_eq!(switcher.active_id(), Some("alfred"));
+    assert_eq!(switcher.active_background(), Some(Rgb(0x03, 0x05, 0x0d)));
+    let alfred_bytes = switcher.active_decoded_bytes();
+    assert!(alfred_bytes > 0, "alfred bitmaps decoded");
+    assert_eq!(w.get_character_id(), "alfred");
+
+    // While character_visible == false, window stays pure #000000 even with Alfred loaded.
+    let snap_off = w.window().take_snapshot().expect("snapshot off");
+    let bg_off = pixel_at(&snap_off, 4, 4);
+    assert_eq!((bg_off.r, bg_off.g, bg_off.b), (0, 0, 0));
+
+    // Show Alfred: window switches seamlessly to #03050d.
+    w.set_character_visible(true);
+    let snap_alfred = w.window().take_snapshot().expect("snapshot alfred");
+    let bg_alfred = pixel_at(&snap_alfred, 4, 4);
+    assert_eq!((bg_alfred.r, bg_alfred.g, bg_alfred.b), (0x03, 0x05, 0x0d));
+
+    // 2. Live switch to family-member (#000000): decode-first keeps Alfred visible with ZERO
+    // blank flash while family-member decodes off the UI thread.
+    switcher
+        .request_switch(w, "family-member", "en")
+        .expect("queue family-member");
+    assert_eq!(
+        switcher.active_id(),
+        Some("alfred"),
+        "outgoing character must remain visible while incoming pack decodes off-thread"
+    );
+    assert_eq!(switcher.active_decoded_bytes(), alfred_bytes);
+
+    let loaded_family = switcher
+        .wait_and_apply(w, State::Idle, Duration::from_secs(10))
+        .expect("apply family-member");
+    assert_eq!(loaded_family, "family-member");
+    assert_eq!(switcher.active_id(), Some("family-member"));
+    assert_eq!(switcher.active_background(), Some(Rgb(0, 0, 0)));
+    assert_eq!(w.get_character_id(), "family-member");
+    assert!(
+        switcher.is_transitioning(),
+        "300ms crossfade holds outgoing pose until transition completes"
+    );
+    assert_eq!(switcher.outgoing_decoded_bytes(), alfred_bytes);
+
+    // Finish the 300ms transition: outgoing Alfred bitmaps are evicted immediately -> flat 1-Pack RAM.
+    switcher.finish_transition(w);
+    assert!(!switcher.is_transitioning());
+    assert_eq!(switcher.outgoing_decoded_bytes(), 0);
+    assert_eq!(switcher.last_evicted_id(), Some("alfred"));
+    assert_eq!(switcher.evicted_count(), 1);
+    let family_bytes = switcher.active_decoded_bytes();
+    assert!(family_bytes > 0 && family_bytes < alfred_bytes * 2);
+
+    // Render 1280x800 headless screenshot with family-member on pure #000000 (zero seam!).
+    let s14 = render_and_save(w, &out_dir, "14-character-switch-family.png");
+    let bg_family = pixel_at(&s14, 4, 4);
+    assert_eq!(
+        (bg_family.r, bg_family.g, bg_family.b),
+        (0, 0, 0),
+        "family-member pure-black background must render seamlessly as #000000"
+    );
+    assert!(
+        count_bright_pixels(&s14, 80, 100, 380, 720, 80) > 1500,
+        "family-member portrait should be visibly painted stage-left"
+    );
+    assert!(find_gold_ring_center_x(&s14).abs_diff(840) <= 3);
+
+    // 3. Switch live BACK to Alfred (#03050d): decode-first, crossfade, then post-transition eviction.
+    switcher
+        .request_switch(w, "alfred", "en")
+        .expect("queue alfred again");
+    assert_eq!(switcher.active_id(), Some("family-member"));
+
+    switcher
+        .wait_and_apply(w, State::Idle, Duration::from_secs(10))
+        .expect("re-apply alfred");
+    assert_eq!(switcher.active_id(), Some("alfred"));
+    assert_eq!(switcher.active_background(), Some(Rgb(0x03, 0x05, 0x0d)));
+    assert_eq!(switcher.outgoing_decoded_bytes(), family_bytes);
+
+    switcher.finish_transition(w);
+    assert_eq!(switcher.outgoing_decoded_bytes(), 0);
+    assert_eq!(switcher.last_evicted_id(), Some("family-member"));
+    assert_eq!(switcher.evicted_count(), 2);
+    assert_eq!(switcher.active_decoded_bytes(), alfred_bytes);
+
+    let snap_back = w.window().take_snapshot().expect("snapshot back to alfred");
+    let bg_back = pixel_at(&snap_back, 4, 4);
+    assert_eq!((bg_back.r, bg_back.g, bg_back.b), (0x03, 0x05, 0x0d));
+
+    // Toggling characters OFF evicts the remaining active character too (0 bytes in RAM).
+    switcher.evict_active(w);
+    assert_eq!(switcher.active_decoded_bytes(), 0);
+    assert_eq!(switcher.outgoing_decoded_bytes(), 0);
+    assert_eq!(switcher.last_evicted_id(), Some("alfred"));
+
+    let _ = std::fs::remove_dir_all(&tmp_chars);
+}
+
+fn load_thumb_320x200(path: &Path) -> Image {
+    let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().expect("thumb png header");
+    let mut data = vec![0u8; reader.output_buffer_size().expect("thumb png size")];
+    let info = reader.next_frame(&mut data).expect("thumb png frame");
+    assert_eq!(
+        (info.width, info.height),
+        (320, 200),
+        "Sounds Library thumbnail {} must be exact 320x200 (zero full-res decode in grid RAM)",
+        path.display()
+    );
+    let channels = info.color_type.samples();
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(info.width, info.height);
+    let out = buf.make_mut_slice();
+    for y in 0..info.height {
+        let row = &data[y as usize * info.line_size..];
+        for x in 0..info.width {
+            let p = &row[x as usize * channels..];
+            out[(y * info.width + x) as usize] = match channels {
+                4 => Rgba8Pixel { r: p[0], g: p[1], b: p[2], a: p[3] },
+                3 => Rgba8Pixel { r: p[0], g: p[1], b: p[2], a: 255 },
+                _ => Rgba8Pixel { r: p[0], g: p[0], b: p[0], a: 255 },
+            };
+        }
+    }
+    Image::from_rgba8(buf)
+}
+
+fn render_sounds_library_grid<S: Screen>(w: &S) {
+    let root = repo_root();
+    let out_dir = root.join("out/ui-qa");
+    let thumbs_dir = root.join("crates/spike-ui/fixtures/sounds/thumbs");
+
+    let packs = vec![
+        // Row 1: Pinned favorites first (protected from 112 MiB LRU eviction).
+        SoundPackTileView {
+            id: "mallard-duck".into(),
+            title: "Mallard Duck".into(),
+            subtitle: format!("{} · Утка", wrap_rtl_isolate("ברווז")),
+            thumb: load_thumb_320x200(&thumbs_dir.join("mallard-duck.png")),
+            pinned: true,
+            generated: false,
+        },
+        SoundPackTileView {
+            id: "dump-truck".into(),
+            title: "Dump Truck".into(),
+            subtitle: format!("{} · Самосвал", wrap_rtl_isolate("משאית עפר")),
+            thumb: load_thumb_320x200(&thumbs_dir.join("dump-truck.png")),
+            pinned: true,
+            generated: false,
+        },
+        SoundPackTileView {
+            id: "hammer".into(),
+            title: "Hammer".into(),
+            subtitle: format!("{} · Молоток", wrap_rtl_isolate("פטיש")),
+            thumb: load_thumb_320x200(&thumbs_dir.join("hammer.png")),
+            pinned: true,
+            generated: false,
+        },
+        // Row 2: Recently explored & AI-generated Packs (tiny sparkle ONLY on generated).
+        SoundPackTileView {
+            id: "alien-underwater".into(),
+            title: "Tiny Alien".into(),
+            subtitle: format!("{} · Пришелец", wrap_rtl_isolate("חייזר קטן")),
+            thumb: load_thumb_320x200(&thumbs_dir.join("alien-underwater.png")),
+            pinned: false,
+            generated: true,
+        },
+        SoundPackTileView {
+            id: "fighter-jet".into(),
+            title: "Fighter Jet".into(),
+            subtitle: format!("{} · Истребитель", wrap_rtl_isolate("מטוס קרב")),
+            thumb: load_thumb_320x200(&thumbs_dir.join("jet.png")),
+            pinned: false,
+            generated: false,
+        },
+        SoundPackTileView {
+            id: "duck-in-cave".into(),
+            title: "Duck in a Cave".into(),
+            subtitle: format!("{} · Утка в пещере", wrap_rtl_isolate("ברווז במערה")),
+            thumb: load_thumb_320x200(&thumbs_dir.join("duck-cave.png")),
+            pinned: false,
+            generated: true,
+        },
+    ];
+
+    w.clear_sounds_fullbleed();
+    w.set_still(true);
+    w.set_night(false, "", false);
+    // Keep character_visible=true to prove Sounds Library NEVER shows the character.
+    w.set_character_visible(true);
+    w.set_sounds_library_packs(&packs);
+    w.set_state("home");
+    w.set_page("sounds-library");
+
+    let s15 = render_and_save(w, &out_dir, "15-sounds-library-grid.png");
+    let bg15 = pixel_at(&s15, 16, 200);
+    assert_eq!(
+        (bg15.r, bg15.g, bg15.b),
+        (0, 0, 0),
+        "Sounds Library must use pure #000000 and never show character"
+    );
+    assert!(
+        count_bright_pixels(&s15, 82, 102, 1198, 590, 120) > 25_000,
+        "3x2 Sounds Library thumbnail grid must render rich visual tiles"
+    );
+    assert!(find_gold_ring_center_x(&s15).abs_diff(640) <= 3);
+    assert_eq!(
+        count_bright_pixels(&s15, 300, 772, 980, 798, 40),
+        0,
+        "Sounds Library bottom safe-area margin (y=772..798) must remain clean dark"
+    );
+}
+
+fn render_real_family_props_and_character_library<S: Screen>(w: &S) {
+    let root = repo_root();
+    let chars_root = root.join("characters");
+    let out_dir = root.join("out/ui-qa");
+
+    // 1. Discover all 5 real installed character kits: alfred, guy, character_a, character_c, character_b.
+    let discovered = discover_character_packs(&chars_root);
+    for expected in ["alfred", "guy", "character_a", "character_c", "character_b"] {
+        assert!(
+            discovered.iter().any(|p| p.id == expected),
+            "expected installed kit '{expected}' in {}",
+            chars_root.display()
+        );
+    }
+
+    // Verify per-state crop_override is respected (e.g., character_b offline/sleeping vs idle).
+    let character_b = character::load(&chars_root.join("character_b")).expect("load character_b");
+    let (_, lulu_idle_crop) = character_b.pose(State::Idle);
+    let (_, lulu_offline_crop) = character_b.pose(State::Offline);
+    assert_ne!(
+        lulu_idle_crop, lulu_offline_crop,
+        "character_b crop_override must yield distinct offline crop"
+    );
+
+    // 2. Live switch to real family kit `guy` and render with custom transparent RGBA music prop
+    // + unified x=840 Flip Clock right column -> 16-character-family-props.png.
+    let mut switcher = CharacterSwitcher::new(vec![chars_root.clone()]).expect("switcher");
+    switcher
+        .request_switch(w, "guy", "en")
+        .expect("switch to guy");
+    let loaded = switcher
+        .wait_and_apply(w, State::Idle, Duration::from_secs(10))
+        .expect("apply guy");
+    assert_eq!(loaded, "guy");
+    assert_eq!(switcher.active_accent(), Some(Rgb(0x6b, 0x8e, 0x7b)));
+    assert!(switcher.active_has_dnd_prop(), "guy must load custom dnd.png prop");
+    assert!(
+        switcher.active_has_music_prop(),
+        "guy must load custom music.png prop"
+    );
+    switcher.finish_transition(w);
+
+    w.clear_sounds_fullbleed();
+    w.set_still(true);
+    w.set_night(false, "", false);
+    w.set_clock("07:24");
+    w.set_date("Tuesday 24 November");
+    w.set_weather(Some(("partlycloudy", "Partly cloudy", "21°")));
+    w.set_clock_face("flip");
+    w.set_cards(&[CardView {
+        kind: "timer",
+        title: "Pasta".into(),
+        text: String::new(),
+        left: "04:12".into(),
+        remaining: 0.68,
+        paused: false,
+    }]);
+    w.set_music(Some(&MusicView {
+        title: "Clair de lune".into(),
+        artist: "Debussy".into(),
+        album: String::new(),
+        source: "AirPlay".into(),
+    }));
+    w.set_music_cover(None, false);
+    w.set_dnd(false, "");
+    w.set_character_visible(true);
+    w.set_state("home");
+    w.set_page("home");
+
+    let s16 = render_and_save(w, &out_dir, "16-character-family-props.png");
+    let bg16 = pixel_at(&s16, 4, 4);
+    assert_eq!((bg16.r, bg16.g, bg16.b), (0x03, 0x05, 0x0d));
+    assert!(find_gold_ring_center_x_in(&s16, 440, 1280).abs_diff(840) <= 3);
+    assert!(
+        count_bright_pixels(&s16, 8, 520, 175, 760, 45) > 250,
+        "guy custom music.png floor prop should be visibly rendered stage-left"
+    );
+
+    // Switch live to `character_a`, finish transition, and verify old `guy` + props evicted cleanly.
+    switcher
+        .request_switch(w, "character_a", "en")
+        .expect("switch to character_a");
+    switcher
+        .wait_and_apply(w, State::Idle, Duration::from_secs(10))
+        .expect("apply character_a");
+    assert_eq!(switcher.active_accent(), Some(Rgb(0x8b, 0x7a, 0xa8)));
+    assert!(switcher.active_has_dnd_prop() && switcher.active_has_music_prop());
+    switcher.finish_transition(w);
+    assert_eq!(switcher.outgoing_decoded_bytes(), 0);
+    assert_eq!(switcher.last_evicted_id(), Some("guy"));
+
+    // Clean up music prop before rendering Character Library.
+    w.set_music(None);
+
+    // 3. Render Character Library (pure #000000, character stage OFF) showing all 5 real kits
+    // with compact downscaled portrait thumbnails (NOT 1024x1024), active gold ring, and toggles.
+    let order = ["alfred", "guy", "character_a", "character_c", "character_b"];
+    let mut tiles = Vec::with_capacity(order.len());
+    for id in order {
+        let pack = discovered
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("missing pack {id}"));
+        let thumb = load_portrait_thumbnail(pack, 204, 280).expect("load portrait thumbnail");
+        let sz = thumb.size();
+        assert!(
+            sz.width <= 204 && sz.height <= 280,
+            "character library thumbnail for {id} must be compact (got {}x{})",
+            sz.width,
+            sz.height
+        );
+        tiles.push(CharacterTileView {
+            id: pack.id.clone(),
+            name: pack.name.clone(),
+            bg: Color::from_rgb_u8(pack.background.0, pack.background.1, pack.background.2),
+            thumb,
+            active: pack.id == "guy",
+            enabled: pack.id != "character_b",
+        });
+    }
+
+    w.set_character_library_tiles(&tiles);
+    w.set_character_ready_text("New kit ready · character_b");
+    w.set_character_visible(true); // Prove Character Library NEVER shows stage-left character!
+    w.set_state("home");
+    w.set_page("character-library");
+
+    let s17 = render_and_save(w, &out_dir, "17-character-library.png");
+    let bg17 = pixel_at(&s17, 16, 200);
+    assert_eq!(
+        (bg17.r, bg17.g, bg17.b),
+        (0, 0, 0),
+        "Character Library must render on pure #000000 with character stage OFF"
+    );
+    assert!(
+        count_bright_pixels(&s17, 90, 148, 1190, 560, 80) > 15_000,
+        "Character Library must visibly render all 5 portrait cards"
+    );
+    assert!(find_gold_ring_center_x(&s17).abs_diff(640) <= 3);
+    assert_eq!(
+        count_bright_pixels(&s17, 300, 772, 980, 798, 40),
+        0,
+        "Character Library bottom safe-area margin (y=772..798) must remain clean dark"
+    );
+
+    switcher.evict_active(w);
+    assert_eq!(switcher.active_decoded_bytes(), 0);
+}

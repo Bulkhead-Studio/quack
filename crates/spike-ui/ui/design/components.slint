@@ -90,6 +90,7 @@ export component PrimaryButton inherits Rectangle {
     in property <bool> spinning: false;
     // Off: dimmed, taps ignored (a run of the setup in progress).
     in property <bool> enabled: true;
+    in property <bool> still: false;
     in property <color> tint: Theme.accent;
     in property <color> fill: Theme.accent-deep;
     callback clicked();
@@ -105,7 +106,7 @@ export component PrimaryButton inherits Rectangle {
         background: touch.pressed ? root.fill.brighter(0.5) : root.fill;
         border-width: 2px;
         border-color: root.tint.with-alpha(0.9);
-        animate border-color { duration: 160ms; }
+        animate border-color { duration: root.still ? 0ms : 160ms; }
         if !root.stop: Icon {
             x: 26px;
             y: 26px;

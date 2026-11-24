@@ -24,6 +24,12 @@ import "../fixtures/fonts/NotoSansCyrillic-Regular-subset.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Bold-subset.ttf";
 import { Theme, Grid } from "design/tokens.slint";
 import { Icons } from "design/icons.slint";
+import { QuackIcons } from "design/quack-icons.slint";
+import {
+    QuackCornerButton, QuackFlipClock, QuackVoiceToolPill, QuackSoundsOverlay, QuackAppsLauncher,
+    QuackSoundsLibrary, SoundPackTile, QuackCharacterLibrary, CharacterTile
+} from "design/quack-components.slint";
+export { SoundPackTile, CharacterTile } from "design/quack-components.slint";
 import { ScrollFade, MusicBar, CornerClock,
     Icon, BareButton, PrimaryButton, PillButton, InfoCard, TimerCard, NowPlayingCard, PageHeader,
     Tile, SectionTitle, Row, Group, TimerLine, AlarmLine, ChatUser, ChatCharacter, ChatSeparator,
@@ -597,11 +603,61 @@ export component CompanionWindow inherits Window {
     height: 800px;
     title: root.character-name;
     default-font-family: "Inter";
-    background: root.character-background;
+    background: root.stage-active ? root.character-background : #000000;
+    animate background {
+        duration: (root.is-night || root.still) ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
 
     // "home", "listening", "thinking", "speaking", "error" or "ringing".
     in-out property <string> state: "home";
-    // From the character: the pose of the current state, already cropped (drawn 740 px tall, so
+    // Project Quack shell state: pure #000000 default (character OFF), Flip clock default,
+    // animated Apps launcher, Voice tool pill, and Full-bleed 1280x800 Quack Voices.
+    in-out property <bool> character-visible: false;
+    callback character-visible-changed(bool);
+    in-out property <string> character-id: "alfred";
+    callback character-switch-requested(string);
+    // Outgoing character pose + 60 fps crossfade/slide progress (0 -> 1 over 300ms) for
+    // zero-blank-flash dynamic character switching.
+    in property <image> outgoing-pose;
+    in-out property <float> character-swap-t: 1.0;
+    animate character-swap-t {
+        duration: (root.is-night || root.still) ? 0ms : 300ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    // Quack Voices Grid Library packs (320x200 thumbnails only; pinned first).
+    in property <[SoundPackTile]> sounds-library-packs: [];
+    callback sounds-pack-opened(string);
+    callback sounds-pin-toggled(string);
+    // Character Library tiles (compact portrait thumbnails only) + ready banner + rotation toggle.
+    in property <[CharacterTile]> character-library-tiles: [];
+    in property <string> character-ready-text: "";
+    callback character-enabled-toggled(string, bool);
+    in-out property <string> clock-face: "flip";
+    in property <string> clock-hours: "07";
+    in property <string> clock-minutes: "24";
+    in-out property <string> apps-layout: "carousel";
+    in-out property <int> apps-focus: 2;
+    callback apps-layout-changed(string);
+    callback app-opened(string);
+    callback sounds-clicked();
+    in property <string> voice-tool-text: "";
+    in property <bool> voice-tool-ok: true;
+    in property <bool> voice-tool-undo-shown: false;
+    callback voice-tool-undo();
+    in property <bool> false-wake-shown: false;
+    // Full-bleed 1280x800 Quack Voices (Sounds) overlay state.
+    in property <bool> sounds-fullbleed: false;
+    in property <image> sounds-image;
+    in property <string> sounds-subtitle: "";
+    in property <bool> sounds-generated: false;
+    in property <string> sounds-toast: "";
+    in-out property <bool> sounds-controls-visible: false;
+    callback sounds-again();
+    callback sounds-different();
+    callback sounds-stop();
+    callback sounds-back();
+    // From the character: the pose of the current state, already cropped (drawn 724 px tall, so
     // every pose keeps the same scale; dimmed by Rust at night), colours, phrases.
     in property <image> pose;
     in property <string> sounds-title;
@@ -1060,7 +1116,8 @@ export component CompanionWindow inherits Window {
     // What the desk shows when nothing takes it over.
     property <bool> noticing: root.notice-shown && !root.conversation && !root.ringing && !root.starting;
     property <bool> desk: !root.conversation && !root.ringing && !root.starting && !root.noticing;
-    property <bool> night-home: root.night && root.desk && root.desk-page == "home";
+    property <bool> is-night: root.night || root.clock-face == "night";
+    property <bool> night-home: root.is-night && root.desk && root.desk-page == "home";
 
     // The mirrored screen is on: only a ringing timer, a due reminder or the start-up take its
     // place (a conversation is drawn over it, small).
@@ -1109,17 +1166,42 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // Conversation history uses the whole display, without the character stage.
+    // Conversation history, Apps launcher, Sounds Library, and Character Library use the full #000000 display.
     property <bool> chat-page-shown: root.desk && root.desk-page == "chat";
+    property <bool> stage-allowed: !root.chat-page-shown && root.desk-page != "apps"
+        && root.desk-page != "sounds-library" && root.desk-page != "character-library";
+    property <bool> stage-active: root.character-visible && root.stage-allowed;
 
-    // The stage's geometry (Rust reads it to place the mouth).
-    out property <length> character-cx: Grid.stage-width / 2;
+    // Unified right desk column axis: full 1280px centered at x=640 when character is OFF,
+    // cleanly shifted onto x=440..1240 (width 800px, axis x=840) when stage-left Alfred is ON.
+    property <length> desk-x: root.stage-active ? 440px : 0px;
+    property <length> desk-width: root.stage-active ? 800px : 1280px;
+    property <length> desk-cx: root.stage-active ? 840px : 640px;
+    animate desk-x {
+        duration: (root.is-night || root.still) ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate desk-width {
+        duration: (root.is-night || root.still) ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate desk-cx {
+        duration: (root.is-night || root.still) ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    property <length> desk-slot-left: root.desk-cx - Grid.slot-dx - Grid.slot-width / 2;
+    property <length> desk-slot-mid: root.desk-cx - Grid.slot-width / 2;
+    property <length> desk-slot-right: root.desk-cx + Grid.slot-dx - Grid.slot-width / 2;
+
+    // The stage's geometry (Rust reads it to place the mouth). Centered inside 440px stage with
+    // generous left margin so Alfred's coat and extended speaking arm never touch the left bezel.
+    out property <length> character-cx: 228px;
     // Where the pop-ups over everything are centred: on the desk column while the character is on
     // the stage (they never cover it), on the screen over a full view (Home Assistant, mirroring).
-    property <length> dialog-cx: CasaBridge.visible || root.mirror-t > 0.001 ? root.width / 2 : Grid.col-cx;
-    out property <length> character-top: 30px;
-    out property <length> character-height: 740px;
-    // The action band's slots (x of each 160 px wide slot).
+    property <length> dialog-cx: CasaBridge.visible || root.mirror-t > 0.001 ? root.width / 2 : root.desk-cx;
+    out property <length> character-top: 38px;
+    out property <length> character-height: 724px;
+    // Legacy action band slots for unchanged secondary Alfred pages.
     property <length> slot-left: Grid.col-cx - Grid.slot-dx - Grid.slot-width / 2;
     property <length> slot-mid: Grid.col-cx - Grid.slot-width / 2;
     property <length> slot-right: Grid.col-cx + Grid.slot-dx - Grid.slot-width / 2;
@@ -1164,94 +1246,113 @@ export component CompanionWindow inherits Window {
         visible: root.covered < 0.999;
         transform-scale: 1 - 0.06 * root.covered;
 
-    // ---- The stage: the character, 740 px tall, centred in x 0..512. Nothing else is drawn here.
-    Image {
-        x: root.character-cx - self.width / 2;
-        y: root.character-top;
-        height: root.character-height;
-        width: root.pose.height > 0 ? self.height * root.pose.width / root.pose.height : 0px;
-        source: root.pose;
-        image-fit: fill;
-        visible: !root.chat-page-shown && root.frame.width == 0;
-    }
-    Image {
-        x: root.frame-x;
-        y: root.frame-y;
-        width: root.frame-width;
-        height: root.frame-height;
-        source: root.frame;
-        image-fit: fill;
-        visible: !root.chat-page-shown && root.frame.width > 0;
-    }
-    // On the floor at the character's right foot, at the night's light by night; it fades in
-    // and out with do not disturb.
-    Image {
-        // Not under the control center, which starts a little left of the desk column.
-        // While the character is on the stage, whatever it does (a conversation, an animation,
-        // a page): the prop is the state's sign, not a decoration of the home.
-        property <bool> shown: !root.chat-page-shown && root.dnd && root.dnd-prop.width > 0
-            && !root.starting && !root.control-open;
-        width: 130px;
-        height: root.dnd-prop.width > 0 ? self.width * root.dnd-prop.height / root.dnd-prop.width : 0px;
-        // Inside the stage (it ends at Grid.stage-width), next to the right shoe.
-        x: min(root.character-cx + 140px - self.width / 2, Grid.stage-width - self.width - 8px);
-        // The night's figure stands a little higher (its feet at ~715 px, the day's at ~735).
-        y: root.character-top + root.character-height - (root.night-home ? 38px : 18px) - self.height;
-        source: root.dnd-prop;
-        image-fit: fill;
-        visible: !root.chat-page-shown && self.opacity > 0.01;
-        opacity: self.shown ? (root.night-home ? 0.55 : 1.0) : 0.0;
-        animate opacity { duration: 400ms; easing: ease-in-out; }
-    }
-    // The gramophone at the character's left, standing on the stage's floor; notes rise from its
-    // horn while the music plays (none in a pause or by night).
-    music-prop-img := Image {
-        property <bool> shown: !root.chat-page-shown && root.music-playing && !root.night-home
-            && root.music-prop.width > 0 && !root.starting && !root.control-open;
-        // About knee high next to the character, on the floor by its left shoe.
-        height: 170px;
-        width: root.music-prop.height > 0 ? self.height * root.music-prop.width / root.music-prop.height : 0px;
-        x: max(8px, root.character-cx - 74px - self.width);
-        y: root.character-top + root.character-height - 18px - self.height;
-        source: root.music-prop;
-        image-fit: fill;
-        visible: !root.chat-page-shown && self.opacity > 0.01;
-        opacity: self.shown ? 1.0 : 0.0;
-        animate opacity { duration: 400ms; easing: ease-in-out; }
-    }
-    for n in 3: Image {
-        property <bool> on: music-prop-img.shown && !root.music-paused;
-        // Each note on its own 3.6 s rise, a third apart; they drift right and fade.
-        // The clock is read only while the notes rise: animation-tick() keeps the whole window
-        // redrawing at the panel's rate (about a third of a core on the ThinkSmart View).
-        property <float> t: !self.on ? 0 : root.still ? 0.3 + n * 0.25 : mod(animation-tick() / 1ms + n * 1200, 3600) / 3600;
-        // From the horn's mouth (its top left), up and a little out.
-        x: music-prop-img.x + 6px - self.t * 18px + (n == 1 ? 16px : 0px);
-        y: music-prop-img.y - 6px - self.t * 110px;
-        width: 26px;
-        height: 26px;
-        source: Icons.music-note-32;
-        colorize: Theme.accent;
-        visible: self.on;
-        opacity: self.on ? (self.t < 0.2 ? self.t / 0.2 : 1 - (self.t - 0.2) / 0.8) * 0.8 : 0;
-    }
-    if !root.chat-page-shown: TouchArea {
-        width: Grid.stage-width;
+    // ---- The stage: optional full-height Alfred (724px tall) sliding smoothly in from stage-left
+    // on exact #03050d (zero seam). Hidden when character-visible == false or on Apps/Chat.
+    stage-wrap := Rectangle {
+        x: root.stage-active ? 0px : -460px;
+        y: 0;
+        width: 440px;
         height: root.height;
-        pointer-event(event) => {
-            if (event.kind == PointerEventKind.down) {
-                root.character-touched();
+        opacity: root.stage-active ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate x {
+            duration: (root.is-night || root.still) ? 0ms : 340ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+        animate opacity {
+            duration: (root.is-night || root.still) ? 0ms : 260ms;
+            easing: ease-out;
+        }
+
+        // Outgoing character pose gliding smoothly out (-24px, opacity 1 -> 0) during live switch.
+        if root.outgoing-pose.width > 0 && root.character-swap-t < 0.999: Image {
+            x: root.character-cx - self.width / 2 - 24px * root.character-swap-t;
+            y: root.character-top;
+            height: root.character-height;
+            width: root.outgoing-pose.height > 0 ? self.height * root.outgoing-pose.width / root.outgoing-pose.height : 0px;
+            source: root.outgoing-pose;
+            image-fit: fill;
+            opacity: 1.0 - root.character-swap-t;
+        }
+        // Active / incoming character pose gliding smoothly in (+24px -> 0, opacity 0 -> 1).
+        Image {
+            x: root.character-cx - self.width / 2 + 24px * (1.0 - root.character-swap-t);
+            y: root.character-top;
+            height: root.character-height;
+            width: root.pose.height > 0 ? self.height * root.pose.width / root.pose.height : 0px;
+            source: root.pose;
+            image-fit: fill;
+            opacity: root.character-swap-t;
+            visible: root.frame.width == 0;
+        }
+        Image {
+            x: root.frame-x;
+            y: root.frame-y;
+            width: root.frame-width;
+            height: root.frame-height;
+            source: root.frame;
+            image-fit: fill;
+            visible: root.frame.width > 0;
+        }
+        // On the floor at the character's right foot, at the night's light by night; it fades in
+        // and out with do not disturb.
+        Image {
+            property <bool> shown: root.stage-active && root.dnd && root.dnd-prop.width > 0
+                && !root.starting && !root.control-open;
+            width: 130px;
+            height: root.dnd-prop.width > 0 ? self.width * root.dnd-prop.height / root.dnd-prop.width : 0px;
+            x: min(root.character-cx + 140px - self.width / 2, 440px - self.width - 8px);
+            y: root.character-top + root.character-height - (root.night-home ? 38px : 18px) - self.height;
+            source: root.dnd-prop;
+            image-fit: fill;
+            visible: self.opacity > 0.01;
+            opacity: self.shown ? (root.night-home ? 0.55 : 1.0) : 0.0;
+            animate opacity { duration: (root.is-night || root.still) ? 0ms : 400ms; easing: ease-in-out; }
+        }
+        // The gramophone at the character's left, standing on the stage's floor.
+        music-prop-img := Image {
+            property <bool> shown: root.stage-active && root.music-playing && !root.night-home
+                && root.music-prop.width > 0 && !root.starting && !root.control-open;
+            height: 170px;
+            width: root.music-prop.height > 0 ? self.height * root.music-prop.width / root.music-prop.height : 0px;
+            x: max(8px, root.character-cx - 74px - self.width);
+            y: root.character-top + root.character-height - 18px - self.height;
+            source: root.music-prop;
+            image-fit: fill;
+            visible: self.opacity > 0.01;
+            opacity: self.shown ? 1.0 : 0.0;
+            animate opacity { duration: (root.is-night || root.still) ? 0ms : 400ms; easing: ease-in-out; }
+        }
+        for n in 3: Image {
+            property <bool> on: music-prop-img.shown && !root.music-paused;
+            property <float> t: !self.on ? 0 : (root.still || root.is-night) ? 0.3 + n * 0.25 : mod(animation-tick() / 1ms + n * 1200, 3600) / 3600;
+            x: music-prop-img.x + 6px - self.t * 18px + (n == 1 ? 16px : 0px);
+            y: music-prop-img.y - 6px - self.t * 110px;
+            width: 26px;
+            height: 26px;
+            source: Icons.music-note-32;
+            colorize: Theme.accent;
+            visible: self.on;
+            opacity: self.on ? (self.t < 0.2 ? self.t / 0.2 : 1 - (self.t - 0.2) / 0.8) * 0.8 : 0;
+        }
+        if root.stage-active: TouchArea {
+            width: 440px;
+            height: root.height;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.character-touched();
+                }
             }
         }
-    }
-    // A double tap on the mouth opens the settings.
-    if root.desk && root.desk-page == "home" && !root.night: TouchArea {
-        x: root.mouth-x;
-        y: root.mouth-y;
-        width: root.mouth-width;
-        height: root.mouth-height;
-        double-clicked => {
-            root.page = "settings";
+        // A double tap on the mouth opens the settings.
+        if root.stage-active && root.desk && root.desk-page == "home" && !root.is-night: TouchArea {
+            x: root.mouth-x;
+            y: root.mouth-y;
+            width: root.mouth-width;
+            height: root.mouth-height;
+            double-clicked => {
+                root.page = "settings";
+            }
         }
     }
 
@@ -1296,24 +1397,23 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Night: the clock alone, dim, where it is by day; its one line under it. No gold, no
-    // cards, no actions: a touch shows the home for a few seconds.
+    // ---- Night: the clock alone, dim, still, zero bright chrome, zero animations.
     if root.night-home: Rectangle {
         Text {
-            x: Grid.col-x;
-            y: 48px;
-            width: Grid.col-width;
+            x: root.desk-x;
+            y: root.night-line != "" ? 248px : 292px;
+            width: root.desk-width;
             text: root.clock;
             font-family: "Inter Tnum";
-            font-size: 160px;
+            font-size: root.stage-active ? 144px : 168px;
             font-weight: 300;
-            letter-spacing: -2px;
+            letter-spacing: -3px;
             color: Theme.night;
             horizontal-alignment: center;
         }
         if root.night-line != "": HorizontalLayout {
-            x: Grid.col-cx - self.width / 2;
-            y: 244px;
+            x: root.desk-cx - self.width / 2;
+            y: 456px;
             width: self.preferred-width;
             height: 44px;
             spacing: 12px;
@@ -1330,38 +1430,55 @@ export component CompanionWindow inherits Window {
             Text {
                 text: root.night-line;
                 font-family: "Inter Tnum";
-                font-size: 34px;
+                font-size: 32px;
                 color: Theme.night;
                 vertical-alignment: center;
             }
         }
     }
 
-    // ---- Home: the time, the context cards, the actions.
-    if root.desk && root.desk-page == "home" && !root.night: Rectangle {
-        // On the compact home high on the screen, so the band below holds four cards.
-        Text {
-            x: Grid.col-x;
-            y: Grid.compact ? -14px : 48px;
-            width: Grid.col-width;
+    // ---- Home: Flip Clock (default) or Mint Minimal Clock, unified axis, quiet context cards,
+    // 3-slot bottom action band (Sounds · gold-ring Talk · Apps), and top-right character toggle.
+    if root.desk && root.desk-page == "home" && !root.is-night: home-view := Rectangle {
+        property <bool> has-cards: !root.notifications-hidden && root.cards.length > 0;
+        property <length> card-w: min(640px, root.desk-width - 80px);
+
+        // Flip Clock (default face): two spacious obsidian split-flap tiles.
+        if root.clock-face != "minimal": QuackFlipClock {
+            x: root.desk-cx - self.width / 2;
+            y: home-view.has-cards ? (root.stage-active ? 124px : 108px) : (root.stage-active ? 172px : 152px);
+            hours: root.clock-hours;
+            minutes: root.clock-minutes;
+            compact-stage: root.stage-active;
+            still: root.is-night || root.still;
+        }
+
+        // Mint Minimal Light face: iconic 168px (144px with character) Inter Tnum Light.
+        if root.clock-face == "minimal": Text {
+            x: root.desk-x;
+            y: home-view.has-cards ? (root.stage-active ? 132px : 120px) : (root.stage-active ? 184px : 168px);
+            width: root.desk-width;
             text: root.clock;
             font-family: "Inter Tnum";
-            font-size: 160px;
+            font-size: root.stage-active ? 144px : 168px;
             font-weight: 300;
-            letter-spacing: -2px;
+            letter-spacing: -3px;
             color: Theme.text;
             horizontal-alignment: center;
         }
-        // One line: the date, then (only with real data) a gold dot, the sky and the temperature.
+
+        // Quiet date + optional weather line aligned to the unified desk axis.
         HorizontalLayout {
-            x: Grid.col-cx - self.width / 2;
-            y: Grid.compact ? 172px : 240px;
-            width: min(self.preferred-width, Grid.col-width);
-            height: 44px;
-            spacing: 14px;
+            x: root.desk-cx - self.width / 2;
+            y: home-view.has-cards
+                ? (root.clock-face == "minimal" ? (root.stage-active ? 320px : 332px) : (root.stage-active ? 344px : 362px))
+                : (root.clock-face == "minimal" ? (root.stage-active ? 372px : 384px) : (root.stage-active ? 392px : 408px));
+            width: min(self.preferred-width, root.desk-width - 64px);
+            height: 40px;
+            spacing: 12px;
             Text {
                 text: root.date;
-                font-size: 34px;
+                font-size: 28px;
                 color: Theme.text-2;
                 vertical-alignment: center;
                 overflow: elide;
@@ -1369,6 +1486,7 @@ export component CompanionWindow inherits Window {
             if root.weather-shown: Rectangle {
                 width: 6px;
                 Rectangle {
+                    y: 17px;
                     width: 6px;
                     height: 6px;
                     border-radius: 3px;
@@ -1376,13 +1494,13 @@ export component CompanionWindow inherits Window {
                 }
             }
             if root.weather-shown: Rectangle {
-                width: 32px;
+                width: 28px;
                 accessible-role: text;
                 accessible-label: root.weather-condition;
                 Icon {
                     y: 6px;
-                    width: 32px;
-                    height: 32px;
+                    width: 28px;
+                    height: 28px;
                     color: Theme.text;
                     source: root.weather-kind == "sunny" ? Icons.weather-sunny-32
                         : root.weather-kind == "clear-night" ? Icons.weather-night-32
@@ -1403,79 +1521,37 @@ export component CompanionWindow inherits Window {
             }
             if root.weather-shown: Text {
                 text: root.temperature;
-                font-size: 34px;
+                font-size: 28px;
                 color: Theme.text;
                 vertical-alignment: center;
-            }
-            // On the compact home, do not disturb and the microphone off: their signs at the end
-            // of the line (there is no room for their lines over the clock).
-            if Grid.compact && (root.dnd || root.mic-off): Rectangle {
-                width: 6px;
-                Rectangle {
-                    width: 6px;
-                    height: 6px;
-                    border-radius: 3px;
-                    background: Theme.accent;
-                }
-            }
-            if Grid.compact && root.dnd: Rectangle {
-                width: 32px;
-                Icon {
-                    y: 6px;
-                    width: 32px;
-                    height: 32px;
-                    source: Icons.bell-off-32;
-                    color: Theme.text-2;
-                }
-            }
-            if Grid.compact && root.mic-off: Rectangle {
-                width: 32px;
-                Icon {
-                    y: 6px;
-                    width: 32px;
-                    height: 32px;
-                    source: Icons.microphone-off-32;
-                    color: Theme.danger;
-                }
             }
         }
 
         // A tap on the weather opens its page.
         if root.weather-shown: TouchArea {
-            x: Grid.col-x;
-            y: Grid.compact ? 164px : 232px;
-            width: Grid.col-width;
-            height: 60px;
+            x: root.desk-x + 40px;
+            y: home-view.has-cards ? 320px : 372px;
+            width: root.desk-width - 80px;
+            height: 72px;
             clicked => {
                 Feedback.tap();
                 root.page = "weather";
             }
         }
 
-        // Nothing alive: the invitation, quiet, in the middle of the band.
-        if root.cards.length == 0 || root.notifications-hidden: Text {
-            x: Grid.col-x;
-            y: Grid.cards-y;
-            width: Grid.col-width;
-            height: Grid.cards-height;
-            text: root.phrase-idle;
-            font-size: 24px;
-            color: Theme.text-3;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-
-        // The context band: at most three cards (four on the compact home), the most urgent first.
-        if !root.notifications-hidden: VerticalLayout {
-            x: Grid.col-x;
-            y: Grid.cards-y;
-            width: Grid.col-width;
-            height: Grid.cards-height;
+        // Sleek quiet hairline context card(s) centered on the unified desk axis.
+        if home-view.has-cards: VerticalLayout {
+            x: root.desk-cx - home-view.card-w / 2;
+            y: root.clock-face == "minimal" ? 416px : 436px;
+            width: home-view.card-w;
+            height: 176px;
             spacing: Grid.card-gap;
             alignment: start;
             for c[i] in root.cards: Rectangle {
+                width: parent.width;
                 height: Grid.card-height;
                 if c.kind == "timer": TimerCard {
+                    width: parent.width;
                     name: c.title;
                     detail: c.text;
                     left: c.left;
@@ -1486,6 +1562,7 @@ export component CompanionWindow inherits Window {
                     }
                 }
                 if c.kind == "music": NowPlayingCard {
+                    width: parent.width;
                     cover: root.music-cover;
                     title: c.title;
                     detail: c.text;
@@ -1501,6 +1578,7 @@ export component CompanionWindow inherits Window {
                     }
                 }
                 if c.kind != "timer" && c.kind != "music": InfoCard {
+                    width: parent.width;
                     icon: c.kind == "done" || c.kind == "done-undo" ? Icons.check-circle-32
                         : c.kind == "status" ? Icons.cloud-off-32
                         : c.kind == "setup" ? Icons.view-dashboard-32
@@ -1570,18 +1648,18 @@ export component CompanionWindow inherits Window {
             }
         }
 
+        // Bottom 3-slot action band aligned on the unified desk axis with ~42px bottom margin.
         BareButton {
-            x: root.slot-left;
+            x: root.desk-slot-left;
             y: Grid.band-y;
-            icon: Icons.view-dashboard-48;
-            label: root.t.ha-short;
-            enabled: !root.offline;
+            icon: QuackIcons.sounds-note;
+            label: "Sounds";
             clicked => {
-                root.home-assistant-clicked();
+                root.sounds-clicked();
             }
         }
         PrimaryButton {
-            x: root.slot-mid;
+            x: root.desk-slot-mid;
             y: Grid.band-y;
             icon: Icons.microphone-44;
             label: root.t.talk;
@@ -1590,53 +1668,148 @@ export component CompanionWindow inherits Window {
             }
         }
         BareButton {
-            x: root.slot-right;
+            x: root.desk-slot-right;
             y: Grid.band-y;
-            icon: Icons.dots-horizontal-48;
-            label: root.t.more;
+            icon: QuackIcons.view-switch;
+            label: "Apps";
             clicked => {
-                root.page = "altro";
+                root.page = "apps";
+            }
+        }
+
+        // Consistent quiet top-right circular toggle: slides Alfred smoothly stage-left.
+        if !root.control-open: QuackCornerButton {
+            x: 1194px;
+            y: 18px;
+            icon: QuackIcons.person;
+            active: root.character-visible;
+            clicked => {
+                root.character-visible = !root.character-visible;
+                root.character-visible-changed(root.character-visible);
             }
         }
     }
 
-    // ---- A conversation: the wave in the character's colour of the state, the words, "Ferma"
-    // (in error the gold "Parla" stays, to try again).
-    if root.conversation: Rectangle {
+    // ---- Creative Apps Launcher (pure #000000, character NEVER shown).
+    if root.desk && root.desk-page == "apps": QuackAppsLauncher {
+        layout-mode <=> root.apps-layout;
+        focus-index <=> root.apps-focus;
+        ha-configured: root.ha-configured;
+        still: root.is-night || root.still;
+        talk-label: root.t.talk;
+        layout-changed(mode) => {
+            root.apps-layout-changed(mode);
+        }
+        app-opened(id) => {
+            if (id == "settings") {
+                root.page = "settings";
+            } else if (id == "home") {
+                root.home-assistant-clicked();
+            } else if (id == "sounds") {
+                root.sounds-clicked();
+            }
+            root.app-opened(id);
+        }
+        back => {
+            root.page = "home";
+        }
+        sounds-clicked => {
+            root.sounds-clicked();
+        }
+        talk-clicked => {
+            root.talk-clicked();
+        }
+    }
+
+    // ---- Quack Voices Grid Library (pure #000000, character NEVER shown, 320x200 thumbnails).
+    if root.desk && root.desk-page == "sounds-library": QuackSoundsLibrary {
+        packs: root.sounds-library-packs;
+        talk-label: root.t.talk;
+        pack-opened(id) => {
+            root.sounds-pack-opened(id);
+        }
+        pin-toggled(id) => {
+            root.sounds-pin-toggled(id);
+        }
+        back => {
+            root.page = "home";
+        }
+        talk-clicked => {
+            root.talk-clicked();
+        }
+        apps-clicked => {
+            root.page = "apps";
+        }
+    }
+
+    // ---- Character Library (pure #000000, character stage OFF, compact portrait thumbnails).
+    if root.desk && root.desk-page == "character-library": QuackCharacterLibrary {
+        characters: root.character-library-tiles;
+        ready-text: root.character-ready-text;
+        talk-label: root.t.talk;
+        character-selected(id) => {
+            root.character-switch-requested(id);
+        }
+        character-enabled-toggled(id, enabled) => {
+            root.character-enabled-toggled(id, enabled);
+        }
+        back => {
+            root.page = "home";
+        }
+        talk-clicked => {
+            root.talk-clicked();
+        }
+        apps-clicked => {
+            root.page = "apps";
+        }
+    }
+
+    // ---- Voice Mode: reused Mint sound waves on the unified desk axis, crisp RTL/LTR utterance
+    // and reply text, quiet hairline tool-result pill with Undo, thin-ring Stop primary button,
+    // and consistent quiet top-right character toggle.
+    if root.conversation: voice-view := Rectangle {
+        property <length> wave-w: root.stage-active ? 540px : 600px;
+        property <length> wave-cy: (root.state == "speaking" || root.answer-early)
+            ? (root.voice-tool-text != "" ? 196px : 224px)
+            : 232px;
+        property <length> text-w: min(760px, root.desk-width - 80px);
+
         for v[i] in root.wave: Rectangle {
-            x: Grid.col-cx - 300px + i * (600px / root.wave.length) + (600px / root.wave.length - self.width) / 2;
-            y: 240px - self.height / 2;
+            x: root.desk-cx - voice-view.wave-w / 2 + i * (voice-view.wave-w / max(1, root.wave.length))
+                + (voice-view.wave-w / max(1, root.wave.length) - self.width) / 2;
+            y: voice-view.wave-cy - self.height / 2;
             width: 4px;
-            height: 6px + v * 168px;
+            height: 6px + v * 156px;
             border-radius: 2px;
             background: root.state-color.with-alpha(0.35 + 0.65 * min(1, v * 1.6));
         }
+
         if root.state != "speaking" && !root.answer-early: Text {
-            x: Grid.col-x;
-            y: root.state == "thinking" && root.heard != "" ? 356px : 376px;
-            width: Grid.col-width;
+            x: root.desk-cx - voice-view.text-w / 2;
+            y: root.state == "thinking" && root.heard != "" ? 344px : 368px;
+            width: voice-view.text-w;
             text: root.state == "listening" ? root.phrase-listening
                 : root.state == "thinking" ? root.phrase-thinking : root.phrase-error;
-            font-size: 48px;
+            font-size: 46px;
             color: Theme.text;
             horizontal-alignment: center;
         }
         if root.state == "thinking" && root.heard != "" && !root.answer-early: Text {
-            x: Grid.col-x + 24px;
-            y: 432px;
-            width: Grid.col-width - 48px;
-            height: 80px;
+            x: root.desk-cx - voice-view.text-w / 2;
+            y: 420px;
+            width: voice-view.text-w;
+            height: 76px;
             text: "«" + root.heard + "»";
-            font-size: 28px;
+            font-size: 26px;
             color: Theme.text-2;
             horizontal-alignment: center;
             wrap: word-wrap;
             overflow: elide;
         }
         if root.state == "error": Text {
-            x: Grid.col-x + 24px;
-            y: 448px;
-            width: Grid.col-width - 48px;
+            x: root.desk-cx - voice-view.text-w / 2;
+            y: 438px;
+            width: voice-view.text-w;
             text: root.t.error-hint;
             font-size: 24px;
             color: Theme.text-2;
@@ -1644,20 +1817,20 @@ export component CompanionWindow inherits Window {
             wrap: word-wrap;
         }
         if (root.state == "speaking" || root.answer-early) && root.heard != "": Text {
-            x: Grid.col-x;
-            y: 348px;
-            width: Grid.col-width;
+            x: root.desk-cx - voice-view.text-w / 2;
+            y: root.voice-tool-text != "" ? 308px : 340px;
+            width: voice-view.text-w;
             text: "«" + root.heard + "»";
-            font-size: 20px;
+            font-size: 22px;
             color: Theme.text-3;
             horizontal-alignment: center;
             overflow: elide;
         }
         if root.state == "speaking" || root.answer-early: Text {
-            x: Grid.col-x;
-            y: 392px;
-            width: Grid.col-width;
-            height: 212px;
+            x: root.desk-cx - voice-view.text-w / 2;
+            y: root.voice-tool-text != "" ? 350px : 384px;
+            width: voice-view.text-w;
+            height: root.voice-tool-text != "" ? 136px : 210px;
             text: root.answer;
             font-size: 34px;
             color: Theme.text;
@@ -1665,20 +1838,35 @@ export component CompanionWindow inherits Window {
             wrap: word-wrap;
             overflow: elide;
         }
+
+        // Quiet hairline tool result pill (e.g., green dot + "Kitchen light · Off | Undo",
+        // or warm gold dot + 'Creating "Duck in a cave"').
+        if root.voice-tool-text != "": QuackVoiceToolPill {
+            x: root.desk-cx - self.width / 2;
+            y: 484px;
+            text: root.voice-tool-text;
+            ok: root.voice-tool-ok;
+            undo-shown: root.voice-tool-undo-shown;
+            undo-label: root.t.undo;
+            undo-clicked => {
+                root.voice-tool-undo();
+            }
+        }
+
         if root.state != "error": PrimaryButton {
-            x: root.slot-mid;
+            x: root.desk-slot-mid;
             y: Grid.band-y;
             stop: true;
+            still: root.is-night || root.still;
             label: root.t.stop;
             tint: root.state-color;
-            fill: Theme.bg.mix(root.state-color, 0.82);
+            fill: #000000.mix(root.state-color, 0.84);
             clicked => {
                 root.stop-clicked();
             }
         }
-        // It woke by itself: stop, and keep what it heard as a mistake.
-        if root.state == "listening" || root.state == "thinking": BareButton {
-            x: root.slot-right;
+        if root.false-wake-shown && (root.state == "listening" || root.state == "thinking"): BareButton {
+            x: root.desk-slot-right;
             y: Grid.band-y;
             icon: Icons.ear-hearing-off-48;
             label: root.t.false-wake;
@@ -1687,12 +1875,24 @@ export component CompanionWindow inherits Window {
             }
         }
         if root.state == "error": PrimaryButton {
-            x: root.slot-mid;
+            x: root.desk-slot-mid;
             y: Grid.band-y;
             icon: Icons.microphone-44;
             label: root.t.talk;
             clicked => {
                 root.talk-clicked();
+            }
+        }
+
+        // Consistent quiet top-right circular toggle for Alfred / stage.
+        QuackCornerButton {
+            x: 1194px;
+            y: 18px;
+            icon: QuackIcons.person;
+            active: root.character-visible;
+            clicked => {
+                root.character-visible = !root.character-visible;
+                root.character-visible-changed(root.character-visible);
             }
         }
     }
@@ -3927,9 +4127,9 @@ export component CompanionWindow inherits Window {
     // ---- Do not disturb and the microphone off: quiet lines over the clock (and over the
     // night's clock), side by side when both are on.
     if (root.dnd || root.mic-off) && (root.night-home || (root.desk && root.desk-page == "home" && !Grid.compact)): HorizontalLayout {
-        x: Grid.col-cx - self.width / 2;
-        y: 12px;
-        width: min(self.preferred-width, Grid.col-width);
+        x: root.desk-cx - self.width / 2;
+        y: 22px;
+        width: min(self.preferred-width, root.desk-width - 140px);
         height: 32px;
         spacing: 10px;
         if root.dnd: Rectangle {
@@ -3972,12 +4172,10 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- The time, small at the top right, where a screen has no clock of its own: the
-    // conversation, a ringing timer, a due reminder, the link and first-start pages (the home and
-    // the night have the big one, the pages their header; not over a full view or the control
-    // center, whose tiles fill the top).
+    // ---- The time, small at the top right, on secondary full-desk alerts/setup screens (never on
+    // Clock, Voice Mode, or Apps so top-bar status chrome stays zero).
     if !CasaBridge.visible && root.mirror-t < 0.001 && !root.control-open && !root.starting
-        && (root.conversation || root.ringing || root.noticing
+        && (root.ringing || root.noticing
             || (root.desk && (root.desk-page == "setup" || root.desk-page == "welcome" || root.desk-page == "find-ha"))): CornerClock {
         x: Grid.col-x + Grid.col-width - self.width;
         y: Grid.header-y;
@@ -4902,7 +5100,29 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.sounds-title != "": Rectangle {
+    if root.sounds-title != "" && root.sounds-fullbleed: QuackSoundsOverlay {
+        image: root.sounds-image;
+        title: root.sounds-title;
+        subtitle: root.sounds-subtitle;
+        generated: root.sounds-generated;
+        toast: root.sounds-toast;
+        controls-visible <=> root.sounds-controls-visible;
+        still: root.is-night || root.still;
+        again => {
+            root.sounds-again();
+        }
+        different => {
+            root.sounds-different();
+        }
+        stop => {
+            root.sounds-stop();
+        }
+        back => {
+            root.sounds-back();
+        }
+    }
+
+    if root.sounds-title != "" && !root.sounds-fullbleed: Rectangle {
         background: root.sounds-background;
         width: parent.width;
         height: parent.height;
