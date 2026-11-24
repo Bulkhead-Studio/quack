@@ -231,6 +231,51 @@ pub struct JobCardView {
     pub error: String,
 }
 
+/// One favorite smart-home device tile on the v0 Home App (`page == "home-app"`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HomeTileView {
+    pub id: String,
+    pub name: String,
+    pub room: String,
+    pub kind: String,
+    pub on: bool,
+    pub detail: String,
+}
+
+/// One quick scene pill on the v0 Home App.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HomeSceneView {
+    pub id: String,
+    pub name: String,
+}
+
+/// One 16:9 browse card on the v0 YouTube App (`page == "youtube"`).
+#[derive(Debug, Clone, Default)]
+pub struct YouTubeVideoView {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub duration: String,
+    pub thumb: Image,
+}
+
+/// Snapshot of the v0 Quack Settings page (`page == "quack-settings"`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuackSettingsView {
+    pub clock_face: String,
+    pub apps_layout: String,
+    pub speech_pace: String,
+    pub volume: i32,
+    pub brightness: i32,
+    pub night_schedule: String,
+    pub ha_status: String,
+    pub youtube_status: String,
+    pub calendar_status: String,
+    pub airplay_status: String,
+    pub revision: i32,
+    pub can_undo: bool,
+}
+
 /// The setters, getters and callbacks of `CompanionWindow` the body uses, with plain Rust
 /// types.
 pub trait Screen: Sized + 'static + webview::CasaScreen {
@@ -542,6 +587,49 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_sounds_different(&self, f: impl Fn() + 'static);
     fn on_sounds_stop(&self, f: impl Fn() + 'static);
     fn on_sounds_back(&self, f: impl Fn() + 'static);
+
+    // ---- Project Quack v0 Apps & Optional Calendar Glance ----
+    fn set_calendar_glance(&self, shown: bool, title: &str, when: &str);
+    fn set_home_tiles(&self, tiles: &[HomeTileView]);
+    fn set_home_scenes(&self, scenes: &[HomeSceneView]);
+    fn on_home_tile_toggled(&self, f: impl Fn(String) + 'static);
+    fn on_home_scene_clicked(&self, f: impl Fn(String) + 'static);
+    fn set_youtube_browse(
+        &self,
+        videos: &[YouTubeVideoView],
+        category: &str,
+        link_status: &str,
+        linked: bool,
+    );
+    fn set_youtube_playback(
+        &self,
+        playing: bool,
+        frame: Image,
+        title: &str,
+        channel: &str,
+        position: &str,
+        duration: &str,
+        progress: f32,
+        paused: bool,
+    );
+    fn on_youtube_video_clicked(&self, f: impl Fn(String) + 'static);
+    fn on_youtube_category_changed(&self, f: impl Fn(String) + 'static);
+    fn on_youtube_link_clicked(&self, f: impl Fn() + 'static);
+    fn on_youtube_toggle_play(&self, f: impl Fn() + 'static);
+    fn on_youtube_seek(&self, f: impl Fn(i32) + 'static);
+    fn on_youtube_stop(&self, f: impl Fn() + 'static);
+    fn on_youtube_back(&self, f: impl Fn() + 'static);
+    fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool);
+    fn on_airplay_stop(&self, f: impl Fn() + 'static);
+    fn set_music_lyrics_open(&self, open: bool);
+    fn get_music_lyrics_open(&self) -> bool;
+    fn set_music_lyrics(&self, prev: &str, current: &str, next: &str, next2: &str);
+    fn set_quack_settings(&self, v: &QuackSettingsView);
+    fn on_quack_clock_face_changed(&self, f: impl Fn(String) + 'static);
+    fn on_quack_speech_pace_changed(&self, f: impl Fn(String) + 'static);
+    fn on_quack_volume_changed(&self, f: impl Fn(i32) + 'static);
+    fn on_quack_brightness_changed(&self, f: impl Fn(i32) + 'static);
+    fn on_quack_settings_undo(&self, f: impl Fn() + 'static);
 }
 
 /// A fact on the "Ricordi" page.
@@ -1891,6 +1979,152 @@ macro_rules! impl_screen {
             }
             fn on_sounds_back(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_sounds_back(self, f)
+            }
+            fn set_calendar_glance(&self, shown: bool, title: &str, when: &str) {
+                $m::CompanionWindow::set_calendar_glance_shown(self, shown);
+                $m::CompanionWindow::set_calendar_glance_title(self, title.into());
+                $m::CompanionWindow::set_calendar_glance_when(self, when.into());
+            }
+            fn set_home_tiles(&self, tiles: &[HomeTileView]) {
+                let rows: Vec<$m::HomeTileRow> = tiles
+                    .iter()
+                    .map(|t| $m::HomeTileRow {
+                        id: t.id.as_str().into(),
+                        name: t.name.as_str().into(),
+                        room: t.room.as_str().into(),
+                        kind: t.kind.as_str().into(),
+                        on: t.on,
+                        detail: t.detail.as_str().into(),
+                    })
+                    .collect();
+                $m::CompanionWindow::set_home_tiles(self, model!(rows));
+            }
+            fn set_home_scenes(&self, scenes: &[HomeSceneView]) {
+                let rows: Vec<$m::HomeSceneRow> = scenes
+                    .iter()
+                    .map(|s| $m::HomeSceneRow {
+                        id: s.id.as_str().into(),
+                        name: s.name.as_str().into(),
+                    })
+                    .collect();
+                $m::CompanionWindow::set_home_scenes(self, model!(rows));
+            }
+            fn on_home_tile_toggled(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_home_tile_toggled(self, move |id| f(id.into()))
+            }
+            fn on_home_scene_clicked(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_home_scene_clicked(self, move |id| f(id.into()))
+            }
+            fn set_youtube_browse(
+                &self,
+                videos: &[YouTubeVideoView],
+                category: &str,
+                link_status: &str,
+                linked: bool,
+            ) {
+                let rows: Vec<$m::YouTubeVideoRow> = videos
+                    .iter()
+                    .map(|v| $m::YouTubeVideoRow {
+                        id: v.id.as_str().into(),
+                        title: v.title.as_str().into(),
+                        channel: v.channel.as_str().into(),
+                        duration: v.duration.as_str().into(),
+                        thumb: v.thumb.clone(),
+                    })
+                    .collect();
+                $m::CompanionWindow::set_youtube_videos(self, model!(rows));
+                $m::CompanionWindow::set_youtube_category(self, category.into());
+                $m::CompanionWindow::set_youtube_link_status(self, link_status.into());
+                $m::CompanionWindow::set_youtube_linked(self, linked);
+            }
+            fn set_youtube_playback(
+                &self,
+                playing: bool,
+                frame: Image,
+                title: &str,
+                channel: &str,
+                position: &str,
+                duration: &str,
+                progress: f32,
+                paused: bool,
+            ) {
+                $m::CompanionWindow::set_youtube_playing(self, playing);
+                $m::CompanionWindow::set_youtube_frame(self, frame);
+                $m::CompanionWindow::set_youtube_current_title(self, title.into());
+                $m::CompanionWindow::set_youtube_current_channel(self, channel.into());
+                $m::CompanionWindow::set_youtube_position(self, position.into());
+                $m::CompanionWindow::set_youtube_duration(self, duration.into());
+                $m::CompanionWindow::set_youtube_progress(self, progress.clamp(0.0, 1.0));
+                $m::CompanionWindow::set_youtube_paused(self, paused);
+            }
+            fn on_youtube_video_clicked(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_youtube_video_clicked(self, move |id| f(id.into()))
+            }
+            fn on_youtube_category_changed(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_youtube_category_changed(self, move |c| f(c.into()))
+            }
+            fn on_youtube_link_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_link_clicked(self, f)
+            }
+            fn on_youtube_toggle_play(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_toggle_play(self, f)
+            }
+            fn on_youtube_seek(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_youtube_seek(self, f)
+            }
+            fn on_youtube_stop(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_stop(self, f)
+            }
+            fn on_youtube_back(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_back(self, f)
+            }
+            fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool) {
+                $m::CompanionWindow::set_airplay_device_name(self, device_name.into());
+                $m::CompanionWindow::set_airplay_hls_enabled(self, hls_enabled);
+            }
+            fn on_airplay_stop(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_airplay_stop(self, f)
+            }
+            fn set_music_lyrics_open(&self, open: bool) {
+                $m::CompanionWindow::set_music_lyrics_open(self, open)
+            }
+            fn get_music_lyrics_open(&self) -> bool {
+                $m::CompanionWindow::get_music_lyrics_open(self)
+            }
+            fn set_music_lyrics(&self, prev: &str, current: &str, next: &str, next2: &str) {
+                $m::CompanionWindow::set_music_lyric_prev(self, prev.into());
+                $m::CompanionWindow::set_music_lyric_current(self, current.into());
+                $m::CompanionWindow::set_music_lyric_next(self, next.into());
+                $m::CompanionWindow::set_music_lyric_next2(self, next2.into());
+            }
+            fn set_quack_settings(&self, v: &QuackSettingsView) {
+                $m::CompanionWindow::set_clock_face(self, v.clock_face.as_str().into());
+                $m::CompanionWindow::set_apps_layout(self, v.apps_layout.as_str().into());
+                $m::CompanionWindow::set_quack_speech_pace(self, v.speech_pace.as_str().into());
+                $m::CompanionWindow::set_quack_volume(self, v.volume.clamp(0, 100));
+                $m::CompanionWindow::set_quack_brightness(self, v.brightness.clamp(0, 100));
+                $m::CompanionWindow::set_quack_night_schedule(self, v.night_schedule.as_str().into());
+                $m::CompanionWindow::set_quack_ha_status(self, v.ha_status.as_str().into());
+                $m::CompanionWindow::set_quack_youtube_status(self, v.youtube_status.as_str().into());
+                $m::CompanionWindow::set_quack_calendar_status(self, v.calendar_status.as_str().into());
+                $m::CompanionWindow::set_quack_airplay_status(self, v.airplay_status.as_str().into());
+                $m::CompanionWindow::set_quack_settings_revision(self, v.revision);
+                $m::CompanionWindow::set_quack_settings_can_undo(self, v.can_undo);
+            }
+            fn on_quack_clock_face_changed(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_quack_clock_face_changed(self, move |s| f(s.into()))
+            }
+            fn on_quack_speech_pace_changed(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_quack_speech_pace_changed(self, move |s| f(s.into()))
+            }
+            fn on_quack_volume_changed(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_quack_volume_changed(self, f)
+            }
+            fn on_quack_brightness_changed(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_quack_brightness_changed(self, f)
+            }
+            fn on_quack_settings_undo(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_settings_undo(self, f)
             }
         }
     };

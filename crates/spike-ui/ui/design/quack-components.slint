@@ -8,7 +8,7 @@
 import { Theme, Grid } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
-import { Icon, BareButton, PrimaryButton, Feedback } from "components.slint";
+import { Icon, BareButton, PrimaryButton, LevelBar, Feedback } from "components.slint";
 
 // Consistent quiet circular corner button: 52x52 circle inside a 64x64 touch target.
 export component QuackCornerButton inherits Rectangle {
@@ -2213,5 +2213,1555 @@ export component QuackJobsSheet inherits Rectangle {
                 dismiss-clicked(id) => { root.dismiss-clicked(id); }
             }
         }
+    }
+}
+
+// ---- Shared Drawer Bottom Band & Segmented Chip Helper ----
+
+component QuackDrawerActionBand inherits Rectangle {
+    in property <string> talk-label: "Talk";
+    in property <bool> still: false;
+    callback clock-clicked();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    width: 1280px;
+    height: 800px;
+
+    BareButton {
+        x: 640px - Grid.slot-dx - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: QuackIcons.clock;
+        label: "Clock";
+        leaves: true;
+        clicked => { root.clock-clicked(); }
+    }
+    PrimaryButton {
+        x: 640px - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: Icons.microphone-44;
+        label: root.talk-label;
+        still: root.still;
+        clicked => { root.talk-clicked(); }
+    }
+    BareButton {
+        x: 640px + Grid.slot-dx - Grid.slot-width / 2;
+        y: Grid.band-y;
+        icon: QuackIcons.view-switch;
+        label: "Apps";
+        clicked => { root.apps-clicked(); }
+    }
+}
+
+component QuackPillChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> accent-dot: false;
+    callback clicked();
+
+    height: 44px;
+    width: max(88px, row.preferred-width);
+    border-radius: 22px;
+    background: touch.pressed ? Theme.surface-2 : root.active ? Theme.accent-deep : Theme.surface;
+    border-width: root.active ? 1.5px : 1px;
+    border-color: root.active ? Theme.accent : Theme.line;
+
+    row := HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        spacing: 8px;
+        alignment: center;
+
+        if root.accent-dot: Rectangle {
+            width: 8px;
+            height: 44px;
+            Rectangle {
+                x: 0;
+                y: 18px;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.accent;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 19px;
+            font-weight: root.active ? 500 : 400;
+            color: root.active ? Theme.text : Theme.text-2;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+// ---- Optional Calendar Next-Event Clock Glance (hidden when unlinked or in Night mode) ----
+
+export component QuackCalendarGlanceCard inherits Rectangle {
+    in property <string> title;
+    in property <string> when;
+
+    height: 76px;
+    border-radius: 20px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    Icon {
+        x: 24px;
+        y: 26px;
+        width: 24px;
+        height: 24px;
+        source: QuackIcons.calendar;
+        color: Theme.accent;
+    }
+
+    Text {
+        x: 64px;
+        y: 0;
+        width: parent.width - 64px - when-txt.preferred-width - 44px;
+        height: parent.height;
+        text: root.title;
+        font-size: 24px;
+        font-weight: 500;
+        color: Theme.text;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    when-txt := Text {
+        x: parent.width - 24px - self.preferred-width;
+        y: 0;
+        width: self.preferred-width;
+        height: parent.height;
+        text: root.when;
+        font-family: "Inter Tnum";
+        font-size: 21px;
+        color: Theme.text-2;
+        vertical-alignment: center;
+    }
+}
+
+// ---- 1. Home App (drawer App when HA configured; hidden when HA unconfigured) ----
+
+export struct HomeTileRow {
+    id: string,
+    name: string,
+    room: string,
+    kind: string, // "light" | "plug" | "blinds" | "climate"
+    on: bool,
+    detail: string,
+}
+
+export struct HomeSceneRow {
+    id: string,
+    name: string,
+}
+
+component HomeFavoriteTile inherits Rectangle {
+    in property <HomeTileRow> tile;
+    in property <bool> still: false;
+    callback toggled(string);
+
+    width: 356px;
+    height: 184px;
+    border-radius: 24px;
+    background: touch.pressed ? Theme.surface-2 : root.tile.on ? #18140d : Theme.surface;
+    border-width: root.tile.on ? 1.5px : 1px;
+    border-color: root.tile.on ? Theme.accent.with-alpha(0.78) : Theme.line;
+
+    animate background { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+    animate border-color { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+
+    // Optically centered icon inside soft circular badge.
+    Rectangle {
+        x: 22px;
+        y: 22px;
+        width: 52px;
+        height: 52px;
+        border-radius: 26px;
+        background: root.tile.on ? Theme.accent-deep : #15171f;
+        border-width: 1px;
+        border-color: root.tile.on ? Theme.accent.with-alpha(0.55) : Theme.line;
+
+        Icon {
+            x: 12px;
+            y: 12px;
+            width: 28px;
+            height: 28px;
+            source: root.tile.kind == "light" ? QuackIcons.bulb
+                : root.tile.kind == "plug" || root.tile.kind == "switch" ? QuackIcons.plug
+                : root.tile.kind == "blinds" || root.tile.kind == "cover" ? QuackIcons.blinds
+                : root.tile.kind == "climate" ? QuackIcons.climate
+                : QuackIcons.home-house;
+            color: root.tile.on ? Theme.accent : Theme.text-3;
+        }
+    }
+
+    // Top-right quiet state / detail pill.
+    Text {
+        x: parent.width - 24px - self.preferred-width;
+        y: 34px;
+        width: self.preferred-width;
+        text: root.tile.detail != "" ? root.tile.detail : (root.tile.on ? "On" : "Off");
+        font-family: "Inter Tnum";
+        font-size: 20px;
+        font-weight: 500;
+        color: root.tile.on ? Theme.accent : Theme.text-3;
+    }
+
+    // Lower-left title & room caption.
+    Text {
+        x: 22px;
+        y: 102px;
+        width: parent.width - 44px;
+        text: root.tile.name;
+        font-size: 24px;
+        font-weight: 500;
+        color: root.tile.on ? Theme.text : Theme.text-2;
+        overflow: elide;
+    }
+    Text {
+        x: 22px;
+        y: 136px;
+        width: parent.width - 44px;
+        text: root.tile.room;
+        font-size: 18px;
+        color: Theme.text-3;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.toggled(root.tile.id);
+        }
+    }
+}
+
+export component QuackHomeApp inherits Rectangle {
+    in property <[HomeTileRow]> tiles: [];
+    in property <[HomeSceneRow]> scenes: [];
+    in property <bool> still: false;
+    in property <string> talk-label: "Talk";
+    callback tile-toggled(string);
+    callback scene-clicked(string);
+    callback back();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    width: 1280px;
+    height: 800px;
+    background: #000000;
+
+    QuackCornerButton {
+        x: 22px;
+        y: 18px;
+        icon: QuackIcons.arrow-left;
+        clicked => {
+            Feedback.back();
+            root.back();
+        }
+    }
+
+    Text {
+        x: 120px;
+        y: 26px;
+        width: parent.width - 240px;
+        height: 48px;
+        text: "Home";
+        font-size: 32px;
+        font-weight: 400;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Quiet scene pills row.
+    if root.scenes.length > 0: HorizontalLayout {
+        x: (parent.width - self.preferred-width) / 2;
+        y: 96px;
+        width: min(self.preferred-width, 1116px);
+        height: 44px;
+        spacing: 12px;
+        alignment: center;
+
+        for s in root.scenes: QuackPillChip {
+            label: s.name;
+            accent-dot: true;
+            clicked => { root.scene-clicked(s.id); }
+        }
+    }
+
+    // 3x2 favorite device tiles grid (generous breathing room above action band).
+    Flickable {
+        x: 82px;
+        y: root.scenes.length > 0 ? 164px : 118px;
+        width: 1116px;
+        height: root.scenes.length > 0 ? 412px : 460px;
+        content-height: max(self.height, ceil(root.tiles.length / 3) * 206px - 22px);
+
+        for t[i] in root.tiles: HomeFavoriteTile {
+            x: mod(i, 3) * (356px + 24px);
+            y: floor(i / 3) * (184px + 22px);
+            tile: t;
+            still: root.still;
+            toggled(id) => { root.tile-toggled(id); }
+        }
+    }
+
+    QuackDrawerActionBand {
+        talk-label: root.talk-label;
+        still: root.still;
+        clock-clicked => { root.back(); }
+        talk-clicked => { root.talk-clicked(); }
+        apps-clicked => { root.apps-clicked(); }
+    }
+}
+
+// ---- 2. YouTube App (lean browse grid + playback shell paired with on-device WPE viewer) ----
+
+export struct YouTubeVideoRow {
+    id: string,
+    title: string,
+    channel: string,
+    duration: string,
+    thumb: image,
+}
+
+component YouTubeCard inherits Rectangle {
+    in property <YouTubeVideoRow> video;
+    callback clicked(string);
+
+    width: 356px;
+    height: 200px;
+    border-radius: 20px;
+    background: Theme.surface;
+
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 19px;
+        background: Theme.surface;
+        clip: true;
+
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.video.thumb;
+            image-fit: cover;
+        }
+
+        // Subtle dark lower scrim for title + channel contrast.
+        Rectangle {
+            x: 0;
+            y: parent.height - 96px;
+            width: parent.width;
+            height: 96px;
+            background: @linear-gradient(180deg, #00000000 0%, #00000088 45%, #000000eb 100%);
+        }
+
+        // Top-right dark duration pill.
+        if root.video.duration != "": Rectangle {
+            x: parent.width - 12px - self.width;
+            y: 12px;
+            width: dur-txt.preferred-width + 18px;
+            height: 28px;
+            border-radius: 14px;
+            background: #03050dcc;
+            border-width: 1px;
+            border-color: #efe9df2e;
+
+            dur-txt := Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.video.duration;
+                font-family: "Inter Tnum";
+                font-size: 14px;
+                font-weight: 500;
+                color: #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // Lower-left title & channel.
+        Text {
+            x: 16px;
+            y: parent.height - 56px;
+            width: parent.width - 32px;
+            text: root.video.title;
+            font-size: 20px;
+            font-weight: 500;
+            color: #ffffff;
+            overflow: elide;
+        }
+        Text {
+            x: 16px;
+            y: parent.height - 28px;
+            width: parent.width - 32px;
+            text: root.video.channel;
+            font-size: 15px;
+            color: #efe9dfbb;
+            overflow: elide;
+        }
+
+        TouchArea {
+            clicked => {
+                Feedback.tap();
+                root.clicked(root.video.id);
+            }
+        }
+    }
+
+    // Anti-aliased 356x200 rounded corner mask (zero corner bleed in software & GPU renderers).
+    Icon {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        source: QuackIcons.card-mask-yt;
+        color: #000000;
+    }
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 20px;
+        border-width: 1px;
+        border-color: Theme.line;
+    }
+}
+
+export component QuackYouTubeApp inherits Rectangle {
+    in property <[YouTubeVideoRow]> videos: [];
+    in-out property <string> category: "All";
+    in property <string> link-status: "TV code: 482-910";
+    in property <bool> linked: false;
+    in-out property <bool> playing: false;
+    in property <image> frame;
+    in property <string> current-title: "";
+    in property <string> current-channel: "";
+    in property <string> position: "00:00";
+    in property <string> duration: "00:00";
+    in property <float> progress: 0.0;
+    in-out property <bool> paused: false;
+    in property <bool> still: false;
+    in property <string> talk-label: "Talk";
+    callback video-clicked(string);
+    callback category-changed(string);
+    callback link-clicked();
+    callback toggle-play();
+    callback seek(int);
+    callback stop();
+    callback back();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    width: 1280px;
+    height: 800px;
+    background: #000000;
+
+    // ---- Browse mode ----
+    if !root.playing: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+
+        QuackCornerButton {
+            x: 22px;
+            y: 18px;
+            icon: QuackIcons.arrow-left;
+            clicked => {
+                Feedback.back();
+                root.back();
+            }
+        }
+
+        Text {
+            x: 260px;
+            y: 26px;
+            width: parent.width - 520px;
+            height: 48px;
+            text: "YouTube";
+            font-size: 32px;
+            font-weight: 400;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        // Quiet top-right TV-code / Linked / Sign in pill.
+        Rectangle {
+            x: parent.width - 28px - self.width;
+            y: 28px;
+            width: link-row.preferred-width;
+            height: 44px;
+            border-radius: 22px;
+            background: link-touch.pressed ? Theme.surface-2 : Theme.surface;
+            border-width: 1px;
+            border-color: root.linked ? Theme.ok.with-alpha(0.55) : Theme.line;
+
+            link-row := HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 18px;
+                spacing: 8px;
+                alignment: center;
+
+                Rectangle {
+                    width: 8px;
+                    height: 44px;
+                    Rectangle {
+                        x: 0;
+                        y: 18px;
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: root.linked ? Theme.ok : Theme.accent;
+                    }
+                }
+
+                Text {
+                    text: root.link-status;
+                    font-family: "Inter Tnum";
+                    font-size: 17px;
+                    font-weight: 500;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+            }
+
+            link-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.link-clicked();
+                }
+            }
+        }
+
+        // Category chips row.
+        HorizontalLayout {
+            x: (parent.width - self.preferred-width) / 2;
+            y: 88px;
+            width: self.preferred-width;
+            height: 44px;
+            spacing: 12px;
+            alignment: center;
+
+            for cat in ["All", "Kids", "Music", "Nature"]: QuackPillChip {
+                label: cat;
+                active: root.category == cat;
+                clicked => {
+                    root.category = cat;
+                    root.category-changed(cat);
+                }
+            }
+        }
+
+        // 3x2 crisp 16:9 thumbnail grid (356x200 each).
+        Flickable {
+            x: 82px;
+            y: 148px;
+            width: 1116px;
+            height: 428px;
+            content-height: max(self.height, ceil(root.videos.length / 3) * 220px - 20px);
+
+            for v[i] in root.videos: YouTubeCard {
+                x: mod(i, 3) * (356px + 24px);
+                y: floor(i / 3) * (200px + 20px);
+                video: v;
+                clicked(id) => { root.video-clicked(id); }
+            }
+        }
+
+        QuackDrawerActionBand {
+            talk-label: root.talk-label;
+            still: root.still;
+            clock-clicked => { root.back(); }
+            talk-clicked => { root.talk-clicked(); }
+            apps-clicked => { root.apps-clicked(); }
+        }
+    }
+
+    // ---- Playback stage (16:9 dark video stage + subtle top/bottom scrim + glass transport) ----
+    if root.playing: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+        clip: true;
+
+        // 16:9 video frame centered on #000000.
+        Image {
+            x: 0;
+            y: 40px;
+            width: 1280px;
+            height: 720px;
+            source: root.frame;
+            image-fit: cover;
+        }
+
+        // Top scrim.
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 148px;
+            background: @linear-gradient(180deg, #000000c8 0%, #00000000 100%);
+        }
+
+        // Bottom scrim.
+        Rectangle {
+            x: 0;
+            y: 520px;
+            width: parent.width;
+            height: 280px;
+            background: @linear-gradient(180deg, #00000000 0%, #00000099 42%, #000000eb 100%);
+        }
+
+        // Top-left Back-to-browse button + title/channel.
+        QuackCornerButton {
+            x: 22px;
+            y: 18px;
+            circle-size: 54px;
+            icon-size: 24px;
+            icon: QuackIcons.arrow-left;
+            glass: true;
+            clicked => {
+                Feedback.back();
+                root.back();
+            }
+        }
+
+        Text {
+            x: 102px;
+            y: 22px;
+            width: parent.width - 140px;
+            text: root.current-title;
+            font-size: 26px;
+            font-weight: 500;
+            color: #ffffff;
+            overflow: elide;
+        }
+        Text {
+            x: 102px;
+            y: 56px;
+            width: parent.width - 140px;
+            text: root.current-channel;
+            font-size: 18px;
+            color: #efe9dfcc;
+            overflow: elide;
+        }
+
+        // Thin warm-gold scrubber bar + tabular timestamps.
+        Rectangle {
+            x: 64px;
+            y: 620px;
+            width: 1152px;
+            height: 4px;
+            border-radius: 2px;
+            background: #ffffff33;
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: max(8px, parent.width * clamp(root.progress, 0.0, 1.0));
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.accent;
+            }
+        }
+        Rectangle {
+            x: 64px + max(6px, 1152px * clamp(root.progress, 0.0, 1.0)) - 6px;
+            y: 616px;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            background: Theme.accent;
+        }
+
+        Text {
+            x: 64px;
+            y: 634px;
+            text: root.position;
+            font-family: "Inter Tnum";
+            font-size: 18px;
+            color: #efe9dfcc;
+        }
+        Text {
+            x: 1216px - self.preferred-width;
+            y: 634px;
+            width: self.preferred-width;
+            text: root.duration;
+            font-family: "Inter Tnum";
+            font-size: 18px;
+            color: #efe9dfcc;
+        }
+
+        // Clean centered circular glass transport controls (-10s, Play/Pause, +10s, Stop).
+        Rectangle {
+            x: (parent.width - 332px) / 2;
+            y: 676px;
+            width: 332px;
+            height: 76px;
+
+            GlassActionButton {
+                x: 0;
+                y: 6px;
+                diameter: 64px;
+                icon-size: 28px;
+                icon: QuackIcons.seek-back-10;
+                clicked => { root.seek(-10); }
+            }
+            GlassActionButton {
+                x: 84px;
+                y: 0;
+                diameter: 76px;
+                icon-size: 34px;
+                icon: root.paused ? Icons.play-44 : Icons.pause-44;
+                fill-color: #271f14e6;
+                ring-color: Theme.accent;
+                ring-width: 2px;
+                clicked => { root.toggle-play(); }
+            }
+            GlassActionButton {
+                x: 180px;
+                y: 6px;
+                diameter: 64px;
+                icon-size: 28px;
+                icon: QuackIcons.seek-fwd-10;
+                clicked => { root.seek(10); }
+            }
+            GlassActionButton {
+                x: 268px;
+                y: 6px;
+                diameter: 64px;
+                icon-size: 24px;
+                icon: QuackIcons.stop-square;
+                ring-color: #e07a5f99;
+                icon-color: Theme.danger;
+                clicked => { root.stop(); }
+            }
+        }
+    }
+}
+
+// ---- 3. Music / AirPlay Now Playing (large 360x360 hero cover + 60 fps toggleable synced lyrics) ----
+
+export component QuackAirPlayApp inherits Rectangle {
+    in property <bool> playing: false;
+    in property <string> title: "";
+    in property <string> artist: "";
+    in property <string> source: "";
+    in property <image> cover;
+    in property <bool> paused: false;
+    in property <string> device-name: "quack-ops Kitchen";
+    in property <bool> hls-enabled: true;
+    in-out property <bool> lyrics-open: false;
+    in property <string> lyric-prev: "";
+    in property <string> lyric-current: "";
+    in property <string> lyric-next: "";
+    in property <string> lyric-next2: "";
+    in property <bool> still: false;
+    in property <string> talk-label: "Talk";
+    callback previous();
+    callback toggle();
+    callback next();
+    callback stop();
+    callback back();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    property <length> cover-size: root.lyrics-open ? 280px : 360px;
+    property <length> cover-radius: root.lyrics-open ? 25px : 32px;
+    property <string> source-caption: (root.source != "" ? root.source : "Apple Music") + " · AirPlay";
+
+    width: 1280px;
+    height: 800px;
+    background: #000000;
+
+    // Top-left optically centered Back button.
+    QuackCornerButton {
+        x: 22px;
+        y: 18px;
+        icon: QuackIcons.arrow-left;
+        clicked => {
+            Feedback.back();
+            root.back();
+        }
+    }
+
+    // Quiet top title when idle, or subtle AirPlay source pill when playing.
+    if !root.playing: Text {
+        x: 160px;
+        y: 26px;
+        width: parent.width - 320px;
+        height: 48px;
+        text: "AirPlay";
+        font-size: 32px;
+        font-weight: 400;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Top-right quiet lyrics toggle button (only when playing; gold highlight when lyrics active).
+    if root.playing: QuackCornerButton {
+        x: 1194px;
+        y: 18px;
+        icon: QuackIcons.lyrics;
+        active: root.lyrics-open;
+        clicked => {
+            root.lyrics-open = !root.lyrics-open;
+        }
+    }
+
+    // ---- Active Playing Stage (hero centered cover <-> 60 fps split cover + synced lyrics) ----
+    if root.playing: Rectangle {
+        width: parent.width;
+        height: parent.height;
+
+        // Animated Album Cover Art (360x360 centered hero -> 280x280 left stage in Lyrics mode).
+        cover-box := Rectangle {
+            x: root.lyrics-open ? 108px : (parent.width - 360px) / 2;
+            y: root.lyrics-open ? 124px : 88px;
+            width: root.cover-size;
+            height: root.cover-size;
+            border-radius: root.cover-radius;
+            background: Theme.surface;
+            clip: true;
+
+            animate x {
+                duration: root.still ? 0ms : 320ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+            animate y {
+                duration: root.still ? 0ms : 320ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+            animate width {
+                duration: root.still ? 0ms : 320ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+            animate height {
+                duration: root.still ? 0ms : 320ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+
+            if root.cover.width > 0: Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.cover;
+                image-fit: ImageFit.cover;
+            }
+            if root.cover.width == 0: Icon {
+                x: (parent.width - 84px) / 2;
+                y: (parent.height - 84px) / 2;
+                width: 84px;
+                height: 84px;
+                source: QuackIcons.airplay;
+                color: Theme.text-3;
+            }
+
+            // Tap cover art to toggle synced lyrics cleanly.
+            TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.lyrics-open = !root.lyrics-open;
+                }
+            }
+
+            // Anti-aliased outer corner mask colorized pure #000000 (zero corner bleed).
+            Icon {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                source: QuackIcons.card-mask-cover;
+                color: #000000;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-radius: root.cover-radius;
+                border-width: 1px;
+                border-color: Theme.line;
+            }
+        }
+
+        // Track title + artist + source (centered below 360px hero cover when lyrics closed).
+        Rectangle {
+            x: 140px;
+            y: 472px;
+            width: 1000px;
+            height: 112px;
+            opacity: root.lyrics-open ? 0.0 : 1.0;
+            visible: self.opacity > 0.01;
+            animate opacity { duration: root.still ? 0ms : 220ms; easing: ease-out; }
+
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                text: root.title != "" ? root.title : "Now Playing";
+                font-size: 34px;
+                font-weight: 500;
+                color: Theme.text;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                x: 0;
+                y: 48px;
+                width: parent.width;
+                text: root.artist != "" ? (root.artist + " · " + root.source-caption) : root.source-caption;
+                font-size: 21px;
+                color: Theme.text-2;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // Stacked left metadata beneath 280px cover when lyrics are open.
+        Rectangle {
+            x: 108px;
+            y: 428px;
+            width: 316px;
+            height: 140px;
+            opacity: root.lyrics-open ? 1.0 : 0.0;
+            visible: self.opacity > 0.01;
+            animate opacity { duration: root.still ? 0ms : 260ms; easing: ease-out; }
+
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                text: root.title != "" ? root.title : "Now Playing";
+                font-size: 25px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                x: 0;
+                y: 36px;
+                width: parent.width;
+                text: root.artist;
+                font-size: 19px;
+                color: Theme.text-2;
+                overflow: elide;
+            }
+            Text {
+                x: 0;
+                y: 68px;
+                width: parent.width;
+                text: root.source-caption;
+                font-size: 16px;
+                color: Theme.text-3;
+                overflow: elide;
+            }
+        }
+
+        // Apple Music-inspired synced lyrics stage on the right half (pure #000000, zero clutter).
+        Rectangle {
+            x: root.lyrics-open ? 464px : 504px;
+            y: 112px;
+            width: 720px;
+            height: 472px;
+            opacity: root.lyrics-open ? 1.0 : 0.0;
+            visible: self.opacity > 0.01;
+            animate opacity {
+                duration: root.still ? 0ms : 280ms;
+                easing: ease-out;
+            }
+            animate x {
+                duration: root.still ? 0ms : 320ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+
+            VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                spacing: 24px;
+                alignment: center;
+
+                if root.lyric-prev != "": Text {
+                    width: parent.width;
+                    text: root.lyric-prev;
+                    font-size: 27px;
+                    font-weight: 500;
+                    color: #6e6961;
+                    wrap: word-wrap;
+                }
+
+                // Active synced line: large crisp ivory with quiet warm-gold vertical accent bar.
+                if root.lyric-current != "": Rectangle {
+                    width: parent.width;
+                    height: cur-lyric.preferred-height;
+
+                    Rectangle {
+                        x: 0;
+                        y: 6px;
+                        width: 3px;
+                        height: parent.height - 12px;
+                        border-radius: 1.5px;
+                        background: Theme.accent;
+                    }
+                    cur-lyric := Text {
+                        x: 20px;
+                        y: 0;
+                        width: parent.width - 20px;
+                        text: root.lyric-current;
+                        font-size: 38px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if root.lyric-next != "": Text {
+                    width: parent.width;
+                    text: root.lyric-next;
+                    font-size: 27px;
+                    font-weight: 500;
+                    color: #8a8479;
+                    wrap: word-wrap;
+                }
+
+                if root.lyric-next2 != "": Text {
+                    width: parent.width;
+                    text: root.lyric-next2;
+                    font-size: 25px;
+                    font-weight: 400;
+                    color: #54504a;
+                    wrap: word-wrap;
+                }
+
+                if root.lyric-current == "" && root.lyric-prev == "" && root.lyric-next == "": Text {
+                    width: parent.width;
+                    text: "Instrumental · No synced lyrics";
+                    font-size: 26px;
+                    color: Theme.text-3;
+                }
+            }
+        }
+
+        // Sleek centered circular transport controls above the ~48px bottom safe-area margin.
+        Rectangle {
+            x: (parent.width - 332px) / 2;
+            y: 672px;
+            width: 332px;
+            height: 76px;
+
+            GlassActionButton {
+                x: 0;
+                y: 6px;
+                diameter: 64px;
+                icon-size: 28px;
+                icon: Icons.skip-previous-36;
+                fill-color: Theme.surface;
+                ring-color: Theme.line;
+                clicked => { root.previous(); }
+            }
+            GlassActionButton {
+                x: 84px;
+                y: 0;
+                diameter: 76px;
+                icon-size: 34px;
+                icon: root.paused ? Icons.play-44 : Icons.pause-44;
+                fill-color: Theme.accent-deep;
+                ring-color: Theme.accent;
+                ring-width: 2px;
+                clicked => { root.toggle(); }
+            }
+            GlassActionButton {
+                x: 180px;
+                y: 6px;
+                diameter: 64px;
+                icon-size: 28px;
+                icon: Icons.skip-next-36;
+                fill-color: Theme.surface;
+                ring-color: Theme.line;
+                clicked => { root.next(); }
+            }
+            GlassActionButton {
+                x: 268px;
+                y: 6px;
+                diameter: 64px;
+                icon-size: 24px;
+                icon: QuackIcons.stop-square;
+                fill-color: Theme.surface;
+                ring-color: #e07a5f99;
+                icon-color: Theme.danger;
+                clicked => { root.stop(); }
+            }
+        }
+    }
+
+    // ---- Idle Ready Card ----
+    if !root.playing: Rectangle {
+        x: (parent.width - 680px) / 2;
+        y: 210px;
+        width: 680px;
+        height: 244px;
+        border-radius: 28px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        Rectangle {
+            x: (parent.width - 64px) / 2;
+            y: 36px;
+            width: 64px;
+            height: 64px;
+            border-radius: 32px;
+            background: Theme.accent-deep;
+            border-width: 1.5px;
+            border-color: Theme.accent.with-alpha(0.7);
+
+            Icon {
+                x: 16px;
+                y: 16px;
+                width: 32px;
+                height: 32px;
+                source: QuackIcons.airplay;
+                color: Theme.accent;
+            }
+        }
+
+        Text {
+            x: 32px;
+            y: 122px;
+            width: parent.width - 64px;
+            text: root.device-name + " · AirPlay ready";
+            font-size: 26px;
+            font-weight: 500;
+            color: Theme.text;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 40px;
+            y: 164px;
+            width: parent.width - 80px;
+            text: "Choose this speaker from AirPlay on iPhone, iPad, or Mac.";
+            font-size: 19px;
+            color: Theme.text-2;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if !root.playing: QuackDrawerActionBand {
+        talk-label: root.talk-label;
+        still: root.still;
+        clock-clicked => { root.back(); }
+        talk-clicked => { root.talk-clicked(); }
+        apps-clicked => { root.apps-clicked(); }
+    }
+}
+
+// ---- 4. Quack v0 Settings Page (calm household appliance layout, reuses LevelBar, quiet Undo) ----
+
+component SettingsSegmentBar inherits Rectangle {
+    in property <string> opt0;
+    in property <string> opt1;
+    in property <string> opt2;
+    in property <int> selected: 0;
+    callback picked(int);
+
+    height: 46px;
+    border-radius: 15px;
+    background: #090b10;
+    border-width: 1px;
+    border-color: #1e1c19;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 4px;
+
+        for item[i] in [root.opt0, root.opt1, root.opt2]: Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 12px;
+            background: seg-touch.pressed ? Theme.surface-2 : root.selected == i ? Theme.accent-deep : transparent;
+            border-width: root.selected == i ? 1.5px : 0px;
+            border-color: Theme.accent.with-alpha(0.8);
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: item;
+                font-size: 19px;
+                font-weight: root.selected == i ? 500 : 400;
+                color: root.selected == i ? Theme.text : Theme.text-2;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            seg-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.picked(i);
+                }
+            }
+        }
+    }
+}
+
+export component QuackSettingsPage inherits Rectangle {
+    in-out property <string> clock-face: "flip";
+    in-out property <string> apps-layout: "carousel";
+    in property <string> active-character: "Alfred";
+    in-out property <string> speech-pace: "normal";
+    in-out property <int> volume: 65;
+    in-out property <int> brightness: 80;
+    in property <string> night-schedule: "23:00 – 07:00";
+    in property <string> ha-status: "Connected";
+    in property <string> youtube-status: "TV code";
+    in property <string> calendar-status: "Linked";
+    in property <string> airplay-status: "HLS ready";
+    in property <int> revision: 4;
+    in property <bool> can-undo: true;
+    in property <bool> still: false;
+    in property <string> talk-label: "Talk";
+    callback clock-face-changed(string);
+    callback apps-layout-changed(string);
+    callback open-characters();
+    callback speech-pace-changed(string);
+    callback volume-changed(int);
+    callback brightness-changed(int);
+    callback undo-clicked();
+    callback back();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    width: 1280px;
+    height: 800px;
+    background: #000000;
+
+    QuackCornerButton {
+        x: 22px;
+        y: 18px;
+        icon: QuackIcons.arrow-left;
+        clicked => {
+            Feedback.back();
+            root.back();
+        }
+    }
+
+    Text {
+        x: 200px;
+        y: 26px;
+        width: parent.width - 400px;
+        height: 48px;
+        text: "Settings";
+        font-size: 32px;
+        font-weight: 400;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Single quiet Undo pill at top-right ONLY when a recent settings change can be undone.
+    if root.can-undo: Rectangle {
+        x: parent.width - 28px - self.width;
+        y: 28px;
+        width: undo-row.preferred-width;
+        height: 44px;
+        border-radius: 22px;
+        background: undo-btn-touch.pressed ? #3b2d1a : Theme.accent-deep;
+        border-width: 1.5px;
+        border-color: Theme.accent.with-alpha(0.8);
+
+        undo-row := HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 18px;
+            spacing: 8px;
+            alignment: center;
+
+            Rectangle {
+                width: 18px;
+                height: 44px;
+                Icon {
+                    x: 0;
+                    y: 13px;
+                    width: 18px;
+                    height: 18px;
+                    source: Icons.undo-36;
+                    color: Theme.accent;
+                }
+            }
+
+            Text {
+                text: "Undo";
+                font-size: 18px;
+                font-weight: 500;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+        }
+
+        undo-btn-touch := TouchArea {
+            clicked => {
+                Feedback.tap();
+                root.undo-clicked();
+            }
+        }
+    }
+
+    // ---- Left column: Clock Face, Apps View, Characters (x=82, w=544, y=148..540) ----
+    Rectangle {
+        x: 82px;
+        y: 148px;
+        width: 544px;
+        height: 392px;
+
+        // 1. Clock Face
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 118px;
+            border-radius: 24px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            Text {
+                x: 24px;
+                y: 16px;
+                text: "CLOCK FACE";
+                font-size: 14px;
+                font-weight: 500;
+                letter-spacing: 1.4px;
+                color: Theme.text-3;
+            }
+            SettingsSegmentBar {
+                x: 18px;
+                y: 52px;
+                width: parent.width - 36px;
+                opt0: "Flip";
+                opt1: "Mint Light";
+                opt2: "Night";
+                selected: root.clock-face == "minimal" ? 1 : root.clock-face == "night" ? 2 : 0;
+                picked(i) => {
+                    root.clock-face = i == 1 ? "minimal" : i == 2 ? "night" : "flip";
+                    root.clock-face-changed(root.clock-face);
+                }
+            }
+        }
+
+        // 2. Apps View
+        Rectangle {
+            x: 0;
+            y: 137px;
+            width: parent.width;
+            height: 118px;
+            border-radius: 24px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            Text {
+                x: 24px;
+                y: 16px;
+                text: "APPS VIEW";
+                font-size: 14px;
+                font-weight: 500;
+                letter-spacing: 1.4px;
+                color: Theme.text-3;
+            }
+            SettingsSegmentBar {
+                x: 18px;
+                y: 52px;
+                width: parent.width - 36px;
+                opt0: "Carousel";
+                opt1: "Watch";
+                opt2: "Grid";
+                selected: root.apps-layout == "watch" ? 1 : root.apps-layout == "grid" ? 2 : 0;
+                picked(i) => {
+                    root.apps-layout = i == 1 ? "watch" : i == 2 ? "grid" : "carousel";
+                    root.apps-layout-changed(root.apps-layout);
+                }
+            }
+        }
+
+        // 3. Characters
+        Rectangle {
+            x: 0;
+            y: 274px;
+            width: parent.width;
+            height: 118px;
+            border-radius: 24px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            Text {
+                x: 24px;
+                y: 20px;
+                text: "CHARACTERS";
+                font-size: 14px;
+                font-weight: 500;
+                letter-spacing: 1.4px;
+                color: Theme.text-3;
+            }
+            Text {
+                x: 24px;
+                y: 54px;
+                width: parent.width - 196px;
+                text: root.active-character;
+                font-size: 28px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+            }
+
+            Rectangle {
+                x: parent.width - 22px - self.width;
+                y: 36px;
+                width: max(124px, lib-txt.preferred-width + 40px);
+                height: 46px;
+                border-radius: 23px;
+                background: lib-touch.pressed ? #3b2d1a : Theme.accent-deep;
+                border-width: 1.5px;
+                border-color: Theme.accent;
+
+                lib-txt := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "Library";
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                lib-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.open-characters();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Right column: Volume, Brightness, Night Mode (x=654, w=544, y=148..540) ----
+    Rectangle {
+        x: 654px;
+        y: 148px;
+        width: 544px;
+        height: 392px;
+
+        // 1. Volume (reusing Alfred's native Mint LevelBar)
+        Text {
+            x: 8px;
+            y: 6px;
+            text: "VOLUME";
+            font-size: 14px;
+            font-weight: 500;
+            letter-spacing: 1.4px;
+            color: Theme.text-3;
+        }
+        LevelBar {
+            x: 0;
+            y: 34px;
+            width: parent.width;
+            icon: Icons.volume-medium-28;
+            level: root.volume;
+            value: root.volume + "%";
+            changed(v) => {
+                root.volume = v;
+                root.volume-changed(v);
+            }
+        }
+
+        // 2. Brightness (reusing Alfred's native Mint LevelBar)
+        Text {
+            x: 8px;
+            y: 143px;
+            text: "BRIGHTNESS";
+            font-size: 14px;
+            font-weight: 500;
+            letter-spacing: 1.4px;
+            color: Theme.text-3;
+        }
+        LevelBar {
+            x: 0;
+            y: 171px;
+            width: parent.width;
+            icon: Icons.brightness-6-28;
+            level: root.brightness;
+            value: root.brightness + "%";
+            changed(v) => {
+                root.brightness = v;
+                root.brightness-changed(v);
+            }
+        }
+
+        // 3. Night Mode schedule card
+        Rectangle {
+            x: 0;
+            y: 274px;
+            width: parent.width;
+            height: 118px;
+            border-radius: 24px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            Text {
+                x: 24px;
+                y: 20px;
+                text: "NIGHT MODE";
+                font-size: 14px;
+                font-weight: 500;
+                letter-spacing: 1.4px;
+                color: Theme.text-3;
+            }
+            Icon {
+                x: 24px;
+                y: 58px;
+                width: 28px;
+                height: 28px;
+                source: Icons.weather-night-28;
+                color: Theme.accent;
+            }
+            Text {
+                x: 64px;
+                y: 56px;
+                text: root.night-schedule;
+                font-family: "Inter Tnum";
+                font-size: 26px;
+                font-weight: 500;
+                color: Theme.text;
+            }
+            Text {
+                x: parent.width - 24px - self.preferred-width;
+                y: 62px;
+                width: self.preferred-width;
+                text: "Dim clock";
+                font-size: 18px;
+                color: Theme.text-2;
+            }
+        }
+    }
+
+    QuackDrawerActionBand {
+        talk-label: root.talk-label;
+        still: root.still;
+        clock-clicked => { root.back(); }
+        talk-clicked => { root.talk-clicked(); }
+        apps-clicked => { root.apps-clicked(); }
     }
 }

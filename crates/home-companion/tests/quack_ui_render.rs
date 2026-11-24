@@ -20,7 +20,8 @@ use home_companion::ui::renderer::{Kind, prepare_fb};
 use home_companion::ui::screen::{load_pose, save_png};
 use home_companion::ui::sounds_bench::validate_pack_visual;
 use home_companion::ui::{
-    CardView, CharacterTileView, JobCardView, MusicView, Screen, SoundPackTileView,
+    CardView, CharacterTileView, HomeSceneView, HomeTileView, JobCardView, MusicView,
+    QuackSettingsView, Screen, SoundPackTileView, YouTubeVideoView,
 };
 use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
 
@@ -388,6 +389,7 @@ fn render_all_13_quack_ui_screens() {
     render_sounds_library_grid(&prepared.screen);
     render_real_family_props_and_character_library(&prepared.screen);
     render_jobs_progress_and_reactive_generating_tiles(&prepared.screen);
+    render_v0_apps_and_calendar_glance(&prepared.screen);
 }
 
 fn write_family_pose_png(path: &Path, width: u32, height: u32) {
@@ -1072,4 +1074,298 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
     });
     assert_eq!(sound_settled_idx, sound_gen_idx);
     assert_eq!(w.sounds_tile_count(), initial_sound_count + 1);
+}
+
+fn load_rgba_png(path: &Path) -> Image {
+    let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().expect("png header");
+    let mut data = vec![0u8; reader.output_buffer_size().expect("png buffer size")];
+    let info = reader.next_frame(&mut data).expect("png frame");
+    let channels = info.color_type.samples();
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(info.width, info.height);
+    let out = buf.make_mut_slice();
+    for y in 0..info.height {
+        let row = &data[y as usize * info.line_size..];
+        for x in 0..info.width {
+            let p = &row[x as usize * channels..];
+            out[(y * info.width + x) as usize] = match channels {
+                4 => Rgba8Pixel { r: p[0], g: p[1], b: p[2], a: p[3] },
+                3 => Rgba8Pixel { r: p[0], g: p[1], b: p[2], a: 255 },
+                _ => Rgba8Pixel { r: p[0], g: p[0], b: p[0], a: 255 },
+            };
+        }
+    }
+    Image::from_rgba8(buf)
+}
+
+fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
+    let root = repo_root();
+    let out_dir = root.join("out/ui-qa");
+    let yt_dir = root.join("crates/spike-ui/fixtures/youtube");
+    let sounds_dir = root.join("crates/spike-ui/fixtures/sounds");
+
+    w.clear_sounds_fullbleed();
+    w.set_still(true);
+    w.set_night(false, "", false);
+    w.set_jobs_sheet_open(false);
+    w.set_jobs(&[]);
+    w.set_calendar_glance(false, "", "");
+    w.set_character_visible(true); // verify drawer apps keep character stage OFF
+    w.set_state("home");
+
+    // 22. 22-home-app-tiles.png (Pure #000000 Home App favorite tiles + scenes)
+    let home_scenes = vec![
+        HomeSceneView { id: "dinner".into(), name: "Dinner".into() },
+        HomeSceneView { id: "movie".into(), name: "Movie".into() },
+        HomeSceneView { id: "goodnight".into(), name: "Goodnight".into() },
+        HomeSceneView { id: "all_off".into(), name: "All off".into() },
+    ];
+    let home_tiles = vec![
+        HomeTileView {
+            id: "light.kitchen".into(),
+            name: "Kitchen Island".into(),
+            room: "Kitchen".into(),
+            kind: "light".into(),
+            on: true,
+            detail: "80%".into(),
+        },
+        HomeTileView {
+            id: "light.living".into(),
+            name: "Sofa Lamp".into(),
+            room: "Living Room".into(),
+            kind: "light".into(),
+            on: true,
+            detail: "Warm".into(),
+        },
+        HomeTileView {
+            id: "cover.shades".into(),
+            name: "Garden Blinds".into(),
+            room: "Living Room".into(),
+            kind: "blinds".into(),
+            on: false,
+            detail: "Closed".into(),
+        },
+        HomeTileView {
+            id: "climate.living".into(),
+            name: "Thermostat".into(),
+            room: "Main Floor".into(),
+            kind: "climate".into(),
+            on: true,
+            detail: "22°".into(),
+        },
+        HomeTileView {
+            id: "switch.espresso".into(),
+            name: "Espresso".into(),
+            room: "Kitchen".into(),
+            kind: "plug".into(),
+            on: false,
+            detail: "Off".into(),
+        },
+        HomeTileView {
+            id: "light.nursery".into(),
+            name: "Night Lamp".into(),
+            room: "Kids Room".into(),
+            kind: "light".into(),
+            on: false,
+            detail: "Off".into(),
+        },
+    ];
+    w.set_ha_configured(true);
+    w.set_home_scenes(&home_scenes);
+    w.set_home_tiles(&home_tiles);
+    w.set_page("home-app");
+    let s22 = render_and_save(w, &out_dir, "22-home-app-tiles.png");
+    let bg22 = pixel_at(&s22, 16, 200);
+    assert_eq!((bg22.r, bg22.g, bg22.b), (0, 0, 0), "Home app bg must be #000000");
+    assert!(find_gold_ring_center_x(&s22).abs_diff(640) <= 3);
+    assert_eq!(count_bright_pixels(&s22, 300, 772, 980, 798, 40), 0);
+
+    // 23. 23-youtube-browse.png (3x2 16:9 YouTube browse grid + TV-code link pill + category chips)
+    let yt_videos = vec![
+        YouTubeVideoView {
+            id: "pond-morning".into(),
+            title: "Morning Mallards by the Pond".into(),
+            channel: "Nature Calm".into(),
+            duration: "04:18".into(),
+            thumb: load_rgba_png(&yt_dir.join("pond-morning.png")),
+        },
+        YouTubeVideoView {
+            id: "big-trucks".into(),
+            title: "Dump Trucks at Work".into(),
+            channel: "Little Machines".into(),
+            duration: "06:42".into(),
+            thumb: load_rgba_png(&yt_dir.join("big-trucks.png")),
+        },
+        YouTubeVideoView {
+            id: "deep-ocean".into(),
+            title: "Glowing Reefs · Deep Ocean".into(),
+            channel: "Blue Planet".into(),
+            duration: "11:05".into(),
+            thumb: load_rgba_png(&yt_dir.join("deep-ocean.png")),
+        },
+        YouTubeVideoView {
+            id: "rainy-lullaby".into(),
+            title: "Soft Rain Piano Lullaby".into(),
+            channel: "Evening Notes".into(),
+            duration: "24:00".into(),
+            thumb: load_rgba_png(&yt_dir.join("rainy-lullaby.png")),
+        },
+        YouTubeVideoView {
+            id: "clouds-flight".into(),
+            title: "Above the Golden Clouds".into(),
+            channel: "Skyline Films".into(),
+            duration: "08:30".into(),
+            thumb: load_rgba_png(&yt_dir.join("clouds-flight.png")),
+        },
+        YouTubeVideoView {
+            id: "woodshop-craft".into(),
+            title: "Hand-Carving a Wooden Spoon".into(),
+            channel: "Quiet Craft".into(),
+            duration: "12:14".into(),
+            thumb: load_rgba_png(&yt_dir.join("woodshop-craft.png")),
+        },
+    ];
+    w.set_youtube_browse(&yt_videos, "All", "TV code: 482-910", false);
+    w.set_youtube_playback(false, Image::default(), "", "", "00:00", "00:00", 0.0, false);
+    w.set_page("youtube");
+    let s23 = render_and_save(w, &out_dir, "23-youtube-browse.png");
+    let bg23 = pixel_at(&s23, 16, 200);
+    assert_eq!((bg23.r, bg23.g, bg23.b), (0, 0, 0), "YouTube browse bg must be #000000");
+    assert!(find_gold_ring_center_x(&s23).abs_diff(640) <= 3);
+    // Verify clean anti-aliased rounded corners (no corner bleed at top-left of card 0: x=82, y=148)
+    let yt_corner = pixel_at(&s23, 82, 148);
+    assert!(
+        yt_corner.r < 12 && yt_corner.g < 12 && yt_corner.b < 12,
+        "YouTube thumbnail card outer corner must stay pure #000000 (got {yt_corner:?})"
+    );
+    assert_eq!(count_bright_pixels(&s23, 300, 772, 980, 798, 40), 0);
+
+    // 24. 24-youtube-playing.png (16:9 dark video stage + warm-gold scrubber + glass transport)
+    let yt_frame = load_fullbleed_png(&sounds_dir.join("dump-truck.png"));
+    w.set_youtube_playback(
+        true,
+        yt_frame,
+        "Dump Trucks at Work",
+        "Little Machines · 1080p",
+        "02:14",
+        "06:42",
+        0.33,
+        false,
+    );
+    let s24 = render_and_save(w, &out_dir, "24-youtube-playing.png");
+    let top_letterbox = pixel_at(&s24, 640, 12);
+    assert!(
+        top_letterbox.r < 20 && top_letterbox.g < 20 && top_letterbox.b < 20,
+        "16:9 video stage top letterbox must stay dark"
+    );
+    assert!(
+        count_bright_pixels(&s24, 460, 668, 820, 760, 110) > 400,
+        "YouTube playback circular glass transport controls must render crisply"
+    );
+    w.set_youtube_playback(false, Image::default(), "", "", "00:00", "00:00", 0.0, false);
+
+    // 25. 25-airplay-app.png (Large 360x360 centered hero cover art + controls)
+    //     & 25b-music-lyrics.png (Smooth 60 fps split 280x280 left cover + synced lyrics right)
+    let airplay_cover = load_rgba_png(&yt_dir.join("airplay-cover.png"));
+    w.set_airplay_meta("quack-ops Kitchen", true);
+    w.set_music(Some(&MusicView {
+        title: "Midnight in the Greenhouse".into(),
+        artist: "Nils Frahm".into(),
+        album: "Spaces".into(),
+        source: "Apple Music".into(),
+    }));
+    w.set_music_cover(Some(airplay_cover), false);
+    w.set_music_lyrics(
+        "Soft rain taps the kitchen glass",
+        "Golden light across the quiet room",
+        "Slowly drifting into midnight blue",
+        "Every note hangs warm and still",
+    );
+    w.set_music_lyrics_open(false);
+    w.set_page("airplay");
+    let s25 = render_and_save(w, &out_dir, "25-airplay-app.png");
+    let bg25 = pixel_at(&s25, 16, 200);
+    assert_eq!((bg25.r, bg25.g, bg25.b), (0, 0, 0), "AirPlay app bg must be #000000");
+    // Anti-aliased hero cover corner at (460, 88) must stay pure #000000 (zero corner bleed).
+    let cov_corner = pixel_at(&s25, 460, 88);
+    assert!(
+        cov_corner.r < 12 && cov_corner.g < 12 && cov_corner.b < 12,
+        "Hero album cover outer corner must stay pure #000000 (got {cov_corner:?})"
+    );
+    assert!(
+        count_bright_pixels(&s25, 460, 668, 820, 756, 110) > 400,
+        "Music transport controls must render cleanly above safe-area margin"
+    );
+    assert_eq!(count_bright_pixels(&s25, 300, 772, 980, 798, 40), 0);
+
+    w.set_music_lyrics_open(true);
+    let s25b = render_and_save(w, &out_dir, "25b-music-lyrics.png");
+    let bg25b = pixel_at(&s25b, 16, 200);
+    assert_eq!((bg25b.r, bg25b.g, bg25b.b), (0, 0, 0), "Lyrics mode bg must be #000000");
+    assert!(
+        count_bright_pixels(&s25b, 464, 140, 1180, 560, 140) > 1500,
+        "Synced lyrics must render crisply on the right half in Lyrics mode"
+    );
+    assert_eq!(count_bright_pixels(&s25b, 300, 772, 980, 798, 40), 0);
+
+    w.set_music_lyrics_open(false);
+    w.set_music(None);
+    w.set_music_cover(None, false);
+
+    // 26. 26-quack-settings.png (Two-column Mint obsidian Settings + LevelBar + Atomic Undo)
+    w.set_character_name("Alfred");
+    w.set_quack_settings(&QuackSettingsView {
+        clock_face: "flip".into(),
+        apps_layout: "carousel".into(),
+        speech_pace: "normal".into(),
+        volume: 65,
+        brightness: 80,
+        night_schedule: "23:00 – 07:00".into(),
+        ha_status: "Connected".into(),
+        youtube_status: "TV code".into(),
+        calendar_status: "Linked".into(),
+        airplay_status: "HLS ready".into(),
+        revision: 4,
+        can_undo: true,
+    });
+    w.set_page("quack-settings");
+    let s26 = render_and_save(w, &out_dir, "26-quack-settings.png");
+    let bg26 = pixel_at(&s26, 16, 200);
+    assert_eq!((bg26.r, bg26.g, bg26.b), (0, 0, 0), "Quack Settings bg must be #000000");
+    assert!(find_gold_ring_center_x(&s26).abs_diff(640) <= 3);
+    assert_eq!(count_bright_pixels(&s26, 300, 772, 980, 798, 40), 0);
+
+    // 27. 27-clock-calendar-glance.png (Flip Clock + optional Calendar Next-Event glance card)
+    w.set_character_visible(false);
+    w.set_clock("07:24");
+    w.set_date("Tuesday 24 November");
+    w.set_weather(Some(("partlycloudy", "Partly cloudy", "21°")));
+    w.set_clock_face("flip");
+    w.set_cards(&[]);
+    w.set_jobs(&[]);
+    w.set_calendar_glance(true, "Pediatrician", "Tomorrow 09:30");
+    w.set_page("home");
+    w.set_state("home");
+    let s27 = render_and_save(w, &out_dir, "27-clock-calendar-glance.png");
+    let bg27 = pixel_at(&s27, 16, 16);
+    assert_eq!((bg27.r, bg27.g, bg27.b), (0, 0, 0), "Clock calendar glance bg must be #000000");
+    assert!(find_gold_ring_center_x(&s27).abs_diff(640) <= 3);
+    assert!(
+        count_bright_pixels(&s27, 320, 412, 960, 492, 110) > 800,
+        "Calendar next-event glance card must render crisply in Clock stack"
+    );
+    assert_eq!(count_bright_pixels(&s27, 300, 772, 980, 798, 40), 0);
+
+    // Verify Night mode completely hides the Calendar glance card.
+    w.set_night(true, "07:00", true);
+    let s27_night = w.window().take_snapshot().expect("night calendar glance check");
+    assert_eq!(
+        count_bright_pixels(&s27_night, 320, 412, 960, 492, 100),
+        0,
+        "Calendar glance must be completely absent in Night mode"
+    );
+    w.set_night(false, "", false);
+    w.set_calendar_glance(false, "", "");
 }

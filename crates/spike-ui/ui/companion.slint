@@ -28,9 +28,11 @@ import { QuackIcons } from "design/quack-icons.slint";
 import {
     QuackCornerButton, QuackFlipClock, QuackVoiceToolPill, QuackSoundsOverlay, QuackAppsLauncher,
     QuackSoundsLibrary, SoundPackTile, QuackCharacterLibrary, CharacterTile,
-    JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet
+    JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet,
+    QuackCalendarGlanceCard, HomeTileRow, HomeSceneRow, QuackHomeApp,
+    YouTubeVideoRow, QuackYouTubeApp, QuackAirPlayApp, QuackSettingsPage
 } from "design/quack-components.slint";
-export { SoundPackTile, CharacterTile, JobCardRow } from "design/quack-components.slint";
+export { SoundPackTile, CharacterTile, JobCardRow, HomeTileRow, HomeSceneRow, YouTubeVideoRow } from "design/quack-components.slint";
 import { ScrollFade, MusicBar, CornerClock,
     Icon, BareButton, PrimaryButton, PillButton, InfoCard, TimerCard, NowPlayingCard, PageHeader,
     Tile, SectionTitle, Row, Group, TimerLine, AlarmLine, ChatUser, ChatCharacter, ChatSeparator,
@@ -646,6 +648,60 @@ export component CompanionWindow inherits Window {
     callback job-cancel-clicked(string);
     callback job-retry-clicked(string);
     callback job-dismiss-clicked(string);
+    // Optional Calendar Next-Event Clock Glance (hidden when unlinked or in Night mode).
+    in property <bool> calendar-glance-shown: false;
+    in property <string> calendar-glance-title: "";
+    in property <string> calendar-glance-when: "";
+    // v0 Home App (only surfaced in Apps Launcher when ha-configured == true).
+    in property <[HomeTileRow]> home-tiles: [];
+    in property <[HomeSceneRow]> home-scenes: [];
+    callback home-tile-toggled(string);
+    callback home-scene-clicked(string);
+    // v0 YouTube App (browse grid + lean playback shell paired with WPE viewer on-device).
+    in property <[YouTubeVideoRow]> youtube-videos: [];
+    in-out property <string> youtube-category: "All";
+    in property <string> youtube-link-status: "TV code: 482-910";
+    in property <bool> youtube-linked: false;
+    in-out property <bool> youtube-playing: false;
+    in property <image> youtube-frame;
+    in property <string> youtube-current-title: "";
+    in property <string> youtube-current-channel: "";
+    in property <string> youtube-position: "00:00";
+    in property <string> youtube-duration: "00:00";
+    in property <float> youtube-progress: 0.0;
+    in-out property <bool> youtube-paused: false;
+    callback youtube-video-clicked(string);
+    callback youtube-category-changed(string);
+    callback youtube-link-clicked();
+    callback youtube-toggle-play();
+    callback youtube-seek(int);
+    callback youtube-stop();
+    callback youtube-back();
+    // v0 AirPlay / Music App (reuses music-* state directly; adds hero cover + synced lyrics).
+    in property <string> airplay-device-name: "quack-ops Kitchen";
+    in property <bool> airplay-hls-enabled: true;
+    in-out property <bool> music-lyrics-open: false;
+    in property <string> music-lyric-prev: "";
+    in property <string> music-lyric-current: "";
+    in property <string> music-lyric-next: "";
+    in property <string> music-lyric-next2: "";
+    callback airplay-stop();
+    // v0 Quack Settings (revisioned settings + atomic Undo).
+    in-out property <string> quack-speech-pace: "normal";
+    in-out property <int> quack-volume: 65;
+    in-out property <int> quack-brightness: 80;
+    in property <string> quack-night-schedule: "23:00 – 07:00";
+    in property <string> quack-ha-status: "Connected";
+    in property <string> quack-youtube-status: "TV code";
+    in property <string> quack-calendar-status: "Linked";
+    in property <string> quack-airplay-status: "HLS ready";
+    in property <int> quack-settings-revision: 4;
+    in property <bool> quack-settings-can-undo: true;
+    callback quack-clock-face-changed(string);
+    callback quack-speech-pace-changed(string);
+    callback quack-volume-changed(int);
+    callback quack-brightness-changed(int);
+    callback quack-settings-undo();
     in-out property <string> clock-face: "flip";
     in property <string> clock-hours: "07";
     in property <string> clock-minutes: "24";
@@ -1179,10 +1235,12 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // Conversation history, Apps launcher, Sounds Library, and Character Library use the full #000000 display.
+    // Conversation history and drawer apps use the full #000000 display (character stage OFF).
     property <bool> chat-page-shown: root.desk && root.desk-page == "chat";
     property <bool> stage-allowed: !root.chat-page-shown && root.desk-page != "apps"
-        && root.desk-page != "sounds-library" && root.desk-page != "character-library";
+        && root.desk-page != "sounds-library" && root.desk-page != "character-library"
+        && root.desk-page != "home-app" && root.desk-page != "youtube"
+        && root.desk-page != "airplay" && root.desk-page != "quack-settings";
     property <bool> stage-active: root.character-visible && root.stage-allowed;
 
     // Unified right desk column axis: full 1280px centered at x=640 when character is OFF,
@@ -1476,7 +1534,8 @@ export component CompanionWindow inherits Window {
     // ---- Home: Flip Clock (default) or Mint Minimal Clock, unified axis, quiet context cards,
     // 3-slot bottom action band (Sounds · gold-ring Talk · Apps), and top-right character toggle.
     if root.desk && root.desk-page == "home" && !root.is-night: home-view := Rectangle {
-        property <bool> has-cards: (!root.notifications-hidden && root.cards.length > 0) || root.jobs.length > 0;
+        property <bool> has-cards: (!root.notifications-hidden && root.cards.length > 0)
+            || root.jobs.length > 0 || root.calendar-glance-shown;
         property <length> card-w: min(640px, root.desk-width - 80px);
 
         // Flip Clock (default face): two spacious obsidian split-flap tiles.
@@ -1575,7 +1634,7 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // Sleek quiet hairline context card(s) + active background job cards centered on the unified desk axis.
+        // Sleek quiet hairline context card(s) + active background job cards + optional Calendar glance.
         if home-view.has-cards: VerticalLayout {
             x: root.desk-cx - home-view.card-w / 2;
             y: root.clock-face == "minimal" ? 396px : 412px;
@@ -1583,6 +1642,11 @@ export component CompanionWindow inherits Window {
             height: 196px;
             spacing: Grid.card-gap;
             alignment: start;
+            if root.calendar-glance-shown: QuackCalendarGlanceCard {
+                width: parent.width;
+                title: root.calendar-glance-title;
+                when: root.calendar-glance-when;
+            }
             for j in root.jobs: QuackJobCard {
                 width: parent.width;
                 job: j;
@@ -1760,9 +1824,13 @@ export component CompanionWindow inherits Window {
         }
         app-opened(id) => {
             if (id == "settings") {
-                root.page = "settings";
+                root.page = "quack-settings";
             } else if (id == "home") {
-                root.home-assistant-clicked();
+                root.page = "home-app";
+            } else if (id == "youtube") {
+                root.page = "youtube";
+            } else if (id == "airplay") {
+                root.page = "airplay";
             } else if (id == "sounds") {
                 root.sounds-clicked();
             }
@@ -1812,6 +1880,170 @@ export component CompanionWindow inherits Window {
         }
         character-enabled-toggled(id, enabled) => {
             root.character-enabled-toggled(id, enabled);
+        }
+        back => {
+            root.page = "home";
+        }
+        talk-clicked => {
+            root.talk-clicked();
+        }
+        apps-clicked => {
+            root.page = "apps";
+        }
+    }
+
+    // ---- v0 Home App (pure #000000, character stage OFF; hidden from launcher when HA unconfigured).
+    if root.desk && root.desk-page == "home-app": QuackHomeApp {
+        tiles: root.home-tiles;
+        scenes: root.home-scenes;
+        still: root.is-night || root.still;
+        talk-label: root.t.talk;
+        tile-toggled(id) => {
+            root.home-tile-toggled(id);
+        }
+        scene-clicked(id) => {
+            root.home-scene-clicked(id);
+        }
+        back => {
+            root.page = "home";
+        }
+        talk-clicked => {
+            root.talk-clicked();
+        }
+        apps-clicked => {
+            root.page = "apps";
+        }
+    }
+
+    // ---- v0 YouTube App (browse grid + lean playback shell paired with WPE viewer on-device).
+    if root.desk && root.desk-page == "youtube": QuackYouTubeApp {
+        videos: root.youtube-videos;
+        category <=> root.youtube-category;
+        link-status: root.youtube-link-status;
+        linked: root.youtube-linked;
+        playing <=> root.youtube-playing;
+        frame: root.youtube-frame;
+        current-title: root.youtube-current-title;
+        current-channel: root.youtube-current-channel;
+        position: root.youtube-position;
+        duration: root.youtube-duration;
+        progress: root.youtube-progress;
+        paused <=> root.youtube-paused;
+        still: root.is-night || root.still;
+        talk-label: root.t.talk;
+        video-clicked(id) => {
+            root.youtube-video-clicked(id);
+        }
+        category-changed(cat) => {
+            root.youtube-category-changed(cat);
+        }
+        link-clicked => {
+            root.youtube-link-clicked();
+        }
+        toggle-play => {
+            root.youtube-paused = !root.youtube-paused;
+            root.youtube-toggle-play();
+        }
+        seek(delta) => {
+            root.youtube-seek(delta);
+        }
+        stop => {
+            root.youtube-playing = false;
+            root.youtube-stop();
+        }
+        back => {
+            if (root.youtube-playing) {
+                root.youtube-playing = false;
+                root.youtube-back();
+            } else {
+                root.page = "home";
+            }
+        }
+        talk-clicked => {
+            root.talk-clicked();
+        }
+        apps-clicked => {
+            root.page = "apps";
+        }
+    }
+
+    // ---- v0 AirPlay / Music App (large hero cover + 60 fps toggleable synced lyrics).
+    if root.desk && root.desk-page == "airplay": QuackAirPlayApp {
+        playing: root.music-playing;
+        title: root.music-title;
+        artist: root.music-artist;
+        source: root.music-source;
+        cover: root.music-cover;
+        paused: root.music-paused;
+        device-name: root.airplay-device-name;
+        hls-enabled: root.airplay-hls-enabled;
+        lyrics-open <=> root.music-lyrics-open;
+        lyric-prev: root.music-lyric-prev;
+        lyric-current: root.music-lyric-current;
+        lyric-next: root.music-lyric-next;
+        lyric-next2: root.music-lyric-next2;
+        still: root.is-night || root.still;
+        talk-label: root.t.talk;
+        previous => {
+            root.music-previous();
+        }
+        toggle => {
+            root.music-toggle();
+        }
+        next => {
+            root.music-next();
+        }
+        stop => {
+            root.airplay-stop();
+        }
+        back => {
+            root.page = "home";
+        }
+        talk-clicked => {
+            root.talk-clicked();
+        }
+        apps-clicked => {
+            root.page = "apps";
+        }
+    }
+
+    // ---- v0 Quack Settings Page (pure #000000 two-column Mint settings + atomic Undo).
+    if root.desk && root.desk-page == "quack-settings": QuackSettingsPage {
+        clock-face <=> root.clock-face;
+        apps-layout <=> root.apps-layout;
+        active-character: root.character-name;
+        speech-pace <=> root.quack-speech-pace;
+        volume <=> root.quack-volume;
+        brightness <=> root.quack-brightness;
+        night-schedule: root.quack-night-schedule;
+        ha-status: root.quack-ha-status;
+        youtube-status: root.quack-youtube-status;
+        calendar-status: root.quack-calendar-status;
+        airplay-status: root.quack-airplay-status;
+        revision: root.quack-settings-revision;
+        can-undo: root.quack-settings-can-undo;
+        still: root.is-night || root.still;
+        talk-label: root.t.talk;
+        clock-face-changed(face) => {
+            root.quack-clock-face-changed(face);
+        }
+        apps-layout-changed(mode) => {
+            root.apps-layout-changed(mode);
+        }
+        open-characters => {
+            root.page = "character-library";
+        }
+        speech-pace-changed(pace) => {
+            root.quack-speech-pace-changed(pace);
+        }
+        volume-changed(v) => {
+            root.quack-volume-changed(v);
+        }
+        brightness-changed(b) => {
+            root.quack-brightness-changed(b);
+        }
+        undo-clicked => {
+            root.quack-settings-undo();
         }
         back => {
             root.page = "home";
@@ -5229,8 +5461,11 @@ export component CompanionWindow inherits Window {
     // Completely hidden when idle, hidden in Night mode, and never shown over full-bleed Sounds playback.
     if root.jobs-badge-count > 0 && !root.is-night && !root.starting && !root.control-open
         && root.sounds-title == "" && !CasaBridge.visible && root.mirror-t < 0.001
+        && !(root.desk-page == "youtube" && root.youtube-playing)
         && (root.conversation || (root.desk && (root.desk-page == "apps"
-            || root.desk-page == "sounds-library" || root.desk-page == "character-library"))): QuackJobCornerArc {
+            || root.desk-page == "sounds-library" || root.desk-page == "character-library"
+            || root.desk-page == "home-app" || root.desk-page == "airplay"
+            || root.desk-page == "quack-settings"))): QuackJobCornerArc {
         x: 1126px;
         y: 18px;
         running: root.jobs-any-running;
