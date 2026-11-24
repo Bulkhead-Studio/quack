@@ -89,7 +89,7 @@ pub struct AdkRealtimeVoiceSession {
     session: BoxedSession,
 }
 
-fn ensure_rustls_crypto_provider() {
+pub(crate) fn ensure_rustls_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
@@ -1169,6 +1169,11 @@ mod tests {
             "character_create",
             "jobs_list",
             "jobs_cancel",
+            "youtube_open",
+            "youtube_search",
+            "youtube_play",
+            "youtube_control",
+            "calendar_next",
             "sounds_search",
             "sounds_play",
             "sounds_pin",
@@ -1223,6 +1228,23 @@ mod tests {
         assert!(jl.ok, "{:?}", jl.output);
         assert_eq!(jl.tool, "jobs.list");
         assert_eq!(jl.output["active_count"], 0);
+
+        let ys = rt_no_ha
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube_search",
+                json!({ "query": "lullaby" }),
+            )
+            .await;
+        assert!(ys.ok, "{:?}", ys.output);
+        assert_eq!(ys.tool, "youtube.search");
+
+        let cn = rt_no_ha
+            .invoke(CallerPrincipal::FamilyVoice, "calendar_next", json!({}))
+            .await;
+        assert!(cn.ok, "{:?}", cn.output);
+        assert_eq!(cn.tool, "calendar.next");
+        assert_eq!(cn.output["linked"], false);
 
         // 2. With HA configured: home_* tools are included, agent_turn still omitted.
         let mut cfg_ha = QuackRuntimeConfig::new(dir.path().join("with_ha"));

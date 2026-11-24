@@ -1231,3 +1231,630 @@ async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
     assert_eq!(mcp_jobs.len(), 1);
     assert_eq!(mcp_jobs[0]["result_ref"], "duck-in-a-cave");
 }
+
+/// Tiny HTTP/1.1 test helper on a local `tokio::net::TcpListener` (zero extra deps).
+async fn spawn_mock_http_server<F>(handler: F) -> String
+where
+    F: Fn(String, String, String, String) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let h = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                let Some(end) = header_end else {
+                    return;
+                };
+                let hdr_str = String::from_utf8_lossy(&buf[..end]).to_string();
+                let body_str = String::from_utf8_lossy(&buf[end..]).to_string();
+                let first_line = hdr_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let (status, content_type, resp_body) = h(method, path, hdr_str, body_str);
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&resp_body).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_home_assistant_rest_adapter_end_to_end_with_mock_server() {
+    use quack_agent::home_ha::HttpHomeAssistantAdapter;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let entities = Arc::new(Mutex::new(HashMap::from([
+        (
+            "light.kitchen".to_string(),
+            json!({
+                "entity_id": "light.kitchen",
+                "state": "on",
+                "attributes": { "friendly_name": "Kitchen\u{200B} Light\u{202E}", "device_class": "" }
+            }),
+        ),
+        (
+            "light.hidden_bedroom".to_string(),
+            json!({
+                "entity_id": "light.hidden_bedroom",
+                "state": "off",
+                "attributes": { "friendly_name": "Hidden Bedroom", "device_class": "" }
+            }),
+        ),
+        (
+            "cover.living_room_shutter".to_string(),
+            json!({
+                "entity_id": "cover.living_room_shutter",
+                "state": "open",
+                "attributes": { "friendly_name": "Living Room Shutter", "device_class": "shutter" }
+            }),
+        ),
+        (
+            "lock.front_door".to_string(),
+            json!({
+                "entity_id": "lock.front_door",
+                "state": "locked",
+                "attributes": { "friendly_name": "Front Door Lock", "device_class": "" }
+            }),
+        ),
+        (
+            "alarm_control_panel.home".to_string(),
+            json!({
+                "entity_id": "alarm_control_panel.home",
+                "state": "armed_home",
+                "attributes": { "friendly_name": "Home Alarm", "device_class": "" }
+            }),
+        ),
+        (
+            "scene.movie_night".to_string(),
+            json!({
+                "entity_id": "scene.movie_night",
+                "state": "ready",
+                "attributes": { "friendly_name": "Movie Night", "device_class": "" }
+            }),
+        ),
+    ])));
+    let state_reads = Arc::new(AtomicUsize::new(0));
+    let ent_clone = entities.clone();
+    let reads_clone = state_reads.clone();
+
+    let base_url = spawn_mock_http_server(move |method, path, headers, body| {
+        if !headers.contains("Bearer test-ha-bearer-token")
+            && !headers.contains("bearer test-ha-bearer-token")
+        {
+            return (401, "application/json".into(), b"{\"error\":\"unauthorized\"}".to_vec());
+        }
+        if method == "GET" && path == "/api/states" {
+            let list: Vec<Value> = ent_clone.lock().unwrap().values().cloned().collect();
+            return (200, "application/json".into(), serde_json::to_vec(&list).unwrap());
+        }
+        if method == "GET"
+            && let Some(eid) = path.strip_prefix("/api/states/")
+        {
+            reads_clone.fetch_add(1, Ordering::SeqCst);
+            return match ent_clone.lock().unwrap().get(eid) {
+                Some(v) => (200, "application/json".into(), serde_json::to_vec(v).unwrap()),
+                None => (404, "application/json".into(), b"{}".to_vec()),
+            };
+        }
+        if method == "POST"
+            && let Some(svc) = path.strip_prefix("/api/services/")
+        {
+            let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+            let eid = parsed["entity_id"].as_str().unwrap_or("");
+            let mut map = ent_clone.lock().unwrap();
+            if let Some(ent) = map.get_mut(eid) {
+                let next_state = match svc {
+                    "light/turn_off" => "off",
+                    "light/turn_on" => "on",
+                    "cover/close_cover" => "closed",
+                    "cover/open_cover" => "open",
+                    "scene/turn_on" => "2026-11-25T20:00:00Z",
+                    _ => "updated",
+                };
+                ent["state"] = json!(next_state);
+                return (200, "application/json".into(), b"[]".to_vec());
+            }
+            return (404, "application/json".into(), b"{}".to_vec());
+        }
+        (404, "application/json".into(), b"{}".to_vec())
+    })
+    .await;
+
+    let adapter =
+        HttpHomeAssistantAdapter::new(&base_url, "test-ha-bearer-token", None).unwrap();
+
+    let dir = tempdir().unwrap();
+    let mut cfg = QuackRuntimeConfig::new(dir.path().join("with_ha"));
+    cfg.home_adapter = Some(Arc::new(adapter));
+    cfg.safety.allowed_ha_entities = [
+        "light.kitchen",
+        "cover.living_room_shutter",
+        "lock.front_door",
+        "alarm_control_panel.home",
+        "scene.movie_night",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let rt = QuackRuntime::new(cfg).unwrap();
+
+    // 1. home.list returns only allowlisted entities & strips invisible Unicode chars!
+    let list = rt
+        .invoke(CallerPrincipal::FamilyVoice, "home.list", json!({}))
+        .await;
+    assert!(list.ok, "{:?}", list.output);
+    let list_ents = list.output["entities"].as_array().unwrap();
+    assert!(!list_ents.iter().any(|e| e["entity_id"] == "light.hidden_bedroom"));
+    let kitchen = list_ents
+        .iter()
+        .find(|e| e["entity_id"] == "light.kitchen")
+        .unwrap();
+    assert_eq!(kitchen["friendly_name"], "Kitchen Light");
+
+    // 2. home.get fetches observed state.
+    let get = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "home.get",
+            json!({ "entity_id": "light.kitchen" }),
+        )
+        .await;
+    assert!(get.ok, "{:?}", get.output);
+    assert_eq!(get.output["entity"]["state"], "on");
+
+    // 3. home.set mutates via POST /api/services/light/turn_off AND reads back observed state!
+    let before_reads = state_reads.load(Ordering::SeqCst);
+    let set = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "home.set",
+            json!({ "entity_id": "light.kitchen", "action": "off" }),
+        )
+        .await;
+    assert!(set.ok, "{:?}", set.output);
+    assert_eq!(set.output["observed"]["state"], "off");
+    assert!(
+        state_reads.load(Ordering::SeqCst) > before_reads,
+        "home.set must perform observed-state GET readback"
+    );
+
+    // 4. home.scene activates scene and reads back observed state.
+    let before_scene_reads = state_reads.load(Ordering::SeqCst);
+    let scene = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "home.scene",
+            json!({ "scene_id": "scene.movie_night" }),
+        )
+        .await;
+    assert!(scene.ok, "{:?}", scene.output);
+    assert_eq!(scene.output["observed"]["state"], "2026-11-25T20:00:00Z");
+    assert!(state_reads.load(Ordering::SeqCst) > before_scene_reads);
+
+    // 5. Never-by-voice lock and alarm are denied even when allowlisted.
+    for blocked in ["lock.front_door", "alarm_control_panel.home"] {
+        let denied = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": blocked, "action": "off", "confirmed": true }),
+            )
+            .await;
+        assert!(!denied.ok);
+        assert_eq!(denied.output["code"], "quack.policy.never_domain");
+    }
+
+    // 6. Confirm-required shutter asks for confirmation first, then closes on confirmed=true.
+    let ask = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "home.set",
+            json!({ "entity_id": "cover.living_room_shutter", "action": "close" }),
+        )
+        .await;
+    assert!(ask.ok);
+    assert_eq!(ask.output["status"], "confirmation_required");
+
+    let confirmed = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "home.set",
+            json!({ "entity_id": "cover.living_room_shutter", "action": "close", "confirmed": true }),
+        )
+        .await;
+    assert!(confirmed.ok, "{:?}", confirmed.output);
+    assert_eq!(confirmed.output["observed"]["state"], "closed");
+
+    // 7. Clean no-HA boot when unconfigured: zero home.* tools and no `home` app.
+    let rt_no_ha = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("no_ha"))).unwrap();
+    assert!(!rt_no_ha.home_configured());
+    assert!(
+        !rt_no_ha
+            .list_tools(CallerPrincipal::MaintainerCli)
+            .iter()
+            .any(|t| t.name().starts_with("home."))
+    );
+}
+
+#[tokio::test]
+async fn youtube_invidious_device_flow_and_single_mixer_with_mock_server() {
+    use quack_agent::youtube::{
+        HttpInvidiousProvider, YouTubeDeviceFlowConfig, YouTubeLinkState, YouTubeService,
+        YouTubeStatus, YouTubeViewerBackend,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let polls = poll_count.clone();
+
+    let base_url = spawn_mock_http_server(move |method, path, _headers, body| {
+        if method == "GET" && path.starts_with("/api/v1/search") {
+            let items = json!([
+                {
+                    "videoId": "inv12345678",
+                    "title": "Relaxing Kitchen Guitar",
+                    "author": "Acoustic Kitchen",
+                    "lengthSeconds": 420,
+                    "videoThumbnails": [
+                        { "url": "https://img.example/small.jpg", "width": 120, "height": 90 },
+                        { "url": "https://img.example/hd16x9.jpg", "width": 1280, "height": 720 }
+                    ]
+                }
+            ]);
+            return (200, "application/json".into(), serde_json::to_vec(&items).unwrap());
+        }
+        if method == "POST" && path == "/device/code" {
+            assert!(
+                !body.to_ascii_lowercase().contains("calendar"),
+                "device_code request must NEVER request calendar scopes: {body}"
+            );
+            let resp = json!({
+                "device_code": "dev-code-xyz",
+                "user_code": "ABCD-EFGH",
+                "verification_url": "https://www.google.com/device",
+                "expires_in": 1800,
+                "interval": 5
+            });
+            return (200, "application/json".into(), serde_json::to_vec(&resp).unwrap());
+        }
+        if method == "POST" && path == "/token" {
+            let n = polls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return (
+                    400,
+                    "application/json".into(),
+                    b"{\"error\":\"authorization_pending\"}".to_vec(),
+                );
+            }
+            let resp = json!({
+                "access_token": "mock-yt-access-token",
+                "token_type": "Bearer",
+                "account_label": "Family Kitchen TV"
+            });
+            return (200, "application/json".into(), serde_json::to_vec(&resp).unwrap());
+        }
+        (404, "application/json".into(), b"{}".to_vec())
+    })
+    .await;
+
+    let provider = Arc::new(HttpInvidiousProvider::new(&base_url, None).unwrap());
+    let mut flow = YouTubeDeviceFlowConfig::google_default("quack-tv-client", None);
+    flow.device_code_url = format!("{base_url}/device/code");
+    flow.token_url = format!("{base_url}/token");
+    let yt_svc = Arc::new(
+        YouTubeService::with_backend(provider, YouTubeViewerBackend::WpeTv, Some(flow)).unwrap(),
+    );
+
+    // 1. Device Flow TV-code sign-in state machine: Unlinked -> PendingCode -> Linked.
+    assert_eq!(yt_svc.link_state(), YouTubeLinkState::Unlinked);
+    let pending = yt_svc.start_device_link().await.unwrap();
+    match pending {
+        YouTubeLinkState::PendingCode {
+            ref user_code,
+            ref verification_url,
+            ..
+        } => {
+            assert_eq!(user_code, "ABCD-EFGH");
+            assert_eq!(verification_url, "https://www.google.com/device");
+        }
+        other => panic!("expected PendingCode, got {other:?}"),
+    }
+    let still_pending = yt_svc.poll_device_link().await.unwrap();
+    assert!(matches!(still_pending, YouTubeLinkState::PendingCode { .. }));
+    let linked = yt_svc.poll_device_link().await.unwrap();
+    assert_eq!(
+        linked,
+        YouTubeLinkState::Linked {
+            account_label: "Family Kitchen TV".into()
+        }
+    );
+
+    // 2. Wire into QuackRuntime and test youtube.search, youtube.play, youtube.control, and single-mixer!
+    let dir = tempdir().unwrap();
+    let mut cfg = QuackRuntimeConfig::new(dir.path());
+    cfg.youtube_service = Some(yt_svc);
+    let rt = QuackRuntime::new(cfg).unwrap();
+
+    // Start a Sound Pack first so we verify single-mixer handoff when YouTube starts.
+    let s1 = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "sounds.play",
+            json!({ "subject": "duck" }),
+        )
+        .await;
+    assert!(s1.ok);
+    assert!(rt.ctx.sounds.active_decoded_bytes() > 0);
+
+    // Search via voice wire alias `youtube_search` -> selects 16:9 thumbnail.
+    let search = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube_search",
+            json!({ "query": "guitar", "limit": 5 }),
+        )
+        .await;
+    assert!(search.ok, "{:?}", search.output);
+    assert_eq!(search.output["results"][0]["video_id"], "inv12345678");
+    assert_eq!(
+        search.output["results"][0]["thumb_url"],
+        "https://img.example/hd16x9.jpg"
+    );
+
+    // Play YouTube video -> stops active Sound Pack cleanly and points WPE TV viewer URL at video!
+    let play = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube_play",
+            json!({ "video_id": "inv12345678" }),
+        )
+        .await;
+    assert!(play.ok, "{:?}", play.output);
+    assert_eq!(play.output["stopped_sound"], true);
+    assert_eq!(rt.ctx.sounds.active_decoded_bytes(), 0);
+    assert_eq!(play.output["playback"]["status"], "playing");
+    assert_eq!(play.output["playback"]["viewer_backend"], "wpe_tv");
+    assert_eq!(
+        play.output["playback"]["viewer_url"],
+        "https://www.youtube.com/tv#/watch?v=inv12345678"
+    );
+
+    // Pause, seek, resume via `youtube.control`.
+    let seek = rt
+        .invoke(
+            CallerPrincipal::TouchUi,
+            "youtube.control",
+            json!({ "action": "seek", "position_secs": 95 }),
+        )
+        .await;
+    assert!(seek.ok);
+    assert_eq!(seek.output["playback"]["position_secs"], 95);
+
+    let pause = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube_control",
+            json!({ "action": "pause" }),
+        )
+        .await;
+    assert!(pause.ok);
+    assert_eq!(pause.output["playback"]["status"], "paused");
+
+    // `media.stop` stops active YouTube playback too!
+    let stop = rt
+        .invoke(CallerPrincipal::TouchUi, "media.stop", json!({}))
+        .await;
+    assert!(stop.ok);
+    assert_eq!(stop.output["stopped_youtube"], true);
+    assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+}
+
+#[tokio::test]
+async fn calendar_ical_http_feed_next_event_and_hidden_when_unlinked() {
+    use quack_agent::calendar_ical::CalendarService;
+
+    // 1. Unlinked calendar: cleanly omitted from device.status, device.snapshot, and prompt!
+    let dir = tempdir().unwrap();
+    let rt_unlinked =
+        QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("unlinked"))).unwrap();
+    let st0 = rt_unlinked
+        .invoke(CallerPrincipal::TouchUi, "device.status", json!({}))
+        .await;
+    assert!(st0.output.get("calendar_next").is_none());
+    let prompt0 = rt_unlinked.prompt_preview(None);
+    assert!(!prompt0.contains("calendar_next:"));
+    let cal0 = rt_unlinked
+        .invoke(CallerPrincipal::FamilyVoice, "calendar.next", json!({}))
+        .await;
+    assert!(cal0.ok);
+    assert_eq!(cal0.output["linked"], false);
+    assert!(cal0.output["event"].is_null());
+
+    // 2. Linked private `.ics` feed hosted on local mock HTTP server.
+    let future_ics = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        "SUMMARY:Old Past Event\r\n",
+        "DTSTART:20200101T090000Z\r\n",
+        "DTEND:20200101T100000Z\r\n",
+        "END:VEVENT\r\n",
+        "BEGIN:VEVENT\r\n",
+        "SUMMARY:Kids Soccer Practice at\r\n",
+        "  Central Park\r\n",
+        "DTSTART:20991215T160000Z\r\n",
+        "DTEND:20991215T173000Z\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
+    );
+    let ics_bytes = future_ics.as_bytes().to_vec();
+    let base_url = spawn_mock_http_server(move |_method, _path, _headers, _body| {
+        (200, "text/calendar; charset=utf-8".into(), ics_bytes.clone())
+    })
+    .await;
+
+    let cal_svc =
+        Arc::new(CalendarService::from_feed_url(format!("{base_url}/private.ics"), None).unwrap());
+    let mut cfg = QuackRuntimeConfig::new(dir.path().join("linked"));
+    cfg.calendar_service = Some(cal_svc);
+    let rt_linked = QuackRuntime::new(cfg).unwrap();
+
+    let cal1 = rt_linked
+        .invoke(CallerPrincipal::FamilyVoice, "calendar_next", json!({}))
+        .await;
+    assert!(cal1.ok, "{:?}", cal1.output);
+    assert_eq!(cal1.output["linked"], true);
+    assert_eq!(
+        cal1.output["event"]["title"],
+        "Kids Soccer Practice at Central Park"
+    );
+    assert_eq!(cal1.output["event"]["all_day"], false);
+
+    // After refresh, device.status, device.snapshot, and prompt_preview surface `calendar_next`!
+    let st1 = rt_linked
+        .invoke(CallerPrincipal::TouchUi, "device.status", json!({}))
+        .await;
+    assert_eq!(
+        st1.output["calendar_next"]["title"],
+        "Kids Soccer Practice at Central Park"
+    );
+    let prompt1 = rt_linked.prompt_preview(None);
+    assert!(prompt1.contains("calendar_next: Kids Soccer Practice at Central Park"));
+}
+
+#[tokio::test]
+async fn cloud_media_http_providers_end_to_end_sounds_create_pipeline() {
+    use quack_agent::cloud_media::{HttpAudioProvider, HttpVisualProvider};
+    use quack_agent::sounds_pipeline::{encode_pcm16_wav, encode_solid_jpeg};
+
+    let jpeg_bytes = encode_solid_jpeg(1280, 800, [18, 42, 64], 82).unwrap();
+    let pcm = vec![1200i16; 8_000]; // 500 ms @ 16 kHz
+    let wav_bytes = encode_pcm16_wav(&pcm, 16_000, 1);
+
+    let j_clone = jpeg_bytes.clone();
+    let w_clone = wav_bytes.clone();
+    let base_url = spawn_mock_http_server(move |_method, path, _headers, _body| {
+        if path.starts_with("/visual") {
+            return (200, "image/jpeg".into(), j_clone.clone());
+        }
+        if path.starts_with("/audio") {
+            return (200, "audio/wav".into(), w_clone.clone());
+        }
+        (404, "text/plain".into(), b"not found".to_vec())
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = QuackRuntimeConfig::new(dir.path());
+    cfg.visual_provider = Some(Arc::new(
+        HttpVisualProvider::direct_url(format!("{base_url}/visual")).unwrap(),
+    ));
+    cfg.audio_provider = Some(Arc::new(
+        HttpAudioProvider::direct_url(format!("{base_url}/audio")).unwrap(),
+    ));
+    let rt = QuackRuntime::new(cfg).unwrap();
+
+    // Parallel HTTP fetch -> staging validation -> compact JPEG + 320x200 thumb.jpg ->
+    // atomic install -> SQLite FTS5 indexing -> unified jobs.list "ready"!
+    let create = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "sounds.create",
+            json!({ "subject": "otter", "qualifier": "splashing", "wait": true }),
+        )
+        .await;
+    assert!(create.ok, "{:?}", create.output);
+    assert_eq!(create.output["job"]["state"], "installed");
+    let job_id = create.output["job"]["job_id"].as_str().unwrap().to_string();
+
+    // Verify 320x200 thumb.jpg and full 1280x800 visual.jpg installed on disk.
+    let pack = rt
+        .ctx
+        .pack_index
+        .get("otter-splashing")
+        .unwrap()
+        .expect("otter-splashing indexed in SQLite FTS5");
+    let thumb_path = std::path::PathBuf::from(pack.thumb_path.as_deref().unwrap());
+    assert!(thumb_path.is_file());
+    let thumb_img = image::open(&thumb_path).unwrap();
+    assert_eq!((thumb_img.width(), thumb_img.height()), (320, 200));
+
+    // Verify FTS5 search finds it cleanly.
+    let search = rt
+        .invoke(
+            CallerPrincipal::TouchUi,
+            "sounds.search",
+            json!({ "query": "otter" }),
+        )
+        .await;
+    assert!(search.ok);
+    assert!(
+        search.output["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["canonical_id"] == "otter-splashing")
+    );
+
+    // Verify unified `jobs.list` reports Ready + result_ref.
+    let jobs = rt
+        .invoke(CallerPrincipal::TouchUi, "jobs.list", json!({}))
+        .await;
+    assert!(jobs.ok);
+    let rec = jobs.output["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["job_id"].as_str() == Some(job_id.as_str()))
+        .expect("sounds.create HTTP job in jobs.list");
+    assert_eq!(rec["status"], "ready");
+    assert_eq!(rec["progress"], 1.0);
+    assert_eq!(rec["result_ref"], "otter-splashing");
+}

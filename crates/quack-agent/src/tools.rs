@@ -23,12 +23,14 @@ use adk_tool::FunctionTool;
 use chrono::Utc;
 use serde_json::{Value, json};
 
+use crate::calendar_ical::CalendarService;
 use crate::character::CharacterCatalog;
 use crate::character_pipeline::{
     CharacterKitProvider, CharacterPipeline, FixtureCharacterKitProvider,
 };
 use crate::jobs::{JobRegistry, JobStatus};
 use crate::pack_index::PackIndex;
+use crate::youtube::YouTubeService;
 use crate::policy::{CallerPrincipal, QuackToolContext, SafetyConfig, build_policy_manager};
 use crate::prompt::{HouseholdMemory, PromptAssembler, PromptContextSnapshot};
 use crate::session::SessionManager;
@@ -53,6 +55,8 @@ pub struct RuntimeContext {
     pub characters: Arc<CharacterCatalog>,
     pub character_pipeline: Arc<CharacterPipeline>,
     pub jobs: Arc<JobRegistry>,
+    pub youtube: Arc<YouTubeService>,
+    pub calendar: Arc<CalendarService>,
     pub home: Option<Arc<dyn HomeAdapter>>,
     pub safety: Arc<Mutex<SafetyConfig>>,
     pub sessions: Arc<SessionManager>,
@@ -67,6 +71,8 @@ pub struct QuackRuntimeConfig {
     pub characters_dir: Option<PathBuf>,
     pub archive_dir: Option<PathBuf>,
     pub home_adapter: Option<Arc<dyn HomeAdapter>>,
+    pub youtube_service: Option<Arc<YouTubeService>>,
+    pub calendar_service: Option<Arc<CalendarService>>,
     pub safety: SafetyConfig,
     pub pack_budget: PackBudget,
     pub visual_provider: Option<Arc<dyn VisualProvider>>,
@@ -81,6 +87,8 @@ impl QuackRuntimeConfig {
             characters_dir: None,
             archive_dir: None,
             home_adapter: None,
+            youtube_service: None,
+            calendar_service: None,
             safety: SafetyConfig::default(),
             pack_budget: PackBudget::default(),
             visual_provider: None,
@@ -169,6 +177,13 @@ impl QuackRuntime {
             jobs.clone(),
         )?);
 
+        let youtube = cfg
+            .youtube_service
+            .unwrap_or_else(|| Arc::new(YouTubeService::with_fixture()));
+        let calendar = cfg
+            .calendar_service
+            .unwrap_or_else(|| Arc::new(CalendarService::unlinked()));
+
         let plugins = build_policy_manager(safety.clone(), traces.clone());
         let runtime_ctx = Arc::new(RuntimeContext {
             data_dir: cfg.data_dir,
@@ -180,6 +195,8 @@ impl QuackRuntime {
             characters,
             character_pipeline,
             jobs,
+            youtube,
+            calendar,
             home: cfg.home_adapter,
             safety,
             sessions,
@@ -358,6 +375,12 @@ impl QuackRuntime {
             Vec::new()
         };
 
+        let calendar_next = self
+            .ctx
+            .calendar
+            .cached_next(Utc::now())
+            .map(|e| format!("{} ({})", e.title, e.when_label));
+
         let snap = PromptContextSnapshot {
             local_time: Utc::now().to_rfc3339(),
             active_app: settings.active_app,
@@ -370,6 +393,7 @@ impl QuackRuntime {
             active_timers,
             sounds_packs,
             background_jobs: self.ctx.jobs.prompt_summaries(5),
+            calendar_next,
             home_entities,
         };
         self.ctx
@@ -386,7 +410,7 @@ impl QuackRuntime {
             .characters
             .effective_stage_background(&settings.active_character_id, settings.character_visible);
         let jobs = self.ctx.jobs.list(None, None);
-        json!({
+        let mut out = json!({
             "timestamp": Utc::now().to_rfc3339(),
             "settings": settings,
             "stage_background": stage_background,
@@ -403,11 +427,16 @@ impl QuackRuntime {
             "active_sound_decoded_bytes": self.ctx.sounds.active_decoded_bytes(),
             "preloaded_packs_count": self.ctx.sounds.preloaded_packs_count(),
             "sounds_packs_count": self.ctx.sounds.list_packs().len(),
+            "youtube": self.ctx.youtube.playback_state(),
             "active_jobs_count": jobs.active_count,
             "ready_jobs_count": jobs.ready_count,
             "jobs": jobs.jobs,
             "session": self.ctx.sessions.status(),
-        })
+        });
+        if let Some(ev) = self.ctx.calendar.cached_next(Utc::now()) {
+            out["calendar_next"] = serde_json::to_value(ev).unwrap();
+        }
+        out
     }
 }
 
@@ -477,7 +506,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .characters
                         .effective_stage_background(&s.active_character_id, s.character_visible);
                     let jobs = c.jobs.list(None, None);
-                    Ok(json!({
+                    let mut out = json!({
                         "active_app": s.active_app,
                         "clock_face": s.clock_face.as_str(),
                         "launcher": s.launcher.as_str(),
@@ -495,7 +524,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "active_jobs_count": jobs.active_count,
                         "ready_jobs_count": jobs.ready_count,
                         "home_configured": c.home.is_some(),
-                    }))
+                    });
+                    if let Some(ev) = c.calendar.cached_next(Utc::now()) {
+                        out["calendar_next"] = serde_json::to_value(ev).unwrap();
+                    }
+                    Ok(out)
                 }
             },
         )
@@ -522,7 +555,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .characters
                         .effective_stage_background(&s.active_character_id, s.character_visible);
                     let jobs = c.jobs.list(None, None);
-                    Ok(json!({
+                    let mut out = json!({
                         "timestamp": Utc::now().to_rfc3339(),
                         "settings": s,
                         "stage_background": bg,
@@ -539,11 +572,16 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "active_sound_decoded_bytes": c.sounds.active_decoded_bytes(),
                         "preloaded_packs_count": c.sounds.preloaded_packs_count(),
                         "sounds_packs": c.sounds.list_packs(),
+                        "youtube": c.youtube.playback_state(),
                         "active_jobs_count": jobs.active_count,
                         "ready_jobs_count": jobs.ready_count,
                         "jobs": jobs.jobs,
                         "session": c.sessions.status(),
-                    }))
+                    });
+                    if let Some(ev) = c.calendar.cached_next(Utc::now()) {
+                        out["calendar_next"] = serde_json::to_value(ev).unwrap();
+                    }
+                    Ok(out)
                 }
             },
         )
@@ -901,15 +939,17 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "media.stop",
-            "Immediately stop active audio/Sounds playback and fence stale turns (System 1 Stop).",
+            "Immediately stop active audio/Sounds and YouTube playback and fence stale turns (System 1 Stop).",
             move |_tctx, _args| {
                 let c = c.clone();
                 async move {
                     let stopped_sound = c.sounds.stop();
+                    let stopped_youtube = c.youtube.stop();
                     let new_turn_id = c.sessions.barge_in();
                     Ok(json!({
                         "stopped": true,
                         "stopped_sound": stopped_sound,
+                        "stopped_youtube": stopped_youtube,
                         "active_sound_decoded_bytes": c.sounds.active_decoded_bytes(),
                         "new_turn_id": new_turn_id,
                     }))
@@ -1062,6 +1102,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                     takes: vec![format!("{}-take-1", hit.canonical_id)],
                                 }
                             });
+                            let _ = c.youtube.stop();
                             let pres = c.sounds.play_pack_entry(presentation_id, entry);
                             let _ = c.settings.set_active_app("sounds");
                             return Ok(json!({
@@ -1099,6 +1140,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                             takes: vec![format!("{}-take-1", manifest.id)],
                                         }
                                     });
+                                    let _ = c.youtube.stop();
                                     let pres = c.sounds.play_pack_entry(presentation_id, entry);
                                     let _ = c.settings.set_active_app("sounds");
                                     return Ok(json!({
@@ -1144,6 +1186,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
 
                     // 2. Fallback to direct in-memory catalog lookup.
                     if let Some(pres) = c.sounds.play(presentation_id, subject, qualifier) {
+                        let _ = c.youtube.stop();
                         let _ = c.settings.set_active_app("sounds");
                         Ok(json!({
                             "status": "playing",
@@ -1648,6 +1691,172 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "required": ["job_id"]
         })));
     }
+
+    // 26. youtube.open (open WPE YouTube TV / CatTube / mpv_ytdlp viewer)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "youtube.open",
+            "Open the YouTube TV viewer (WPE WebKit youtube.com/tv, CatTube, or mpv+yt-dlp) optionally prefilled with a search query.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let query = args.get("query").and_then(Value::as_str);
+                    let playback = c.youtube.open(query);
+                    let _ = c.settings.set_active_app("youtube");
+                    Ok(json!({
+                        "playback": playback,
+                        "link": c.youtube.link_state(),
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Optional search query to open YouTube TV directly on." }
+            }
+        })));
+    }
+
+    // 27. youtube.search (read-only)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "youtube.search",
+            "Search YouTube videos returning 16:9 thumbnail metadata.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let query = args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(6)
+                        .clamp(1, 20) as usize;
+                    let videos = c.youtube.search(query, limit).await.map_err(tool_err)?;
+                    Ok(json!({
+                        "query": query,
+                        "results": videos,
+                        "playback": c.youtube.playback_state(),
+                    }))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Search query for YouTube videos." },
+                "limit": { "type": "integer", "description": "Maximum number of results (1..20)." }
+            },
+            "required": ["query"]
+        })));
+    }
+
+    // 28. youtube.play (single-mixer handoff: stops active Sounds before playing YouTube)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "youtube.play",
+            "Play a YouTube video by video_id or search query, stopping any active Sound Pack so one media source owns the speaker.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let video_id = args.get("video_id").and_then(Value::as_str);
+                    let query = args.get("query").and_then(Value::as_str);
+                    let stopped_sound = c.sounds.stop();
+                    let playback = c.youtube.play(video_id, query).await.map_err(tool_err)?;
+                    let _ = c.settings.set_active_app("youtube");
+                    Ok(json!({
+                        "status": "playing",
+                        "stopped_sound": stopped_sound,
+                        "playback": playback,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "video_id": { "type": "string", "description": "YouTube video ID to play." },
+                "query": { "type": "string", "description": "Search query when video_id is omitted." }
+            }
+        })));
+    }
+
+    // 29. youtube.control (pause, resume, seek, stop)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "youtube.control",
+            "Control active YouTube playback (pause, resume, seek, stop).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let action = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| tool_err("youtube.control requires action"))?;
+                    let position_secs = args.get("position_secs").and_then(Value::as_i64);
+                    let playback = c
+                        .youtube
+                        .control(action, position_secs)
+                        .map_err(tool_err)?;
+                    Ok(json!({
+                        "action": action,
+                        "playback": playback,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["pause", "resume", "seek", "stop"],
+                    "description": "Playback control action."
+                },
+                "position_secs": {
+                    "type": "integer",
+                    "description": "Target seek position in seconds (or negative delta) when action is seek."
+                }
+            },
+            "required": ["action"]
+        })));
+    }
+
+    // 30. calendar.next (optional read-only private iCal next-event Clock glance)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "calendar.next",
+            "Read the next upcoming event from the optional private read-only iCal feed (returns null when unlinked).",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    let linked = c.calendar.is_linked();
+                    let event = c.calendar.refresh_and_next(Utc::now()).await;
+                    Ok(json!({
+                        "linked": linked,
+                        "event": event,
+                    }))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
 }
 
 fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<RuntimeContext>) {
@@ -1666,11 +1875,13 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let home = c
                         .home
-                        .as_ref()
+                        .clone()
                         .ok_or_else(|| tool_err("Home Integration not configured"))?;
                     let allow = c.safety.lock().unwrap().allowed_ha_entities.clone();
-                    let entities: Vec<_> = home
-                        .list_entities()
+                    let all_entities = tokio::task::spawn_blocking(move || home.list_entities())
+                        .await
+                        .map_err(|e| tool_err(format!("home.list join error: {e}")))?;
+                    let entities: Vec<_> = all_entities
                         .into_iter()
                         .filter(|e| allow.contains(&e.entity_id))
                         .collect();
@@ -1697,14 +1908,17 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let home = c
                         .home
-                        .as_ref()
+                        .clone()
                         .ok_or_else(|| tool_err("Home Integration not configured"))?;
                     let entity_id = args
                         .get("entity_id")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| tool_err("home.get requires entity_id"))?;
-                    let ent = home
-                        .get_entity(entity_id)
+                        .ok_or_else(|| tool_err("home.get requires entity_id"))?
+                        .to_string();
+                    let eid_lookup = entity_id.clone();
+                    let ent = tokio::task::spawn_blocking(move || home.get_entity(&eid_lookup))
+                        .await
+                        .map_err(|e| tool_err(format!("home.get join error: {e}")))?
                         .ok_or_else(|| tool_err(format!("entity '{entity_id}' not found")))?;
                     Ok(json!({ "entity": ent }))
                 }
@@ -1732,19 +1946,25 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let home = c
                         .home
-                        .as_ref()
+                        .clone()
                         .ok_or_else(|| tool_err("Home Integration not configured"))?;
                     let entity_id = args
                         .get("entity_id")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| tool_err("home.set requires entity_id"))?;
+                        .ok_or_else(|| tool_err("home.set requires entity_id"))?
+                        .to_string();
                     let action = args
                         .get("action")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| tool_err("home.set requires action"))?;
-                    let observed = home
-                        .set_entity(entity_id, action, &args)
-                        .map_err(tool_err)?;
+                        .ok_or_else(|| tool_err("home.set requires action"))?
+                        .to_string();
+                    let params = args.clone();
+                    let observed = tokio::task::spawn_blocking(move || {
+                        home.set_entity(&entity_id, &action, &params)
+                    })
+                    .await
+                    .map_err(|e| tool_err(format!("home.set join error: {e}")))?
+                    .map_err(tool_err)?;
                     Ok(json!({
                         "status": "applied",
                         "observed": observed,
@@ -1775,14 +1995,19 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let home = c
                         .home
-                        .as_ref()
+                        .clone()
                         .ok_or_else(|| tool_err("Home Integration not configured"))?;
                     let scene_id = args
                         .get("scene_id")
                         .or_else(|| args.get("entity_id"))
                         .and_then(Value::as_str)
-                        .ok_or_else(|| tool_err("home.scene requires scene_id"))?;
-                    let observed = home.activate_scene(scene_id).map_err(tool_err)?;
+                        .ok_or_else(|| tool_err("home.scene requires scene_id"))?
+                        .to_string();
+                    let observed =
+                        tokio::task::spawn_blocking(move || home.activate_scene(&scene_id))
+                            .await
+                            .map_err(|e| tool_err(format!("home.scene join error: {e}")))?
+                            .map_err(tool_err)?;
                     Ok(json!({
                         "status": "activated",
                         "observed": observed,
@@ -2013,6 +2238,50 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
         || lower.contains("active jobs")
     {
         return Some(("jobs.list".into(), json!({})));
+    }
+
+    // Optional read-only Calendar next event
+    if lower.contains("calendar")
+        || lower.contains("next event")
+        || lower.contains("האירוע הבא")
+        || lower.contains("יומן")
+        || lower.contains("календар")
+    {
+        return Some(("calendar.next".into(), json!({})));
+    }
+
+    // YouTube (open / search / play / control)
+    if lower.contains("youtube") || lower.contains("יוטיוב") || lower.contains("ютуб") {
+        if lower.contains("pause") || lower.contains("השהה") || lower.contains("пауза") {
+            return Some(("youtube.control".into(), json!({ "action": "pause" })));
+        }
+        if lower.contains("resume") || lower.contains("המשך") || lower.contains("продолж") {
+            return Some(("youtube.control".into(), json!({ "action": "resume" })));
+        }
+        if lower.starts_with("open youtube") {
+            return Some(("youtube.open".into(), json!({})));
+        }
+        if lower.starts_with("search youtube") {
+            let q = text
+                .split_whitespace()
+                .skip(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Some(("youtube.search".into(), json!({ "query": q })));
+        }
+        let cleaned = lower
+            .replace("on youtube", "")
+            .replace("youtube", "")
+            .replace("play", "")
+            .trim()
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ')
+            .to_string();
+        let query = if cleaned.is_empty() {
+            "lullaby".to_string()
+        } else {
+            cleaned
+        };
+        return Some(("youtube.play".into(), json!({ "query": query })));
     }
 
     // Character list / rotation toggle / switch

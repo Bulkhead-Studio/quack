@@ -172,6 +172,7 @@ pub struct PromptContextSnapshot {
     pub active_sound: Option<String>,
     pub active_timers: Vec<String>,
     pub background_jobs: Vec<String>,
+    pub calendar_next: Option<String>,
     pub sounds_packs: Vec<String>,
     pub home_entities: Vec<String>,
 }
@@ -255,6 +256,9 @@ impl PromptAssembler {
                 .join("; ");
             out.push_str(&format!("- background_jobs: {joined}\n"));
         }
+        if let Some(ref cal) = snapshot.calendar_next {
+            out.push_str(&format!("- calendar_next: {}\n", sanitize_text(cal, 160)));
+        }
 
         out.push_str("\n# Local Sounds Packs\n");
         if snapshot.sounds_packs.is_empty() {
@@ -322,6 +326,7 @@ mod tests {
             active_sound: None,
             active_timers: vec!["pasta (180s)".into()],
             background_jobs: vec![],
+            calendar_next: None,
             sounds_packs: vec!["duck".into(), "dump-truck".into()],
             home_entities: vec!["light.kitchen (Kitchen Light: off)".into()],
         };

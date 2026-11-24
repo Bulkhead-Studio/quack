@@ -7,10 +7,14 @@
 //! Built on cherry-picked modular `adk-rust 2.3.0` crates (`adk-core`, `adk-realtime`,
 //! `adk-tool`, `adk-plugin`, `adk-session`, `adk-eval`) with zero WebRTC/LiveKit/Opus bloat.
 
+pub mod calendar_ical;
 pub mod character;
 pub mod character_pipeline;
+pub mod cloud_media;
 pub mod eval;
+pub mod home_ha;
 pub mod jobs;
+pub mod lyrics;
 pub mod mcp_server;
 pub mod pack_index;
 pub mod policy;
@@ -21,13 +25,24 @@ pub mod state;
 pub mod tools;
 pub mod trace;
 pub mod voice;
+pub mod youtube;
 
+pub use calendar_ical::{CalendarEvent, CalendarService, NextCalendarEvent, next_event, parse_ics};
 pub use character::{CharacterCatalog, CharacterListItem, CharacterPack, CharacterSwitchResult};
 pub use character_pipeline::{
     CharacterCreateJobRecord, CharacterKitProvider, CharacterKitRequest, CharacterPipeline,
     FixtureCharacterKitProvider, GeneratedCharacterKit, SkillCommandCharacterKitProvider,
 };
+pub use cloud_media::{
+    AudioBackend, DEFAULT_CLOUD_MEDIA_TIMEOUT, HttpAudioProvider, HttpVisualProvider,
+    MAX_AUDIO_BODY_BYTES, MAX_VISUAL_BODY_BYTES, VisualBackend,
+};
+pub use home_ha::{DEFAULT_HA_TIMEOUT, HttpHomeAssistantAdapter};
 pub use jobs::{JobListResponse, JobRecord, JobRegistry, JobStatus};
+pub use lyrics::{
+    DEFAULT_LRCLIB_BASE_URL, DEFAULT_LYRICS_TIMEOUT, LyricLine, LyricWindow, SyncedLyrics,
+    active_lyric_window, fetch_synced_lyrics, parse_lrc,
+};
 pub use pack_index::{PackIndex, PackRecord, PackSearchHit, PackSearchResponse};
 pub use policy::{CallerPrincipal, Gate, SafetyConfig};
 pub use session::{LifecycleAction, SessionLifecycleConfig, SessionManager};
@@ -39,4 +54,9 @@ pub use voice::{
     AdkRealtimeVoiceSession, DEFAULT_GEMINI_LIVE_MODEL, LiveSpikeReport,
     TungsteniteGeminiLiveSession, VoiceEvent, VoiceSession, VoiceSessionConfig, run_live_spike,
     voice_tool_definitions,
+};
+pub use youtube::{
+    FixtureYouTubeProvider, HttpInvidiousProvider, YOUTUBE_DEVICE_SCOPES, YOUTUBE_TV_URL,
+    YouTubeCatalogProvider, YouTubeDeviceFlowConfig, YouTubeLinkState, YouTubePlaybackState,
+    YouTubeService, YouTubeStatus, YouTubeVideo, YouTubeViewerBackend,
 };
