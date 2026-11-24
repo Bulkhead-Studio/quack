@@ -54,6 +54,90 @@ const MAX_QUEUED: Duration = Duration::from_millis(300);
 /// A DACP request: the sender answers at once or not at all.
 const DACP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// AirPlay HLS video streaming mode (e.g. direct iPhone YouTube AirPlay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HlsMode {
+    /// Disabled: no `-hls` flag passed to UxPlay.
+    #[default]
+    Off,
+    /// Enabled with UxPlay's default `-hls` flag.
+    Default,
+    /// Enabled with an explicit numeric mode (`-hls <n>`, e.g. `-hls 2`).
+    Level(u8),
+}
+
+impl HlsMode {
+    /// Returns the CLI tokens to append to UxPlay's argument list.
+    pub fn args(self) -> Vec<String> {
+        match self {
+            HlsMode::Off => Vec::new(),
+            HlsMode::Default => vec!["-hls".into()],
+            HlsMode::Level(n) => vec!["-hls".into(), n.to_string()],
+        }
+    }
+}
+
+impl Serialize for HlsMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            HlsMode::Off => serializer.serialize_bool(false),
+            HlsMode::Default => serializer.serialize_bool(true),
+            HlsMode::Level(n) => serializer.serialize_u8(n),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HlsMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = HlsMode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("false, true, an integer HLS mode (e.g. 2), or \"off\"/\"on\"/\"2\"")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<HlsMode, E> {
+                Ok(if v { HlsMode::Default } else { HlsMode::Off })
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<HlsMode, E> {
+                match v {
+                    0 => Ok(HlsMode::Off),
+                    1..=255 => Ok(HlsMode::Level(v as u8)),
+                    _ => Err(E::custom(format!("hls mode {v} out of range 0..=255"))),
+                }
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<HlsMode, E> {
+                if v < 0 {
+                    return Err(E::custom(format!("hls mode {v} must be non-negative")));
+                }
+                self.visit_u64(v as u64)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<HlsMode, E> {
+                let s = s.trim();
+                match s.to_ascii_lowercase().as_str() {
+                    "" | "off" | "false" | "no" | "0" => Ok(HlsMode::Off),
+                    "on" | "true" | "yes" | "default" => Ok(HlsMode::Default),
+                    _ => s
+                        .parse::<u8>()
+                        .map(|n| {
+                            if n == 0 {
+                                HlsMode::Off
+                            } else {
+                                HlsMode::Level(n)
+                            }
+                        })
+                        .map_err(|_| E::custom(format!("invalid hls mode {s:?}"))),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AirplayCfg {
@@ -67,6 +151,8 @@ pub struct AirplayCfg {
     pub port: u16,
     /// Music level while the character listens, thinks, speaks or rings (0..1).
     pub duck: f32,
+    /// Optional UxPlay `-hls` / `-hls <n>` support for direct iPhone YouTube video AirPlay.
+    pub hls: HlsMode,
 }
 
 impl Default for AirplayCfg {
@@ -77,6 +163,7 @@ impl Default for AirplayCfg {
             uxplay: "/opt/home-companion/airplay/uxplay".into(),
             port: 6010,
             duck: 0.15,
+            hls: HlsMode::Off,
         }
     }
 }
@@ -494,7 +581,7 @@ impl Music {
         // unixfdsink binds the video socket when UxPlay starts and never removes it: one left
         // by the previous run makes the bind (and UxPlay) fail.
         let _ = std::fs::remove_file(video_socket(&self.0.dir));
-        let args = uxplay_args(&self.0.name, self.0.cfg.port, &self.0.dir);
+        let args = uxplay_args(&self.0.name, self.0.cfg.port, &self.0.dir, self.0.cfg.hls);
         let mut c = Command::new(&self.0.cfg.uxplay);
         c.args(&args)
             // GStreamer's warnings and errors on stderr (the RAM debug log), without colours.
@@ -770,9 +857,9 @@ pub fn video_socket(dir: &Path) -> PathBuf {
 /// The video: the iPhone declares an sRGB transfer the hardware decoder refuses, so the caps
 /// say BT.709; venus decodes into dma-bufs (no display delay), handed on as they are through
 /// `unixfdsink` (the patch tells the decoder the receiver reads their layout, else it copies).
-pub fn uxplay_args(name: &str, port: u16, dir: &Path) -> Vec<String> {
+pub fn uxplay_args(name: &str, port: u16, dir: &Path, hls: HlsMode) -> Vec<String> {
     let d = dir.to_string_lossy().into_owned();
-    vec![
+    let mut args = vec![
         "-n".into(),
         name.into(),
         "-nh".into(),
@@ -804,7 +891,9 @@ pub fn uxplay_args(name: &str, port: u16, dir: &Path) -> Vec<String> {
         "1".into(),
         "-hc".into(),
         d,
-    ]
+    ];
+    args.extend(hls.args());
+    args
 }
 
 /// One `@hc` line of our UxPlay patch.
@@ -1128,7 +1217,12 @@ mod tests {
 
     #[test]
     fn command_line() {
-        let a = uxplay_args("Alfred", 6010, Path::new("/var/lib/home-companion/airplay"));
+        let a = uxplay_args(
+            "Alfred",
+            6010,
+            Path::new("/var/lib/home-companion/airplay"),
+            HlsMode::Off,
+        );
         let pos = |s: &str| a.iter().position(|x| x == s).unwrap();
         assert_eq!(a[pos("-n") + 1], "Alfred");
         assert_eq!(a[pos("-p") + 1], "6010");
@@ -1148,6 +1242,38 @@ mod tests {
             a.contains(&"-async".to_string()),
             "packets played at their own time"
         );
+        assert!(!a.contains(&"-hls".to_string()));
+
+        let hls_default = uxplay_args(
+            "Alfred",
+            6010,
+            Path::new("/var/lib/home-companion/airplay"),
+            HlsMode::Default,
+        );
+        assert_eq!(hls_default.last().map(String::as_str), Some("-hls"));
+
+        let hls_two = uxplay_args(
+            "Alfred",
+            6010,
+            Path::new("/var/lib/home-companion/airplay"),
+            HlsMode::Level(2),
+        );
+        let hls_pos = hls_two.iter().position(|x| x == "-hls").unwrap();
+        assert_eq!(hls_two.get(hls_pos + 1).map(String::as_str), Some("2"));
+    }
+
+    #[test]
+    fn hls_config_parses_bool_int_and_string() {
+        let off: AirplayCfg = toml::from_str("").unwrap();
+        assert_eq!(off.hls, HlsMode::Off);
+        let on: AirplayCfg = toml::from_str("hls = true").unwrap();
+        assert_eq!(on.hls, HlsMode::Default);
+        let two_int: AirplayCfg = toml::from_str("hls = 2").unwrap();
+        assert_eq!(two_int.hls, HlsMode::Level(2));
+        let two_str: AirplayCfg = toml::from_str("hls = \"2\"").unwrap();
+        assert_eq!(two_str.hls, HlsMode::Level(2));
+        let disabled: AirplayCfg = toml::from_str("hls = false").unwrap();
+        assert_eq!(disabled.hls, HlsMode::Off);
     }
 
     #[test]
