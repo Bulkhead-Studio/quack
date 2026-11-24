@@ -8,6 +8,7 @@
 
 pub mod anim;
 pub mod backlight;
+pub mod bidi;
 pub mod camera;
 pub mod cards;
 pub mod control;
