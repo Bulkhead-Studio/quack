@@ -186,7 +186,7 @@ pub struct MusicView {
 }
 
 /// One Pack tile of the Quack Voices Grid Library (`320×200` thumbnail only; zero full-res RAM).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SoundPackTileView {
     pub id: String,
     pub title: String,
@@ -194,10 +194,14 @@ pub struct SoundPackTileView {
     pub thumb: Image,
     pub pinned: bool,
     pub generated: bool,
+    pub generating: bool,
+    pub stage: String,
+    pub progress: f32,
+    pub just_settled: bool,
 }
 
 /// One installed character Pack tile in the Character Library (compact downscaled portrait thumb).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CharacterTileView {
     pub id: String,
     pub name: String,
@@ -205,6 +209,26 @@ pub struct CharacterTileView {
     pub thumb: Image,
     pub active: bool,
     pub enabled: bool,
+    pub generating: bool,
+    pub stage: String,
+    pub progress: f32,
+    pub just_settled: bool,
+}
+
+/// Alias for callers referring to [`CharacterTileView`] as `CharacterLibraryTileView`.
+pub type CharacterLibraryTileView = CharacterTileView;
+
+/// One background creation/generation task row shown on Clock cards and in the Jobs sheet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobCardView {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub status: String,
+    pub stage: String,
+    pub progress: f32,
+    pub action_label: String,
+    pub error: String,
 }
 
 /// The setters, getters and callbacks of `CompanionWindow` the body uses, with plain Rust
@@ -475,11 +499,23 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_outgoing_pose(&self, i: Image);
     fn set_character_swap_t(&self, t: f32);
     fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]);
+    fn upsert_sounds_tile(&self, tile: SoundPackTileView) -> usize;
+    fn sounds_tile_count(&self) -> usize;
     fn on_sounds_pack_opened(&self, f: impl Fn(String) + 'static);
     fn on_sounds_pin_toggled(&self, f: impl Fn(String) + 'static);
     fn set_character_library_tiles(&self, tiles: &[CharacterTileView]);
+    fn upsert_character_tile(&self, tile: CharacterTileView) -> usize;
+    fn character_tile_count(&self) -> usize;
     fn set_character_ready_text(&self, text: &str);
     fn on_character_enabled_toggled(&self, f: impl Fn(String, bool) + 'static);
+    fn set_jobs(&self, jobs: &[JobCardView]);
+    fn set_jobs_sheet_open(&self, open: bool);
+    fn get_jobs_sheet_open(&self) -> bool;
+    fn on_job_tapped(&self, f: impl Fn(String) + 'static);
+    fn on_job_action_clicked(&self, f: impl Fn(String) + 'static);
+    fn on_job_cancel_clicked(&self, f: impl Fn(String) + 'static);
+    fn on_job_retry_clicked(&self, f: impl Fn(String) + 'static);
+    fn on_job_dismiss_clicked(&self, f: impl Fn(String) + 'static);
     fn set_clock_face(&self, face: &str);
     fn get_clock_face(&self) -> String;
     fn set_apps_layout(&self, layout: &str);
@@ -1609,9 +1645,46 @@ macro_rules! impl_screen {
                         thumb: p.thumb.clone(),
                         pinned: p.pinned,
                         generated: p.generated,
+                        generating: p.generating,
+                        stage: p.stage.as_str().into(),
+                        progress: p.progress.clamp(0.0, 1.0),
+                        just_settled: p.just_settled,
                     })
                     .collect();
                 $m::CompanionWindow::set_sounds_library_packs(self, model!(rows))
+            }
+            fn upsert_sounds_tile(&self, tile: SoundPackTileView) -> usize {
+                let row = $m::SoundPackTile {
+                    id: tile.id.as_str().into(),
+                    title: tile.title.as_str().into(),
+                    subtitle: tile.subtitle.as_str().into(),
+                    thumb: tile.thumb,
+                    pinned: tile.pinned,
+                    generated: tile.generated,
+                    generating: tile.generating,
+                    stage: tile.stage.as_str().into(),
+                    progress: tile.progress.clamp(0.0, 1.0),
+                    just_settled: tile.just_settled,
+                };
+                let current = $m::CompanionWindow::get_sounds_library_packs(self);
+                if let Some(vm) = current.as_any().downcast_ref::<VecModel<$m::SoundPackTile>>() {
+                    for idx in 0..vm.row_count() {
+                        if let Some(existing) = vm.row_data(idx) {
+                            if existing.id == row.id {
+                                vm.set_row_data(idx, row);
+                                return idx;
+                            }
+                        }
+                    }
+                    let idx = vm.row_count();
+                    vm.push(row);
+                    return idx;
+                }
+                $m::CompanionWindow::set_sounds_library_packs(self, model!(vec![row]));
+                0
+            }
+            fn sounds_tile_count(&self) -> usize {
+                $m::CompanionWindow::get_sounds_library_packs(self).row_count()
             }
             fn on_sounds_pack_opened(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_sounds_pack_opened(self, move |s| f(s.into()))
@@ -1629,9 +1702,46 @@ macro_rules! impl_screen {
                         thumb: t.thumb.clone(),
                         active: t.active,
                         enabled: t.enabled,
+                        generating: t.generating,
+                        stage: t.stage.as_str().into(),
+                        progress: t.progress.clamp(0.0, 1.0),
+                        just_settled: t.just_settled,
                     })
                     .collect();
                 $m::CompanionWindow::set_character_library_tiles(self, model!(rows))
+            }
+            fn upsert_character_tile(&self, tile: CharacterTileView) -> usize {
+                let row = $m::CharacterTile {
+                    id: tile.id.as_str().into(),
+                    name: tile.name.as_str().into(),
+                    bg: tile.bg,
+                    thumb: tile.thumb,
+                    active: tile.active,
+                    enabled: tile.enabled,
+                    generating: tile.generating,
+                    stage: tile.stage.as_str().into(),
+                    progress: tile.progress.clamp(0.0, 1.0),
+                    just_settled: tile.just_settled,
+                };
+                let current = $m::CompanionWindow::get_character_library_tiles(self);
+                if let Some(vm) = current.as_any().downcast_ref::<VecModel<$m::CharacterTile>>() {
+                    for idx in 0..vm.row_count() {
+                        if let Some(existing) = vm.row_data(idx) {
+                            if existing.id == row.id {
+                                vm.set_row_data(idx, row);
+                                return idx;
+                            }
+                        }
+                    }
+                    let idx = vm.row_count();
+                    vm.push(row);
+                    return idx;
+                }
+                $m::CompanionWindow::set_character_library_tiles(self, model!(vec![row]));
+                0
+            }
+            fn character_tile_count(&self) -> usize {
+                $m::CompanionWindow::get_character_library_tiles(self).row_count()
             }
             fn set_character_ready_text(&self, text: &str) {
                 $m::CompanionWindow::set_character_ready_text(self, text.into())
@@ -1640,6 +1750,70 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::on_character_enabled_toggled(self, move |id, en| {
                     f(id.into(), en)
                 })
+            }
+            fn set_jobs(&self, jobs: &[JobCardView]) {
+                let mut badge_count = 0i32;
+                let mut any_running = false;
+                let mut any_ready = false;
+                let mut top_progress = 0.0f32;
+                for j in jobs {
+                    match j.status.as_str() {
+                        "running" | "queued" => {
+                            badge_count += 1;
+                            if !any_running {
+                                top_progress = j.progress.clamp(0.0, 1.0);
+                            }
+                            any_running = true;
+                        }
+                        "ready" => {
+                            badge_count += 1;
+                            any_ready = true;
+                        }
+                        "failed" => {
+                            badge_count += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                let rows: Vec<$m::JobCardRow> = jobs
+                    .iter()
+                    .map(|j| $m::JobCardRow {
+                        id: j.id.as_str().into(),
+                        kind: j.kind.as_str().into(),
+                        label: j.label.as_str().into(),
+                        status: j.status.as_str().into(),
+                        stage: j.stage.as_str().into(),
+                        progress: j.progress.clamp(0.0, 1.0),
+                        action_label: j.action_label.as_str().into(),
+                        error: j.error.as_str().into(),
+                    })
+                    .collect();
+                $m::CompanionWindow::set_jobs(self, model!(rows));
+                $m::CompanionWindow::set_jobs_badge_count(self, badge_count);
+                $m::CompanionWindow::set_jobs_any_running(self, any_running);
+                $m::CompanionWindow::set_jobs_any_ready(self, any_ready);
+                $m::CompanionWindow::set_jobs_top_progress(self, top_progress);
+            }
+            fn set_jobs_sheet_open(&self, open: bool) {
+                $m::CompanionWindow::set_jobs_sheet_open(self, open)
+            }
+            fn get_jobs_sheet_open(&self) -> bool {
+                $m::CompanionWindow::get_jobs_sheet_open(self)
+            }
+            fn on_job_tapped(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_job_tapped(self, move |id| f(id.into()))
+            }
+            fn on_job_action_clicked(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_job_action_clicked(self, move |id| f(id.into()))
+            }
+            fn on_job_cancel_clicked(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_job_cancel_clicked(self, move |id| f(id.into()))
+            }
+            fn on_job_retry_clicked(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_job_retry_clicked(self, move |id| f(id.into()))
+            }
+            fn on_job_dismiss_clicked(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_job_dismiss_clicked(self, move |id| f(id.into()))
             }
             fn set_clock_face(&self, face: &str) {
                 $m::CompanionWindow::set_clock_face(self, face.into())

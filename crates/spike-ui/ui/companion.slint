@@ -27,9 +27,10 @@ import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
 import {
     QuackCornerButton, QuackFlipClock, QuackVoiceToolPill, QuackSoundsOverlay, QuackAppsLauncher,
-    QuackSoundsLibrary, SoundPackTile, QuackCharacterLibrary, CharacterTile
+    QuackSoundsLibrary, SoundPackTile, QuackCharacterLibrary, CharacterTile,
+    JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet
 } from "design/quack-components.slint";
-export { SoundPackTile, CharacterTile } from "design/quack-components.slint";
+export { SoundPackTile, CharacterTile, JobCardRow } from "design/quack-components.slint";
 import { ScrollFade, MusicBar, CornerClock,
     Icon, BareButton, PrimaryButton, PillButton, InfoCard, TimerCard, NowPlayingCard, PageHeader,
     Tile, SectionTitle, Row, Group, TimerLine, AlarmLine, ChatUser, ChatCharacter, ChatSeparator,
@@ -633,6 +634,18 @@ export component CompanionWindow inherits Window {
     in property <[CharacterTile]> character-library-tiles: [];
     in property <string> character-ready-text: "";
     callback character-enabled-toggled(string, bool);
+    // Unified Background Task Progress UI (hidden when jobs is empty or in Night mode).
+    in property <[JobCardRow]> jobs: [];
+    in property <int> jobs-badge-count: 0;
+    in property <bool> jobs-any-running: false;
+    in property <bool> jobs-any-ready: false;
+    in property <float> jobs-top-progress: 0.0;
+    in-out property <bool> jobs-sheet-open: false;
+    callback job-tapped(string);
+    callback job-action-clicked(string);
+    callback job-cancel-clicked(string);
+    callback job-retry-clicked(string);
+    callback job-dismiss-clicked(string);
     in-out property <string> clock-face: "flip";
     in property <string> clock-hours: "07";
     in property <string> clock-minutes: "24";
@@ -1309,14 +1322,25 @@ export component CompanionWindow inherits Window {
             opacity: self.shown ? (root.night-home ? 0.55 : 1.0) : 0.0;
             animate opacity { duration: (root.is-night || root.still) ? 0ms : 400ms; easing: ease-in-out; }
         }
-        // The gramophone at the character's left, standing on the stage's floor.
+        // Floor music prop (aspect-aware scale & placement honoring Alfred's quiet floor staging):
+        // - Tall upright stand instruments (Guy's SG guitar, character_a's tenor sax; w/h < 0.65):
+        //   realistic 244px standing scale on the open right side of the stage beside their ankle.
+        // - Low horizontal floor props (character_c's xylophone, character_b's harmonica; w > h):
+        //   112px grounded stage-left beside their feet.
+        // - Classic gramophone (Alfred; 0.65 <= w/h <= 1.0): exact 170px stage-left placement.
         music-prop-img := Image {
             property <bool> shown: root.stage-active && root.music-playing && !root.night-home
                 && root.music-prop.width > 0 && !root.starting && !root.control-open;
-            height: 170px;
+            property <bool> is-tall: root.music-prop.width > 0 && root.music-prop.width * 100 < root.music-prop.height * 65;
+            property <bool> is-wide: root.music-prop.width > root.music-prop.height;
+            height: self.is-tall ? 244px : self.is-wide ? 112px : 170px;
             width: root.music-prop.height > 0 ? self.height * root.music-prop.width / root.music-prop.height : 0px;
-            x: max(8px, root.character-cx - 74px - self.width);
-            y: root.character-top + root.character-height - 18px - self.height;
+            x: self.is-tall
+                ? min(root.character-cx + 88px, 440px - self.width - 12px)
+                : self.is-wide
+                    ? max(16px, root.character-cx - 78px - self.width)
+                    : max(12px, root.character-cx - 74px - self.width);
+            y: root.character-top + root.character-height - (self.is-tall || self.is-wide ? 14px : 18px) - self.height;
             source: root.music-prop;
             image-fit: fill;
             visible: self.opacity > 0.01;
@@ -1325,15 +1349,26 @@ export component CompanionWindow inherits Window {
         }
         for n in 3: Image {
             property <bool> on: music-prop-img.shown && !root.music-paused;
-            property <float> t: !self.on ? 0 : (root.still || root.is-night) ? 0.3 + n * 0.25 : mod(animation-tick() / 1ms + n * 1200, 3600) / 3600;
-            x: music-prop-img.x + 6px - self.t * 18px + (n == 1 ? 16px : 0px);
-            y: music-prop-img.y - 6px - self.t * 110px;
-            width: 26px;
-            height: 26px;
+            property <float> t: !self.on ? 0 : (root.still || root.is-night) ? 0.25 + n * 0.28 : mod(animation-tick() / 1ms + n * 1200, 3600) / 3600;
+            x: music-prop-img.is-tall
+                ? music-prop-img.x + music-prop-img.width * 0.72 + self.t * 14px + (n == 1 ? 10px : 0px)
+                : music-prop-img.is-wide
+                    ? music-prop-img.x + music-prop-img.width * 0.45 + (n == 1 ? 12px : -4px * self.t)
+                    : music-prop-img.x + 6px - self.t * 18px + (n == 1 ? 16px : 0px);
+            y: music-prop-img.is-tall
+                ? music-prop-img.y + music-prop-img.height * 0.32 - self.t * 86px
+                : music-prop-img.is-wide
+                    ? music-prop-img.y - 4px - self.t * 84px
+                    : music-prop-img.y - 6px - self.t * 110px;
+            width: music-prop-img.is-tall ? 20px : music-prop-img.is-wide ? 22px : 26px;
+            height: self.width;
             source: Icons.music-note-32;
             colorize: Theme.accent;
             visible: self.on;
-            opacity: self.on ? (self.t < 0.2 ? self.t / 0.2 : 1 - (self.t - 0.2) / 0.8) * 0.8 : 0;
+            opacity: self.on
+                ? (self.t < 0.2 ? self.t / 0.2 : 1 - (self.t - 0.2) / 0.8)
+                    * (music-prop-img.is-tall ? 0.65 : music-prop-img.is-wide ? 0.7 : 0.8)
+                : 0;
         }
         if root.stage-active: TouchArea {
             width: 440px;
@@ -1440,13 +1475,13 @@ export component CompanionWindow inherits Window {
     // ---- Home: Flip Clock (default) or Mint Minimal Clock, unified axis, quiet context cards,
     // 3-slot bottom action band (Sounds · gold-ring Talk · Apps), and top-right character toggle.
     if root.desk && root.desk-page == "home" && !root.is-night: home-view := Rectangle {
-        property <bool> has-cards: !root.notifications-hidden && root.cards.length > 0;
+        property <bool> has-cards: (!root.notifications-hidden && root.cards.length > 0) || root.jobs.length > 0;
         property <length> card-w: min(640px, root.desk-width - 80px);
 
         // Flip Clock (default face): two spacious obsidian split-flap tiles.
         if root.clock-face != "minimal": QuackFlipClock {
             x: root.desk-cx - self.width / 2;
-            y: home-view.has-cards ? (root.stage-active ? 124px : 108px) : (root.stage-active ? 172px : 152px);
+            y: home-view.has-cards ? (root.stage-active ? 112px : 96px) : (root.stage-active ? 172px : 152px);
             hours: root.clock-hours;
             minutes: root.clock-minutes;
             compact-stage: root.stage-active;
@@ -1456,7 +1491,7 @@ export component CompanionWindow inherits Window {
         // Mint Minimal Light face: iconic 168px (144px with character) Inter Tnum Light.
         if root.clock-face == "minimal": Text {
             x: root.desk-x;
-            y: home-view.has-cards ? (root.stage-active ? 132px : 120px) : (root.stage-active ? 184px : 168px);
+            y: home-view.has-cards ? (root.stage-active ? 124px : 112px) : (root.stage-active ? 184px : 168px);
             width: root.desk-width;
             text: root.clock;
             font-family: "Inter Tnum";
@@ -1471,7 +1506,7 @@ export component CompanionWindow inherits Window {
         HorizontalLayout {
             x: root.desk-cx - self.width / 2;
             y: home-view.has-cards
-                ? (root.clock-face == "minimal" ? (root.stage-active ? 320px : 332px) : (root.stage-active ? 344px : 362px))
+                ? (root.clock-face == "minimal" ? (root.stage-active ? 312px : 324px) : (root.stage-active ? 330px : 346px))
                 : (root.clock-face == "minimal" ? (root.stage-active ? 372px : 384px) : (root.stage-active ? 392px : 408px));
             width: min(self.preferred-width, root.desk-width - 64px);
             height: 40px;
@@ -1539,17 +1574,39 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // Sleek quiet hairline context card(s) centered on the unified desk axis.
+        // Sleek quiet hairline context card(s) + active background job cards centered on the unified desk axis.
         if home-view.has-cards: VerticalLayout {
             x: root.desk-cx - home-view.card-w / 2;
-            y: root.clock-face == "minimal" ? 416px : 436px;
+            y: root.clock-face == "minimal" ? 396px : 412px;
             width: home-view.card-w;
-            height: 176px;
+            height: 196px;
             spacing: Grid.card-gap;
             alignment: start;
-            for c[i] in root.cards: Rectangle {
+            for j in root.jobs: QuackJobCard {
                 width: parent.width;
-                height: Grid.card-height;
+                job: j;
+                show-cancel: false;
+                tapped(id) => {
+                    root.jobs-sheet-open = true;
+                    root.job-tapped(id);
+                }
+                action-clicked(id) => {
+                    root.job-action-clicked(id);
+                }
+                cancel-clicked(id) => {
+                    root.job-cancel-clicked(id);
+                }
+                retry-clicked(id) => {
+                    root.job-retry-clicked(id);
+                }
+                dismiss-clicked(id) => {
+                    root.job-dismiss-clicked(id);
+                }
+            }
+            for c[i] in root.cards: Rectangle {
+                visible: !root.notifications-hidden;
+                width: parent.width;
+                height: root.notifications-hidden ? 0px : Grid.card-height;
                 if c.kind == "timer": TimerCard {
                     width: parent.width;
                     name: c.title;
@@ -1724,6 +1781,7 @@ export component CompanionWindow inherits Window {
     // ---- Quack Voices Grid Library (pure #000000, character NEVER shown, 320x200 thumbnails).
     if root.desk && root.desk-page == "sounds-library": QuackSoundsLibrary {
         packs: root.sounds-library-packs;
+        still: root.is-night || root.still;
         talk-label: root.t.talk;
         pack-opened(id) => {
             root.sounds-pack-opened(id);
@@ -1746,6 +1804,7 @@ export component CompanionWindow inherits Window {
     if root.desk && root.desk-page == "character-library": QuackCharacterLibrary {
         characters: root.character-library-tiles;
         ready-text: root.character-ready-text;
+        still: root.is-night || root.still;
         talk-label: root.t.talk;
         character-selected(id) => {
             root.character-switch-requested(id);
@@ -5162,6 +5221,43 @@ export component CompanionWindow inherits Window {
             horizontal-alignment: center;
             color: #ffedc8;
             font-size: 44px;
+        }
+    }
+
+    // ---- Quiet off-home background job circular progress arc (just left of top-right corner icon).
+    // Completely hidden when idle, hidden in Night mode, and never shown over full-bleed Sounds playback.
+    if root.jobs-badge-count > 0 && !root.is-night && !root.starting && !root.control-open
+        && root.sounds-title == "" && !CasaBridge.visible && root.mirror-t < 0.001
+        && (root.conversation || (root.desk && (root.desk-page == "apps"
+            || root.desk-page == "sounds-library" || root.desk-page == "character-library"))): QuackJobCornerArc {
+        x: 1126px;
+        y: 18px;
+        running: root.jobs-any-running;
+        ready: root.jobs-any-ready;
+        progress: root.jobs-top-progress;
+        clicked => {
+            root.jobs-sheet-open = true;
+        }
+    }
+
+    // ---- Background Tasks overlay sheet (tapped from corner arc or Clock job card; never in Night mode).
+    if root.jobs-sheet-open && !root.is-night && root.sounds-title == "": QuackJobsSheet {
+        jobs: root.jobs;
+        close => {
+            root.jobs-sheet-open = false;
+        }
+        action-clicked(id) => {
+            root.jobs-sheet-open = false;
+            root.job-action-clicked(id);
+        }
+        cancel-clicked(id) => {
+            root.job-cancel-clicked(id);
+        }
+        retry-clicked(id) => {
+            root.job-retry-clicked(id);
+        }
+        dismiss-clicked(id) => {
+            root.job-dismiss-clicked(id);
         }
     }
 

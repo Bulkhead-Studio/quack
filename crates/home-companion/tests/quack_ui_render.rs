@@ -19,7 +19,9 @@ use home_companion::ui::character_switch::{
 use home_companion::ui::renderer::{Kind, prepare_fb};
 use home_companion::ui::screen::{load_pose, save_png};
 use home_companion::ui::sounds_bench::validate_pack_visual;
-use home_companion::ui::{CardView, CharacterTileView, MusicView, Screen, SoundPackTileView};
+use home_companion::ui::{
+    CardView, CharacterTileView, JobCardView, MusicView, Screen, SoundPackTileView,
+};
 use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
 
 fn repo_root() -> PathBuf {
@@ -385,6 +387,7 @@ fn render_all_13_quack_ui_screens() {
     verify_dynamic_family_character_switching(&prepared.screen);
     render_sounds_library_grid(&prepared.screen);
     render_real_family_props_and_character_library(&prepared.screen);
+    render_jobs_progress_and_reactive_generating_tiles(&prepared.screen);
 }
 
 fn write_family_pose_png(path: &Path, width: u32, height: u32) {
@@ -647,6 +650,7 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
             thumb: load_thumb_320x200(&thumbs_dir.join("mallard-duck.png")),
             pinned: true,
             generated: false,
+            ..Default::default()
         },
         SoundPackTileView {
             id: "dump-truck".into(),
@@ -655,6 +659,7 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
             thumb: load_thumb_320x200(&thumbs_dir.join("dump-truck.png")),
             pinned: true,
             generated: false,
+            ..Default::default()
         },
         SoundPackTileView {
             id: "hammer".into(),
@@ -663,6 +668,7 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
             thumb: load_thumb_320x200(&thumbs_dir.join("hammer.png")),
             pinned: true,
             generated: false,
+            ..Default::default()
         },
         // Row 2: Recently explored & AI-generated Packs (tiny sparkle ONLY on generated).
         SoundPackTileView {
@@ -672,6 +678,7 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
             thumb: load_thumb_320x200(&thumbs_dir.join("alien-underwater.png")),
             pinned: false,
             generated: true,
+            ..Default::default()
         },
         SoundPackTileView {
             id: "fighter-jet".into(),
@@ -680,6 +687,7 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
             thumb: load_thumb_320x200(&thumbs_dir.join("jet.png")),
             pinned: false,
             generated: false,
+            ..Default::default()
         },
         SoundPackTileView {
             id: "duck-in-cave".into(),
@@ -688,6 +696,7 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
             thumb: load_thumb_320x200(&thumbs_dir.join("duck-cave.png")),
             pinned: false,
             generated: true,
+            ..Default::default()
         },
     ];
 
@@ -793,8 +802,8 @@ fn render_real_family_props_and_character_library<S: Screen>(w: &S) {
     assert_eq!((bg16.r, bg16.g, bg16.b), (0x03, 0x05, 0x0d));
     assert!(find_gold_ring_center_x_in(&s16, 440, 1280).abs_diff(840) <= 3);
     assert!(
-        count_bright_pixels(&s16, 8, 520, 175, 760, 45) > 250,
-        "guy custom music.png floor prop should be visibly rendered stage-left"
+        count_bright_pixels(&s16, 300, 490, 440, 760, 45) > 250,
+        "guy custom SG guitar music.png floor prop should sit cleanly on the open right side of the stage"
     );
 
     // Switch live to `character_a`, finish transition, and verify old `guy` + props evicted cleanly.
@@ -837,6 +846,7 @@ fn render_real_family_props_and_character_library<S: Screen>(w: &S) {
             thumb,
             active: pack.id == "guy",
             enabled: pack.id != "character_b",
+            ..Default::default()
         });
     }
 
@@ -866,4 +876,200 @@ fn render_real_family_props_and_character_library<S: Screen>(w: &S) {
 
     switcher.evict_active(w);
     assert_eq!(switcher.active_decoded_bytes(), 0);
+}
+
+fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
+    let root = repo_root();
+    let out_dir = root.join("out/ui-qa");
+    let chars_root = root.join("characters");
+    let thumbs_dir = root.join("crates/spike-ui/fixtures/sounds/thumbs");
+
+    let running_grandma = JobCardView {
+        id: "job-char-grandma".into(),
+        kind: "character.create".into(),
+        label: "Creating “Grandma”".into(),
+        status: "running".into(),
+        stage: "Pose 4/8".into(),
+        progress: 0.50,
+        action_label: String::new(),
+        error: String::new(),
+    };
+    let ready_duck_cave = JobCardView {
+        id: "job-sound-cave".into(),
+        kind: "sounds.create".into(),
+        label: "Duck in a cave".into(),
+        status: "ready".into(),
+        stage: String::new(),
+        progress: 1.0,
+        action_label: "Play".into(),
+        error: String::new(),
+    };
+    let failed_spaceship = JobCardView {
+        id: "job-sound-ship".into(),
+        kind: "sounds.create".into(),
+        label: "Spaceship".into(),
+        status: "failed".into(),
+        stage: String::new(),
+        progress: 0.0,
+        action_label: String::new(),
+        error: "Network timeout".into(),
+    };
+
+    // 18. 18-clock-jobs-progress.png (Pure #000000 Flip Clock with Running + Ready job cards)
+    w.clear_sounds_fullbleed();
+    w.set_still(true);
+    w.set_night(false, "", false);
+    w.set_character_visible(false);
+    w.set_clock("07:24");
+    w.set_date("Tuesday 24 November");
+    w.set_weather(Some(("partlycloudy", "Partly cloudy", "21°")));
+    w.set_clock_face("flip");
+    w.set_cards(&[]);
+    w.set_jobs_sheet_open(false);
+    w.set_jobs(&[running_grandma.clone(), ready_duck_cave.clone()]);
+    w.set_state("home");
+    w.set_page("home");
+
+    let s18 = render_and_save(w, &out_dir, "18-clock-jobs-progress.png");
+    let bg18 = pixel_at(&s18, 16, 16);
+    assert_eq!((bg18.r, bg18.g, bg18.b), (0, 0, 0));
+    assert!(find_gold_ring_center_x(&s18).abs_diff(640) <= 3);
+    assert!(
+        count_bright_pixels(&s18, 320, 412, 960, 595, 110) > 1800,
+        "Running and Ready job cards must render crisply in Clock stack"
+    );
+    assert_eq!(
+        count_bright_pixels(&s18, 300, 772, 980, 798, 40),
+        0,
+        "Clock with 2 job cards must preserve clean bottom safe-area margin (y=772..798)"
+    );
+
+    // 19. 19-jobs-offhome-arc.png (Off-home Apps Grid with ONLY quiet warm-gold circular progress arc)
+    w.set_apps_layout("grid");
+    w.set_ha_configured(true);
+    w.set_page("apps");
+    let s19 = render_and_save(w, &out_dir, "19-jobs-offhome-arc.png");
+    let bg19 = pixel_at(&s19, 16, 200);
+    assert_eq!((bg19.r, bg19.g, bg19.b), (0, 0, 0));
+    assert!(
+        count_bright_pixels(&s19, 1134, 26, 1184, 76, 140) > 50,
+        "Quiet warm-gold corner progress arc must appear just left of top-right corner icon"
+    );
+
+    // 20. 20-jobs-sheet-overlay.png (Mint Background tasks overlay sheet: Running, Ready, Failed)
+    w.set_jobs(&[running_grandma, ready_duck_cave, failed_spaceship]);
+    w.set_jobs_sheet_open(true);
+    let s20 = render_and_save(w, &out_dir, "20-jobs-sheet-overlay.png");
+    assert!(
+        count_bright_pixels(&s20, 260, 180, 1020, 620, 120) > 4000,
+        "Jobs overlay sheet must render Running, Ready, and Failed rows clearly"
+    );
+    w.set_jobs_sheet_open(false);
+    w.set_jobs(&[]);
+
+    // 21. 21-character-library-generating.png + reactive in-place VecModel upsert verification
+    let discovered = discover_character_packs(&chars_root);
+    let mut char_tiles = Vec::new();
+    for id in ["alfred", "guy", "character_a", "character_c"] {
+        let pack = discovered
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("missing pack {id}"));
+        let thumb = load_portrait_thumbnail(pack, 204, 280).expect("load thumb");
+        char_tiles.push(CharacterTileView {
+            id: pack.id.clone(),
+            name: pack.name.clone(),
+            bg: Color::from_rgb_u8(pack.background.0, pack.background.1, pack.background.2),
+            thumb,
+            active: pack.id == "guy",
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    w.set_character_library_tiles(&char_tiles);
+    w.set_character_ready_text("");
+    assert_eq!(w.character_tile_count(), 4);
+
+    // Append an in-place generating card for "Grandma" (Pose 4/8, 50%).
+    let gen_idx = w.upsert_character_tile(CharacterTileView {
+        id: "grandma".into(),
+        name: "Grandma".into(),
+        bg: Color::from_rgb_u8(0x03, 0x05, 0x0d),
+        thumb: Image::default(),
+        active: false,
+        enabled: true,
+        generating: true,
+        stage: "Pose 4/8".into(),
+        progress: 0.50,
+        just_settled: false,
+    });
+    assert_eq!(gen_idx, 4);
+    assert_eq!(w.character_tile_count(), 5);
+
+    w.set_page("character-library");
+    let s21 = render_and_save(w, &out_dir, "21-character-library-generating.png");
+    let bg21 = pixel_at(&s21, 16, 200);
+    assert_eq!((bg21.r, bg21.g, bg21.b), (0, 0, 0));
+    assert!(
+        count_bright_pixels(&s21, 980, 200, 1190, 500, 110) > 400,
+        "In-place generating card ('Grandma · Pose 4/8') must be visibly rendered in slot 5"
+    );
+
+    // Simulate off-UI-thread thumbnail decode completing -> in-place VecModel::set_row_data morph!
+    let lulu_pack = discovered.iter().find(|p| p.id == "character_b").unwrap();
+    let settled_thumb = load_portrait_thumbnail(lulu_pack, 204, 280).expect("decode thumb");
+    let settled_idx = w.upsert_character_tile(CharacterTileView {
+        id: "grandma".into(),
+        name: "Grandma".into(),
+        bg: Color::from_rgb_u8(0x03, 0x05, 0x0d),
+        thumb: settled_thumb,
+        active: false,
+        enabled: true,
+        generating: false,
+        stage: String::new(),
+        progress: 1.0,
+        just_settled: true,
+    });
+    assert_eq!(
+        settled_idx, gen_idx,
+        "in-place upsert must update the exact same grid index without model replacement"
+    );
+    assert_eq!(
+        w.character_tile_count(),
+        5,
+        "in-place upsert must preserve exact row count with zero duplicates"
+    );
+
+    // Also verify identical in-place reactive upsert lifecycle on Sounds Grid Library!
+    let initial_sound_count = w.sounds_tile_count();
+    let sound_gen_idx = w.upsert_sounds_tile(SoundPackTileView {
+        id: "cave-echo-duck".into(),
+        title: "Duck in a cave".into(),
+        subtitle: String::new(),
+        thumb: Image::default(),
+        pinned: false,
+        generated: true,
+        generating: true,
+        stage: "Generating sound…".into(),
+        progress: 0.60,
+        just_settled: false,
+    });
+    assert_eq!(sound_gen_idx, initial_sound_count);
+    assert_eq!(w.sounds_tile_count(), initial_sound_count + 1);
+
+    let cave_thumb = load_thumb_320x200(&thumbs_dir.join("duck-cave.png"));
+    let sound_settled_idx = w.upsert_sounds_tile(SoundPackTileView {
+        id: "cave-echo-duck".into(),
+        title: "Duck in a cave".into(),
+        subtitle: format!("{} · Утка в пещере", wrap_rtl_isolate("ברווז במערה")),
+        thumb: cave_thumb,
+        pinned: false,
+        generated: true,
+        generating: false,
+        stage: String::new(),
+        progress: 1.0,
+        just_settled: true,
+    });
+    assert_eq!(sound_settled_idx, sound_gen_idx);
+    assert_eq!(w.sounds_tile_count(), initial_sound_count + 1);
 }

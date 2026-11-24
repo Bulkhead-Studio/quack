@@ -1031,20 +1031,28 @@ export struct SoundPackTile {
     thumb: image,
     pinned: bool,
     generated: bool,
+    generating: bool,
+    stage: string,
+    progress: float,
+    just-settled: bool,
 }
 
-// Single 16:10 obsidian card in the Quack Voices Grid Library.
+// Single 16:10 obsidian card in the Quack Voices Grid Library (supports reactive in-place
+// generating state -> 60 fps crossfade morph into the real thumbnail card).
 component SoundLibraryCard inherits Rectangle {
     in property <SoundPackTile> pack;
+    in property <bool> still: false;
     callback opened(string);
     callback pin-toggled(string);
+
+    property <float> pct: clamp(root.pack.progress, 0.06, 0.999);
 
     width: 356px;
     height: 222px;
     border-radius: 22px;
     background: #0e1016;
 
-    // Inner clipped media plate (keeps outer rounded hairline crisp in software + GPU renderers).
+    // Inner clipped media plate (smoothly fades in at 60 fps when generating -> false).
     Rectangle {
         x: 1px;
         y: 1px;
@@ -1053,6 +1061,11 @@ component SoundLibraryCard inherits Rectangle {
         border-radius: 21px;
         background: #0e1016;
         clip: true;
+        opacity: root.pack.generating ? 0.0 : 1.0;
+        animate opacity {
+            duration: root.still ? 0ms : 320ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
 
         Image {
             width: parent.width;
@@ -1081,6 +1094,7 @@ component SoundLibraryCard inherits Rectangle {
 
         // Tap anywhere on the card body to open full-bleed 1280x800 Quack Voices offline.
         tile-touch := TouchArea {
+            enabled: !root.pack.generating;
             clicked => {
                 Feedback.tap();
                 root.opened(root.pack.id);
@@ -1138,6 +1152,7 @@ component SoundLibraryCard inherits Rectangle {
             }
 
             pin-touch := TouchArea {
+                enabled: !root.pack.generating;
                 clicked => {
                     Feedback.tap();
                     root.pin-toggled(root.pack.id);
@@ -1167,6 +1182,99 @@ component SoundLibraryCard inherits Rectangle {
         }
     }
 
+    // Reactive in-place generating card overlay (quiet obsidian + circular gold arc + live stage + 2px edge).
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 21px;
+        background: #0e1016;
+        opacity: root.pack.generating ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate opacity {
+            duration: root.still ? 0ms : 320ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        // Centered quiet warm-gold circular progress arc.
+        Rectangle {
+            x: (parent.width - 52px) / 2;
+            y: 44px;
+            width: 52px;
+            height: 52px;
+            border-radius: 26px;
+            background: #14161e;
+            border-width: 2px;
+            border-color: #262420;
+
+            Path {
+                x: 0;
+                y: 0;
+                width: 52px;
+                height: 52px;
+                viewbox-width: 52;
+                viewbox-height: 52;
+                fill: transparent;
+                stroke: Theme.accent;
+                stroke-width: 2.5px;
+                commands: "M 26 2 A 24 24 0 " + (root.pct > 0.5 ? "1" : "0") + " 1 "
+                    + (26 + 24 * sin(360deg * root.pct)) + " "
+                    + (26 - 24 * cos(360deg * root.pct));
+            }
+
+            Icon {
+                x: 17px;
+                y: 17px;
+                width: 18px;
+                height: 18px;
+                source: QuackIcons.sparkle;
+                color: Theme.accent;
+            }
+        }
+
+        Text {
+            x: 20px;
+            y: 114px;
+            width: parent.width - 40px;
+            text: root.pack.title;
+            font-size: 22px;
+            font-weight: 500;
+            color: Theme.text;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 20px;
+            y: 146px;
+            width: parent.width - 40px;
+            text: root.pack.stage != "" ? root.pack.stage : "Creating…";
+            font-size: 17px;
+            color: Theme.text-2;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+
+        // Neatly inset 2px warm-gold lower progress edge (zero corner bleed).
+        Rectangle {
+            x: 22px;
+            y: parent.height - 6px;
+            width: parent.width - 44px;
+            height: 2px;
+            border-radius: 1px;
+            background: #262420;
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: max(4px, parent.width * clamp(root.pack.progress, 0.0, 1.0));
+                height: 2px;
+                border-radius: 1px;
+                background: Theme.accent;
+            }
+        }
+    }
+
     // Anti-aliased outer corner mask so software + GPU renderers both clip bright thumbnails cleanly.
     Icon {
         x: 0;
@@ -1177,19 +1285,25 @@ component SoundLibraryCard inherits Rectangle {
         color: #000000;
     }
 
-    // Crisp outer border ring drawn above clipped media (warm gold hairline on pinned favorites).
+    // Crisp outer border ring drawn above clipped media (warm gold hairline on pinned or just-settled).
     Rectangle {
         width: parent.width;
         height: parent.height;
         border-radius: 22px;
-        border-width: root.pack.pinned ? 1.5px : 1px;
-        border-color: root.pack.pinned ? Theme.accent.with-alpha(0.7) : #262420;
+        border-width: (root.pack.pinned || root.pack.just-settled) ? 1.5px : 1px;
+        border-color: root.pack.just-settled ? Theme.accent
+            : root.pack.pinned ? Theme.accent.with-alpha(0.7) : #262420;
+        animate border-color {
+            duration: root.still ? 0ms : 320ms;
+            easing: ease-out;
+        }
     }
 }
 
 // Quack Voices Grid Library (pure #000000, NEVER shows character, 320x200 thumbnails only).
 export component QuackSoundsLibrary inherits Rectangle {
     in property <[SoundPackTile]> packs: [];
+    in property <bool> still: false;
     in property <string> talk-label: "Talk";
     callback pack-opened(string);
     callback pin-toggled(string);
@@ -1238,6 +1352,7 @@ export component QuackSoundsLibrary inherits Rectangle {
             x: mod(i, 3) * (356px + 24px);
             y: floor(i / 3) * (222px + 24px);
             pack: p;
+            still: root.still;
             opened(id) => {
                 root.pack-opened(id);
             }
@@ -1280,18 +1395,26 @@ export struct CharacterTile {
     thumb: image,
     active: bool,
     enabled: bool,
+    generating: bool,
+    stage: string,
+    progress: float,
+    just-settled: bool,
 }
 
-// Single portrait card in the Character Library grid.
+// Single portrait card in the Character Library grid (supports reactive in-place generating card
+// -> 60 fps crossfade morph into the real character portrait).
 component CharacterLibraryCard inherits Rectangle {
     in property <CharacterTile> item;
+    in property <bool> still: false;
     callback selected(string);
     callback enabled-toggled(string, bool);
+
+    property <float> pct: clamp(root.item.progress, 0.06, 0.999);
 
     width: 204px;
     height: 292px;
     border-radius: 22px;
-    background: root.item.bg;
+    background: root.item.generating ? #0e1016 : root.item.bg;
 
     // Clipped portrait plate matching the character's declared background (zero box seam).
     Rectangle {
@@ -1302,6 +1425,11 @@ component CharacterLibraryCard inherits Rectangle {
         border-radius: 21px;
         background: root.item.bg;
         clip: true;
+        opacity: root.item.generating ? 0.0 : 1.0;
+        animate opacity {
+            duration: root.still ? 0ms : 320ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
 
         Image {
             x: 0;
@@ -1324,6 +1452,7 @@ component CharacterLibraryCard inherits Rectangle {
 
         // Tap card body to select this character live (no restart).
         card-touch := TouchArea {
+            enabled: !root.item.generating;
             clicked => {
                 Feedback.tap();
                 root.selected(root.item.id);
@@ -1360,6 +1489,7 @@ component CharacterLibraryCard inherits Rectangle {
             }
 
             toggle-touch := TouchArea {
+                enabled: !root.item.generating;
                 clicked => {
                     Feedback.tap();
                     root.enabled-toggled(root.item.id, !root.item.enabled);
@@ -1411,6 +1541,99 @@ component CharacterLibraryCard inherits Rectangle {
         }
     }
 
+    // Reactive in-place generating card overlay (quiet obsidian + circular gold progress arc + stage + 2px edge).
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 21px;
+        background: #0e1016;
+        opacity: root.item.generating ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate opacity {
+            duration: root.still ? 0ms : 320ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        // Centered quiet warm-gold circular progress arc.
+        Rectangle {
+            x: (parent.width - 56px) / 2;
+            y: 74px;
+            width: 56px;
+            height: 56px;
+            border-radius: 28px;
+            background: #14161e;
+            border-width: 2px;
+            border-color: #262420;
+
+            Path {
+                x: 0;
+                y: 0;
+                width: 56px;
+                height: 56px;
+                viewbox-width: 56;
+                viewbox-height: 56;
+                fill: transparent;
+                stroke: Theme.accent;
+                stroke-width: 2.5px;
+                commands: "M 28 2 A 26 26 0 " + (root.pct > 0.5 ? "1" : "0") + " 1 "
+                    + (28 + 26 * sin(360deg * root.pct)) + " "
+                    + (28 - 26 * cos(360deg * root.pct));
+            }
+
+            Icon {
+                x: 19px;
+                y: 19px;
+                width: 18px;
+                height: 18px;
+                source: QuackIcons.sparkle;
+                color: Theme.accent;
+            }
+        }
+
+        Text {
+            x: 14px;
+            y: 152px;
+            width: parent.width - 28px;
+            text: root.item.name;
+            font-size: 22px;
+            font-weight: 500;
+            color: Theme.text;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 14px;
+            y: 184px;
+            width: parent.width - 28px;
+            text: root.item.stage != "" ? root.item.stage : "Creating…";
+            font-size: 16px;
+            color: Theme.text-2;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+
+        // Neatly inset 2px warm-gold lower progress edge (zero corner bleed).
+        Rectangle {
+            x: 22px;
+            y: parent.height - 6px;
+            width: parent.width - 44px;
+            height: 2px;
+            border-radius: 1px;
+            background: #262420;
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: max(4px, parent.width * clamp(root.item.progress, 0.0, 1.0));
+                height: 2px;
+                border-radius: 1px;
+                background: Theme.accent;
+            }
+        }
+    }
+
     // Anti-aliased corner mask for razor-sharp rounded corners in software + GPU renderers.
     Icon {
         x: 0;
@@ -1421,13 +1644,17 @@ component CharacterLibraryCard inherits Rectangle {
         color: #000000;
     }
 
-    // Crisp outer border ring (warm gold ring when active).
+    // Crisp outer border ring (warm gold ring when active or just-settled).
     Rectangle {
         width: parent.width;
         height: parent.height;
         border-radius: 22px;
-        border-width: root.item.active ? 2px : 1px;
-        border-color: root.item.active ? Theme.accent : #262420;
+        border-width: (root.item.active || root.item.just-settled) ? 2px : 1px;
+        border-color: (root.item.active || root.item.just-settled) ? Theme.accent : #262420;
+        animate border-color {
+            duration: root.still ? 0ms : 320ms;
+            easing: ease-out;
+        }
     }
 }
 
@@ -1435,6 +1662,7 @@ component CharacterLibraryCard inherits Rectangle {
 export component QuackCharacterLibrary inherits Rectangle {
     in property <[CharacterTile]> characters: [];
     in property <string> ready-text: "";
+    in property <bool> still: false;
     in property <string> talk-label: "Talk";
     callback character-selected(string);
     callback character-enabled-toggled(string, bool);
@@ -1528,6 +1756,7 @@ export component QuackCharacterLibrary inherits Rectangle {
             x: char-grid.row-offset-x + mod(i, 5) * (204px + 20px);
             y: char-grid.single-row-y + floor(i / 5) * (292px + 24px);
             item: c;
+            still: root.still;
             selected(id) => {
                 root.character-selected(id);
             }
@@ -1559,5 +1788,430 @@ export component QuackCharacterLibrary inherits Rectangle {
         icon: QuackIcons.view-switch;
         label: "Apps";
         clicked => { root.apps-clicked(); }
+    }
+}
+
+// ---- Unified Background Task Progress UI (Zero Chrome When Idle, Hidden/Still in Night Mode) ----
+
+export struct JobCardRow {
+    id: string,
+    kind: string,         // "sounds.create" | "character.create"
+    label: string,        // e.g. 'Creating "Grandma"'
+    status: string,       // "queued" | "running" | "ready" | "failed" | "cancelled"
+    stage: string,        // e.g. "Pose 4/8", "Generating sound…"
+    progress: float,      // 0.0..=1.0
+    action-label: string, // "Play" | "Switch" | ""
+    error: string,
+}
+
+// Quiet Mint context card for a background task (Clock stack & Jobs overlay sheet).
+export component QuackJobCard inherits Rectangle {
+    in property <JobCardRow> job;
+    in property <bool> show-cancel: false;
+    callback tapped(string);
+    callback action-clicked(string);
+    callback cancel-clicked(string);
+    callback retry-clicked(string);
+    callback dismiss-clicked(string);
+
+    property <bool> is-running: root.job.status == "running" || root.job.status == "queued";
+    property <bool> is-ready: root.job.status == "ready";
+    property <bool> is-failed: root.job.status == "failed";
+    property <float> pct: clamp(root.job.progress, 0.0, 1.0);
+
+    height: 84px;
+    border-radius: 20px;
+    background: card-touch.pressed ? Theme.surface-2 : Theme.surface;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    // Tap card body (opens Jobs sheet on Clock).
+    card-touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.tapped(root.job.id);
+        }
+    }
+
+    // Leading status dot: warm gold (running/queued), sage green (ready), muted coral (failed).
+    Rectangle {
+        x: 24px;
+        y: 37px;
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        background: root.is-ready ? Theme.ok
+            : root.is-failed ? Theme.danger
+            : root.is-running ? Theme.accent : Theme.text-3;
+    }
+
+    // Two-line label + stage/status/error.
+    Text {
+        x: 50px;
+        y: 14px;
+        width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 148px : root.show-cancel ? 148px : 96px);
+        text: root.job.label;
+        font-size: 24px;
+        font-weight: 500;
+        color: Theme.text;
+        overflow: elide;
+    }
+    Text {
+        x: 50px;
+        y: 47px;
+        width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 148px : root.show-cancel ? 148px : 96px);
+        text: root.is-ready ? "Ready"
+            : root.is-failed ? (root.job.error != "" ? root.job.error : "Failed")
+            : (root.job.stage != "" ? root.job.stage : "Working…");
+        font-size: 19px;
+        color: root.is-failed ? Theme.danger : Theme.text-2;
+        overflow: elide;
+    }
+
+    // Running / Queued right-side percentage (+ optional quiet Cancel button in Jobs sheet).
+    if root.is-running: Text {
+        x: parent.width - (root.show-cancel ? 78px : 24px) - self.width;
+        y: 0;
+        width: self.preferred-width;
+        height: parent.height - 4px;
+        text: round(root.pct * 100) + "%";
+        font-family: "Inter Tnum";
+        font-size: 22px;
+        color: Theme.text-2;
+        vertical-alignment: center;
+    }
+
+    if root.is-running && root.show-cancel: Rectangle {
+        x: parent.width - 62px;
+        y: 18px;
+        width: 48px;
+        height: 48px;
+
+        Rectangle {
+            x: 4px;
+            y: 4px;
+            width: 40px;
+            height: 40px;
+            border-radius: 20px;
+            background: cancel-touch.pressed ? Theme.surface-2 : #14161e;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            Icon {
+                x: 10px;
+                y: 10px;
+                width: 20px;
+                height: 20px;
+                source: Icons.close-36;
+                color: Theme.text-2;
+            }
+        }
+
+        cancel-touch := TouchArea {
+            clicked => {
+                Feedback.tap();
+                root.cancel-clicked(root.job.id);
+            }
+        }
+    }
+
+    // Ready: single dark-gold-ring action pill ("Play" or "Switch").
+    if root.is-ready: Rectangle {
+        x: parent.width - 20px - self.width;
+        y: 19px;
+        width: max(96px, act-lbl.preferred-width + 40px);
+        height: 46px;
+        border-radius: 23px;
+        background: act-touch.pressed ? #3b2d1a : Theme.accent-deep;
+        border-width: 1.5px;
+        border-color: Theme.accent;
+
+        act-lbl := Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.job.action-label != "" ? root.job.action-label : "Open";
+            font-size: 20px;
+            font-weight: 500;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        act-touch := TouchArea {
+            clicked => {
+                Feedback.tap();
+                root.action-clicked(root.job.id);
+            }
+        }
+    }
+
+    // Failed: quiet Retry + Dismiss pills.
+    if root.is-failed: HorizontalLayout {
+        x: parent.width - 18px - self.preferred-width;
+        y: 20px;
+        width: self.preferred-width;
+        height: 44px;
+        spacing: 10px;
+
+        Rectangle {
+            width: max(88px, retry-lbl.preferred-width + 32px);
+            height: 44px;
+            border-radius: 22px;
+            background: retry-touch.pressed ? #2f2518 : #1a150e;
+            border-width: 1.5px;
+            border-color: Theme.accent.with-alpha(0.75);
+
+            retry-lbl := Text {
+                width: parent.width;
+                height: parent.height;
+                text: "Retry";
+                font-size: 19px;
+                font-weight: 500;
+                color: Theme.accent;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            retry-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.retry-clicked(root.job.id);
+                }
+            }
+        }
+
+        Rectangle {
+            width: max(100px, dismiss-lbl.preferred-width + 32px);
+            height: 44px;
+            border-radius: 22px;
+            background: dismiss-touch.pressed ? Theme.surface-2 : transparent;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            dismiss-lbl := Text {
+                width: parent.width;
+                height: parent.height;
+                text: "Dismiss";
+                font-size: 19px;
+                font-weight: 500;
+                color: Theme.text-2;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            dismiss-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.dismiss-clicked(root.job.id);
+                }
+            }
+        }
+    }
+
+    // Sleek 2px warm-gold progress bar along the lower edge (neatly inset inside rounded corners).
+    if root.is-running: Rectangle {
+        x: 20px;
+        y: parent.height - 4px;
+        width: parent.width - 40px;
+        height: 2px;
+        border-radius: 1px;
+        background: #262420;
+
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: max(4px, parent.width * root.pct);
+            height: 2px;
+            border-radius: 1px;
+            background: Theme.accent;
+        }
+    }
+}
+
+// Quiet off-home circular progress arc placed just left of the top-right corner icon (44x44 circle
+// inside 64x64 touch target, exact cy=50px alignment; zero text clutter).
+export component QuackJobCornerArc inherits Rectangle {
+    in property <bool> running: false;
+    in property <bool> ready: false;
+    in property <float> progress: 0.0;
+    callback clicked();
+
+    property <float> clamped: clamp(root.progress, 0.06, 0.999);
+
+    width: 64px;
+    height: 64px;
+
+    Rectangle {
+        x: 10px;
+        y: 10px;
+        width: 44px;
+        height: 44px;
+        border-radius: 22px;
+        background: arc-touch.pressed ? Theme.surface-2 : #0a0c11;
+        border-width: 2px;
+        border-color: root.running ? #262420 : (root.ready ? Theme.ok : Theme.danger);
+
+        if root.running: Path {
+            x: 0;
+            y: 0;
+            width: 44px;
+            height: 44px;
+            viewbox-width: 44;
+            viewbox-height: 44;
+            fill: transparent;
+            stroke: Theme.accent;
+            stroke-width: 2.5px;
+            commands: "M 22 2 A 20 20 0 " + (root.clamped > 0.5 ? "1" : "0") + " 1 "
+                + (22 + 20 * sin(360deg * root.clamped)) + " "
+                + (22 - 20 * cos(360deg * root.clamped));
+        }
+
+        if root.running: Icon {
+            x: 14px;
+            y: 14px;
+            width: 16px;
+            height: 16px;
+            source: QuackIcons.sparkle;
+            color: Theme.accent;
+        }
+
+        if !root.running && root.ready: Rectangle {
+            x: 16px;
+            y: 16px;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            background: Theme.ok;
+        }
+
+        if !root.running && !root.ready: Rectangle {
+            x: 16px;
+            y: 16px;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            background: Theme.danger;
+        }
+    }
+
+    arc-touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+// Restrained Mint overlay sheet listing background tasks (Cancel / Play / Switch / Retry / Dismiss).
+export component QuackJobsSheet inherits Rectangle {
+    in property <[JobCardRow]> jobs: [];
+    callback close();
+    callback action-clicked(string);
+    callback cancel-clicked(string);
+    callback retry-clicked(string);
+    callback dismiss-clicked(string);
+
+    property <length> card-h: clamp(118px + root.jobs.length * 96px, 240px, 560px);
+
+    width: 1280px;
+    height: 800px;
+    background: #000000cc;
+
+    // Tap scrim outside sheet to close.
+    TouchArea {
+        clicked => {
+            Feedback.back();
+            root.close();
+        }
+    }
+
+    // Centered quiet obsidian sheet.
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: round((parent.height - root.card-h) / 2 / 1px) * 1px;
+        width: 760px;
+        height: root.card-h;
+        border-radius: 28px;
+        background: #0a0c11;
+        border-width: 1.5px;
+        border-color: Theme.line;
+
+        // Swallow taps inside the sheet so they do not dismiss it.
+        TouchArea { }
+
+        Text {
+            x: 28px;
+            y: 0;
+            width: parent.width - 104px;
+            height: 76px;
+            text: "Background tasks";
+            font-size: 28px;
+            font-weight: 500;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+
+        // Quiet circular Close button at top-right of sheet.
+        Rectangle {
+            x: parent.width - 70px;
+            y: 10px;
+            width: 56px;
+            height: 56px;
+
+            Rectangle {
+                x: 6px;
+                y: 6px;
+                width: 44px;
+                height: 44px;
+                border-radius: 22px;
+                background: close-touch.pressed ? Theme.surface-2 : Theme.surface;
+                border-width: 1px;
+                border-color: Theme.line;
+
+                Icon {
+                    x: 11px;
+                    y: 11px;
+                    width: 22px;
+                    height: 22px;
+                    source: Icons.close-36;
+                    color: Theme.text-2;
+                }
+            }
+
+            close-touch := TouchArea {
+                clicked => {
+                    Feedback.back();
+                    root.close();
+                }
+            }
+        }
+
+        Rectangle {
+            x: 24px;
+            y: 76px;
+            width: parent.width - 48px;
+            height: 1px;
+            background: #1d1c19;
+        }
+
+        Flickable {
+            x: 24px;
+            y: 94px;
+            width: parent.width - 48px;
+            height: parent.height - 118px;
+            content-height: max(self.height, root.jobs.length * 96px - 12px);
+
+            for j[i] in root.jobs: QuackJobCard {
+                x: 0;
+                y: i * 96px;
+                width: parent.width;
+                job: j;
+                show-cancel: true;
+                action-clicked(id) => { root.action-clicked(id); }
+                cancel-clicked(id) => { root.cancel-clicked(id); }
+                retry-clicked(id) => { root.retry-clicked(id); }
+                dismiss-clicked(id) => { root.dismiss-clicked(id); }
+            }
+        }
     }
 }
