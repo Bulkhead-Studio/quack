@@ -44,6 +44,52 @@ pub struct Config {
     pub update: crate::update::UpdateCfg,
     pub paths: Paths,
     pub log: LogCfg,
+    /// Project Quack pure-Rust direct-voice agent, unified Tool Registry, and inbound MCP server.
+    #[serde(default)]
+    pub quack: QuackCfg,
+}
+
+/// Project Quack direct-voice agent, Tool Registry, Pack storage, and inbound MCP configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct QuackCfg {
+    /// Disabled by default so stock Alfred configs and tests stay 100% backward-compatible.
+    pub enabled: bool,
+    /// Gemini Live (or realtime voice) model identifier.
+    pub model: String,
+    /// Environment variable holding the voice API key.
+    pub api_key_env: String,
+    /// Inbound Streamable HTTP MCP server bind address (`127.0.0.1:8765` by default).
+    pub mcp_bind: String,
+    /// Directory containing installed Character Packs ("" -> parent of `character.dir` or `characters/`).
+    pub characters_dir: String,
+    /// Directory holding local Sound Packs ("" -> `<state_dir>/packs`).
+    pub packs_dir: String,
+    /// Optional cold archive directory for LRU-evicted Packs ("" -> disabled).
+    pub archive_dir: String,
+    /// Optional private read-only iCal `.ics` feed URL ("" -> hidden).
+    pub calendar_ics_url: String,
+    /// Allowlisted Home Assistant entity IDs exposed via optional `home.*` tools.
+    pub ha_allowed_entities: Vec<String>,
+    /// YouTube TV viewer backend: `wpe_tv` | `cattube` | `mpv_ytdlp`.
+    pub youtube_viewer: String,
+}
+
+impl Default for QuackCfg {
+    fn default() -> Self {
+        QuackCfg {
+            enabled: false,
+            model: "models/gemini-2.5-flash-native-audio-latest".into(),
+            api_key_env: "GEMINI_API_KEY".into(),
+            mcp_bind: "127.0.0.1:8765".into(),
+            characters_dir: String::new(),
+            packs_dir: String::new(),
+            archive_dir: String::new(),
+            calendar_ics_url: String::new(),
+            ha_allowed_entities: Vec::new(),
+            youtube_viewer: "wpe_tv".into(),
+        }
+    }
 }
 
 /// Home Assistant's WebSocket API (crates/home-companion/src/ha), for what Wyoming does not carry.
@@ -297,6 +343,7 @@ impl Default for Config {
             update: Default::default(),
             paths: Paths::default(),
             log: LogCfg::default(),
+            quack: QuackCfg::default(),
         }
     }
 }
@@ -585,6 +632,9 @@ impl Config {
             &mut self.paths.locales_dir,
             &mut self.log.file,
             &mut self.home_assistant.token_file,
+            &mut self.quack.characters_dir,
+            &mut self.quack.packs_dir,
+            &mut self.quack.archive_dir,
         ] {
             resolve_path(base, p);
         }
@@ -638,6 +688,26 @@ impl Config {
                 .map(|m| m.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join(",");
+        }
+        if self.quack.characters_dir.is_empty() {
+            let parent = Path::new(&self.character.dir)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+                .map(clean);
+            self.quack.characters_dir = parent.unwrap_or_else(|| {
+                let repo = character::repo_characters();
+                if repo.is_dir() {
+                    clean(&repo)
+                } else {
+                    format!("{SHARE_DIR}/characters")
+                }
+            });
+        }
+        if self.quack.packs_dir.is_empty() {
+            self.quack.packs_dir = Path::new(&self.paths.state_dir)
+                .join("packs")
+                .to_string_lossy()
+                .into_owned();
         }
     }
 
@@ -761,6 +831,26 @@ impl Config {
             return Err(format!(
                 "wake_word.cutoff = {}: 0.0 (the manifest's) to 1.0",
                 self.wake_word.cutoff
+            ));
+        }
+        one_of(
+            "quack.youtube_viewer",
+            &self.quack.youtube_viewer,
+            &["wpe_tv", "cattube", "mpv_ytdlp"],
+        )?;
+        if !self.quack.mcp_bind.is_empty() {
+            self.quack
+                .mcp_bind
+                .parse::<std::net::SocketAddr>()
+                .map_err(|e| format!("quack.mcp_bind = {:?}: {e}", self.quack.mcp_bind))?;
+        }
+        if !self.quack.calendar_ics_url.is_empty()
+            && !self.quack.calendar_ics_url.starts_with("http://")
+            && !self.quack.calendar_ics_url.starts_with("https://")
+        {
+            return Err(format!(
+                "quack.calendar_ics_url = {:?}: expected http:// or https:// URL",
+                self.quack.calendar_ics_url
             ));
         }
         Ok(())
@@ -1098,5 +1188,29 @@ mod tests {
     #[test]
     fn missing_explicit_file_is_an_error() {
         assert!(load(Some(Path::new("/nonexistent/home-companion.toml")), false).is_err());
+    }
+
+    #[test]
+    fn quack_config_defaults_and_overrides() {
+        let d = tmp("quack");
+        let p = write(
+            &d,
+            "version = 1\n[paths]\nstate_dir = \"state\"\n[quack]\nenabled = true\nmcp_bind = \"127.0.0.1:8765\"\nyoutube_viewer = \"wpe_tv\"\nha_allowed_entities = [\"light.kitchen\"]\n",
+        );
+        let (c, _) = load(Some(&p), false).unwrap();
+        assert!(c.quack.enabled);
+        assert_eq!(c.quack.model, "models/gemini-2.5-flash-native-audio-latest");
+        assert_eq!(c.quack.api_key_env, "GEMINI_API_KEY");
+        assert_eq!(c.quack.mcp_bind, "127.0.0.1:8765");
+        assert_eq!(c.quack.youtube_viewer, "wpe_tv");
+        assert_eq!(c.quack.ha_allowed_entities, vec!["light.kitchen".to_string()]);
+        assert_eq!(PathBuf::from(&c.quack.packs_dir), d.join("state/packs"));
+        assert!(!c.quack.characters_dir.is_empty());
+        assert!(c.quack.archive_dir.is_empty());
+        assert!(c.quack.calendar_ics_url.is_empty());
+
+        // Default config keeps quack.enabled = false for full Alfred backward compatibility.
+        let def = Config::default();
+        assert!(!def.quack.enabled);
     }
 }

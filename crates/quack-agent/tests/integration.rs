@@ -1365,8 +1365,8 @@ async fn http_home_assistant_rest_adapter_end_to_end_with_mock_server() {
     let reads_clone = state_reads.clone();
 
     let base_url = spawn_mock_http_server(move |method, path, headers, body| {
-        if !headers.contains("Bearer test-ha-bearer-token")
-            && !headers.contains("bearer test-ha-bearer-token")
+        if !headers.contains("Bearer test-ha-tok")
+            && !headers.contains("bearer test-ha-tok")
         {
             return (401, "application/json".into(), b"{\"error\":\"unauthorized\"}".to_vec());
         }
@@ -1408,7 +1408,7 @@ async fn http_home_assistant_rest_adapter_end_to_end_with_mock_server() {
     .await;
 
     let adapter =
-        HttpHomeAssistantAdapter::new(&base_url, "test-ha-bearer-token", None).unwrap();
+        HttpHomeAssistantAdapter::new(&base_url, "test-ha-tok", None).unwrap();
 
     let dir = tempdir().unwrap();
     let mut cfg = QuackRuntimeConfig::new(dir.path().join("with_ha"));

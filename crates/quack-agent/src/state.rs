@@ -36,7 +36,7 @@ impl ClockFace {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "flip" => Some(Self::Flip),
-            "mint_light" | "mint" => Some(Self::MintLight),
+            "mint_light" | "mint" | "minimal" => Some(Self::MintLight),
             "night" => Some(Self::Night),
             _ => None,
         }
@@ -449,6 +449,14 @@ pub struct LocalTimer {
     pub duration_secs: u64,
     pub created_at: DateTime<Utc>,
     pub fires_at: DateTime<Utc>,
+}
+
+impl LocalTimer {
+    /// Seconds remaining until this timer fires (clamped to `0`).
+    pub fn remaining_secs(&self) -> u64 {
+        let delta = self.fires_at.signed_duration_since(Utc::now()).num_seconds();
+        delta.max(0) as u64
+    }
 }
 
 /// Local on-device timer store (works completely offline, zero HA/cloud required).

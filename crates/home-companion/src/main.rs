@@ -181,7 +181,8 @@ fn run(a: &args::Args, cfg: Config, first: home_companion::settings::FirstStart)
             return ExitCode::from(exit::USAGE);
         }
     };
-    if allowed.is_empty()
+    if !cfg.quack.enabled
+        && allowed.is_empty()
         && home_companion::ha::setup::State::load(
             &cfg.state_dir().join(home_companion::ha::setup::STATE_FILE),
         )
@@ -539,10 +540,55 @@ fn go<S: Screen>(
         usage_prices: cfg.usage,
         ..Default::default()
     };
+    // Project Quack mode (when `[quack] enabled = true`): instantiate QuackApplianceController,
+    // start the inbound Streamable HTTP MCP server, and log direct-voice mode cleanly without
+    // requiring Wyoming or Home Assistant. Stock Alfred mode stays 100% untouched when disabled.
+    let _quack_controller = if cfg.quack.enabled {
+        match home_companion::quack_bridge::QuackApplianceController::from_config(cfg) {
+            Ok(controller) => {
+                if !cfg.quack.mcp_bind.is_empty() {
+                    match controller.start_mcp_http(&cfg.quack.mcp_bind) {
+                        Ok(addr) => {
+                            log::info!(
+                                event = "quack_mcp_listening",
+                                addr = addr.to_string().as_str();
+                                "Project Quack MCP HTTP server listening on {addr}"
+                            );
+                        }
+                        Err(e) => {
+                            log::error!(event = "quack_mcp_error"; "Project Quack MCP HTTP failed: {e}");
+                        }
+                    }
+                }
+                log::info!(
+                    event = "quack_direct_voice_active",
+                    model = cfg.quack.model.as_str(),
+                    ha_configured = controller.runtime().home_configured();
+                    "Project Quack direct-voice mode active (model={}, ha_configured={}, Wyoming/HA optional)",
+                    cfg.quack.model,
+                    controller.runtime().home_configured()
+                );
+                controller.sync_runtime_to_screen(&prepared.screen, None);
+                home_companion::quack_bridge::QuackApplianceController::wire_screen_callbacks(
+                    &prepared.screen,
+                    Arc::clone(&controller),
+                );
+                Some(controller)
+            }
+            Err(e) => {
+                log::error!(event = "quack_init_error"; "Project Quack init failed: {e}");
+                audio.stop();
+                return ExitCode::from(exit::SUBSYSTEM);
+            }
+        }
+    } else {
+        None
+    };
+
     // Local reflexes: the helper starts now (its model loads in a few seconds) and the core holds
-    // utterances back for it only once it is ready.
+    // utterances back for it only once it is ready. Skipped when Project Quack direct-voice is on.
     let reflex_language = opts.language.clone();
-    let reflexes = cfg.reflexes.enabled.then(|| {
+    let reflexes = (!cfg.quack.enabled && cfg.reflexes.enabled).then(|| {
         let tx = core_tx.clone();
         let grammar_dir = Path::new(&cfg.character.dir).join("grammar");
         let link = home_companion::reflex::ReflexClient::start(

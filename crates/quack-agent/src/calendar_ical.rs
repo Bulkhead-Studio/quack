@@ -412,6 +412,11 @@ impl CalendarService {
         next_event(&guard, now_utc)
     }
 
+    /// Synchronous read from the cached parsed events relative to `Utc::now()`.
+    pub fn cached_next_now(&self) -> Option<NextCalendarEvent> {
+        self.cached_next(Utc::now())
+    }
+
     async fn fetch_feed(&self, url: &str) -> Result<Vec<CalendarEvent>, String> {
         let resp = self
             .http

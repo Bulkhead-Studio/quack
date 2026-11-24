@@ -2356,6 +2356,7 @@ name = "home-companion"
 version = "0.3.1"
 dependencies = [
  "alsa",
+ "async-trait",
  "audio",
  "character",
  "fontique",
@@ -2368,11 +2369,13 @@ dependencies = [
  "memmap2",
  "png",
  "qrcodegen",
+ "quack-agent",
  "reflex",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
+ "tokio",
  "toml",
  "wakeword",
  "webview-proto",
