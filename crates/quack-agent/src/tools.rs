@@ -27,6 +27,7 @@ use crate::character::CharacterCatalog;
 use crate::character_pipeline::{
     CharacterKitProvider, CharacterPipeline, FixtureCharacterKitProvider,
 };
+use crate::jobs::{JobRegistry, JobStatus};
 use crate::pack_index::PackIndex;
 use crate::policy::{CallerPrincipal, QuackToolContext, SafetyConfig, build_policy_manager};
 use crate::prompt::{HouseholdMemory, PromptAssembler, PromptContextSnapshot};
@@ -51,6 +52,7 @@ pub struct RuntimeContext {
     pub sounds_pipeline: Arc<SoundsPipeline>,
     pub characters: Arc<CharacterCatalog>,
     pub character_pipeline: Arc<CharacterPipeline>,
+    pub jobs: Arc<JobRegistry>,
     pub home: Option<Arc<dyn HomeAdapter>>,
     pub safety: Arc<Mutex<SafetyConfig>>,
     pub sessions: Arc<SessionManager>,
@@ -137,6 +139,7 @@ impl QuackRuntime {
         }
 
         let safety = Arc::new(Mutex::new(cfg.safety));
+        let jobs = Arc::new(JobRegistry::new());
         let visual_provider = cfg
             .visual_provider
             .unwrap_or_else(|| Arc::new(FixtureVisualProvider::default()));
@@ -152,6 +155,7 @@ impl QuackRuntime {
             sounds.clone(),
             pack_index.clone(),
             sessions.clone(),
+            jobs.clone(),
         )?);
 
         let character_provider = cfg
@@ -162,6 +166,7 @@ impl QuackRuntime {
             character_provider,
             characters.clone(),
             sessions.clone(),
+            jobs.clone(),
         )?);
 
         let plugins = build_policy_manager(safety.clone(), traces.clone());
@@ -174,6 +179,7 @@ impl QuackRuntime {
             sounds_pipeline,
             characters,
             character_pipeline,
+            jobs,
             home: cfg.home_adapter,
             safety,
             sessions,
@@ -363,6 +369,7 @@ impl QuackRuntime {
             active_sound,
             active_timers,
             sounds_packs,
+            background_jobs: self.ctx.jobs.prompt_summaries(5),
             home_entities,
         };
         self.ctx
@@ -378,6 +385,7 @@ impl QuackRuntime {
             .ctx
             .characters
             .effective_stage_background(&settings.active_character_id, settings.character_visible);
+        let jobs = self.ctx.jobs.list(None, None);
         json!({
             "timestamp": Utc::now().to_rfc3339(),
             "settings": settings,
@@ -395,6 +403,9 @@ impl QuackRuntime {
             "active_sound_decoded_bytes": self.ctx.sounds.active_decoded_bytes(),
             "preloaded_packs_count": self.ctx.sounds.preloaded_packs_count(),
             "sounds_packs_count": self.ctx.sounds.list_packs().len(),
+            "active_jobs_count": jobs.active_count,
+            "ready_jobs_count": jobs.ready_count,
+            "jobs": jobs.jobs,
             "session": self.ctx.sessions.status(),
         })
     }
@@ -465,6 +476,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let bg = c
                         .characters
                         .effective_stage_background(&s.active_character_id, s.character_visible);
+                    let jobs = c.jobs.list(None, None);
                     Ok(json!({
                         "active_app": s.active_app,
                         "clock_face": s.clock_face.as_str(),
@@ -480,6 +492,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "active_timers": c.timers.list().len(),
                         "active_sound_decoded_bytes": c.sounds.active_decoded_bytes(),
                         "preloaded_packs_count": c.sounds.preloaded_packs_count(),
+                        "active_jobs_count": jobs.active_count,
+                        "ready_jobs_count": jobs.ready_count,
                         "home_configured": c.home.is_some(),
                     }))
                 }
@@ -507,6 +521,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let bg = c
                         .characters
                         .effective_stage_background(&s.active_character_id, s.character_visible);
+                    let jobs = c.jobs.list(None, None);
                     Ok(json!({
                         "timestamp": Utc::now().to_rfc3339(),
                         "settings": s,
@@ -524,6 +539,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "active_sound_decoded_bytes": c.sounds.active_decoded_bytes(),
                         "preloaded_packs_count": c.sounds.preloaded_packs_count(),
                         "sounds_packs": c.sounds.list_packs(),
+                        "active_jobs_count": jobs.active_count,
+                        "ready_jobs_count": jobs.ready_count,
+                        "jobs": jobs.jobs,
                         "session": c.sessions.status(),
                     }))
                 }
@@ -1554,6 +1572,82 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "required": ["subject"]
         })));
     }
+
+    // 24. jobs.list (read-only unified background task progress across sounds.create, character.create, etc.)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "jobs.list",
+            "List active and recent background tasks (sounds.create, character.create, etc.) ordered newest-active first.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let status = match args.get("status").and_then(Value::as_str) {
+                        Some(s) if !s.trim().is_empty() => Some(
+                            JobStatus::parse(s)
+                                .ok_or_else(|| tool_err(format!("invalid job status '{s}'")))?,
+                        ),
+                        _ => None,
+                    };
+                    let kind = args
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let resp = c.jobs.list(status, kind);
+                    Ok(serde_json::to_value(resp).unwrap())
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["queued", "running", "ready", "failed", "cancelled"],
+                    "description": "Optional status filter."
+                },
+                "kind": {
+                    "type": "string",
+                    "description": "Optional job kind filter (e.g. sounds.create, character.create)."
+                }
+            }
+        })));
+    }
+
+    // 25. jobs.cancel (cancel an active queued/running background task cleanly)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "jobs.cancel",
+            "Cancel an active queued or running background job cleanly without harming existing installed Packs.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let job_id = args
+                        .get("job_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("jobs.cancel requires job_id"))?;
+                    let cancelled = c.jobs.cancel(job_id).map_err(tool_err)?;
+                    Ok(json!({
+                        "job": cancelled,
+                        "cancelled": true,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "job_id": { "type": "string", "description": "Job ID to cancel." }
+            },
+            "required": ["job_id"]
+        })));
+    }
 }
 
 fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<RuntimeContext>) {
@@ -1896,6 +1990,29 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
     // Stop / barge-in
     if matches!(lower.trim(), "stop" | "עצור" | "תפסיק" | "стоп" | "хватит") {
         return Some(("media.stop".into(), json!({})));
+    }
+
+    // Unified background jobs progress / cancel
+    if lower.contains("cancel job ") {
+        if let Some(rest) = text.split_once("job ").or_else(|| text.split_once("Job ")) {
+            let id = rest
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+            if !id.is_empty() {
+                return Some(("jobs.cancel".into(), json!({ "job_id": id })));
+            }
+        }
+    }
+    if lower.contains("coming along")
+        || lower.contains("status of background jobs")
+        || lower.contains("background jobs")
+        || lower.contains("list jobs")
+        || lower.contains("active jobs")
+    {
+        return Some(("jobs.list".into(), json!({})));
     }
 
     // Character list / rotation toggle / switch

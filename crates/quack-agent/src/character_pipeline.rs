@@ -29,6 +29,7 @@ use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 
 use crate::character::{CharacterCatalog, RgbHex, parse_character_pack};
+use crate::jobs::{JobRegistry, JobStatus};
 use crate::session::SessionManager;
 use crate::sounds_pipeline::{
     CreateJobState, ReadyPromptDecision, encode_solid_png,
@@ -270,6 +271,7 @@ pub struct CharacterPipeline {
     provider: Arc<dyn CharacterKitProvider>,
     catalog: Arc<CharacterCatalog>,
     sessions: Arc<SessionManager>,
+    job_registry: Arc<JobRegistry>,
     jobs: Arc<Mutex<HashMap<String, CharacterCreateJobRecord>>>,
     pending_by_key: Arc<Mutex<HashMap<String, String>>>,
     cancelled_jobs: Arc<Mutex<HashMap<String, bool>>>,
@@ -281,6 +283,7 @@ impl CharacterPipeline {
         provider: Arc<dyn CharacterKitProvider>,
         catalog: Arc<CharacterCatalog>,
         sessions: Arc<SessionManager>,
+        job_registry: Arc<JobRegistry>,
     ) -> Result<Self, String> {
         let staging_root = staging_root.into();
         std::fs::create_dir_all(&staging_root)
@@ -290,6 +293,7 @@ impl CharacterPipeline {
             provider,
             catalog,
             sessions,
+            job_registry,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             pending_by_key: Arc::new(Mutex::new(HashMap::new())),
             cancelled_jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -366,6 +370,15 @@ impl CharacterPipeline {
             created_at: Utc::now(),
         };
 
+        let _ = self.job_registry.register(
+            &job_id,
+            "character.create",
+            format!("Creating \"{}\"", trimmed_name),
+            "Queued…",
+            0.05,
+            origin_turn_id,
+        );
+
         self.jobs
             .lock()
             .unwrap()
@@ -418,6 +431,7 @@ impl CharacterPipeline {
             .lock()
             .unwrap()
             .insert(job_id.to_string(), true);
+        let _ = self.job_registry.cancel(job_id);
     }
 
     fn is_cancelled(&self, job_id: &str) -> bool {
@@ -427,6 +441,7 @@ impl CharacterPipeline {
             .get(job_id)
             .copied()
             .unwrap_or(false)
+            || self.job_registry.is_cancelled(job_id)
     }
 
     async fn run_job(&self, job_id: &str, req: CharacterKitRequest) {
@@ -440,16 +455,19 @@ impl CharacterPipeline {
             self.pending_by_key.lock().unwrap().remove(&rec.dedupe_key);
             match result {
                 Ok((thumb_path, decision)) => {
+                    self.job_registry.mark_ready(job_id, &req.id);
                     rec.state = CreateJobState::Installed;
                     rec.thumb_path = Some(thumb_path);
                     rec.ready_decision = Some(decision);
                     rec.error = None;
                 }
                 Err(e) if e == "cancelled" => {
+                    let _ = self.job_registry.cancel(job_id);
                     rec.state = CreateJobState::Cancelled;
                     rec.error = Some(e);
                 }
                 Err(e) => {
+                    self.job_registry.mark_failed(job_id, &e);
                     rec.state = CreateJobState::Failed;
                     rec.error = Some(e);
                 }
@@ -466,6 +484,8 @@ impl CharacterPipeline {
         if self.is_cancelled(job_id) {
             return Err("cancelled".into());
         }
+        self.job_registry
+            .update_stage(job_id, JobStatus::Running, "Pose 4/8", 0.50);
         let kit = self.provider.generate_kit(req).await?;
         if self.is_cancelled(job_id) {
             return Err("cancelled".into());
@@ -473,6 +493,8 @@ impl CharacterPipeline {
 
         // Write into a staging directory named `<id>` inside `stage_dir` so directory-name
         // validation (`id == dir_name`) runs identically to installed `characters_dir/<id>`.
+        self.job_registry
+            .update_stage(job_id, JobStatus::Running, "Validating…", 0.85);
         let staged_pack_dir = stage_dir.join(&req.id);
         let poses_dir = staged_pack_dir.join("poses");
         tokio::fs::create_dir_all(&poses_dir)
@@ -749,6 +771,7 @@ mod tests {
                 Arc::new(MalformedProvider),
                 catalog.clone(),
                 sessions.clone(),
+                Arc::new(JobRegistry::new()),
             )
             .unwrap(),
         );
@@ -773,6 +796,7 @@ mod tests {
                 }),
                 catalog.clone(),
                 sessions.clone(),
+                Arc::new(JobRegistry::new()),
             )
             .unwrap(),
         );

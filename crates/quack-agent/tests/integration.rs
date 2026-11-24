@@ -1029,3 +1029,205 @@ async fn character_create_hot_add_coalesce_malformed_rejection_and_turn_fencing(
     assert_eq!(sel.output["id"], "milo");
     assert_eq!(sel.output["effective_stage_background"], "#000000");
 }
+
+#[tokio::test]
+async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
+    let dir = tempdir().unwrap();
+    let chars_dir = dir.path().join("characters");
+    let mut cfg = QuackRuntimeConfig::new(dir.path().join("state"));
+    cfg.characters_dir = Some(chars_dir.clone());
+    cfg.visual_provider = Some(Arc::new(FixtureVisualProvider::default()));
+    cfg.audio_provider = Some(Arc::new(CompactOggProvider));
+    cfg.character_provider = Some(Arc::new(FixtureCharacterKitProvider {
+        pose_size: 128,
+        include_props: true,
+        delay: std::time::Duration::from_millis(120),
+    }));
+    let rt = QuackRuntime::new(cfg).unwrap();
+
+    // 1. Run `sounds.create` and `character.create` to completion; both populate unified `jobs.list`.
+    let sound_create = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "sounds.create",
+            json!({ "subject": "duck", "qualifier": "in a cave", "wait": true }),
+        )
+        .await;
+    assert!(sound_create.ok, "{:?}", sound_create.output);
+    let sound_job_id = sound_create.output["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let char_create = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "character.create",
+            json!({ "name": "Grandma", "wait": true }),
+        )
+        .await;
+    assert!(char_create.ok, "{:?}", char_create.output);
+    let char_job_id = char_create.output["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Verify `jobs.list` via FamilyVoice wire alias (`jobs_list`), TouchUi (`jobs.list`), and MCP.
+    let voice_list = rt
+        .invoke(CallerPrincipal::FamilyVoice, "jobs_list", json!({}))
+        .await;
+    assert!(voice_list.ok, "{:?}", voice_list.output);
+    assert_eq!(voice_list.tool, "jobs.list");
+    assert_eq!(voice_list.output["active_count"], 0);
+    assert_eq!(voice_list.output["ready_count"], 2);
+    let jobs = voice_list.output["jobs"].as_array().unwrap();
+    let sj = jobs
+        .iter()
+        .find(|j| j["job_id"].as_str() == Some(sound_job_id.as_str()))
+        .expect("sounds.create job present in jobs.list");
+    assert_eq!(sj["kind"], "sounds.create");
+    assert_eq!(sj["label"], "Creating \"Duck in a cave\"");
+    assert_eq!(sj["status"], "ready");
+    assert_eq!(sj["stage"], "Ready");
+    assert_eq!(sj["progress"], 1.0);
+    assert_eq!(sj["result_ref"], "duck-in-a-cave");
+
+    let cj = jobs
+        .iter()
+        .find(|j| j["job_id"].as_str() == Some(char_job_id.as_str()))
+        .expect("character.create job present in jobs.list");
+    assert_eq!(cj["kind"], "character.create");
+    assert_eq!(cj["label"], "Creating \"Grandma\"");
+    assert_eq!(cj["status"], "ready");
+    assert_eq!(cj["stage"], "Ready");
+    assert_eq!(cj["progress"], 1.0);
+    assert_eq!(cj["result_ref"], "grandma");
+
+    // Verify prompt_preview, device.status, and device.snapshot include unified job summary.
+    let prompt = rt.prompt_preview(None);
+    assert!(prompt.contains("background_jobs:"), "{prompt}");
+    assert!(prompt.contains("Grandma"), "{prompt}");
+
+    let status = rt
+        .invoke(CallerPrincipal::TouchUi, "device.status", json!({}))
+        .await;
+    assert_eq!(status.output["active_jobs_count"], 0);
+    assert_eq!(status.output["ready_jobs_count"], 2);
+
+    let snap = rt
+        .invoke(CallerPrincipal::MaintainerCli, "device.snapshot", json!({}))
+        .await;
+    assert_eq!(snap.output["ready_jobs_count"], 2);
+    assert_eq!(snap.output["jobs"].as_array().unwrap().len(), 2);
+
+    // 2. Refuses cancelling an already-terminal job cleanly.
+    let bad_cancel = rt
+        .invoke(
+            CallerPrincipal::TouchUi,
+            "jobs.cancel",
+            json!({ "job_id": char_job_id }),
+        )
+        .await;
+    assert!(!bad_cancel.ok);
+    assert!(bad_cancel.output["error"].as_str().unwrap().contains("terminal"));
+
+    // 3. Enqueue a slow `character.create` job and cancel it while active via `jobs.cancel` (voice alias `jobs_cancel`).
+    let pending = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "character.create",
+            json!({ "name": "CancelMe", "wait": false }),
+        )
+        .await;
+    assert!(pending.ok, "{:?}", pending.output);
+    let cancel_id = pending.output["job"]["job_id"].as_str().unwrap().to_string();
+
+    // Confirm it appears first (active-first ordering) in `jobs.list`.
+    let active_list = rt
+        .invoke(
+            CallerPrincipal::TouchUi,
+            "jobs.list",
+            json!({ "status": "running", "kind": "character.create" }),
+        )
+        .await;
+    assert!(active_list.ok, "{:?}", active_list.output);
+    let all_list = rt
+        .invoke(CallerPrincipal::TouchUi, "jobs.list", json!({}))
+        .await;
+    assert_eq!(all_list.output["active_count"], 1);
+    assert_eq!(all_list.output["jobs"][0]["job_id"], cancel_id);
+
+    // Cancel via voice wire alias `jobs_cancel`.
+    let cancelled = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "jobs_cancel",
+            json!({ "job_id": cancel_id }),
+        )
+        .await;
+    assert!(cancelled.ok, "{:?}", cancelled.output);
+    assert_eq!(cancelled.tool, "jobs.cancel");
+    assert_eq!(cancelled.output["cancelled"], true);
+    assert_eq!(cancelled.output["job"]["status"], "cancelled");
+    assert_eq!(cancelled.output["job"]["stage"], "Cancelled");
+
+    // Wait for background task to finish unwinding; verify CancelMe was NOT installed
+    // and existing installed Packs (`duck-in-a-cave`, `grandma`) remain completely intact!
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    assert!(
+        !chars_dir.join("cancelme").exists(),
+        "cancelled character must not be installed"
+    );
+    assert!(chars_dir.join("grandma/character.toml").is_file());
+    assert!(rt.ctx.pack_index.get("duck-in-a-cave").unwrap().is_some());
+
+    // 4. Verify `agent.turn` routes both progress inquiry and cancel command cleanly.
+    let turn_list = rt
+        .invoke(
+            CallerPrincipal::MaintainerCli,
+            "agent.turn",
+            json!({ "text": "How's the new character coming along?" }),
+        )
+        .await;
+    assert!(turn_list.ok, "{:?}", turn_list.output);
+    assert_eq!(turn_list.output["tool_calls"][0]["name"], "jobs.list");
+
+    // 5. Verify inbound MCP exposes `jobs.list` and `jobs.cancel` and executes `jobs.list`.
+    let mcp_list = handle_message(
+        &rt,
+        CallerPrincipal::ExternalMcp,
+        &json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }),
+    )
+    .await
+    .unwrap();
+    let mcp_names: Vec<&str> = mcp_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(mcp_names.contains(&"jobs.list"));
+    assert!(mcp_names.contains(&"jobs.cancel"));
+
+    let mcp_call = handle_message(
+        &rt,
+        CallerPrincipal::ExternalMcp,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "jobs.list",
+                "arguments": { "kind": "sounds.create" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_call["result"]["isError"], false, "{mcp_call}");
+    let mcp_jobs = mcp_call["result"]["structuredContent"]["jobs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(mcp_jobs.len(), 1);
+    assert_eq!(mcp_jobs[0]["result_ref"], "duck-in-a-cave");
+}

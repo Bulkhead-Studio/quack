@@ -32,6 +32,7 @@ use image::{ImageFormat, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::jobs::{JobRegistry, JobStatus};
 use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
 use crate::session::SessionManager;
 use crate::state::{SoundPackEntry, SoundsCatalog, normalize_subject};
@@ -384,6 +385,7 @@ pub struct SoundsPipeline {
     catalog: Arc<SoundsCatalog>,
     pack_index: Arc<PackIndex>,
     sessions: Arc<SessionManager>,
+    job_registry: Arc<JobRegistry>,
     jobs: Arc<Mutex<HashMap<String, CreateJobRecord>>>,
     pending_by_key: Arc<Mutex<HashMap<String, String>>>,
     cancelled_jobs: Arc<Mutex<HashMap<String, bool>>>,
@@ -400,6 +402,7 @@ impl SoundsPipeline {
         catalog: Arc<SoundsCatalog>,
         pack_index: Arc<PackIndex>,
         sessions: Arc<SessionManager>,
+        job_registry: Arc<JobRegistry>,
     ) -> Result<Self, String> {
         let root_dir = root_dir.into();
         std::fs::create_dir_all(root_dir.join("staging"))
@@ -418,6 +421,7 @@ impl SoundsPipeline {
             catalog,
             pack_index,
             sessions,
+            job_registry,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             pending_by_key: Arc::new(Mutex::new(HashMap::new())),
             cancelled_jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -503,6 +507,19 @@ impl SoundsPipeline {
             error: None,
             created_at: Utc::now(),
         };
+
+        let display_label = match record.qualifier.as_deref() {
+            Some(q) => format!("Creating \"{} {}\"", title_case(&record.subject), q),
+            None => format!("Creating \"{}\"", title_case(&record.subject)),
+        };
+        let _ = self.job_registry.register(
+            &job_id,
+            "sounds.create",
+            display_label,
+            "Queued…",
+            0.05,
+            origin_turn_id,
+        );
 
         self.jobs
             .lock()
@@ -683,6 +700,7 @@ impl SoundsPipeline {
             .lock()
             .unwrap()
             .insert(job_id.to_string(), true);
+        let _ = self.job_registry.cancel(job_id);
     }
 
     pub fn job_status(&self, job_id: &str) -> Option<CreateJobRecord> {
@@ -705,16 +723,19 @@ impl SoundsPipeline {
             self.pending_by_key.lock().unwrap().remove(&rec.dedupe_key);
             match result {
                 Ok((manifest, ready_decision)) => {
+                    self.job_registry.mark_ready(job_id, &manifest.id);
                     rec.state = CreateJobState::Installed;
                     rec.pack_id = Some(manifest.id);
                     rec.ready_decision = Some(ready_decision);
                     rec.error = None;
                 }
                 Err(err) if err == "cancelled" => {
+                    let _ = self.job_registry.cancel(job_id);
                     rec.state = CreateJobState::Cancelled;
                     rec.error = Some(err);
                 }
                 Err(err) => {
+                    self.job_registry.mark_failed(job_id, &err);
                     rec.state = CreateJobState::Failed;
                     rec.error = Some(err);
                 }
@@ -729,6 +750,7 @@ impl SoundsPipeline {
             .get(job_id)
             .copied()
             .unwrap_or(false)
+            || self.job_registry.is_cancelled(job_id)
     }
 
     async fn execute_pipeline(
@@ -744,6 +766,12 @@ impl SoundsPipeline {
         }
 
         // 1. Fetch/generate visual + audio in parallel.
+        self.job_registry.update_stage(
+            job_id,
+            JobStatus::Running,
+            "Generating visual & sound…",
+            0.35,
+        );
         let (visual, audio) = tokio::try_join!(
             self.visual_provider.fetch_visual(subject, qualifier),
             self.audio_provider.fetch_audio(subject, qualifier),
@@ -756,6 +784,8 @@ impl SoundsPipeline {
         // 2. Validate decoded image dimensions (MUST be landscape >= 1280x800 & 16:10-compatible),
         //    compact visual to compressed JPEG (q82) unless already WebP/JPEG, AND generate a
         //    compact 320x200 JPEG thumbnail (`thumb.jpg`, ~10-25 KB) for the Grid Library.
+        self.job_registry
+            .update_stage(job_id, JobStatus::Running, "Validating…", 0.80);
         let (width, height, compact_visual_bytes, visual_ext, visual_format, thumb_bytes_vec) =
             validate_and_compact_visual_with_thumb(&visual.bytes)?;
         let thumb_bytes = thumb_bytes_vec.len() as u64;
@@ -1540,6 +1570,7 @@ mod tests {
                 catalog.clone(),
                 pack_index.clone(),
                 sessions.clone(),
+                Arc::new(JobRegistry::new()),
             )
             .unwrap(),
         );
@@ -1616,6 +1647,7 @@ mod tests {
                 catalog.clone(),
                 pack_index.clone(),
                 sessions,
+                Arc::new(JobRegistry::new()),
             )
             .unwrap(),
         );

@@ -10,6 +10,7 @@
 pub mod character;
 pub mod character_pipeline;
 pub mod eval;
+pub mod jobs;
 pub mod mcp_server;
 pub mod pack_index;
 pub mod policy;
@@ -26,6 +27,7 @@ pub use character_pipeline::{
     CharacterCreateJobRecord, CharacterKitProvider, CharacterKitRequest, CharacterPipeline,
     FixtureCharacterKitProvider, GeneratedCharacterKit, SkillCommandCharacterKitProvider,
 };
+pub use jobs::{JobListResponse, JobRecord, JobRegistry, JobStatus};
 pub use pack_index::{PackIndex, PackRecord, PackSearchHit, PackSearchResponse};
 pub use policy::{CallerPrincipal, Gate, SafetyConfig};
 pub use session::{LifecycleAction, SessionLifecycleConfig, SessionManager};

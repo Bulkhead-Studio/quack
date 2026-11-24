@@ -1167,6 +1167,8 @@ mod tests {
             "character_set",
             "character_set_enabled",
             "character_create",
+            "jobs_list",
+            "jobs_cancel",
             "sounds_search",
             "sounds_play",
             "sounds_pin",
@@ -1214,6 +1216,13 @@ mod tests {
         assert!(ss.ok, "{:?}", ss.output);
         assert_eq!(ss.tool, "sounds.search");
         assert_eq!(ss.output["matches"][0]["canonical_id"], "duck");
+
+        let jl = rt_no_ha
+            .invoke(CallerPrincipal::FamilyVoice, "jobs_list", json!({}))
+            .await;
+        assert!(jl.ok, "{:?}", jl.output);
+        assert_eq!(jl.tool, "jobs.list");
+        assert_eq!(jl.output["active_count"], 0);
 
         // 2. With HA configured: home_* tools are included, agent_turn still omitted.
         let mut cfg_ha = QuackRuntimeConfig::new(dir.path().join("with_ha"));

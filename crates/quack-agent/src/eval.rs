@@ -266,6 +266,19 @@ pub fn default_golden_cases() -> Vec<GoldenCase> {
             max_latency_ms: 500,
             attach_silent_wav: false,
         },
+        GoldenCase {
+            id: "en_jobs_list_progress".into(),
+            language: "en".into(),
+            prompt: "How's the new character coming along?".into(),
+            confirmed: false,
+            expected_tool: "jobs.list".into(),
+            expected_args: json!({}),
+            expected_ok: true,
+            expected_status: None,
+            expected_error_code: None,
+            max_latency_ms: 500,
+            attach_silent_wav: false,
+        },
     ]
 }
 

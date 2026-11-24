@@ -171,6 +171,7 @@ pub struct PromptContextSnapshot {
     pub muted: bool,
     pub active_sound: Option<String>,
     pub active_timers: Vec<String>,
+    pub background_jobs: Vec<String>,
     pub sounds_packs: Vec<String>,
     pub home_entities: Vec<String>,
 }
@@ -245,6 +246,15 @@ impl PromptAssembler {
                 .join(", ");
             out.push_str(&format!("- active_timers: {joined}\n"));
         }
+        if !snapshot.background_jobs.is_empty() {
+            let joined = snapshot
+                .background_jobs
+                .iter()
+                .map(|j| sanitize_text(j, 128))
+                .collect::<Vec<_>>()
+                .join("; ");
+            out.push_str(&format!("- background_jobs: {joined}\n"));
+        }
 
         out.push_str("\n# Local Sounds Packs\n");
         if snapshot.sounds_packs.is_empty() {
@@ -311,6 +321,7 @@ mod tests {
             muted: false,
             active_sound: None,
             active_timers: vec!["pasta (180s)".into()],
+            background_jobs: vec![],
             sounds_packs: vec!["duck".into(), "dump-truck".into()],
             home_entities: vec!["light.kitchen (Kitchen Light: off)".into()],
         };
