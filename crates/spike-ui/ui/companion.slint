@@ -1262,9 +1262,9 @@ export component CompanionWindow inherits Window {
     // ---- The stage: optional full-height Alfred (724px tall) sliding smoothly in from stage-left
     // on exact #03050d (zero seam). Hidden when character-visible == false or on Apps/Chat.
     stage-wrap := Rectangle {
-        x: root.stage-active ? 0px : -460px;
+        x: root.stage-active ? 0px : -500px;
         y: 0;
-        width: 440px;
+        width: 492px;
         height: root.height;
         opacity: root.stage-active ? 1.0 : 0.0;
         visible: self.opacity > 0.01;
@@ -1322,9 +1322,10 @@ export component CompanionWindow inherits Window {
             opacity: self.shown ? (root.night-home ? 0.55 : 1.0) : 0.0;
             animate opacity { duration: (root.is-night || root.still) ? 0ms : 400ms; easing: ease-in-out; }
         }
-        // Floor music prop (aspect-aware scale & placement honoring Alfred's quiet floor staging):
+        // Floor music prop (real-world aspect-aware scale & placement honoring Alfred's quiet floor staging):
         // - Tall upright stand instruments (Guy's SG guitar, character_a's tenor sax; w/h < 0.65):
-        //   realistic 244px standing scale on the open right side of the stage beside their ankle.
+        //   realistic hip-height 356px standing scale (~53% of figure height) on the open right
+        //   side beside their right shoe, clear of the desk cards at x=520px.
         // - Low horizontal floor props (character_c's xylophone, character_b's harmonica; w > h):
         //   112px grounded stage-left beside their feet.
         // - Classic gramophone (Alfred; 0.65 <= w/h <= 1.0): exact 170px stage-left placement.
@@ -1333,10 +1334,10 @@ export component CompanionWindow inherits Window {
                 && root.music-prop.width > 0 && !root.starting && !root.control-open;
             property <bool> is-tall: root.music-prop.width > 0 && root.music-prop.width * 100 < root.music-prop.height * 65;
             property <bool> is-wide: root.music-prop.width > root.music-prop.height;
-            height: self.is-tall ? 244px : self.is-wide ? 112px : 170px;
+            height: self.is-tall ? 356px : self.is-wide ? 112px : 170px;
             width: root.music-prop.height > 0 ? self.height * root.music-prop.width / root.music-prop.height : 0px;
             x: self.is-tall
-                ? min(root.character-cx + 88px, 440px - self.width - 12px)
+                ? min(root.character-cx + 104px, 488px - self.width)
                 : self.is-wide
                     ? max(16px, root.character-cx - 78px - self.width)
                     : max(12px, root.character-cx - 74px - self.width);
@@ -1351,12 +1352,12 @@ export component CompanionWindow inherits Window {
             property <bool> on: music-prop-img.shown && !root.music-paused;
             property <float> t: !self.on ? 0 : (root.still || root.is-night) ? 0.25 + n * 0.28 : mod(animation-tick() / 1ms + n * 1200, 3600) / 3600;
             x: music-prop-img.is-tall
-                ? music-prop-img.x + music-prop-img.width * 0.72 + self.t * 14px + (n == 1 ? 10px : 0px)
+                ? music-prop-img.x + music-prop-img.width * 0.68 + self.t * 14px + (n == 1 ? 10px : 0px)
                 : music-prop-img.is-wide
                     ? music-prop-img.x + music-prop-img.width * 0.45 + (n == 1 ? 12px : -4px * self.t)
                     : music-prop-img.x + 6px - self.t * 18px + (n == 1 ? 16px : 0px);
             y: music-prop-img.is-tall
-                ? music-prop-img.y + music-prop-img.height * 0.32 - self.t * 86px
+                ? music-prop-img.y + music-prop-img.height * 0.24 - self.t * 88px
                 : music-prop-img.is-wide
                     ? music-prop-img.y - 4px - self.t * 84px
                     : music-prop-img.y - 6px - self.t * 110px;

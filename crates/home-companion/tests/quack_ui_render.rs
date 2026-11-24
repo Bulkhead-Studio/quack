@@ -800,10 +800,10 @@ fn render_real_family_props_and_character_library<S: Screen>(w: &S) {
     let s16 = render_and_save(w, &out_dir, "16-character-family-props.png");
     let bg16 = pixel_at(&s16, 4, 4);
     assert_eq!((bg16.r, bg16.g, bg16.b), (0x03, 0x05, 0x0d));
-    assert!(find_gold_ring_center_x_in(&s16, 440, 1280).abs_diff(840) <= 3);
+    assert!(find_gold_ring_center_x_in(&s16, 520, 1280).abs_diff(840) <= 3);
     assert!(
-        count_bright_pixels(&s16, 300, 490, 440, 760, 45) > 250,
-        "guy custom SG guitar music.png floor prop should sit cleanly on the open right side of the stage"
+        count_bright_pixels(&s16, 330, 400, 490, 760, 45) > 600,
+        "guy custom SG guitar music.png floor prop should sit cleanly at real-world hip scale on the open right side"
     );
 
     // Switch live to `character_a`, finish transition, and verify old `guy` + props evicted cleanly.
