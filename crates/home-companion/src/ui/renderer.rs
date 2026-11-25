@@ -443,7 +443,8 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         let shared_orientation = orientation.clone();
         let mut last_sensor_deg = shared_orientation.rotation_deg();
         let mut applied_deg = shared_orientation.rotation_deg();
-        drain.start(TimerMode::Repeated, Duration::from_millis(20), move || {
+        let drain_interval = if quack_driver.is_some() { 16 } else { 20 };
+        drain.start(TimerMode::Repeated, Duration::from_millis(drain_interval), move || {
             while let Ok(cmd) = commands.try_recv() {
                 ui.apply(cmd);
             }

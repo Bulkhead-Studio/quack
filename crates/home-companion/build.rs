@@ -14,6 +14,13 @@ use std::path::PathBuf;
 use slint_build::{CompilerConfiguration, EmbedResourcesKind, compile_with_output_path};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=QUACK_DEFAULT_MAX_GATHERING");
+    let max_gathering = std::env::var("QUACK_DEFAULT_MAX_GATHERING")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(6)
+        .clamp(1, 12);
+    println!("cargo:rustc-env=QUACK_DEFAULT_MAX_GATHERING={max_gathering}");
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let ui = manifest.join("../spike-ui/ui/companion.slint");

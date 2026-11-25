@@ -697,13 +697,14 @@ pub fn encode_filmstrip_png(
     frames: &[RecordedFrame],
     save_dir: Option<&Path>,
 ) -> Result<(Vec<u8>, Value), String> {
-    encode_filmstrip_with_frames(frames, save_dir, false)
+    encode_filmstrip_with_frames(frames, save_dir, false, 320)
 }
 
 pub fn encode_filmstrip_with_frames(
     frames: &[RecordedFrame],
     save_dir: Option<&Path>,
     include_frames: bool,
+    thumb_width: u32,
 ) -> Result<(Vec<u8>, Value), String> {
     if frames.is_empty() {
         return Err("no frames recorded".into());
@@ -716,7 +717,7 @@ pub fn encode_filmstrip_with_frames(
     let rows = frames.len().div_ceil(cols);
     let src_w = frames[0].buffer.width().max(1);
     let src_h = frames[0].buffer.height().max(1);
-    let thumb_w = 320u32;
+    let thumb_w = thumb_width.clamp(160, 640);
     let thumb_h = ((src_h as f32 / src_w as f32) * thumb_w as f32).round().max(120.0) as u32;
     let pad = 10u32;
     let header = 8u32;
@@ -1063,6 +1064,8 @@ impl QaDemoHomeAdapter {
         let rows = vec![
             mk("person.alex", "Alex", "home", "", "", json!({})),
             mk("person.sam", "Sam", "home", "", "", json!({})),
+            mk("person.atlas", "Atlas", "not_home", "", "", json!({})),
+            mk("input_boolean.nova_home", "Nova", "off", "", "", json!({})),
             mk("light.kitchen_island", "Kitchen Island", "on", "Kitchen", "", json!({"brightness": 200})),
             mk("light.kitchen_cabinet", "Under Cabinet", "off", "Kitchen", "", json!({"brightness": 0})),
             mk("light.living_chandelier", "Living Room Ceiling Chandelier", "on", "Living Room", "", json!({"brightness": 210})),
@@ -1097,6 +1100,19 @@ impl QaDemoHomeAdapter {
             entities: std::sync::Mutex::new(rows),
         }
     }
+    pub fn set_stage_presence(&self, id: &str, home: bool) -> Result<(), String> {
+        let (entity_id, present, away) = match id {
+            "atlas" => ("person.atlas", "home", "not_home"),
+            "nova" => ("input_boolean.nova_home", "on", "off"),
+            _ => return Err("unknown stage fixture".into()),
+        };
+        let mut entities = self.entities.lock().unwrap();
+        let entity = entities.iter_mut().find(|entity| entity.entity_id == entity_id)
+            .ok_or("missing stage presence fixture")?;
+        entity.state = if home { present } else { away }.into();
+        Ok(())
+    }
+
 }
 
 impl HomeAdapter for QaDemoHomeAdapter {

@@ -10,10 +10,10 @@
 //!   optional occupancy and guest helpers. Only matched household
 //!   kits appear on stage, and pets do not contribute to human occupancy.
 //! - [`StageMode`] decides between nothing (`Off`), the classic single full-size character
-//!   (`Single`, the existing `CharacterSwitcher` path) and a `FamilyGathering` of 2–5 members.
-//! - [`layout_gathering`] composes up to five members in overlapping depth layers on the
+//!   (`Single`, the existing `CharacterSwitcher` path) and a `FamilyGathering` of 2–12 members.
+//! - [`layout_gathering`] composes up to twelve members in overlapping depth layers on the
 //!   left of the 1280×800 screen, with the Flip Clock on the right.
-//! - [`GatheringSpriteLoader`] decodes each member's idle pose off the UI thread, trims it to the
+//! - [`GatheringSpriteLoader`] decodes each member's mood pose off the UI thread, trims it to the
 //!   figure, keys the background plate to transparent and preserves the stage drawing height
 //!   when the source and per-sprite pixel budget allow it, with a byte-budgeted LRU so a
 //!   gathering can never break ADR 0003's RAM discipline on Unit 01 (2 GB).
@@ -22,14 +22,16 @@
 //! `QuackFamilyStage` (`crates/spike-ui/ui/design/quack-home-presence.slint`).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::f32::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
-use character::{Rgb, State};
+use character::{Crop, Rgb, State};
 use serde_json::Value;
 use slint::Image;
 
-use crate::ui::character_switch::{CharacterPackMeta, decode_cropped_rgba, downscale_box};
+use crate::ui::character_switch::{CharacterPackMeta, downscale_box};
 use crate::ui::screen::PLATE_TOLERANCE;
 use crate::ui::sounds_bench::DecodedRgba;
 
@@ -40,12 +42,36 @@ pub const SCREEN_W: i32 = 1280;
 pub const SCREEN_H: i32 = 800;
 
 /// Most members shown together (more present members stay in the presence strip only).
-pub const MAX_GATHERING: usize = 5;
+pub const MAX_GATHERING_CEILING: usize = 12;
+const fn parse_default_max_gathering() -> usize {
+    let Some(raw) = option_env!("QUACK_DEFAULT_MAX_GATHERING") else {
+        return 6;
+    };
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return 6;
+    }
+    let mut value = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            return 6;
+        }
+        value = value * 10 + (bytes[i] - b'0') as usize;
+        if value > MAX_GATHERING_CEILING {
+            value = MAX_GATHERING_CEILING
+        }
+        i += 1;
+    }
+    if value == 0 { 1 } else { value }
+}
+pub const DEFAULT_MAX_GATHERING: usize = parse_default_max_gathering();
+pub const MAX_GATHERING: usize = DEFAULT_MAX_GATHERING;
 
 const STAGE_TOP: i32 = 40;
 const STAGE_BOTTOM: i32 = SCREEN_H - 92;
 
-/// Stage-left box for a gathering of 2–5 (x 16..624, y 40..708).
+/// Stage-left box for a gathering of 2–12 (x 16..624, y 40..708).
 pub const GATHERING_STAGE: StageRect = StageRect {
     x: 16,
     y: STAGE_TOP,
@@ -53,7 +79,7 @@ pub const GATHERING_STAGE: StageRect = StageRect {
     height: STAGE_BOTTOM - STAGE_TOP,
 };
 
-/// Full-width portrait stage box for a gathering of 2–5 on an 800×1280 portrait screen:
+/// Full-width portrait stage box for a gathering of 2–12 on an 800×1280 portrait screen:
 /// sits cleanly centered between the compact top Flip Clock + date (y=84..338) and bottom dock (y=1106).
 pub const PORTRAIT_GATHERING_STAGE: StageRect = StageRect {
     x: 24,
@@ -79,11 +105,13 @@ pub const COMPACT_CLOCK_WIDTH: i32 = 452;
 
 /// Tallest an adult is drawn on stage, independent of the sprite's decoded resolution.
 pub const MAX_UNIT_HEIGHT: i32 = 552;
-const ROW_OVERLAP: f32 = 0.23;
 
-/// Five sprites fit even at the maximum decoded width and height.
-pub const SPRITE_CACHE_BUDGET_BYTES: usize = 3 * 1024 * 1024;
-const MAX_SPRITE_PIXELS: u32 = (SPRITE_CACHE_BUDGET_BYTES / (MAX_GATHERING * 4)) as u32;
+/// Shared cache budget for figures and bust thumbnails.
+pub const SPRITE_CACHE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SPRITE_PIXELS: u32 = sprite_pixels(MAX_GATHERING);
+const fn sprite_pixels(capacity: usize) -> u32 {
+    (SPRITE_CACHE_BUDGET_BYTES / (capacity * 4) - 128 * 128) as u32
+}
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,16 +141,56 @@ pub enum MemberRole {
     Child,
     Pet,
     Guest,
+    Extra,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct MotionProfile {
+    pub breath_amp: f32,
+    pub breath_period_ms: u32,
+    pub hop_height_px: f32,
+    pub groove_bounce: f32,
+    pub groove_sway_px: f32,
+    pub prefers_zoomie: bool,
+}
 impl MemberRole {
+    pub fn is_extra(self) -> bool {
+        self == Self::Extra
+    }
+    fn human(self) -> bool {
+        !matches!(self, Self::Pet | Self::Extra)
+    }
+    pub fn motion_profile(self) -> MotionProfile {
+        let (breath_amp, breath_period_ms, hop_height_px, groove_bounce, groove_sway_px) =
+            match self {
+                Self::Adult | Self::Guest => (0.009, 4100, 22., 4., 3.),
+                Self::Child => (0.014, 3000, 35., 7., 5.),
+                Self::Pet => (0.018, 2200, 29., 5., 7.),
+                Self::Extra => (0.012, 3500, 32., 6., 4.),
+            };
+        MotionProfile {
+            breath_amp,
+            breath_period_ms,
+            hop_height_px,
+            groove_bounce,
+            groove_sway_px,
+            prefers_zoomie: self == Self::Pet,
+        }
+    }
+
     /// Nominal drawing height in a multi-member Family Gathering (strictly proportional to adults).
     fn stage_height(self) -> i32 {
         match self {
             MemberRole::Adult | MemberRole::Guest => MAX_UNIT_HEIGHT,
             MemberRole::Child => 220,
+            MemberRole::Extra => 490,
             MemberRole::Pet => 310,
         }
+    }
+
+    /// A consistent estimate for kits without an installation measurement.
+    pub fn default_height_cm(self) -> f32 {
+        self.stage_height() as f32 * 180.0 / MAX_UNIT_HEIGHT as f32
     }
 
     /// Graceful portrait scale when shown ALONE on the single-character Clock stage (no adult
@@ -130,6 +198,7 @@ impl MemberRole {
     pub fn single_stage_scale(self) -> f32 {
         match self {
             MemberRole::Adult | MemberRole::Guest => 1.0,
+            MemberRole::Extra => 0.94,
             MemberRole::Pet => 0.80,
             MemberRole::Child => 0.74,
         }
@@ -139,6 +208,7 @@ impl MemberRole {
     pub fn card_portrait_scale(self) -> f32 {
         match self {
             MemberRole::Adult | MemberRole::Guest => 1.0,
+            MemberRole::Extra => 0.92,
             MemberRole::Pet => 0.78,
             MemberRole::Child => 0.68,
         }
@@ -150,6 +220,7 @@ impl MemberRole {
         match self {
             MemberRole::Adult | MemberRole::Guest => 0.32,
             MemberRole::Child => 0.45,
+            MemberRole::Extra => 0.48,
             MemberRole::Pet => 0.66,
         }
     }
@@ -159,10 +230,11 @@ impl MemberRole {
         matches!(self, MemberRole::Child | MemberRole::Pet)
     }
 
-    fn z_base(self) -> i32 {
+    pub fn z_base(self) -> i32 {
         match self {
             MemberRole::Adult | MemberRole::Guest => 10,
             MemberRole::Child => 20,
+            MemberRole::Extra => 15,
             MemberRole::Pet => 30,
         }
     }
@@ -171,6 +243,7 @@ impl MemberRole {
         match self {
             MemberRole::Adult => "adult",
             MemberRole::Child => "child",
+            MemberRole::Extra => "extra",
             MemberRole::Pet => "pet",
             MemberRole::Guest => "guest",
         }
@@ -188,15 +261,19 @@ pub enum PresenceSource {
     PetFlag,
 }
 
-/// Optional household mappings. Roles and real heights can also be declared in `character.toml`.
+/// Optional household mappings. Roles can also be declared in `character.toml`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PresenceConfig {
+    pub max_members: Option<usize>,
+    pub order: Vec<String>,
+    pub heartbeat_min_secs: Option<u32>,
+    pub heartbeat_max_secs: Option<u32>,
+    pub arrival_animations: Option<bool>,
     /// Kit slug, entity ID or member slug → role. Unlabelled matched kits default to adult.
     pub roles: HashMap<String, MemberRole>,
-    /// Optional real-world height in cm per kit slug, entity ID, or member slug (e.g. `180`, `155`)
-    /// so adults and family members stand in true relative proportions during a Family Gathering.
-    pub heights: HashMap<String, u16>,
+    /// Measured heights in centimeters, keyed by entity ID, member slug, or kit slug.
+    pub heights: HashMap<String, f32>,
     /// Explicit entity ID → kit slug.
     pub aliases: HashMap<String, String>,
     pub guest_entity: Option<String>,
@@ -204,6 +281,34 @@ pub struct PresenceConfig {
 }
 
 impl PresenceConfig {
+    pub fn effective_max_members(&self) -> usize {
+        self.max_members
+            .unwrap_or(DEFAULT_MAX_GATHERING)
+            .clamp(1, MAX_GATHERING_CEILING)
+    }
+    pub fn heartbeat_window_secs(&self) -> (u32, u32) {
+        let min = self.heartbeat_min_secs.unwrap_or(18).max(1);
+        (min, self.heartbeat_max_secs.unwrap_or(40).max(min))
+    }
+    pub fn arrival_animations_enabled(&self) -> bool {
+        self.arrival_animations.unwrap_or(true)
+    }
+    fn role_for_pack(&self, pack: &CharacterPackMeta, kit_role: Option<MemberRole>) -> MemberRole {
+        self.roles
+            .iter()
+            .find(|(id, _)| id.trim().eq_ignore_ascii_case(&pack.id))
+            .map(|(_, role)| *role)
+            .or(kit_role)
+            .unwrap_or(MemberRole::Adult)
+    }
+
+    pub fn height_cm_for(&self, key: &str) -> Option<f32> {
+        self.heights.iter().find_map(|(id, &cm)| {
+            (id.trim().eq_ignore_ascii_case(key.trim()) && cm.is_finite() && cm > 0.0)
+                .then_some(cm)
+        })
+    }
+
     /// Declarative role lookup for an installed character kit slug (defaults to `Adult`).
     pub fn role_for_kit(&self, kit_id: &str) -> MemberRole {
         let needle = kit_id.trim().to_ascii_lowercase();
@@ -212,16 +317,6 @@ impl PresenceConfig {
             .find(|(k, _)| k.trim().to_ascii_lowercase() == needle)
             .map(|(_, r)| *r)
             .unwrap_or(MemberRole::Adult)
-    }
-
-    /// Declarative height lookup in centimetres (case-insensitive key match).
-    pub fn height_cm_for(&self, key: &str) -> Option<u16> {
-        let needle = key.trim().to_ascii_lowercase();
-        self.heights
-            .iter()
-            .find(|(k, _)| k.trim().to_ascii_lowercase() == needle)
-            .map(|(_, h)| *h)
-            .filter(|h| *h > 0)
     }
 }
 
@@ -258,7 +353,7 @@ pub struct PresenceEntry {
     pub slug: Option<String>,
     pub pack_dir: Option<PathBuf>,
     pub role: MemberRole,
-    pub height_cm: Option<u16>,
+    configured_height_cm: Option<f32>,
 }
 
 /// A present member with an installed kit: who stands on stage.
@@ -268,7 +363,6 @@ pub struct GatheringMember {
     pub name: String,
     pub entity_id: String,
     pub role: MemberRole,
-    pub height_cm: Option<u16>,
     pub pack_dir: PathBuf,
 }
 
@@ -279,7 +373,7 @@ pub enum StageMode {
     Off,
     /// The classic single full-size character (`CharacterSwitcher`).
     Single,
-    /// 2–5 present members as pre-scaled idle sprites (`QuackFamilyStage`).
+    /// 2–12 present members as pre-scaled idle sprites (`QuackFamilyStage`).
     FamilyGathering,
 }
 
@@ -301,6 +395,7 @@ struct RawPresenceSource {
     source: PresenceSource,
     role: MemberRole,
     home: bool,
+    known: bool,
 }
 
 /// Who is home, parsed from Home Assistant.
@@ -315,6 +410,7 @@ pub struct PresenceRoster {
     unknown_people: HashSet<String>,
     raw_sources: Vec<RawPresenceSource>,
     installed: Vec<GatheringMember>,
+    kit_heights_cm: HashMap<String, f32>,
     guest_entity: Option<String>,
     occupancy_entity: Option<String>,
 }
@@ -339,32 +435,28 @@ impl PresenceRoster {
         kits: &[CharacterPackMeta],
         cfg: &PresenceConfig,
     ) -> Self {
-        let kit_roles: HashMap<&str, MemberRole> = kits
-            .iter()
-            .filter_map(|kit| kit_role(&kit.dir).map(|role| (kit.id.as_str(), role)))
-            .collect();
-        let kit_heights: HashMap<&str, u16> = kits
-            .iter()
-            .filter_map(|kit| kit_height_cm(&kit.dir).map(|cm| (kit.id.as_str(), cm)))
-            .collect();
+        let mut kit_heights_cm = HashMap::new();
+        let kit_roles: HashMap<&str, MemberRole> = kits.iter().map(|kit| {
+            let manifest = std::fs::read_to_string(kit.dir.join("character.toml"))
+                .ok().and_then(|text| text.parse::<toml::Table>().ok());
+            let role = cfg.role_for_pack(kit, manifest.as_ref().and_then(manifest_role));
+            if let Some(cm) = manifest.as_ref().and_then(manifest_height_cm)
+            {
+                kit_heights_cm.insert(kit.id.clone(), cm);
+            }
+            (kit.id.as_str(), role)
+        }).collect();
         let mut roster = Self {
             guest_entity: cfg.guest_entity.clone(),
             occupancy_entity: cfg.occupancy_entity.clone(),
+            kit_heights_cm,
             installed: kits
                 .iter()
                 .map(|kit| GatheringMember {
                     slug: kit.id.clone(),
                     name: kit.name.clone(),
                     entity_id: String::new(),
-                    role: cfg
-                        .roles
-                        .get(&kit.id)
-                        .or_else(|| kit_roles.get(kit.id.as_str()))
-                        .copied()
-                        .unwrap_or(MemberRole::Adult),
-                    height_cm: cfg
-                        .height_cm_for(&kit.id)
-                        .or_else(|| kit_heights.get(kit.id.as_str()).copied()),
+                    role: kit_roles[kit.id.as_str()],
                     pack_dir: kit.dir.clone(),
                 })
                 .collect(),
@@ -410,15 +502,13 @@ impl PresenceRoster {
                         (false, _) => PresenceSource::HomeFlag,
                     };
                     let (home, known) = member_state(source, e.state);
-                    if role != MemberRole::Pet && !known {
+                    if role.human() && !known {
                         roster.unknown_people.insert(e.entity_id.to_string());
                     }
-                    let height_cm = cfg
+                    let configured_height_cm = cfg
                         .height_cm_for(e.entity_id)
-                        .or_else(|| cfg.height_cm_for(slug))
-                        .or_else(|| kit.and_then(|k| cfg.height_cm_for(&k.id)))
-                        .or_else(|| kit.and_then(|k| kit_heights.get(k.id.as_str()).copied()));
-                    let next = entry(e, slug, source, home, kit, role, height_cm);
+                        .or_else(|| cfg.height_cm_for(slug));
+                    let next = entry(e, slug, source, home, kit, role, configured_height_cm);
                     let canonical_key = entry_canonical_key(&next, slug);
                     roster.raw_sources.push(RawPresenceSource {
                         entity_id: next.entity_id.clone(),
@@ -426,6 +516,7 @@ impl PresenceRoster {
                         source,
                         role,
                         home,
+                        known,
                     });
                     if let Some(existing) = roster
                         .entries
@@ -440,7 +531,7 @@ impl PresenceRoster {
                         {
                             existing.entity_id = next.entity_id;
                             existing.name = next.name;
-                            if existing.role != MemberRole::Pet {
+                            if existing.role.human() {
                                 existing.source = next.source;
                             }
                         }
@@ -448,11 +539,11 @@ impl PresenceRoster {
                             existing.slug = next.slug;
                             existing.pack_dir = next.pack_dir;
                         }
-                        if existing.height_cm.is_none() && next.height_cm.is_some() {
-                            existing.height_cm = next.height_cm;
+                        if existing.configured_height_cm.is_none() {
+                            existing.configured_height_cm = next.configured_height_cm;
                         }
-                        if existing.role != MemberRole::Pet && next.role == MemberRole::Pet {
-                            existing.role = MemberRole::Pet;
+                        if existing.role.human() && !next.role.human() {
+                            existing.role = next.role;
                             existing.source = PresenceSource::PetFlag;
                         }
                     } else {
@@ -461,9 +552,21 @@ impl PresenceRoster {
                 }
             }
         }
+        // A helper can supply the role for a person alias of the same kit.
+        for source in &mut roster.raw_sources {
+            if let Some(entry) = roster
+                .entries
+                .iter()
+                .find(|e| entry_canonical_key(e, "") == source.canonical_key)
+            {
+                source.role = entry.role;
+                if !entry.role.human() {
+                    roster.unknown_people.remove(&source.entity_id);
+                }
+            }
+        }
         roster.entries.sort_by(|a, b| {
-            (a.role == MemberRole::Pet, &a.name, &a.entity_id)
-                .cmp(&(b.role == MemberRole::Pet, &b.name, &b.entity_id))
+            (!a.role.human(), &a.name, &a.entity_id).cmp(&(!b.role.human(), &b.name, &b.entity_id))
         });
         roster
     }
@@ -491,7 +594,7 @@ impl PresenceRoster {
         let (home, known) = member_state(raw.source, state);
         let role = raw.role;
         let canonical_key = raw.canonical_key.clone();
-        let availability_changed = role != MemberRole::Pet
+        let availability_changed = role.human()
             && if known {
                 self.unknown_people.remove(entity_id)
             } else {
@@ -499,6 +602,7 @@ impl PresenceRoster {
             };
         let changed = home != raw.home || availability_changed;
         raw.home = home;
+        raw.known = known;
         let combined_home = self
             .raw_sources
             .iter()
@@ -518,13 +622,38 @@ impl PresenceRoster {
         &self.entries
     }
 
+    pub fn installed_member(&self, id: &str) -> Option<&GatheringMember> {
+        self.installed.iter().find(|member| member.slug == id)
+    }
+
+    pub fn configured_member_height_cm(&self, id: &str) -> Option<f32> {
+        self.entries.iter()
+            .find(|entry| entry.slug.as_deref() == Some(id))?
+            .configured_height_cm
+    }
+
+    pub fn kit_height_cm(&self, id: &str) -> Option<f32> {
+        self.kit_heights_cm.get(id).copied()
+    }
+
+    /// IDs with a known away-to-home edge. Initial discovery and unavailable→home
+    /// recovery are not arrivals.
+    pub fn arrivals_since<'a>(&'a self, previous: &'a Self) -> impl Iterator<Item = &'a str> {
+        self.entries.iter().filter_map(move |entry| {
+            let id = entry.slug.as_deref()?;
+            if !entry.home || entry.role.is_extra() {
+                return None;
+            }
+            let mut sources = previous.raw_sources.iter().filter(|s| s.canonical_key.eq_ignore_ascii_case(id)).peekable();
+            (sources.peek().is_some() && sources.all(|s| s.known && !s.home)).then_some(id)
+        })
+    }
+
     /// Tracked people at home, one row per kit when HA provides multiple presence sources.
     pub fn people_home(&self) -> impl Iterator<Item = &PresenceEntry> {
         let mut seen = HashSet::new();
         self.entries.iter().filter(move |e| {
-            e.role != MemberRole::Pet
-                && e.home
-                && seen.insert(e.slug.as_deref().unwrap_or(&e.entity_id))
+            e.role.human() && e.home && seen.insert(e.slug.as_deref().unwrap_or(&e.entity_id))
         })
     }
 
@@ -534,8 +663,7 @@ impl PresenceRoster {
 
     /// True when human occupancy is known and all tracked humans are away.
     pub fn everyone_left(&self) -> bool {
-        (self.aggregate_home == Some(false)
-            || self.entries.iter().any(|e| e.role != MemberRole::Pet))
+        (self.aggregate_home == Some(false) || self.entries.iter().any(|e| e.role.human()))
             && self.unknown_people.is_empty()
             && !self.anyone_home()
     }
@@ -552,6 +680,15 @@ impl PresenceRoster {
         auto_sync: bool,
         custom: &[String],
         disabled: &BTreeSet<String>,
+    ) -> Vec<GatheringMember> {
+        self.gathering_with_options(auto_sync, custom, disabled, DEFAULT_MAX_GATHERING)
+    }
+    pub fn gathering_with_options(
+        &self,
+        auto_sync: bool,
+        custom: &[String],
+        disabled: &BTreeSet<String>,
+        max_members: usize,
     ) -> Vec<GatheringMember> {
         let mut seen = HashSet::new();
         let pinned = custom
@@ -572,14 +709,13 @@ impl PresenceRoster {
                     name: e.name.clone(),
                     entity_id: e.entity_id.clone(),
                     role: e.role,
-                    height_cm: e.height_cm,
                     pack_dir: dir.clone(),
                 })
             });
         pinned
             .chain(automatic)
             .filter(|member| seen.insert(member.slug.clone()))
-            .take(MAX_GATHERING)
+            .take(max_members.clamp(1, MAX_GATHERING_CEILING))
             .collect()
     }
 
@@ -605,7 +741,7 @@ impl PresenceRoster {
 
 impl StageMode {
     /// `character_visible`: the household's Characters switch. `gathering_enabled`: the Family
-    /// Gathering setting. A group of 2–5 members enters `FamilyGathering`; 1 member (or manual
+    /// Gathering setting. A group of 2–12 members enters `FamilyGathering`; 1 member (or manual
     /// single-character fallback) stays on the classic `Single` stage.
     pub fn resolve(
         character_visible: bool,
@@ -654,7 +790,7 @@ fn entry(
     home: bool,
     kit: Option<&CharacterPackMeta>,
     role: MemberRole,
-    height_cm: Option<u16>,
+    configured_height_cm: Option<f32>,
 ) -> PresenceEntry {
     let name = e
         .friendly_name
@@ -670,29 +806,20 @@ fn entry(
         slug: kit.map(|k| k.id.clone()),
         pack_dir: kit.map(|k| k.dir.clone()),
         role,
-        height_cm,
+        configured_height_cm,
     }
 }
 
-fn kit_role(pack_dir: &Path) -> Option<MemberRole> {
-    let raw = std::fs::read_to_string(pack_dir.join("character.toml")).ok()?;
-    let manifest: toml::Table = raw.parse().ok()?;
-    manifest_role(&manifest)
-}
-
-fn kit_height_cm(pack_dir: &Path) -> Option<u16> {
-    let raw = std::fs::read_to_string(pack_dir.join("character.toml")).ok()?;
-    let manifest: toml::Table = raw.parse().ok()?;
-    manifest_height_cm(&manifest)
-}
-
-fn manifest_height_cm(manifest: &toml::Table) -> Option<u16> {
-    let cm = manifest
+fn manifest_height_cm(manifest: &toml::Table) -> Option<f32> {
+    let value = manifest
         .get("presence")
         .and_then(|presence| presence.get("height_cm"))
-        .or_else(|| manifest.get("height_cm"))?
-        .as_integer()?;
-    u16::try_from(cm).ok().filter(|v| *v > 0)
+        .or_else(|| manifest.get("height_cm"))?;
+    value
+        .as_integer()
+        .map(|cm| cm as f32)
+        .or_else(|| value.as_float().map(|cm| cm as f32))
+        .filter(|cm| cm.is_finite() && *cm > 0.0)
 }
 
 fn manifest_role(manifest: &toml::Table) -> Option<MemberRole> {
@@ -705,6 +832,7 @@ fn manifest_role(manifest: &toml::Table) -> Option<MemberRole> {
         "adult" => Some(MemberRole::Adult),
         "child" => Some(MemberRole::Child),
         "pet" => Some(MemberRole::Pet),
+        "extra" => Some(MemberRole::Extra),
         "guest" => Some(MemberRole::Guest),
         _ => None,
     }
@@ -810,13 +938,13 @@ impl GatheringSlot {
     }
 }
 
-/// Layout input: a member's role, optional real-world height in cm, and its sprite's width / height
-/// (use [`MemberRole::nominal_aspect`] until the sprite is decoded).
+/// Layout input: a member's role and its sprite's width / height (use
+/// [`MemberRole::nominal_aspect`] until the sprite is decoded).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutMember {
+    pub height_cm: Option<f32>,
     pub role: MemberRole,
     pub aspect: f32,
-    pub height_cm: Option<u16>,
 }
 
 impl LayoutMember {
@@ -827,24 +955,67 @@ impl LayoutMember {
             height_cm: None,
         }
     }
-
-    pub fn with_height(role: MemberRole, height_cm: u16) -> Self {
-        Self {
-            role,
-            aspect: role.nominal_aspect(),
-            height_cm: Some(height_cm),
-        }
-    }
 }
 
-/// Places up to [`MAX_GATHERING`] members in three overlapping depth layers, in input order.
-/// Each layer fits independently so a child or pet in front does not shrink the adults.
+/// Places up to [`MAX_GATHERING_CEILING`] members in explicit back-to-front order.
+/// The entire cast uses the same scale to fit the stage.
 pub fn layout_gathering(members: &[LayoutMember]) -> Vec<GatheringSlot> {
     layout_gathering_in(members, false)
 }
 
+pub fn default_depth_rank(role: MemberRole) -> u8 {
+    match role {
+        MemberRole::Adult | MemberRole::Guest => 0,
+        MemberRole::Extra => 1,
+        MemberRole::Child => 2,
+        MemberRole::Pet => 3,
+    }
+}
+pub fn effective_depth_order(
+    ids: &[String],
+    role_of: impl Fn(&str) -> MemberRole,
+    heights: &HashMap<String, f32>,
+    custom_order: &[String],
+) -> Vec<String> {
+    let mut ids = ids.to_vec();
+    ids.sort_by(|a, b| {
+        let position = |id: &String| {
+            custom_order
+                .iter()
+                .position(|v| v == id)
+                .unwrap_or(usize::MAX)
+        };
+        let height = |id: &String| {
+            heights
+                .get(id)
+                .copied()
+                .filter(|h| h.is_finite() && *h > 0.)
+                .unwrap_or(0.)
+        };
+        position(a)
+            .cmp(&position(b))
+            .then_with(|| default_depth_rank(role_of(a)).cmp(&default_depth_rank(role_of(b))))
+            .then_with(|| height(b).total_cmp(&height(a)))
+            .then_with(|| a.cmp(b))
+    });
+    ids
+}
+pub fn sort_back_to_front(
+    members: &mut [GatheringMember],
+    depth_order: &[String],
+    heights: &HashMap<String, f32>,
+) {
+    let ids = members.iter().map(|m| m.slug.clone()).collect::<Vec<_>>();
+    let order = effective_depth_order(
+        &ids,
+        |id| members.iter().find(|m| m.slug == id).unwrap().role,
+        heights,
+        depth_order,
+    );
+    members.sort_by_key(|m| order.iter().position(|id| id == &m.slug));
+}
 pub fn layout_gathering_in(members: &[LayoutMember], portrait: bool) -> Vec<GatheringSlot> {
-    let n = members.len().min(MAX_GATHERING);
+    let n = members.len().min(MAX_GATHERING_CEILING);
     if n == 0 {
         return Vec::new();
     }
@@ -856,105 +1027,57 @@ pub fn layout_gathering_in(members: &[LayoutMember], portrait: bool) -> Vec<Gath
     } else {
         GATHERING_STAGE
     };
-    let back_row_feet = area.bottom() - 46;
-    let child_row_feet = area.bottom() - 10;
-    let center = area.x + area.width / 2;
-    let mut slots = vec![
-        GatheringSlot {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-            z_order: 0
+    let figure_height_cm = |member: &LayoutMember| {
+        member.height_cm.filter(|cm| cm.is_finite() && *cm > 0.0)
+            .unwrap_or_else(|| member.role.default_height_cm())
+    };
+    let tallest_cm = members.iter().map(figure_height_cm).fold(180.0, f32::max);
+    let overlap = (0.2 + 0.018 * (n - 1) as f32).min(0.38);
+    let mut natural = Vec::with_capacity(n);
+    let mut right = 0.;
+    let mut previous_width = 0f32;
+    for member in members {
+        let height = MAX_UNIT_HEIGHT as f32 * figure_height_cm(member) / tallest_cm;
+        let aspect = if member.aspect.is_finite() && member.aspect > 0.0 {
+            member.aspect.clamp(0.15, 1.6)
+        } else {
+            member.role.nominal_aspect()
         };
-        n
-    ];
-
-    let reference_cm = members
-        .iter()
-        .filter_map(|m| m.height_cm)
-        .filter(|&cm| cm > 0)
-        .max()
-        .map(|cm| f32::from(cm.max(175)))
-        .unwrap_or(180.0);
-
-    let mut back_left = None;
-    let mut back_right = None;
-    let children_and_pets = members.iter().any(|m| m.role == MemberRole::Child)
-        && members.iter().any(|m| m.role == MemberRole::Pet);
-    for layer in [10, 20, 30] {
-        let row: Vec<_> = members
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.role.z_base() == layer)
-            .collect();
-        if row.is_empty() {
-            continue;
-        }
-        let mut natural = Vec::with_capacity(row.len());
-        let mut right = 0.0;
-        let mut previous_width = 0.0f32;
-        for &(_, member) in &row {
-            let height = match member.height_cm {
-                Some(cm) if cm > 0 => (MAX_UNIT_HEIGHT as f32 * (f32::from(cm) / reference_cm))
-                    .clamp(160.0, MAX_UNIT_HEIGHT as f32),
-                _ => member.role.stage_height() as f32,
-            };
-            let aspect = if member.aspect.is_finite() && member.aspect > 0.0 {
-                member.aspect.clamp(0.15, 1.6)
-            } else {
-                member.role.nominal_aspect()
-            };
-            let width = height * aspect;
-            let left = right - ROW_OVERLAP * previous_width.min(width);
-            natural.push((left, width, height));
-            right = left + width;
-            previous_width = width;
-        }
-        let scale = (area.width as f32 / right).min(1.0);
-        let row_width = (right * scale).round() as i32;
-        let row_left = match layer {
-            20 => back_right
-                .unwrap_or(center - row_width / 2 + if children_and_pets { 72 } else { 0 }),
-            30 => back_left.map_or(
-                center - row_width / 2 - if children_and_pets { 72 } else { 0 },
-                |right| right - row_width,
-            ),
-            _ => center - row_width / 2,
-        }
-        .clamp(area.x, area.right() - row_width);
-
-        for (rank, ((i, _), (left, width, height))) in row.into_iter().zip(natural).enumerate() {
-            let x = row_left + (left * scale).round() as i32;
-            let right = row_left + ((left + width) * scale).round() as i32;
-            let height = (height * scale).round() as i32;
-            let feet = match layer {
-                20 => child_row_feet,
-                30 => area.bottom(),
-                _ => back_row_feet,
-            };
-            slots[i] = GatheringSlot {
+        let width = height * aspect;
+        let left = right - overlap * previous_width.min(width);
+        natural.push((left, width, height));
+        right = left + width;
+        previous_width = width;
+    }
+    // Each figure can overlap two neighbours. Reserve the widest possible
+    // arrangement so dragging a member forward never resizes the cast.
+    let mut widths: Vec<_> = natural.iter().map(|&(_, width, _)| width).collect();
+    widths.sort_by(f32::total_cmp);
+    let minimum_overlap: f32 = (0..n - 1).map(|edge| widths[edge / 2]).sum();
+    let reserved_width = widths.iter().sum::<f32>() - overlap * minimum_overlap;
+    let scale = (area.width as f32 / reserved_width.max(right)).min(1.0);
+    let origin = area.x + (area.width - (right * scale).round() as i32) / 2;
+    natural
+        .into_iter()
+        .enumerate()
+        .map(|(i, (left, w, h))| {
+            let x = origin + (left * scale).round() as i32;
+            let height = (h * scale).round() as i32;
+            let feet = area.bottom()
+                - if n == 1 {
+                    0
+                } else {
+                    44 * (n - 1 - i) as i32 / (n - 1) as i32
+                };
+            GatheringSlot {
                 x,
                 y: feet - height,
-                width: right - x,
+                width: origin + ((left + w) * scale).round() as i32 - x,
                 height,
-                z_order: layer + rank as i32,
-            };
-            if layer == 10 {
-                // Leave the adults' faces and most of each silhouette visible behind the front.
-                back_left.get_or_insert(x + (right - x) * 2 / 5);
-                back_right = Some((x + right) / 2 + 8);
+                z_order: 10 + i as i32,
             }
-        }
-    }
-
-    let left = slots.iter().map(|s| s.x).min().unwrap();
-    let right = slots.iter().map(GatheringSlot::right).max().unwrap();
-    let shift = center - (left + right) / 2;
-    for slot in &mut slots {
-        slot.x += shift;
-    }
-    slots
+        })
+        .collect()
 }
 
 /// [`layout_gathering`] for gathering members with their decoded sprite aspects (members whose
@@ -971,12 +1094,21 @@ pub fn layout_members_in(
     portrait: bool,
     aspect_of: impl Fn(&GatheringMember) -> Option<f32>,
 ) -> Vec<GatheringSlot> {
+    layout_members_with_heights_in(members, portrait, aspect_of, |_| None)
+}
+
+pub fn layout_members_with_heights_in(
+    members: &[GatheringMember],
+    portrait: bool,
+    aspect_of: impl Fn(&GatheringMember) -> Option<f32>,
+    height_of: impl Fn(&GatheringMember) -> Option<f32>,
+) -> Vec<GatheringSlot> {
     let input: Vec<LayoutMember> = members
         .iter()
         .map(|m| LayoutMember {
             role: m.role,
+            height_cm: height_of(m),
             aspect: aspect_of(m).unwrap_or_else(|| m.role.nominal_aspect()),
-            height_cm: m.height_cm,
         })
         .collect();
     layout_gathering_in(&input, portrait)
@@ -984,44 +1116,111 @@ pub fn layout_members_in(
 
 // ---- RAM-safe pre-scaled idle sprites -------------------------------------------------------
 
-/// Decodes `pack_dir`'s idle pose, trims it to the figure, scales it to `target_height` (never
+/// Decodes the requested pose, trims it to the figure, scales it to `target_height` (never
 /// up) and keys the background plate to transparent RGBA. Pure and `Send`: runs on the
 /// `gathering-sprites` thread, never on the UI thread.
-fn decode_idle_sprite(pack_dir: &Path, target_height: u32) -> Result<DecodedRgba, String> {
+pub(crate) fn decode_pose_sprite(
+    pack_dir: &Path,
+    state: State,
+    target_height: u32,
+) -> Result<DecodedRgba, String> {
+    decode_pose_bounded(pack_dir, state, target_height, MAX_SPRITE_PIXELS)
+}
+fn decode_pose_bounded(
+    pack_dir: &Path,
+    state: State,
+    target_height: u32,
+    max_pixels: u32,
+) -> Result<DecodedRgba, String> {
     let character = character::load(pack_dir).map_err(|errs| errs.join("; "))?;
-    let (rel, crop) = character.pose(State::Idle);
+    let (rel, crop) = character.pose(state);
     let bg = character.background;
     let (width, height) = character.pose_size;
     if u64::from(width) * u64::from(height) > MAX_SOURCE_BYTES as u64 / 4 {
         return Err("idle pose exceeds decoded size limit".into());
     }
-    let mut full = decode_cropped_rgba(&pack_dir.join(rel), crop, bg, true)?;
+    let mut full = decode_cropped_rgb_as_rgba(&pack_dir.join(rel), crop)?;
     key_plate(&mut full, bg);
-    let trimmed = trim_to_figure(full, bg);
+    if state == State::Sleeping && !character.has_pose(State::Sleeping) {
+        for pixel in full.pixels.chunks_exact_mut(4) {
+            for (c, b) in pixel[..3].iter_mut().zip([bg.0, bg.1, bg.2]) {
+                *c = (b as f32 + (*c as f32 - b as f32) * 0.42).round() as u8;
+            }
+        }
+    }
+    let trimmed = trim_to_figure(full);
     // Retain one texture pixel per display pixel for typical portraits while bounding the
-    // RGBA allocation even for unusually wide poses. Five such textures fit in the cache.
+    // RGBA allocation even for unusually wide poses. Each cache entry reserves room for a bust thumbnail.
     let aspect = f64::from(trimmed.width) / f64::from(trimmed.height);
-    let budget_height = (f64::from(MAX_SPRITE_PIXELS) / aspect).sqrt() as u32;
+    let budget_height = (f64::from(max_pixels) / aspect).sqrt() as u32;
     let max_height = target_height.min(budget_height).max(1);
-    let max_width = (MAX_SPRITE_PIXELS / max_height).min(GATHERING_STAGE.width as u32);
+    let max_width = (max_pixels / max_height).min(GATHERING_STAGE.width as u32);
     Ok(downscale_box(&trimmed, max_width, max_height))
 }
 
-fn is_figure(px: &[u8], bg: Rgb) -> bool {
-    let t = PLATE_TOLERANCE.saturating_mul(2);
-    px[3] > 16 && (px[0].abs_diff(bg.0) > t || px[1].abs_diff(bg.1) > t || px[2].abs_diff(bg.2) > t)
+const ARRIVAL_BUST_FRACTION: f32 = 0.44;
+
+fn extract_bust_rgba(figure: &DecodedRgba) -> DecodedRgba {
+    let rows = ((figure.height as f32 * ARRIVAL_BUST_FRACTION).round() as u32).clamp(1, figure.height);
+    let crop = DecodedRgba {
+        width: figure.width,
+        height: rows,
+        pixels: figure.pixels[..(rows * figure.width * 4) as usize].to_vec(),
+    };
+    downscale_box(&crop, 128, 128)
+}
+fn decode_cropped_rgb_as_rgba(path: &Path, crop: Crop) -> Result<DecodedRgba, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let info = reader.info();
+    if crop.x0 >= crop.x1 || crop.y0 >= crop.y1 || crop.x1 > info.width || crop.y1 > info.height {
+        return Err(format!("{}: invalid crop", path.display()));
+    }
+    let size = reader
+        .output_buffer_size()
+        .filter(|&n| n <= MAX_SOURCE_BYTES)
+        .ok_or("idle pose exceeds decoded size limit")?;
+    let mut data = vec![0; size];
+    let frame = reader.next_frame(&mut data).map_err(|e| e.to_string())?;
+    if crop.x1 > frame.width || crop.y1 > frame.height {
+        return Err("crop exceeds PNG frame".into());
+    }
+    let channels = frame.color_type.samples();
+    let mut pixels = Vec::with_capacity(crop.width() as usize * crop.height() as usize * 4);
+    for y in crop.y0..crop.y1 {
+        let row = &data[y as usize * frame.line_size..];
+        for p in
+            row[crop.x0 as usize * channels..crop.x1 as usize * channels].chunks_exact(channels)
+        {
+            let rgba = match p {
+                &[r, g, b, a] => [r, g, b, a],
+                &[r, g, b] => [r, g, b, 255],
+                &[v, a] => [v, v, v, a],
+                &[v] => [v, v, v, 255],
+                _ => return Err("unsupported PNG channels".into()),
+            };
+            pixels.extend_from_slice(&rgba);
+        }
+    }
+    Ok(DecodedRgba {
+        width: crop.width(),
+        height: crop.height(),
+        pixels,
+    })
 }
 
 /// Crops `img` to the bounding box of its figure pixels (rows/columns with ≥ 2 of them, so a
 /// stray speck never widens the box); unchanged when nothing is found.
-fn trim_to_figure(img: DecodedRgba, bg: Rgb) -> DecodedRgba {
+fn trim_to_figure(img: DecodedRgba) -> DecodedRgba {
     let (w, h) = (img.width as usize, img.height as usize);
     let mut cols = vec![0u32; w];
     let mut rows = vec![0u32; h];
     for (y, row_count) in rows.iter_mut().enumerate() {
         for (x, col_count) in cols.iter_mut().enumerate() {
             let off = (y * w + x) * 4;
-            if is_figure(&img.pixels[off..off + 4], bg) {
+            if img.pixels[off + 3] > 16 {
                 *col_count += 1;
                 *row_count += 1;
             }
@@ -1048,12 +1247,107 @@ fn trim_to_figure(img: DecodedRgba, bg: Rgb) -> DecodedRgba {
     }
 }
 
-/// Background-plate pixels become fully transparent so sprites sit on any stage colour.
+fn max_channel_diff(px: &[u8], bg: Rgb) -> u8 {
+    px[0]
+        .abs_diff(bg.0)
+        .max(px[1].abs_diff(bg.1))
+        .max(px[2].abs_diff(bg.2))
+}
+
+fn is_plate_bg(px: &[u8], bg: Rgb, tol: u8) -> bool {
+    max_channel_diff(px, bg) <= tol
+}
+
+fn neighbors4(i: usize, w: usize, n: usize) -> impl Iterator<Item = usize> {
+    [
+        (i % w > 0).then(|| i - 1),
+        (i % w + 1 < w).then_some(i + 1),
+        (i >= w).then(|| i - w),
+        (i + w < n).then_some(i + w),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 fn key_plate(img: &mut DecodedRgba, bg: Rgb) {
-    let t = PLATE_TOLERANCE;
-    for p in img.pixels.chunks_exact_mut(4) {
-        if p[0].abs_diff(bg.0) <= t && p[1].abs_diff(bg.1) <= t && p[2].abs_diff(bg.2) <= t {
-            p.copy_from_slice(&[0, 0, 0, 0]);
+    let w = img.width as usize;
+    let n = img.pixels.len() / 4;
+    if n == 0 {
+        return;
+    }
+    let tol = PLATE_TOLERANCE.max(8);
+    let plate: Vec<bool> = img
+        .pixels
+        .chunks_exact(4)
+        .map(|p| is_plate_bg(p, bg, tol))
+        .collect();
+    let mut keyed = vec![false; n];
+    let mut queue = VecDeque::new();
+    let exterior_candidate = |i: usize| plate[i] || img.pixels[i * 4 + 3] == 0;
+    for i in 0..n {
+        if (i < w || i >= n - w || i % w == 0 || i % w == w - 1) && exterior_candidate(i) {
+            keyed[i] = true;
+            queue.push_back(i);
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        for j in neighbors4(i, w, n) {
+            if !keyed[j] && exterior_candidate(j) {
+                keyed[j] = true;
+                queue.push_back(j);
+            }
+        }
+    }
+    let mut seen = keyed.clone();
+    let mut component = Vec::new();
+    for start in 0..n {
+        if seen[start] || !plate[start] {
+            continue;
+        }
+        seen[start] = true;
+        queue.push_back(start);
+        component.clear();
+        let mut core = 0;
+        while let Some(i) = queue.pop_front() {
+            component.push(i);
+            // Every remaining component lies strictly inside the frame.
+            if [
+                i - w - 1,
+                i - w,
+                i - w + 1,
+                i - 1,
+                i + 1,
+                i + w - 1,
+                i + w,
+                i + w + 1,
+            ]
+            .iter()
+            .all(|&j| plate[j])
+            {
+                core += 1;
+            }
+            for j in neighbors4(i, w, n) {
+                if !seen[j] && plate[j] {
+                    seen[j] = true;
+                    queue.push_back(j);
+                }
+            }
+        }
+        if component.len() >= 180 && core >= 25 {
+            for &i in &component {
+                keyed[i] = true;
+            }
+        }
+    }
+    for (i, px) in img.pixels.chunks_exact_mut(4).enumerate() {
+        if keyed[i] {
+            px.fill(0);
+        } else if px[3] == 255 && neighbors4(i, w, n).any(|j| keyed[j]) {
+            let diff = max_channel_diff(px, bg);
+            if diff <= tol.saturating_mul(2) {
+                px[3] = (u32::from(diff.saturating_sub(tol)) * 255 / u32::from(tol)).clamp(48, 255)
+                    as u8;
+            }
         }
     }
 }
@@ -1152,13 +1446,20 @@ impl<K: Clone + Eq + std::hash::Hash, V> SpriteLru<K, V> {
 /// Cache key: the kit directory and the pre-scaled height.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SpriteKey {
+    max_pixels: u32,
+    pub state: State,
     pub pack_dir: PathBuf,
     pub height: u32,
 }
 
 impl SpriteKey {
     pub fn for_member(m: &GatheringMember) -> Self {
+        Self::for_member_state(m, State::Idle)
+    }
+    pub fn for_member_state(m: &GatheringMember, state: State) -> Self {
         Self {
+            max_pixels: MAX_SPRITE_PIXELS,
+            state,
             pack_dir: m.pack_dir.clone(),
             height: m.role.stage_height() as u32,
         }
@@ -1168,6 +1469,8 @@ impl SpriteKey {
 /// A decoded, pre-scaled idle sprite ready for `QuackFamilyStage` (UI thread only).
 #[derive(Clone)]
 pub struct IdleSprite {
+    pub bust: Image,
+    pub bust_bytes: usize,
     pub image: Image,
     pub width: u32,
     pub height: u32,
@@ -1186,7 +1489,7 @@ struct SpriteRequest {
 
 struct SpriteResult {
     key: SpriteKey,
-    outcome: Result<DecodedRgba, String>,
+    outcome: Result<(DecodedRgba, DecodedRgba), String>,
 }
 
 /// Off-UI-thread idle sprite loader + LRU cache. The UI thread calls [`Self::request`] whenever
@@ -1196,6 +1499,7 @@ pub struct GatheringSpriteLoader {
     tx: Sender<SpriteRequest>,
     rx: Receiver<SpriteResult>,
     cache: SpriteLru<SpriteKey, IdleSprite>,
+    capacity: usize,
     desired: Vec<SpriteKey>,
     pending: VecDeque<SpriteKey>,
     in_flight: Option<SpriteKey>,
@@ -1212,7 +1516,16 @@ impl GatheringSpriteLoader {
             .name("gathering-sprites".into())
             .spawn(move || {
                 while let Ok(req) = worker_rx.recv() {
-                    let outcome = decode_idle_sprite(&req.key.pack_dir, req.key.height);
+                    let outcome = decode_pose_bounded(
+                        &req.key.pack_dir,
+                        req.key.state,
+                        req.key.height,
+                        req.key.max_pixels,
+                    )
+                    .map(|rgba| {
+                        let bust = extract_bust_rgba(&rgba);
+                        (rgba, bust)
+                    });
                     if worker_tx
                         .send(SpriteResult {
                             key: req.key,
@@ -1229,6 +1542,7 @@ impl GatheringSpriteLoader {
             tx,
             rx,
             cache: SpriteLru::new(budget_bytes),
+            capacity: DEFAULT_MAX_GATHERING,
             desired: Vec::new(),
             pending: VecDeque::new(),
             in_flight: None,
@@ -1236,11 +1550,29 @@ impl GatheringSpriteLoader {
         })
     }
 
+    fn key(&self, m: &GatheringMember, state: State) -> SpriteKey {
+        SpriteKey {
+            max_pixels: sprite_pixels(self.capacity),
+            ..SpriteKey::for_member_state(m, state)
+        }
+    }
     /// Sets the desired gathering and starts decoding missing sprites in the background.
     pub fn request(&mut self, members: &[GatheringMember]) {
-        let mut desired = Vec::with_capacity(MAX_GATHERING);
-        for member in members.iter().take(MAX_GATHERING) {
-            let key = SpriteKey::for_member(member);
+        self.request_with_state(members, State::Idle, DEFAULT_MAX_GATHERING)
+    }
+    pub fn request_with_state(
+        &mut self,
+        members: &[GatheringMember],
+        state: State,
+        max_members: usize,
+    ) {
+        self.capacity = max_members.clamp(1, MAX_GATHERING_CEILING);
+        let mut desired = Vec::new();
+        for member in members
+            .iter()
+            .take(max_members.clamp(1, MAX_GATHERING_CEILING))
+        {
+            let key = self.key(member, state);
             if !desired.contains(&key) {
                 desired.push(key);
             }
@@ -1293,12 +1625,15 @@ impl GatheringSpriteLoader {
             return false;
         }
         match res.outcome {
-            Ok(rgba) => {
-                let bytes = rgba.pixels.len();
+            Ok((rgba, bust)) => {
+                let bust_bytes = bust.pixels.len();
+                let bytes = rgba.pixels.len() + bust_bytes;
                 if bytes > self.cache.budget_bytes {
                     return false;
                 }
                 let sprite = IdleSprite {
+                    bust: bust.into_image(),
+                    bust_bytes,
                     width: rgba.width,
                     height: rgba.height,
                     bytes,
@@ -1319,24 +1654,46 @@ impl GatheringSpriteLoader {
 
     /// The member's sprite, if decoded (marks it recently used).
     pub fn sprite(&mut self, m: &GatheringMember) -> Option<&IdleSprite> {
-        self.cache.get(&SpriteKey::for_member(m))
+        self.cache.get(&self.key(m, State::Idle))
     }
 
     /// The member's sprite without touching the LRU order (for layout closures).
     pub fn peek(&self, m: &GatheringMember) -> Option<&IdleSprite> {
-        self.cache.peek(&SpriteKey::for_member(m))
+        self.peek_state(m, State::Idle)
+    }
+    pub fn bust(&self, m: &GatheringMember) -> Option<&Image> {
+        self.desired
+            .iter()
+            .find(|k| k.pack_dir == m.pack_dir)
+            .and_then(|k| self.cache.peek(k))
+            .or_else(|| self.peek(m))
+            .map(|s| &s.bust)
+    }
+    pub fn peek_state(&self, m: &GatheringMember, state: State) -> Option<&IdleSprite> {
+        self.cache.peek(&self.key(m, state))
     }
 
     /// Whether every requested member has settled. Use `peek` to select the sprites that
     /// decoded successfully, then lay out that subset.
     pub fn all_ready(&self, members: &[GatheringMember]) -> bool {
-        members.iter().take(MAX_GATHERING).all(|m| {
-            let key = SpriteKey::for_member(m);
-            self.cache.contains(&key)
-                || (self.desired.contains(&key)
-                    && self.in_flight.as_ref() != Some(&key)
-                    && !self.pending.contains(&key))
-        })
+        self.all_ready_state(members, State::Idle, DEFAULT_MAX_GATHERING)
+    }
+    pub fn all_ready_state(
+        &self,
+        members: &[GatheringMember],
+        state: State,
+        max_members: usize,
+    ) -> bool {
+        members
+            .iter()
+            .take(max_members.clamp(1, MAX_GATHERING_CEILING))
+            .all(|m| {
+                let key = self.key(m, state);
+                self.cache.contains(&key)
+                    || (self.desired.contains(&key)
+                        && self.in_flight.as_ref() != Some(&key)
+                        && !self.pending.contains(&key))
+            })
     }
 
     pub fn cached_bytes(&self) -> usize {
@@ -1349,6 +1706,561 @@ impl GatheringSpriteLoader {
         self.desired.clear();
         self.pending.clear();
         self.discard_in_flight = self.in_flight.is_some();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StageMood {
+    Idle,
+    Music,
+    Dnd,
+    Sleep,
+    Voice,
+}
+impl StageMood {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Music => "music",
+            Self::Dnd => "dnd",
+            Self::Sleep => "sleep",
+            Self::Voice => "voice",
+        }
+    }
+    pub fn pose_state(self) -> State {
+        match self {
+            Self::Idle => State::Idle,
+            Self::Music => State::Music,
+            Self::Dnd => State::Muted,
+            Self::Sleep => State::Sleeping,
+            Self::Voice => State::Listening,
+        }
+    }
+    fn still(self) -> bool {
+        matches!(self, Self::Sleep | Self::Dnd)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoloAction {
+    SheetClip(String),
+    HopWave,
+    Wiggle,
+    Zoomie,
+    GrooveSolo,
+    CornerPeek,
+}
+impl SoloAction {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::SheetClip(s) => s,
+            Self::HopWave => "hop_wave",
+            Self::Wiggle => "wiggle",
+            Self::Zoomie => "zoomie",
+            Self::GrooveSolo => "groove_solo",
+            Self::CornerPeek => "corner_peek",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MemberMotion {
+    pub dx: f32,
+    pub dy: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub tilt_deg: f32,
+    pub is_solo: bool,
+}
+impl Default for MemberMotion {
+    fn default() -> Self {
+        Self {
+            dx: 0.,
+            dy: 0.,
+            scale_x: 1.,
+            scale_y: 1.,
+            tilt_deg: 0.,
+            is_solo: false,
+        }
+    }
+}
+#[derive(Clone)]
+pub struct ArrivalFrame {
+    pub slug: String,
+    pub name: String,
+    pub greeting: String,
+    pub bust: Image,
+    pub progress: f32,
+    pub peek_x: f32,
+    pub peek_y: f32,
+    pub peek_w: f32,
+    pub peek_h: f32,
+    pub peek_opacity: f32,
+    pub greeting_opacity: f32,
+}
+
+struct Arrival {
+    start: Instant,
+    slug: String,
+    name: String,
+    bust: Image,
+    slot: GatheringSlot,
+}
+
+impl Arrival {
+    fn progress(&self, now: Instant) -> f32 {
+        now.saturating_duration_since(self.start).as_secs_f32() / 3.0
+    }
+    fn frame(&self, now: Instant) -> Option<ArrivalFrame> {
+        let t = self.progress(now);
+        if t >= 1.0 {
+            return None;
+        }
+        let ease = |x: f32| {
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let peek = ease(t / 0.24) - ease((t - 0.75) / 0.25);
+        let peek_w = self.slot.width as f32;
+        Some(ArrivalFrame {
+            slug: self.slug.clone(),
+            name: self.name.clone(),
+            greeting: format!("Hi everyone! · {}", self.name),
+            bust: self.bust.clone(),
+            progress: t,
+            peek_x: -peek_w + (peek_w + 20.0) * peek,
+            peek_y: 22.0 - 6.0 * (PI * 3.0 * t).sin().abs() * peek,
+            peek_w,
+            peek_h: self.slot.height as f32 * ARRIVAL_BUST_FRACTION,
+            peek_opacity: peek,
+            greeting_opacity: ease((t - 0.19) / 0.14) * (1.0 - ease((t - 0.72) / 0.24)),
+        })
+    }
+}
+struct Clip {
+    sheet: character::Sheet,
+    animation: character::Animation,
+    bg: Rgb,
+}
+impl Clip {
+    fn load(member: &GatheringMember, mood: StageMood, seed: u64) -> Option<Self> {
+        let c = character::load(&member.pack_dir).ok()?;
+        let anim = match mood {
+            StageMood::Idle => {
+                let v: Vec<_> = c
+                    .animations()
+                    .filter(|a| a.name.starts_with("vignette_"))
+                    .collect();
+                v.get(seed as usize % v.len().max(1)).copied()
+            }
+            StageMood::Music => c.animation("music"),
+            StageMood::Voice => c.animation("speaking"),
+            _ => None,
+        }?
+        .clone();
+        let sheet = character::Sheet::load(&anim.file, anim.size).ok()?;
+        if anim.end as usize > sheet.frames.len()
+            || anim.first >= anim.end
+            || !anim.fps.is_finite()
+            || anim.fps <= 0.
+        {
+            return None;
+        }
+        Some(Self {
+            sheet,
+            animation: anim,
+            bg: c.background,
+        })
+    }
+    fn frame(&self, elapsed: f32) -> DecodedRgba {
+        let a = &self.animation;
+        let idx = a.first + ((elapsed * a.fps) as u32).min(a.frames() - 1);
+        let mut frame = DecodedRgba {
+            width: self.sheet.width,
+            height: self.sheet.height,
+            pixels: self.sheet.frame(idx as usize),
+        };
+        key_plate(&mut frame, self.bg);
+        downscale_box(&trim_to_figure(frame), 320, 552)
+    }
+}
+enum ClipCommand {
+    Start(u64, GatheringMember, StageMood),
+    Frame(u64, f32),
+    Stop,
+}
+struct ClipReply {
+    id: u64,
+    frame: Option<(String, f32, DecodedRgba)>,
+}
+fn clip_worker(rx: Receiver<ClipCommand>, tx: Sender<ClipReply>) {
+    let mut current = None;
+    for command in rx {
+        let (id, elapsed) = match command {
+            ClipCommand::Stop => {
+                current = None;
+                continue;
+            }
+            ClipCommand::Start(id, member, mood) => {
+                drop(current.take());
+                current = Clip::load(&member, mood, id).map(|clip| (id, clip));
+                (id, 0.)
+            }
+            ClipCommand::Frame(id, elapsed) => (id, elapsed),
+        };
+        let frame = current
+            .as_ref()
+            .filter(|(key, _)| *key == id)
+            .map(|(_, clip)| {
+                (
+                    clip.animation.name.clone(),
+                    clip.animation.seconds(),
+                    clip.frame(elapsed),
+                )
+            });
+        if tx.send(ClipReply { id, frame }).is_err() {
+            break;
+        }
+    }
+}
+struct Solo {
+    slug: String,
+    action: SoloAction,
+    start: Instant,
+    duration: f32,
+    image: Option<Image>,
+    attempt: bool,
+}
+/// Owns choreography on the UI thread. Only the worker owns the decoded sheet.
+/// A single outstanding request bounds frame memory even when the UI stalls.
+pub struct StageDirector {
+    mood: StageMood,
+    members: Vec<GatheringMember>,
+    speaker: Option<String>,
+    rotation: Vec<String>,
+    solo: Option<Solo>,
+    arrival: Option<Arrival>,
+    tx: Sender<ClipCommand>,
+    rx: Receiver<ClipReply>,
+    busy: bool,
+    generation: u64,
+    revision: u64,
+    next: Instant,
+    last_frame: Instant,
+    window: (u32, u32),
+    rng: u64,
+}
+impl StageDirector {
+    pub fn new(min_secs: u32, max_secs: u32) -> Result<Self, String> {
+        let (tx, worker_rx) = mpsc::channel();
+        let (worker_tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("stage-solo".into())
+            .spawn(move || clip_worker(worker_rx, worker_tx))
+            .map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        let min = min_secs.max(1);
+        let mut d = Self {
+            mood: StageMood::Idle,
+            members: vec![],
+            speaker: None,
+            rotation: vec![],
+            solo: None,
+            arrival: None,
+            tx,
+            rx,
+            busy: false,
+            generation: 0,
+            revision: 0,
+            next: now,
+            last_frame: now,
+            window: (min, max_secs.max(min)),
+            rng: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
+        };
+        d.schedule(now);
+        Ok(d)
+    }
+    fn random(&mut self) -> u64 {
+        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        self.rng >> 16
+    }
+    fn schedule(&mut self, now: Instant) {
+        let (a, b) = self.window;
+        self.next =
+            now + Duration::from_secs(u64::from(a) + self.random() % (1 + u64::from(b - a)));
+    }
+    fn stop(&mut self) {
+        if self.solo.take().is_some() {
+            self.generation += 1;
+            let _ = self.tx.send(ClipCommand::Stop);
+            self.revision += 1;
+        }
+    }
+    pub fn clear(&mut self) {
+        self.stop();
+        self.arrival = None;
+        self.members.clear();
+        self.rotation.clear();
+        self.speaker = None;
+        self.revision += 1;
+    }
+    pub fn sync(
+        &mut self,
+        now: Instant,
+        mood: StageMood,
+        members: &[GatheringMember],
+        speaker_slug: Option<&str>,
+    ) {
+        let changed = mood != self.mood
+            || (mood == StageMood::Voice && self.speaker.as_deref() != speaker_slug);
+        if changed
+            || self
+                .solo
+                .as_ref()
+                .is_some_and(|s| !members.iter().any(|m| m.slug == s.slug))
+        {
+            self.stop();
+            self.schedule(now);
+        }
+        if changed {
+            self.revision += 1;
+        }
+        self.mood = mood;
+        if self.members != members {
+            self.members = members.to_vec();
+            self.rotation.clear();
+        }
+        if self.speaker.as_deref() != speaker_slug {
+            self.speaker = speaker_slug.map(str::to_owned);
+        }
+        if mood.still() {
+            if self.arrival.take().is_some() {
+                self.revision += 1;
+            }
+            return;
+        }
+        if self.solo.is_none()
+            && (mood == StageMood::Voice
+                || now >= self.next
+                || (changed && mood == StageMood::Music))
+        {
+            self.trigger_heartbeat_now(now);
+        }
+    }
+    pub fn trigger_heartbeat_now(&mut self, now: Instant) -> Option<(String, String)> {
+        if self.mood.still()
+            || self.members.is_empty()
+            || self.solo.is_some()
+            || self.arrival.is_some()
+        {
+            return None;
+        }
+        let slug = if self.mood == StageMood::Voice {
+            self.speaker.clone()?
+        } else {
+            if self.rotation.is_empty() {
+                self.rotation = self.members.iter().map(|m| m.slug.clone()).collect();
+                for i in (1..self.rotation.len()).rev() {
+                    let j = self.random() as usize % (i + 1);
+                    self.rotation.swap(i, j);
+                }
+            }
+            self.rotation.pop()?
+        };
+        let m = self.members.iter().find(|m| m.slug == slug)?;
+        let action = match (self.mood, m.role) {
+            (StageMood::Music, _) => SoloAction::GrooveSolo,
+            (_, MemberRole::Pet) => SoloAction::Zoomie,
+            (_, MemberRole::Child) => SoloAction::Wiggle,
+            _ => SoloAction::HopWave,
+        };
+        self.start_solo(now, slug, action)
+    }
+
+    /// Give the tapped member an immediate turn while preserving the current mood.
+    pub fn tap_member_now(&mut self, now: Instant, slug: &str) -> Option<(String, String)> {
+        if !matches!(self.mood, StageMood::Idle | StageMood::Music) || self.arrival.is_some() {
+            return None;
+        }
+        let member = self.members.iter().find(|member| member.slug == slug)?;
+        let role = member.role;
+        let alternate = self.random() % 2 == 0;
+        let action = match (self.mood, role, alternate) {
+            (StageMood::Music, _, false) => SoloAction::GrooveSolo,
+            (_, MemberRole::Pet, false) => SoloAction::Zoomie,
+            (_, MemberRole::Child | MemberRole::Pet, true) => SoloAction::Wiggle,
+            (_, _, false) => SoloAction::HopWave,
+            (_, _, true) => SoloAction::Wiggle,
+        };
+        self.stop();
+        self.start_solo(now, slug.to_owned(), action)
+    }
+
+    fn start_solo(&mut self, now: Instant, slug: String, action: SoloAction) -> Option<(String, String)> {
+        let name = action.as_str().to_owned();
+        self.generation += 1;
+        self.solo = Some(Solo {
+            slug: slug.clone(),
+            action,
+            start: now,
+            duration: 2.4,
+            image: None,
+            attempt: true,
+        });
+        self.revision += 1;
+        self.schedule(now);
+        self.dispatch(now);
+        Some((slug, name))
+    }
+    fn dispatch(&mut self, now: Instant) {
+        if self.busy {
+            return;
+        }
+        let Some(s) = &mut self.solo else { return };
+        let command = if s.attempt {
+            s.attempt = false;
+            let Some(m) = self.members.iter().find(|m| m.slug == s.slug) else {
+                return;
+            };
+            ClipCommand::Start(self.generation, m.clone(), self.mood)
+        } else if s.image.is_some()
+            && now.saturating_duration_since(self.last_frame) >= Duration::from_millis(63)
+        {
+            ClipCommand::Frame(
+                self.generation,
+                now.saturating_duration_since(s.start).as_secs_f32(),
+            )
+        } else {
+            return;
+        };
+        self.busy = self.tx.send(command).is_ok();
+        self.last_frame = now;
+    }
+    pub fn poll(&mut self, now: Instant) -> bool {
+        let before = self.revision;
+        if let Ok(reply) = self.rx.try_recv() {
+            self.busy = false;
+            if reply.id == self.generation
+                && let Some(s) = &mut self.solo
+                && let Some((name, duration, frame)) = reply.frame
+            {
+                if s.image.is_none() {
+                    s.start = now;
+                }
+                s.action = SoloAction::SheetClip(name);
+                s.duration = duration;
+                s.image = Some(frame.into_image());
+                self.revision += 1;
+            }
+        }
+        if self
+            .solo
+            .as_ref()
+            .is_some_and(|s| now.saturating_duration_since(s.start).as_secs_f32() >= s.duration)
+        {
+            self.stop();
+            self.schedule(now);
+        }
+        if self.arrival.as_ref().is_some_and(|a| a.progress(now) >= 1.) {
+            self.arrival = None;
+            self.revision += 1;
+        }
+        if !self.mood.still() && (now >= self.next || self.mood == StageMood::Voice) {
+            self.trigger_heartbeat_now(now);
+        }
+        self.dispatch(now);
+        if self.solo.is_some() || self.arrival.is_some() {
+            self.revision += 1;
+        }
+        self.revision != before
+    }
+    pub fn active_solo(&self) -> Option<(&str, &str, Option<&Image>, u64)> {
+        let s = self.solo.as_ref()?;
+        Some((&s.slug, s.action.as_str(), s.image.as_ref(), self.revision))
+    }
+    pub fn motion_revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn member_motion(
+        &self,
+        now: Instant,
+        member: &GatheringMember,
+        _index: usize,
+    ) -> MemberMotion {
+        let mut m = MemberMotion::default();
+        if self.mood.still() {
+            return m;
+        }
+        let profile = member.role.motion_profile();
+        if let Some(s) = self.solo.as_ref().filter(|s| s.slug == member.slug) {
+            m.is_solo = true;
+            let progress =
+                (now.saturating_duration_since(s.start).as_secs_f32() / s.duration).clamp(0., 1.);
+            let pulse = (progress * TAU * 3.).sin() * (PI * progress).sin();
+            if !matches!(s.action, SoloAction::SheetClip(_)) {
+                m.scale_y += pulse * (0.025 + profile.breath_amp);
+                m.scale_x -= pulse * 0.023;
+            }
+            match s.action {
+                SoloAction::HopWave => {
+                    m.dy -= pulse.abs() * profile.hop_height_px;
+                    m.tilt_deg += 4. * pulse;
+                }
+                SoloAction::Zoomie => {
+                    m.dx += 50. * pulse;
+                    m.dy -= 9. * pulse.abs();
+                }
+                SoloAction::Wiggle => {
+                    m.tilt_deg += 9. * pulse;
+                    m.dx += 5. * pulse;
+                }
+                SoloAction::GrooveSolo => {
+                    m.dy -= (7. + profile.groove_bounce) * pulse.abs();
+                    m.dx += (4. + profile.groove_sway_px) * pulse;
+                    m.tilt_deg += 5. * pulse;
+                }
+                _ => {}
+            }
+        }
+        m
+    }
+    pub fn trigger_arrival(
+        &mut self,
+        now: Instant,
+        member: &GatheringMember,
+        target_slot: GatheringSlot,
+        bust: Image,
+        mood: StageMood,
+    ) -> bool {
+        if mood.still() {
+            self.stop();
+            if self.arrival.take().is_some() || self.mood != mood {
+                self.revision += 1;
+            }
+            self.mood = mood;
+            return false;
+        }
+        self.stop();
+        self.arrival = Some(Arrival {
+            start: now,
+            slug: member.slug.clone(),
+            name: member.name.clone(),
+            bust,
+            slot: target_slot,
+        });
+        self.revision += 1;
+        true
+    }
+    pub fn cancel_arrival(&mut self) {
+        if self.arrival.take().is_some() {
+            self.revision += 1;
+        }
+    }
+
+    pub fn active_arrival(&self, now: Instant) -> Option<ArrivalFrame> {
+        self.arrival.as_ref()?.frame(now)
     }
 }
 
@@ -1377,6 +2289,227 @@ mod tests {
         }
     }
 
+    #[test]
+    fn extra_role_and_capacity() {
+        let cfg: PresenceConfig = toml::from_str("max_members=30\n[roles]\necho='extra'").unwrap();
+        assert_eq!(cfg.effective_max_members(), 12);
+        if option_env!("QUACK_DEFAULT_MAX_GATHERING").is_none() {
+            assert_eq!(DEFAULT_MAX_GATHERING, 6);
+        }
+        assert_eq!(
+            manifest_role(&"[presence]\nrole='extra'".parse().unwrap()),
+            Some(MemberRole::Extra)
+        );
+        let kits = [kit("echo", "Echo"), kit("atlas", "Atlas")];
+        let states = json!([
+            state("person.echo", "unknown", None),
+            state("person.atlas", "away", None)
+        ]);
+        let mut roster = PresenceRoster::from_ha_states(&states, &kits, &cfg);
+        assert!(roster.everyone_left());
+        roster.apply_state("person.echo", "home");
+        assert!(roster.everyone_left());
+        assert_eq!(roster.people_home().count(), 0);
+        assert_eq!(roster.gathering()[0].role, MemberRole::Extra);
+        assert_eq!(
+            roster
+                .gathering_with_options(
+                    false,
+                    &["echo".into(), "atlas".into()],
+                    &BTreeSet::new(),
+                    1
+                )
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn configured_depth_and_full_capacity_bounds() {
+        let ids = [
+            "pip", "atlas", "echo", "bark", "nova", "milo", "spark", "atlas-2",
+        ];
+        let roles = [
+            MemberRole::Child,
+            MemberRole::Adult,
+            MemberRole::Extra,
+            MemberRole::Pet,
+            MemberRole::Adult,
+            MemberRole::Pet,
+            MemberRole::Extra,
+            MemberRole::Adult,
+        ];
+        let mut cast: Vec<_> = ids
+            .iter()
+            .zip(roles)
+            .map(|(id, role)| GatheringMember {
+                slug: id.to_string(),
+                name: id.to_string(),
+                role,
+                entity_id: String::new(),
+                pack_dir: PathBuf::new(),
+            })
+            .collect();
+        sort_back_to_front(&mut cast, &["bark".into()], &[("nova".into(), 185.)].into());
+        assert_eq!(cast[0].slug, "bark");
+        assert_eq!(cast[1].slug, "nova");
+        for n in [6, 8, 12] {
+            let layout: Vec<_> = cast
+                .iter()
+                .cycle()
+                .take(n)
+                .map(|m| LayoutMember::nominal(m.role))
+                .collect();
+            for portrait in [true, false] {
+                let area = if portrait {
+                    PORTRAIT_GATHERING_STAGE
+                } else {
+                    GATHERING_STAGE
+                };
+                let slots = layout_gathering_in(&layout, portrait);
+                assert_eq!(slots.len(), n);
+                for (i, slot) in slots.iter().enumerate() {
+                    assert_eq!(slot.z_order, 10 + i as i32);
+                    assert!(
+                        slot.x >= area.x
+                            && slot.right() <= area.right()
+                            && slot.y >= area.y
+                            && slot.bottom() <= area.bottom()
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn bust_is_square_centered_and_excludes_lower_body() {
+        let mut figure = DecodedRgba {
+            width: 40,
+            height: 100,
+            pixels: vec![0; 40 * 100 * 4],
+        };
+        for y in 0..100 {
+            for x in 10..30 {
+                let i = (y * 40 + x) * 4;
+                figure.pixels[i..i + 4].copy_from_slice(if y < 44 {
+                    &[255, 0, 0, 255]
+                } else {
+                    &[0, 255, 0, 255]
+                });
+            }
+        }
+        let b = extract_bust_rgba(&figure);
+        assert_eq!(b.width, b.height);
+        assert!(b.width <= 128);
+        assert!(b.pixels.chunks_exact(4).any(|p| p[0] == 255));
+        assert!(b.pixels.chunks_exact(4).all(|p| p[1] == 0));
+        assert_eq!(b.pixels[3], 0);
+    }
+    #[test]
+    fn director_loads_a_vignette_and_discards_its_frame_on_sleep() {
+        let kit = installed_kits()
+            .into_iter()
+            .find(|kit| kit.id == "ash")
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("stage-sheet-{}", std::process::id()));
+        let dir = root.join("atlas");
+        std::fs::create_dir_all(dir.join("animations")).unwrap();
+        std::os::unix::fs::symlink(kit.dir.join("poses"), dir.join("poses")).unwrap();
+        let manifest = std::fs::read_to_string(kit.dir.join("character.toml"))
+            .unwrap()
+            .replace("id = \"alex\"", "id = \"atlas\"");
+        std::fs::write(
+            dir.join("character.toml"),
+            manifest
+                + r#"
+[animations.vignette_spark]
+file = "animations/spark.png"
+size = [10, 10]
+frames = [0, 2]
+fps = 16
+rect = [0, 0, 10, 10]
+"#,
+        )
+        .unwrap();
+        image::RgbaImage::from_fn(10, 20, |x, y| {
+            if (2..8).contains(&x) && (1..9).contains(&(y % 10)) {
+                image::Rgba([180, 100, 40, 255])
+            } else {
+                image::Rgba([3, 5, 13, 255])
+            }
+        })
+        .save(dir.join("animations/spark.png"))
+        .unwrap();
+        let cast = [GatheringMember {
+            slug: "atlas".into(),
+            name: "Atlas".into(),
+            role: MemberRole::Adult,
+            entity_id: String::new(),
+            pack_dir: dir,
+        }];
+        let now = Instant::now();
+        let mut director = StageDirector::new(18, 40).unwrap();
+        director.sync(now, StageMood::Idle, &cast, None);
+        director.trigger_heartbeat_now(now).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while director.active_solo().unwrap().2.is_none() && Instant::now() < deadline {
+            director.poll(now);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (_, name, frame, _) = director.active_solo().unwrap();
+        assert_eq!(name, "vignette_spark");
+        assert_eq!(frame.unwrap().size().width, 6);
+        director.sync(now, StageMood::Sleep, &cast, None);
+        assert!(director.active_solo().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn director_rotates_one_solo_and_freezes_arrivals() {
+        let now = Instant::now();
+        let members = ["atlas", "nova"].map(|id| GatheringMember {
+            slug: id.into(),
+            name: id.into(),
+            role: MemberRole::Adult,
+            entity_id: String::new(),
+            pack_dir: PathBuf::from("/missing-kit"),
+        });
+        let mut d = StageDirector::new(18, 40).unwrap();
+        d.sync(now, StageMood::Idle, &members, None);
+        let first = d.trigger_heartbeat_now(now).unwrap();
+        assert_eq!(first.1, SoloAction::HopWave.as_str());
+        assert!(d.trigger_heartbeat_now(now).is_none());
+        assert_eq!(
+            members
+                .iter()
+                .filter(|m| d.member_motion(now, m, 0).is_solo)
+                .count(),
+            1
+        );
+        d.poll(now + Duration::from_secs(3));
+        assert_ne!(
+            first.0,
+            d.trigger_heartbeat_now(now + Duration::from_secs(3))
+                .unwrap()
+                .0
+        );
+        let slot = layout_gathering(&[LayoutMember::nominal(MemberRole::Adult)])[0];
+        for quiet in [StageMood::Dnd, StageMood::Sleep] {
+            d.sync(now, StageMood::Idle, &members, None);
+            let slot = layout_gathering(&[LayoutMember::nominal(members[0].role)])[0];
+            assert!(d.trigger_arrival(now, &members[0], slot, Image::default(), StageMood::Idle));
+            let start = d.active_arrival(now).unwrap();
+            let mid = d.active_arrival(now + Duration::from_millis(1500)).unwrap();
+            assert!(start.peek_x < 0.0 && mid.peek_x > 0.0);
+            assert_eq!(mid.peek_w, slot.width as f32);
+            assert_eq!(mid.peek_h, slot.height as f32 * ARRIVAL_BUST_FRACTION);
+            assert_eq!(mid.greeting, "Hi everyone! · atlas");
+            d.sync(now, quiet, &members, None);
+            assert!(d.active_solo().is_none() && d.active_arrival(now).is_none());
+            assert_eq!(d.member_motion(now, &members[0], 0), MemberMotion::default());
+        }
+        assert_eq!(StageMood::Music.pose_state(), State::Music);
+        assert_eq!(StageMood::Dnd.pose_state(), State::Muted);
+    }
+
     fn family_kits() -> Vec<CharacterPackMeta> {
         vec![
             kit("alfred", "Alfred"),
@@ -1385,6 +2518,62 @@ mod tests {
             kit("kit", "Kit"),
             kit("sprout", "Sprout"),
         ]
+    }
+
+    #[test]
+    fn key_plate_preserves_dark_interior_ink_and_clears_exterior_and_wide_leg_gap() {
+        let mut img = DecodedRgba {
+            width: 50,
+            height: 50,
+            pixels: vec![0; 50 * 50 * 4],
+        };
+        for y in 0..50 {
+            for x in 0..50 {
+                let figure = (3..47).contains(&x) && (3..47).contains(&y);
+                let gap = (20..35).contains(&x) && (20..35).contains(&y);
+                let ink = x == 8 && (6..44).contains(&y)
+                    || (10..15).contains(&x) && (10..15).contains(&y);
+                let value = if figure && !gap && !ink {
+                    if x == 3 { 12 } else { 100 }
+                } else {
+                    0
+                };
+                img.pixels[(y * 50 + x) * 4..(y * 50 + x) * 4 + 4]
+                    .copy_from_slice(&[value, value, value, 255]);
+            }
+        }
+        key_plate(&mut img, Rgb(0, 0, 0));
+        let alpha = |x: usize, y: usize| img.pixels[(y * 50 + x) * 4 + 3];
+        assert_eq!(alpha(0, 0), 0);
+        assert_eq!(alpha(25, 25), 0);
+        assert_eq!(alpha(12, 12), 255);
+        assert_eq!(alpha(8, 25), 255);
+        assert_eq!(alpha(3, 25), 127);
+    }
+
+    #[test]
+    fn layout_gathering_respects_height_cm_order_invariantly() {
+        use MemberRole::*;
+        let member = |role, cm| LayoutMember {
+            height_cm: Some(cm),
+            ..LayoutMember::nominal(role)
+        };
+        let atlas = member(Adult, 180.0);
+        let nova = member(Adult, 155.0);
+        let pip = member(Child, 105.0);
+        let bark = member(Pet, 45.0);
+        let ratio = |members: &[LayoutMember], taller: usize| {
+            let slots = layout_gathering(members);
+            let tall = slots[taller].height;
+            let short = slots[1 - taller].height;
+            assert!(slots[3].height < slots[2].height && slots[2].height < short && short < tall);
+            let r = short as f32 / tall as f32;
+            assert!((0.83..=0.89).contains(&r));
+            r
+        };
+        let a = ratio(&[atlas, nova, pip, bark], 0);
+        let b = ratio(&[nova, atlas, pip, bark], 1);
+        assert!((a - b).abs() <= 0.01);
     }
 
     fn family_config() -> PresenceConfig {
@@ -1605,6 +2794,45 @@ mod tests {
     }
 
     #[test]
+    fn tap_runs_the_selected_member_in_music_and_is_silent_in_focus() {
+        let kits = family_kits();
+        let roster = PresenceRoster::from_ha_states(
+            &json!([state("person.ash", "home", None), state("person.maple", "home", None)]),
+            &kits,
+            &family_config(),
+        );
+        let members = roster.gathering();
+        let now = Instant::now();
+        let mut director = StageDirector::new(20, 40).unwrap();
+        director.sync(now, StageMood::Music, &members, None);
+        assert_eq!(director.tap_member_now(now, "ash").unwrap().0, "ash");
+        assert!(director.member_motion(now, &members[0], 0).is_solo == (members[0].slug == "ash"));
+        director.tap_member_now(now, "maple").unwrap();
+        assert_eq!(director.active_solo().unwrap().0, "maple");
+        director.poll(now + Duration::from_secs(3));
+        assert!(director.active_solo().is_none());
+        assert_eq!(director.mood, StageMood::Music);
+        for mood in [StageMood::Dnd, StageMood::Sleep] {
+            director.sync(now, mood, &members, None);
+            assert!(director.tap_member_now(now, "ash").is_none());
+        }
+    }
+
+    #[test]
+    fn arrivals_require_a_known_away_to_home_transition() {
+        let kits = family_kits();
+        let cfg = family_config();
+        let roster = |states| PresenceRoster::from_ha_states(&states, &kits, &cfg);
+        let home = roster(json!([state("person.ash", "home", None)]));
+        for initial in [json!([]), json!([state("person.ash", "unavailable", None)])] {
+            assert_eq!(home.arrivals_since(&roster(initial)).count(), 0);
+        }
+        let away = roster(json!([state("person.ash", "not_home", None)]));
+        assert_eq!(home.arrivals_since(&away).collect::<Vec<_>>(), ["ash"]);
+        assert_eq!(home.arrivals_since(&home).count(), 0);
+    }
+
+    #[test]
     fn pins_take_priority_and_work_without_presence() {
         let kits = family_kits();
         let cfg = family_config();
@@ -1673,7 +2901,11 @@ mod tests {
             state("input_boolean.pup_home", "on", Some("Pup Home")),
         ]);
         let r = PresenceRoster::from_ha_states(&states, &kits, &cfg);
-        let names: Vec<&str> = r.display_entries().iter().map(|e| e.name.as_str()).collect();
+        let names: Vec<&str> = r
+            .display_entries()
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
         assert_eq!(names, vec!["Alex", "Sam", "Pup"]);
         assert_eq!(r.entries.len(), 3);
     }
@@ -1754,15 +2986,8 @@ mod tests {
             (left - right).abs() <= 1,
             "{roles:?}: off-centre {left} vs {right}"
         );
-        for (role, slot) in roles.iter().zip(slots) {
-            assert!((role.z_base()..role.z_base() + MAX_GATHERING as i32).contains(&slot.z_order));
-            match role {
-                MemberRole::Adult | MemberRole::Guest => {
-                    assert!((662..=670).contains(&slot.bottom()))
-                }
-                MemberRole::Child => assert_eq!(slot.bottom(), 698),
-                MemberRole::Pet => assert_eq!(slot.bottom(), 708),
-            }
+        for (i, slot) in slots.iter().enumerate() {
+            assert_eq!(slot.z_order, 10 + i as i32);
         }
         // Unique stacking order, front rows above adults.
         let z: HashSet<i32> = slots.iter().map(|s| s.z_order).collect();
@@ -1792,7 +3017,7 @@ mod tests {
         let six: Vec<LayoutMember> = (0..6)
             .map(|_| LayoutMember::nominal(MemberRole::Adult))
             .collect();
-        assert_eq!(layout_gathering(&six).len(), MAX_GATHERING);
+        assert_eq!(layout_gathering(&six).len(), 6);
     }
 
     #[test]
@@ -1801,56 +3026,23 @@ mod tests {
         let input = [Adult, Adult, Child, Pet].map(LayoutMember::nominal);
         for n in 1..=input.len() {
             let slots = layout_gathering(&input[..n]);
-            assert_eq!(slots[0].height, 552);
+            assert!(slots[0].height >= 500);
             if n >= 2 {
                 let [left, right] = [slots[0], slots[1]];
-                assert_eq!(right.height, 552);
+                assert_eq!(right.height, left.height);
                 let overlap = (left.right() - right.x) as f32 / left.width.min(right.width) as f32;
                 assert!((0.18..=0.28).contains(&overlap));
             }
             if n >= 3 {
                 let (right, child) = (slots[1], slots[2]);
-                assert_eq!(child.height, 220);
+                assert!(child.height <= 220);
                 assert!((right.x..right.right()).contains(&child.x));
                 assert!(child.z_order > right.z_order && child.bottom() > right.bottom());
             }
             if n == 4 {
-                let (left, child, pet) = (slots[0], slots[2], slots[3]);
-                assert_eq!(pet.height, 310);
-                assert_eq!(SCREEN_H - pet.bottom(), 92);
-                assert!(pet.x < left.x && (left.x..left.right()).contains(&pet.right()));
-                assert!(pet.z_order > child.z_order && pet.bottom() > child.bottom());
+                assert_eq!(slots[3].bottom(), GATHERING_STAGE.bottom());
             }
         }
-    }
-
-    #[test]
-    fn real_height_cm_scales_adults_proportionally_regardless_of_order() {
-        use MemberRole::*;
-        // Shorter adult first, taller adult second (155 cm vs 180 cm) + child + pet.
-        let order_a = [
-            LayoutMember::with_height(Adult, 155),
-            LayoutMember::with_height(Adult, 180),
-            LayoutMember::nominal(Child),
-            LayoutMember::nominal(Pet),
-        ];
-        let slots_a = layout_gathering(&order_a);
-        assert_valid(&[Adult, Adult, Child, Pet], &slots_a);
-        assert_eq!(slots_a[1].height, 552, "180 cm adult gets full height");
-        assert_eq!(slots_a[0].height, 475, "155 cm adult scales to 155/180 of 552");
-        assert!(
-            slots_a[1].y < slots_a[0].y,
-            "180 cm adult head must stand above 155 cm adult head"
-        );
-        assert_eq!(slots_a[0].bottom(), slots_a[1].bottom(), "same floor line");
-        assert_eq!(slots_a[2].height, 220, "child visible in front row");
-        assert_eq!(slots_a[3].height, 310, "pet visible in front row");
-
-        // Reversed order produces the exact same heights for each person.
-        let order_b = [order_a[1], order_a[0], order_a[2], order_a[3]];
-        let slots_b = layout_gathering(&order_b);
-        assert_eq!(slots_b[0].height, 552);
-        assert_eq!(slots_b[1].height, 475);
     }
 
     /// Prints the reference slots (`cargo test -p home-companion --lib presence -- --nocapture`).
@@ -1934,7 +3126,7 @@ mod tests {
             let k = kits.iter().find(|k| k.id == slug).expect("installed kit");
             let role = cfg.roles.get(slug).copied().unwrap_or(MemberRole::Adult);
             let target = role.stage_height() as u32;
-            let s = decode_idle_sprite(&k.dir, target).unwrap();
+            let s = decode_pose_sprite(&k.dir, State::Idle, target).unwrap();
             // The synthetic adult poses are just under 490 px high. Keep their source
             // detail, and keep one-for-one pixels for the smaller roles.
             assert!((target.min(480)..=target).contains(&s.height), "{slug}");

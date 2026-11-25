@@ -52,6 +52,8 @@ pub struct CharacterKitRequest {
     pub name: String,
     pub prompt: Option<String>,
     pub background: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<crate::character::CharacterPresence>,
 }
 
 /// Generated Character Pack payload returned by a `CharacterKitProvider`.
@@ -327,6 +329,7 @@ impl CharacterPipeline {
         id: Option<&str>,
         prompt: Option<&str>,
         background: Option<&str>,
+        presence: Option<crate::character::CharacterPresence>,
     ) -> Result<(CharacterCreateJobRecord, bool), String> {
         let trimmed_name = name.trim();
         if trimmed_name.is_empty() {
@@ -396,6 +399,7 @@ impl CharacterPipeline {
             name: trimmed_name.to_string(),
             prompt: prompt.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
             background: bg_hex,
+            presence,
         };
         let jid = job_id.clone();
         tokio::spawn(async move {
@@ -411,8 +415,9 @@ impl CharacterPipeline {
         id: Option<&str>,
         prompt: Option<&str>,
         background: Option<&str>,
+        presence: Option<crate::character::CharacterPresence>,
     ) -> Result<CharacterCreateJobRecord, String> {
-        let (rec, _) = self.enqueue_create(name, id, prompt, background)?;
+        let (rec, _) = self.enqueue_create(name, id, prompt, background, presence)?;
         for _ in 0..500 {
             if let Some(cur) = self.job_status(&rec.job_id)
                 && !matches!(cur.state, CreateJobState::Pending)
@@ -502,7 +507,25 @@ impl CharacterPipeline {
         tokio::fs::create_dir_all(&poses_dir)
             .await
             .map_err(|e| format!("create staged poses dir: {e}"))?;
-        tokio::fs::write(staged_pack_dir.join("character.toml"), &kit.character_toml)
+        let mut manifest: toml::Table = toml::from_str(&kit.character_toml)
+            .map_err(|err| format!("invalid generated character.toml: {err}"))?;
+        let presence = manifest.entry("presence".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut().ok_or("generated presence metadata must be a table")?;
+        let measured = match &req.presence {
+            Some(measured) => measured.clone(),
+            None => {
+                let role = presence.get("role").and_then(toml::Value::as_str).unwrap_or("adult");
+                let height_cm = presence.get("height_cm").map(|value| {
+                    value.as_integer().and_then(|cm| u16::try_from(cm).ok())
+                        .ok_or("generated height_cm must be integer centimeters")
+                }).transpose()?;
+                crate::character::CharacterPresence::new(role, height_cm)?
+            }
+        };
+        presence.insert("role".into(), toml::Value::String(measured.role));
+        presence.insert("height_cm".into(), toml::Value::Integer(i64::from(measured.height_cm)));
+        tokio::fs::write(staged_pack_dir.join("character.toml"), manifest.to_string())
             .await
             .map_err(|e| format!("write staged character.toml: {e}"))?;
         for (stem, bytes) in &kit.poses {
@@ -779,7 +802,7 @@ mod tests {
         );
         assert!(!staging_dir.join("orphan-char-job").exists());
         let bad = bad_pipe
-            .create_and_wait("Broken", Some("broken"), None, None)
+            .create_and_wait("Broken", Some("broken"), None, None, None)
             .await
             .unwrap();
         assert!(matches!(bad.state, CreateJobState::Failed));
@@ -803,10 +826,10 @@ mod tests {
             .unwrap(),
         );
         let (j1, c1) = good_pipe
-            .enqueue_create("Noa", None, Some("friendly cartoon fox"), Some("#03050d"))
+            .enqueue_create("Noa", None, Some("friendly cartoon fox"), Some("#03050d"), None)
             .unwrap();
         let (j2, c2) = good_pipe
-            .enqueue_create("Noa", Some("noa"), None, None)
+            .enqueue_create("Noa", Some("noa"), None, None, None)
             .unwrap();
         assert!(!c1);
         assert!(c2);

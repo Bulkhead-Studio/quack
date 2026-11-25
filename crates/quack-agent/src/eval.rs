@@ -337,6 +337,7 @@ pub async fn run_golden_eval() -> Result<GoldenEvalReport, String> {
                 name: name.into(),
                 prompt: None,
                 background: "#03050d".into(),
+                presence: None,
             })
             .await?;
         let kit = characters.join(id);

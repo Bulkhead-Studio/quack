@@ -678,6 +678,8 @@ export component CompanionWindow inherits Window {
     in property <[CharacterTile]> character-library-tiles: [];
     in property <string> character-ready-text: "";
     callback character-enabled-toggled(string, bool);
+    callback character-depth-move(string, int);
+    callback character-height-changed(string, int);
     // Unified Background Task Progress UI (hidden when jobs is empty or in Night mode).
     in property <[JobCardRow]> jobs: [];
     in property <int> jobs-badge-count: 0;
@@ -808,6 +810,17 @@ export component CompanionWindow inherits Window {
     callback clock-24h-changed(bool);
     // Camera live streaming green dot (invisible when false) & 2-second shutter toast pill (Wave 2 camera_ui.rs).
     in property <[FamilySprite]> family-sprites: [];
+    in-out property <string> stage-tap-pending: "";
+    in property <bool> stage-arrival-active: false;
+    in property <image> stage-arrival-bust;
+    in property <string> stage-arrival-greeting: "";
+    in property <float> stage-arrival-x: 0;
+    in property <float> stage-arrival-y: 0;
+    in property <float> stage-arrival-w: 0;
+    in property <float> stage-arrival-h: 0;
+    in property <float> stage-arrival-opacity: 0;
+    in property <float> stage-arrival-greeting-opacity: 0;
+    in property <string> stage-arrival-member: "";
     in property <[MintPresence]> home-people: [];
     in property <[MintRoom]> home-rooms: [];
     in-out property <string> home-room: "";
@@ -1478,8 +1491,9 @@ export component CompanionWindow inherits Window {
         && root.norm-page != "sounds-library" && root.norm-page != "character-library"
         && root.norm-page != "home-app" && root.norm-page != "youtube" && root.norm-page != "cameras"
         && root.norm-page != "airplay" && root.norm-page != "quack-settings" && root.norm-page != "wake-words";
-    property <bool> gathering-active: root.character-visible && root.norm-page == "home"
+    property <bool> mood-stage-active: root.character-visible && root.norm-page == "home"
         && root.state == "home" && !root.conversation && root.family-sprites.length > 0;
+    property <bool> gathering-active: root.mood-stage-active && root.family-sprites.length > 1;
     property <bool> stage-active: root.character-visible && root.stage-allowed;
 
     // Unified desk geometry: landscape uses horizontal stage-left + desk-right split; portrait
@@ -1581,7 +1595,7 @@ export component CompanionWindow inherits Window {
         transform-scale: 1 - 0.06 * root.covered;
 
     // ---- The stage: optional full-height character (landscape left / portrait center-lower) ----
-    if root.gathering-active: QuackFamilyStage {
+    if root.mood-stage-active: QuackFamilyStage {
         x: 0;
         y: 0;
         width: root.width;
@@ -1589,9 +1603,33 @@ export component CompanionWindow inherits Window {
         members: root.family-sprites;
         still: root.is-night || root.still;
         night: root.night-home;
+        arrival-member: root.stage-arrival-member;
+        member-tapped(id) => {
+            root.stage-tap-pending = id;
+        }
+    }
+    if root.stage-arrival-active: Rectangle {
+        z: 1000;
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: transparent;
+        Image {
+            x: root.stage-arrival-x * 1px; y: root.stage-arrival-y * 1px;
+            width: root.stage-arrival-w * 1px; height: root.stage-arrival-h * 1px;
+            source: root.stage-arrival-bust; image-fit: fill; opacity: root.stage-arrival-opacity;
+        }
+        if root.stage-arrival-greeting-opacity > 0: Rectangle {
+            x: root.stage-arrival-x * 1px; y: root.stage-arrival-y * 1px + root.stage-arrival-h * 1px + 8px;
+            width: min(230px, max(128px, root.stage-arrival-w * 1px + 40px)); height: 32px; border-radius: 16px;
+            background: #19150d; border-width: 1px; border-color: #b99347;
+            opacity: root.stage-arrival-greeting-opacity;
+            Text { width: parent.width - 12px; height: parent.height; text: root.stage-arrival-greeting; color: #f1dfb5; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+        }
     }
     // Shade the already-composited sprites as one stage, behind the clock and props.
-    if root.gathering-active && root.night-home: Rectangle {
+    if root.mood-stage-active && root.night-home: Rectangle {
         x: 0;
         y: root.portrait ? 352px : 0px;
         width: root.portrait ? root.width : 714px;
@@ -1603,7 +1641,7 @@ export component CompanionWindow inherits Window {
         y: 0;
         width: root.portrait ? root.width : 492px;
         height: root.height;
-        opacity: root.stage-active && !root.gathering-active ? 1.0 : 0.0;
+        opacity: root.stage-active && !root.mood-stage-active ? 1.0 : 0.0;
         visible: self.opacity > 0.01;
         animate x {
             duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 340ms;
@@ -1666,11 +1704,11 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    // ---- Shared Stage Props (rendered in BOTH Single Character and Family Gathering modes) ----
+    // Stock character accessories. Quack mood poses include their personal items.
     // DND floor prop: at the character's right foot in single mode, or at the stage-right edge
     // beside the Family Gathering, dimmed at night.
     dnd-prop-image := Image {
-        property <bool> shown: (root.stage-active || root.gathering-active) && root.dnd
+        property <bool> shown: !root.quack-character-managed && (root.stage-active || root.gathering-active) && root.dnd
             && root.dnd-prop.width > 0 && !root.starting && !root.control-open
             && (!root.quack-character-managed || root.quack-focus-mode == "do_not_disturb");
         width: 130px;
@@ -1692,7 +1730,7 @@ export component CompanionWindow inherits Window {
     // - Low horizontal floor props (w > h): 112px grounded stage-left.
     // - Classic gramophone (0.65 <= w/h <= 1.0): 170px stage-left.
     music-prop-img := Image {
-        property <bool> shown: (root.stage-active || root.gathering-active) && root.music-playing
+        property <bool> shown: !root.quack-character-managed && (root.stage-active || root.gathering-active) && root.music-playing
             && !root.night-home && root.music-prop.width > 0 && !root.starting && !root.control-open;
         property <bool> is-tall: root.music-prop.width > 0 && root.music-prop.width * 100 < root.music-prop.height * 65;
         property <bool> is-wide: root.music-prop.width > root.music-prop.height;
@@ -2430,6 +2468,8 @@ export component CompanionWindow inherits Window {
             family-group-toggled(id, included) => {
                 root.family-group-toggled(id, included);
             }
+            character-depth-move(id, rank) => { root.character-depth-move(id, rank); }
+            character-height-changed(id, height) => { root.character-height-changed(id, height); }
             presence-auto-sync-changed(enabled) => {
                 root.presence-auto-sync-changed(enabled);
             }

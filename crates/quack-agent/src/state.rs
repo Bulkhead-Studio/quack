@@ -353,6 +353,12 @@ pub struct DeviceSettings {
     pub presence_auto_sync: bool,
     #[serde(default)]
     pub custom_family_group: Vec<String>,
+    /// Character IDs in back-to-front stage order.
+    #[serde(default)]
+    pub character_order: Vec<String>,
+    /// Per-character measurements which override installation defaults.
+    #[serde(default)]
+    pub character_heights_cm: BTreeMap<String, u16>,
     pub muted: bool,
     pub active_app: String,
     pub rtl_enabled: bool,
@@ -392,6 +398,8 @@ impl Default for DeviceSettings {
             character_visible: false, // Alfred off by default on pure #000000 black
             presence_auto_sync: true,
             custom_family_group: Vec::new(),
+            character_order: Vec::new(),
+            character_heights_cm: BTreeMap::new(),
             muted: false,
             active_app: "clock".to_string(),
             rtl_enabled: true,
@@ -421,6 +429,12 @@ pub struct SettingsPatch {
     pub character_visible: Option<bool>,
     pub presence_auto_sync: Option<bool>,
     pub custom_family_group: Option<Vec<String>>,
+    #[serde(default)]
+    pub character_order: Option<Vec<String>>,
+    #[serde(default)]
+    pub character_order_move: Option<(String, i32)>,
+    /// Merge the supplied measurements. Null removes an override.
+    pub character_heights_cm: Option<BTreeMap<String, Option<u16>>>,
     pub family_group_member: Option<(String, bool)>,
     pub muted: Option<bool>,
     pub rtl_enabled: Option<bool>,
@@ -711,6 +725,55 @@ impl SettingsStore {
                                 cur.character_visible = false;
                             }
                         }
+                    }
+                }
+            }
+            if let Some(order) = patch.character_order {
+                cur.character_order.clear();
+                for id in order {
+                    let id = id.trim();
+                    if !id.is_empty() && !cur.character_order.iter().any(|existing| existing == id)
+                    {
+                        cur.character_order.push(id.to_owned());
+                    }
+                }
+            }
+            if let Some((id, delta)) = patch.character_order_move {
+                let id = id.trim();
+                let order = &mut cur.character_order;
+                let index = order
+                    .iter()
+                    .position(|existing| existing == id)
+                    .or_else(|| {
+                        let active = cur.active_character_id == id
+                            || cur.custom_family_group.iter().any(|member| member == id);
+                        if !id.is_empty() && active && !cur.disabled_characters.contains(id) {
+                            order.push(id.to_owned());
+                            Some(order.len() - 1)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(index) = index {
+                    let target = index
+                        .saturating_add_signed(delta as isize)
+                        .min(order.len() - 1);
+                    let member = order.remove(index);
+                    order.insert(target, member);
+                }
+            }
+            if let Some(heights) = patch.character_heights_cm {
+                for (id, height) in heights {
+                    let id = id.trim().to_ascii_lowercase();
+                    if id.is_empty() {
+                        return Err("character height requires an id".into());
+                    }
+                    match height {
+                        Some(cm @ 1..=999) => {
+                            cur.character_heights_cm.insert(id, cm);
+                        }
+                        Some(_) => return Err("character height must be 1–999 cm".into()),
+                        None => { cur.character_heights_cm.remove(&id); }
                     }
                 }
             }
@@ -2491,6 +2554,68 @@ mod tests {
     }
 
     #[test]
+    fn character_height_overrides_merge_persist_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        for (id, cm) in [("atlas", 180), ("nova", 155)] {
+            store.patch(SettingsPatch {
+                character_heights_cm: Some(BTreeMap::from([(id.into(), Some(cm))])),
+                ..Default::default()
+            }).unwrap();
+        }
+        let reopened = SettingsStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.get().character_heights_cm["atlas"], 180);
+        assert_eq!(reopened.get().character_heights_cm["nova"], 155);
+        assert!(reopened.patch(SettingsPatch {
+            character_heights_cm: Some(BTreeMap::from([("nova".into(), Some(0))])),
+            ..Default::default()
+        }).is_err());
+        reopened.patch(SettingsPatch {
+            character_heights_cm: Some(BTreeMap::from([("nova".into(), None)])),
+            ..Default::default()
+        }).unwrap();
+        assert!(!reopened.get().character_heights_cm.contains_key("nova"));
+    }
+
+    #[test]
+    fn character_order_defaults_empty_and_persists_with_move_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = serde_json::to_value(DeviceSettings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("character_order");
+        assert!(
+            serde_json::from_value::<DeviceSettings>(old)
+                .unwrap()
+                .character_order
+                .is_empty()
+        );
+        let store = SettingsStore::open(dir.path()).unwrap();
+        store
+            .patch(SettingsPatch {
+                character_order: Some([" atlas ", "", "nova", "atlas"].map(String::from).to_vec()),
+                ..Default::default()
+            })
+            .unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        assert_eq!(store.get().character_order, ["atlas", "nova"]);
+        for (delta, expected) in [
+            (-1, ["nova", "atlas"]),
+            (-1, ["nova", "atlas"]),
+            (1, ["atlas", "nova"]),
+            (1, ["atlas", "nova"]),
+            (-1, ["nova", "atlas"]),
+        ] {
+            store
+                .patch(SettingsPatch {
+                    character_order_move: Some(("nova".into(), delta)),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(store.get().character_order, expected);
+        }
+        assert_eq!(store.undo().unwrap().character_order, ["atlas", "nova"]);
+    }
+
+    #[test]
     fn presence_settings_default_for_old_state_and_persist_selection() {
         let dir = tempfile::tempdir().unwrap();
         let mut old = serde_json::to_value(DeviceSettings::default()).unwrap();
@@ -2534,39 +2659,39 @@ mod tests {
         let store = SettingsStore::open(dir.path()).unwrap();
         store
             .patch(SettingsPatch {
-                active_character_id: Some("guy".into()),
+                active_character_id: Some("atlas".into()),
                 character_visible: Some(true),
                 presence_auto_sync: Some(false),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(store.get().custom_family_group, ["guy"]);
+        assert_eq!(store.get().custom_family_group, ["atlas"]);
 
         // Adding a 2nd character forms a 2-member Family Gathering immediately.
         store
             .patch(SettingsPatch {
-                family_group_member: Some(("character_c".into(), true)),
+                family_group_member: Some(("pip".into(), true)),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(store.get().custom_family_group, ["guy", "character_c"]);
+        assert_eq!(store.get().custom_family_group, ["atlas", "pip"]);
         assert!(store.get().character_visible);
 
         // Removing the 1st leaves 1 member and updates active_character_id.
         store
             .patch(SettingsPatch {
-                family_group_member: Some(("guy".into(), false)),
+                family_group_member: Some(("atlas".into(), false)),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(store.get().custom_family_group, ["character_c"]);
-        assert_eq!(store.get().active_character_id, "character_c");
+        assert_eq!(store.get().custom_family_group, ["pip"]);
+        assert_eq!(store.get().active_character_id, "pip");
         assert!(store.get().character_visible);
 
         // Removing the last member hides the stage cleanly.
         store
             .patch(SettingsPatch {
-                family_group_member: Some(("character_c".into(), false)),
+                family_group_member: Some(("pip".into(), false)),
                 ..Default::default()
             })
             .unwrap();

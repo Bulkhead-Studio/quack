@@ -1151,6 +1151,45 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map(|group| serde_json::from_value::<Vec<String>>(group.clone()))
                         .transpose()
                         .map_err(|_| tool_err("custom_family_group must be an array of character IDs"))?;
+                    let character_order = args
+                        .get("character_order")
+                        .map(|order| serde_json::from_value::<Vec<String>>(order.clone()))
+                        .transpose()
+                        .map_err(|_| tool_err("character_order must be an array of character IDs"))?;
+                    let character_heights_cm = args
+                        .get("character_heights_cm")
+                        .map(|heights| serde_json::from_value::<std::collections::BTreeMap<String, Option<u16>>>(heights.clone()))
+                        .transpose()
+                        .map_err(|_| tool_err("character_heights_cm must map character IDs to centimeters or null"))?;
+                    let character_order_move = args
+                        .get("character_order_move")
+                        .map(|mv| -> AdkResult<(String, i32)> {
+                            if let Some(arr) = mv.as_array() {
+                                let id = arr
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .ok_or_else(|| tool_err("character_order_move array requires non-empty id at index 0"))?;
+                                let delta = arr
+                                    .get(1)
+                                    .and_then(Value::as_i64)
+                                    .and_then(|d| i32::try_from(d).ok())
+                                    .ok_or_else(|| tool_err("character_order_move array requires integer delta at index 1"))?;
+                                return Ok((id.to_string(), delta));
+                            }
+                            let id = mv
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .ok_or_else(|| tool_err("character_order_move requires an id"))?;
+                            let delta = mv
+                                .get("delta")
+                                .and_then(Value::as_i64)
+                                .and_then(|d| i32::try_from(d).ok())
+                                .ok_or_else(|| tool_err("character_order_move requires integer delta"))?;
+                            Ok((id.to_string(), delta))
+                        })
+                        .transpose()?;
                     let family_group_member = args
                         .get("family_group_member")
                         .map(|member| -> AdkResult<(String, bool)> {
@@ -1198,6 +1237,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         disabled_characters: None,
                         presence_auto_sync: args.get("presence_auto_sync").and_then(Value::as_bool),
                         custom_family_group,
+                        character_order,
+                        character_order_move,
+                        character_heights_cm,
                         family_group_member,
                         character_visible: args.get("character_visible").and_then(Value::as_bool),
                         muted: args.get("muted").and_then(Value::as_bool),
@@ -1254,6 +1296,18 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "character_visible": { "type": "boolean", "description": "Toggle stage-left character visibility." },
                 "presence_auto_sync": { "type": "boolean", "description": "Use Home Assistant presence for Family Gathering." },
                 "custom_family_group": { "type": "array", "items": { "type": "string" }, "description": "Replace the pinned character IDs for Family Gathering." },
+                "character_order": { "type": "array", "items": { "type": "string" }, "description": "Back-to-front stage depth order of character IDs (index 0 = back)." },
+                "character_order_move": {
+                    "type": "object",
+                    "properties": { "id": { "type": "string" }, "delta": { "type": "integer" } },
+                    "required": ["id", "delta"],
+                    "description": "Shift one character back (negative delta) or forward (positive delta) in stage depth order."
+                },
+                "character_heights_cm": {
+                    "type": "object",
+                    "additionalProperties": { "type": ["integer", "null"], "minimum": 1, "maximum": 999 },
+                    "description": "Set per-character height overrides in centimeters. Null resets a character to the installation default."
+                },
                 "family_group_member": {
                     "type": "object",
                     "properties": { "id": { "type": "string" }, "included": { "type": "boolean" } },
@@ -2204,18 +2258,26 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let id = args.get("id").and_then(Value::as_str);
                     let prompt = args.get("prompt").and_then(Value::as_str);
                     let background = args.get("background").and_then(Value::as_str);
+                    let role = args.get("role").and_then(Value::as_str);
+                    let cm = args.get("height_cm").map(|value| {
+                        value.as_u64().and_then(|cm| u16::try_from(cm).ok())
+                            .ok_or_else(|| tool_err("height_cm must be integer centimeters"))
+                    }).transpose()?;
+                    let presence = (role.is_some() || cm.is_some())
+                        .then(|| crate::character::CharacterPresence::new(role.unwrap_or("adult"), cm))
+                        .transpose().map_err(tool_err)?;
                     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
                     if wait {
                         let rec = c
                             .character_pipeline
-                            .create_and_wait(name, id, prompt, background)
+                            .create_and_wait(name, id, prompt, background, presence)
                             .await
                             .map_err(tool_err)?;
                         Ok(json!({ "job": rec, "coalesced": false }))
                     } else {
                         let (rec, coalesced) = c
                             .character_pipeline
-                            .enqueue_create(name, id, prompt, background)
+                            .enqueue_create(name, id, prompt, background, presence)
                             .map_err(tool_err)?;
                         Ok(json!({ "job": rec, "coalesced": coalesced }))
                     }
@@ -2229,6 +2291,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "id": { "type": "string", "description": "Optional lowercase slug id (defaults to normalized name)." },
                 "prompt": { "type": "string", "description": "Optional visual/style prompt." },
                 "background": { "type": "string", "description": "Optional #rrggbb stage background (default #03050d)." },
+                "role": { "type": "string", "enum": ["adult", "child", "pet", "extra"] },
+                "height_cm": { "type": "integer", "description": "Character height in centimeters, within the chosen role's range." },
                 "wait": { "type": "boolean", "description": "Wait for async install completion before returning." }
             },
             "required": ["name"]

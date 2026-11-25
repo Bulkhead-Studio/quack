@@ -205,6 +205,12 @@ pub struct SoundPackTileView {
 #[derive(Debug, Clone, Default)]
 pub struct CharacterTileView {
     pub family_group_included: bool,
+    /// Back-to-front rank (0 is farthest/back).
+    pub depth_index: i32,
+    /// Configured display height in centimeters; zero selects the role or household default.
+    pub height_cm: i32,
+    pub height_min_cm: i32,
+    pub height_max_cm: i32,
     pub id: String,
     pub name: String,
     pub bg: Color,
@@ -696,6 +702,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_character_ready_text(&self, text: &str);
     fn on_presence_auto_sync_changed(&self, f: impl Fn(bool) + 'static);
     fn on_family_group_toggled(&self, f: impl Fn(String, bool) + 'static);
+    fn on_character_depth_move(&self, f: impl Fn(String, i32) + 'static);
+    fn on_character_height_changed(&self, f: impl Fn(String, i32) + 'static);
     fn on_character_enabled_toggled(&self, f: impl Fn(String, bool) + 'static);
     fn set_jobs(&self, jobs: &[JobCardView]);
     fn set_jobs_sheet_open(&self, open: bool);
@@ -735,6 +743,11 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     // ---- Project Quack v0 Apps & Optional Calendar Glance ----
     fn set_calendar_glance(&self, shown: bool, title: &str, when: &str);
     fn set_family_stage(&self, sprites: &[FamilySpriteView]);
+    fn update_family_motion(&self, sprites: &[(String, crate::presence::MemberMotion, Option<Image>)]);
+    fn set_stage_arrival(&self, frame: Option<&crate::presence::ArrivalFrame>);
+    fn stage_music_playing(&self) -> bool;
+    /// Return and clear one member tapped on the family stage.
+    fn take_stage_tap(&self) -> Option<String>;
     fn set_home_presence(&self, roster: Option<&crate::presence::PresenceRoster>, connection: &str);
     fn set_home_rooms(&self, rooms: &[String]);
     fn set_home_guest_available(&self, available: bool);
@@ -2168,6 +2181,10 @@ macro_rules! impl_screen {
                     .iter()
                     .map(|t| $m::CharacterTile {
                         family_group_included: t.family_group_included,
+                        depth_index: t.depth_index,
+                        height_cm: t.height_cm,
+                        height_min_cm: t.height_min_cm,
+                        height_max_cm: t.height_max_cm,
                         id: t.id.as_str().into(),
                         name: t.name.as_str().into(),
                         bg: t.bg,
@@ -2180,11 +2197,45 @@ macro_rules! impl_screen {
                         just_settled: t.just_settled,
                     })
                     .collect();
+                let current = $m::CompanionWindow::get_character_library_tiles(self);
+                if let Some(vm) = current.as_any().downcast_ref::<VecModel<$m::CharacterTile>>() {
+                    if vm.row_count() == rows.len()
+                        && (0..rows.len()).all(|idx| vm.row_data(idx).as_ref().is_some_and(|old| {
+                            old.id == rows[idx].id
+                                && old.family_group_included == rows[idx].family_group_included
+                                && old.depth_index == rows[idx].depth_index
+                                && old.height_cm == rows[idx].height_cm
+                                && old.height_min_cm == rows[idx].height_min_cm
+                                && old.height_max_cm == rows[idx].height_max_cm
+                                && old.name == rows[idx].name
+                                && old.bg == rows[idx].bg
+                                && old.thumb == rows[idx].thumb
+                                && old.active == rows[idx].active
+                                && old.enabled == rows[idx].enabled
+                                && old.generating == rows[idx].generating
+                                && old.stage == rows[idx].stage
+                                && old.progress == rows[idx].progress
+                                && old.just_settled == rows[idx].just_settled
+                        })) {
+                        return;
+                    }
+                    if vm.row_count() == rows.len()
+                        && (0..rows.len()).all(|idx| vm.row_data(idx).as_ref().is_some_and(|old| old.id == rows[idx].id)) {
+                        for (idx, row) in rows.into_iter().enumerate() {
+                            vm.set_row_data(idx, row);
+                        }
+                        return;
+                    }
+                }
                 $m::CompanionWindow::set_character_library_tiles(self, model!(rows))
             }
             fn upsert_character_tile(&self, tile: CharacterTileView) -> usize {
                 let row = $m::CharacterTile {
                     family_group_included: tile.family_group_included,
+                    depth_index: tile.depth_index,
+                    height_cm: tile.height_cm,
+                    height_min_cm: tile.height_min_cm,
+                    height_max_cm: tile.height_max_cm,
                     id: tile.id.as_str().into(),
                     name: tile.name.as_str().into(),
                     bg: tile.bg,
@@ -2226,6 +2277,12 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::on_family_group_toggled(self, move |id, included| {
                     f(id.into(), included)
                 })
+            }
+            fn on_character_depth_move(&self, f: impl Fn(String, i32) + 'static) {
+                $m::CompanionWindow::on_character_depth_move(self, move |id, rank| f(id.into(), rank))
+            }
+            fn on_character_height_changed(&self, f: impl Fn(String, i32) + 'static) {
+                $m::CompanionWindow::on_character_height_changed(self, move |id, height| f(id.into(), height))
             }
             fn on_character_enabled_toggled(&self, f: impl Fn(String, bool) + 'static) {
                 $m::CompanionWindow::on_character_enabled_toggled(self, move |id, en| {
@@ -2384,8 +2441,66 @@ macro_rules! impl_screen {
                     sprite: sprite.image.clone(), left: sprite.slot.x as f32, top: sprite.slot.y as f32,
                     w: sprite.slot.width as f32, h: sprite.slot.height as f32,
                     z_order: sprite.slot.z_order, leaving: sprite.leaving,
+                    dx: 0.0, dy: 0.0, sx: 1.0, sy: 1.0, motion_sprite: Image::default(),
                 }).collect::<Vec<_>>();
                 $m::CompanionWindow::set_family_sprites(self, model!(rows));
+            }
+            fn update_family_motion(&self, sprites: &[(String, crate::presence::MemberMotion, Option<Image>)]) {
+                let current = $m::CompanionWindow::get_family_sprites(self);
+                if let Some(vm) = current.as_any().downcast_ref::<VecModel<$m::FamilySprite>>() {
+                    for (id, motion, clip) in sprites {
+                        for idx in 0..vm.row_count() {
+                            if let Some(mut row) = vm.row_data(idx) {
+                                if row.id == id.as_str() {
+                                    let motion_sprite = clip.clone().unwrap_or_default();
+                                    if row.dx == motion.dx
+                                        && row.dy == motion.dy
+                                        && row.sx == motion.scale_x
+                                        && row.sy == motion.scale_y
+                                        && row.motion_sprite == motion_sprite
+                                    {
+                                        break;
+                                    }
+                                    row.dx = motion.dx;
+                                    row.dy = motion.dy;
+                                    row.sx = motion.scale_x;
+                                    row.sy = motion.scale_y;
+                                    row.motion_sprite = motion_sprite;
+                                    vm.set_row_data(idx, row);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            fn set_stage_arrival(&self, frame: Option<&crate::presence::ArrivalFrame>) {
+                let (active, bust, greeting, x, y, w, h, opacity, greeting_opacity, member) = match frame {
+                    Some(f) => (true, f.bust.clone(), f.greeting.clone(), f.peek_x, f.peek_y,
+                        f.peek_w, f.peek_h, f.peek_opacity, f.greeting_opacity, f.slug.clone()),
+                    None => (false, Image::default(), String::new(), 0.0, 0.0, 0.0, 0.0,
+                        0.0, 0.0, String::new()),
+                };
+                $m::CompanionWindow::set_stage_arrival_active(self, active);
+                $m::CompanionWindow::set_stage_arrival_bust(self, bust);
+                $m::CompanionWindow::set_stage_arrival_greeting(self, greeting.into());
+                $m::CompanionWindow::set_stage_arrival_x(self, x);
+                $m::CompanionWindow::set_stage_arrival_y(self, y);
+                $m::CompanionWindow::set_stage_arrival_w(self, w);
+                $m::CompanionWindow::set_stage_arrival_h(self, h);
+                $m::CompanionWindow::set_stage_arrival_opacity(self, opacity);
+                $m::CompanionWindow::set_stage_arrival_greeting_opacity(self, greeting_opacity);
+                $m::CompanionWindow::set_stage_arrival_member(self, member.into());
+            }
+            fn stage_music_playing(&self) -> bool {
+                $m::CompanionWindow::get_music_playing(self) && !$m::CompanionWindow::get_music_paused(self)
+            }
+            fn take_stage_tap(&self) -> Option<String> {
+                let id = $m::CompanionWindow::get_stage_tap_pending(self);
+                if id.is_empty() { None } else {
+                    $m::CompanionWindow::set_stage_tap_pending(self, "".into());
+                    Some(id.into())
+                }
             }
             fn set_home_presence(&self, roster: Option<&crate::presence::PresenceRoster>, connection: &str) {
                 use crate::presence::PresenceSource;

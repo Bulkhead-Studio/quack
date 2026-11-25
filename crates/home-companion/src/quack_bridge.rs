@@ -32,7 +32,7 @@ use quack_agent::lyrics::{SyncedLyrics, active_lyric_window};
 use quack_agent::mcp_server;
 use quack_agent::policy::CallerPrincipal;
 use quack_agent::state::{
-    ClockFace, FocusMode, HomeAdapter, LauncherMode, SettingsPatch,
+    ClockFace, DeviceSettings, FocusMode, HomeAdapter, LauncherMode, SettingsPatch,
 };
 use quack_agent::tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
 use quack_agent::trace::{ActiveTurnTimer, ToolTraceEntry};
@@ -50,7 +50,7 @@ use slint::{Color, Image};
 use crate::camera_ui::CameraPrivacyMonitor;
 use crate::config::{Config, FocusCfg, QuackWakeCfg};
 use crate::core::{CoreEvent, MicControl, UiCommand, UiEvent};
-use crate::presence::{self, GatheringSpriteLoader, PresenceConfig, PresenceRoster, StageMode};
+use crate::presence::{self, GatheringSpriteLoader, PresenceConfig, PresenceRoster, StageDirector, StageMood};
 use crate::ui::bidi::wrap_rtl_isolate;
 use crate::ui::character_switch::{
     CharacterSwitcher, discover_character_packs,
@@ -117,6 +117,7 @@ pub struct QuackApplianceController {
     active_home_sheet: Mutex<Option<String>>,
     roster: Arc<Mutex<Option<PresenceRoster>>>,
     presence_config: PresenceConfig,
+    stage_animations: bool,
     focus_config: FocusCfg,
     state_dir: PathBuf,
     character_dir: PathBuf,
@@ -133,6 +134,8 @@ pub struct QuackApplianceController {
     qa_rx: Mutex<tokio::sync::mpsc::Receiver<crate::quack_qa::Request>>,
     #[cfg(feature = "qa")]
     qa_next_voice: Mutex<Option<Arc<dyn VoiceSession>>>,
+    #[cfg(feature = "qa")]
+    qa_home_fixture: Option<Arc<crate::quack_qa::QaDemoHomeAdapter>>,
     touch_tx: tokio::sync::mpsc::UnboundedSender<(&'static str, Value)>,
 }
 
@@ -222,11 +225,13 @@ impl QuackApplianceController {
         let runtime = QuackRuntime::new(rt_cfg)?;
         discover_local_sound_packs(&packs_dir, &runtime);
         #[cfg(feature = "qa")]
+        let qa_home_fixture = (std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some()
+            && !runtime.home_configured())
+            .then(|| Arc::new(crate::quack_qa::QaDemoHomeAdapter::new()));
+        #[cfg(feature = "qa")]
         if std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some() {
-            if !runtime.home_configured() {
-                runtime
-                    .ctx
-                    .attach_home(Arc::new(crate::quack_qa::QaDemoHomeAdapter::new()));
+            if let Some(home) = &qa_home_fixture {
+                runtime.ctx.attach_home(home.clone());
                 runtime.ctx.home_refresh.notify_one();
             }
             if runtime.ctx.sounds.list_packs().is_empty() {
@@ -273,6 +278,8 @@ impl QuackApplianceController {
             qa_rx: Mutex::new(qa_rx),
             #[cfg(feature = "qa")]
             qa_next_voice: Mutex::new(None),
+            #[cfg(feature = "qa")]
+            qa_home_fixture,
             tokio_rt,
             runtime,
             model: cfg.quack.model.clone(),
@@ -290,6 +297,7 @@ impl QuackApplianceController {
             active_lyrics: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
             presence_config: cfg.quack.presence.clone(),
+            stage_animations: cfg.screen.animations,
             focus_config: cfg.quack.focus.clone(),
             state_dir: cfg.state_dir(),
             character_dir: PathBuf::from(&cfg.character.dir),
@@ -1575,19 +1583,20 @@ impl QuackApplianceController {
         screen.set_dial_name(&self.airplay_device_name);
 
         // 2. Active Character & Character Library (off-by-default on pure #000000).
-        let single_member = self.roster.lock().unwrap().as_ref().and_then(|roster|
-            roster.single_member_with_selection(
+        let roster = self.roster.lock().unwrap().clone();
+        let selected = roster.as_ref().map(|roster| {
+            roster.gathering_with_options(
                 settings.presence_auto_sync,
                 &settings.custom_family_group,
                 &settings.disabled_characters,
+                self.presence_config.effective_max_members(),
             )
-        );
-        let character_id = single_member.as_ref().map_or(settings.active_character_id.as_str(), |member| member.slug.as_str());
+        }).unwrap_or_default();
+        let single_member = selected.first().filter(|_| selected.len() == 1);
+        let character_id = single_member.map_or(settings.active_character_id.as_str(), |member| member.slug.as_str());
         screen.set_character_id(character_id);
         screen.set_character_scale(
-            self.presence_config
-                .role_for_kit(character_id)
-                .single_stage_scale(),
+            self.stage_role(roster.as_ref(), character_id).single_stage_scale(),
         );
         if settings.character_visible {
             if let Some(switcher) = char_switcher {
@@ -1621,13 +1630,18 @@ impl QuackApplianceController {
             }
         }
 
-        let char_tiles: Vec<CharacterTileView> = ctx
-            .characters
-            .list(
-                &settings.active_character_id,
-                settings.character_visible,
-                &settings.disabled_characters,
-            )
+        let mut characters = ctx.characters.list(
+            &settings.active_character_id,
+            settings.character_visible,
+            &settings.disabled_characters,
+        );
+        characters.sort_by(|a, b| {
+            (self.stage_role(roster.as_ref(), &a.id).is_extra(), &a.name, &a.id)
+                .cmp(&(self.stage_role(roster.as_ref(), &b.id).is_extra(), &b.name, &b.id))
+        });
+        let ids: Vec<_> = characters.iter().map(|c| c.id.clone()).collect();
+        let depth = self.stage_depth_order(roster.as_ref(), &ids, &settings);
+        let char_tiles: Vec<CharacterTileView> = characters
             .into_iter()
             .map(|c| {
                 let (r, g, b) = parse_hex_rgb(&c.background).unwrap_or((0x03, 0x05, 0x0d));
@@ -1641,8 +1655,15 @@ impl QuackApplianceController {
                 } else {
                     settings.character_visible && settings.active_character_id == c.id
                 };
+                let role = self.stage_role(roster.as_ref(), &c.id);
+                let profile = quack_agent::character::height_profile(role.as_str()).unwrap();
+                let height_cm = self.stage_height(roster.as_ref(), &settings, &c.id, role);
                 CharacterTileView {
                     family_group_included,
+                    height_cm: height_cm.round() as i32,
+                    height_min_cm: i32::from(profile.min_cm),
+                    height_max_cm: i32::from(profile.max_cm),
+                    depth_index: depth.iter().position(|id| id == &c.id).unwrap_or(0) as i32,
                     id: c.id,
                     name: c.name,
                     bg: Color::from_rgb_u8(r, g, b),
@@ -2021,6 +2042,45 @@ impl QuackApplianceController {
         screen.set_home_presence(roster.as_ref(), connection);
     }
 
+    fn stage_role(&self, roster: Option<&PresenceRoster>, id: &str) -> presence::MemberRole {
+        roster.and_then(|roster| roster.installed_member(id))
+            .map_or_else(|| self.presence_config.role_for_kit(id), |member| member.role)
+    }
+
+    fn stage_height(
+        &self,
+        roster: Option<&PresenceRoster>,
+        settings: &DeviceSettings,
+        id: &str,
+        role: presence::MemberRole,
+    ) -> f32 {
+        let profile = quack_agent::character::height_profile(role.as_str()).unwrap();
+        settings.character_heights_cm.get(id).map(|&cm| f32::from(cm))
+            .or_else(|| roster.and_then(|roster| roster.configured_member_height_cm(id)))
+            .or_else(|| self.presence_config.height_cm_for(id))
+            .or_else(|| roster.and_then(|roster| roster.kit_height_cm(id)))
+            .unwrap_or(f32::from(profile.default_cm))
+            .clamp(f32::from(profile.min_cm), f32::from(profile.max_cm))
+    }
+
+    fn stage_depth_order(
+        &self,
+        roster: Option<&PresenceRoster>,
+        ids: &[String],
+        settings: &DeviceSettings,
+    ) -> Vec<String> {
+        let order = if settings.character_order.is_empty() {
+            &self.presence_config.order
+        } else {
+            &settings.character_order
+        };
+        let heights = ids.iter().map(|id| {
+            let role = self.stage_role(roster, id);
+            (id.clone(), self.stage_height(roster, settings, id, role))
+        }).collect();
+        presence::effective_depth_order(ids, |id| self.stage_role(roster, id), &heights, order)
+    }
+
     /// Bind Slint touchscreen callbacks straight into `QuackRuntime` (`CallerPrincipal::TouchUi`)
     /// so touch, voice, `quackctl`, and MCP share ONE single governed Rust Tool Registry.
     pub fn wire_screen_callbacks(screen: &impl Screen, controller: Arc<QuackApplianceController>) {
@@ -2034,6 +2094,31 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_presence_auto_sync_changed(move |enabled| {
                 c.invoke_touch("settings.patch", json!({ "presence_auto_sync": enabled }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_character_depth_move(move |id, rank| {
+                let settings = c.runtime.ctx.settings.get();
+                let mut ids = c.runtime.ctx.characters.list(
+                    &settings.active_character_id,
+                    settings.character_visible,
+                    &settings.disabled_characters,
+                ).into_iter().map(|kit| kit.id).collect::<Vec<_>>();
+                ids.sort();
+                let roster = c.roster.lock().unwrap();
+                let mut order = c.stage_depth_order(roster.as_ref(), &ids, &settings);
+                if let Some(index) = order.iter().position(|member| member == &id) {
+                    order.remove(index);
+                    order.insert((rank.max(0) as usize).min(order.len()), id);
+                    c.invoke_touch("settings.patch", json!({ "character_order": order }));
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_character_height_changed(move |id, cm| {
+                c.invoke_touch("settings.patch", json!({ "character_heights_cm": { (id): cm } }));
             });
         }
         {
@@ -2556,6 +2641,14 @@ pub struct QuackUiDriver {
     gathering_loader: Option<GatheringSpriteLoader>,
     family_sprites: Vec<crate::ui::FamilySpriteView>,
     gathering_exit: Option<Instant>,
+    stage_members: Vec<presence::GatheringMember>,
+    stage_pose: character::State,
+    stage_mood: StageMood,
+    stage_director: Option<StageDirector>,
+    stage_motion_revision: Option<u64>,
+    stage_visible: bool,
+    stage_presence: Option<PresenceRoster>,
+    pending_arrival: Option<(String, Instant)>,
     active_sound_source: Option<SourceId>,
     active_sound_in_voice: bool,
     ready_events: tokio::sync::broadcast::Receiver<quack_agent::sounds_pipeline::PackReadyEvent>,
@@ -2584,6 +2677,10 @@ impl QuackUiDriver {
             .ok();
         let initial_app = controller.runtime().ctx.settings.get().active_app;
         let ready_events = controller.runtime.ctx.sounds_pipeline.subscribe_ready();
+        let (min, max) = controller.presence_config.heartbeat_window_secs();
+        let stage_director = controller.stage_animations
+            .then(|| StageDirector::new(min, max))
+            .and_then(|result| result.map_err(|err| log::warn!("stage director: {err}")).ok());
         Self {
             controller,
             switcher,
@@ -2619,6 +2716,14 @@ impl QuackUiDriver {
                 .ok(),
             family_sprites: Vec::new(),
             gathering_exit: None,
+            stage_members: Vec::new(),
+            stage_pose: character::State::Idle,
+            stage_mood: StageMood::Idle,
+            stage_director,
+            stage_motion_revision: None,
+            stage_visible: false,
+            stage_presence: None,
+            pending_arrival: None,
             active_sound_source: None,
             active_sound_in_voice: false,
             ready_events,
@@ -2728,7 +2833,7 @@ impl QuackUiDriver {
         self.controller.mark_ui_dirty();
     }
 
-    /// Called every 20 ms from `renderer::run`'s Slint drain timer.
+    /// Called by the Quack frame timer in `renderer::run`.
     pub fn poll(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
         #[cfg(feature = "qa")]
         let poll_started = Instant::now();
@@ -2737,7 +2842,11 @@ impl QuackUiDriver {
         if portrait != self.last_portrait {
             self.last_portrait = portrait;
             // Re-layout pre-decoded gathering sprites for the new viewport with zero disk I/O.
-            self.project_gathering(screen);
+            self.stage_motion_revision = None;
+            self.pending_arrival = None;
+            if let Some(director) = self.stage_director.as_mut() {
+                director.clear();
+            }
             self.controller.mark_ui_dirty();
         }
         let settings = self.controller.runtime.ctx.settings.get();
@@ -2830,6 +2939,7 @@ impl QuackUiDriver {
             self.project(screen);
             self.last_sync = Instant::now();
         }
+        self.poll_stage_motion(screen);
         self.play_sound_when_quiet();
         // The queue also holds notifications emitted before the driver subscribed.
         while !matches!(self.ready_events.try_recv(),
@@ -2861,6 +2971,16 @@ impl QuackUiDriver {
         value["character_state"] = json!(self.switcher.as_ref()
             .and_then(CharacterSwitcher::qa_pose_state)
             .map(|state| format!("{state:?}")));
+        value["stage_mood"] = json!(self.stage_mood.as_str());
+        value["stage_pose"] = json!(format!("{:?}", self.stage_pose));
+        value["stage_order"] = json!(self.stage_members.iter().map(|member| &member.slug).collect::<Vec<_>>());
+        value["stage_sprites"] = json!(self.family_sprites.iter().filter(|sprite| !sprite.leaving)
+            .map(|sprite| json!({"id": sprite.id, "bounds": [sprite.slot.x, sprite.slot.y, sprite.slot.width, sprite.slot.height]}))
+            .collect::<Vec<_>>());
+        value["stage_solo"] = json!(self.stage_director.as_ref().and_then(|director| director.active_solo())
+            .map(|(id, action, _, _)| json!({"id": id, "action": action})));
+        value["stage_arrival"] = json!(self.stage_director.as_ref().and_then(|director| director.active_arrival(Instant::now()))
+            .map(|arrival| json!({"id": arrival.slug, "progress": arrival.progress, "width": arrival.peek_w, "height": arrival.peek_h})));
         value["sound_playing"] = json!(self.active_sound_source.is_some_and(|id| self.player.is_active(id)));
         value["silent_lease_active"] = json!(self.qa.lease.as_ref().is_some_and(|l| !l.audible));
         value["audio_tap"] = serde_json::to_value(self.player.tap_snapshot()).unwrap_or_else(|_| json!({}));
@@ -2936,6 +3056,11 @@ impl QuackUiDriver {
                 "visible": s.character_visible,
             }),
         );
+        let current = self.controller.runtime.ctx.settings.get();
+        let mut heights = current.character_heights_cm.keys()
+            .map(|id| (id.clone(), None))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        heights.extend(s.character_heights_cm.iter().map(|(id, &cm)| (id.clone(), Some(cm))));
         self.invoke_qa_restore(
             "settings.patch",
             json!({
@@ -2943,6 +3068,9 @@ impl QuackUiDriver {
                 "character_visible": s.character_visible,
                 "clock_face": s.clock_face,
                 "presence_auto_sync": s.presence_auto_sync,
+                "custom_family_group": s.custom_family_group,
+                "character_order": s.character_order,
+                "character_heights_cm": heights,
                 "launcher": s.launcher,
                 "brightness": s.brightness,
             }),
@@ -3255,11 +3383,13 @@ impl QuackUiDriver {
                         let save_dir = args["save_dir"].as_str().map(PathBuf::from);
                         let include_b64 = args["include_base64"].as_bool().unwrap_or(false);
                         let include_frames_b64 = args["include_frames_base64"].as_bool().unwrap_or(false);
+                        let thumb_width = args["thumb_width"].as_u64().unwrap_or(320).clamp(160, 640) as u32;
                         self.controller.tokio_rt.spawn_blocking(move || {
                             let res = crate::quack_qa::encode_filmstrip_with_frames(
                                 &rec.frames,
                                 save_dir.as_deref(),
                                 include_frames_b64,
+                                thumb_width,
                             )
                             .map(|(png, mut meta)| {
                                 if include_b64 {
@@ -3316,6 +3446,31 @@ impl QuackUiDriver {
                         let _ = reply.send(Err(format!("unknown qa.audio_tap action '{other}'")));
                     }
                 }
+            }
+            "qa.stage_fixture" => {
+                let result = (|| {
+                    let fixture = self.controller.qa_home_fixture.as_ref().ok_or("requires simulator fixtures")?;
+                    if !self.qa.lease.as_ref().is_some_and(|lease| !lease.audible) {
+                        return Err("requires a silent QA lease".to_string());
+                    }
+                    if let Some(bool_value) = args["music"].as_bool() {
+                        let music = bool_value.then(|| MusicView {
+                            title: "Stage rehearsal".into(),
+                            artist: "Simulator".into(),
+                            ..Default::default()
+                        });
+                        screen.set_music(music.as_ref());
+                        screen.set_music_cover(None, false);
+                        self.controller.mark_ui_dirty();
+                    } else {
+                        let id = args["id"].as_str().ok_or("missing fixture ID")?;
+                        let home = args["home"].as_bool().ok_or("missing home flag")?;
+                        fixture.set_stage_presence(id, home)?;
+                        self.controller.runtime.ctx.home_refresh.notify_one();
+                    }
+                    Ok(json!({"ok": true}))
+                })();
+                let _ = reply.send(result);
             }
             "qa.voice" => {
                 self.ensure_silent_qa_lease(120);
@@ -4136,38 +4291,87 @@ impl QuackUiDriver {
 
     fn project_gathering(&mut self, screen: &impl Screen) {
         let settings = self.controller.runtime.ctx.settings.get();
+        let config = &self.controller.presence_config;
         let roster = self.controller.roster.lock().unwrap().clone();
+        let mood = match settings.focus_mode {
+            FocusMode::Sleep => StageMood::Sleep,
+            FocusMode::DoNotDisturb => StageMood::Dnd,
+            FocusMode::Off => match self.last_state {
+                character::State::Listening | character::State::Thinking | character::State::Speaking => StageMood::Voice,
+                _ if screen.stage_music_playing() => StageMood::Music,
+                _ => StageMood::Idle,
+            },
+        };
+        self.stage_mood = mood;
+        let now = Instant::now();
+        let track_arrivals = settings.character_visible
+            && settings.presence_auto_sync
+            && config.arrival_animations_enabled()
+            && matches!(mood, StageMood::Idle | StageMood::Music)
+            && screen.get_page() == "home"
+            && !screen.get_control_open();
+        if track_arrivals {
+            if let Some((next, previous)) = roster.as_ref().zip(self.stage_presence.as_ref())
+                && let Some(id) = next.arrivals_since(previous).next()
+            {
+                self.pending_arrival = Some((id.to_owned(), now));
+            }
+        } else {
+            self.pending_arrival = None;
+        }
+        // Keep the baseline current while the stage is hidden or in Focus so stale
+        // Home Assistant transitions do not play when it becomes visible again.
+        self.stage_presence = roster.clone();
+
         let Some(loader) = self.gathering_loader.as_mut() else {
             return;
         };
+        let max_members = config.effective_max_members();
         let mut members = roster
             .as_ref()
+            .filter(|_| settings.character_visible)
             .map(|roster| {
-                roster.gathering_with_selection(
+                let mut selected = roster.gathering_with_options(
                     settings.presence_auto_sync,
                     &settings.custom_family_group,
                     &settings.disabled_characters,
-                )
+                    max_members,
+                );
+                // The classic single character handles live voice poses and
+                // conversation animations when there is no gathering.
+                if selected.is_empty() && mood != StageMood::Voice {
+                    selected.extend(roster.installed_member(&settings.active_character_id).cloned());
+                }
+                if selected.len() == 1 && mood == StageMood::Voice {
+                    selected.clear();
+                }
+                selected
             })
             .unwrap_or_default();
-        if StageMode::resolve(settings.character_visible, true, &members) != StageMode::FamilyGathering
-        {
-            members.clear();
-        }
-        loader.request(&members);
-        if settings.character_visible && !members.is_empty() && !loader.all_ready(&members) {
+        let order = if settings.character_order.is_empty() { &config.order } else { &settings.character_order };
+        let heights: HashMap<_, _> = members.iter().map(|member| {
+            (member.slug.clone(), self.controller.stage_height(roster.as_ref(), &settings, &member.slug, member.role))
+        }).collect();
+        presence::sort_back_to_front(&mut members, order, &heights);
+        let pose = mood.pose_state();
+        loader.request_with_state(&members, pose, max_members);
+        if !loader.all_ready_state(&members, pose, max_members) {
             return;
         }
+        members.retain(|member| loader.peek_state(member, pose).is_some());
         let size = screen.window().size();
         let portrait = size.width > 0 && size.height > 0 && size.width < size.height;
-        let slots = presence::layout_members_in(&members, portrait, |member| {
-            loader.peek(member).map(|sprite| sprite.aspect())
-        });
+        let slots = presence::layout_members_with_heights_in(
+            &members,
+            portrait,
+            |member| loader.peek_state(member, pose).map(|sprite| sprite.aspect()),
+            |member| heights.get(&member.slug).copied(),
+        );
         let mut next = members
             .iter()
             .zip(slots)
             .filter_map(|(member, slot)| {
-                let sprite = loader.peek(member)?;
+                let sprite = loader.peek_state(member, pose)?;
                 Some(crate::ui::FamilySpriteView {
                     id: member.slug.clone(),
                     name: member.name.clone(),
@@ -4178,7 +4382,7 @@ impl QuackUiDriver {
             })
             .collect::<Vec<_>>();
 
-        if settings.character_visible && !settings.focus_mode.is_sleep() {
+        if settings.character_visible && matches!(mood, StageMood::Idle | StageMood::Music) {
             let exiting_now = self
                 .family_sprites
                 .iter()
@@ -4200,8 +4404,7 @@ impl QuackUiDriver {
                 }
             }
         }
-        if self
-            .family_sprites
+        if self.stage_pose != pose || self.family_sprites
             .iter()
             .map(|sprite| (&sprite.id, sprite.slot, sprite.leaving))
             .ne(next
@@ -4210,7 +4413,75 @@ impl QuackUiDriver {
         {
             screen.set_family_stage(&next);
             self.family_sprites = next;
+            self.stage_motion_revision = None;
         }
+        self.stage_pose = pose;
+        self.stage_members = members;
+    }
+
+    fn poll_stage_motion(&mut self, screen: &impl Screen) {
+        let tapped = screen.take_stage_tap();
+        let Some(director) = self.stage_director.as_mut() else {
+            return;
+        };
+        let settings = self.controller.runtime.ctx.settings.get();
+        if screen.get_page() != "home" || screen.get_control_open() || !settings.character_visible {
+            if self.stage_visible {
+                self.stage_visible = false;
+                director.clear();
+                screen.update_family_motion(&[]);
+                screen.set_stage_arrival(None);
+                self.stage_motion_revision = None;
+            }
+            self.pending_arrival = None;
+            return;
+        }
+        self.stage_visible = true;
+        let now = Instant::now();
+        if !settings.presence_auto_sync {
+            director.cancel_arrival();
+            self.pending_arrival = None;
+        }
+        let speaker = if self.last_state == character::State::Speaking {
+            self.stage_members.iter()
+                .find(|member| member.slug == settings.active_character_id)
+                .or_else(|| self.stage_members.first())
+                .map(|member| member.slug.as_str())
+        } else {
+            None
+        };
+        director.sync(now, self.stage_mood, &self.stage_members, speaker);
+        if let Some((id, at)) = self.pending_arrival.take()
+            && now.duration_since(at) < Duration::from_secs(3)
+            && matches!(self.stage_mood, StageMood::Idle | StageMood::Music)
+            && settings.presence_auto_sync
+        {
+            if let Some(member) = self.stage_members.iter().find(|member| member.slug == id)
+                && let Some(sprite) = self.family_sprites.iter().find(|sprite| sprite.id == id)
+                && let Some(bust) = self.gathering_loader.as_ref().and_then(|loader| loader.bust(member))
+            {
+                director.trigger_arrival(now, member, sprite.slot, bust.clone(), self.stage_mood);
+            } else {
+                self.pending_arrival = Some((id, at));
+            }
+        }
+        if let Some(id) = tapped {
+            director.tap_member_now(now, &id);
+        }
+        director.poll(now);
+        let revision = director.motion_revision();
+        if self.stage_motion_revision == Some(revision) {
+            return;
+        }
+        let solo = director.active_solo();
+        let sprites = self.stage_members.iter().enumerate().map(|(index, member)| {
+            let clip = solo.filter(|(id, _, _, _)| *id == member.slug)
+                .and_then(|(_, _, image, _)| image.cloned());
+            (member.slug.clone(), director.member_motion(now, member, index), clip)
+        }).collect::<Vec<_>>();
+        screen.update_family_motion(&sprites);
+        screen.set_stage_arrival(director.active_arrival(now).as_ref());
+        self.stage_motion_revision = Some(revision);
     }
 
     fn project_youtube(&mut self, screen: &impl Screen) {

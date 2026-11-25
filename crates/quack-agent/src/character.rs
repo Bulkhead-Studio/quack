@@ -56,6 +56,43 @@ pub struct CharacterPack {
     pub dir: PathBuf,
 }
 
+/// Stage height defaults and supported ranges, in centimeters.
+#[derive(Debug, Clone, Copy)]
+pub struct HeightProfile {
+    pub min_cm: u16,
+    pub default_cm: u16,
+    pub max_cm: u16,
+}
+
+pub fn height_profile(role: &str) -> Option<HeightProfile> {
+    let (min_cm, default_cm, max_cm) = match role {
+        "adult" | "guest" => (140, 180, 210),
+        "child" => (50, 72, 150),
+        "pet" => (25, 105, 160),
+        "extra" => (100, 195, 280),
+        _ => return None,
+    };
+    Some(HeightProfile { min_cm, default_cm, max_cm })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterPresence {
+    pub role: String,
+    pub height_cm: u16,
+}
+
+impl CharacterPresence {
+    pub fn new(role: &str, height_cm: Option<u16>) -> Result<Self, String> {
+        let role = role.trim().to_ascii_lowercase();
+        let profile = height_profile(&role).ok_or("role must be adult, child, pet, or extra")?;
+        let cm = height_cm.unwrap_or(profile.default_cm);
+        if !(profile.min_cm..=profile.max_cm).contains(&cm) {
+            return Err(format!("height for {role} must be {}–{} cm", profile.min_cm, profile.max_cm));
+        }
+        Ok(Self { role, height_cm: cm })
+    }
+}
+
 /// Summary entry returned by `character.list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterListItem {

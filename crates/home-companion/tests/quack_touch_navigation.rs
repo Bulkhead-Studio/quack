@@ -181,14 +181,21 @@ fn test_focus_tile_cycles_and_projects_character_state() {
         assert_eq!(snap["night_layout"], night, "{snap}");
         assert_eq!(snap["dnd"], quiet, "{snap}");
         assert_eq!(snap["character_state"], if night { "Sleeping" } else { "Idle" }, "{snap}");
-        assert_eq!(snap["dnd_prop"], mode == "do_not_disturb", "{snap}");
+        let pose = match mode {
+            "sleep" => "Sleeping",
+            "do_not_disturb" => "Muted",
+            _ => "Idle",
+        };
+        assert!(app.wait(Duration::from_secs(3), |a| a.snap()["stage_pose"] == pose));
+        assert_eq!(app.snap()["dnd_prop"], false);
     }
 
     app.call("focus.set", json!({"mode":"do_not_disturb"}));
     app.call("settings.patch", json!({"presence_auto_sync":true}));
     assert!(app.wait(Duration::from_secs(3), |a| a.snap()["family_gathering"] == true));
     app.settle(ANIMATE);
-    assert_eq!(app.snap()["dnd_prop"], true);
+    assert_eq!(app.snap()["stage_pose"], "Muted");
+    assert_eq!(app.snap()["dnd_prop"], false);
 }
 
 #[test]

@@ -1826,6 +1826,10 @@ export component QuackSoundsLibrary inherits Rectangle {
 // One installed character Pack tile in the Character Library (compact portrait thumbnail only).
 export struct CharacterTile {
     family-group-included: bool,
+    depth-index: int,
+    height-cm: int,
+    height-min-cm: int,
+    height-max-cm: int,
     id: string,
     name: string,
     bg: color,
@@ -1851,6 +1855,8 @@ component CharacterLibraryCard inherits Rectangle {
     callback selected(string);
     callback enabled-toggled(string, bool);
     callback family-group-toggled(string, bool);
+    callback depth-move(string, int);
+    callback height-changed(string, int);
 
     property <float> pct: clamp(root.item.progress, 0.06, 0.999);
     // Presence mode 3-state: 0 = Off, 1 = When Home, 2 = Always On.
@@ -1861,7 +1867,7 @@ component CharacterLibraryCard inherits Rectangle {
     property <bool> card-lit: root.presence-auto-sync ? root.item.enabled : root.manual-on;
 
     width: 204px;
-    height: 316px;
+    height: 374px;
     border-radius: 22px;
     transform-scale: card-touch.pressed ? 0.96 : 1.0;
     background: root.item.generating ? #0e1016 : #0a0c12;
@@ -2065,6 +2071,41 @@ component CharacterLibraryCard inherits Rectangle {
         }
     }
 
+    // Depth is household-visible and editable with two accessible controls; the face plate stays clear.
+    if !root.item.generating: HorizontalLayout {
+        x: 10px;
+        y: 308px;
+        width: parent.width - 20px;
+        height: 28px;
+        spacing: 6px;
+        Text { text: "Layer"; color: Theme.text-3; font-size: 13px; vertical-alignment: center; }
+        Rectangle {
+            width: 68px; height: 28px; border-radius: 14px; background: #11131a;
+            Text { text: "Back"; color: Theme.text-2; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+            TouchArea { accessible-role: button; accessible-label: "Move character backward"; clicked => { root.depth-move(root.item.id, max(0, root.item.depth-index - 1)); } }
+        }
+        Rectangle {
+            width: 68px; height: 28px; border-radius: 14px; background: #11131a;
+            Text { text: "Front"; color: Theme.text-2; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+            TouchArea { accessible-role: button; accessible-label: "Move character forward"; clicked => { root.depth-move(root.item.id, root.item.depth-index + 1); } }
+        }
+    }
+    if !root.item.generating: HorizontalLayout {
+        x: 10px; y: 338px; width: parent.width - 20px; height: 28px; spacing: 6px;
+        Text { text: "Height"; color: Theme.text-3; font-size: 12px; vertical-alignment: center; }
+        Text { text: (root.item.height-cm > 0 ? root.item.height-cm : 170) + " cm"; color: Theme.text; font-size: 14px; vertical-alignment: center; }
+        Rectangle {
+            width: 32px; height: 28px; border-radius: 14px; background: #11131a;
+            Text { text: "−"; color: Theme.text; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
+            TouchArea { accessible-role: button; accessible-label: "Decrease character height"; clicked => { root.height-changed(root.item.id, max(root.item.height-min-cm > 0 ? root.item.height-min-cm : 1, (root.item.height-cm > 0 ? root.item.height-cm : 170) - 5)); } }
+        }
+        Rectangle {
+            width: 32px; height: 28px; border-radius: 14px; background: #11131a;
+            Text { text: "+"; color: Theme.text; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
+            TouchArea { accessible-role: button; accessible-label: "Increase character height"; clicked => { root.height-changed(root.item.id, min(root.item.height-max-cm > 0 ? root.item.height-max-cm : 999, (root.item.height-cm > 0 ? root.item.height-cm : 170) + 5)); } }
+        }
+    }
+
     // Reactive in-place generating card overlay (quiet obsidian + circular gold progress arc + stage + 2px edge).
     Rectangle {
         x: 1px;
@@ -2192,6 +2233,8 @@ export component QuackCharacterLibrary inherits Rectangle {
     callback character-selected(string);
     callback character-enabled-toggled(string, bool);
     callback family-group-toggled(string, bool);
+    callback character-depth-move(string, int);
+    callback character-height-changed(string, int);
     callback presence-auto-sync-changed(bool);
     callback back();
     callback talk-clicked();
@@ -2301,22 +2344,27 @@ export component QuackCharacterLibrary inherits Rectangle {
     }
 
     // Responsive scrollable 5-column (landscape) or 3-column (portrait) portrait card grid.
-    char-grid := Flickable {
-        property <length> grid-x: root.portrait ? 74px : 90px;
-        x: self.grid-x;
-        y: root.ready-text != "" ? 144px : 114px;
-        width: root.width - self.grid-x * 2;
-        height: root.height - (root.ready-text != "" ? 344px : 314px);
-        content-height: max(self.height, ceil(root.characters.length / root.grid-cols) * 336px - 20px);
+    Rectangle {
+      x: root.portrait ? 74px : 90px;
+      y: root.ready-text != "" ? 144px : 114px;
+      width: root.width - self.x * 2;
+      height: root.height - (root.ready-text != "" ? 344px : 314px);
+      clip: true;
+      char-grid := Flickable {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        content-height: max(self.height, ceil(root.characters.length / root.grid-cols) * 394px - 20px);
 
-        property <length> single-row-y: root.characters.length <= root.grid-cols ? (self.height - 316px) / 2 : 0px;
+        property <length> single-row-y: root.characters.length <= root.grid-cols ? (self.height - 374px) / 2 : 0px;
         property <length> row-offset-x: root.characters.length < root.grid-cols
             ? (self.width - (root.characters.length * 204px + max(0, root.characters.length - 1) * 20px)) / 2
             : 0px;
 
         for c[i] in root.characters: CharacterLibraryCard {
             x: char-grid.row-offset-x + mod(i, root.grid-cols) * (204px + 20px);
-            y: char-grid.single-row-y + floor(i / root.grid-cols) * (316px + 20px);
+            y: char-grid.single-row-y + floor(i / root.grid-cols) * (374px + 20px);
             item: c;
             presence-auto-sync: root.presence-auto-sync;
             still: root.still;
@@ -2326,10 +2374,13 @@ export component QuackCharacterLibrary inherits Rectangle {
             family-group-toggled(id, included) => {
                 root.family-group-toggled(id, included);
             }
+            depth-move(id, rank) => { root.character-depth-move(id, rank); }
+            height-changed(id, height) => { root.character-height-changed(id, height); }
             enabled-toggled(id, en) => {
                 root.character-enabled-toggled(id, en);
             }
         }
+      }
     }
 
     // Clean 3-slot bottom action band with ~42px safe-area margin above bottom edge.

@@ -30,10 +30,11 @@ pub enum State {
     TimerFinished,
     /// Night mode (the body's schedule): asleep. Without its own pose the body dims idle.
     Sleeping,
+    Music,
 }
 
 impl State {
-    pub const ALL: [State; 9] = [
+    pub const ALL: [State; 10] = [
         State::Idle,
         State::Listening,
         State::Thinking,
@@ -43,6 +44,7 @@ impl State {
         State::Muted,
         State::TimerFinished,
         State::Sleeping,
+        State::Music,
     ];
 
     pub fn name(self) -> &'static str {
@@ -56,13 +58,14 @@ impl State {
             State::Muted => "muted",
             State::TimerFinished => "timer_finished",
             State::Sleeping => "sleeping",
+            State::Music => "music_pose",
         }
     }
 
     /// The pose drawn when this state has none; `None` for the required states.
     pub fn fallback(self) -> Option<State> {
         match self {
-            State::Offline | State::Muted | State::Sleeping => Some(State::Idle),
+            State::Offline | State::Muted | State::Sleeping | State::Music => Some(State::Idle),
             // The presenting hand: "here it is" (the error pose looked sorry about the eggs).
             State::TimerFinished => Some(State::Speaking),
             _ => None,
@@ -149,7 +152,7 @@ pub struct Character {
 }
 
 /// The animations a character may have (characters/README.md, "Animations").
-pub const ANIMATIONS: [&str; 11] = [
+pub const ANIMATIONS: [&str; 12] = [
     "loading",
     "wake",
     "idle",
@@ -162,7 +165,18 @@ pub const ANIMATIONS: [&str; 11] = [
     "fall_asleep",
     "sleeping",
     "wake_from_sleep",
+    "music",
 ];
+
+pub fn is_supported_animation_name(name: &str) -> bool {
+    ANIMATIONS.contains(&name)
+        || name.strip_prefix("vignette_").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        })
+}
 
 /// One animation: frames `first..end` of a sheet, shown in `rect` (pose pixels) at `fps`.
 #[derive(Clone, Debug, PartialEq)]
@@ -225,6 +239,17 @@ impl Character {
 
     pub fn animation(&self, name: &str) -> Option<&Animation> {
         self.animations.get(name)
+    }
+
+    pub fn music_animation(&self) -> Option<&Animation> {
+        self.animations.get("music")
+    }
+
+    pub fn vignettes(&self) -> Vec<&Animation> {
+        self.animations
+            .values()
+            .filter(|a| a.name.starts_with("vignette_"))
+            .collect()
     }
 
     pub fn animations(&self) -> impl Iterator<Item = &Animation> {
@@ -499,8 +524,10 @@ pub fn load(dir: &Path) -> Result<Character, Vec<String>> {
     let mut animations = BTreeMap::new();
     for (name, a) in &raw.animations {
         let what = format!("animations.{name}");
-        if !ANIMATIONS.contains(&name.as_str()) {
-            errors.push(format!("{what}: not one of {ANIMATIONS:?}"));
+        if !is_supported_animation_name(name) {
+            errors.push(format!(
+                "{what}: not one of {ANIMATIONS:?} or a valid vignette name"
+            ));
             continue;
         }
         if !(a.fps > 0.0 && a.fps <= 60.0) {
@@ -1038,6 +1065,67 @@ mod tests {
                 .contains("frame 0 must be opaque")
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn music_pose_falls_back_to_idle_and_loads_optional_music_pose_and_vignettes() {
+        let source = repo_characters().join("alfred");
+        let dir = std::env::temp_dir()
+            .join(format!("character-music-{}", std::process::id()))
+            .join("alfred");
+        std::fs::create_dir_all(dir.join("poses")).unwrap();
+        for entry in std::fs::read_dir(source.join("poses")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != "music_pose.png" {
+                std::os::unix::fs::symlink(entry.path(), dir.join("poses").join(entry.file_name()))
+                    .unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(source.join("animations"), dir.join("animations")).unwrap();
+        let contents = std::fs::read_to_string(source.join("character.toml")).unwrap();
+        let mut manifest: toml::Table = toml::from_str(&contents).unwrap();
+        let idle = manifest["animations"]["idle"].clone();
+        for name in ["music", "vignette_snack", "vignette_blink"] {
+            manifest["animations"]
+                .as_table_mut()
+                .unwrap()
+                .insert(name.into(), idle.clone());
+        }
+        let path = dir.join("character.toml");
+        std::fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
+        let c = load(&dir).unwrap();
+        assert!(c.pose(State::Music).0.ends_with("poses/idle.png"));
+        assert_eq!(c.music_animation().unwrap().name, "music");
+        assert_eq!(
+            c.vignettes()
+                .into_iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            ["vignette_blink", "vignette_snack"]
+        );
+        std::fs::copy(dir.join("poses/idle.png"), dir.join("poses/music_pose.png")).unwrap();
+        assert!(
+            load(&dir)
+                .unwrap()
+                .pose(State::Music)
+                .0
+                .ends_with("poses/music_pose.png")
+        );
+        for name in ["vignette_", "vignette_Bad!"] {
+            manifest["animations"]
+                .as_table_mut()
+                .unwrap()
+                .insert(name.into(), idle.clone());
+            std::fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
+            assert!(
+                load(&dir)
+                    .err()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.starts_with(&format!("animations.{name}:")))
+            );
+        }
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     /// A pose moved down by 40 px is reported (the check that caught Alfred's listening pose).

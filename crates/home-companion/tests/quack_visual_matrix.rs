@@ -172,13 +172,13 @@ fn render_projected_17_screen_matrix() {
         "settings.patch",
         json!({"focus_mode": "do_not_disturb", "character_visible": true, "presence_auto_sync": false}),
     );
-    // The warm Idle pose can land before the character's secondary props are decoded.
-    app.wait(Duration::from_secs(5), |a| a.snap()["dnd_prop"] == true);
+    app.wait(Duration::from_secs(5), |a| a.snap()["stage_pose"] == "Muted");
     capture(&mut app, "15-dnd-mode", &[
         ("focus_mode", json!("do_not_disturb")),
         ("night", json!(false)),
         ("dnd", json!(true)),
-        ("dnd_prop", json!(true)),
+        ("dnd_prop", json!(false)),
+        ("stage_pose", json!("Muted")),
     ]);
 
     let path = dir.join("manifest.json");
