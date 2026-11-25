@@ -233,6 +233,7 @@ fn loopback_snapshot_and_touch_use_the_same_window() {
             json!({"points": [[640, 20], [640, 100], [640, 260]]}),
         ),
         ("qa.snapshot", json!({})),
+        ("qa.wait_for", json!({"page": "impossible-page", "timeout_ms": 2_250})),
     ] {
         let response = std::thread::spawn(move || {
             let mut socket = std::net::TcpStream::connect(addr).unwrap();
@@ -248,6 +249,13 @@ fn loopback_snapshot_and_touch_use_the_same_window() {
         });
         assert!(app.wait(Duration::from_secs(4), |_| response.is_finished()));
         let result = response.join().unwrap()["result"].clone();
+        if name == "qa.wait_for" {
+            assert_eq!(result["isError"], true, "{result}");
+            let error = result["structuredContent"]["error"].as_str().unwrap();
+            assert!(error.starts_with("qa.wait_for timed out after "), "{error}");
+            assert!(error.contains("last snapshot:"), "{error}");
+            continue;
+        }
         assert_eq!(result["isError"], false, "{result}");
         if name == "qa.snapshot" {
             assert_eq!(

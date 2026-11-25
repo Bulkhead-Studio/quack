@@ -1212,9 +1212,10 @@ impl QuackApplianceController {
                 let tx = tx.clone();
                 Box::pin(async move {
                     let (reply, answer) = tokio::sync::oneshot::channel();
+                    let timeout = qa_reply_timeout(&name, &args);
                     tx.try_send(crate::quack_qa::Request { name, args, reply })
                         .map_err(|err| format!("queue QA request: {err}"))?;
-                    tokio::time::timeout(Duration::from_secs(2), answer).await
+                    tokio::time::timeout(timeout, answer).await
                         .map_err(|_| "UI did not answer QA request".to_string())?
                         .map_err(|_| "UI dropped QA request".to_string())?
                 })
@@ -3321,11 +3322,12 @@ impl QuackUiDriver {
                 self.handle_qa_act(screen, args, reply);
             }
             "qa.wait_for" => {
-                let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(3_500).clamp(50, 12_000);
+                let started = Instant::now();
+                let deadline = started + qa_wait_duration(&args);
                 let waiter = QaWaiter {
                     expected: args,
-                    started: Instant::now(),
-                    deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                    started,
+                    deadline,
                     reply,
                 };
                 let snap = self.qa_snapshot(screen);
@@ -3830,9 +3832,9 @@ impl QuackUiDriver {
             }
         };
         let (vw, vh) = crate::quack_qa::logical_viewport(screen.window());
-        let duration_ms = args["duration_ms"].as_u64().unwrap_or(240);
-        let hold_ms = args["hold_ms"].as_u64().unwrap_or(550);
-        let settle_ms = args["settle_ms"].as_u64().unwrap_or(180);
+        let duration_ms = args["duration_ms"].as_u64().unwrap_or(240).min(1_200);
+        let hold_ms = args["hold_ms"].as_u64().unwrap_or(550).min(3_000);
+        let settle_ms = args["settle_ms"].as_u64().unwrap_or(180).min(2_000);
         let dispatch_pref = args["dispatch"].as_str().unwrap_or("slint");
         let use_evdev = dispatch_pref == "evdev"
             || (dispatch_pref == "auto" && crate::ui::touch::find_device().is_some());
@@ -3855,7 +3857,7 @@ impl QuackUiDriver {
                 )
                 .map(|dev| {
                     if settle_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(settle_ms.min(2_000)));
+                        std::thread::sleep(Duration::from_millis(settle_ms));
                     }
                     json!({
                         "ok": true,
@@ -5184,6 +5186,27 @@ impl Drop for QuackApplianceController {
     fn drop(&mut self) {
         self.stop_mcp_http();
         self.spotify.lock().unwrap().take();
+    }
+}
+
+#[cfg(feature = "qa")]
+fn qa_wait_duration(args: &Value) -> Duration {
+    Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(3_500).clamp(50, 12_000))
+}
+
+#[cfg(feature = "qa")]
+fn qa_reply_timeout(name: &str, args: &Value) -> Duration {
+    // Allow the UI to receive work and publish a result after the command's own deadline.
+    let dispatch = Duration::from_secs(2);
+    match name {
+        "qa.wait_for" => qa_wait_duration(args) + dispatch,
+        "qa.record" if args["action"] == "stop" => Duration::from_secs(29),
+        "qa.screenshot" => Duration::from_secs(10),
+        "qa.audio_tap" if args["action"] == "save_wav" => Duration::from_secs(10),
+        // Evdev can hold for 3 seconds and settle for 2 seconds.
+        "qa.act" if args["action"] != "key" => Duration::from_secs(5) + dispatch,
+        "qa.voice_turn" => Duration::from_secs(5) + dispatch,
+        _ => dispatch,
     }
 }
 
