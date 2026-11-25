@@ -1342,23 +1342,41 @@ def run_workflows(
                     hls_dir = Path(hls_tmp)
                     h264_hls = hls_dir / "h264.m3u8"
                     raw_path = hls_dir / "mirror.h264"
+                    h264_mp4 = hls_dir / "h264.mp4"
+                    fps = 24
+                    segment_count = 5
                     source = [
-                        "videotestsrc", "num-buffers=120", "pattern=smpte", "horizontal-speed=12",
-                        "!", "video/x-raw,format=I420,width=1280,height=720,framerate=24/1",
+                        "videotestsrc", f"num-buffers={fps * segment_count}", "pattern=smpte", "horizontal-speed=12",
+                        "!", f"video/x-raw,format=I420,width=1280,height=720,framerate={fps}/1",
                     ]
-                    # Both sinks consume the same timestamped access units. Fixed
-                    # one-second GOPs remove the need for upstream keyframe requests.
-                    subprocess.run(
-                        ["gst-launch-1.0", "-q", *source, "!", "x264enc", "tune=zerolatency",
-                         "speed-preset=ultrafast", "threads=2", "key-int-max=24",
-                         "option-string=scenecut=0", "byte-stream=true", "!",
-                         "h264parse", "config-interval=-1", "!",
-                         "video/x-h264,stream-format=byte-stream,alignment=au", "!", "tee", "name=h264",
-                         "h264.", "!", "queue", "!", "filesink", f"location={raw_path}",
-                         "h264.", "!", "queue", "!", "hlssink2", f"location={hls_dir}/h264-%05d.ts",
-                         f"playlist-location={h264_hls}", "target-duration=1", "send-keyframe-requests=false"],
-                        check=True, capture_output=True, text=True, timeout=30,
-                    )
+                    # Spool the one encode with timestamps, then remux from that
+                    # complete file. hlssink2 can stall even with a queued tee.
+                    annex_b = [
+                        "filesrc", f"location={h264_mp4}", "!", "qtdemux",
+                        "!", "h264parse", "config-interval=-1",
+                        "!", "video/x-h264,stream-format=byte-stream,alignment=au", "!",
+                    ]
+                    fixture_deadline = time.monotonic() + 30
+                    for pipeline in (
+                        [*source, "!", "x264enc", "tune=zerolatency", "speed-preset=ultrafast",
+                         "threads=2", f"key-int-max={fps}", "option-string=scenecut=0",
+                         "!", "h264parse", "!", "mp4mux", "!", "filesink", f"location={h264_mp4}"],
+                        [*annex_b, "filesink", f"location={raw_path}"],
+                        [*annex_b, "splitmuxsink", "muxer=mpegtsmux",
+                         f"location={hls_dir}/h264-%05d.ts", "max-size-time=1000000000"],
+                    ):
+                        subprocess.run(
+                            ["gst-launch-1.0", "-q", *pipeline], check=True, capture_output=True, text=True,
+                            timeout=fixture_deadline - time.monotonic(),
+                        )
+                    segments = sorted(hls_dir.glob("h264-*.ts"))
+                    if len(segments) != segment_count or any(segment.stat().st_size == 0 for segment in segments):
+                        raise RuntimeError(f"expected {segment_count} nonempty H.264 transport-stream segments")
+                    # Each segment represents exactly one fixed GOP at 24 fps.
+                    entries = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:1", "#EXT-X-MEDIA-SEQUENCE:0"]
+                    for segment in segments:
+                        entries.extend(("#EXTINF:1.0,", segment.name))
+                    h264_hls.write_text("\n".join([*entries, "#EXT-X-ENDLIST", ""]), encoding="utf-8")
                     vp9_source = [part.replace("1280", "640").replace("720", "360") for part in source]
                     vp9_hls = _make_vp9_hls(hls_dir, vp9_source)
                     decoder = next(
