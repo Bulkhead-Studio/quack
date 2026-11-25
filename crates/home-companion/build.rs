@@ -17,7 +17,13 @@ fn main() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let ui = manifest.join("../spike-ui/ui/companion.slint");
-    let config = CompilerConfiguration::new().embed_resources(EmbedResourcesKind::EmbedFiles);
+    let qa_debug = std::env::var_os("CARGO_FEATURE_QA").is_some()
+        || std::env::var_os("SLINT_EMIT_DEBUG_INFO").is_some();
+    let config = CompilerConfiguration::new()
+        .embed_resources(EmbedResourcesKind::EmbedFiles)
+        .with_debug_info(qa_debug);
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_QA");
+    println!("cargo:rerun-if-env-changed=SLINT_EMIT_DEBUG_INFO");
     let deps = compile_with_output_path(&ui, out.join("companion.rs"), config)
         .unwrap_or_else(|e| panic!("compiling {}: {e:?}", ui.display()));
     for d in deps {

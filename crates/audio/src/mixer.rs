@@ -12,10 +12,49 @@
 
 use crate::player::Clip;
 use crate::{Level, SourceId, lock};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// Summary of mixed output captured by [`MixBus`]'s silent QA tap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TapStats {
+    pub silent_gate_active: bool,
+    pub tap_enabled: bool,
+    pub sample_rate: u32,
+    pub total_frames: u64,
+    pub buffered_frames: usize,
+    pub nonzero_frames: u64,
+    pub rms_dbfs: f32,
+    pub peak: f32,
+    pub active_sources: usize,
+}
+
+struct TapState {
+    enabled: bool,
+    capacity: usize,
+    samples: VecDeque<i16>,
+    total_frames: u64,
+    nonzero_frames: u64,
+    sum_sq: f64,
+    peak: i32,
+}
+
+impl Default for TapState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            capacity: 48_000 * 30,
+            samples: VecDeque::new(),
+            total_frames: 0,
+            nonzero_frames: 0,
+            sum_sq: 0.0,
+            peak: 0,
+        }
+    }
+}
 
 /// Data of an answer stream at the mixer's rate, filled by `Stream::push`.
 #[derive(Default)]
@@ -141,6 +180,8 @@ pub(crate) struct Rendered {
 pub(crate) struct MixBus {
     rate: u32,
     state: Mutex<State>,
+    tap: Mutex<TapState>,
+    silent_output: AtomicBool,
     cond: Condvar,
     volume: AtomicU32,
     out_rms: AtomicU32,
@@ -153,12 +194,98 @@ impl MixBus {
         Self {
             rate,
             state: Mutex::new(State::default()),
+            tap: Mutex::new(TapState::default()),
+            silent_output: AtomicBool::new(false),
             cond: Condvar::new(),
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             out_rms: AtomicU32::new((-120f32).to_bits()),
             out_peak: AtomicU32::new(0f32.to_bits()),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// Engage or release the hardware zero-decibel silence gate + mono PCM tap.
+    /// When releasing (`silent == false`), all active voices/streams are immediately
+    /// drained and aborted *before* unmuting so zero leftover QA audio can leak.
+    pub fn set_silent_tap(&self, silent: bool, capacity_frames: usize) {
+        if silent {
+            self.silent_output.store(true, Ordering::Release);
+            let mut tap = lock(&self.tap);
+            tap.enabled = true;
+            if capacity_frames > 0 {
+                tap.capacity = capacity_frames.max(self.rate as usize);
+                while tap.samples.len() > tap.capacity {
+                    tap.samples.pop_front();
+                }
+            }
+        } else {
+            // Keep `silent_output == true` while purging every queued/active voice.
+            {
+                let mut st = lock(&self.state);
+                for v in &st.voices {
+                    if let Kind::Stream { shared, .. } = &v.kind {
+                        let mut b = lock(&shared.buf);
+                        b.closed = true;
+                        b.data.clear();
+                        drop(b);
+                        shared.space_cond.notify_all();
+                    }
+                }
+                st.voices.clear();
+                st.pending.clear();
+            }
+            self.out_rms.store((-120f32).to_bits(), Ordering::Relaxed);
+            self.out_peak.store(0f32.to_bits(), Ordering::Relaxed);
+            {
+                let mut tap = lock(&self.tap);
+                tap.enabled = false;
+            }
+            self.silent_output.store(false, Ordering::Release);
+            self.cond.notify_all();
+        }
+    }
+
+    pub fn is_silent_tap(&self) -> bool {
+        self.silent_output.load(Ordering::Acquire)
+    }
+
+    pub fn clear_tap(&self) {
+        let mut tap = lock(&self.tap);
+        tap.samples.clear();
+        tap.total_frames = 0;
+        tap.nonzero_frames = 0;
+        tap.sum_sq = 0.0;
+        tap.peak = 0;
+    }
+
+    pub fn tap_snapshot(&self) -> TapStats {
+        let active_sources = {
+            let st = lock(&self.state);
+            st.voices.len() + st.pending.len()
+        };
+        let tap = lock(&self.tap);
+        TapStats {
+            silent_gate_active: self.silent_output.load(Ordering::Acquire),
+            tap_enabled: tap.enabled,
+            sample_rate: self.rate,
+            total_frames: tap.total_frames,
+            buffered_frames: tap.samples.len(),
+            nonzero_frames: tap.nonzero_frames,
+            rms_dbfs: if tap.total_frames > 0 {
+                crate::stats::dbfs(tap.sum_sq, tap.total_frames) as f32
+            } else {
+                -120.0
+            },
+            peak: (tap.peak as f32 / 32768.0).min(1.0),
+            active_sources,
+        }
+    }
+
+    pub fn tap_samples(&self, max_frames: usize) -> Vec<i16> {
+        let tap = lock(&self.tap);
+        let len = tap.samples.len();
+        let take = if max_frames == 0 { len } else { len.min(max_frames) };
+        tap.samples.iter().skip(len - take).copied().collect()
     }
 
     pub fn rate(&self) -> u32 {
@@ -456,17 +583,47 @@ impl MixBus {
         });
 
         let vol = self.volume();
+        let silent = self.silent_output.load(Ordering::Acquire);
         let mut sum = 0f64;
         let mut peak = 0i32;
+        let mut tap_mono: Option<Vec<i16>> = {
+            let tap = lock(&self.tap);
+            tap.enabled.then(|| Vec::with_capacity(frames))
+        };
         for (frame, &a) in out.chunks_exact_mut(channels).zip(acc.iter()) {
             let s = soft_limit_minus_2dbfs(a as f32 * vol);
             sum += (s as f64) * (s as f64);
             peak = peak.max((s as i32).abs());
-            frame.fill(s);
+            if let Some(mono) = tap_mono.as_mut() {
+                mono.push(s);
+            }
+            if silent {
+                frame.fill(0);
+            } else {
+                frame.fill(s);
+            }
         }
-        res.active_audio = peak > 0;
+        res.active_audio = !silent && peak > 0;
         st.pos = p1;
         drop(st);
+        if let Some(mono) = tap_mono {
+            let mut tap = lock(&self.tap);
+            if tap.enabled {
+                let cap = tap.capacity.max(1);
+                for s in mono {
+                    if tap.samples.len() >= cap {
+                        tap.samples.pop_front();
+                    }
+                    tap.samples.push_back(s);
+                    tap.total_frames += 1;
+                    if s.unsigned_abs() > 2 {
+                        tap.nonzero_frames += 1;
+                    }
+                    tap.sum_sq += (s as f64) * (s as f64);
+                    tap.peak = tap.peak.max((s as i32).abs());
+                }
+            }
+        }
         self.out_rms.store(
             (crate::stats::dbfs(sum, frames as u64) as f32).to_bits(),
             Ordering::Relaxed,
@@ -825,5 +982,41 @@ mod tests {
         sh.gain.store(1f32.to_bits(), Ordering::Relaxed);
         m.render(&mut buf, 1);
         assert_eq!(buf[959], 1000);
+    }
+
+    #[test]
+    fn silent_tap_zeros_hardware_output_captures_signal_and_purges_before_unmute() {
+        let m = MixBus::new(48_000, 1.0);
+        m.set_silent_tap(true, 48_000);
+        assert!(m.is_silent_tap());
+
+        let id = m.next_id();
+        m.add_clip(id, clip(vec![12_000; 4_800]), 1, Duration::ZERO, None);
+        let mut hw_buf = vec![999i16; 960 * 2];
+        let r = m.render(&mut hw_buf, 2);
+        assert!(
+            hw_buf.iter().all(|&s| s == 0),
+            "hardware PCM must be 100% digital zero while silent tap is active"
+        );
+        assert!(!r.active_audio, "physical speaker is silent so AEC stays idle");
+        assert!(
+            m.output_level().peak > 0.3,
+            "UI wave meter still sees real internal signal"
+        );
+        let snap = m.tap_snapshot();
+        assert_eq!(snap.total_frames, 960);
+        assert_eq!(snap.nonzero_frames, 960);
+        assert_eq!(m.tap_samples(10), vec![12_000; 10]);
+
+        // Releasing silent tap while 3,840 samples remain MUST purge active voices first.
+        m.set_silent_tap(false, 0);
+        assert!(!m.is_silent_tap());
+        assert!(!m.busy(), "active QA voices must be purged before unmuting");
+        let mut after_buf = vec![999i16; 960 * 2];
+        m.render(&mut after_buf, 2);
+        assert!(
+            after_buf.iter().all(|&s| s == 0),
+            "zero leftover QA tail may leak after releasing silent tap"
+        );
     }
 }

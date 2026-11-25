@@ -1031,6 +1031,8 @@ export component CompanionWindow inherits Window {
     // Conversations, timers and alarms (their pages).
     in property <[ChatRow]> chat: [];
     in property <[TimerRow]> timer-rows: [];
+    // Timers owned by the Quack agent store; kept separate so native pause/cancel/Undo remain core-owned.
+    in property <[TimerRow]> quack-timer-rows: [];
     in property <[AlarmRow]> alarm-rows: [];
     // The days of the week, Monday first, one letter or two ("L", "M"…).
     in property <[string]> day-letters: ["M", "T", "W", "T", "F", "S", "S"];
@@ -1278,6 +1280,7 @@ export component CompanionWindow inherits Window {
     callback timer-start(int);
     callback timer-pause(string);
     callback timer-cancel(string);
+    callback quack-timer-cancel(string);
     callback undo-clicked();
     callback alarm-save(int, int, int);
     callback alarm-toggled(int, bool);
@@ -3603,7 +3606,7 @@ export component CompanionWindow inherits Window {
                     x: 8px;
                     text: root.t.timers-section;
                 }
-                if root.timer-rows.length == 0: Text {
+                if root.timer-rows.length + root.quack-timer-rows.length == 0: Text {
                     height: 56px;
                     text: root.t.timers-empty;
                     font-size: 24px;
@@ -3626,6 +3629,23 @@ export component CompanionWindow inherits Window {
                         }
                         cancel => {
                             root.timer-cancel(tr.id);
+                        }
+                    }
+                }
+                if root.quack-timer-rows.length > 0: Group {
+                    height: root.quack-timer-rows.length * 96px;
+                    for tr[i] in root.quack-timer-rows: TimerLine {
+                        y: i * 96px;
+                        width: parent.width;
+                        first: root.timer-rows.length == 0 && i == 0;
+                        can-pause: false;
+                        name: tr.name;
+                        detail: tr.detail;
+                        left: tr.left;
+                        remaining: tr.remaining;
+                        paused: tr.paused;
+                        cancel => {
+                            root.quack-timer-cancel(tr.id);
                         }
                     }
                 }
@@ -5719,6 +5739,7 @@ export component CompanionWindow inherits Window {
         // Swipe in from the home button's edge, as over Home Assistant's view (the same edge,
         // CasaBridge.edge): far enough in, home; the mirroring goes on.
         mirror-swipe := TouchArea {
+            enabled: root.page == "mirror";
             property <string> e: CasaBridge.edge;
             property <length> d: self.e == "right" ? self.pressed-x - self.mouse-x
                 : self.e == "left" ? self.mouse-x - self.pressed-x
@@ -5934,7 +5955,7 @@ export component CompanionWindow inherits Window {
     // bezel 0..18px over corners so corner buttons stay 100% tappable).
     // Stays mounted while `!root.control-open || root.control-dragging`, emits `control-refresh()`
     // during drag (never setting `control-open = true` mid-drag), and commits on `up` at peak > 64px.
-    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.night && !root.clock-editor-open && root.page != "mirror": TouchArea {
+    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && root.page != "mirror": TouchArea {
         x: 0px;
         y: 0px;
         width: root.width;
@@ -5977,7 +5998,7 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.night && !root.clock-editor-open && root.page != "mirror": TouchArea {
+    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && root.page != "mirror": TouchArea {
         x: root.norm-page == "home" ? 0px : 92px;
         y: 0px;
         // Leave the Wake Words header action tappable below the full-width bezel gesture.

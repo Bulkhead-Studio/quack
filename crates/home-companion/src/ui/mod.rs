@@ -407,6 +407,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     #[cfg(feature = "qa")]
     fn qa_snapshot(&self) -> serde_json::Value;
     #[cfg(feature = "qa")]
+    fn qa_ui_tree(&self) -> (serde_json::Value, std::collections::HashMap<String, [f32; 4]>);
+    #[cfg(feature = "qa")]
     fn qa_open_control(&self);
     fn get_dialog(&self) -> String;
     fn set_dialog(&self, s: &str);
@@ -469,6 +471,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     /// (kind, text): "sep", "user", "character".
     fn set_chat(&self, rows: &[(String, String)]);
     fn set_timer_rows(&self, rows: &[TimerLineView]);
+    /// Agent-owned timers, displayed alongside native timers but cancelled through Quack.
+    fn set_quack_timer_rows(&self, rows: &[TimerLineView]);
     fn set_alarm_rows(&self, rows: &[AlarmLineView]);
     fn set_undo(&self, text: &str);
     fn set_tiles(&self, chat: &str, timers: &str, settings: &str);
@@ -577,6 +581,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_timer_start(&self, f: impl Fn(u32) + 'static);
     fn on_timer_pause(&self, f: impl Fn(String) + 'static);
     fn on_timer_cancel(&self, f: impl Fn(String) + 'static);
+    fn on_quack_timer_cancel(&self, f: impl Fn(String) + 'static);
     fn on_undo_clicked(&self, f: impl Fn() + 'static);
     /// Hour, minute, days (bit 0 = Monday).
     fn on_alarm_save(&self, f: impl Fn(u8, u8, u8) + 'static);
@@ -886,6 +891,37 @@ macro_rules! impl_screen {
                 use slint::Model as _;
                 let tiles = self.get_home_tiles();
                 let control_sheet = self.get_home_control_sheet();
+                let family_sprites: Vec<serde_json::Value> = self
+                    .get_family_sprites()
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "id": s.id.as_str(),
+                            "name": s.name.as_str(),
+                            "left": s.left,
+                            "top": s.top,
+                            "w": s.w,
+                            "h": s.h,
+                            "z_order": s.z_order,
+                            "leaving": s.leaving,
+                        })
+                    })
+                    .collect();
+                let home_tiles: Vec<serde_json::Value> = tiles
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "id": t.id.as_str(),
+                            "name": t.name.as_str(),
+                            "room": t.room.as_str(),
+                            "kind": t.kind.as_str(),
+                            "on": t.on,
+                            "level": t.level,
+                            "detail": t.detail.as_str(),
+                            "available": t.available,
+                        })
+                    })
+                    .collect();
                 let mut snap = serde_json::json!({
                     "page": self.get_page().as_str(),
                     "state": self.get_state().as_str(),
@@ -937,8 +973,24 @@ macro_rules! impl_screen {
                     obj.insert("orient_settle".into(), serde_json::json!(self.get_orient_settle_progress()));
                     obj.insert("viewport_width".into(), serde_json::json!(sz.width));
                     obj.insert("viewport_height".into(), serde_json::json!(sz.height));
+                    obj.insert("mirror_active".into(), serde_json::json!(self.get_page().as_str() == "mirror"));
+                    obj.insert("mirror_frames".into(), serde_json::json!(crate::quack_qa::mirror_frames_count()));
+                    obj.insert("family_sprites".into(), serde_json::Value::Array(family_sprites));
+                    obj.insert("home_tiles".into(), serde_json::Value::Array(home_tiles));
+                    obj.insert("cameras_available".into(), serde_json::json!(self.get_cameras_available()));
+                    obj.insert("camera_streaming".into(), serde_json::json!(self.get_camera_streaming()));
+                    obj.insert("music_lyrics_open".into(), serde_json::json!(self.get_music_lyrics_open()));
+                    obj.insert("music_lyric_current".into(), serde_json::json!(self.get_music_lyric_current().as_str()));
+                    obj.insert("timer_count".into(), serde_json::json!(
+                        self.get_timer_rows().row_count() + self.get_quack_timer_rows().row_count()
+                    ));
                 }
                 snap
+            }
+
+            #[cfg(feature = "qa")]
+            fn qa_ui_tree(&self) -> (serde_json::Value, std::collections::HashMap<String, [f32; 4]>) {
+                crate::quack_qa::collect_ui_tree(self)
             }
 
             fn get_page(&self) -> String {
@@ -1327,6 +1379,20 @@ macro_rules! impl_screen {
                     .collect();
                 $m::CompanionWindow::set_timer_rows(self, model!(v))
             }
+            fn set_quack_timer_rows(&self, rows: &[TimerLineView]) {
+                let v: Vec<$m::TimerRow> = rows
+                    .iter()
+                    .map(|r| $m::TimerRow {
+                        id: r.id.as_str().into(),
+                        name: r.name.as_str().into(),
+                        detail: r.detail.as_str().into(),
+                        left: r.left.as_str().into(),
+                        remaining: r.remaining,
+                        paused: r.paused,
+                    })
+                    .collect();
+                $m::CompanionWindow::set_quack_timer_rows(self, model!(v))
+            }
             fn set_alarm_rows(&self, rows: &[AlarmLineView]) {
                 let v: Vec<$m::AlarmRow> = rows
                     .iter()
@@ -1690,6 +1756,9 @@ macro_rules! impl_screen {
             }
             fn on_timer_cancel(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_timer_cancel(self, move |id| f(id.into()))
+            }
+            fn on_quack_timer_cancel(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_quack_timer_cancel(self, move |id| f(id.into()))
             }
             fn on_undo_clicked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_undo_clicked(self, f)

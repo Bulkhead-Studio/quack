@@ -230,6 +230,9 @@ component MintChip inherits Rectangle {
     in property <bool> active: false;
     callback clicked();
 
+    accessible-role: button;
+    accessible-label: root.label;
+
     height: 44px;
     width: max(96px, txt.preferred-width + 40px);
     border-radius: 22px;
@@ -275,6 +278,9 @@ component MintDeviceTile inherits Rectangle {
     callback controls-opened(string);
     callback level-changed(string, int);
     callback lock-requested(string);
+
+    accessible-role: button;
+    accessible-label: root.tile.name;
 
     property <bool> is-lock: root.tile.kind == "lock";
     property <bool> dimmable: root.tile.level >= 0 && root.controllable;
@@ -415,6 +421,8 @@ component MintDeviceTile inherits Rectangle {
 
     // Name (wraps up to 2 clean lines) & room caption.
     Text {
+        accessible-role: text;
+        accessible-label: root.tile.name;
         x: 20px;
         y: root.dimmable ? 80px : 84px;
         width: parent.width - 40px;

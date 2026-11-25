@@ -408,14 +408,31 @@ pub fn run(
     fps: u32,
 ) {
     let tick = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
-    let mut applied_rotation = out.rotation;
-    window.set_size(out.window_size());
+    let mut applied_rotation = u32::MAX;
+    if out.fb.is_none() {
+        let (lw, lh) = orientation.logical_size();
+        window.set_size(PhysicalSize::new(lw, lh));
+    } else {
+        window.set_size(out.window_size());
+    }
     loop {
         let desired = orientation.rotation_deg() as u32;
         if desired != applied_rotation {
-            out.set_rotation(desired);
-            applied_rotation = out.rotation;
-            window.set_size(out.window_size());
+            applied_rotation = desired;
+            if out.fb.is_none() {
+                let (lw, lh) = orientation.logical_size();
+                if out.rotation != 0 || out.width != lw || out.height != lh {
+                    out.rotation = 0;
+                    out.width = lw.max(1);
+                    out.height = lh.max(1);
+                    out.back
+                        .resize((out.width * out.height) as usize, Bgrx::BLACK);
+                }
+                window.set_size(PhysicalSize::new(lw, lh));
+            } else {
+                out.set_rotation(desired);
+                window.set_size(out.window_size());
+            }
         }
         let rotation = out.rendering_rotation();
         slint::platform::update_timers_and_animations();

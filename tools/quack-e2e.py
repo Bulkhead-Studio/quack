@@ -1,0 +1,1816 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+"""Unified two-layer silent visual agitation & meaningful-workflow E2E suite.
+
+Runs end-to-end touch, swipe, voice, AudioTap, media, home, camera, and
+portrait/landscape workflows against:
+  - Layer 1: Headless Docker Simulator (`--mcp http://127.0.0.1:18765/mcp`)
+  - Layer 2: Live Unit 01 Hardware over an SSH loopback tunnel (`--unit01`, real `evdev` touch)
+
+Guaranteed 0 dB speaker silence by default via `qa.lease` unless `--allow-speaker-audio`
+is explicitly passed (and permitted by the device's quiet-hours interlock).
+"""
+
+import argparse
+import base64
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from PIL import Image, ImageChops, ImageDraw, ImageStat
+
+
+class McpClient:
+    """Minimal JSON-RPC client for home-companion's loopback MCP server."""
+
+    def __init__(self, url: str):
+        self.url = url
+        self._id = 0
+
+    def call(self, name: str, timeout: float = 18.0, **arguments):
+        self._id += 1
+        payload = json.dumps({
+            "jsonrpc": "2.0",
+            "id": self._id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            self.url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        if "error" in body:
+            raise RuntimeError(f"{name} RPC error: {body['error']}")
+        result = body.get("result", {})
+        structured = result.get("structuredContent")
+        if structured is None and result.get("content"):
+            structured = json.loads(result["content"][0]["text"])
+        if result.get("isError"):
+            raise RuntimeError(f"{name} failed: {structured}")
+        return structured
+
+
+def build_unit01_ssh_base(unit_dir: Path) -> tuple[list[str], str]:
+    """Return pinned SSH command prefix and target host for Unit 01."""
+    ip_file = unit_dir / "debian-ip"
+    kh_file = unit_dir / "debian-known-hosts"
+    if not ip_file.is_file() or not kh_file.is_file():
+        raise RuntimeError(f"Missing Unit 01 SSH credentials in {unit_dir}")
+    ip = ip_file.read_text(encoding="utf-8").strip()
+    alias = os.environ.get("QUACK_UNIT_HOST_KEY_ALIAS") or unit_dir.resolve().name
+    cmd = [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "ControlPath=none",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", f"HostKeyAlias={alias}",
+        "-o", "HostKeyAlgorithms=ssh-ed25519",
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", f"UserKnownHostsFile={kh_file}",
+        "-o", f"HostName={ip}",
+    ]
+    return cmd, f"root@{alias}"
+
+
+@contextlib.contextmanager
+def unit01_ssh_tunnel(unit_dir: Path):
+    """Open an authenticated SSH local port forward to Unit 01's loopback MCP."""
+    ssh_base, host = build_unit01_ssh_base(unit_dir)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        local_port = s.getsockname()[1]
+
+    cmd = [
+        *ssh_base,
+        "-N",
+        "-o", "ExitOnForwardFailure=yes",
+        "-L", f"127.0.0.1:{local_port}:127.0.0.1:8765",
+        host,
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        url = f"http://127.0.0.1:{local_port}/mcp"
+        client = McpClient(url)
+        ready = False
+        for _ in range(30):
+            if proc.poll() is not None:
+                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                raise RuntimeError(f"SSH tunnel exited early: {err.strip()}")
+            try:
+                client.call("device.status", timeout=2.0)
+                ready = True
+                break
+            except Exception:
+                time.sleep(0.2)
+        if not ready:
+            raise RuntimeError("Timed out waiting for Unit 01 loopback MCP over SSH tunnel")
+        yield url, ssh_base, host
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _to_rgb(source) -> Image.Image:
+    if isinstance(source, Image.Image):
+        return source.convert("RGB")
+    if isinstance(source, (Path, str)):
+        with Image.open(source) as im:
+            return im.convert("RGB")
+    if isinstance(source, (bytes, bytearray)):
+        with Image.open(io.BytesIO(source)) as im:
+            return im.convert("RGB")
+    raise TypeError(f"Unsupported image source type: {type(source)}")
+
+
+def mean_abs_pixel_diff(img_a, img_b) -> float:
+    """Return mean absolute per-channel RGB difference (0..255) between two frames."""
+    a = _to_rgb(img_a)
+    b = _to_rgb(img_b)
+    if a.size != b.size:
+        b = b.resize(a.size, Image.Resampling.BILINEAR)
+    diff = ImageChops.difference(a, b)
+    stat = ImageStat.Stat(diff)
+    return sum(stat.mean) / 3.0
+
+
+def rgb_channel_stddevs(source) -> tuple[float, float, float]:
+    """Return (R, G, B) standard deviations for an image."""
+    stat = ImageStat.Stat(_to_rgb(source))
+    return float(stat.stddev[0]), float(stat.stddev[1]), float(stat.stddev[2])
+
+
+def collect_unit01_hw_snapshot(ssh_cmd_base: list[str], host: str) -> dict:
+    """Read live home-companion RSS, FDs, threads, and zombie process count on Unit 01."""
+    script = r"""
+pid=$(pidof -s home-companion || pgrep -xo home-companion || true)
+echo "PID=$pid"
+if [ -n "$pid" ] && [ -r "/proc/$pid/status" ]; then
+    awk '/^(VmRSS|Threads):/ { print $1, $2 }' "/proc/$pid/status"
+    echo "FDS=$(ls -1 "/proc/$pid/fd" 2>/dev/null | wc -l)"
+fi
+echo "---PS---"
+ps -eo stat=,ppid=,comm=
+"""
+    res = subprocess.run(
+        [*ssh_cmd_base, host, "bash", "-s"],
+        input=script,
+        text=True,
+        capture_output=True,
+        timeout=12,
+        check=True,
+    )
+    pid = None
+    rss_kb = 0
+    threads = 0
+    fds = 0
+    zombies = 0
+    zombie_lines = []
+    in_ps = False
+    for raw in res.stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line == "---PS---":
+            in_ps = True
+            continue
+        if not in_ps:
+            if line.startswith("PID="):
+                val = line.split("=", 1)[1].strip()
+                pid = int(val) if val.isdigit() else None
+            elif line.startswith("VmRSS:"):
+                rss_kb = int(line.split()[1])
+            elif line.startswith("Threads:"):
+                threads = int(line.split()[1])
+            elif line.startswith("FDS="):
+                fds = int(line.split("=", 1)[1].strip())
+        else:
+            parts = line.split(None, 2)
+            if parts and parts[0].startswith("Z"):
+                zombies += 1
+                zombie_lines.append(line)
+    return {
+        "pid": pid,
+        "rss_kb": rss_kb,
+        "threads": threads,
+        "fds": fds,
+        "zombies": zombies,
+        "zombie_lines": zombie_lines,
+    }
+
+
+def collect_unit01_journal(ssh_cmd_base: list[str], host: str, since_epoch: int) -> str:
+    """Fetch journalctl output for home-companion since the given UNIX timestamp."""
+    res = subprocess.run(
+        [*ssh_cmd_base, host, "journalctl", "-u", "home-companion", "--since", f"@{since_epoch}", "--no-pager"],
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=True,
+    )
+    return res.stdout
+
+
+def _strip_journal_prefix(line: str) -> str:
+    # Strip standard systemd prefix `Nov 25 22:10:07 host unit[pid]: ` to avoid matching PID/time.
+    match = re.match(r"^[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\S+\s+\S+?\[\d+\]:\s*(.*)$", line)
+    return match.group(1) if match else line
+
+
+def audit_unit01_hw_health(pre: dict, post: dict, journal_text: str, timings: dict) -> list[str]:
+    """Validate Unit 01 resource stability, frame/open timings, and clean journald logs."""
+    issues = []
+    if pre.get("pid") and post.get("pid") and pre["pid"] != post["pid"]:
+        issues.append(f"home-companion PID changed mid-run ({pre['pid']} -> {post['pid']})")
+
+    rss_delta_mib = (post.get("rss_kb", 0) - pre.get("rss_kb", 0)) / 1024.0
+    if rss_delta_mib > 35.0:
+        issues.append(f"VmRSS grew by {rss_delta_mib:.1f} MiB (> 35.0 MiB limit)")
+
+    fd_delta = post.get("fds", 0) - pre.get("fds", 0)
+    if fd_delta > 16:
+        issues.append(f"Open FDs grew by {fd_delta} (> 16 limit)")
+
+    thread_delta = post.get("threads", 0) - pre.get("threads", 0)
+    if thread_delta > 8:
+        issues.append(f"Thread count grew by {thread_delta} (> 8 limit)")
+
+    zombies = post.get("zombies", 0)
+    if zombies != 0:
+        issues.append(f"Detected {zombies} zombie processes ({post.get('zombie_lines', [])})")
+
+    max_tick = float(timings.get("max_ui_tick_ms", 0.0))
+    if max_tick > 16.6:
+        issues.append(f"max_ui_tick_ms={max_tick:.2f}ms (> 16.6ms budget)")
+
+    if "home_open_ms" in timings:
+        home_open = float(timings["home_open_ms"])
+        if home_open > 600.0:
+            issues.append(f"home_open_ms={home_open:.1f}ms (> 600.0ms budget)")
+
+    body_lines = [_strip_journal_prefix(line) for line in journal_text.splitlines()]
+    body_text = "\n".join(body_lines)
+
+    if re.search(r"panicked at", body_text):
+        issues.append("journal contains Rust panic ('panicked at')")
+    if re.search(r"not-negotiated", body_text, re.IGNORECASE):
+        issues.append("journal contains GStreamer 'not-negotiated'")
+    if re.search(r"alsa.*xrun|underrun", body_text, re.IGNORECASE):
+        issues.append("journal contains ALSA xrun/underrun")
+    if re.search(r"\b1007\b", body_text):
+        issues.append("journal contains WebSocket error 1007")
+    ebusy_hits = len(re.findall(r"\bEBUSY\b", body_text))
+    if ebusy_hits >= 5:
+        issues.append(f"journal contains EBUSY loop ({ebusy_hits} occurrences >= 5)")
+
+    return issues
+
+
+def build_contact_sheet(out_dir: Path, captures: list[dict]) -> Path:
+    """Assemble captured screenshots into a labeled contact sheet PNG."""
+    cols = 4
+    rows = max(1, (len(captures) + cols - 1) // cols)
+    tw, th = 320, 200
+    pad = 14
+    label_h = 22
+    sheet = Image.new("RGB", (pad + cols * (tw + pad), pad + rows * (th + label_h + pad)), "#0d1117")
+    draw = ImageDraw.Draw(sheet)
+
+    for idx, cap in enumerate(captures):
+        col = idx % cols
+        row = idx // cols
+        x = pad + col * (tw + pad)
+        y = pad + row * (th + label_h + pad)
+        status_color = "#7ee787" if not cap.get("issues") else "#ff7b72"
+        draw.text((x, y), f"{cap['id']} ({cap['size'][0]}x{cap['size'][1]})", fill=status_color)
+        with Image.open(out_dir / cap["file"]) as img:
+            rgb = img.convert("RGB")
+            rgb.thumbnail((tw, th), Image.Resampling.LANCZOS)
+            ox = x + (tw - rgb.width) // 2
+            oy = y + label_h + (th - rgb.height) // 2
+            sheet.paste(rgb, (ox, oy))
+            draw.rectangle([ox - 1, oy - 1, ox + rgb.width, oy + rgb.height], outline="#30363d")
+
+    dest = out_dir / "workflow-contact-sheet.png"
+    sheet.save(dest)
+    return dest
+
+
+def _render_hud_frame(
+    raw_png_bytes: bytes,
+    title: str,
+    frame_idx: int,
+    total_frames: int,
+    elapsed_ms: int,
+    page: str,
+    rms_dbfs: float,
+    audible: bool,
+) -> Image.Image:
+    canvas = Image.new("RGB", (960, 600), "#0d1117")
+    draw = ImageDraw.Draw(canvas)
+
+    # Top HUD bar
+    hud_h = 48
+    draw.rectangle([0, 0, 960, hud_h], fill="#161b22")
+    draw.line([(0, hud_h), (960, hud_h)], fill="#30363d", width=1)
+    draw.text((14, 7), title, fill="#f0f6fc")
+    draw.text(
+        (14, 26),
+        f"frame {frame_idx + 1}/{total_frames}  |  {elapsed_ms} ms  |  page: {page}",
+        fill="#8b949e",
+    )
+
+    # Right-side 0 dB Silence badge + Gold AudioTap meter
+    badge_text = "SPEAKER: AUDIBLE" if audible else "SPEAKER: 0 dB MUTED"
+    badge_bg = "#6e3814" if audible else "#163b26"
+    badge_fg = "#f5aa3c" if audible else "#7ee787"
+    draw.rounded_rectangle([612, 11, 766, 37], radius=5, fill=badge_bg, outline=badge_fg)
+    draw.text((624, 18), badge_text, fill=badge_fg)
+
+    # Gold AudioTap dBFS meter (-90..0 dBFS)
+    bar_x0, bar_y0, bar_x1, bar_y1 = 780, 12, 946, 36
+    draw.rounded_rectangle([bar_x0, bar_y0, bar_x1, bar_y1], radius=4, fill="#0d1117", outline="#30363d")
+    norm = max(0.0, min(1.0, (float(rms_dbfs) + 90.0) / 90.0))
+    fill_w = int((bar_x1 - bar_x0 - 4) * norm)
+    if fill_w > 0:
+        draw.rectangle([bar_x0 + 2, bar_y0 + 2, bar_x0 + 2 + fill_w, bar_y1 - 2], fill="#f5aa3c")
+    draw.text((bar_x0 + 6, bar_y0 + 6), f"TAP {rms_dbfs:+.0f} dBFS", fill="#f0f6fc")
+
+    # Center the recorded frame preserving aspect ratio (supports both 1280x800 & 800x1280).
+    with Image.open(io.BytesIO(raw_png_bytes)) as src:
+        frame = src.convert("RGB")
+        frame.thumbnail((944, 536), Image.Resampling.LANCZOS)
+        fx = (960 - frame.width) // 2
+        fy = hud_h + (600 - hud_h - frame.height) // 2
+        canvas.paste(frame, (fx, fy))
+        draw.rectangle([fx - 1, fy - 1, fx + frame.width, fy + frame.height], outline="#30363d")
+    return canvas
+
+
+_HAS_FFMPEG_LIBX264: bool | None = None
+
+
+def _ffmpeg_has_libx264(ffmpeg_bin: str) -> bool:
+    global _HAS_FFMPEG_LIBX264
+    if _HAS_FFMPEG_LIBX264 is None:
+        if not shutil.which(ffmpeg_bin):
+            _HAS_FFMPEG_LIBX264 = False
+        else:
+            probe = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            _HAS_FFMPEG_LIBX264 = probe.returncode == 0 and "libx264" in probe.stdout
+    return _HAS_FFMPEG_LIBX264
+
+
+def _encode_png_frames_to_mp4(frames: list[Image.Image], dest: Path, ffmpeg_bin: str, framerate: int = 12):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if _ffmpeg_has_libx264(ffmpeg_bin):
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-f", "image2pipe",
+            "-vcodec", "png",
+            "-framerate", str(framerate),
+            "-i", "-",
+            "-c:v", "libx264",
+            "-preset", "fast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            str(dest),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert proc.stdin is not None
+        try:
+            for frame in frames:
+                buf = io.BytesIO()
+                frame.save(buf, format="PNG")
+                proc.stdin.write(buf.getvalue())
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        stderr_bytes = proc.stderr.read() if proc.stderr else b""
+        rc = proc.wait(timeout=60)
+        if rc != 0:
+            err = stderr_bytes.decode("utf-8", errors="replace")
+            raise RuntimeError(f"ffmpeg failed ({rc}) encoding {dest}: {err[-500:]}")
+        return
+
+    if not shutil.which("gst-launch-1.0"):
+        raise RuntimeError(f"Neither {ffmpeg_bin} (with libx264) nor gst-launch-1.0 is available to encode {dest}")
+
+    w, h = frames[0].size
+    cmd = [
+        "gst-launch-1.0", "-q",
+        "fdsrc",
+        "!", "rawvideoparse", "format=rgb", f"width={w}", f"height={h}", f"framerate={framerate}/1",
+        "!", "videoconvert",
+        "!", "video/x-raw,format=I420",
+        "!", "x264enc", "tune=zerolatency", "speed-preset=fast",
+        "!", "h264parse",
+        "!", "mp4mux", "faststart=true",
+        "!", "filesink", f"location={dest}",
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        for frame in frames:
+            rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
+            if rgb.size != (w, h):
+                rgb = rgb.resize((w, h), Image.Resampling.LANCZOS)
+            proc.stdin.write(rgb.tobytes())
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    stderr_bytes = proc.stderr.read() if proc.stderr else b""
+    rc = proc.wait(timeout=60)
+    if rc != 0:
+        err = stderr_bytes.decode("utf-8", errors="replace")
+        raise RuntimeError(f"gst-launch-1.0 failed ({rc}) encoding {dest}: {err[-500:]}")
+
+
+def encode_motion_proof_mp4(
+    out_dir: Path,
+    clips: list[dict],
+    audible: bool = False,
+    ffmpeg_bin: str = "/usr/bin/ffmpeg",
+) -> dict:
+    """Encode individual clip MP4s and stitched motion-proof.mp4 with HUD overlays."""
+    clips_dir = out_dir / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    stitched_frames: list[Image.Image] = []
+    clip_records = []
+
+    for clip in clips:
+        raw_frames = clip.get("frames_png_base64") or []
+        if not raw_frames:
+            continue
+        clip_id = clip["id"]
+        title = clip.get("title") or clip_id
+        rms_list = clip.get("frame_rms_dbfs") or []
+        pages = clip.get("frame_pages") or []
+        elapsed_list = clip.get("frame_elapsed_ms") or []
+        total = len(raw_frames)
+
+        rendered: list[Image.Image] = []
+        for idx, b64 in enumerate(raw_frames):
+            png_bytes = base64.b64decode(b64)
+            rms = float(rms_list[idx]) if idx < len(rms_list) else -90.0
+            page = str(pages[idx]) if idx < len(pages) else "unknown"
+            elapsed = int(elapsed_list[idx]) if idx < len(elapsed_list) else idx * 80
+            rendered.append(
+                _render_hud_frame(png_bytes, title, idx, total, elapsed, page, rms, audible)
+            )
+
+        clip_path = clips_dir / f"{clip_id}.mp4"
+        _encode_png_frames_to_mp4(rendered, clip_path, ffmpeg_bin=ffmpeg_bin, framerate=12)
+        clip_records.append({
+            "id": clip_id,
+            "title": title,
+            "path": str(clip_path),
+            "frames": len(rendered),
+        })
+        stitched_frames.extend(rendered)
+        # Hold the final frame 3 ticks so transitions read clearly in the stitched proof video.
+        stitched_frames.extend([rendered[-1]] * 3)
+
+    motion_path = out_dir / "motion-proof.mp4"
+    if stitched_frames:
+        _encode_png_frames_to_mp4(stitched_frames, motion_path, ffmpeg_bin=ffmpeg_bin, framerate=12)
+
+    return {
+        "motion_video": str(motion_path) if stitched_frames else None,
+        "clips": clip_records,
+    }
+
+
+def _start_camera_fixture_server():
+    """Start an in-process HTTP server serving dynamic /front.png and /garden.png frames."""
+    counter = {"front": 0, "garden": 0}
+    lock = threading.Lock()
+
+    def render_cam_png(label: str, count: int, base_rgb: tuple[int, int, int]) -> bytes:
+        img = Image.new("RGB", (640, 360), base_rgb)
+        draw = ImageDraw.Draw(img)
+        bar_x = (count * 47) % 560
+        draw.rectangle([bar_x, 90, bar_x + 80, 270], fill=(245, 170, 60))
+        draw.rectangle([20, 20, 620, 72], fill=(16, 20, 28))
+        draw.text((34, 38), f"{label}  FRAME #{count}", fill=(240, 246, 252))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    class CamHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            with lock:
+                if path == "/front.png":
+                    counter["front"] += 1
+                    payload = render_cam_png("FRONT COUNTER", counter["front"], (24, 62, 88))
+                elif path == "/garden.png":
+                    counter["garden"] += 1
+                    payload = render_cam_png("GARDEN PATIO", counter["garden"], (28, 78, 44))
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), CamHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, server.server_address[1]
+
+
+SOFTWARE_GST_RANK = (
+    "v4l2h264dec:NONE,v4l2vp9dec:NONE,v4l2h265dec:NONE,"
+    "v4l2mpeg4dec:NONE,nvv4l2decoder:NONE"
+)
+
+
+def _run_vp9_rank_check(check_fn):
+    """Verify GST_PLUGIN_FEATURE_RANK prevents hardware v4l2*dec autoplugging for VP9."""
+    with tempfile.TemporaryDirectory(prefix="quack-vp9-") as tmp:
+        webm = Path(tmp) / "test-vp9.webm"
+        enc = subprocess.run(
+            [
+                "gst-launch-1.0", "-q",
+                "videotestsrc", "num-buffers=12", "pattern=smpte",
+                "!", "video/x-raw,width=640,height=360,framerate=15/1",
+                "!", "vp9enc", "!", "webmmux", "!", "filesink", f"location={webm}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if enc.returncode != 0 or not webm.is_file():
+            check_fn("06-gate1-vp9-feature-rank", False, f"vp9 encode failed: {enc.stderr.strip()}")
+            return
+
+        env = os.environ.copy()
+        env["GST_PLUGIN_FEATURE_RANK"] = SOFTWARE_GST_RANK
+        env["GST_DEBUG"] = "GST_ELEMENT_FACTORY:4"
+        dec = subprocess.run(
+            [
+                "gst-launch-1.0",
+                "playbin", f"uri=file://{webm}",
+                "video-sink=videoconvert ! video/x-raw,format=NV12 ! fakesink",
+                "audio-sink=fakesink",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        combined = (dec.stdout or "") + "\n" + (dec.stderr or "")
+        no_v4l2 = ("v4l2vp9dec" not in combined) and ("v4l2h264dec" not in combined)
+        sw_vp9 = ("vp9dec" in combined) or ("avdec_vp9" in combined)
+        check_fn(
+            "06-gate1-vp9-feature-rank",
+            dec.returncode == 0 and no_v4l2 and sw_vp9,
+            f"rc={dec.returncode} no_v4l2={no_v4l2} sw_vp9={sw_vp9}",
+        )
+
+
+def _make_vp9_hls(directory: Path, source: list[str]) -> Path:
+    """Wrap GStreamer's one-second VP9 MP4 fragments in a local VOD playlist."""
+    mp4 = directory / "vp9.mp4"
+    subprocess.run(
+        ["gst-launch-1.0", "-q", *source, "!", "vp9enc", "deadline=1",
+         "keyframe-max-dist=24", "!", "vp9parse", "!", "mp4mux",
+         "fragment-duration=1000", "streamable=true", "!", "filesink",
+         f"location={mp4}"],
+        check=True, capture_output=True, text=True, timeout=45,
+    )
+    data = mp4.read_bytes()
+    offset = 0
+    fragments = []
+    while offset + 8 <= len(data):
+        size = int.from_bytes(data[offset:offset + 4], "big")
+        if size < 8 or offset + size > len(data):
+            raise ValueError("invalid VP9 fixture MP4 box")
+        if data[offset + 4:offset + 8] == b"moof":
+            fragments.append(offset)
+        offset += size
+    if not fragments or offset != len(data):
+        raise ValueError("missing VP9 fixture MP4 fragments")
+    (directory / "init.mp4").write_bytes(data[:fragments[0]])
+    entries = [
+        "#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:1",
+        "#EXT-X-MEDIA-SEQUENCE:0", '#EXT-X-MAP:URI="init.mp4"',
+    ]
+    for index, (start, end) in enumerate(zip(fragments, fragments[1:] + [offset])):
+        segment = f"vp9-{index}.m4s"
+        (directory / segment).write_bytes(data[start:end])
+        entries.extend(("#EXTINF:1.0,", segment))
+    playlist = directory / "vp9.m3u8"
+    playlist.write_text("\n".join([*entries, "#EXT-X-ENDLIST", ""]), encoding="utf-8")
+    return playlist
+
+
+def run_workflows(
+    client: McpClient,
+    out_dir: Path,
+    dispatch: str,
+    audible: bool,
+    unit01: bool = False,
+    ipc_dir: Path | None = None,
+    ssh_ctx: tuple[list[str], str] | None = None,
+) -> dict:
+    """Run all 12 Quack app workflows and Gates 1-5 at 0 dB default silence."""
+    if unit01 and dispatch != "evdev":
+        raise ValueError("Unit 01 E2E requires kernel evdev touch dispatch")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ipc_root = ipc_dir or Path(os.environ.get("QUACK_SIM_IPC_DIR", "/tmp/quack-sim-ipc"))
+    captures = []
+    workflow_results = []
+    failures = []
+    recorded_clips = []
+    timings = {"max_ui_tick_ms": 0.0}
+
+    pre_hw = None
+    post_hw = None
+    hw_audit = None
+    run_start_epoch = int(time.time())
+    if unit01 and ssh_ctx is not None:
+        pre_hw = collect_unit01_hw_snapshot(ssh_ctx[0], ssh_ctx[1])
+
+    def check(workflow: str, condition: bool, detail: str):
+        workflow_results.append({"workflow": workflow, "ok": bool(condition), "detail": detail})
+        if not condition:
+            failures.append(f"[{workflow}] {detail}")
+
+    @contextlib.contextmanager
+    def collect_workflow(name: str):
+        try:
+            yield
+        except Exception as exc:
+            detail, separator, snapshot = str(exc).partition("last snapshot: ")
+            if separator:
+                page = re.search(r'"page":"([^"]*)"', snapshot)
+                detail += f"page={page[1]}" if page else "screen did not reach the expected state"
+            check(name, False, f"{type(exc).__name__}: {detail}")
+
+    def reset_clock():
+        client.call("app.open", app="clock")
+        time.sleep(0.2)
+        if client.call("qa.snapshot")["page"] != "home":
+            # Legacy drawers and Camera/Music overlays can close onto an app
+            # whose runtime setting already says "clock".
+            client.call("app.open", app="settings")
+            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            client.call("app.open", app="clock")
+        client.call("qa.wait_for", page="home", timeout_ms=3000)
+
+    def launch_from_grid(label: str, page: str):
+        reset_clock()
+        client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=320)
+        client.call("qa.wait_for", page="apps", timeout_ms=3000)
+        tree = client.call("qa.ui_tree")
+        tile = next((element for element in tree["elements"]
+                     if element.get("label") == label and element.get("role") == "Button"), None)
+        if tile is None:
+            raise RuntimeError(f"Apps grid has no visible {label} button")
+        started = time.monotonic()
+        client.call("qa.act", action="tap", dispatch=dispatch, ref=tile["ref"], settle_ms=0)
+        opened = client.call("qa.wait_for", page=page, timeout_ms=3000)
+        return opened["snapshot"], started
+
+    def record_clip(clip_id: str, title: str, fn, fps: int = 14, max_frames: int = 24, filmstrip_name: str | None = None):
+        client.call("qa.record", action="start", fps=fps, max_frames=max_frames)
+        try:
+            fn()
+        finally:
+            film = client.call(
+                "qa.record",
+                action="stop",
+                include_base64=True,
+                include_frames_base64=True,
+                timeout=30.0,
+            )
+        if filmstrip_name and film.get("filmstrip_png_base64"):
+            (out_dir / filmstrip_name).write_bytes(base64.b64decode(film["filmstrip_png_base64"]))
+        tick = float(film.get("max_ui_tick_ms", 0.0))
+        if tick > timings["max_ui_tick_ms"]:
+            timings["max_ui_tick_ms"] = tick
+        recorded_clips.append({
+            "id": clip_id,
+            "title": title,
+            "frames_png_base64": film.get("frames_png_base64") or [],
+            "frame_rms_dbfs": film.get("frame_rms_dbfs") or [],
+            "frame_pages": film.get("frame_pages") or [],
+            "frame_elapsed_ms": film.get("frame_elapsed_ms") or [],
+        })
+        if int(film.get("frame_count", 0)) < 2 or len(film.get("frames_png_base64") or []) < 2:
+            raise RuntimeError(f"{clip_id}: recording did not return at least two captured frames")
+        return film
+
+    def grab(label: str, annotate: bool = True, expect_non_black: float = 0.004, expected_size=(1280, 800)):
+        res = client.call("qa.screenshot", annotate=annotate, include_base64=True)
+        png_bytes = base64.b64decode(res["png_base64"])
+        filename = f"{label}.png"
+        (out_dir / filename).write_bytes(png_bytes)
+        stats = res["stats"]
+        snap = res["snapshot"]
+        size = (stats["width"], stats["height"])
+        issues = []
+        if size != expected_size:
+            issues.append(f"expected {expected_size[0]}x{expected_size[1]}, got {size[0]}x{size[1]}")
+        if stats["non_black_ratio"] < expect_non_black:
+            issues.append(f"screen nearly blank (non_black_ratio={stats['non_black_ratio']:.4f})")
+        if not audible and not snap.get("silent_lease_active", False):
+            issues.append("0 dB silent lease unexpectedly inactive")
+        for issue in issues:
+            failures.append(f"[{label}] {issue}")
+        captures.append({
+            "id": label,
+            "file": filename,
+            "size": list(size),
+            "stats": stats,
+            "page": snap.get("page"),
+            "state": snap.get("state"),
+            "issues": issues,
+        })
+        return snap, stats
+
+    lease_acquired = False
+    settings_before = None
+    test_sound_active = False
+    test_camera_open = False
+    try:
+        # Keep a private in-memory baseline so the lease's built-in restore can be checked.
+        settings_before = client.call("settings.get").get("settings")
+        pre_test = client.call("qa.snapshot")
+        if unit01:
+            active_sessions = [
+                bool(pre_test.get("music_active")),
+                bool(pre_test.get("sound_playing")),
+                bool(pre_test.get("camera_wall_open")),
+                bool(pre_test.get("mirror_frames", 0)) or pre_test.get("page") == "mirror",
+            ]
+            if any(active_sessions):
+                raise RuntimeError("Unit 01 QA requires existing Quack media, camera, and mirroring sessions to be idle")
+        lease = client.call("qa.lease", action="acquire", audible=audible, ttl_secs=360)
+        lease_acquired = bool(lease.get("active"))
+        check("00-silence-guard", lease_acquired and lease.get("silent_0db") == (not audible), f"lease={lease}")
+        if not lease_acquired or lease.get("silent_0db") != (not audible):
+            raise RuntimeError(f"QA lease did not confirm requested audio mode: {lease}")
+
+        # Normalize clean starting surface: Landscape Flip Clock, Focus Off, Character Off.
+        client.call("display.orientation_set", mode="landscape")
+        client.call("focus.set", mode="off")
+        client.call("settings.patch", character_visible=False, clock_face="flip", launcher="grid")
+        client.call("app.open", app="clock")
+        client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
+
+        # ---- 1. Clock/Stage & Control Tray (including Sleep Focus pull-down regression) -------
+        with collect_workflow("clock-and-tray"):
+            snap, _ = grab("01-idle-flip-clock", annotate=False, expect_non_black=0.002)
+            check("01-idle-clock", snap["page"] == "home" and not snap["character_visible"], f"page={snap['page']}")
+
+            client.call("settings.patch", character_visible=True, presence_auto_sync=False)
+            client.call("qa.wait_for", character_ready=True, timeout_ms=4000)
+            time.sleep(0.3)
+            snap, _ = grab("02-stage-character", annotate=False, expect_non_black=0.01)
+            check("01-stage-character", snap["character_ready"] is True, f"state={snap.get('character_state')}")
+
+            film_tray = record_clip(
+                "01-control-tray-swipe",
+                "01 · Control Tray Pull-Down (0 dB)",
+                lambda: client.call(
+                    "qa.act", action="swipe", dispatch=dispatch,
+                    points=[[640, 18], [640, 310]], duration_ms=260, settle_ms=260,
+                ),
+                fps=14,
+                max_frames=24,
+                filmstrip_name="03-control-swipe-filmstrip.png",
+            )
+            snap, _ = grab("03-control-tray-open", annotate=True, expect_non_black=0.02)
+            check(
+                "01-control-tray-swipe",
+                snap["control_open"] is True
+                and film_tray["black_frames"] == 0
+                and float(film_tray["max_ui_tick_ms"]) < 16.6,
+                f"control_open={snap['control_open']} frames={film_tray['frame_count']} max_tick={film_tray['max_ui_tick_ms']}ms",
+            )
+
+            tree = client.call("qa.ui_tree")
+            check("01-slint-element-tree", tree["count"] >= 5, f"elements={tree['count']} warnings={tree['warnings']}")
+
+            before_vol = snap["volume"]
+            before_bri = snap["brightness"]
+            client.call("qa.act", action="drag", dispatch=dispatch,
+                        points=[[360, 484], [650, 484]], duration_ms=240, settle_ms=160)
+            client.call("qa.act", action="drag", dispatch=dispatch,
+                        points=[[360, 400], [680, 400]], duration_ms=240, settle_ms=160)
+            after_sliders = client.call("qa.snapshot")
+            check(
+                "01-control-sliders",
+                after_sliders["brightness"] != before_bri
+                and after_sliders["volume"] != before_vol
+                and not after_sliders["volume_shown"]
+                and (audible or after_sliders["audio_tap"]["silent_gate_active"]),
+                f"bri {before_bri}->{after_sliders['brightness']}, vol {before_vol}->{after_sliders['volume']}, hud={after_sliders['volume_shown']}",
+            )
+
+            # Cycle Focus Off -> Sleep -> Do Not Disturb -> Off and verify Sleep top-edge pull-down!
+            seen_modes = []
+            sleep_pulldown_ok = False
+            dnd_prop_ok = False
+            for expected_mode in ("sleep", "do_not_disturb", "off"):
+                if not client.call("qa.snapshot")["control_open"]:
+                    client.call("qa.act", action="swipe", dispatch=dispatch,
+                                points=[[640, 18], [640, 310]], duration_ms=240, settle_ms=240)
+                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=176, settle_ms=240)
+                waited = client.call("qa.wait_for", focus_mode=expected_mode, timeout_ms=3000)
+                seen_modes.append(waited["snapshot"]["focus_mode"])
+                if expected_mode == "sleep":
+                    if waited["snapshot"]["control_open"]:
+                        client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+                    client.call("qa.act", action="swipe", dispatch=dispatch,
+                                points=[[640, 18], [640, 310]], duration_ms=240, settle_ms=240)
+                    sleep_pulldown_ok = client.call("qa.snapshot").get("control_open") is True
+                elif expected_mode == "do_not_disturb":
+                    if waited["snapshot"]["control_open"]:
+                        client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+                    dnd_snap = client.call("qa.wait_for", dnd=True, timeout_ms=3000)["snapshot"]
+                    dnd_prop_ok = (dnd_snap.get("dnd") is True) and (
+                        dnd_snap.get("dnd_prop") is True or dnd_snap.get("stage_mood") == "dnd"
+                    )
+                    grab("04-focus-dnd-character", annotate=True, expect_non_black=0.01)
+            if client.call("qa.snapshot")["control_open"]:
+                client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+            check("01-sleep-focus-pulldown", sleep_pulldown_ok, f"control_open_in_sleep={sleep_pulldown_ok}")
+            check("01-focus-dnd-prop", dnd_prop_ok, "DND mood/prop active")
+            check("01-focus-tile-cycle", seen_modes == ["sleep", "do_not_disturb", "off"], f"modes={seen_modes}")
+
+        # ---- 2. Apps Grid, Settings & Wake Word Hygiene ---------------------------------------
+        with collect_workflow("launcher-and-settings"):
+            client.call("qa.act", action="swipe", dispatch=dispatch,
+                        points=[[640, 782], [640, 360]], duration_ms=260, settle_ms=360)
+            snap = client.call("qa.snapshot")
+            if snap["page"] != "apps":
+                check("02-bottom-up-apps-swipe", False, f"landed on page='{snap['page']}' instead of 'apps'")
+                client.call("app.open", app="apps")
+                client.call("qa.wait_for", page="apps", timeout_ms=3000)
+            else:
+                check("02-bottom-up-apps-swipe", True, "bottom-up swipe opened Apps launcher")
+            grab("05-apps-grid", annotate=True, expect_non_black=0.01)
+
+            try:
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Settings", settle_ms=320)
+            except Exception as exc:
+                check("02-settings-semantic-launcher-tap", False, f"Settings semantic tap failed: {exc}")
+                # Recovery is explicit and recorded; continue collecting Settings evidence.
+                client.call("app.open", app="settings")
+            if client.call("qa.snapshot")["page"] != "quack-settings":
+                client.call("app.open", app="settings")
+                client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            grab("06-settings", annotate=True, expect_non_black=0.015)
+
+            settings_tree = client.call("qa.ui_tree")
+            check("02-settings-no-legacy-code", "482-910" not in json.dumps(settings_tree), "no legacy code in UI tree")
+
+            client.call("qa.act", action="tap", dispatch=dispatch, x=524, y=407, settle_ms=220)
+            s_sleep = client.call("qa.wait_for", focus_mode="sleep", timeout_ms=2500)["snapshot"]
+            client.call("qa.act", action="tap", dispatch=dispatch, x=186, y=407, settle_ms=220)
+            s_off = client.call("qa.wait_for", focus_mode="off", timeout_ms=2500)["snapshot"]
+            check("02-settings-focus-segments", s_sleep["night"] is True and s_off["focus_mode"] == "off", "Focus segments OK")
+
+            client.call("qa.act", action="swipe", dispatch=dispatch,
+                        points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
+            back_snap = client.call("qa.wait_for", page="home", timeout_ms=3000)["snapshot"]
+            check("02-settings-edge-swipe-back", back_snap["page"] == "home", f"page={back_snap['page']}")
+
+        # ---- 3. Gate 2: Characters App & Order-Invariant Real-Height Calibration -------------
+        with collect_workflow("character-stage"):
+            client.call("app.open", app="characters")
+            client.call("qa.wait_for", page="character-library", timeout_ms=4000)
+            deadline = time.monotonic() + 3.0
+            char_snap = client.call("qa.snapshot")
+            min_thumbs = 1 if unit01 else 4
+            while char_snap.get("character_thumbnails", 0) < min_thumbs and time.monotonic() < deadline:
+                time.sleep(0.08)
+                char_snap = client.call("qa.snapshot")
+            grab("07-characters-library", annotate=False, expect_non_black=0.01)
+            check(
+                "03-characters-library",
+                char_snap["page"] == "character-library" and char_snap.get("character_thumbnails", 0) >= min_thumbs,
+                f"thumbs={char_snap.get('character_thumbnails')}",
+            )
+
+            if not unit01:
+                client.call(
+                    "settings.patch",
+                    character_visible=True,
+                    presence_auto_sync=False,
+                    custom_family_group=["atlas", "nova", "pip", "bark"],
+                )
+                client.call("app.open", app="clock")
+                client.call("qa.wait_for", page="home", timeout_ms=4000)
+                deadline = time.monotonic() + 4.0
+                fam_a = client.call("qa.snapshot")
+                while len(fam_a.get("family_sprites", [])) < 4 and time.monotonic() < deadline:
+                    time.sleep(0.08)
+                    fam_a = client.call("qa.snapshot")
+                time.sleep(0.2)
+                fam_a, stats_a = grab("08-family-gathering-4", annotate=False, expect_non_black=0.08)
+
+                sprites_a = {s["id"]: s for s in fam_a.get("family_sprites", [])}
+                all_4_a = len(sprites_a) == 4 and all(k in sprites_a for k in ("atlas", "nova", "pip", "bark"))
+                no_clock_overlap_a = all_4_a and all(s["left"] + s["w"] < 714 for s in sprites_a.values())
+                order_heights_a = all_4_a and (
+                    sprites_a["bark"]["h"] < sprites_a["pip"]["h"] < sprites_a["nova"]["h"] < sprites_a["atlas"]["h"]
+                )
+                ratio_a = (sprites_a["nova"]["h"] / sprites_a["atlas"]["h"]) if all_4_a and sprites_a["atlas"]["h"] else 0.0
+                ratio_a_ok = 0.83 <= ratio_a <= 0.89
+
+                # Order B: swap adults [nova, atlas, pip, bark] and verify order-invariance.
+                client.call("settings.patch", custom_family_group=["nova", "atlas", "pip", "bark"])
+                time.sleep(0.35)
+                fam_b = client.call("qa.snapshot")
+                sprites_b = {s["id"]: s for s in fam_b.get("family_sprites", [])}
+                all_4_b = len(sprites_b) == 4 and all(k in sprites_b for k in ("atlas", "nova", "pip", "bark"))
+                ratio_b = (sprites_b["nova"]["h"] / sprites_b["atlas"]["h"]) if all_4_b and sprites_b["atlas"]["h"] else 0.0
+                invariant_ok = all_4_b and abs(ratio_a - ratio_b) <= 0.01
+
+                check(
+                    "03-gate2-family-height-calibration",
+                    all_4_a and stats_a["non_black_ratio"] > 0.08 and no_clock_overlap_a and order_heights_a and ratio_a_ok and invariant_ok,
+                    f"sprites={len(sprites_a)} lit={stats_a['non_black_ratio']:.3f} r_a={ratio_a:.4f} r_b={ratio_b:.4f} overlap_ok={no_clock_overlap_a}",
+                )
+
+        # ---- 4. Gate 3: Home App UX Invariants (2-Line, Zero-Blink, Stable Order, Sheet) ---
+        with collect_workflow("home"):
+            client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+            home_snap, t0 = launch_from_grid("Home", "home-app")
+            deadline = time.monotonic() + 2.0
+            while home_snap["home_tile_count"] == 0 and time.monotonic() < deadline:
+                time.sleep(0.04)
+                home_snap = client.call("qa.snapshot")
+            home_ms = (time.monotonic() - t0) * 1000.0
+            timings["home_open_ms"] = home_ms
+            time.sleep(0.3)
+            grab("09-home-app", annotate=False, expect_non_black=0.01)
+
+            home_budget = 600.0 if unit01 else 1500.0
+            check("04-gate3-home-open", home_snap["page"] == "home-app" and home_ms < home_budget,
+                  f"tiles={home_snap['home_tile_count']} open_ms={home_ms:.0f}")
+
+            home_tree = client.call("qa.ui_tree")
+            tiles = home_snap.get("home_tiles") or []
+            ids_before = [t["id"] for t in tiles]
+
+            if not unit01:
+                long_tile = next((t for t in tiles if "Living Room Ceiling Chandelier" in t.get("name", "")), None)
+                long_el = next((el for el in home_tree.get("elements", [])
+                                if el.get("role") == "Text"
+                                and el.get("label") == "Living Room Ceiling Chandelier"), None)
+                bounds_ok = long_el is not None and long_el["bounds"][3] >= 44
+                check(
+                    "04-gate3-home-2line-names",
+                    long_tile is not None and bounds_ok,
+                    f"found={long_tile is not None} bounds={long_el.get('bounds') if long_el else None}",
+                )
+
+            def tap_home_badge(tree, tile):
+                button = next((el for el in tree.get("elements", [])
+                               if tile and el.get("role") == "Button" and el.get("label") == tile["name"]), None)
+                if button:
+                    bx, by, _, _ = button["bounds"]
+                    client.call("qa.act", action="tap", dispatch=dispatch,
+                                x=round(bx + 48), y=round(by + 48), settle_ms=320)
+                    return
+                raise RuntimeError("no visible semantic UI target for a home tile icon")
+
+            if unit01:
+                # Home is read-only on real hardware: never toggle a discovered household load.
+                states_before = {t["id"]: t.get("on") for t in tiles if isinstance(t.get("on"), bool)}
+                film_home = record_clip(
+                    "02-home-readonly-stability",
+                    "02 · Home Read-Only Stability",
+                    lambda: time.sleep(1.0),
+                    fps=20,
+                    max_frames=24,
+                )
+                after_home_snap = client.call("qa.snapshot")
+                after_tiles = after_home_snap.get("home_tiles") or []
+                ids_after = [t["id"] for t in after_tiles]
+                states_after = {t["id"]: t.get("on") for t in after_tiles if isinstance(t.get("on"), bool)}
+                check(
+                    "04-gate3-home-readonly-stability",
+                    int(film_home.get("frame_count", 0)) >= 2
+                    and bool(tiles)
+                    and states_after == states_before
+                    and film_home.get("home_blink_count") == 0
+                    and float(film_home["max_ui_tick_ms"]) < 16.6
+                    and ids_after == ids_before,
+                    f"frames={film_home['frame_count']} state/order stable={states_after == states_before and ids_after == ids_before} "
+                    f"blink={film_home.get('home_blink_count')} tick={film_home['max_ui_tick_ms']}ms",
+                )
+            else:
+                toggles = [t for t in tiles if t.get("kind") in ("switch", "plug", "light") and t.get("available", True)]
+                target_tile = next((tile for tile in toggles if tile["kind"] in ("switch", "plug")),
+                                   toggles[0] if toggles else None)
+                home_state_before = {t["id"]: t.get("on") for t in tiles if isinstance(t.get("on"), bool)}
+                film_home = record_clip(
+                    "02-home-switch-noblink",
+                    "02 · Home Switch Zero-Blink (Simulator Fixture)",
+                    lambda: tap_home_badge(home_tree, target_tile),
+                    fps=20,
+                    max_frames=24,
+                )
+                after_toggle_snap = client.call("qa.snapshot")
+                ids_after = [t["id"] for t in (after_toggle_snap.get("home_tiles") or [])]
+                toggled = next((t for t in after_toggle_snap.get("home_tiles", [])
+                                if target_tile and t.get("id") == target_tile.get("id")), None)
+                state_changed = bool(target_tile and target_tile.get("id") in home_state_before
+                                     and toggled and toggled.get("on") != home_state_before[target_tile["id"]])
+                check(
+                    "04-gate3-home-noblink-order",
+                    int(film_home.get("frame_count", 0)) >= 2
+                    and state_changed
+                    and target_tile is not None
+                    and isinstance(home_state_before.get(target_tile["id"]), bool)
+                    and film_home.get("home_blink_count") == 0
+                    and float(film_home["max_ui_tick_ms"]) < 16.6
+                    and ids_after == ids_before,
+                    f"frames={film_home['frame_count']} state_changed={state_changed} "
+                    f"blink={film_home.get('home_blink_count')} tick={film_home['max_ui_tick_ms']}ms "
+                    f"order_same={ids_after == ids_before}",
+                )
+
+            # Verify Room tab stability & Scene/Climate/Light control in Simulator.
+            if not unit01:
+                selected_room = "Kitchen"
+                room_el = next((el for el in home_tree.get("elements", [])
+                                if el.get("label") == selected_room and el.get("role") == "Button"), None)
+                if room_el:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=room_el["ref"], settle_ms=220)
+                    before = client.call("qa.snapshot")
+                    room_tiles = before.get("home_tiles", [])
+                    switch = next((t for t in room_tiles if t.get("kind") == "switch"), None)
+                    if switch:
+                        tap_home_badge(client.call("qa.ui_tree"), switch)
+                    after = client.call("qa.snapshot")
+                    after_tiles = after.get("home_tiles", [])
+                    changed = any(switch and t["id"] == switch["id"] and t["on"] != switch["on"] for t in after_tiles)
+                    order_same = [t["id"] for t in after_tiles] == [t["id"] for t in room_tiles]
+                    check("04-gate3-room-tab-order", before.get("home_room") == selected_room and changed and order_same,
+                          f"room={before.get('home_room')} tiles={len(room_tiles)} changed={changed} order_same={order_same}")
+                else:
+                    check("04-gate3-room-tab-order", False, "Kitchen room tab has no visible touch target")
+
+                climate_ready = "home_sheet_open" in client.call("qa.snapshot")
+                if climate_ready:
+                    for orientation in ("landscape", "portrait"):
+                        portrait = orientation == "portrait"
+                        client.call("display.orientation_set", mode=orientation)
+                        client.call("qa.wait_for", portrait=portrait, settled=True, timeout_ms=4000)
+                        client.call("qa.act", action="tap", dispatch=dispatch, label="Living Room", settle_ms=320)
+                        tree = client.call("qa.ui_tree")
+                        thermostat = next((el for el in tree.get("elements", [])
+                                           if el.get("role") == "Button" and el.get("label") == "Thermostat"), None)
+                        if thermostat:
+                            bx, by, bw, bh = thermostat["bounds"]
+                            client.call("qa.act", action="tap", dispatch=dispatch,
+                                        x=round(bx + bw * 0.75), y=round(by + bh * 0.55), settle_ms=300)
+                        opened = client.call("qa.snapshot").get("home_sheet_open") is True
+                        check(f"04-gate3-climate-sheet-{orientation}", opened, f"thermostat={bool(thermostat)} opened={opened}")
+                        if opened:
+                            client.call("qa.act", action="tap", dispatch=dispatch, x=32, y=32, settle_ms=300)
+                            check(f"04-gate3-climate-dismiss-{orientation}",
+                                  client.call("qa.snapshot").get("home_sheet_open") is False, "backdrop tap")
+                    client.call("display.orientation_set", mode="landscape")
+                    client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
+                else:
+                    check("04-gate3-climate-sheet", False, "Climate sheet is absent from this build")
+
+            client.call("qa.act", action="swipe", dispatch=dispatch,
+                        points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
+
+        # ---- 5. Gate 4: Sounds Multilingual Subtitles + Full-Bleed Dice Zero-Drop Swap -------
+        with collect_workflow("sounds"):
+            client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+            client.call("qa.audio_tap", action="clear")
+            launch_from_grid("Sounds", "sounds-library")
+            time.sleep(0.25)
+            grab("10-sounds-library", annotate=False, expect_non_black=0.01)
+
+            if unit01:
+                client.call("sounds.play", subject="duck")
+                test_sound_active = True
+            else:
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Duck", settle_ms=240)
+            client.call("qa.wait_for", sounds_fullbleed=True, sounds_image_ready=True, timeout_ms=4000)
+            time.sleep(0.25)
+            s1_snap, _ = grab("11-sounds-duck-take1", annotate=False, expect_non_black=0.02)
+            sub = s1_snap.get("sounds_subtitle", "")
+            title_ok = "duck" in s1_snap.get("sounds_title", "").lower()
+            if not unit01:
+                sub_ok = ("ברווז" in sub) and ("Утка" in sub) and ("take" not in sub.lower())
+            else:
+                sub_ok = "take" not in sub.lower()
+            check("05-gate4-sounds-multilingual", title_ok and sub_ok, f"title={s1_snap.get('sounds_title')!r} sub={sub!r}")
+
+            tap_stats = client.call("qa.audio_tap", action="status")
+            wav_export = client.call("qa.audio_tap", action="save_wav", path="/tmp/quack-qa-duck-tap.wav", include_base64=True)
+            (out_dir / "duck-output-tap.wav").write_bytes(base64.b64decode(wav_export["wav_base64"]))
+            check(
+                "05-gate4-sounds-silent-audiotap",
+                tap_stats["nonzero_frames"] > 1000 and (audible or tap_stats["silent_gate_active"]),
+                f"nonzero={tap_stats['nonzero_frames']} rms={tap_stats['rms_dbfs']:.1f}dBFS",
+            )
+
+            # Reveal full-bleed controls and record Dice swap burst.
+            client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
+            sounds_tree = client.call("qa.ui_tree")
+            dice_target = next((el for el in sounds_tree.get("elements", [])
+                                if "different" in str(el.get("id", "")).lower()
+                                or "different" in str(el.get("label", "")).lower()), None)
+            dice_bounds = dice_target.get("bounds") if dice_target else None
+            if not (isinstance(dice_bounds, list) and len(dice_bounds) == 4):
+                # The element tree can hit its output limit before the overlay.
+                # QuackSoundsOverlay anchors a 248px action row 36px from the right
+                # and bottom edges, with the 68px Dice button first in the row.
+                vw, vh = sounds_tree["viewport"]
+                dice_bounds = [vw - 36 - 248, vh - 36 - 76 + 4, 68, 68]
+            take_before = client.call("qa.snapshot").get("sounds_take_id")
+
+            def _trigger_dice():
+                bx, by, bw, bh = dice_bounds
+                client.call("qa.act", action="tap", dispatch=dispatch,
+                            x=int(bx + bw / 2), y=int(by + bh / 2), settle_ms=150)
+                time.sleep(0.45)
+
+            film_dice = record_clip(
+                "03-sounds-dice-swap",
+                "03 · Sounds Dice Swap",
+                _trigger_dice,
+                fps=20,
+                max_frames=28,
+            )
+            client.call("qa.wait_for", sounds_image_ready=True, timeout_ms=4000)
+            take_after = client.call("qa.snapshot").get("sounds_take_id")
+            time.sleep(0.15)
+            grab("12-sounds-duck-take2", annotate=False, expect_non_black=0.02)
+            take_diff = mean_abs_pixel_diff(out_dir / "11-sounds-duck-take1.png", out_dir / "12-sounds-duck-take2.png")
+            check(
+                "05-gate4-sounds-dice-swap",
+                film_dice.get("sounds_fullbleed_drops", 0) == 0
+                and film_dice["black_frames"] == 0
+                and bool(take_before) and bool(take_after) and take_before != take_after
+                and take_diff > 3.0,
+                f"take={take_before!r}->{take_after!r} drops={film_dice.get('sounds_fullbleed_drops', 0)} black={film_dice['black_frames']} diff={take_diff:.2f}",
+            )
+            client.call("media.stop")
+            test_sound_active = False
+
+        # ---- 6. Gate 1: H.264 mirroring and H.264/VP9 HLS over unixfdsink ---------------
+        with collect_workflow("airplay-video"):
+            if not unit01:
+                client.call("media.stop")
+                reset_clock()
+                client.call("qa.wait_for", page="home", sounds_fullbleed=False, timeout_ms=4000)
+                _run_vp9_rank_check(check)
+                with tempfile.TemporaryDirectory(prefix="quack-hls-") as hls_tmp:
+                    hls_dir = Path(hls_tmp)
+                    h264_hls = hls_dir / "h264.m3u8"
+                    raw_path = hls_dir / "mirror.h264"
+                    source = [
+                        "videotestsrc", "num-buffers=120", "pattern=smpte", "horizontal-speed=12",
+                        "!", "video/x-raw,format=I420,width=1280,height=720,framerate=24/1",
+                    ]
+                    h264 = [
+                        "gst-launch-1.0", "-q", *source, "!", "x264enc", "tune=zerolatency",
+                        "speed-preset=ultrafast", "threads=2", "key-int-max=24",
+                        "byte-stream=true", "!", "h264parse", "!",
+                    ]
+                    for sink in (
+                        ["video/x-h264,stream-format=byte-stream", "!", "filesink", f"location={raw_path}"],
+                        ["hlssink2", f"location={hls_dir}/h264-%05d.ts",
+                         f"playlist-location={h264_hls}", "target-duration=1"],
+                    ):
+                        subprocess.run([*h264, *sink], check=True, capture_output=True, text=True, timeout=30)
+                    vp9_source = [part.replace("1280", "640").replace("720", "360") for part in source]
+                    vp9_hls = _make_vp9_hls(hls_dir, vp9_source)
+                    decoder = next(
+                        name for name in ("avdec_h264", "openh264dec")
+                        if subprocess.run(["gst-inspect-1.0", name], stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL).returncode == 0
+                    )
+                    env = {**os.environ, "GST_PLUGIN_FEATURE_RANK": f"{SOFTWARE_GST_RANK},{decoder}:PRIMARY"}
+                    sock_path = ipc_root / "airplay" / "video.sock"
+                    sock_path.parent.mkdir(parents=True, exist_ok=True)
+
+                    def verify_mirror(variant: str, pipeline: list[str], playbin: bool = False):
+                        sock_path.unlink(missing_ok=True)
+                        output = ["videoconvert", "!", "video/x-raw,format=NV12", "!", "unixfdsink"]
+                        if playbin:
+                            sink = f"{' '.join(output)} socket-path={json.dumps(str(sock_path))} sync=true async=false"
+                            pipeline = [*pipeline, f"video-sink={sink}", "audio-sink=fakesink"]
+                        else:
+                            pipeline = [*pipeline, "!", *output, f"socket-path={sock_path}", "sync=true", "async=false"]
+                        with tempfile.TemporaryFile() as gst_log:
+                            player = subprocess.Popen(
+                                ["gst-launch-1.0", "-q", *pipeline], env=env,
+                                stdout=gst_log, stderr=gst_log,
+                            )
+                            try:
+                                deadline = time.monotonic() + 4
+                                while not sock_path.is_socket() and player.poll() is None and time.monotonic() < deadline:
+                                    time.sleep(0.05)
+                                if not sock_path.is_socket():
+                                    gst_log.seek(0)
+                                    raise RuntimeError(gst_log.read().decode(errors="replace") or f"{variant} video socket unavailable")
+
+                                def capture_video():
+                                    client.call("qa.mirror", action="connect", source="QA iPhone", socket_path=str(sock_path))
+                                    deadline = time.monotonic() + 4
+                                    snap = client.call("qa.snapshot")
+                                    while snap.get("mirror_frames", 0) < 5 and time.monotonic() < deadline:
+                                        time.sleep(0.08)
+                                        snap = client.call("qa.snapshot")
+                                    label = f"13-airplay-{variant}"
+                                    snap, stats = grab(label, annotate=False, expect_non_black=0.40)
+                                    time.sleep(0.32)
+                                    shot = client.call("qa.screenshot", annotate=False, include_base64=True)
+                                    later = base64.b64decode(shot["png_base64"])
+                                    (out_dir / f"{label}-later.png").write_bytes(later)
+                                    frame = out_dir / f"{label}.png"
+                                    stds = rgb_channel_stddevs(frame)
+                                    motion = mean_abs_pixel_diff(frame, later)
+                                    check(
+                                        f"06-gate1-{variant}",
+                                        snap.get("page") == "mirror"
+                                        and snap.get("mirror_frames", 0) >= 5
+                                        and stats["non_black_ratio"] >= 0.40
+                                        and min(stds) > 25.0 and motion > 2.0,
+                                        f"page={snap.get('page')} frames={snap.get('mirror_frames')} "
+                                        f"lit={stats['non_black_ratio']:.3f} min_std={min(stds):.1f} motion={motion:.2f}",
+                                    )
+
+                                if variant == "h264-mirror":
+                                    record_clip("04-airplay-live-video", "04 · AirPlay Live Video (NV12)",
+                                                capture_video, fps=12, max_frames=26)
+                                else:
+                                    capture_video()
+                            finally:
+                                try:
+                                    client.call("qa.mirror", action="disconnect")
+                                finally:
+                                    if player.poll() is None:
+                                        player.terminate()
+                                    try:
+                                        player.wait(timeout=3)
+                                    except subprocess.TimeoutExpired:
+                                        player.kill()
+                                        player.wait()
+
+                    verify_mirror("h264-mirror", ["filesrc", f"location={raw_path}", "!", "h264parse", "!", decoder])
+                    for codec, playlist in (("h264", h264_hls), ("vp9", vp9_hls)):
+                        verify_mirror(f"{codec}-hls", ["playbin", f"uri={playlist.as_uri()}"], playbin=True)
+
+        # ---- 7. Music & Synced Lyrics + YouTube + Timers Apps --------------------------------
+        with collect_workflow("music"):
+            if not unit01:
+                client.call("qa.audio_tap", action="clear")
+                client.call(
+                    "qa.music_sim",
+                    action="play",
+                    title="Golden Hour",
+                    artist="Quack Quartet",
+                    album="Midnight Counter",
+                    lyrics_open=False,
+                )
+                client.call("app.open", app="airplay")
+                client.call("qa.wait_for", page="airplay", music_active=True, timeout_ms=4000)
+                time.sleep(0.3)
+                client.call("qa.act", action="tap", dispatch=dispatch, x=1226, y=50, settle_ms=320)
+                mu_snap, _ = grab("14-music-synced-lyrics", annotate=False, expect_non_black=0.01)
+                lyrics = str(mu_snap.get("music_lyric_current", "")).strip()
+                lyrics_visible = any(
+                    element.get("label") == lyrics
+                    for element in client.call("qa.ui_tree")["elements"]
+                )
+                check(
+                    "07-music-synced-lyrics",
+                    mu_snap.get("page") == "airplay"
+                    and mu_snap.get("music_active") is True
+                    and mu_snap.get("music_lyrics_open") is True
+                    and bool(lyrics) and lyrics_visible
+                    and mu_snap.get("audio_tap", {}).get("nonzero_frames", 0) > 1000
+                    and (audible or mu_snap.get("silent_lease_active", False)),
+                    f"page={mu_snap.get('page')} lyrics={mu_snap.get('music_lyrics_open')} line_visible={lyrics_visible} line={lyrics!r}",
+                )
+                client.call("qa.music_sim", action="stop")
+
+        with collect_workflow("youtube"):
+            reset_clock()
+            client.call("app.open", app="youtube")
+            client.call("qa.wait_for", page="youtube", timeout_ms=3000)
+            time.sleep(0.3)
+            yt_snap, _ = grab("15-youtube-app", annotate=False, expect_non_black=0.01)
+            yt_tree = client.call("qa.ui_tree")
+            check(
+                "07-youtube-app",
+                yt_snap["page"] == "youtube"
+                and "482-910" not in json.dumps(yt_snap)
+                and "482-910" not in json.dumps(yt_tree),
+                f"page={yt_snap['page']}",
+            )
+            client.call("qa.act", action="swipe", dispatch=dispatch,
+                        points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=240)
+
+        with collect_workflow("timers"):
+            client.call("app.open", app="timers")
+            timers = client.call("qa.wait_for", page="timers", timeout_ms=3000)["snapshot"]
+            if not unit01:
+                client.call("qa.act", action="tap", dispatch=dispatch, label="New timer", settle_ms=300)
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Start", settle_ms=350)
+                deadline = time.monotonic() + 2
+                while client.call("qa.snapshot")["timer_count"] <= timers["timer_count"] and time.monotonic() < deadline:
+                    time.sleep(0.10)
+            time.sleep(0.3)
+            tm_snap, _ = grab("16-timers-app", annotate=False, expect_non_black=0.01)
+            check("07-timers-app", tm_snap["page"] == "timers"
+                  and (unit01 or tm_snap.get("timer_count") == timers["timer_count"] + 1),
+                  f"timer_count={tm_snap.get('timer_count')}")
+            if not unit01 and tm_snap.get("timer_count") == 1:
+                tree = client.call("qa.ui_tree")
+                cancel = next((el for el in tree.get("elements", [])
+                               if "TimerLine" in el.get("id", "") and "GlyphButton" in el.get("id", "")
+                               and el.get("type") == "TouchArea"), None)
+                if cancel:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=cancel["ref"], settle_ms=300)
+                check("07-timer-cancel", bool(cancel) and client.call("qa.snapshot")["timer_count"] == 0,
+                      f"cancel_target={bool(cancel)}")
+
+        # ---- 8. Gate 5: Cameras App Local & Remote Stream Verification -----------------------
+        with collect_workflow("cameras"):
+            if not unit01:
+                cam_server, cam_port = _start_camera_fixture_server()
+                try:
+                    client.call(
+                        "qa.cameras_seed",
+                        cameras=[
+                            {
+                                "id": "front_local",
+                                "name": "Front Counter",
+                                "room": "Kitchen",
+                                "snapshot_url": f"http://127.0.0.1:{cam_port}/front.png",
+                                "source_badge": "Local",
+                            },
+                            {
+                                "id": "garden_go2rtc",
+                                "name": "Garden Patio",
+                                "room": "Outdoor",
+                                "snapshot_url": f"http://127.0.0.1:{cam_port}/garden.png",
+                                "source_badge": "go2rtc",
+                            },
+                        ],
+                    )
+                    client.call("cameras.open", cameras=["front_local", "garden_go2rtc"], layout=2)
+                    client.call("qa.wait_for", page="cameras", timeout_ms=4000)
+                    time.sleep(0.8)
+                    cam_snap1, cam_stats1 = grab("17-cameras-wall", annotate=False, expect_non_black=0.10)
+                    time.sleep(1.2)
+                    cam_shot2 = client.call("qa.screenshot", annotate=False, include_base64=True)
+                    cam_bytes2 = base64.b64decode(cam_shot2["png_base64"])
+                    (out_dir / "17b-cameras-wall-t2.png").write_bytes(cam_bytes2)
+                    cam_a = _to_rgb(out_dir / "17-cameras-wall.png")
+                    cam_b = _to_rgb(cam_bytes2)
+                    half = cam_a.width // 2
+                    regions = [(0, 0, half, cam_a.height), (half, 0, cam_a.width, cam_a.height)]
+                    diffs = [mean_abs_pixel_diff(cam_a.crop(region), cam_b.crop(region)) for region in regions]
+                    info = client.call("cameras.list")
+                    snapshots = {c["id"] for c in info["cameras"] if c.get("status") == "snapshot"}
+                    check(
+                        "08-gate5-camera-snapshot-fixtures",
+                        cam_snap1["page"] == "cameras"
+                        and cam_stats1["non_black_ratio"] > 0.10
+                        and set(info["slots"]) == {"front_local", "garden_go2rtc"}
+                        and snapshots == {"front_local", "garden_go2rtc"}
+                        and min(diffs) > 0.5,
+                        f"slots={info['slots']} snapshot_sources={sorted(snapshots)} "
+                        f"frame_diffs={[round(diff, 2) for diff in diffs]}",
+                    )
+                    client.call("qa.act", action="double_tap", dispatch=dispatch, x=960, y=400, settle_ms=300)
+                    focused = client.call("cameras.list")
+                    grab("17c-camera-single", annotate=False, expect_non_black=0.10)
+                    check("08-gate5-camera-focus-gesture",
+                          focused.get("layout") == 1 and focused.get("slots") == ["garden_go2rtc"],
+                          f"layout={focused.get('layout')} slots={focused.get('slots')}")
+                    client.call("cameras.close")
+                    check("08-gate5-camera-close", not client.call("cameras.list").get("open"),
+                          "camera wall stopped")
+                finally:
+                    cam_server.shutdown()
+                    cam_server.server_close()
+            else:
+                camera_id = os.environ.get("QUACK_UNIT01_CAMERA_ID", "").strip()
+                if not camera_id:
+                    check("08-gate5-cameras-wall-unit01", True,
+                          "skipped live feed; no explicitly permitted camera source was selected")
+                else:
+                    cam_info = client.call("cameras.list")
+                    selected = any(c.get("id") == camera_id for c in cam_info.get("cameras", []))
+                    if not selected:
+                        check("08-gate5-cameras-wall-unit01", False,
+                              "the explicitly selected camera source is unavailable")
+                    else:
+                        client.call("cameras.open", cameras=[camera_id], layout=1)
+                        test_camera_open = True
+                        client.call("qa.wait_for", page="cameras", timeout_ms=4000)
+                        time.sleep(1.0)
+                        # Inspect only transient frame statistics; never persist camera pixels.
+                        cam_res = client.call("qa.screenshot", annotate=False)
+                        cam_snap = cam_res["snapshot"]
+                        cam_stats = cam_res["stats"]
+                        check(
+                            "08-gate5-cameras-wall-unit01",
+                            cam_snap["page"] == "cameras" and cam_stats["non_black_ratio"] > 0.10,
+                            f"selected stream active={bool(cam_snap.get('camera_streaming'))} "
+                            f"lit={cam_stats['non_black_ratio']:.3f}",
+                        )
+                        client.call("cameras.close")
+                        test_camera_open = False
+
+        # ---- 9. Voice Multi-Stage + Barge-In & Portrait (800x1280) Recorded Flip -------------
+        with collect_workflow("voice-and-portrait"):
+            reset_clock()
+            client.call("settings.patch", character_visible=False)
+            client.call("qa.wait_for", page="home", timeout_ms=3000)
+
+            voice_res = client.call(
+                "qa.voice_turn",
+                utterance="What time is it?",
+                reply="It is quarter to nine, and the house is quiet.",
+                speech_ms=520,
+                end_conversation=True,
+            )
+            v_tap = voice_res["audio_tap"]
+            after_voice = client.call("qa.wait_for", state="home", timeout_ms=4000)["snapshot"]
+            check(
+                "09-voice-turn-silent-speech",
+                voice_res["closed"] is True
+                and v_tap["nonzero_frames"] > 2000
+                and "{" not in after_voice.get("voice_answer", "")
+                and not after_voice.get("voice_error_visible", False),
+                f"closed={voice_res['closed']} nonzero={v_tap['nonzero_frames']} rms={v_tap['rms_dbfs']:.1f}dBFS",
+            )
+
+            barge_res = client.call(
+                "qa.voice_turn",
+                utterance="Tell me a long story",
+                reply="Once upon a midnight dreary while the appliance stayed silent...",
+                speech_ms=700,
+                barge_in_stop=True,
+            )
+            barge_snap, _ = grab("18-after-voice-stop", annotate=False, expect_non_black=0.002)
+            check(
+                "09-voice-barge-in-stop",
+                barge_res["closed"] is True and not barge_snap.get("voice_error_visible", False),
+                f"closed={barge_res['closed']} error_visible={barge_snap.get('voice_error_visible')}",
+            )
+
+            def _portrait_flip_and_tray():
+                client.call("display.orientation_set", mode="portrait")
+                client.call("qa.wait_for", portrait=True, timeout_ms=4000)
+                time.sleep(0.2)
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[400, 18], [400, 310]], duration_ms=260, settle_ms=260)
+
+            record_clip(
+                "05-portrait-flip",
+                "05 · Portrait 800x1280 Stance Flip",
+                _portrait_flip_and_tray,
+                fps=14,
+                max_frames=24,
+            )
+            p_tray, _ = grab("19-portrait-control-tray", annotate=True, expect_non_black=0.02, expected_size=(800, 1280))
+            check("09-portrait-control-swipe", p_tray["portrait"] is True and p_tray["control_open"] is True,
+                  f"viewport={p_tray['viewport_width']}x{p_tray['viewport_height']} control={p_tray['control_open']}")
+            client.call("qa.act", action="tap", dispatch=dispatch, x=400, y=1180, settle_ms=240)
+
+            client.call("app.open", app="settings")
+            client.call("qa.wait_for", page="quack-settings", portrait=True, timeout_ms=3000)
+            time.sleep(0.32)
+            grab("20-portrait-settings", annotate=False, expect_non_black=0.015, expected_size=(800, 1280))
+            client.call("qa.act", action="swipe", dispatch=dispatch,
+                        points=[[24, 640], [210, 640]], duration_ms=220, settle_ms=260)
+            p_back = client.call("qa.wait_for", page="home", timeout_ms=3000)["snapshot"]
+            check("09-portrait-edge-swipe-back", p_back["page"] == "home", f"page={p_back['page']}")
+
+            client.call("display.orientation_set", mode="landscape")
+            client.call("qa.wait_for", portrait=False, timeout_ms=4000)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        failures.append(f"[workflow-aborted] {message}")
+        workflow_results.append({"workflow": "workflow-aborted", "ok": False, "detail": message})
+    finally:
+        if lease_acquired:
+            cleanup_calls = []
+            if voice_started:
+                cleanup_calls.append(("qa.voice", {"step": "finish"}))
+            if test_sound_active:
+                cleanup_calls.append(("media.stop", {}))
+            if test_camera_open:
+                cleanup_calls.append(("cameras.close", {}))
+            for cleanup_tool, cleanup_args in cleanup_calls:
+                try:
+                    client.call(cleanup_tool, **cleanup_args)
+                except Exception:
+                    pass
+            if settings_before is not None:
+                restore_errors = []
+                restore_patch = {
+                    key: settings_before[key]
+                    for key in (
+                        "volume", "brightness", "clock_face", "launcher", "active_character_id",
+                        "character_visible", "presence_auto_sync", "custom_family_group", "muted",
+                        "rtl_enabled", "clock_scale",
+                    )
+                    if key in settings_before
+                }
+                for tool_name, arguments in (
+                    ("settings.patch", restore_patch),
+                    ("focus.set", {"mode": settings_before.get("focus_mode", "off")}),
+                    ("display.orientation_set", {"mode": settings_before.get("orientation_mode", "auto")}),
+                    ("app.open", {"app": settings_before.get("active_app", "clock")}),
+                ):
+                    try:
+                        client.call(tool_name, **arguments)
+                    except Exception as exc:
+                        restore_errors.append(type(exc).__name__)
+                if restore_errors:
+                    check("00-qa-pre-release-restoration", False,
+                          f"failed to restore {len(restore_errors)} settings groups before releasing silence")
+            try:
+                released = client.call("qa.lease", action="release")
+                if released.get("active") is True:
+                    failures.append("[lease-release] QA lease remained active after release")
+            except Exception as exc:
+                failures.append(f"[lease-release] {exc}")
+            if settings_before is not None:
+                try:
+                    restored = client.call("settings.get").get("settings", {})
+                    keys = (
+                        "volume", "brightness", "night_mode", "focus_mode", "clock_face",
+                        "launcher", "active_character_id", "character_visible", "presence_auto_sync",
+                        "custom_family_group", "muted", "active_app", "orientation_mode",
+                    )
+                    mismatched = [key for key in keys if restored.get(key) != settings_before.get(key)]
+                    check("00-qa-lease-settings-restored", not mismatched,
+                          f"restored={len(keys) - len(mismatched)}/{len(keys)} settings" +
+                          (f"; mismatched fields: {', '.join(mismatched)}" if mismatched else ""))
+                except Exception as exc:
+                    check("00-qa-lease-settings-restored", False,
+                          f"could not verify settings restoration ({type(exc).__name__})")
+
+    if unit01 and ssh_ctx is not None and pre_hw is not None:
+        post_hw = collect_unit01_hw_snapshot(ssh_ctx[0], ssh_ctx[1])
+        journal_text = collect_unit01_journal(ssh_ctx[0], ssh_ctx[1], run_start_epoch)
+        hw_issues = audit_unit01_hw_health(pre_hw, post_hw, journal_text, timings)
+        hw_audit = {
+            "pre": pre_hw,
+            "post": post_hw,
+            "issues": hw_issues,
+        }
+        check("10-unit01-hw-telemetry", len(hw_issues) == 0, "; ".join(hw_issues) if hw_issues else "clean HW & logs")
+
+    sheet = build_contact_sheet(out_dir, captures)
+    motion_info = {"motion_video": None, "clips": []}
+    expected_home_clip = "02-home-readonly-stability" if unit01 else "02-home-switch-noblink"
+    expected_clips = {"01-control-tray-swipe", expected_home_clip, "03-sounds-dice-swap", "05-portrait-flip"}
+    if not unit01:
+        expected_clips.add("04-airplay-live-video")
+    present_clips = {clip.get("id") for clip in recorded_clips}
+    missing_clips = sorted(expected_clips - present_clips)
+    if missing_clips:
+        failures.append(f"[motion-proof] missing required recorded clips: {', '.join(missing_clips)}")
+    encoder_available = bool(shutil.which("/usr/bin/ffmpeg") or shutil.which("gst-launch-1.0"))
+    if not encoder_available:
+        failures.append("[motion-proof] neither ffmpeg nor gst-launch-1.0 is available")
+    elif recorded_clips:
+        try:
+            motion_info = encode_motion_proof_mp4(out_dir, recorded_clips, audible=audible)
+            if not motion_info.get("motion_video") or not Path(motion_info["motion_video"]).is_file():
+                failures.append("[motion-proof] encoder did not produce stitched motion-proof.mp4")
+            produced = {str(c.get("id", "")) for c in motion_info.get("clips", [])}
+            for clip_id in expected_clips:
+                if clip_id not in produced:
+                    failures.append(f"[motion-proof] missing encoded clip for {clip_id}")
+        except Exception as exc:
+            failures.append(f"[motion-proof] encoding failed: {type(exc).__name__}: {exc}")
+
+    report = {
+        "ok": len(failures) == 0,
+        "dispatch": dispatch,
+        "audible": audible,
+        "unit01": unit01,
+        "contact_sheet": str(sheet),
+        "motion_video": motion_info["motion_video"],
+        "clips": motion_info["clips"],
+        "timings": timings,
+        "hw_audit": hw_audit,
+        "workflows": workflow_results,
+        "captures": captures,
+        "failures": failures,
+    }
+    (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
+def run_self_test() -> int:
+    """Run offline unit checks for telemetry auditing, pixel diffs, contact sheet, and MP4 encoding."""
+    clean_pre = {"pid": 1234, "rss_kb": 100 * 1024, "threads": 12, "fds": 40, "zombies": 0}
+    clean_post = {"pid": 1234, "rss_kb": 112 * 1024, "threads": 14, "fds": 45, "zombies": 0}
+    clean_timings = {"max_ui_tick_ms": 8.4, "home_open_ms": 220.0}
+    clean_journal = "Nov 25 22:10:07 host home-companion[1234]: INFO startup complete\n"
+    assert audit_unit01_hw_health(clean_pre, clean_post, clean_journal, clean_timings) == [], "expected clean audit pass"
+
+    rss_leak = {**clean_post, "rss_kb": 150 * 1024}
+    assert any("VmRSS" in x for x in audit_unit01_hw_health(clean_pre, rss_leak, clean_journal, clean_timings))
+
+    zombie_post = {**clean_post, "zombies": 1, "zombie_lines": ["Z 1234 helper"]}
+    assert any("zombie" in x for x in audit_unit01_hw_health(clean_pre, zombie_post, clean_journal, clean_timings))
+
+    gst_issues = audit_unit01_hw_health(clean_pre, clean_post, "GStreamer error: not-negotiated", clean_timings)
+    assert any("not-negotiated" in x for x in gst_issues)
+
+    ws_issues = audit_unit01_hw_health(clean_pre, clean_post, "Nov 25 22:10:07 host home-companion[1234]: WebSocket close 1007", clean_timings)
+    assert any("1007" in x for x in ws_issues)
+
+    ebusy_issues = audit_unit01_hw_health(clean_pre, clean_post, "EBUSY\n" * 5, clean_timings)
+    assert any("EBUSY" in x for x in ebusy_issues)
+
+    img1 = Image.new("RGB", (640, 400), (10, 20, 30))
+    img2 = Image.new("RGB", (640, 400), (110, 120, 130))
+    assert abs(mean_abs_pixel_diff(img1, img1)) < 1e-6
+    assert abs(mean_abs_pixel_diff(img1, img2) - 100.0) < 1e-6
+
+    with tempfile.TemporaryDirectory(prefix="quack-e2e-selftest-") as tmp:
+        tmp_dir = Path(tmp)
+        cap_img = Image.new("RGB", (640, 400), (30, 90, 140))
+        cap_img.save(tmp_dir / "cap1.png")
+        sheet = build_contact_sheet(tmp_dir, [{"id": "cap1", "file": "cap1.png", "size": [640, 400], "issues": []}])
+        assert sheet.is_file() and sheet.stat().st_size > 0
+
+        frames_b64 = []
+        for idx in range(12):
+            frame = Image.new("RGB", (640, 400), (16, 20, 28))
+            draw = ImageDraw.Draw(frame)
+            draw.rectangle([30 + idx * 30, 80, 110 + idx * 30, 280], fill=(245, 170, 60))
+            buf = io.BytesIO()
+            frame.save(buf, format="PNG")
+            frames_b64.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+
+        res = encode_motion_proof_mp4(
+            tmp_dir,
+            [{
+                "id": "01-self-test",
+                "title": "01 · Self-Test Motion Clip (0 dB)",
+                "frames_png_base64": frames_b64,
+                "frame_rms_dbfs": [-90.0] * 12,
+                "frame_pages": ["home"] * 12,
+                "frame_elapsed_ms": [i * 80 for i in range(12)],
+            }],
+        )
+        mp4 = Path(res["motion_video"])
+        assert mp4.is_file()
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-count_frames", "-show_entries", "stream=codec_name,pix_fmt,nb_read_frames",
+             "-of", "json", str(mp4)],
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            stream = json.loads(probe.stdout)["streams"][0]
+            assert stream["codec_name"] == "h264", f"codec={stream['codec_name']}"
+            assert stream["pix_fmt"] == "yuv420p", f"pix_fmt={stream['pix_fmt']}"
+            assert int(stream["nb_read_frames"]) >= 12, f"frames={stream['nb_read_frames']}"
+            print(
+                f"self-test OK: ffprobe codec={stream['codec_name']} pix_fmt={stream['pix_fmt']} "
+                f"nb_frames={stream['nb_read_frames']}"
+            )
+        else:
+            disc = subprocess.run(
+                ["gst-discoverer-1.0", "-v", str(mp4)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            out = disc.stdout
+            assert "H.264" in out, f"missing H.264 in gst-discoverer output: {out}"
+            assert "chroma-format=(string)4:2:0" in out, f"missing 4:2:0 in gst-discoverer output: {out}"
+            assert "width=(int)960, height=(int)600" in out, f"unexpected dimensions: {out}"
+            assert "Duration: 0:00:01." in out, f"unexpected duration (<12 frames at 12fps): {out}"
+            print(
+                "self-test OK: gst-discoverer codec=h264 chroma=4:2:0 size=960x600 "
+                "fps=12/1 duration>=1.0s (>=12 frames)"
+            )
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mcp", default="http://127.0.0.1:18765/mcp", help="Target MCP URL (Simulator)")
+    parser.add_argument("--unit01", action="store_true", help="Tunnel to Live Unit 01 over SSH and use kernel evdev touch")
+    parser.add_argument("--dispatch", choices=["auto", "slint", "evdev"], default=None)
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument(
+        "--ipc-dir",
+        type=Path,
+        default=Path(os.environ.get("QUACK_SIM_IPC_DIR", "/tmp/quack-sim-ipc")),
+        help="Shared IPC directory for simulator unixfdsink AirPlay video socket",
+    )
+    parser.add_argument(
+        "--allow-speaker-audio",
+        action="store_true",
+        help="Explicitly request audible speaker output (still blocked by night-hours interlock unless forced on host)",
+    )
+    parser.add_argument("--self-test", action="store_true", help="Run offline validator/MP4 self-tests and exit")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.unit01:
+        default_unit = Path(
+            os.environ.get("QUACK_UNIT_DIR")
+            or Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "quack/units/unit01"
+        )
+        out_dir = args.out or Path("/tmp/quack-unit01-e2e")
+        dispatch = args.dispatch or "evdev"
+        with unit01_ssh_tunnel(default_unit) as (url, ssh_base, host):
+            report = run_workflows(
+                McpClient(url),
+                out_dir,
+                dispatch=dispatch,
+                audible=args.allow_speaker_audio,
+                unit01=True,
+                ipc_dir=args.ipc_dir,
+                ssh_ctx=(ssh_base, host),
+            )
+    else:
+        out_dir = args.out or Path("/tmp/quack-sim-e2e")
+        dispatch = args.dispatch or "slint"
+        report = run_workflows(
+            McpClient(args.mcp),
+            out_dir,
+            dispatch=dispatch,
+            audible=args.allow_speaker_audio,
+            unit01=False,
+            ipc_dir=args.ipc_dir,
+        )
+
+    print(f"Contact sheet: {report['contact_sheet']}")
+    if report.get("motion_video"):
+        print(f"Motion proof:  {report['motion_video']}")
+    for wf in report["workflows"]:
+        mark = "PASS" if wf["ok"] else "FAIL"
+        print(f"  [{mark}] {wf['workflow']}: {wf['detail']}")
+    if report["failures"]:
+        print("\nDetected workflow issues:", file=sys.stderr)
+        for fail in report["failures"]:
+            print(f"  - {fail}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

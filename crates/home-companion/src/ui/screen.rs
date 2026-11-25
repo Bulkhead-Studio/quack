@@ -3593,6 +3593,8 @@ impl<S: Screen> Ui<S> {
         }
         let frame = self.mirror.borrow_mut().as_mut().and_then(|m| m.poll());
         let Some((img, w, h)) = frame else { return };
+        #[cfg(feature = "qa")]
+        crate::quack_qa::inc_mirror_frames();
         let info = self.desk.borrow().mirror.clone();
         if let Some(i) = info.filter(|i| (i.width, i.height) != (w, h)) {
             self.set_mirror(Some(MirrorInfo {
@@ -3736,27 +3738,31 @@ impl<S: Screen> Ui<S> {
                     m.set_aspect(a);
                 }
             }
-            UiCommand::MirrorVideo(m) => match m {
-                // The page opens on its "arriving" line; the first frame gives its size.
-                Some((source, path)) => {
-                    let mut m = super::mirror_video::Mirror::new(path);
-                    if let Some(a) = self.mirror_aspect.get() {
-                        m.set_aspect(a);
+            UiCommand::MirrorVideo(m) => {
+                #[cfg(feature = "qa")]
+                crate::quack_qa::reset_mirror_frames();
+                match m {
+                    // The page opens on its "arriving" line; the first frame gives its size.
+                    Some((source, path)) => {
+                        let mut m = super::mirror_video::Mirror::new(path);
+                        if let Some(a) = self.mirror_aspect.get() {
+                            m.set_aspect(a);
+                        }
+                        *self.mirror.borrow_mut() = Some(m);
+                        self.set_mirror(Some(MirrorInfo {
+                            source,
+                            width: 0,
+                            height: 0,
+                        }));
                     }
-                    *self.mirror.borrow_mut() = Some(m);
-                    self.set_mirror(Some(MirrorInfo {
-                        source,
-                        width: 0,
-                        height: 0,
-                    }));
-                }
-                None => {
-                    if let Some(mut m) = self.mirror.borrow_mut().take() {
-                        m.disconnect("mirroring over");
+                    None => {
+                        if let Some(mut m) = self.mirror.borrow_mut().take() {
+                            m.disconnect("mirroring over");
+                        }
+                        self.set_mirror(None);
                     }
-                    self.set_mirror(None);
                 }
-            },
+            }
             UiCommand::Music(n) => {
                 let path = n.as_ref().and_then(|n| n.cover.as_deref());
                 let cover = path.and_then(load_cover);

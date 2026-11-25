@@ -33,6 +33,7 @@ mod stats;
 pub mod wav;
 
 pub use apm::AEC_REVERB_TAIL_MS;
+pub use mixer::TapStats;
 pub use player::{Clip, Player, Stream, StreamFormat, VOICE_STREAM_MAX_QUEUED};
 pub use recorder::Recorder;
 pub use stats::{Stats, process_cpu_seconds};

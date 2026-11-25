@@ -9,9 +9,32 @@ mod appliance_harness;
 use std::time::{Duration, Instant};
 
 use appliance_harness::Appliance;
+use home_companion::core::{CoreEvent, UiEvent};
+use home_companion::ui::Screen;
 use serde_json::json;
+use slint::Model as _;
 
 const ANIMATE: Duration = Duration::from_millis(420);
+
+#[test]
+fn test_quack_timer_projection_keeps_native_core_timer_rows() {
+    let mut app = Appliance::new(false);
+    app.core_tx
+        .send(CoreEvent::Ui(UiEvent::TimerStart(
+            3600,
+            Some("Native core timer".into()),
+        )))
+        .unwrap();
+    app.tick();
+    assert_eq!(app.ui.screen.get_timer_rows().row_count(), 1);
+
+    app.call("timer.set", json!({"duration_secs": 3600, "label": "Agent timer"}));
+    app.tick();
+
+    assert_eq!(app.ui.screen.get_timer_rows().row_count(), 1);
+    assert_eq!(app.ui.screen.get_quack_timer_rows().row_count(), 1);
+    assert_eq!(app.ui.screen.qa_snapshot()["timer_count"], 2);
+}
 
 #[test]
 fn test_control_tray_swipe_down_full_width() {
