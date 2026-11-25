@@ -187,6 +187,8 @@ pub struct Volume {
     out: Output,
     /// Changed and not saved yet (saved a second after the last change).
     dirty_since: Option<Instant>,
+    /// Pre-lease percentage saved while hardware shadow-mute is active (QA 0 dB guard).
+    shadow_mute_saved: Option<u8>,
 }
 
 impl Volume {
@@ -227,6 +229,7 @@ impl Volume {
             percent: 100,
             out,
             dirty_since: None,
+            shadow_mute_saved: None,
         };
         let found = v.read();
         match (saved, found) {
@@ -262,6 +265,14 @@ impl Volume {
     }
 
     fn write(&mut self) {
+        if self.shadow_mute_saved.is_some() {
+            // Hardware amplifier stays pinned to minimum (0) while shadow-muted;
+            // only in-memory test state tracks the simulated step.
+            if let Output::Memory(v) = &mut self.out {
+                *v = 0;
+            }
+            return;
+        }
         let amp = self.curve.amp(self.percent);
         match &mut self.out {
             #[cfg(target_os = "linux")]
@@ -276,6 +287,50 @@ impl Volume {
             }
             Output::Memory(v) => *v = amp,
         }
+    }
+
+    /// Pin hardware amplifier / gain to minimum (`0`) during silent QA runs while letting UI
+    /// volume sliders and `percent()` behave normally in shadow state, then restore cleanly.
+    pub fn set_shadow_mute(&mut self, mute: bool) {
+        if mute {
+            if self.shadow_mute_saved.is_none() {
+                self.shadow_mute_saved = Some(self.percent);
+                match &mut self.out {
+                    #[cfg(target_os = "linux")]
+                    Output::Amp(a) => {
+                        let (lo, _) = a.range();
+                        if let Err(e) = a.set(lo) {
+                            log::warn!("volume shadow mute: {e}");
+                        }
+                    }
+                    Output::Gain { player, .. } => {
+                        // When MixBus silent tap is active, hardware output is already forced to
+                        // digital zero after the tap; zeroing MixBus software gain would silence
+                        // AudioTap itself.
+                        if !player.is_silent_tap() {
+                            player.set_volume(0.0);
+                        }
+                    }
+                    Output::Memory(v) => *v = 0,
+                }
+                log::info!(
+                    event = "volume_shadow_mute",
+                    muted = true,
+                    saved_percent = self.percent as u64;
+                    "volume shadow-muted for silent QA (saved {}%)",
+                    self.percent
+                );
+            }
+        } else if let Some(saved) = self.shadow_mute_saved.take() {
+            self.percent = saved;
+            self.dirty_since = None;
+            self.write();
+            self.log("restored after silent QA");
+        }
+    }
+
+    pub fn is_shadow_muted(&self) -> bool {
+        self.shadow_mute_saved.is_some()
     }
 
     fn log(&self, what: &str) {
@@ -329,6 +384,9 @@ impl Volume {
     /// The percentage to save, once `quiet` passed since the last change (or at once with
     /// `quiet` = 0, at shutdown).
     pub fn take_unsaved(&mut self, now: Instant, quiet: Duration) -> Option<u8> {
+        if self.shadow_mute_saved.is_some() {
+            return None;
+        }
         let t = self.dirty_since?;
         if now.duration_since(t) < quiet {
             return None;
@@ -476,5 +534,57 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(v.percent(), 60);
+    }
+
+    #[test]
+    fn shadow_mute_pins_hardware_to_zero_and_restores_after_slider_drags() {
+        let t0 = Instant::now();
+        let mut v = Volume::with_output(C, Output::Memory(85), Some(40));
+        assert_eq!((v.percent(), v.memory()), (40, Some(61)));
+
+        v.set_shadow_mute(true);
+        assert!(v.is_shadow_muted());
+        assert_eq!(v.memory(), Some(0), "hardware amp pinned to 0 during QA");
+        assert_eq!(v.percent(), 40);
+
+        // Simulate dragging the Control Tray volume slider to 95% during QA.
+        assert!(v.apply(VolumeRequest::Set(95), t0));
+        assert_eq!(v.percent(), 95, "UI shadow percentage updates normally");
+        assert_eq!(v.memory(), Some(0), "hardware amp stays pinned at 0");
+        assert_eq!(
+            v.take_unsaved(t0 + Duration::from_secs(10), Duration::ZERO),
+            None,
+            "shadow QA volume must never overwrite saved settings.toml"
+        );
+
+        // Release shadow mute: restores pre-QA 40% (amp 61) cleanly.
+        v.set_shadow_mute(false);
+        assert!(!v.is_shadow_muted());
+        assert_eq!((v.percent(), v.memory()), (40, Some(61)));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn shadow_mute_preserves_software_gain_when_silent_tap_active() {
+        let player = Player::headless(48_000);
+        player.set_silent_tap(true, 48_000);
+        let mut v = Volume::with_output(
+            C,
+            Output::Gain {
+                player: player.clone(),
+                base: 1.0,
+            },
+            Some(65),
+        );
+        let pre_gain = player.volume();
+        assert!(pre_gain > 0.0);
+        v.set_shadow_mute(true);
+        assert_eq!(
+            player.volume(),
+            pre_gain,
+            "silent tap already zeros hardware output; MixBus gain must stay non-zero for AudioTap"
+        );
+        v.set_shadow_mute(false);
+        assert_eq!(player.volume(), pre_gain);
     }
 }

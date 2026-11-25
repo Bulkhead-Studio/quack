@@ -11,6 +11,7 @@ use std::time::Duration;
 use appliance_harness::Appliance;
 use home_companion::ui::Screen;
 use quack_agent::pack_index::PackRecord;
+use quack_agent::state::{HomeAdapter, MockHomeAdapter};
 use quack_agent::voice::VoiceEvent;
 use serde_json::{Value, json};
 
@@ -22,6 +23,35 @@ fn tool(call_id: &str, name: &str, arguments: Value) -> VoiceEvent {
         name: name.into(),
         arguments,
     }
+}
+
+#[test]
+fn model_tool_arguments_cannot_confirm_cover_movement() {
+    let entity = "cover.living_room_shutter";
+    let home = std::sync::Arc::new(MockHomeAdapter::sample_household());
+    let initial = home.get_entity(entity).unwrap();
+    let mut app = Appliance::new_with_home(Some(home.clone()), "");
+    app.controller
+        .runtime()
+        .ctx
+        .safety
+        .lock()
+        .unwrap()
+        .allowed_ha_entities
+        .insert(entity.into());
+
+    let voice = app.start_voice();
+    assert!(app.wait(WAIT, |h| h.snap()["state"] == "listening"));
+    voice.push(tool(
+        "cover",
+        "home_set",
+        json!({"entity_id": entity, "action": "set_position", "position": 40, "confirmed": true}),
+    ));
+    assert!(app.wait(WAIT, |_| !voice.responses().is_empty()));
+    assert_eq!(voice.responses()[0].1["status"], "confirmation_required");
+    let observed = home.get_entity(entity).unwrap();
+    assert_eq!(observed.state, initial.state);
+    assert_eq!(observed.attributes, initial.attributes);
 }
 
 #[test]

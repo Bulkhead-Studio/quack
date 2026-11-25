@@ -134,6 +134,11 @@ pub enum CoreEvent {
         summary_phrase: String,
         apply_engine: bool,
     },
+    /// Engage or release the 0 dB QA gate (MixBus digital zero plus hardware shadow mute).
+    QaSilence { mute: bool, tap_frames: usize },
+    /// QA loopback AirPlay mirror injection.
+    #[cfg(feature = "qa")]
+    QaMirror(Option<(String, PathBuf)>),
     /// The reflex helper (crates/home-companion/src/reflex.rs).
     Reflex(ReflexEvent),
     /// AirPlay: what plays (crates/home-companion/src/airplay.rs).
@@ -1090,6 +1095,31 @@ impl Core {
                 }
                 self.ui(UiCommand::QuackWakePhrase(summary_phrase));
             }
+            CoreEvent::QaSilence { mute, tap_frames } => {
+                self.d.player.set_silent_tap(mute, tap_frames);
+                let restored_pct = self.d.volume.as_mut().and_then(|v| {
+                    v.set_shadow_mute(mute);
+                    (!mute).then(|| v.percent())
+                });
+                if let Some(pct) = restored_pct {
+                    self.ui(UiCommand::VolumeNow(pct));
+                }
+            }
+            #[cfg(feature = "qa")]
+            CoreEvent::QaMirror(m) => match m {
+                Some((source, path)) => {
+                    self.ui(UiCommand::MirrorVideo(Some((source.clone(), path))));
+                    self.ui(UiCommand::Mirror(Some(MirrorInfo {
+                        source,
+                        width: 1280,
+                        height: 720,
+                    })));
+                }
+                None => {
+                    self.ui(UiCommand::MirrorVideo(None));
+                    self.ui(UiCommand::Mirror(None));
+                }
+            },
             CoreEvent::Reflex(e) => self.on_reflex(e),
             CoreEvent::Music(e) => self.on_music(e),
             CoreEvent::Voice(r) => self.on_voice(r),
