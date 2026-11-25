@@ -4313,7 +4313,7 @@ export component QuackAirPlayApp inherits Rectangle {
 
     property <length> cover-size: root.lyrics-open ? 280px : 360px;
     property <length> cover-radius: root.lyrics-open ? 25px : 32px;
-    property <string> source-caption: (root.source != "" ? root.source : "Apple Music") + " · AirPlay";
+    property <string> source-caption: root.source != "" ? root.source : "Music · AirPlay";
 
     width: 1280px;
     height: 800px;

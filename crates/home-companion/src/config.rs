@@ -115,6 +115,8 @@ pub struct QuackCfg {
     pub dial_port: u16,
     pub cameras: Vec<quack_agent::cameras::CameraDescriptor>,
     pub go2rtc: Option<quack_agent::cameras::Go2RtcConfig>,
+    /// Declarative multi-source music providers, default player & default account (`[quack.music]`).
+    pub music: quack_agent::music::MusicConfig,
 }
 
 impl Default for QuackCfg {
@@ -135,6 +137,7 @@ impl Default for QuackCfg {
             dial_port: crate::dial::DEFAULT_DIAL_PORT,
             cameras: Vec::new(),
             go2rtc: None,
+            music: quack_agent::music::MusicConfig::default(),
         }
     }
 }

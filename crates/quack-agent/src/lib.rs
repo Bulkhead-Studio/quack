@@ -17,6 +17,7 @@ pub mod home_ha;
 pub mod jobs;
 pub mod lyrics;
 pub mod mcp_server;
+pub mod music;
 pub mod pack_index;
 pub mod policy;
 pub mod prompt;
@@ -43,6 +44,14 @@ pub use jobs::{JobListResponse, JobRecord, JobRegistry, JobStatus};
 pub use lyrics::{
     DEFAULT_LRCLIB_BASE_URL, DEFAULT_LYRICS_TIMEOUT, LyricLine, LyricWindow, SyncedLyrics,
     active_lyric_window, fetch_synced_lyrics, parse_lrc,
+};
+pub use music::{
+    AccountLinkChallenge, AccountLinkPoll, AppleMusicProvider, AuthMethod, ClockConfidence,
+    DiscoveryAdvertisement, DiscoveryMode, HttpPluginMusicProvider, MusicAccount,
+    MusicAccountPublic, MusicAccountStore, MusicAuthConfig, MusicCapabilities, MusicConfig,
+    MusicError, MusicProvider, MusicProviderKind, MusicService, MusicSourceConfig, MusicTrack,
+    MusicTransportAction, NowPlayingState, PlaybackClock, PlaybackDispatch, ProviderSummary,
+    SpotifyProvider, YouTubeMusicProvider,
 };
 pub use pack_index::{PackIndex, PackRecord, PackSearchHit, PackSearchResponse};
 pub use policy::{CallerPrincipal, Gate, SafetyConfig};

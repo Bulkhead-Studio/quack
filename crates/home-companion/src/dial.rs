@@ -60,6 +60,7 @@ pub fn device_config(friendly_name: String, port: u16, state_dir: &std::path::Pa
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DialEvent {
     LaunchYouTube { url: String },
+    LaunchYouTubeMusic { url: String },
     StopYouTube,
 }
 
@@ -442,12 +443,15 @@ impl HttpApp {
                 let Some(url) = launch_url(body, &self.callback) else {
                     return empty("400 Bad Request");
                 };
+                // Both official YouTube (theme=cl) and YouTube Music (theme=m) mobile apps
+                // launch via DIAL POST /apps/YouTube; inspect theme to route cleanly.
+                let event = if is_youtube_music_launch(body) {
+                    DialEvent::LaunchYouTubeMusic { url }
+                } else {
+                    DialEvent::LaunchYouTube { url }
+                };
                 let mut state = self.state.lock().unwrap();
-                if self
-                    .events
-                    .try_send(DialEvent::LaunchYouTube { url })
-                    .is_err()
-                {
+                if self.events.try_send(event).is_err() {
                     return empty("503 Service Unavailable");
                 }
                 state.running = true;
@@ -564,6 +568,15 @@ fn xml_escape(s: &str) -> String {
         }
     }
     escaped
+}
+
+fn is_youtube_music_launch(body: &str) -> bool {
+    body.split('&').any(|item| {
+        let Some((k, v)) = item.split_once('=') else {
+            return false;
+        };
+        decode_form(k).as_deref() == Some("theme") && decode_form(v).as_deref() == Some("m")
+    })
 }
 
 fn launch_url(body: &str, callback: &str) -> Option<String> {
@@ -792,5 +805,23 @@ mod tests {
         );
         assert!(valid_uuid(UUID));
         assert!(!valid_uuid("wrong"));
+    }
+
+    #[tokio::test]
+    async fn dial_distinguishes_youtube_music_theme_m_from_youtube_theme_cl() {
+        let (server, mut events) = DialServer::start(config()).await.unwrap();
+        let resp_ytm = request(&server, "POST", APP, "", "pairingCode=abc&theme=m").await;
+        assert!(resp_ytm.starts_with("HTTP/1.1 201 Created"));
+        match events.recv().await.unwrap() {
+            DialEvent::LaunchYouTubeMusic { url } => assert!(url.contains("theme=m")),
+            other => panic!("expected LaunchYouTubeMusic, got {other:?}"),
+        }
+
+        let resp_yt = request(&server, "POST", APP, "", "pairingCode=def&theme=cl").await;
+        assert!(resp_yt.starts_with("HTTP/1.1 201 Created"));
+        match events.recv().await.unwrap() {
+            DialEvent::LaunchYouTube { url } => assert!(url.contains("theme=cl")),
+            other => panic!("expected LaunchYouTube, got {other:?}"),
+        }
     }
 }

@@ -30,6 +30,7 @@ use crate::character_pipeline::{
     CharacterKitProvider, CharacterPipeline, FixtureCharacterKitProvider,
 };
 use crate::jobs::{JobRegistry, JobStatus};
+use crate::music::{MusicConfig, MusicService, MusicTransportAction};
 use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
 use crate::youtube::YouTubeService;
 use crate::policy::{CallerPrincipal, Gate, QuackToolContext, SafetyConfig, build_policy_manager};
@@ -63,6 +64,7 @@ pub struct RuntimeContext {
     pub character_pipeline: Arc<CharacterPipeline>,
     pub jobs: Arc<JobRegistry>,
     pub youtube: Arc<YouTubeService>,
+    pub music: Arc<MusicService>,
     pub calendar: Arc<CalendarService>,
     pub cameras: Arc<Mutex<crate::cameras::CamerasState>>,
     home: std::sync::RwLock<Option<Arc<dyn HomeAdapter>>>,
@@ -407,6 +409,7 @@ pub struct QuackRuntimeConfig {
     pub archive_dir: Option<PathBuf>,
     pub home_adapter: Option<Arc<dyn HomeAdapter>>,
     pub youtube_service: Option<Arc<YouTubeService>>,
+    pub music_config: MusicConfig,
     pub calendar_service: Option<Arc<CalendarService>>,
     pub safety: SafetyConfig,
     pub locale: LocaleConfig,
@@ -427,6 +430,7 @@ impl QuackRuntimeConfig {
             archive_dir: None,
             home_adapter: None,
             youtube_service: None,
+            music_config: MusicConfig::default(),
             calendar_service: None,
             safety: SafetyConfig::default(),
             locale: LocaleConfig::default(),
@@ -523,6 +527,10 @@ impl QuackRuntime {
         let youtube = cfg
             .youtube_service
             .unwrap_or_else(|| Arc::new(YouTubeService::with_fixture()));
+        let music = Arc::new(
+            MusicService::from_config(&cfg.music_config, &cfg.data_dir)
+                .map_err(|err| err.to_string())?,
+        );
         let calendar = cfg
             .calendar_service
             .unwrap_or_else(|| Arc::new(CalendarService::unlinked()));
@@ -539,6 +547,7 @@ impl QuackRuntime {
             character_pipeline,
             jobs,
             youtube,
+            music,
             calendar,
             cameras: Arc::new(Mutex::new(crate::cameras::CamerasState::new(cfg.cameras)
                 .map_err(|err| err.to_string())?)),
@@ -1355,11 +1364,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let stopped_sound = c.sounds.stop();
                     let stopped_youtube = c.youtube.stop();
+                    let stopped_music = c.music.stop_local();
                     let new_turn_id = c.sessions.barge_in();
                     Ok(json!({
                         "stopped": true,
                         "stopped_sound": stopped_sound,
                         "stopped_youtube": stopped_youtube,
+                        "stopped_music": stopped_music,
                         "active_sound_decoded_bytes": c.sounds.active_decoded_bytes(),
                         "new_turn_id": new_turn_id,
                     }))
@@ -2576,6 +2587,429 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "properties": {}
         })));
     }
+
+    // 31. music.providers (read-only list of active music providers, LAN discovery & linked accounts)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.providers",
+            "List configured music providers (Spotify, YouTube Music, Apple Music, YouTube, plugins), LAN discovery status, default player, and linked household accounts.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    Ok(json!({
+                        "default_provider": c.music.default_provider_id(),
+                        "default_account": c.music.default_account_name(),
+                        "providers": c.music.list_providers(),
+                    }))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
+
+    // 32. music.status (read-only unified Now Playing + lyrics + active provider/account)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.status",
+            "Read current unified music Now Playing state, active provider, active account, lyrics visibility, and default player.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    Ok(json!({
+                        "now_playing": c.music.now_playing(),
+                        "default_provider": c.music.default_provider_id(),
+                        "default_account": c.music.default_account_name(),
+                        "active_challenge": c.music.active_challenge(),
+                    }))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
+
+    // 33. music.search (search across one or all enabled music providers)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.search",
+            "Search tracks across a specific music provider (spotify, youtube_music, apple_music, youtube) or all enabled providers.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let query = args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| tool_err("music.search requires query"))?;
+                    let provider = args.get("provider").and_then(Value::as_str);
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5)
+                        .clamp(1, 20) as usize;
+                    let tracks = c
+                        .music
+                        .search(query, provider, limit)
+                        .await
+                        .map_err(|e| tool_err(e.to_string()))?;
+                    Ok(json!({
+                        "query": query,
+                        "provider": provider,
+                        "tracks": tracks,
+                    }))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Song, artist, album, or mood query."
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional provider ID or name (spotify, youtube_music, apple_music, youtube)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max results (1-20, default 5)."
+                }
+            },
+            "required": ["query"]
+        })));
+    }
+
+    // 34. music.play (3-tier default player/account routing + single-mixer handoff)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.play",
+            "Play a song, artist, or playlist on the requested music provider (spotify, youtube_music, apple_music, youtube) or the household default player.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let query = args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let provider = args.get("provider").and_then(Value::as_str);
+                    let account = args.get("account").and_then(Value::as_str);
+                    // Single-mixer handoff: stop active Sounds and YouTube video first.
+                    let _ = c.sounds.stop();
+                    let _ = c.youtube.stop();
+                    let (track, dispatch, now_playing) = c
+                        .music
+                        .play(query, provider, account)
+                        .await
+                        .map_err(|e| tool_err(e.to_string()))?;
+                    let _ = c.settings.set_active_app("airplay");
+                    Ok(json!({
+                        "track": track,
+                        "dispatch": dispatch,
+                        "now_playing": now_playing,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Song, artist, or playlist to play (empty resumes/plays default)."
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional provider override (spotify, youtube_music, apple_music, youtube). Omit to use the household default player."
+                },
+                "account": {
+                    "type": "string",
+                    "description": "Optional household account display name or handle."
+                }
+            }
+        })));
+    }
+
+    // 35. music.control (play, pause, toggle, next, previous, stop, seek)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.control",
+            "Control active music playback (play, pause, toggle, next, previous, stop, seek).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let action_str = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| tool_err("music.control requires action"))?;
+                    let provider = args.get("provider").and_then(Value::as_str);
+                    let action = match action_str {
+                        "play" | "resume" => MusicTransportAction::Play,
+                        "pause" => MusicTransportAction::Pause,
+                        "toggle" => MusicTransportAction::Toggle,
+                        "next" | "skip" => MusicTransportAction::Next,
+                        "previous" | "prev" => MusicTransportAction::Previous,
+                        "stop" => MusicTransportAction::Stop,
+                        "seek" => {
+                            let position_ms = args
+                                .get("position_ms")
+                                .and_then(Value::as_u64)
+                                .or_else(|| {
+                                    args.get("position_secs")
+                                        .and_then(Value::as_u64)
+                                        .map(|s| s.saturating_mul(1000))
+                                })
+                                .unwrap_or(0);
+                            MusicTransportAction::Seek { position_ms }
+                        }
+                        other => return Err(tool_err(format!("unsupported music action '{other}'"))),
+                    };
+                    let now_playing = c
+                        .music
+                        .control(action, provider)
+                        .await
+                        .map_err(|e| tool_err(e.to_string()))?;
+                    Ok(json!({
+                        "action": action_str,
+                        "now_playing": now_playing,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["play", "pause", "toggle", "next", "previous", "stop", "seek"],
+                    "description": "Transport action."
+                },
+                "position_ms": {
+                    "type": "integer",
+                    "description": "Target position in milliseconds for seek."
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional provider ID."
+                }
+            },
+            "required": ["action"]
+        })));
+    }
+
+    // 36. music.lyrics (show, hide, toggle synced lyrics on the Now Playing screen)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.lyrics",
+            "Show, hide, or toggle synced lyrics on the Now Playing screen.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let action = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("show");
+                    let now_playing = match action {
+                        "show" | "open" | "on" => c.music.set_lyrics_visible(true),
+                        "hide" | "close" | "off" => c.music.set_lyrics_visible(false),
+                        "toggle" => c.music.toggle_lyrics(),
+                        other => {
+                            return Err(tool_err(format!("unsupported lyrics action '{other}'")));
+                        }
+                    };
+                    let _ = c.settings.set_active_app("airplay");
+                    Ok(json!({
+                        "lyrics_visible": now_playing.lyrics_visible,
+                        "now_playing": now_playing,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["show", "hide", "toggle"],
+                    "description": "Whether to show, hide, or toggle synced lyrics."
+                }
+            }
+        })));
+    }
+
+    // 37. music.set_default (set default voice player and/or default household account)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.set_default",
+            "Set the household default music player (e.g. spotify, youtube_music, apple_music) and/or default account for unqualified voice requests.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    if let Some(provider) = args.get("provider").and_then(Value::as_str) {
+                        c.music
+                            .set_default_provider(provider)
+                            .map_err(|e| tool_err(e.to_string()))?;
+                    }
+                    if let Some(account) = args.get("account").and_then(Value::as_str) {
+                        c.music.set_default_account(Some(account.to_string()));
+                    }
+                    Ok(json!({
+                        "default_provider": c.music.default_provider_id(),
+                        "default_account": c.music.default_account_name(),
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "provider": {
+                    "type": "string",
+                    "description": "Default music provider ID or name (spotify, youtube_music, apple_music, youtube)."
+                },
+                "account": {
+                    "type": "string",
+                    "description": "Default household account display name or handle."
+                }
+            }
+        })));
+    }
+
+    // 38. music.account_link (start least-friction QR/code login for a provider)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.account_link",
+            "Start frictionless QR-code or device-code login to add a household account to a music provider.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let provider = args
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| tool_err("music.account_link requires provider"))?;
+                    let label = args.get("label").and_then(Value::as_str);
+                    let challenge = c
+                        .music
+                        .start_account_link(provider, label, None)
+                        .await
+                        .map_err(|e| tool_err(e.to_string()))?;
+                    Ok(json!({ "challenge": challenge }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "provider": {
+                    "type": "string",
+                    "description": "Music provider to link (spotify, youtube_music, youtube, apple_music, or plugin ID)."
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Optional friendly household member label."
+                }
+            },
+            "required": ["provider"]
+        })));
+    }
+
+    // 39. music.account_switch (switch active household account or unlink one)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.account_switch",
+            "Switch the active household account for a music provider, or remove/unlink an account.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let provider_ref = args
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let provider = if provider_ref.is_empty() {
+                        let def = c
+                            .music
+                            .default_provider_id()
+                            .ok_or_else(|| tool_err("no default music provider"))?;
+                        c.music
+                            .find_provider(&def)
+                            .map_err(|e| tool_err(e.to_string()))?
+                    } else {
+                        c.music
+                            .find_provider(provider_ref)
+                            .map_err(|e| tool_err(e.to_string()))?
+                    };
+                    let account = args
+                        .get("account")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| tool_err("music.account_switch requires account"))?;
+                    let remove = args
+                        .get("remove")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if remove {
+                        let removed = c
+                            .music
+                            .accounts()
+                            .remove(provider.id(), account)
+                            .map_err(|e| tool_err(e.to_string()))?;
+                        Ok(json!({
+                            "provider": provider.id(),
+                            "removed": removed,
+                            "accounts": c.music.accounts().list_public(),
+                        }))
+                    } else {
+                        let active = c
+                            .music
+                            .accounts()
+                            .switch_active(provider.id(), account)
+                            .map_err(|e| tool_err(e.to_string()))?;
+                        Ok(json!({
+                            "provider": provider.id(),
+                            "active_account": active,
+                        }))
+                    }
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "provider": {
+                    "type": "string",
+                    "description": "Optional provider ID/name (defaults to default music provider)."
+                },
+                "account": {
+                    "type": "string",
+                    "description": "Account display name, handle, or ID."
+                },
+                "remove": {
+                    "type": "boolean",
+                    "description": "Set true to unlink/remove the account instead of switching to it."
+                }
+            },
+            "required": ["account"]
+        })));
+    }
 }
 
 fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<RuntimeContext>) {
@@ -3013,6 +3447,68 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
         return Some(("calendar.next".into(), json!({})));
     }
 
+    // Lyrics toggle ("show lyrics", "hide lyrics", "הצג מילים", "покажи текст")
+    if lower.contains("lyrics") || lower.contains("מילים") || lower.contains("текст песни") {
+        let action = if lower.contains("hide")
+            || lower.contains("close")
+            || lower.contains("off")
+            || lower.contains("הסתר")
+            || lower.contains("скрой")
+        {
+            "hide"
+        } else {
+            "show"
+        };
+        return Some(("music.lyrics".into(), json!({ "action": action })));
+    }
+
+    // Default music player ("set default music player to spotify")
+    if (lower.contains("default music") || lower.contains("default player"))
+        && let Some(prov) = extract_music_provider_alias(&lower)
+    {
+        return Some(("music.set_default".into(), json!({ "provider": prov })));
+    }
+
+    // Music provider playback ("play X on spotify", "play X on youtube music", "play X on apple music")
+    if lower.contains("spotify")
+        || lower.contains("youtube music")
+        || lower.contains("yt music")
+        || lower.contains("apple music")
+        || lower.contains("ספוטיפיי")
+        || lower.contains("יוטיוב מיוזיק")
+        || lower.contains("אפל מיוזיק")
+        || lower.contains("спотифай")
+        || lower.contains("ютуб мьюзик")
+    {
+        let provider = extract_music_provider_alias(&lower).unwrap_or("spotify");
+        if lower.contains("link ") || lower.contains("sign in") || lower.contains("login") {
+            return Some(("music.account_link".into(), json!({ "provider": provider })));
+        }
+        if lower.contains("pause") || lower.contains("השהה") || lower.contains("пауза") {
+            return Some((
+                "music.control".into(),
+                json!({ "action": "pause", "provider": provider }),
+            ));
+        }
+        if lower.contains("next") || lower.contains("skip") {
+            return Some((
+                "music.control".into(),
+                json!({ "action": "next", "provider": provider }),
+            ));
+        }
+        if lower.contains("previous") {
+            return Some((
+                "music.control".into(),
+                json!({ "action": "previous", "provider": provider }),
+            ));
+        }
+        let cleaned = strip_music_provider_phrases(&lower);
+        return Some((
+            "music.play".into(),
+            json!({ "query": cleaned, "provider": provider }),
+        ));
+    }
+
     // YouTube (open / search / play / control)
     if lower.contains("youtube") || lower.contains("יוטיוב") || lower.contains("ютуб") {
         if lower.contains("pause") || lower.contains("השהה") || lower.contains("пауза") {
@@ -3252,6 +3748,63 @@ fn summarize_tool_reply(tool: &str, res: &ToolInvocationResult, lang: &str) -> S
         ("home.set", _) => "Done.".into(),
         _ => "Done.".into(),
     }
+}
+
+fn extract_music_provider_alias(lower: &str) -> Option<&'static str> {
+    if lower.contains("youtube music")
+        || lower.contains("yt music")
+        || lower.contains("ytm")
+        || lower.contains("יוטיוב מיוזיק")
+        || lower.contains("ютуб мьюзик")
+    {
+        Some("youtube_music")
+    } else if lower.contains("spotify")
+        || lower.contains("ספוטיפיי")
+        || lower.contains("спотифай")
+    {
+        Some("spotify")
+    } else if lower.contains("apple music")
+        || lower.contains("אפל מיוזיק")
+        || lower.contains("эппл мьюзик")
+    {
+        Some("apple_music")
+    } else if lower.contains("youtube") || lower.contains("יוטיוב") || lower.contains("ютуб") {
+        Some("youtube")
+    } else {
+        None
+    }
+}
+
+fn strip_music_provider_phrases(lower: &str) -> String {
+    let mut s = lower.to_string();
+    for pat in [
+        "on youtube music",
+        "on yt music",
+        "youtube music",
+        "yt music",
+        "on spotify",
+        "spotify",
+        "on apple music",
+        "apple music",
+        "בספוטיפיי",
+        "ספוטיפיי",
+        "ביוטיוב מיוזיק",
+        "יוטיוב מיוזיק",
+        "באפל מיוזיק",
+        "אפל מיוזיק",
+        "на спотифай",
+        "спотифай",
+        "на ютуб мьюзик",
+        "ютуб мьюзик",
+        "play ",
+        "play",
+        "נגן ",
+        "תנגן ",
+        "включи ",
+    ] {
+        s = s.replace(pat, " ");
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -3614,5 +4167,84 @@ mod tests {
         assert_eq!(diff.output["needs_create"], true);
         assert_eq!(diff.output["creating_new_take"], true);
         assert!(diff.output["create_job"]["job"]["job_id"].is_string());
+    }
+
+    #[tokio::test]
+    async fn music_tools_and_voice_intents_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        // Voice intent routing for Spotify, YouTube Music, lyrics, and default player.
+        let (t1, a1) = route_utterance_to_tool("play bohemian rhapsody on spotify", false).unwrap();
+        assert_eq!(t1, "music.play");
+        assert_eq!(a1["provider"], "spotify");
+        assert_eq!(a1["query"], "bohemian rhapsody");
+
+        let (t2, a2) = route_utterance_to_tool("play chill beats on youtube music", false).unwrap();
+        assert_eq!(t2, "music.play");
+        assert_eq!(a2["provider"], "youtube_music");
+        assert_eq!(a2["query"], "chill beats");
+
+        let (t3, a3) = route_utterance_to_tool("show lyrics", false).unwrap();
+        assert_eq!(t3, "music.lyrics");
+        assert_eq!(a3["action"], "show");
+
+        let (t4, a4) =
+            route_utterance_to_tool("set default music player to youtube music", false).unwrap();
+        assert_eq!(t4, "music.set_default");
+        assert_eq!(a4["provider"], "youtube_music");
+
+        // End-to-end tool invocations via FamilyVoice wire names.
+        let def = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music_set_default",
+                json!({ "provider": "youtube_music" }),
+            )
+            .await;
+        assert!(def.ok, "{:?}", def.output);
+        assert_eq!(def.output["default_provider"], "youtube_music");
+
+        let play_default = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music_play",
+                json!({ "query": "chill beats" }),
+            )
+            .await;
+        assert!(play_default.ok, "{:?}", play_default.output);
+        assert_eq!(play_default.output["track"]["provider_id"], "youtube_music");
+
+        let play_spotify = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music_play",
+                json!({ "query": "bohemian rhapsody", "provider": "spotify" }),
+            )
+            .await;
+        assert!(play_spotify.ok, "{:?}", play_spotify.output);
+        assert_eq!(play_spotify.output["track"]["provider_id"], "spotify");
+
+        let lyrics = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music_lyrics",
+                json!({ "action": "show" }),
+            )
+            .await;
+        assert!(lyrics.ok, "{:?}", lyrics.output);
+        assert_eq!(lyrics.output["lyrics_visible"], true);
+
+        let providers = rt
+            .invoke(CallerPrincipal::TouchUi, "music.providers", json!({}))
+            .await;
+        assert!(providers.ok, "{:?}", providers.output);
+        assert!(providers.output["providers"].as_array().unwrap().len() >= 4);
+
+        let stop = rt
+            .invoke(CallerPrincipal::FamilyVoice, "media_stop", json!({}))
+            .await;
+        assert!(stop.ok);
+        assert_eq!(stop.output["stopped_music"], true);
     }
 }
