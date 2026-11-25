@@ -122,6 +122,8 @@ pub struct QuackCfg {
     pub go2rtc: Option<quack_agent::cameras::Go2RtcConfig>,
     /// Declarative multi-source music providers, default player & default account (`[quack.music]`).
     pub music: quack_agent::music::MusicConfig,
+    /// Optional advisory decision sources (`[quack.decisions]`).
+    pub decisions: quack_agent::decisions::DecisionsConfig,
     /// Declarative board orientation & accelerometer profile (`[quack.orientation]`, ADR 0013/0017).
     pub orientation: crate::ui::orientation::BoardOrientationProfile,
     /// Declarative pluggable multi-slot wake-word configuration (`[quack.wake]` + `[[quack.wake.models]]`).
@@ -192,6 +194,7 @@ impl Default for QuackCfg {
             cameras: quack_agent::cameras::CamerasConfig::default(),
             go2rtc: None,
             music: quack_agent::music::MusicConfig::default(),
+            decisions: quack_agent::decisions::DecisionsConfig::default(),
             orientation: crate::ui::orientation::BoardOrientationProfile::default(),
             wake: QuackWakeCfg::default(),
         }

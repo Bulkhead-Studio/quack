@@ -4048,8 +4048,15 @@ fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRunt
     rt_cfg.strict_disk_packs = true;
     rt_cfg.cameras_config = cfg.quack.cameras.clone();
     rt_cfg.music_config = cfg.quack.music.clone();
-    rt_cfg.visual_provider = Some(Arc::new(ChainedVisualProvider::from_env()?));
-    rt_cfg.audio_provider = Some(Arc::new(ChainedAudioProvider::from_env()?));
+    let decisions = quack_agent::decisions::DecisionSelector::from_config(&cfg.quack.decisions)
+        .map(Arc::new);
+    rt_cfg.visual_provider = Some(Arc::new(
+        ChainedVisualProvider::from_env()?.with_decisions(decisions.clone()),
+    ));
+    rt_cfg.audio_provider = Some(Arc::new(
+        ChainedAudioProvider::from_env()?.with_decisions(decisions.clone()),
+    ));
+    rt_cfg.decisions = decisions;
     rt_cfg.archive_dir =
         (!cfg.quack.archive_dir.trim().is_empty()).then(|| PathBuf::from(&cfg.quack.archive_dir));
 

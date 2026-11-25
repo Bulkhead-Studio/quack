@@ -20,6 +20,7 @@
 //! - Cooperative cancellation check via optional `Arc<AtomicBool>` before & during streaming
 //! - API keys are never logged or printed in `Debug`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use serde_json::{Value, json};
 
+use crate::decisions::{DecisionChoice, DecisionRequest, DecisionSelector};
 use crate::sounds_pipeline::{
     AudioAsset, AudioProvider, VisualAsset, VisualProvider, encode_pcm16_wav, validate_audio_bytes,
     validate_visual_bytes,
@@ -1141,11 +1143,17 @@ fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64) -> Option<String> {
 /// real photo lookup -> Gemini Imagen fallback). Never silently emits a black JPEG fixture.
 pub struct ChainedVisualProvider {
     providers: Vec<(String, Arc<dyn VisualProvider>)>,
+    decisions: Option<Arc<DecisionSelector>>,
 }
 
 impl ChainedVisualProvider {
     pub fn new(providers: Vec<(String, Arc<dyn VisualProvider>)>) -> Self {
-        Self { providers }
+        Self { providers, decisions: None }
+    }
+
+    pub fn with_decisions(mut self, decisions: Option<Arc<DecisionSelector>>) -> Self {
+        self.decisions = decisions;
+        self
     }
 
     /// Build the default production visual chain from environment credentials:
@@ -1194,7 +1202,7 @@ impl ChainedVisualProvider {
                 Arc::new(HttpVisualProvider::direct_url(url)?),
             ));
         }
-        Ok(Self { providers: chain })
+        Ok(Self::new(chain))
     }
 
     pub fn provider_names(&self) -> Vec<&str> {
@@ -1209,21 +1217,46 @@ impl VisualProvider for ChainedVisualProvider {
         subject: &str,
         qualifier: Option<&str>,
     ) -> Result<VisualAsset, String> {
+        self.fetch_visual_for_job(subject, qualifier, &|| false).await
+    }
+
+    async fn fetch_visual_for_job(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<VisualAsset, String> {
         let mut errors = Vec::new();
-        for (name, provider) in &self.providers {
-            match provider.fetch_visual(subject, qualifier).await {
+        let mut order: Vec<_> = (0..self.providers.len()).collect();
+        for attempt in 0..order.len() {
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            let (name, provider) = &self.providers[order[attempt]];
+            let failure = match provider.fetch_visual_for_job(subject, qualifier, cancelled).await {
                 Ok(asset) => match validate_visual_bytes(&asset.bytes) {
                     Ok(_) => return Ok(asset),
-                    Err(v_err) => {
-                        tracing::debug!(provider = %name, subject, error = %v_err, "visual provider asset failed validation; trying next");
-                        errors.push(format!("{name}: {v_err}"));
+                    Err(err) => {
+                        tracing::debug!(provider = %name, subject, error = %err, "visual provider asset failed validation; trying next");
+                        errors.push(format!("{name}: {err}"));
+                        "invalid_asset"
                     }
                 },
                 Err(err) if err == "cancelled" => return Err(err),
                 Err(err) => {
                     tracing::debug!(provider = %name, subject, error = %err, "visual provider failed; trying next");
                     errors.push(format!("{name}: {err}"));
+                    "fetch_failed"
                 }
+            };
+            if attempt == 0
+                && !cancelled()
+                && let Some(decisions) = &self.decisions
+            {
+                prioritize_recovery(
+                    decisions, &self.providers, &mut order[1..], "visual", failure,
+                    subject, qualifier,
+                ).await;
             }
         }
         Err(format!(
@@ -1237,11 +1270,17 @@ impl VisualProvider for ChainedVisualProvider {
 /// lookup -> ElevenLabs SFX PCM-wrapped-in-WAV fallback). Never emits a 440 Hz tone fixture.
 pub struct ChainedAudioProvider {
     providers: Vec<(String, Arc<dyn AudioProvider>)>,
+    decisions: Option<Arc<DecisionSelector>>,
 }
 
 impl ChainedAudioProvider {
     pub fn new(providers: Vec<(String, Arc<dyn AudioProvider>)>) -> Self {
-        Self { providers }
+        Self { providers, decisions: None }
+    }
+
+    pub fn with_decisions(mut self, decisions: Option<Arc<DecisionSelector>>) -> Self {
+        self.decisions = decisions;
+        self
     }
 
     /// Build the default production audio chain from environment credentials:
@@ -1291,7 +1330,7 @@ impl ChainedAudioProvider {
                 Arc::new(HttpAudioProvider::direct_url(url)?),
             ));
         }
-        Ok(Self { providers: chain })
+        Ok(Self::new(chain))
     }
 
     pub fn provider_names(&self) -> Vec<&str> {
@@ -1306,27 +1345,105 @@ impl AudioProvider for ChainedAudioProvider {
         subject: &str,
         qualifier: Option<&str>,
     ) -> Result<AudioAsset, String> {
+        self.fetch_audio_for_job(subject, qualifier, &|| false).await
+    }
+
+    async fn fetch_audio_for_job(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<AudioAsset, String> {
         let mut errors = Vec::new();
-        for (name, provider) in &self.providers {
-            match provider.fetch_audio(subject, qualifier).await {
+        let mut order: Vec<_> = (0..self.providers.len()).collect();
+        for attempt in 0..order.len() {
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            let (name, provider) = &self.providers[order[attempt]];
+            let failure = match provider.fetch_audio_for_job(subject, qualifier, cancelled).await {
                 Ok(asset) => match validate_audio_bytes(&asset.bytes) {
                     Ok(_) => return Ok(asset),
-                    Err(v_err) => {
-                        tracing::debug!(provider = %name, subject, error = %v_err, "audio provider asset failed validation; trying next");
-                        errors.push(format!("{name}: {v_err}"));
+                    Err(err) => {
+                        tracing::debug!(provider = %name, subject, error = %err, "audio provider asset failed validation; trying next");
+                        errors.push(format!("{name}: {err}"));
+                        "invalid_asset"
                     }
                 },
                 Err(err) if err == "cancelled" => return Err(err),
                 Err(err) => {
                     tracing::debug!(provider = %name, subject, error = %err, "audio provider failed; trying next");
                     errors.push(format!("{name}: {err}"));
+                    "fetch_failed"
                 }
+            };
+            if attempt == 0
+                && !cancelled()
+                && let Some(decisions) = &self.decisions
+            {
+                prioritize_recovery(
+                    decisions, &self.providers, &mut order[1..], "audio", failure,
+                    subject, qualifier,
+                ).await;
             }
         }
         Err(format!(
             "all audio providers failed for '{subject}': {}",
             errors.join("; ")
         ))
+    }
+}
+
+/// A recommendation moves only one untried provider to the front. Every other
+/// fallback retains its configured relative order.
+async fn prioritize_recovery<T: ?Sized>(
+    decisions: &DecisionSelector,
+    providers: &[(String, Arc<T>)],
+    remaining: &mut [usize],
+    medium: &str,
+    failure: &str,
+    subject: &str,
+    qualifier: Option<&str>,
+) {
+    if remaining.len() < 2 {
+        return;
+    }
+    let bounded = |text: &str| {
+        let mut end = text.len().min(128);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_string()
+    };
+    let mut context = BTreeMap::from([
+        ("medium".into(), medium.into()),
+        ("failure".into(), failure.into()),
+        ("primary_provider".into(), providers[0].0.clone()),
+        ("subject".into(), bounded(subject)),
+    ]);
+    if let Some(qualifier) = qualifier {
+        context.insert("qualifier".into(), bounded(qualifier));
+    }
+    let request = DecisionRequest {
+        goal: "Choose the most suitable remaining provider after the primary Sounds Pack media attempt failed. Prefer the configured fallback order when the facts favor no different source.".into(),
+        context,
+        choices: remaining.iter().enumerate().map(|(rank, &index)| {
+            let name = &providers[index].0;
+            let description = match name.as_str() {
+                "wikimedia" => "Search the Wikimedia Commons library for a real photo.",
+                "inaturalist" => "Look for a real wildlife or nature photo on iNaturalist.",
+                "gemini-imagen" | "openai-images" => "Generate a new image from the subject and scene.",
+                "freesound" | "wikimedia-audio" => "Search a library of existing sound recordings.",
+                "elevenlabs-sfx" | "fal-ai-sfx" => "Synthesize a new sound effect from the subject and scene.",
+                _ => "Use the configured direct media source.",
+            };
+            DecisionChoice::new(name, format!("Fallback rank {}. {description}", rank + 1))
+        }).collect(),
+    };
+    if let Some(chosen) = decisions.select(&request).await
+        && let Some(position) = remaining.iter().position(|&index| providers[index].0 == chosen)
+    {
+        remaining[..=position].rotate_right(1);
     }
 }
 
@@ -1340,6 +1457,77 @@ fn env_non_empty(var: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_chooses_only_untried_providers_and_respects_cancellation() {
+        use crate::decisions::{DecisionAnswer, DecisionError, DecisionProvider};
+        use crate::sounds_pipeline::FixtureAudioProvider;
+        use std::sync::Mutex;
+
+        struct MediaAttempt {
+            name: &'static str,
+            succeeds: bool,
+            calls: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        #[async_trait]
+        impl AudioProvider for MediaAttempt {
+            async fn fetch_audio(&self, subject: &str, qualifier: Option<&str>) -> Result<AudioAsset, String> {
+                self.calls.lock().unwrap().push(self.name);
+                if self.succeeds {
+                    return FixtureAudioProvider::default().fetch_audio(subject, qualifier).await;
+                }
+                Err("raw provider failure".into())
+            }
+        }
+
+        struct RecoveryDecision {
+            answer: &'static str,
+            cancel: Option<Arc<AtomicBool>>,
+        }
+
+        #[async_trait]
+        impl DecisionProvider for RecoveryDecision {
+            async fn decide(&self, request: &DecisionRequest) -> Result<DecisionAnswer, DecisionError> {
+                assert_eq!(request.context["failure"], "fetch_failed");
+                assert_eq!(request.context["subject"], "clockwork");
+                assert_eq!(request.context["qualifier"], "underwater");
+                assert_eq!(request.choices.iter().map(|choice| choice.id.as_str()).collect::<Vec<_>>(),
+                    ["fallback_a", "fallback_b"]);
+                if let Some(cancel) = &self.cancel {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(DecisionAnswer { choice: self.answer.into(), confidence: 1.0 })
+            }
+        }
+
+        for (answer, cancel_during_decision, expected) in [
+            ("fallback_b", false, &["primary", "fallback_b", "fallback_a"][..]),
+            ("primary", false, &["primary", "fallback_a"][..]),
+            ("fallback_b", true, &["primary"][..]),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let flag = Arc::new(AtomicBool::new(false));
+            let decision = Arc::new(RecoveryDecision {
+                answer, cancel: cancel_during_decision.then(|| Arc::clone(&flag)),
+            });
+            let selector = DecisionSelector::new(vec![decision], Duration::from_secs(1), 0.7).map(Arc::new);
+            let providers = ["primary", "fallback_a", "fallback_b"].into_iter().map(|name| {
+                let provider: Arc<dyn AudioProvider> = Arc::new(MediaAttempt {
+                    name, succeeds: name == "fallback_a", calls: Arc::clone(&calls),
+                });
+                (name.into(), provider)
+            }).collect();
+            let chain = ChainedAudioProvider::new(providers).with_decisions(selector);
+            let result = chain.fetch_audio_for_job("clockwork", Some("underwater"), &|| flag.load(Ordering::SeqCst)).await;
+            if cancel_during_decision {
+                assert_eq!(result.unwrap_err(), "cancelled");
+            } else {
+                assert!(result.is_ok());
+            }
+            assert_eq!(calls.lock().unwrap().as_slice(), expected);
+        }
+    }
 
     #[tokio::test]
     async fn cancellation_flag_aborts_before_http_request_and_debug_redacts_keys() {

@@ -13,6 +13,7 @@ pub mod cameras_providers;
 pub mod character;
 pub mod character_pipeline;
 pub mod cloud_media;
+pub mod decisions;
 pub mod eval;
 pub mod home_ha;
 pub mod jobs;

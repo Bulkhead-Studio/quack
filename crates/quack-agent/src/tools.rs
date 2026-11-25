@@ -38,7 +38,7 @@ use crate::prompt::{HouseholdMemory, PromptAssembler, PromptContextSnapshot};
 use crate::session::SessionManager;
 use crate::sounds_pipeline::{
     AudioProvider, CreatePackMetadata, FixtureAudioProvider, FixtureVisualProvider, PackBudget,
-    SoundsPipeline, VisualProvider, validate_wav_bytes,
+    ReadyPreference, SoundsPipeline, VisualProvider, validate_wav_bytes,
 };
 use crate::state::{
     ClockFace, DisplayOrientationSnapshot, FocusMode, HomeAdapter, HomeEntity, LauncherMode,
@@ -453,6 +453,7 @@ pub struct QuackRuntimeConfig {
     pub pack_budget: PackBudget,
     pub visual_provider: Option<Arc<dyn VisualProvider>>,
     pub audio_provider: Option<Arc<dyn AudioProvider>>,
+    pub decisions: Option<Arc<crate::decisions::DecisionSelector>>,
     pub character_provider: Option<Arc<dyn CharacterKitProvider>>,
 }
 
@@ -475,6 +476,7 @@ impl QuackRuntimeConfig {
             pack_budget: PackBudget::default(),
             visual_provider: None,
             audio_provider: None,
+            decisions: None,
             character_provider: None,
         }
     }
@@ -537,17 +539,20 @@ impl QuackRuntime {
         let audio_provider = cfg
             .audio_provider
             .unwrap_or_else(|| Arc::new(FixtureAudioProvider::default()));
-        let sounds_pipeline = Arc::new(SoundsPipeline::new(
-            packs_root.clone(),
-            cfg.archive_dir,
-            cfg.pack_budget,
-            visual_provider,
-            audio_provider,
-            sounds.clone(),
-            pack_index.clone(),
-            sessions.clone(),
-            jobs.clone(),
-        )?);
+        let sounds_pipeline = Arc::new(
+            SoundsPipeline::new(
+                packs_root.clone(),
+                cfg.archive_dir,
+                cfg.pack_budget,
+                visual_provider,
+                audio_provider,
+                sounds.clone(),
+                pack_index.clone(),
+                sessions.clone(),
+                jobs.clone(),
+            )?
+            .with_decisions(cfg.decisions),
+        );
         if cfg.strict_disk_packs {
             let _ = pack_index.sync_disk_packs(&packs_root, &sounds);
         }
@@ -2436,11 +2441,20 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             }
                         }
                     }
+                    let ready_preference = match args.get("ready_preference") {
+                        None => ReadyPreference::Default,
+                        Some(value) => match value.as_str() {
+                            Some("quiet") => ReadyPreference::Quiet,
+                            Some("when_convenient") => ReadyPreference::WhenConvenient,
+                            _ => return Err(tool_err("ready_preference must be quiet or when_convenient")),
+                        },
+                    };
                     let metadata = CreatePackMetadata {
                         titles,
                         aliases,
                         lang,
                         add_take,
+                        ready_preference,
                     };
 
                     if wait {
@@ -2492,7 +2506,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "lang": { "type": "string", "description": "Language of the requesting user for ready announcements." },
                 "add_take": { "type": "boolean", "description": "Append a new take & photo to an existing Pack." },
                 "pinned": { "type": "boolean", "description": "Pin the created Pack into the 32 MiB pinned reserve." },
-                "wait": { "type": "boolean", "description": "Wait for async install completion before returning." }
+                "wait": { "type": "boolean", "description": "Wait for async install completion before returning." },
+                "ready_preference": {
+                    "type": "string",
+                    "enum": ["quiet", "when_convenient"],
+                    "description": "Set quiet only when asked to keep the result in Jobs without a ready announcement. Set when_convenient when asked to use judgment about whether to announce. Omit for the usual ready announcement."
+                }
             },
             "required": ["subject"]
         })));
@@ -4316,6 +4335,90 @@ mod tests {
     use super::*;
     use crate::state::MockHomeAdapter;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn sounds_delivery_can_stay_quiet_without_delaying_job_readiness() {
+        use crate::decisions::{DecisionAnswer, DecisionError, DecisionProvider, DecisionRequest, DecisionSelector};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct DeliveryDecision {
+            calls: AtomicUsize,
+            started: Notify,
+            release: Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl DecisionProvider for DeliveryDecision {
+            async fn decide(&self, request: &DecisionRequest) -> Result<DecisionAnswer, DecisionError> {
+                assert_eq!(request.context["same_turn"], "true");
+                assert!(!request.context.contains_key("subject"));
+                let call = self.calls.fetch_add(1, Ordering::Relaxed);
+                self.started.notify_one();
+                self.release.notified().await;
+                let choice = if call == 0 { "quiet" } else { "announce" };
+                Ok(DecisionAnswer { choice: choice.into(), confidence: 1.0 })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let provider = Arc::new(DeliveryDecision::default());
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.decisions = DecisionSelector::new(
+            vec![provider.clone()], std::time::Duration::from_secs(5), 0.7,
+        ).map(Arc::new);
+        let rt = QuackRuntime::new(cfg).unwrap();
+        let pipeline = &rt.ctx.sounds_pipeline;
+        let mut announcements = pipeline.subscribe_ready();
+        for (index, subject) in ["clockwork", "rainfall"].into_iter().enumerate() {
+            let result = rt.invoke(
+                CallerPrincipal::FamilyVoice, "sounds.create",
+                json!({ "subject": subject, "ready_preference": "when_convenient", "wait": true }),
+            ).await;
+            assert!(result.ok, "{:?}", result.output);
+            let job_id = result.output["job"]["job_id"].as_str().unwrap();
+            let status = rt.ctx.jobs.get(job_id).unwrap();
+            assert_eq!(status.status, crate::jobs::JobStatus::Ready);
+            assert_eq!(status.result_ref.as_deref(), Some(subject));
+            tokio::time::timeout(std::time::Duration::from_secs(2), provider.started.notified())
+                .await.unwrap();
+            assert!(pipeline.pop_ready_event().is_none());
+
+            if index != 0 {
+                let retry = rt.invoke(
+                    CallerPrincipal::FamilyVoice, "sounds.create",
+                    json!({ "subject": subject, "ready_preference": "quiet", "wait": true }),
+                ).await;
+                assert!(retry.ok, "{:?}", retry.output);
+                assert_ne!(retry.output["job"]["job_id"], job_id);
+                assert_eq!(retry.output["job"]["ready_decision"], "background_installed_quiet");
+            }
+
+            provider.release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if matches!(
+                        pipeline.job_status(job_id).unwrap().ready_decision,
+                        Some(crate::sounds_pipeline::ReadyPromptDecision::BackgroundInstalledQuiet)
+                    ) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            assert!(pipeline.pop_ready_event().is_none());
+            assert!(announcements.try_recv().is_err());
+        }
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+
+        let result = rt.invoke(
+            CallerPrincipal::FamilyVoice, "sounds.create",
+            json!({ "subject": "waterfall", "wait": true }),
+        ).await;
+        assert!(result.ok, "{:?}", result.output);
+        assert_eq!(announcements.try_recv().unwrap().subject, "waterfall");
+    }
 
     #[tokio::test]
     async fn focus_tools_work_for_voice_and_mcp() {

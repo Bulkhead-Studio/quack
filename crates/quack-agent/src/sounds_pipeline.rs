@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
+use crate::decisions::{DecisionChoice, DecisionRequest, DecisionSelector};
 use crate::jobs::{JobRegistry, JobStatus};
 use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
 use crate::session::SessionManager;
@@ -96,6 +97,19 @@ pub trait VisualProvider: Send + Sync {
         subject: &str,
         qualifier: Option<&str>,
     ) -> Result<VisualAsset, String>;
+
+    /// Chains use this to avoid starting another attempt after the owning job is cancelled.
+    async fn fetch_visual_for_job(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<VisualAsset, String> {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        self.fetch_visual(subject, qualifier).await
+    }
 }
 
 /// Pluggable async audio provider (field recordings or cloud SFX generation).
@@ -106,6 +120,19 @@ pub trait AudioProvider: Send + Sync {
         subject: &str,
         qualifier: Option<&str>,
     ) -> Result<AudioAsset, String>;
+
+    /// Chains use this to avoid starting another attempt after the owning job is cancelled.
+    async fn fetch_audio_for_job(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<AudioAsset, String> {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        self.fetch_audio(subject, qualifier).await
+    }
 }
 
 /// Deterministic local fixture visual provider (generates a valid 1280x800 image in memory).
@@ -332,6 +359,7 @@ fn default_audio_format() -> String {
 pub enum ReadyPromptDecision {
     SurfacePrompt,
     BackgroundInstalledFenced,
+    BackgroundInstalledQuiet,
 }
 
 /// Status of a `sounds.create` job.
@@ -417,6 +445,20 @@ impl PackReadyEvent {
     }
 }
 
+/// Optional completion preference for a Sounds Pack job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadyPreference {
+    #[default]
+    Default,
+    WhenConvenient,
+    Quiet,
+}
+
+struct PendingCreate {
+    job_id: String,
+    ready_preference: ReadyPreference,
+}
+
 /// Optional localized metadata and take-append options for `sounds.create`.
 #[derive(Debug, Clone, Default)]
 pub struct CreatePackMetadata {
@@ -424,6 +466,7 @@ pub struct CreatePackMetadata {
     pub aliases: BTreeMap<String, Vec<String>>,
     pub lang: Option<String>,
     pub add_take: bool,
+    pub ready_preference: ReadyPreference,
 }
 
 /// Pure-Rust async Pack creation, LRU cache, and archive re-hydration manager.
@@ -433,13 +476,13 @@ pub struct SoundsPipeline {
     budget: PackBudget,
     visual_provider: Arc<dyn VisualProvider>,
     audio_provider: Arc<dyn AudioProvider>,
+    decisions: Option<Arc<DecisionSelector>>,
     catalog: Arc<SoundsCatalog>,
     pack_index: Arc<PackIndex>,
     sessions: Arc<SessionManager>,
     job_registry: Arc<JobRegistry>,
     jobs: Arc<Mutex<HashMap<String, CreateJobRecord>>>,
-    pending_by_key: Arc<Mutex<HashMap<String, String>>>,
-    cancelled_jobs: Arc<Mutex<HashMap<String, bool>>>,
+    pending_by_key: Arc<Mutex<HashMap<String, PendingCreate>>>,
     ready_tx: broadcast::Sender<PackReadyEvent>,
     pending_ready: Arc<Mutex<VecDeque<PackReadyEvent>>>,
 }
@@ -472,19 +515,24 @@ impl SoundsPipeline {
             budget,
             visual_provider,
             audio_provider,
+            decisions: None,
             catalog,
             pack_index,
             sessions,
             job_registry,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             pending_by_key: Arc::new(Mutex::new(HashMap::new())),
-            cancelled_jobs: Arc::new(Mutex::new(HashMap::new())),
             ready_tx,
             pending_ready: Arc::new(Mutex::new(VecDeque::new())),
         };
         // Crash recovery: discard any orphaned staging directories left from prior crashes.
         let _ = pipeline.recover_staging();
         Ok(pipeline)
+    }
+
+    pub fn with_decisions(mut self, decisions: Option<Arc<DecisionSelector>>) -> Self {
+        self.decisions = decisions;
+        self
     }
 
     /// Subscribe to live `PackReadyEvent` notifications emitted as background packs finish.
@@ -588,14 +636,17 @@ impl SoundsPipeline {
             base_key
         };
 
-        // Deduplicate / coalesce identical pending requests.
+        // Use the same lock order at enqueue and completion. A quiet request can
+        // suppress the notification of a job that is still pending.
+        let mut pending = self.pending_by_key.lock().unwrap();
+        if let Some(existing) = pending.get_mut(&dedupe_key)
+            && let Some(rec) = self.jobs.lock().unwrap().get(&existing.job_id).cloned()
+            && matches!(rec.state, CreateJobState::Pending)
         {
-            let pending = self.pending_by_key.lock().unwrap();
-            if let Some(existing_job_id) = pending.get(&dedupe_key)
-                && let Some(rec) = self.jobs.lock().unwrap().get(existing_job_id).cloned()
-            {
-                return Ok((rec, true));
+            if metadata.ready_preference == ReadyPreference::Quiet {
+                existing.ready_preference = ReadyPreference::Quiet;
             }
+            return Ok((rec, true));
         }
 
         let job_id = format!("job-{}", uuid::Uuid::new_v4());
@@ -636,10 +687,14 @@ impl SoundsPipeline {
             .lock()
             .unwrap()
             .insert(job_id.clone(), record.clone());
-        self.pending_by_key
-            .lock()
-            .unwrap()
-            .insert(dedupe_key.clone(), job_id.clone());
+        pending.insert(
+            dedupe_key,
+            PendingCreate {
+                job_id: job_id.clone(),
+                ready_preference: metadata.ready_preference,
+            },
+        );
+        drop(pending);
 
         let this = Arc::clone(self);
         let subj = record.subject.clone();
@@ -834,10 +889,6 @@ impl SoundsPipeline {
     }
 
     pub fn cancel_job(&self, job_id: &str) {
-        self.cancelled_jobs
-            .lock()
-            .unwrap()
-            .insert(job_id.to_string(), true);
         let _ = self.job_registry.cancel(job_id);
     }
 
@@ -870,31 +921,60 @@ impl SoundsPipeline {
             let _ = tokio::fs::remove_dir_all(&stage_path).await;
         }
 
-        let mut ready_event: Option<PackReadyEvent> = None;
+        let mut ready_event = None;
         {
+            let mut pending = self.pending_by_key.lock().unwrap();
             let mut jobs = self.jobs.lock().unwrap();
             if let Some(rec) = jobs.get_mut(job_id) {
-                self.pending_by_key.lock().unwrap().remove(&rec.dedupe_key);
+                let preference = pending.get(&rec.dedupe_key)
+                    .map_or(ReadyPreference::Default, |entry| entry.ready_preference);
+                if let Ok((manifest, _, _)) = &result {
+                    self.job_registry.mark_ready(job_id, &manifest.id);
+                }
+                let result = if self.is_cancelled(job_id) {
+                    Err("cancelled".into())
+                } else {
+                    result
+                };
+                let delivery = self.decisions.as_ref().filter(|_| {
+                    result.is_ok() && preference == ReadyPreference::WhenConvenient
+                });
+                if delivery.is_none() {
+                    pending.remove(&rec.dedupe_key);
+                }
                 match result {
                     Ok((manifest, titles, ready_decision)) => {
-                        self.job_registry.mark_ready(job_id, &manifest.id);
                         rec.state = CreateJobState::Installed;
                         rec.pack_id = Some(manifest.id.clone());
-                        rec.ready_decision = Some(ready_decision);
+                        rec.ready_decision = Some(if preference == ReadyPreference::Quiet {
+                            ReadyPromptDecision::BackgroundInstalledQuiet
+                        } else {
+                            ready_decision
+                        });
                         rec.error = None;
                         let title = titles
                             .get(&lang)
                             .or_else(|| titles.get("en"))
                             .cloned()
                             .unwrap_or_else(|| manifest.title.clone());
-                        ready_event = Some(PackReadyEvent {
-                            pack_id: manifest.id,
-                            subject: manifest.subject,
-                            title,
-                            titles,
-                            lang,
-                            is_new_take,
-                        });
+                        if preference != ReadyPreference::Quiet {
+                            ready_event = Some((
+                                PackReadyEvent {
+                                    pack_id: manifest.id,
+                                    subject: manifest.subject,
+                                    title,
+                                    titles,
+                                    lang,
+                                    is_new_take,
+                                },
+                                delivery.map(|decisions| (
+                                    decisions,
+                                    rec.dedupe_key.clone(),
+                                    rec.origin_turn_id,
+                                    rec.origin_presentation_id,
+                                )),
+                            ));
+                        }
                     }
                     Err(err) if err == "cancelled" => {
                         let _ = self.job_registry.cancel(job_id);
@@ -909,25 +989,60 @@ impl SoundsPipeline {
                 }
             }
         }
-        if let Some(evt) = ready_event {
-            let mut q = self.pending_ready.lock().unwrap();
-            if q.len() >= 16 {
-                q.pop_front();
+        // Pack installation and Jobs readiness are already committed. Only delivery may wait.
+        if let Some((evt, delivery)) = ready_event {
+            if let Some((decisions, dedupe_key, origin_turn, origin_presentation)) = delivery {
+                let decision_turn = self.sessions.current_turn_id();
+                let decision_presentation = self.sessions.current_presentation_id();
+                let request = DecisionRequest {
+                    goal: "Choose whether to queue a brief Sounds Pack ready announcement for an idle moment or leave it quietly available in Jobs.".into(),
+                    context: BTreeMap::from([
+                        ("same_turn".into(), (decision_turn == origin_turn).to_string()),
+                        (
+                            "same_presentation".into(),
+                            (decision_presentation == origin_presentation).to_string(),
+                        ),
+                        ("new_take".into(), evt.is_new_take.to_string()),
+                    ]),
+                    choices: vec![
+                        DecisionChoice::new("announce", "Queue the usual brief ready announcement for an idle moment."),
+                        DecisionChoice::new("quiet", "Make the result available in Jobs without a ready announcement."),
+                    ],
+                };
+                let choice = decisions.select(&request).await;
+                let mut pending = self.pending_by_key.lock().unwrap();
+                let superseded = pending.get(&dedupe_key).is_none_or(|entry| entry.job_id != job_id);
+                if !superseded {
+                    pending.remove(&dedupe_key);
+                }
+                if superseded || choice.is_some_and(|choice| {
+                    choice == "quiet"
+                        || !self.sessions.can_surface_async_result(decision_turn, decision_presentation)
+                }) {
+                    if let Some(rec) = self.jobs.lock().unwrap().get_mut(job_id) {
+                        rec.ready_decision = Some(ReadyPromptDecision::BackgroundInstalledQuiet);
+                    }
+                    return;
+                }
+                self.queue_ready_event(evt);
+            } else {
+                self.queue_ready_event(evt);
             }
-            q.push_back(evt.clone());
-            drop(q);
-            let _ = self.ready_tx.send(evt);
         }
     }
 
+    fn queue_ready_event(&self, event: PackReadyEvent) {
+        let mut queue = self.pending_ready.lock().unwrap();
+        if queue.len() >= 16 {
+            queue.pop_front();
+        }
+        queue.push_back(event.clone());
+        drop(queue);
+        let _ = self.ready_tx.send(event);
+    }
+
     fn is_cancelled(&self, job_id: &str) -> bool {
-        self.cancelled_jobs
-            .lock()
-            .unwrap()
-            .get(job_id)
-            .copied()
-            .unwrap_or(false)
-            || self.job_registry.is_cancelled(job_id)
+        self.job_registry.is_cancelled(job_id)
     }
 
     async fn execute_pipeline(
@@ -950,9 +1065,10 @@ impl SoundsPipeline {
             "Generating visual & sound…",
             0.35,
         );
+        let cancelled = || self.is_cancelled(job_id);
         let (visual, audio) = tokio::try_join!(
-            self.visual_provider.fetch_visual(subject, qualifier),
-            self.audio_provider.fetch_audio(subject, qualifier),
+            self.visual_provider.fetch_visual_for_job(subject, qualifier, &cancelled),
+            self.audio_provider.fetch_audio_for_job(subject, qualifier, &cancelled),
         )?;
 
         if self.is_cancelled(job_id) {
@@ -2114,6 +2230,7 @@ mod tests {
                     aliases: BTreeMap::new(),
                     lang: Some("he".into()),
                     add_take: false,
+                    ..Default::default()
                 },
             )
             .await
