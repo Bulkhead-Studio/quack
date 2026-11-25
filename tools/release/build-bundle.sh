@@ -77,6 +77,11 @@ file "$STAGE/opt/airplay/uxplay" | grep -q 'ARM aarch64' || { echo "uxplay: not 
 echo "== data, packaging, docs"
 cp -R characters "$STAGE/opt/characters"
 cp -R locales "$STAGE/opt/locales"
+mkdir -p "$STAGE/opt/wakewords"
+for file in okay_nabu.json okay_nabu.tflite; do
+    install -m 0644 "crates/wakeword/fixtures/okay_nabu/$file" "$STAGE/opt/wakewords/$file"
+done
+install -m 0644 crates/wakeword/fixtures/okay_nabu/LICENSE "$STAGE/opt/wakewords/LICENSE-okay-nabu"
 cp packaging/home-companion.service packaging/home-companion-brain.service packaging/home-companion-web.service \
     packaging/home-companion.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
     packaging/99-home-companion-backlight.rules \
@@ -100,6 +105,7 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/build-uxplay.s
     echo "opt/characters/alfred/stopword/LICENSE-stop and README.md: \"basta\" and \"stop_alfred\" were trained with"
     echo "synthetic voices that include Piper voices under non-commercial licences)."
     echo
+    echo "- opt/wakewords/okay_nabu.tflite: ESPHome micro-wake-word-models, Apache-2.0 (opt/wakewords/LICENSE-okay-nabu)."
     echo "- opt/lib/libvosk.so: Vosk API 0.3.45 (Alpha Cephei), Apache-2.0 (licenses/Apache-2.0.txt), unmodified"
     echo "  official build. The language models install.sh downloads (vosk-model-small-*) are Apache-2.0 too."
     echo "- opt/airplay/uxplay: UxPlay 1.73.7 (https://github.com/FDH2/UxPlay, tag v1.73.7), GPL-3.0 (LICENSE), with"

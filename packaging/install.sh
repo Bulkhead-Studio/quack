@@ -426,6 +426,12 @@ if [ "$WEB_AVAILABLE" = yes ]; then
 fi
 tree "$HERE/opt/characters" "$PREFIX/characters"
 tree "$HERE/opt/locales" "$PREFIX/locales"
+if [ -d "$HERE/opt/wakewords" ]; then
+    run install -d -m 0755 "$PREFIX/wakewords"
+    for file in okay_nabu.json okay_nabu.tflite LICENSE-okay-nabu; do
+        put "$HERE/opt/wakewords/$file" "$PREFIX/wakewords/$file" 0644
+    done
+fi
 
 # ---------------------------------------------------------------- Vosk models
 # ensure_model LANG NAME SHA256: /opt/home-companion/reflex/LANG, downloaded, checked and slimmed once

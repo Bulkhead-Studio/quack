@@ -2710,7 +2710,7 @@ export component CompanionWindow inherits Window {
         animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
         animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
-        QuackWakeWordsPage {
+        wake-words-view := QuackWakeWordsPage {
             width: parent.width;
             height: parent.height;
             items: root.wake-words-list;
@@ -5980,7 +5980,10 @@ export component CompanionWindow inherits Window {
     if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.night && !root.clock-editor-open && root.page != "mirror": TouchArea {
         x: root.norm-page == "home" ? 0px : 92px;
         y: 0px;
-        width: root.norm-page == "home" ? (root.width - 92px) : (root.width - 184px);
+        // Leave the Wake Words header action tappable below the full-width bezel gesture.
+        width: root.norm-page == "home" ? (root.width - 92px)
+            : root.norm-page == "wake-words" ? max(0px, wake-words-view.record-button-x - self.x)
+            : (root.width - 184px);
         height: 68px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
