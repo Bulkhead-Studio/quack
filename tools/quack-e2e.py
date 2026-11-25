@@ -1346,17 +1346,19 @@ def run_workflows(
                         "videotestsrc", "num-buffers=120", "pattern=smpte", "horizontal-speed=12",
                         "!", "video/x-raw,format=I420,width=1280,height=720,framerate=24/1",
                     ]
-                    h264 = [
-                        "gst-launch-1.0", "-q", *source, "!", "x264enc", "tune=zerolatency",
-                        "speed-preset=ultrafast", "threads=2", "key-int-max=24",
-                        "byte-stream=true", "!", "h264parse", "!",
-                    ]
-                    for sink in (
-                        ["video/x-h264,stream-format=byte-stream", "!", "filesink", f"location={raw_path}"],
-                        ["hlssink2", f"location={hls_dir}/h264-%05d.ts",
-                         f"playlist-location={h264_hls}", "target-duration=1"],
-                    ):
-                        subprocess.run([*h264, *sink], check=True, capture_output=True, text=True, timeout=30)
+                    # Both sinks consume the same timestamped access units. Fixed
+                    # one-second GOPs remove the need for upstream keyframe requests.
+                    subprocess.run(
+                        ["gst-launch-1.0", "-q", *source, "!", "x264enc", "tune=zerolatency",
+                         "speed-preset=ultrafast", "threads=2", "key-int-max=24",
+                         "option-string=scenecut=0", "byte-stream=true", "!",
+                         "h264parse", "config-interval=-1", "!",
+                         "video/x-h264,stream-format=byte-stream,alignment=au", "!", "tee", "name=h264",
+                         "h264.", "!", "queue", "!", "filesink", f"location={raw_path}",
+                         "h264.", "!", "queue", "!", "hlssink2", f"location={hls_dir}/h264-%05d.ts",
+                         f"playlist-location={h264_hls}", "target-duration=1", "send-keyframe-requests=false"],
+                        check=True, capture_output=True, text=True, timeout=30,
+                    )
                     vp9_source = [part.replace("1280", "640").replace("720", "360") for part in source]
                     vp9_hls = _make_vp9_hls(hls_dir, vp9_source)
                     decoder = next(
