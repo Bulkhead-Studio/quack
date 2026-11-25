@@ -1827,8 +1827,6 @@ def run_workflows(
     finally:
         if lease_acquired:
             cleanup_calls = []
-            if voice_started:
-                cleanup_calls.append(("qa.voice", {"step": "finish"}))
             if test_sound_active:
                 cleanup_calls.append(("media.stop", {}))
             if test_camera_open:
