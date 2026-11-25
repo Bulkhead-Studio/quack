@@ -543,7 +543,7 @@ fn go<S: Screen>(
     // Project Quack mode (when `[quack] enabled = true`): instantiate QuackApplianceController,
     // start the inbound Streamable HTTP MCP server, and log direct-voice mode cleanly without
     // requiring Wyoming or Home Assistant. Stock Alfred mode stays 100% untouched when disabled.
-    let _quack_controller = if cfg.quack.enabled {
+    let quack_controller = if cfg.quack.enabled {
         match home_companion::quack_bridge::QuackApplianceController::from_config(cfg) {
             Ok(controller) => {
                 if !cfg.quack.mcp_bind.is_empty() {
@@ -567,11 +567,6 @@ fn go<S: Screen>(
                     "Project Quack direct-voice mode active (model={}, ha_configured={}, Wyoming/HA optional)",
                     cfg.quack.model,
                     controller.runtime().home_configured()
-                );
-                controller.sync_runtime_to_screen(&prepared.screen, None);
-                home_companion::quack_bridge::QuackApplianceController::wire_screen_callbacks(
-                    &prepared.screen,
-                    Arc::clone(&controller),
                 );
                 Some(controller)
             }
@@ -662,6 +657,7 @@ fn go<S: Screen>(
     } else {
         None
     };
+    let ui_player = player.clone();
     let deps = Deps {
         sender,
         player,
@@ -685,7 +681,10 @@ fn go<S: Screen>(
             home_companion::brain_link::socket_path(),
         ))),
     };
-    let core = Core::new(core_cfg, deps);
+    let mut core = Core::new(core_cfg, deps);
+    if let Some(ref q) = quack_controller {
+        core = core.with_quack(Arc::clone(q), core_tx.clone());
+    }
     let core_thread = match std::thread::Builder::new()
         .name("core".into())
         .spawn(move || core.run(core_rx))
@@ -809,6 +808,7 @@ fn go<S: Screen>(
         stop_requested: signals::stop_requested,
         sounds_bench,
         web,
+        quack: quack_controller.map(|c| (c, ui_player)),
     };
     let ui_result = renderer::run(prepared, ctx);
     if let Err(e) = &ui_result {

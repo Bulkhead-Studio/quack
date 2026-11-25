@@ -310,6 +310,11 @@ pub struct UiContext {
     pub sounds_bench: Option<super::sounds_bench::Bench>,
     /// "Casa", Home Assistant's frontend (`[web]`, None = off).
     pub web: Option<super::webview::WebOptions>,
+    /// Project Quack live controller + audio player (when `[quack] enabled = true`).
+    pub quack: Option<(
+        std::sync::Arc<crate::quack_bridge::QuackApplianceController>,
+        audio::Player,
+    )>,
 }
 
 /// Runs the screen until quit (signal, `--exit-after`, window closed).
@@ -322,6 +327,17 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         ..
     } = p;
     let ui = Ui::new(screen, ctx.character.clone(), ctx.opts, ctx.core.clone())?;
+    // Wire Project Quack UI driver AFTER `Ui::new` (`ui.wire`) so Quack callbacks are active.
+    let mut quack_driver = ctx.quack.map(|(controller, player)| {
+        let mut driver = crate::quack_bridge::QuackUiDriver::new(
+            controller,
+            player,
+            ctx.core.clone(),
+        );
+        driver.wire_callbacks(&ui.screen);
+        driver.sync_now(&ui.screen);
+        driver
+    });
     // The Home Assistant button opens "Casa" instead of telling the core.
     let casa = ctx.web.map(|mut w| {
         w.gpu = kind == Kind::Gpu;
@@ -420,6 +436,9 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                 ui.request_screenshot();
             }
             ui.poll();
+            if let Some(driver) = &mut quack_driver {
+                driver.poll(&ui.screen);
+            }
             if let Some(bench) = &mut sounds_bench {
                 bench.poll(&ui.screen);
             }

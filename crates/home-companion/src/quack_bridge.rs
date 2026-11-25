@@ -16,21 +16,27 @@
 //! - **100% Silent in Tests:** `run_direct_voice_turn` never opens ALSA/speakers; audio deltas
 //!   are accounted for without touching audio hardware.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use audio::{Clip, Player, SourceId, Stream, StreamFormat};
 use quack_agent::calendar_ical::CalendarService;
 use quack_agent::home_ha::HttpHomeAssistantAdapter;
 use quack_agent::jobs::JobStatus;
 use quack_agent::lyrics::{SyncedLyrics, active_lyric_window};
 use quack_agent::mcp_server;
 use quack_agent::policy::CallerPrincipal;
-use quack_agent::state::{ClockFace, LauncherMode};
+use quack_agent::state::{ClockFace, LauncherMode, SoundPackEntry};
 use quack_agent::tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
 use quack_agent::trace::{ActiveTurnTimer, ToolTraceEntry};
-use quack_agent::voice::{VoiceEvent, VoiceSession};
+use quack_agent::voice::{
+    AdkRealtimeVoiceSession, TungsteniteGeminiLiveSession, VoiceEvent, VoiceSession,
+    VoiceSessionConfig, voice_tool_definitions,
+};
 use quack_agent::youtube::{
     FixtureYouTubeProvider, YouTubeLinkState, YouTubeService, YouTubeStatus, YouTubeViewerBackend,
 };
@@ -38,11 +44,13 @@ use serde_json::{Value, json};
 use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
 
 use crate::config::Config;
-use crate::ui::character_switch::CharacterSwitcher;
+use crate::core::{CoreEvent, UiCommand, UiEvent};
+use crate::ui::character_switch::{CharacterSwitcher, load_portrait_thumbnail};
 use crate::ui::{
     CardView, CharacterTileView, HomeSceneView, HomeTileView, JobCardView, QuackSettingsView,
     Screen, SoundPackTileView, TimerLineView,
 };
+use crate::volume::VolumeRequest;
 
 /// 20 ms of 16 kHz mono 16-bit PCM = 320 samples = 640 bytes.
 const VOICE_PCM16_CHUNK_BYTES: usize = 640;
@@ -74,12 +82,56 @@ struct ActiveLyricsState {
 pub struct QuackApplianceController {
     tokio_rt: tokio::runtime::Runtime,
     runtime: Arc<QuackRuntime>,
+    model: String,
+    api_key_env: String,
     language: String,
     characters_dir: PathBuf,
+    packs_dir: PathBuf,
     airplay_device_name: String,
     airplay_hls_enabled: bool,
+    ui_dirty: Arc<AtomicBool>,
     mcp_server: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
     active_lyrics: Mutex<Option<ActiveLyricsState>>,
+}
+
+/// Active live direct-voice turn handle held by `Core` for streaming 16 kHz mic PCM16
+/// and instant (<1 ms) local Stop / barge-in cancellation.
+pub struct LiveVoiceTurnHandle {
+    pcm_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    cancel: Arc<AtomicBool>,
+    voice_stream: Arc<Mutex<Option<Stream>>>,
+    turn_id: u64,
+}
+
+impl LiveVoiceTurnHandle {
+    /// Non-blocking enqueue of a 20 ms 16 kHz mono capture frame into the Gemini Live uplink.
+    pub fn push_pcm(&self, samples: &[i16]) {
+        if self.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let _ = self.pcm_tx.try_send(bytes);
+    }
+
+    /// Immediately cancels the turn, bumps `turn_id` fencing, and flushes/aborts speaker audio.
+    pub fn cancel(&self, controller: &QuackApplianceController) {
+        self.cancel.store(true, Ordering::Release);
+        controller.runtime().ctx.sessions.barge_in();
+        if let Some(stream) = self.voice_stream.lock().unwrap().take() {
+            let _ = stream.flush();
+            stream.abort();
+        }
+        controller.mark_ui_dirty();
+        log::info!(
+            event = "quack_voice_cancelled",
+            turn_id = self.turn_id;
+            "Project Quack direct voice turn {} cancelled",
+            self.turn_id
+        );
+    }
 }
 
 impl QuackApplianceController {
@@ -102,11 +154,13 @@ impl QuackApplianceController {
             .map_err(|e| format!("create quack tokio runtime: {e}"))?;
 
         let characters_dir = resolve_characters_dir(cfg);
+        let packs_dir = resolve_packs_dir(cfg);
         let rt_cfg = match override_rt_cfg {
             Some(c) => c,
             None => build_runtime_config(cfg, &characters_dir)?,
         };
         let runtime = QuackRuntime::new(rt_cfg)?;
+        discover_local_sound_packs(&packs_dir, &runtime);
 
         let language = if cfg.character.language.trim().is_empty() {
             "en".to_string()
@@ -117,10 +171,14 @@ impl QuackApplianceController {
         Ok(Arc::new(Self {
             tokio_rt,
             runtime,
+            model: cfg.quack.model.clone(),
+            api_key_env: cfg.quack.api_key_env.clone(),
             language,
             characters_dir,
+            packs_dir,
             airplay_device_name: cfg.satellite.name.clone(),
             airplay_hls_enabled: cfg.airplay.enabled,
+            ui_dirty: Arc::new(AtomicBool::new(true)),
             mcp_server: Mutex::new(None),
             active_lyrics: Mutex::new(None),
         }))
@@ -132,6 +190,264 @@ impl QuackApplianceController {
 
     pub fn characters_dir(&self) -> &Path {
         &self.characters_dir
+    }
+
+    pub fn packs_dir(&self) -> &Path {
+        &self.packs_dir
+    }
+
+    pub fn language(&self) -> &str {
+        &self.language
+    }
+
+    pub fn mark_ui_dirty(&self) {
+        self.ui_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn take_ui_dirty(&self) -> bool {
+        self.ui_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// Starts a live direct-voice turn on the shared Tokio runtime, streaming 16 kHz mic PCM16
+    /// straight into `adk-realtime` (`GeminiRealtimeModel` -> `TungsteniteGeminiLiveSession`
+    /// fallback) and playing returned 24 kHz audio through `audio::Player::open_voice_stream`.
+    pub fn start_live_voice_turn(
+        &self,
+        player: Player,
+        core_tx: std::sync::mpsc::Sender<CoreEvent>,
+        ui_tx: std::sync::mpsc::Sender<UiCommand>,
+    ) -> Result<LiveVoiceTurnHandle, String> {
+        let api_key = std::env::var(&self.api_key_env)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("missing voice API key in env {}", self.api_key_env))?;
+
+        let (pcm_tx, mut pcm_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let voice_stream: Arc<Mutex<Option<Stream>>> = Arc::new(Mutex::new(None));
+
+        let runtime = Arc::clone(&self.runtime);
+        let turn_id = runtime.ctx.sessions.begin_turn();
+        let presentation_id = runtime.ctx.sessions.current_presentation_id();
+        let model = self.model.clone();
+        let ui_dirty = Arc::clone(&self.ui_dirty);
+        let cancel_bg = Arc::clone(&cancel);
+        let stream_bg = Arc::clone(&voice_stream);
+
+        self.tokio_rt.spawn(async move {
+            let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
+            let system_instruction = runtime.prompt_preview(None);
+            let tools = voice_tool_definitions(&runtime);
+            let cfg = VoiceSessionConfig {
+                model: model.clone(),
+                system_instruction,
+                voice: "Puck".to_string(),
+                tools,
+                manual_vad: false,
+            };
+
+            let session: Arc<dyn VoiceSession> =
+                match AdkRealtimeVoiceSession::connect(&api_key, cfg.clone()).await {
+                    Ok(s) => Arc::new(s),
+                    Err(adk_err) => {
+                        log::warn!(
+                            "adk-realtime connect failed ({adk_err}); falling back to direct Gemini Live WebSocket"
+                        );
+                        match TungsteniteGeminiLiveSession::connect(&api_key, cfg).await {
+                            Ok(s) => Arc::new(s),
+                            Err(ws_err) => {
+                                let err = format!("voice connect failed: {adk_err} / {ws_err}");
+                                timer.trace.reply_summary = Some(err.clone());
+                                runtime.ctx.traces.push(timer.finish("error"));
+                                let _ = core_tx.send(CoreEvent::QuackVoiceDone {
+                                    ok: false,
+                                    error: Some(err),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                };
+            timer.mark_ws_ready();
+
+            let uplink_session = Arc::clone(&session);
+            let uplink_cancel = Arc::clone(&cancel_bg);
+            let uplink_task = tokio::spawn(async move {
+                while let Some(chunk) = pcm_rx.recv().await {
+                    if uplink_cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if uplink_session.send_pcm16_16k(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut heard = String::new();
+            let mut answer = String::new();
+            let mut speaking_notified = false;
+            let mut outcome_ok = true;
+            let mut outcome_err: Option<String> = None;
+
+            loop {
+                if cancel_bg.load(Ordering::Acquire) || !runtime.ctx.sessions.is_turn_current(turn_id) {
+                    break;
+                }
+                match session.next_event(Duration::from_secs(25)).await {
+                    Ok(Some(VoiceEvent::SessionReady)) => {
+                        timer.mark_ws_ready();
+                    }
+                    Ok(Some(VoiceEvent::ResumeToken(tok))) => {
+                        runtime.ctx.sessions.set_resume_token(tok);
+                    }
+                    Ok(Some(VoiceEvent::InputTranscript(delta))) => {
+                        heard.push_str(&delta);
+                        timer.trace.utterance_summary = Some(heard.clone());
+                        let _ = ui_tx.send(UiCommand::Heard(heard.clone()));
+                    }
+                    Ok(Some(VoiceEvent::OutputTranscript(delta)))
+                    | Ok(Some(VoiceEvent::TextDelta(delta))) => {
+                        if !runtime.ctx.sessions.is_turn_current(turn_id) {
+                            continue;
+                        }
+                        answer.push_str(&delta);
+                        let _ = ui_tx.send(UiCommand::Answer(answer.clone()));
+                    }
+                    Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
+                        if cancel_bg.load(Ordering::Acquire)
+                            || !runtime.ctx.sessions.is_turn_current(turn_id)
+                        {
+                            runtime.ctx.traces.record_dropped_stale_audio(1);
+                            continue;
+                        }
+                        timer.mark_first_audio();
+                        if !speaking_notified {
+                            speaking_notified = true;
+                            let _ = core_tx.send(CoreEvent::QuackVoiceSpeaking);
+                        }
+                        let mut guard = stream_bg.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(player.open_voice_stream(StreamFormat {
+                                rate: 24_000,
+                                width: 2,
+                                channels: 1,
+                            }));
+                        }
+                        if let Some(ref st) = *guard {
+                            let _ = st.push(&bytes);
+                        }
+                    }
+                    Ok(Some(VoiceEvent::ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                    })) => {
+                        if cancel_bg.load(Ordering::Acquire)
+                            || !runtime.ctx.sessions.is_turn_current(turn_id)
+                        {
+                            continue;
+                        }
+                        timer.mark_tool_call();
+                        let started_ms = timer.elapsed_ms();
+                        let res = runtime
+                            .invoke(CallerPrincipal::FamilyVoice, &name, arguments.clone())
+                            .await;
+                        timer.mark_tool_done();
+                        ui_dirty.store(true, Ordering::Release);
+                        if res.tool == "sounds.play" && res.ok {
+                            timer.mark_first_frame();
+                        }
+                        timer.trace.tools.push(ToolTraceEntry {
+                            tool: res.tool.clone(),
+                            principal: CallerPrincipal::FamilyVoice.as_str().to_string(),
+                            started_ms,
+                            duration_ms: res.duration_ms,
+                            ok: res.ok,
+                            input_summary: arguments,
+                            output_summary: res.output.clone(),
+                        });
+                        if !cancel_bg.load(Ordering::Acquire)
+                            && runtime.ctx.sessions.is_turn_current(turn_id)
+                        {
+                            let _ = session
+                                .send_tool_response(&call_id, &name, res.output)
+                                .await;
+                        }
+                    }
+                    Ok(Some(VoiceEvent::Interrupted)) => {
+                        runtime.ctx.sessions.barge_in();
+                        timer.mark_barge_in();
+                        if let Some(st) = stream_bg.lock().unwrap().take() {
+                            let _ = st.flush();
+                            st.abort();
+                        }
+                        break;
+                    }
+                    Ok(Some(VoiceEvent::TurnComplete)) | Ok(None) => {
+                        break;
+                    }
+                    Ok(Some(VoiceEvent::Error(e))) => {
+                        outcome_ok = false;
+                        outcome_err = Some(e);
+                        break;
+                    }
+                    Err(e) => {
+                        if !cancel_bg.load(Ordering::Acquire) {
+                            outcome_ok = false;
+                            outcome_err = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            uplink_task.abort();
+            let _ = session.close().await;
+
+            // Finish voice stream and let remaining queued audio drain cleanly unless cancelled.
+            let taken_stream = stream_bg.lock().unwrap().take();
+            if let Some(st) = taken_stream {
+                if cancel_bg.load(Ordering::Acquire) {
+                    let _ = st.flush();
+                    st.abort();
+                } else {
+                    st.finish();
+                    let drain = st.queued().min(Duration::from_secs(12));
+                    let start = Instant::now();
+                    while start.elapsed() < drain && !cancel_bg.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if cancel_bg.load(Ordering::Acquire) {
+                        st.abort();
+                    }
+                }
+            }
+
+            timer.trace.reply_summary = outcome_err
+                .clone()
+                .or_else(|| (!answer.is_empty()).then_some(answer));
+            let status = if cancel_bg.load(Ordering::Acquire) {
+                "interrupted"
+            } else if outcome_ok {
+                "ok"
+            } else {
+                "error"
+            };
+            runtime.ctx.traces.push(timer.finish(status));
+            ui_dirty.store(true, Ordering::Release);
+            let _ = core_tx.send(CoreEvent::QuackVoiceDone {
+                ok: outcome_ok,
+                error: outcome_err,
+            });
+        });
+
+        Ok(LiveVoiceTurnHandle {
+            pcm_tx,
+            cancel,
+            voice_stream,
+            turn_id,
+        })
     }
 
     pub fn tokio_handle(&self) -> tokio::runtime::Handle {
@@ -149,8 +465,11 @@ impl QuackApplianceController {
         name: &str,
         args: Value,
     ) -> ToolInvocationResult {
-        self.tokio_rt
-            .block_on(self.runtime.invoke(principal, name, args))
+        let res = self
+            .tokio_rt
+            .block_on(self.runtime.invoke(principal, name, args));
+        self.mark_ui_dirty();
+        res
     }
 
     /// Update the active synced lyrics state projected onto the Music Lyrics 4-line window.
@@ -370,6 +689,20 @@ impl QuackApplianceController {
         screen: &impl Screen,
         char_switcher: Option<&mut CharacterSwitcher>,
     ) {
+        let empty = HashMap::new();
+        self.sync_runtime_to_screen_with_thumbs(screen, char_switcher, &empty, &empty, false);
+    }
+
+    /// Project the current `QuackRuntime` state onto `screen` using cached portrait and pack
+    /// thumbnails (and non-blocking `CharacterSwitcher` switches when `async_switch` is true).
+    pub fn sync_runtime_to_screen_with_thumbs(
+        &self,
+        screen: &impl Screen,
+        char_switcher: Option<&mut CharacterSwitcher>,
+        char_thumbs: &HashMap<String, Image>,
+        sound_thumbs: &HashMap<String, Image>,
+        async_switch: bool,
+    ) {
         let ctx = &self.runtime.ctx;
         let settings = ctx.settings.get();
         let undo_depth = ctx.settings.undo_depth();
@@ -433,6 +766,7 @@ impl QuackApplianceController {
                     if switcher
                         .request_switch(screen, &settings.active_character_id, &self.language)
                         .is_ok()
+                        && !async_switch
                     {
                         let _ = switcher.wait_and_apply(
                             screen,
@@ -468,11 +802,12 @@ impl QuackApplianceController {
             .into_iter()
             .map(|c| {
                 let (r, g, b) = parse_hex_rgb(&c.background).unwrap_or((0x03, 0x05, 0x0d));
+                let thumb = char_thumbs.get(&c.id).cloned().unwrap_or_default();
                 CharacterTileView {
                     id: c.id,
                     name: c.name,
                     bg: Color::from_rgb_u8(r, g, b),
-                    thumb: Image::default(),
+                    thumb,
                     active: c.active,
                     enabled: c.enabled,
                     generating: false,
@@ -622,17 +957,20 @@ impl QuackApplianceController {
             .sounds
             .list_packs()
             .into_iter()
-            .map(|p| SoundPackTileView {
-                id: p.id,
-                title: p.title,
-                subtitle: p.subject,
-                thumb: Image::default(),
-                pinned: p.pinned,
-                generated: p.generated,
-                generating: false,
-                stage: String::new(),
-                progress: 1.0,
-                just_settled: false,
+            .map(|p| {
+                let thumb = sound_thumbs.get(&p.id).cloned().unwrap_or_default();
+                SoundPackTileView {
+                    id: p.id,
+                    title: p.title,
+                    subtitle: p.subject,
+                    thumb,
+                    pinned: p.pinned,
+                    generated: p.generated,
+                    generating: false,
+                    stage: String::new(),
+                    progress: 1.0,
+                    just_settled: false,
+                }
             })
             .collect();
         screen.set_sounds_library_packs(&sound_tiles);
@@ -839,10 +1177,372 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
+            screen.on_sounds_pack_opened(move |pack_id| {
+                let _ = c.invoke_sync(
+                    CallerPrincipal::TouchUi,
+                    "sounds.play",
+                    json!({ "query": pack_id }),
+                );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_sounds_clicked(move || {
+                let _ = c.invoke_sync(
+                    CallerPrincipal::TouchUi,
+                    "app.open",
+                    json!({ "app": "sounds" }),
+                );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_sounds_back(move || {
+                let _ = c.invoke_sync(CallerPrincipal::TouchUi, "media.stop", json!({}));
+                let _ = c.invoke_sync(
+                    CallerPrincipal::TouchUi,
+                    "app.open",
+                    json!({ "app": "clock" }),
+                );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_video_clicked(move |video_id| {
+                let _ = c.invoke_sync(
+                    CallerPrincipal::TouchUi,
+                    "youtube.play",
+                    json!({ "video_id": video_id }),
+                );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_job_dismiss_clicked(move |job_id| {
+                let _ = c.invoke_sync(
+                    CallerPrincipal::TouchUi,
+                    "jobs.cancel",
+                    json!({ "job_id": job_id }),
+                );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
             screen.on_stop_clicked(move || {
                 let _ = c.invoke_sync(CallerPrincipal::TouchUi, "media.stop", json!({}));
             });
         }
+    }
+}
+
+/// UI-thread live Project Quack driver run inside `renderer::run`'s 20 ms tick loop.
+///
+/// Owns the dynamic `CharacterSwitcher`, caches compact library thumbnails so repeated syncs
+/// never re-decode PNGs, synchronizes `QuackRuntime` changes (from touch, voice, `quackctl`,
+/// or MCP) onto the Slint screen, drives real Sounds Pack WAV playback through `audio::Player`,
+/// and forwards volume updates to the device amplifier.
+pub struct QuackUiDriver {
+    controller: Arc<QuackApplianceController>,
+    switcher: Option<CharacterSwitcher>,
+    player: Player,
+    core_tx: std::sync::mpsc::Sender<CoreEvent>,
+    char_thumbs: HashMap<String, Image>,
+    sound_thumbs: HashMap<String, Image>,
+    last_sync: Instant,
+    last_sound_presentation_id: Option<u64>,
+    active_sound_source: Option<SourceId>,
+    last_volume: Option<u8>,
+    last_active_app: String,
+    initialized: bool,
+}
+
+impl QuackUiDriver {
+    pub fn new(
+        controller: Arc<QuackApplianceController>,
+        player: Player,
+        core_tx: std::sync::mpsc::Sender<CoreEvent>,
+    ) -> Self {
+        let switcher = CharacterSwitcher::new(vec![controller.characters_dir().to_path_buf()])
+            .map_err(|e| log::warn!("CharacterSwitcher init failed: {e}"))
+            .ok();
+        let initial_app = controller.runtime().ctx.settings.get().active_app;
+        Self {
+            controller,
+            switcher,
+            player,
+            core_tx,
+            char_thumbs: HashMap::new(),
+            sound_thumbs: HashMap::new(),
+            last_sync: Instant::now() - Duration::from_secs(10),
+            last_sound_presentation_id: None,
+            active_sound_source: None,
+            last_volume: None,
+            last_active_app: initial_app,
+            initialized: false,
+        }
+    }
+
+    /// Binds all Project Quack Slint callbacks AFTER `Ui::new` (`ui.wire`), chaining
+    /// `on_stop_clicked` so tapping Stop halts both active direct voice and active Sounds audio.
+    pub fn wire_callbacks(&self, screen: &impl Screen) {
+        QuackApplianceController::wire_screen_callbacks(screen, Arc::clone(&self.controller));
+        let c = Arc::clone(&self.controller);
+        let tx = self.core_tx.clone();
+        screen.on_stop_clicked(move || {
+            let _ = tx.send(CoreEvent::Ui(UiEvent::Stop));
+            let _ = c.invoke_sync(CallerPrincipal::TouchUi, "media.stop", json!({}));
+        });
+    }
+
+    /// Immediate initial projection (loads compact thumbnails once and syncs state).
+    pub fn sync_now(&mut self, screen: &impl Screen) {
+        self.refresh_thumbnails();
+        self.project(screen, false);
+        self.initialized = true;
+        self.last_sync = Instant::now();
+    }
+
+    /// Called every 20 ms from `renderer::run`'s Slint drain timer.
+    pub fn poll(&mut self, screen: &impl Screen) {
+        if let Some(ref mut switcher) = self.switcher {
+            let _ = switcher.poll(screen, character::State::Idle);
+        }
+        let dirty = self.controller.take_ui_dirty();
+        if dirty || self.last_sync.elapsed() >= Duration::from_millis(250) {
+            self.refresh_thumbnails();
+            self.project(screen, true);
+            self.last_sync = Instant::now();
+        }
+    }
+
+    fn refresh_thumbnails(&mut self) {
+        if let Some(ref switcher) = self.switcher {
+            for pack in switcher.packs() {
+                if !self.char_thumbs.contains_key(&pack.id) {
+                    if let Ok(img) = load_portrait_thumbnail(pack, 220, 260) {
+                        self.char_thumbs.insert(pack.id.clone(), img);
+                    }
+                }
+            }
+        }
+        let packs_dir = self.controller.packs_dir().to_path_buf();
+        for p in self.controller.runtime().ctx.sounds.list_packs() {
+            if self.sound_thumbs.contains_key(&p.id) {
+                continue;
+            }
+            let thumb_candidates = [
+                packs_dir.join(&p.id).join("thumb.png"),
+                packs_dir.join(&p.id).join("thumb.jpg"),
+                PathBuf::from(&p.visual_path),
+                packs_dir.join(&p.id).join("visual.png"),
+                packs_dir.join(&p.id).join("visual.jpg"),
+            ];
+            for cand in &thumb_candidates {
+                if cand.is_file() {
+                    let img = load_image_if_exists(cand);
+                    if img.size().width > 0 {
+                        self.sound_thumbs.insert(p.id.clone(), img);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn project(&mut self, screen: &impl Screen, async_switch: bool) {
+        self.controller.sync_runtime_to_screen_with_thumbs(
+            screen,
+            self.switcher.as_mut(),
+            &self.char_thumbs,
+            &self.sound_thumbs,
+            async_switch,
+        );
+
+        let settings = self.controller.runtime().ctx.settings.get();
+        if settings.active_app != self.last_active_app {
+            if let Some(page) = quack_app_to_slint_page(&settings.active_app) {
+                screen.set_page(page);
+            }
+            self.last_active_app = settings.active_app.clone();
+        }
+
+        if self.initialized && self.last_volume != Some(settings.volume) {
+            let _ = self
+                .core_tx
+                .send(CoreEvent::Volume(VolumeRequest::Set(settings.volume)));
+        }
+        self.last_volume = Some(settings.volume);
+
+        // Drive real WAV audio playback for active Sounds Packs through `audio::Player`.
+        match self.controller.runtime().ctx.sounds.active() {
+            Some(active) if active.playing => {
+                if self.last_sound_presentation_id != Some(active.presentation_id) {
+                    if let Some(prev) = self.active_sound_source.take() {
+                        self.player.stop(prev);
+                    }
+                    if let Some(wav_path) = resolve_sound_wav_path(
+                        self.controller.packs_dir(),
+                        &active.pack_id,
+                        &active.take_id,
+                    ) {
+                        match Clip::from_wav(&wav_path) {
+                            Ok(clip) => {
+                                let src = self.player.play(&clip);
+                                self.active_sound_source = Some(src);
+                                log::info!(
+                                    event = "quack_sound_play",
+                                    pack = active.pack_id.as_str(),
+                                    take = active.take_id.as_str(),
+                                    wav = wav_path.to_string_lossy().as_ref();
+                                    "Playing sound pack {} ({})",
+                                    active.pack_id,
+                                    wav_path.display()
+                                );
+                            }
+                            Err(e) => {
+                                log::warn!("sound wav {}: {e}", wav_path.display());
+                            }
+                        }
+                    }
+                    self.last_sound_presentation_id = Some(active.presentation_id);
+                }
+            }
+            _ => {
+                if let Some(prev) = self.active_sound_source.take() {
+                    self.player.stop(prev);
+                }
+                self.last_sound_presentation_id = None;
+            }
+        }
+    }
+}
+
+fn quack_app_to_slint_page(app: &str) -> Option<&'static str> {
+    match app.trim().to_ascii_lowercase().as_str() {
+        "clock" | "home_clock" => Some("home"),
+        "apps" | "launcher" => Some("apps"),
+        "sounds" | "sounds-library" => Some("sounds-library"),
+        "characters" | "character-library" => Some("character-library"),
+        "home" | "home-app" => Some("home-app"),
+        "youtube" => Some("youtube"),
+        "airplay" => Some("airplay"),
+        "music" => Some("music"),
+        "timers" => Some("timers"),
+        "settings" | "quack-settings" => Some("quack-settings"),
+        _ => None,
+    }
+}
+
+fn resolve_packs_dir(cfg: &Config) -> PathBuf {
+    if !cfg.quack.packs_dir.trim().is_empty() {
+        return PathBuf::from(&cfg.quack.packs_dir);
+    }
+    cfg.state_dir().join("packs")
+}
+
+fn resolve_sound_wav_path(packs_dir: &Path, pack_id: &str, take_id: &str) -> Option<PathBuf> {
+    let dir = packs_dir.join(pack_id);
+    if !dir.is_dir() {
+        return None;
+    }
+    let candidates = [
+        dir.join(format!("{take_id}.wav")),
+        dir.join("takes").join(format!("{take_id}.wav")),
+        dir.join("sound.wav"),
+        dir.join("audio.wav"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return None;
+    };
+    let mut wavs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        })
+        .collect();
+    wavs.sort();
+    wavs.into_iter().next()
+}
+
+fn discover_local_sound_packs(packs_dir: &Path, runtime: &QuackRuntime) {
+    let Ok(rd) = std::fs::read_dir(packs_dir) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(String::from) else {
+            continue;
+        };
+        let visual = [dir.join("visual.png"), dir.join("visual.jpg")]
+            .into_iter()
+            .find(|p| p.is_file());
+        let Some(visual_path) = visual else {
+            continue;
+        };
+        let meta_path = dir.join("pack.json");
+        let meta: Option<Value> = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let title = meta
+            .as_ref()
+            .and_then(|m| m.get("title").and_then(Value::as_str))
+            .map(String::from)
+            .unwrap_or_else(|| id.replace('-', " "));
+        let subject = meta
+            .as_ref()
+            .and_then(|m| m.get("subject").and_then(Value::as_str))
+            .map(String::from)
+            .unwrap_or_else(|| id.replace('-', " "));
+        let pinned = meta
+            .as_ref()
+            .and_then(|m| m.get("pinned").and_then(Value::as_bool))
+            .unwrap_or(true);
+        let generated = meta
+            .as_ref()
+            .and_then(|m| m.get("generated").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let mut takes: Vec<String> = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            })
+            .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
+            .collect();
+        takes.sort();
+        if takes.is_empty() {
+            takes.push(format!("{id}-take-1"));
+        }
+        runtime.ctx.sounds.register_pack(SoundPackEntry {
+            id,
+            subject,
+            title,
+            qualifier: None,
+            generated,
+            pinned,
+            visual_path: visual_path.to_string_lossy().into_owned(),
+            takes,
+        });
     }
 }
 
@@ -884,13 +1584,14 @@ fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRunt
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
-            });
+            })
+            .or_else(|| cfg.ha_auth().access_token().ok());
         if let Some(tok) = token {
             let adapter = HttpHomeAssistantAdapter::new(&cfg.home_assistant.url, tok, None)?;
             rt_cfg.home_adapter = Some(Arc::new(adapter));
         } else {
             log::warn!(
-                "home_assistant.url is set but no token found in QUACK_HA_TOKEN or {}: starting without Home tools",
+                "home_assistant.url is set but no token found in QUACK_HA_TOKEN, {}, or ha-auth.json: starting without Home tools",
                 cfg.home_assistant.token_file
             );
         }

@@ -132,6 +132,13 @@ pub enum CoreEvent {
         on: bool,
         initial: bool,
     },
+    /// Project Quack direct-voice turn began receiving model speech audio.
+    QuackVoiceSpeaking,
+    /// Project Quack direct-voice turn finished cleanly or with an error.
+    QuackVoiceDone {
+        ok: bool,
+        error: Option<String>,
+    },
     /// SIGTERM/SIGINT, `--exit-after`, the window closed.
     Quit,
 }
@@ -641,6 +648,13 @@ pub struct Core {
     ring_speech: Option<audio::Stream>,
     /// The bell starts then (after the ringing's words).
     bell_at: Option<Instant>,
+    /// Project Quack direct-voice controller + core event sender (when `[quack] enabled = true`).
+    quack: Option<(
+        Arc<crate::quack_bridge::QuackApplianceController>,
+        ChanSender<CoreEvent>,
+    )>,
+    /// Active live direct-voice turn handle (streams PCM16 to Gemini Live and flushes on barge-in).
+    quack_voice: Option<crate::quack_bridge::LiveVoiceTurnHandle>,
 }
 
 /// How long a timer's words may keep its bell waiting (a phrase not in the cache comes from
@@ -835,7 +849,21 @@ impl Core {
             ring_wait: None,
             ring_speech: None,
             bell_at: None,
+            quack: None,
+            quack_voice: None,
         }
+    }
+
+    /// Enables Project Quack direct-voice mode on this `Core`, bypassing Wyoming/HA Assist
+    /// and routing wake-word / Talk turns directly through `quack-agent` + Gemini Live.
+    pub fn with_quack(
+        mut self,
+        controller: Arc<crate::quack_bridge::QuackApplianceController>,
+        core_tx: ChanSender<CoreEvent>,
+    ) -> Self {
+        self.quack = Some((controller, core_tx));
+        self.phase = Phase::Home;
+        self
     }
 
     /// The event loop; returns when asked to quit (or every sender is gone).
@@ -928,6 +956,34 @@ impl Core {
             CoreEvent::Music(e) => self.on_music(e),
             CoreEvent::Voice(r) => self.on_voice(r),
             CoreEvent::MicSwitch { on, initial } => self.on_mic_switch(on, initial),
+            CoreEvent::QuackVoiceSpeaking => {
+                if self.quack_voice.is_some() {
+                    self.mic_idle();
+                    self.d.mic.request_reset();
+                    self.listen_deadline = None;
+                    self.think_deadline = None;
+                    self.wave.clear();
+                    self.set_phase(Phase::Speaking);
+                }
+            }
+            CoreEvent::QuackVoiceDone { ok, error } => {
+                self.quack_voice = None;
+                self.mic_idle();
+                self.d.mic.request_reset();
+                self.listen_deadline = None;
+                self.think_deadline = None;
+                self.speak_deadline = None;
+                self.wave.clear();
+                if let Some(err) = error {
+                    log::warn!(event = "quack_voice_error", error = err.as_str(); "Project Quack direct voice error: {err}");
+                }
+                if !ok {
+                    self.cue("error");
+                    self.set_phase(Phase::Error);
+                } else {
+                    self.go_idle();
+                }
+            }
             CoreEvent::Quit => self.quit = true,
         }
     }
@@ -979,6 +1035,9 @@ impl Core {
     }
 
     fn ha_ready(&self) -> bool {
+        if self.quack.is_some() {
+            return true;
+        }
         matches!(
             self.ha,
             HaLink::Connected {
@@ -1240,6 +1299,41 @@ impl Core {
 
     /// A new conversation; `answering`: the brain's question it hears the answer to.
     fn start_conversation_for(&mut self, trigger: Trigger, answering: Option<i64>) {
+        // Project Quack direct-voice mode: stream 16 kHz PCM16 straight to Gemini Live /
+        // `adk-realtime`, skipping Wyoming and Vosk reflexes completely.
+        if let Some((controller, core_tx)) = self.quack.clone() {
+            if let Some(prev) = self.quack_voice.take() {
+                prev.cancel(&controller);
+            }
+            self.cue("wake");
+            self.ui(UiCommand::Heard(String::new()));
+            self.ui(UiCommand::Answer(String::new()));
+            match controller.start_live_voice_turn(
+                self.d.player.clone(),
+                core_tx,
+                self.d.ui.clone(),
+            ) {
+                Ok(handle) => {
+                    self.quack_voice = Some(handle);
+                    self.d.mic.set(MicMode::Stream);
+                    self.listen_deadline = Some(Instant::now() + Duration::from_secs(45));
+                    self.wave.clear();
+                    self.set_phase(Phase::Listening);
+                    log::info!(
+                        event = "quack_voice_start",
+                        trigger = trigger.name();
+                        "Project Quack direct voice turn started ({})",
+                        trigger.name()
+                    );
+                }
+                Err(e) => {
+                    log::warn!(event = "quack_voice_start_error", error = e.as_str(); "Project Quack direct voice unavailable: {e}");
+                    self.cue("error");
+                    self.set_phase(Phase::Error);
+                }
+            }
+            return;
+        }
         // With the reflex helper up, the utterance is held back and decoded locally first; Home
         // Assistant is not needed for a reflex (Wi-Fi off, Home Assistant down).
         self.speaking_text.clear();
@@ -1528,6 +1622,14 @@ impl Core {
 
     fn on_mic(&mut self, f: CaptureFrame) {
         if self.phase != Phase::Listening {
+            return;
+        }
+        if let Some(ref handle) = self.quack_voice {
+            handle.push_pcm(&f.samples);
+            if self.wave.len() == BARS / 2 {
+                self.wave.pop_back();
+            }
+            self.wave.push_front(level_to_bar(f.level.rms_dbfs));
             return;
         }
         if self.gate.is_some() {
@@ -3547,6 +3649,18 @@ impl Core {
 
     /// What Stop does to what is going on (no answer to the brain's question).
     fn stop_conversation(&mut self) {
+        if let Some(handle) = self.quack_voice.take() {
+            if let Some((ref controller, _)) = self.quack {
+                handle.cancel(controller);
+            }
+            self.mic_idle();
+            self.d.mic.request_reset();
+            self.listen_deadline = None;
+            self.think_deadline = None;
+            self.speak_deadline = None;
+            self.go_idle();
+            return;
+        }
         if self.phase == Phase::Listening && self.gate.is_some() {
             // Held back for the reflexes: Home Assistant never heard of it.
             if let (Some(g), Some(r)) = (self.gate.take(), &self.d.reflexes) {
