@@ -10,6 +10,12 @@ description: >-
 
 Every UI, gesture, app, media, or voice change MUST pass Layer 1 (Headless Docker Simulator) before touching hardware, and Layer 2 (Live Hardware `evdev` + Telemetry) before handoff. Keep this skill updated whenever new regression checks are added.
 
+## Validating a feature change
+
+Start with the household action the change promises. Drive it through the visible control and check the resulting pixels, audio, or fixture state. For a control sheet, change a value and verify that reopening the sheet shows the new value and that neighboring devices kept their previous values. For a timer, create it in one orientation, rotate, reopen Timers and cancel the visible row by touch. For a character pose, measure the rendered body bounds in each orientation and check the surrounding cast.
+
+Use at least one fixture or starting state that exercises the changed behavior. For a bug fix, replay the same journey on the failing revision and the candidate. Save the inputs, action trace, assertion and evidence for both outcomes. Record a skipped capability separately from passing checks.
+
 ## Guardrails
 1. **`0 dB` Speaker Silence by Default:** Never pass `--allow-speaker-audio` unless explicitly requested by the user. `qa.lease` engages digital zeroing in `MixBus` plus hardware amplifier shadow mute while capturing rendered audio in `AudioTap` (`.wav` + `rms_dbfs`).
 2. **Simulator Gate Blocks Flashing:** `./tools/deploy-unit01.sh` enforces `./tools/quack-sim.sh e2e` before staging binaries to hardware.
