@@ -42,8 +42,9 @@ use crate::sounds_pipeline::{
 };
 use crate::state::{
     ClockFace, DisplayOrientationSnapshot, FocusMode, HomeAdapter, HomeEntity, LauncherMode,
-    LayoutProposal, LocaleConfig, OrientationMode, SettingsPatch, SettingsStore, SoundPackEntry,
-    SoundsCatalog, TimerStore, available_apps, normalize_lang_tag,
+    LayoutProposal, LocaleConfig, MAX_ACTIVE_WAKE_WORDS, OrientationMode, SettingsPatch,
+    SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore, WakeToolBackend, available_apps,
+    normalize_lang_tag, normalize_wake_sensitivity,
 };
 use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
 
@@ -69,6 +70,7 @@ pub struct RuntimeContext {
     pub calendar: Arc<CalendarService>,
     pub cameras: Arc<Mutex<crate::cameras::CamerasState>>,
     pub camera_aggregator: Arc<std::sync::RwLock<Option<Arc<crate::cameras::CameraAggregator>>>>,
+    wake_backend: std::sync::RwLock<Option<Arc<dyn WakeToolBackend>>>,
     home: std::sync::RwLock<Option<Arc<dyn HomeAdapter>>>,
     pub home_refresh: tokio::sync::Notify,
     home_refresh_failed: std::sync::atomic::AtomicBool,
@@ -108,6 +110,14 @@ impl RuntimeContext {
     }
 
     pub fn language_for_transcript(&self, transcript: &str) -> String {
+        self.language_for_transcript_with_hint(transcript, None)
+    }
+
+    pub fn language_for_transcript_with_hint(
+        &self,
+        transcript: &str,
+        wake_hint: Option<&str>,
+    ) -> String {
         let locale = self.locale();
         if locale.follow_spoken_language && !transcript.trim().is_empty() {
             let lang = detect_language(transcript);
@@ -115,7 +125,20 @@ impl RuntimeContext {
                 return lang;
             }
         }
+        if let Some(hint) = wake_hint.map(normalize_lang_tag).filter(|h| !h.is_empty())
+            && locale.spoken_languages.contains(&hint)
+        {
+            return hint;
+        }
         locale.ui_language
+    }
+
+    pub fn attach_wake_backend(&self, backend: Arc<dyn WakeToolBackend>) {
+        *self.wake_backend.write().unwrap() = Some(backend);
+    }
+
+    pub fn wake_backend(&self) -> Option<Arc<dyn WakeToolBackend>> {
+        self.wake_backend.read().unwrap().clone()
     }
 
     pub fn strict_disk_packs(&self) -> bool {
@@ -582,6 +605,7 @@ impl QuackRuntime {
             calendar,
             cameras: Arc::new(Mutex::new(cameras_state)),
             camera_aggregator: Arc::clone(&camera_aggregator),
+            wake_backend: std::sync::RwLock::new(None),
             home: std::sync::RwLock::new(cfg.home_adapter),
             home_refresh: tokio::sync::Notify::new(),
             home_refresh_failed: std::sync::atomic::AtomicBool::new(false),
@@ -752,17 +776,31 @@ impl QuackRuntime {
 
     /// Assemble the system prompt, refreshing the Home listing on a stale or cold cache.
     pub fn prompt_preview(&self, query_hint: Option<&str>) -> String {
+        self.prompt_preview_with_wake_hint(query_hint, None)
+    }
+
+    /// Assemble the system prompt with an optional opening-language hint from the triggering wake word.
+    pub fn prompt_preview_with_wake_hint(
+        &self,
+        query_hint: Option<&str>,
+        wake_language_hint: Option<&str>,
+    ) -> String {
         let entities = self.ctx.home_entities_cached(HOME_PROMPT_CACHE_TTL);
-        self.assemble_prompt(query_hint, entities)
+        self.assemble_prompt(query_hint, wake_language_hint, entities)
     }
 
     /// Assemble a live voice prompt without waiting for Home Assistant. On a cold cache, the
     /// registered `home_list` tool can discover entity IDs during the turn.
     pub fn prompt_preview_cached(&self, query_hint: Option<&str>) -> String {
-        self.assemble_prompt(query_hint, self.ctx.cached_home_entities())
+        self.assemble_prompt(query_hint, None, self.ctx.cached_home_entities())
     }
 
-    fn assemble_prompt(&self, query_hint: Option<&str>, entities: Vec<HomeEntity>) -> String {
+    fn assemble_prompt(
+        &self,
+        query_hint: Option<&str>,
+        wake_language_hint: Option<&str>,
+        entities: Vec<HomeEntity>,
+    ) -> String {
         let settings = self.ctx.settings.get();
         let active_sound = self
             .ctx
@@ -812,6 +850,7 @@ impl QuackRuntime {
             calendar_next,
             home_entities,
             locale: self.ctx.locale(),
+            wake_language_hint: wake_language_hint.map(String::from),
         };
         self.ctx
             .prompts
@@ -1175,6 +1214,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .get("wake_word")
                             .and_then(Value::as_str)
                             .map(String::from),
+                        active_wake_words: args
+                            .get("active_wake_words")
+                            .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+                            .transpose()
+                            .map_err(|_| tool_err("active_wake_words must be an array of wake word IDs"))?,
+                        wake_sensitivity: args
+                            .get("wake_sensitivity")
+                            .and_then(Value::as_str)
+                            .map(String::from),
                     };
                     let updated = c.settings.patch(patch).map_err(tool_err)?;
                     if args.get("locale").is_some() {
@@ -1209,7 +1257,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 },
                 "muted": { "type": "boolean", "description": "Software mute state." },
                 "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." },
-                "wake_word": { "type": "string", "description": "Installed wake word model ID or path (empty resets to default)." },
+                "wake_word": { "type": "string", "description": "Legacy single wake word model ID or path (empty resets to default)." },
+                "active_wake_words": { "type": "array", "items": { "type": "string" }, "description": "Up to 4 simultaneously active wake word IDs." },
+                "wake_sensitivity": { "type": "string", "enum": ["less", "normal", "more"], "description": "Household wake sensitivity." },
                 "orientation_mode": { "type": "string", "enum": ["auto", "landscape", "portrait"] }
             }
         })));
@@ -3173,6 +3223,264 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 }
             },
             "required": ["account"]
+        })));
+    }
+
+    // 40. wake.list (discover all installed microWakeWord v2 & Rustpotter wake words)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "wake.list",
+            "List installed wake words across all engines, active concurrent slots (up to 4), and sensitivity.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    let s = c.settings.get();
+                    let active_ids = if !s.active_wake_words.is_empty() {
+                        s.active_wake_words.clone()
+                    } else if let Some(ref w) = s.wake_word {
+                        vec![w.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    let models = c
+                        .wake_backend()
+                        .map(|b| b.list_models(&active_ids))
+                        .unwrap_or_default();
+                    Ok(json!({
+                        "max_active": MAX_ACTIVE_WAKE_WORDS,
+                        "active": active_ids,
+                        "sensitivity": s.wake_sensitivity,
+                        "models": models,
+                    }))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
+
+    // 41. wake.set_active (enable up to 4 concurrent wake words/languages with live hot-swap)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "wake.set_active",
+            "Set up to 4 simultaneously active wake word IDs (live hot-swap, undoable via settings.undo).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let ids: Vec<String> = args
+                        .get("ids")
+                        .ok_or_else(|| tool_err("wake.set_active requires ids array"))
+                        .and_then(|v| {
+                            serde_json::from_value(v.clone())
+                                .map_err(|_| tool_err("ids must be an array of wake word IDs"))
+                        })?;
+                    if ids.len() > MAX_ACTIVE_WAKE_WORDS {
+                        return Err(tool_err(format!(
+                            "up to {MAX_ACTIVE_WAKE_WORDS} wake words can be active at once"
+                        )));
+                    }
+                    let updated = c
+                        .settings
+                        .patch(SettingsPatch {
+                            active_wake_words: Some(ids),
+                            ..Default::default()
+                        })
+                        .map_err(tool_err)?;
+                    Ok(json!({
+                        "active": updated.active_wake_words,
+                        "max_active": MAX_ACTIVE_WAKE_WORDS,
+                        "revision": updated.revision,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Up to 4 wake word IDs to listen for simultaneously."
+                }
+            },
+            "required": ["ids"]
+        })));
+    }
+
+    // 42. wake.set_sensitivity
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "wake.set_sensitivity",
+            "Adjust wake word sensitivity (less, normal, or more) across all active wake words.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let level = args
+                        .get("level")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_wake_sensitivity)
+                        .ok_or_else(|| tool_err("level must be less, normal, or more"))?;
+                    let updated = c
+                        .settings
+                        .patch(SettingsPatch {
+                            wake_sensitivity: Some(level.to_string()),
+                            ..Default::default()
+                        })
+                        .map_err(tool_err)?;
+                    Ok(json!({
+                        "sensitivity": updated.wake_sensitivity,
+                        "revision": updated.revision,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "level": {
+                    "type": "string",
+                    "enum": ["less", "normal", "more"],
+                    "description": "Wake sensitivity preset."
+                }
+            },
+            "required": ["level"]
+        })));
+    }
+
+    // 43. wake.enroll_start
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "wake.enroll_start",
+            "Start on-device custom wake-word recording (optional phrase, ISO-639-1 language_hint, or append_to_id for adding a family member voice).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let backend = c
+                        .wake_backend()
+                        .ok_or_else(|| tool_err("wake enrollment is only available on the appliance"))?;
+                    let phrase = args.get("phrase").and_then(Value::as_str).map(String::from);
+                    let language_hint = args
+                        .get("language_hint")
+                        .and_then(Value::as_str)
+                        .map(String::from);
+                    let append_to_id = args
+                        .get("append_to_id")
+                        .and_then(Value::as_str)
+                        .map(String::from);
+                    let status = backend
+                        .enroll_start(phrase, language_hint, append_to_id)
+                        .map_err(tool_err)?;
+                    Ok(serde_json::to_value(status).unwrap())
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "phrase": { "type": "string", "description": "Display phrase for the custom wake word." },
+                "language_hint": { "type": "string", "description": "Optional ISO-639-1 spoken language hint (e.g. en, he, ru)." },
+                "append_to_id": { "type": "string", "description": "Existing custom wake word ID to add another family voice cluster to." }
+            }
+        })));
+    }
+
+    // 44. wake.enroll_status
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "wake.enroll_status",
+            "Read current on-device wake-word enrollment wizard state.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    let snap = c
+                        .wake_backend()
+                        .map(|b| b.enroll_status())
+                        .unwrap_or_default();
+                    Ok(serde_json::to_value(snap).unwrap())
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
+
+    // 45. wake.enroll_cancel
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "wake.enroll_cancel",
+            "Cancel an active on-device wake-word recording session.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    let snap = c
+                        .wake_backend()
+                        .map(|b| b.enroll_cancel())
+                        .unwrap_or_default();
+                    Ok(serde_json::to_value(snap).unwrap())
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
+
+    // 46. wake.delete (user-recorded custom wake words only)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "wake.delete",
+            "Delete a user-recorded custom wake word from device storage (bundled read-only packs are protected).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let id = args
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("wake.delete requires id"))?;
+                    let backend = c
+                        .wake_backend()
+                        .ok_or_else(|| tool_err("wake backend unavailable"))?;
+                    let deleted = backend.delete_model(id).map_err(tool_err)?;
+                    if deleted {
+                        let cur = c.settings.get();
+                        let remaining: Vec<String> = cur
+                            .active_wake_words
+                            .into_iter()
+                            .filter(|w| !w.eq_ignore_ascii_case(id))
+                            .collect();
+                        let _ = c.settings.patch(SettingsPatch {
+                            active_wake_words: Some(remaining),
+                            ..Default::default()
+                        });
+                    }
+                    Ok(json!({ "id": id, "deleted": deleted }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "User-recorded wake word ID to delete." }
+            },
+            "required": ["id"]
         })));
     }
 }

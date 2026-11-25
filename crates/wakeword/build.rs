@@ -45,17 +45,22 @@ fn main() {
         println!("cargo:rerun-if-changed={p}");
     }
 
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+
     // 1. TFLM + shim + the frontend's C++ files that wrap kissfft (C++17).
     let mut cxx = cc::Build::new();
     cxx.cpp(true)
         .std("c++17")
-        .opt_level(2)
+        .opt_level(3)
         .warnings(false)
         .include(&tflm)
         .include(&flatbuffers)
         .include(&kissfft)
         .include(&tf)
         .include(root.join("src"));
+    if target_arch == "aarch64" {
+        cxx.flag("-ftree-vectorize");
+    }
     for flag in [
         "-fno-exceptions",
         "-fno-rtti",
@@ -107,7 +112,7 @@ fn main() {
     let mut fft = cc::Build::new();
     fft.cpp(true)
         .std("c++17")
-        .opt_level(2)
+        .opt_level(3)
         .warnings(false)
         .flag("-fno-exceptions")
         .flag("-fno-rtti")
@@ -126,7 +131,7 @@ fn main() {
 fn c_build(tf: &Path, kissfft: &Path) -> cc::Build {
     let mut b = cc::Build::new();
     b.std("c11")
-        .opt_level(2)
+        .opt_level(3)
         .warnings(false)
         .flag("-ffunction-sections")
         .flag("-fdata-sections")

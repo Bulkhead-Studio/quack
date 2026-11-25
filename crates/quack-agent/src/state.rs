@@ -264,6 +264,74 @@ impl Default for DisplayOrientationSnapshot {
     }
 }
 
+/// Hard cap on simultaneously active wake words / languages (ADR 0018).
+pub const MAX_ACTIVE_WAKE_WORDS: usize = 4;
+
+/// Summary of one discovered wake-word model surfaced by `wake.list` and Settings UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeModelSummary {
+    pub id: String,
+    pub phrase: String,
+    pub engine: String,
+    #[serde(default)]
+    pub language_hint: Option<String>,
+    pub active: bool,
+    pub user_recorded: bool,
+    pub voice_clusters: u8,
+    pub read_only: bool,
+}
+
+/// Live snapshot of an on-device wake-word enrollment session (`wake.enroll_status`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WakeEnrollSnapshot {
+    pub active: bool,
+    /// `"idle" | "choose_preset" | "recording" | "testing" | "saving" | "done" | "error"`
+    pub stage: String,
+    pub id: String,
+    pub phrase: String,
+    #[serde(default)]
+    pub language_hint: Option<String>,
+    pub take_index: u8,
+    pub takes_required: u8,
+    pub voice_cluster: u8,
+    pub heard_count: u32,
+    pub level: f32,
+    pub prompt: String,
+    pub hint: String,
+    pub can_add_voice: bool,
+    pub can_save: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Narrow ADR 0015 backend trait connecting `quack-agent` `wake.*` tools to `home-companion`.
+pub trait WakeToolBackend: Send + Sync {
+    fn list_models(&self, active_ids: &[String]) -> Vec<WakeModelSummary>;
+    fn enroll_start(
+        &self,
+        phrase: Option<String>,
+        language_hint: Option<String>,
+        append_to_id: Option<String>,
+    ) -> Result<WakeEnrollSnapshot, String>;
+    fn enroll_status(&self) -> WakeEnrollSnapshot;
+    fn enroll_cancel(&self) -> WakeEnrollSnapshot;
+    fn delete_model(&self, id: &str) -> Result<bool, String>;
+}
+
+fn default_wake_sensitivity() -> String {
+    "normal".to_string()
+}
+
+/// Normalize a wake sensitivity string (`"less" | "normal" | "more"`).
+pub fn normalize_wake_sensitivity(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "less" | "low" => Some("less"),
+        "normal" | "medium" | "default" => Some("normal"),
+        "more" | "high" => Some("more"),
+        _ => None,
+    }
+}
+
 /// Persisted device settings with monotonic revision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceSettings {
@@ -293,10 +361,15 @@ pub struct DeviceSettings {
     pub orientation_mode: OrientationMode,
     #[serde(default)]
     pub locale: LocaleConfig,
-    /// Optional wake word model ID or manifest path override (e.g. `"okay_nabu"`, `"hey_jarvis"`,
-    /// `"okay_quack"`). `None` uses the configured `[wake_word] model` / default.
+    /// Legacy single wake word model ID or manifest path override. Kept for backward compat.
     #[serde(default)]
     pub wake_word: Option<String>,
+    /// Up to 4 simultaneously active wake word IDs (ADR 0018). Empty falls back to `wake_word` / config.
+    #[serde(default)]
+    pub active_wake_words: Vec<String>,
+    /// Household wake sensitivity (`"less" | "normal" | "more"`).
+    #[serde(default = "default_wake_sensitivity")]
+    pub wake_sensitivity: String,
 }
 
 fn default_character_id() -> String {
@@ -326,6 +399,8 @@ impl Default for DeviceSettings {
             orientation_mode: OrientationMode::Auto,
             locale: LocaleConfig::default(),
             wake_word: None,
+            active_wake_words: Vec::new(),
+            wake_sensitivity: default_wake_sensitivity(),
         }
     }
 }
@@ -354,6 +429,10 @@ pub struct SettingsPatch {
     pub locale: Option<LocaleConfig>,
     /// Set wake word model ID/path; empty string `""` resets to default.
     pub wake_word: Option<String>,
+    /// Replace active concurrent wake words (up to 4 IDs).
+    pub active_wake_words: Option<Vec<String>>,
+    /// Set wake sensitivity (`"less" | "normal" | "more"`).
+    pub wake_sensitivity: Option<String>,
 }
 
 /// Declarative layout proposal validated by `layout.preview` and committed by `layout.apply`.
@@ -625,6 +704,32 @@ impl SettingsStore {
             if let Some(v) = patch.wake_word {
                 let trimmed = v.trim();
                 cur.wake_word = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                if let Some(id) = cur.wake_word.clone() {
+                    cur.active_wake_words = vec![id];
+                } else {
+                    cur.active_wake_words.clear();
+                }
+            }
+            if let Some(ids) = patch.active_wake_words {
+                let mut deduped = Vec::new();
+                for raw in ids {
+                    let clean = raw.trim().to_ascii_lowercase();
+                    if !clean.is_empty() && !deduped.contains(&clean) {
+                        deduped.push(clean);
+                    }
+                }
+                if deduped.len() > MAX_ACTIVE_WAKE_WORDS {
+                    return Err(format!(
+                        "up to {MAX_ACTIVE_WAKE_WORDS} wake words can be active at once"
+                    ));
+                }
+                cur.wake_word = deduped.first().cloned();
+                cur.active_wake_words = deduped;
+            }
+            if let Some(sens) = patch.wake_sensitivity {
+                let norm = normalize_wake_sensitivity(&sens)
+                    .ok_or_else(|| format!("invalid wake_sensitivity '{sens}' (expected less, normal, or more)"))?;
+                cur.wake_sensitivity = norm.to_string();
             }
             cur.revision += 1;
             Ok(())

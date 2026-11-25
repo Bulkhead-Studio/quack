@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! Raw bindings to src/mww_shim.cc (built by build.rs). Only `detector.rs` uses them.
+//! Raw bindings to src/mww_shim.cc (built by build.rs).
 
 use std::ffi::CStr;
 
 #[repr(C)]
 pub struct MwwHandle {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct MwwFrontend {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct MwwModel {
     _private: [u8; 0],
 }
 
@@ -33,13 +43,32 @@ unsafe extern "C" {
         prob: *mut u8,
     ) -> i32;
     pub fn mww_reset(h: *mut MwwHandle) -> i32;
-    pub fn mww_arena_used(h: *const MwwHandle) -> usize;
-    pub fn mww_stride(h: *const MwwHandle) -> i32;
+    pub fn mww_arena_used(h: *mut MwwHandle) -> usize;
+    pub fn mww_stride(h: *mut MwwHandle) -> i32;
     pub fn mww_free(h: *mut MwwHandle);
+
+    pub fn mww_frontend_new(step_ms: i32) -> *mut MwwFrontend;
+    pub fn mww_frontend_process(
+        f: *mut MwwFrontend,
+        samples: *const i16,
+        n: usize,
+        consumed: *mut usize,
+        out_features: *mut i8,
+    ) -> i32;
+    pub fn mww_frontend_reset(f: *mut MwwFrontend);
+    pub fn mww_frontend_free(f: *mut MwwFrontend);
+
+    pub fn mww_model_new(model: *const u8, len: usize, arena_bytes: usize) -> *mut MwwModel;
+    pub fn mww_model_push_slice(m: *mut MwwModel, features: *const i8, prob: *mut u8) -> i32;
+    pub fn mww_model_reset(m: *mut MwwModel) -> i32;
+    pub fn mww_model_arena_used(m: *mut MwwModel) -> usize;
+    pub fn mww_model_stride(m: *mut MwwModel) -> i32;
+    pub fn mww_model_free(m: *mut MwwModel);
+
     fn mww_scale_feature(value: u16) -> i8;
 }
 
-/// TFLM's log text captured on this thread since the last `mww_new`.
+/// TFLM's log text captured on this thread since the last constructor.
 pub fn last_message() -> String {
     // SAFETY: the shim returns a pointer to a NUL-terminated thread-local buffer.
     unsafe { CStr::from_ptr(mww_last_message()) }

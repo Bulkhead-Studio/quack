@@ -1,21 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! microWakeWord v2 models on TensorFlow Lite Micro: a streaming detector with ESPHome's rules.
+//! Pluggable, multi-engine, multi-language wake-word detection for Project Quack.
 //!
-//! TFLM, the microfrontend and kissfft are compiled into the crate by `build.rs` (run
-//! `tools/fetch-tflm.sh` first). Feed 16 kHz mono samples to a [`Detector`]; it returns a
-//! [`Detection`] when the sliding-window rule fires. See README.md for the semantics.
+//! Combines streaming `microWakeWord v2` (TensorFlow Lite Micro with a shared `MwwFrontend`)
+//! and lean, zero-allocation `Rustpotter` (`.rpw` v3/v2 CBOR MFCC+DTW with multi-speaker clusters
+//! and on-device guided enrollment) behind ADR 0015 traits (`WakeEngine`, `WakeDetectorGroup`,
+//! `WakeManager`), supporting up to [`MAX_ACTIVE_WAKE_WORDS`] (4) simultaneous wake words.
 
 mod cpu;
 mod detector;
+pub mod engine;
+pub mod enroll;
 mod ffi;
 mod manifest;
+pub mod rustpotter_ref;
 pub mod wav;
 mod window;
 
 pub use detector::{Detection, Detector, DetectorConfig, Stats};
+pub use engine::{
+    MAX_ACTIVE_WAKE_WORDS, MicroWakeWordEngine, MicroWakeWordGroup, RustpotterEngine,
+    RustpotterGroup, WakeDetection, WakeDetectorGroup, WakeEngine, WakeEngineKind, WakeManager,
+    WakeModelMeta, WakeSensitivityLevel, WakeSlotSpec, inspect_mww_manifest,
+};
+pub use enroll::{
+    ENROLL_TAKES_REQUIRED, EnrollRejectReason, MAX_VOICE_CLUSTERS, QuackWakeSidecar, ValidatedTake,
+    WakeEnrollPreset, build_calibrated_cluster, delete_user_wakeword, estimate_ambient_floor_dbfs,
+    inspect_rustpotter_entry, localized_quack_presets, preset_for_language, sanitize_wake_id,
+    save_enrolled_wakeword, synthetic_kitchen_negative_pcm, trim_and_validate_take,
+};
 pub use manifest::{Manifest, Micro, Model};
+pub use rustpotter_ref::{
+    RPW_DEFAULT_MFCC_SIZE, RustpotterSpotterConfig, ScoreMode, VadMode, WakewordRef,
+};
 
 /// The only sample rate the front end takes.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -67,8 +85,11 @@ mod tests {
     }
 
     #[test]
-    fn detector_is_send() {
+    fn detector_and_manager_are_send() {
         fn send<T: Send>() {}
         send::<Detector>();
+        send::<WakeManager>();
+        send::<MicroWakeWordGroup>();
+        send::<RustpotterGroup>();
     }
 }
