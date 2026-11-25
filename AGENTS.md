@@ -69,6 +69,18 @@ cargo run -p home-companion -- --renderer headless --state home --exit-after 3 -
 Device build (arm64, from an amd64 Debian with the arm64 multiarch libraries): `cargo build --release --target aarch64-unknown-linux-gnu -p home-companion
 --no-default-features --features fbdev,gpu`. `git checkout Cargo.lock` afterwards if a local patch changed it.
 
+## Visual-First Validation & Release Gate (Key to Success)
+
+Because this appliance is a touch-first visual companion, compiling and passing unit tests is never enough—every UI, gesture, app, media, or voice change MUST be visually exercised and verified **silently (`0 dB` default)** across two layers before hardware deployment (see [.agents/skills/quack-visual-qa/SKILL.md](.agents/skills/quack-visual-qa/SKILL.md)):
+
+1. **Zero Speaker Noise (`0 dB` Default):** Automated and interactive QA must never emit physical speaker sound unless `--allow-speaker-audio` is explicitly requested by a human (with an extra `20:00–09:00` quiet-hours interlock). Always acquire `qa.lease` (`MixBus` digital zero + hardware amplifier shadow mute at `0`) and verify speech/sound output via **`AudioTap`** (`.wav` + `rms_dbfs`).
+2. **Layer 1 — Headless Docker Simulator Gate Blocks Hardware Flashing (`./tools/quack-sim.sh e2e`):**
+   - Never flash a physical unit until all apps (`Clock/Stage`, `Control Tray`, `Apps Grid`, `Home`, `Sounds`, `Characters`, `AirPlay/Music`, `YouTube`, `Cameras`, `Timers`, `Settings`, `Voice`, and `Portrait 800×1280`) pass end-to-end with demo fixtures via real frame-paced touches/swipes (`qa.ui_tree` + `qa.act`).
+   - Visually inspect both `workflow-contact-sheet.png` (layout, text wrapping, bounds, proportions) and `motion-proof.mp4` (flicker, switch blink, tile-order stability, transition animations).
+3. **Layer 2 — Live Hardware `evdev` + Telemetry Gate (`./tools/quack-e2e.py --unit01`):**
+   - After Layer 1 passes, `./tools/deploy-unit01.sh --qa` and `./tools/quack-e2e.py --unit01` run the same app journeys on hardware via `120 Hz` kernel `evdev` touch (`0 dB`), asserting `<16.6 ms` frame CPU, action timings, pre/post-tour `VmRSS` / FD / thread leak checks, zero zombie helpers, and clean `journalctl` logs.
+4. **Lead Thinker + Fast Worker Subagents & Living Skill:** When running on a high-reasoning model, do architecture, root-cause analysis, and final visual review yourself while delegating mechanical coding, builds, and test runs to faster/cheaper subagent workers. Whenever a new bug is found, add its workflow check to `tools/quack-e2e.py` and update [.agents/skills/quack-visual-qa/SKILL.md](.agents/skills/quack-visual-qa/SKILL.md).
+
 ## Rules
 
 - Code, comments, commit messages and docs in **English**; every new source file starts with
