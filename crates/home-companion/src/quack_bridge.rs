@@ -1467,8 +1467,7 @@ impl QuackApplianceController {
             .wake_cfg
             .max_active
             .clamp(1, wakeword::MAX_ACTIVE_WAKE_WORDS);
-        let wake_word_label =
-            wrap_rtl_isolate(&crate::wake_models::format_active_wake_summary(&active_wakes));
+        let wake_word_label = crate::wake_models::format_active_wake_summary(&active_wakes);
         let wake_word_switchable = true;
         let wake_word_subtitle = format!("{} of {max_wake} active", active_wakes.len());
 

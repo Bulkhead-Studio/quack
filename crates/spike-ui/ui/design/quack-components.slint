@@ -5657,9 +5657,10 @@ export component QuackWakeWordsPage inherits Rectangle {
     callback apps-clicked();
 
     property <int> cols: root.width >= 900px ? 2 : 1;
+    property <length> pad-x: root.width >= 900px ? 82px : 32px;
 
-    width: 1280px;
-    height: 800px;
+    width: 100%;
+    height: 100%;
     background: #000000;
 
     QuackCornerButton {
@@ -5758,9 +5759,9 @@ export component QuackWakeWordsPage inherits Rectangle {
 
     // Scrollable fluid 2-column (landscape) / 1-column (portrait) wake-word card grid.
     wake-flick := Flickable {
-        x: 82px;
+        x: root.pad-x;
         y: root.toast != "" ? 124px : 100px;
-        width: parent.width - 164px;
+        width: parent.width - root.pad-x * 2;
         height: (parent.height - 286px) - self.y;
         property <length> card-w: (self.width - (root.cols - 1) * 20px) / root.cols;
         content-height: max(self.height, ceil(root.items.length / root.cols) * 136px - 16px);
@@ -5779,9 +5780,9 @@ export component QuackWakeWordsPage inherits Rectangle {
 
     // Bottom Sensitivity bar (strict 2-size typography: 14px eyebrow + 20px Less / Normal / More).
     Rectangle {
-        x: 82px;
+        x: root.pad-x;
         y: parent.height - 274px;
-        width: parent.width - 164px;
+        width: parent.width - root.pad-x * 2;
         height: 92px;
         border-radius: 24px;
         background: Theme.surface;
@@ -5849,8 +5850,8 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
     callback save-clicked();
     callback cancel-clicked();
 
-    width: 1280px;
-    height: 800px;
+    width: 100%;
+    height: 100%;
     background: #000000e6;
 
     // Swallow taps behind the enrollment modal.
