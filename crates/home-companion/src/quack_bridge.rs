@@ -57,8 +57,8 @@ use crate::ui::character_switch::{
 };
 use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{
-    CardView, CharacterTileView, HomeSceneView, HomeTileView, JobCardView, MusicView,
-    QuackSettingsView, Screen, SoundPackTileView, TimerLineView, WakeEnrollView,
+    CardView, CharacterTileView, HomeControlSheetView, HomeSceneView, HomeTileView, JobCardView,
+    MusicView, QuackSettingsView, Screen, SoundPackTileView, TimerLineView, WakeEnrollView,
     WakePresetItemView, WakeWordItemView, WakeWordsPageView,
 };
 use crate::volume::VolumeRequest;
@@ -114,6 +114,7 @@ pub struct QuackApplianceController {
     dial: Arc<Mutex<Option<crate::dial::DialServer>>>,
     spotify: Mutex<Option<crate::music::SpotifyConnectSupervisor>>,
     camera_touch: Mutex<HashMap<String, bool>>,
+    active_home_sheet: Mutex<Option<String>>,
     roster: Arc<Mutex<Option<PresenceRoster>>>,
     presence_config: PresenceConfig,
     focus_config: FocusCfg,
@@ -296,6 +297,7 @@ impl QuackApplianceController {
             dial: Arc::new(Mutex::new(None)),
             spotify: Mutex::new(None),
             camera_touch: Mutex::new(HashMap::new()),
+            active_home_sheet: Mutex::new(None),
             camera: if production && cfg.quack.enabled {
                 CameraPrivacyMonitor::start()
                     .map_err(|err| log::warn!("camera monitor: {err}"))
@@ -1828,12 +1830,14 @@ impl QuackApplianceController {
     fn project_home(&self, screen: &impl Screen) {
         let ctx = &self.runtime.ctx;
         let ha_configured = self.runtime.home_configured();
+        let active_sheet_id = self.active_home_sheet.lock().unwrap().clone();
         if ha_configured {
             let allow = ctx.safety.lock().unwrap().allowed_ha_entities.clone();
             let entities = ctx.cached_home_entities();
             let mut tiles = Vec::new();
             let mut scenes = Vec::new();
             let mut rooms = std::collections::BTreeSet::new();
+            let mut active_sheet_view: Option<HomeControlSheetView> = None;
             let selected_room = screen.home_room();
             let recent = (selected_room == "__recent__").then(|| ctx.recently_controlled_home_entities());
             let guest_available = self.presence_config.guest_entity.as_ref().is_some_and(|guest| {
@@ -1844,6 +1848,11 @@ impl QuackApplianceController {
             for ent in entities {
                 if !allow.is_empty() && !allow.contains(&ent.entity_id) {
                     continue;
+                }
+                if active_sheet_id.as_deref() == Some(ent.entity_id.as_str())
+                    && matches!(ent.domain.as_str(), "climate" | "light" | "fan" | "cover")
+                {
+                    active_sheet_view = Some(build_home_control_sheet(&ent));
                 }
                 if ent.domain == "scene" {
                     let mdi = ent.attributes.get("icon").and_then(Value::as_str);
@@ -1881,17 +1890,38 @@ impl QuackApplianceController {
                     if !show {
                         continue;
                     }
-                    let level = ent
-                        .attributes
-                        .get("brightness_pct")
-                        .and_then(Value::as_u64)
-                        .or_else(|| {
-                            ent.attributes
-                                .get("brightness")
-                                .and_then(Value::as_u64)
-                                .map(|brightness| (brightness.min(255) * 100 + 127) / 255)
-                        });
-                    let detail = if let Some(pct) = level {
+                    let level = match ent.domain.as_str() {
+                        "light" => ent
+                            .attributes
+                            .get("brightness_pct")
+                            .and_then(Value::as_u64)
+                            .or_else(|| {
+                                ent.attributes
+                                    .get("brightness")
+                                    .and_then(Value::as_u64)
+                                    .map(|brightness| (brightness.min(255) * 100 + 127) / 255)
+                            }),
+                        "fan" => ent.attributes.get("percentage").and_then(Value::as_u64),
+                        "cover" => ent.attributes.get("current_position").and_then(Value::as_u64),
+                        _ => None,
+                    };
+                    let detail = if ent.domain == "fan" {
+                        if let Some(pct) = level {
+                            format!("{pct}%")
+                        } else if matches!(state_lower.as_str(), "on" | "off") {
+                            String::new()
+                        } else {
+                            ent.state.clone()
+                        }
+                    } else if ent.domain == "cover" {
+                        if let Some(pos) = level {
+                            format!("{pos}%")
+                        } else if matches!(state_lower.as_str(), "on" | "off") {
+                            String::new()
+                        } else {
+                            ent.state.clone()
+                        }
+                    } else if let Some(pct) = level {
                         format!("{pct}%")
                     } else if ent.domain == "climate" {
                         let temp = ent
@@ -1918,6 +1948,10 @@ impl QuackApplianceController {
                     } else {
                         ent.state.clone()
                     };
+                    let has_controls = matches!(
+                        ent.domain.as_str(),
+                        "climate" | "light" | "fan" | "cover"
+                    );
                     tiles.push(HomeTileView {
                         id: ent.entity_id,
                         name: ent.friendly_name,
@@ -1927,6 +1961,7 @@ impl QuackApplianceController {
                         kind: ent.domain,
                         on: is_on,
                         detail,
+                        has_controls,
                     });
                 }
             }
@@ -1949,9 +1984,11 @@ impl QuackApplianceController {
             screen.set_home_rooms(&rooms.into_iter().collect::<Vec<_>>());
             screen.set_home_tiles(&tiles);
             screen.set_home_scenes(&scenes);
+            screen.set_home_control_sheet(&active_sheet_view.unwrap_or_default());
         } else {
             screen.set_home_tiles(&[]);
             screen.set_home_scenes(&[]);
+            screen.set_home_control_sheet(&HomeControlSheetView::default());
         }
 
         let roster = self.roster.lock().unwrap().clone();
@@ -2243,6 +2280,28 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
+            screen.on_home_sheet_opened(move |entity_id| {
+                *c.active_home_sheet.lock().unwrap() = Some(entity_id);
+                c.mark_ui_dirty();
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_home_sheet_closed(move || {
+                *c.active_home_sheet.lock().unwrap() = None;
+                c.mark_ui_dirty();
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_home_device_command(move |entity_id, action, arg| {
+                if let Some(payload) = build_home_device_command_payload(&entity_id, &action, &arg) {
+                    c.invoke_touch("home.set", payload);
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
             screen.on_home_scene_clicked(move |scene_id| {
                 c.invoke_touch("home.scene", json!({ "scene_id": scene_id }));
             });
@@ -2300,14 +2359,35 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_home_level_changed(move |entity_id, level| {
+                let pct = level.clamp(0, 100);
                 if entity_id.starts_with("light.") {
                     c.invoke_touch(
                         "home.set",
                         json!({
                             "entity_id": entity_id, "action": "on",
-                            "brightness_pct": level.clamp(0, 100)
+                            "brightness_pct": pct
                         }),
                     );
+                } else if entity_id.starts_with("cover.") {
+                    c.invoke_touch(
+                        "home.set",
+                        json!({
+                            "entity_id": entity_id, "action": "set_position",
+                            "position": pct
+                        }),
+                    );
+                } else if entity_id.starts_with("fan.") {
+                    if pct == 0 {
+                        c.invoke_touch("home.set", json!({ "entity_id": entity_id, "action": "off" }));
+                    } else {
+                        c.invoke_touch(
+                            "home.set",
+                            json!({
+                                "entity_id": entity_id, "action": "set_percentage",
+                                "percentage": pct
+                            }),
+                        );
+                    }
                 }
             });
         }
@@ -3112,6 +3192,12 @@ impl QuackUiDriver {
 
     fn project_home_if_changed(&mut self, screen: &impl Screen) {
         if screen.get_page() != "home-app" {
+            let mut active = self.controller.active_home_sheet.lock().unwrap();
+            if active.is_some() {
+                *active = None;
+                drop(active);
+                screen.set_home_control_sheet(&HomeControlSheetView::default());
+            }
             self.home_projection = None;
             return;
         }
@@ -3122,6 +3208,7 @@ impl QuackUiDriver {
             configured: ctx.home_configured(),
             filter: screen.home_room(),
             roster: self.controller.roster.lock().unwrap().clone(),
+            active_sheet: self.controller.active_home_sheet.lock().unwrap().clone(),
         };
         if self.home_projection.as_ref() != Some(&projection) {
             self.controller.project_home(screen);
@@ -3360,6 +3447,296 @@ struct HomeProjection {
     configured: bool,
     filter: String,
     roster: Option<PresenceRoster>,
+    active_sheet: Option<String>,
+}
+
+fn build_home_device_command_payload(entity_id: &str, action: &str, arg: &str) -> Option<Value> {
+    match action {
+        "set_hvac_mode" => Some(json!({
+            "entity_id": entity_id,
+            "action": "set_hvac_mode",
+            "hvac_mode": arg,
+        })),
+        "set_temperature" => {
+            let t = arg.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+            Some(json!({
+                "entity_id": entity_id,
+                "action": "set_temperature",
+                "temperature": t,
+            }))
+        }
+        "set_fan_mode" => Some(json!({
+            "entity_id": entity_id,
+            "action": "set_fan_mode",
+            "fan_mode": arg,
+        })),
+        "set_swing_mode" => Some(json!({
+            "entity_id": entity_id,
+            "action": "set_swing_mode",
+            "swing_mode": arg,
+        })),
+        "on_brightness" => {
+            let pct = arg.trim().parse::<u64>().ok()?;
+            if pct == 0 {
+                Some(json!({ "entity_id": entity_id, "action": "off" }))
+            } else {
+                Some(json!({
+                    "entity_id": entity_id,
+                    "action": "on",
+                    "brightness_pct": pct.min(100),
+                }))
+            }
+        }
+        "on_kelvin" => {
+            let k = arg.trim().parse::<u64>().ok()?;
+            Some(json!({
+                "entity_id": entity_id,
+                "action": "on",
+                "color_temp_kelvin": k,
+            }))
+        }
+        "on_rgb" => {
+            let mut parts = arg.split(',').map(|s| s.trim().parse::<u8>().ok());
+            let r = parts.next()??;
+            let g = parts.next()??;
+            let b = parts.next()??;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(json!({
+                "entity_id": entity_id,
+                "action": "on",
+                "rgb_color": [r, g, b],
+            }))
+        }
+        "set_percentage" => {
+            let pct = arg.trim().parse::<u64>().ok()?;
+            if pct == 0 {
+                Some(json!({ "entity_id": entity_id, "action": "off" }))
+            } else {
+                Some(json!({
+                    "entity_id": entity_id,
+                    "action": "set_percentage",
+                    "percentage": pct.min(100),
+                }))
+            }
+        }
+        "set_position" => {
+            let pos = arg.trim().parse::<u64>().ok()?;
+            Some(json!({
+                "entity_id": entity_id,
+                "action": "set_position",
+                "position": pos.min(100),
+            }))
+        }
+        "open" | "stop" | "close" | "on" | "off" | "toggle" => Some(json!({
+            "entity_id": entity_id,
+            "action": action,
+        })),
+        _ => None,
+    }
+}
+
+fn string_array_attr(attrs: &Value, key: &str) -> Vec<String> {
+    attrs
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn format_hvac_action_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => String::new(),
+        "cooling" => "Cooling".into(),
+        "heating" => "Heating".into(),
+        "idle" => "Idle".into(),
+        "off" => "Off".into(),
+        "drying" => "Drying".into(),
+        "fan" => "Fan".into(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn build_home_control_sheet(ent: &quack_agent::state::HomeEntity) -> HomeControlSheetView {
+    let attrs = &ent.attributes;
+    let room = attrs
+        .get("area_name")
+        .and_then(Value::as_str)
+        .or_else(|| attrs.get("room").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+    let state_lower = ent.state.to_ascii_lowercase();
+    let is_on = matches!(
+        state_lower.as_str(),
+        "on" | "open" | "playing" | "heat" | "cool" | "heat_cool" | "auto" | "dry" | "fan_only" | "locked"
+    );
+    let available = !matches!(state_lower.as_str(), "unavailable" | "unknown");
+
+    let current_temp = attrs
+        .get("current_temperature")
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite())
+        .map(|t| {
+            let tenths = (t * 10.0).round() as i64;
+            if tenths % 10 == 0 {
+                format!("{}°", tenths / 10)
+            } else {
+                format!("{:.1}°", tenths as f64 / 10.0)
+            }
+        })
+        .unwrap_or_default();
+
+    let target_temp = attrs
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .or_else(|| attrs.get("current_temperature").and_then(Value::as_f64))
+        .filter(|t| t.is_finite())
+        .unwrap_or(22.0) as f32;
+    let min_temp = attrs
+        .get("min_temp")
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite())
+        .unwrap_or(16.0) as f32;
+    let max_temp = attrs
+        .get("max_temp")
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite())
+        .unwrap_or(30.0) as f32;
+    let temp_step = attrs
+        .get("target_temp_step")
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .unwrap_or(0.5) as f32;
+
+    let hvac_action = attrs
+        .get("hvac_action")
+        .and_then(Value::as_str)
+        .map(format_hvac_action_label)
+        .unwrap_or_default();
+    let fan_mode = attrs
+        .get("fan_mode")
+        .and_then(Value::as_str)
+        .or_else(|| attrs.get("preset_mode").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+    let swing_mode = attrs
+        .get("swing_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    let level = match ent.domain.as_str() {
+        "light" => attrs
+            .get("brightness_pct")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                attrs
+                    .get("brightness")
+                    .and_then(Value::as_u64)
+                    .map(|b| (b.min(255) * 100 + 127) / 255)
+            })
+            .unwrap_or(if is_on { 100 } else { 0 })
+            .min(100) as i32,
+        "fan" => attrs
+            .get("percentage")
+            .and_then(Value::as_u64)
+            .unwrap_or(if is_on { 50 } else { 0 })
+            .min(100) as i32,
+        "cover" => attrs
+            .get("current_position")
+            .and_then(Value::as_u64)
+            .unwrap_or(if is_on { 100 } else { 0 })
+            .min(100) as i32,
+        _ => 0,
+    };
+
+    let color_modes = string_array_attr(attrs, "supported_color_modes");
+    let supports_color_temp = color_modes.iter().any(|m| m == "color_temp")
+        || attrs.get("color_temp_kelvin").is_some()
+        || attrs.get("min_color_temp_kelvin").is_some();
+    let color_temp_kelvin = attrs
+        .get("color_temp_kelvin")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as i32;
+    let min_kelvin = attrs
+        .get("min_color_temp_kelvin")
+        .and_then(Value::as_i64)
+        .unwrap_or(2000) as i32;
+    let max_kelvin = attrs
+        .get("max_color_temp_kelvin")
+        .and_then(Value::as_i64)
+        .unwrap_or(6500) as i32;
+    let supports_rgb = color_modes
+        .iter()
+        .any(|m| matches!(m.as_str(), "rgb" | "rgbw" | "rgbww" | "hs" | "xy"))
+        || attrs.get("rgb_color").is_some();
+    let supports_position = ent.domain == "cover"
+        && (attrs.get("current_position").is_some()
+            || attrs
+                .get("supported_features")
+                .and_then(Value::as_u64)
+                .is_some_and(|f| (f & 4) != 0));
+    let percentage_step = attrs
+        .get("percentage_step")
+        .and_then(Value::as_f64)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| s.round() as i32)
+        .unwrap_or(25);
+
+    let hvac_modes = string_array_attr(attrs, "hvac_modes");
+    let fan_modes = if ent.domain == "fan" {
+        let presets = string_array_attr(attrs, "preset_modes");
+        if presets.is_empty() {
+            string_array_attr(attrs, "fan_modes")
+        } else {
+            presets
+        }
+    } else {
+        string_array_attr(attrs, "fan_modes")
+    };
+    let swing_modes = string_array_attr(attrs, "swing_modes");
+
+    HomeControlSheetView {
+        open: true,
+        id: ent.entity_id.clone(),
+        name: ent.friendly_name.clone(),
+        room,
+        kind: ent.domain.clone(),
+        on: is_on,
+        available,
+        hvac_mode: if ent.domain == "climate" { state_lower } else { String::new() },
+        hvac_action,
+        current_temp,
+        target_temp,
+        min_temp,
+        max_temp,
+        temp_step,
+        fan_mode,
+        swing_mode,
+        level,
+        supports_color_temp,
+        color_temp_kelvin,
+        min_kelvin,
+        max_kelvin,
+        supports_rgb,
+        supports_position,
+        percentage_step,
+        hvac_modes,
+        fan_modes,
+        swing_modes,
+    }
 }
 
 struct LibraryAssets {

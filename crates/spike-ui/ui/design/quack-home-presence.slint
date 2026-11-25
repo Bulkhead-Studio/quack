@@ -131,12 +131,40 @@ export struct MintDevice {
     id: string,        // entity id
     name: string,
     room: string,
-    kind: string,      // "light" | "switch" | "plug" | "climate" | "cover" | "lock" | "sensor"
+    kind: string,      // "light" | "switch" | "plug" | "climate" | "cover" | "fan" | "lock" | "sensor"
     on: bool,          // lights/switches: on; climate: heating/cooling; lock: locked
     level: int,        // 0..100 brightness/position; -1 when not dimmable
     detail: string,    // "21.5°", "Locked", ...; "" shows On/Off
     available: bool,
     pending: bool,     // waiting for Home Assistant to confirm
+    has-controls: bool,
+}
+
+export struct MintControlSheet {
+    open: bool,
+    id: string,
+    name: string,
+    room: string,
+    kind: string,
+    on: bool,
+    available: bool,
+    hvac-mode: string,
+    hvac-action: string,
+    current-temp: string,
+    target-temp: float,
+    min-temp: float,
+    max-temp: float,
+    temp-step: float,
+    fan-mode: string,
+    swing-mode: string,
+    level: int,
+    supports-color-temp: bool,
+    color-temp-kelvin: int,
+    min-kelvin: int,
+    max-kelvin: int,
+    supports-rgb: bool,
+    supports-position: bool,
+    percentage-step: int,
 }
 
 export struct MintPresence {
@@ -244,13 +272,15 @@ component MintDeviceTile inherits Rectangle {
     in property <bool> still: false;
     in property <bool> locks-controllable: false;
     callback toggled(string);
+    callback controls-opened(string);
     callback level-changed(string, int);
     callback lock-requested(string);
 
     property <bool> is-lock: root.tile.kind == "lock";
     property <bool> dimmable: root.tile.level >= 0 && root.controllable;
     property <bool> controllable: root.tile.kind == "light" || root.tile.kind == "switch"
-        || root.tile.kind == "plug" || root.tile.kind == "climate" || root.tile.kind == "fan";
+        || root.tile.kind == "plug" || root.tile.kind == "climate" || root.tile.kind == "fan"
+        || root.tile.kind == "cover" || root.tile.kind == "blinds";
     property <bool> tappable: root.tile.available && !root.tile.pending
         && (root.controllable || (root.is-lock && root.locks-controllable));
     property <int> drag-level: root.tile.level;
@@ -284,7 +314,7 @@ component MintDeviceTile inherits Rectangle {
     width: 264px;
     height: 196px;
     border-radius: 24px;
-    transform-scale: touch.pressed && root.tappable ? 0.97 : 1.0;
+    transform-scale: (touch.pressed || badge-touch.pressed) && root.tappable ? 0.97 : 1.0;
     background: root.lit ? #18140d : #0a0d16;
     border-width: root.lit ? 1.5px : 1px;
     border-color: root.tile.pending ? Theme.accent.with-alpha(0.4)
@@ -294,6 +324,27 @@ component MintDeviceTile inherits Rectangle {
     animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
 
     touch := TouchArea {
+        enabled: root.tappable;
+        clicked => {
+            Feedback.tap();
+            if root.is-lock {
+                root.lock-requested(root.tile.id);
+            } else if root.tile.has-controls {
+                root.controls-opened(root.tile.id);
+            } else {
+                root.optimistic-on = !root.effective-on;
+                root.optimistic-active = true;
+                root.toggled(root.tile.id);
+            }
+        }
+    }
+
+    // Split hit target over icon badge: always does instant 1-tap power toggle (or lock confirm).
+    badge-touch := TouchArea {
+        x: 8px;
+        y: 8px;
+        width: 76px;
+        height: 76px;
         enabled: root.tappable;
         clicked => {
             Feedback.tap();
@@ -379,11 +430,19 @@ component MintDeviceTile inherits Rectangle {
     Text {
         x: 20px;
         y: root.dimmable ? 136px : 148px;
-        width: parent.width - 40px;
+        width: parent.width - (root.tile.has-controls ? 54px : 40px);
         text: root.tile.room;
         font-size: 16px;
         color: Theme.text-3;
         overflow: elide;
+    }
+
+    if root.tile.has-controls: Text {
+        x: parent.width - 26px;
+        y: root.dimmable ? 134px : 146px;
+        text: "›";
+        font-size: 18px;
+        color: Theme.text-3;
     }
 
     // Dimmer: drag along the bottom track; one service call on release.
@@ -638,6 +697,1000 @@ component MintStateCard inherits Rectangle {
     }
 }
 
+component MintSheetPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> tint: Theme.accent;
+    in property <bool> still: false;
+    callback clicked();
+
+    height: 44px;
+    border-radius: 14px;
+    transform-scale: touch.pressed ? 0.97 : 1.0;
+    background: touch.pressed ? Theme.surface-2 : root.active ? root.tint.with-alpha(0.18) : #121622;
+    border-width: root.active ? 1.5px : 1px;
+    border-color: root.active ? root.tint : Theme.line;
+    animate background, border-color { duration: root.still ? 0ms : 150ms; easing: ease-out; }
+    animate transform-scale { duration: root.still ? 0ms : 100ms; easing: ease-out; }
+
+    Text {
+        x: 6px;
+        width: parent.width - 12px;
+        height: parent.height;
+        text: root.label;
+        font-size: 16px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? root.tint : Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+component MintDeviceSheet inherits Rectangle {
+    in property <MintControlSheet> sheet;
+    in property <[string]> hvac-modes: [];
+    in property <[string]> fan-modes: [];
+    in property <[string]> swing-modes: [];
+    in property <bool> still: false;
+    callback closed();
+    callback command(string, string, string);
+
+    property <bool> portrait: root.width < root.height;
+    property <bool> is-climate: root.sheet.kind == "climate";
+    property <bool> is-light: root.sheet.kind == "light";
+    property <bool> is-fan: root.sheet.kind == "fan";
+    property <bool> is-cover: root.sheet.kind == "cover" || root.sheet.kind == "blinds";
+
+    // Optimistic local state while HA confirms.
+    property <float> opt-temp: root.sheet.target-temp;
+    property <bool> temp-dirty: false;
+    property <string> opt-hvac: root.sheet.hvac-mode;
+    property <bool> hvac-dirty: false;
+    property <string> opt-fan: root.sheet.fan-mode;
+    property <bool> fan-dirty: false;
+    property <string> opt-swing: root.sheet.swing-mode;
+    property <bool> swing-dirty: false;
+    property <int> opt-level: root.sheet.level;
+    property <bool> level-dirty: false;
+
+    property <string> watched-id: root.sheet.id;
+    property <float> watched-temp: root.sheet.target-temp;
+    property <string> watched-hvac: root.sheet.hvac-mode;
+    property <string> watched-fan: root.sheet.fan-mode;
+    property <string> watched-swing: root.sheet.swing-mode;
+    property <int> watched-level: root.sheet.level;
+
+    changed watched-id => {
+        root.temp-dirty = false;
+        root.hvac-dirty = false;
+        root.fan-dirty = false;
+        root.swing-dirty = false;
+        root.level-dirty = false;
+    }
+    changed watched-temp => { root.temp-dirty = false; }
+    changed watched-hvac => { root.hvac-dirty = false; }
+    changed watched-fan => { root.fan-dirty = false; }
+    changed watched-swing => { root.swing-dirty = false; }
+    changed watched-level => { root.level-dirty = false; }
+
+    property <float> shown-temp: root.temp-dirty ? root.opt-temp : root.sheet.target-temp;
+    property <string> active-hvac: root.hvac-dirty ? root.opt-hvac : root.sheet.hvac-mode;
+    property <string> active-fan: root.fan-dirty ? root.opt-fan : root.sheet.fan-mode;
+    property <string> active-swing: root.swing-dirty ? root.opt-swing : root.sheet.swing-mode;
+    property <int> shown-level: root.level-dirty ? root.opt-level : clamp(root.sheet.level, 0, 100);
+
+    property <float> effective-step: root.sheet.temp-step > 0.0 ? root.sheet.temp-step : 0.5;
+    property <float> effective-min: root.sheet.max-temp > root.sheet.min-temp ? root.sheet.min-temp : 16.0;
+    property <float> effective-max: root.sheet.max-temp > root.sheet.min-temp ? root.sheet.max-temp : 30.0;
+    property <int> temp-halves: round(root.shown-temp * 2.0);
+    property <int> temp-whole: floor(root.temp-halves / 2);
+    property <bool> temp-half: mod(root.temp-halves, 2) == 1;
+    property <string> temp-text: root.temp-whole + (root.temp-half ? ".5°" : "°");
+
+    property <color> climate-tint: root.active-hvac == "cool" ? #64b5f6
+        : root.active-hvac == "heat" ? #e07a5f
+        : root.active-hvac == "dry" ? #80cbc4
+        : (root.active-hvac == "auto" || root.active-hvac == "heat_cool" || root.active-hvac == "fan_only") ? Theme.accent
+        : Theme.text-3;
+    property <color> sheet-tint: root.is-climate ? root.climate-tint : Theme.accent;
+    property <bool> sheet-lit: root.is-climate
+        ? (root.active-hvac != "" && root.active-hvac != "off")
+        : root.sheet.on;
+
+    property <string> status-pill-text: root.is-climate
+        ? (root.sheet.current-temp != "" && root.sheet.hvac-action != ""
+            ? root.sheet.current-temp + " · " + root.sheet.hvac-action
+            : root.sheet.current-temp != "" ? root.sheet.current-temp : root.sheet.hvac-action)
+        : root.is-cover
+            ? (root.sheet.supports-position ? root.shown-level + "%" : (root.sheet.on ? "Open" : "Closed"))
+            : (root.sheet-lit ? (root.shown-level > 0 ? root.shown-level + "%" : "On") : "Off");
+
+    property <[int]> kelvin-presets: [2200, 2700, 3200, 4000, 5500];
+    property <[color]> kelvin-colors: [#ffb15e, #ffc57e, #ffd8a8, #fff0dc, #dcebff];
+    property <[color]> rgb-colors: [#ffb450, #ff705c, #ec70a8, #a882ff, #60b0ff, #6ed6a8];
+    property <[string]> rgb-args: ["255,180,80", "255,112,92", "236,112,168", "168,130,255", "96,176,255", "110,214,168"];
+
+    pure function pretty-hvac(m: string) -> string {
+        if m == "off" { return "Off"; }
+        if m == "cool" { return "Cool"; }
+        if m == "heat" { return "Heat"; }
+        if m == "heat_cool" || m == "auto" { return "Auto"; }
+        if m == "dry" { return "Dry"; }
+        if m == "fan_only" { return "Fan"; }
+        return m;
+    }
+
+    pure function pretty-mode(m: string) -> string {
+        if m == "off" { return "Off"; }
+        if m == "on" { return "On"; }
+        if m == "auto" { return "Auto"; }
+        if m == "low" { return "Low"; }
+        if m == "medium" { return "Medium"; }
+        if m == "high" { return "High"; }
+        if m == "vertical" { return "Vertical"; }
+        if m == "horizontal" { return "Horizontal"; }
+        if m == "both" { return "Both"; }
+        if m == "quiet" { return "Quiet"; }
+        if m == "turbo" { return "Turbo"; }
+        if m == "normal" { return "Normal"; }
+        if m == "eco" { return "Eco"; }
+        if m == "sleep" { return "Sleep"; }
+        return m;
+    }
+
+    pure function clamp-kelvin(k: int, lo: int, hi: int) -> int {
+        if lo > 0 && hi >= lo {
+            return clamp(k, lo, hi);
+        }
+        return k;
+    }
+
+    background: Theme.scrim;
+
+    // Backdrop tap dismisses the control sheet.
+    TouchArea {
+        clicked => {
+            Feedback.back();
+            root.closed();
+        }
+    }
+
+    card := Rectangle {
+        width: root.portrait ? parent.width - 48px : 780px;
+        height: root.portrait ? 760px : 520px;
+        x: root.portrait ? 24px : (parent.width - self.width) / 2;
+        y: root.portrait ? parent.height - self.height - 24px : (parent.height - self.height) / 2;
+        border-radius: root.portrait ? 36px : 32px;
+        background: #0a0d16;
+        border-width: 1px;
+        border-color: root.sheet-lit ? root.sheet-tint.with-alpha(0.45) : Theme.line;
+
+        // Swallow taps on the modal surface so they don't dismiss via backdrop.
+        TouchArea {}
+
+        // Portrait drag-handle pill.
+        if root.portrait: Rectangle {
+            x: (parent.width - 48px) / 2;
+            y: 12px;
+            width: 48px;
+            height: 5px;
+            border-radius: 2.5px;
+            background: Theme.line;
+        }
+
+        // ---- Header ----
+        Rectangle {
+            x: 24px;
+            y: root.portrait ? 28px : 20px;
+            width: 52px;
+            height: 52px;
+            border-radius: 26px;
+            background: root.sheet-lit ? root.sheet-tint.with-alpha(0.16) : #15171f;
+            border-width: 1px;
+            border-color: root.sheet-lit ? root.sheet-tint.with-alpha(0.6) : Theme.line;
+
+            Icon {
+                x: 12px;
+                y: 12px;
+                width: 28px;
+                height: 28px;
+                source: root.is-climate ? QuackIcons.climate
+                    : root.is-light ? QuackIcons.bulb
+                    : root.is-fan ? Icons.weather-windy-32
+                    : QuackIcons.blinds;
+                color: root.sheet-lit ? root.sheet-tint : Theme.text-3;
+            }
+        }
+
+        Text {
+            x: 90px;
+            y: root.portrait ? 26px : 18px;
+            width: parent.width - 90px - 236px;
+            text: root.sheet.name;
+            font-size: 24px;
+            font-weight: 500;
+            color: Theme.text;
+            overflow: elide;
+        }
+        Text {
+            x: 90px;
+            y: root.portrait ? 56px : 48px;
+            width: parent.width - 90px - 236px;
+            text: root.sheet.room;
+            font-size: 16px;
+            color: Theme.text-3;
+            overflow: elide;
+        }
+
+        if root.status-pill-text != "": Rectangle {
+            x: close-btn.x - self.width - 12px;
+            y: root.portrait ? 34px : 26px;
+            width: clamp(status-txt.preferred-width + 28px, 68px, 196px);
+            height: 40px;
+            border-radius: 20px;
+            background: root.sheet-lit ? root.sheet-tint.with-alpha(0.14) : #121622;
+            border-width: 1px;
+            border-color: root.sheet-lit ? root.sheet-tint.with-alpha(0.42) : Theme.line;
+
+            status-txt := Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                text: root.status-pill-text;
+                font-family: "Inter Tnum";
+                font-size: 16px;
+                font-weight: 500;
+                color: root.sheet-lit ? root.sheet-tint : Theme.text-2;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        close-btn := Rectangle {
+            x: parent.width - 24px - 56px;
+            y: root.portrait ? 26px : 18px;
+            width: 56px;
+            height: 56px;
+            border-radius: 28px;
+            transform-scale: close-touch.pressed ? 0.95 : 1.0;
+            background: close-touch.pressed ? Theme.surface-2 : #121622;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            Icon {
+                x: 16px;
+                y: 16px;
+                width: 24px;
+                height: 24px;
+                source: Icons.close-36;
+                color: Theme.text-2;
+            }
+            close-touch := TouchArea {
+                clicked => {
+                    Feedback.back();
+                    root.closed();
+                }
+            }
+        }
+
+        // Hairline divider under header.
+        Rectangle {
+            x: 24px;
+            y: root.portrait ? 94px : 88px;
+            width: parent.width - 48px;
+            height: 1px;
+            background: Theme.line;
+        }
+
+        // ---- Body containers (2-col in Landscape, 1-col stack in Portrait) ----
+        hero := Rectangle {
+            x: 24px;
+            y: root.portrait ? 112px : 108px;
+            width: root.portrait ? parent.width - 48px : 310px;
+            height: root.portrait ? 260px : 388px;
+            border-radius: 24px;
+            background: #06080f;
+            border-width: 1px;
+            border-color: root.sheet-lit ? root.sheet-tint.with-alpha(0.35) : Theme.line;
+
+            // ---- CLIMATE HERO ----
+            if root.is-climate: Rectangle {
+                width: parent.width;
+                height: parent.height;
+
+                // Mode-tinted circular readout ring.
+                Rectangle {
+                    property <length> dial-sz: root.portrait ? 204px : 212px;
+                    x: (parent.width - self.dial-sz) / 2;
+                    y: root.portrait ? (parent.height - self.dial-sz) / 2 : 26px;
+                    width: self.dial-sz;
+                    height: self.dial-sz;
+                    border-radius: self.dial-sz / 2;
+                    background: root.sheet-lit ? root.sheet-tint.with-alpha(0.08) : #0c0f18;
+                    border-width: 3px;
+                    border-color: root.sheet-lit ? root.sheet-tint : Theme.line;
+
+                    Text {
+                        y: 36px;
+                        width: parent.width;
+                        text: root.active-hvac == "off" ? "SYSTEM" : "TARGET";
+                        font-size: 13px;
+                        font-weight: 600;
+                        letter-spacing: 1.4px;
+                        color: Theme.text-3;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        y: 66px;
+                        width: parent.width;
+                        height: 68px;
+                        text: root.active-hvac == "off" ? "Off" : root.temp-text;
+                        font-family: "Inter Tnum";
+                        font-size: 58px;
+                        font-weight: 500;
+                        color: root.sheet-lit ? Theme.text : Theme.text-3;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        y: 144px;
+                        width: parent.width;
+                        text: root.pretty-hvac(root.active-hvac);
+                        font-size: 18px;
+                        font-weight: 500;
+                        color: root.sheet-lit ? root.sheet-tint : Theme.text-3;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                // Minus stepper (68x68px).
+                Rectangle {
+                    x: root.portrait ? 116px : 52px;
+                    y: root.portrait ? (parent.height - 68px) / 2 : 284px;
+                    width: 68px;
+                    height: 68px;
+                    border-radius: 34px;
+                    transform-scale: minus-touch.pressed ? 0.94 : 1.0;
+                    background: minus-touch.pressed ? Theme.surface-2 : #121622;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    opacity: root.sheet.available && root.shown-temp > root.effective-min ? 1.0 : 0.45;
+
+                    Icon {
+                        x: 20px;
+                        y: 20px;
+                        width: 28px;
+                        height: 28px;
+                        source: Icons.minus-36;
+                        color: Theme.text;
+                    }
+                    minus-touch := TouchArea {
+                        enabled: root.sheet.available;
+                        clicked => {
+                            Feedback.tap();
+                            root.opt-temp = clamp(
+                                round((root.shown-temp - root.effective-step) * 2.0) / 2.0,
+                                root.effective-min,
+                                root.effective-max,
+                            );
+                            root.temp-dirty = true;
+                            root.command(root.sheet.id, "set_temperature", "" + root.opt-temp);
+                        }
+                    }
+                }
+
+                // Plus stepper (68x68px).
+                Rectangle {
+                    x: root.portrait ? parent.width - 116px - 68px : 190px;
+                    y: root.portrait ? (parent.height - 68px) / 2 : 284px;
+                    width: 68px;
+                    height: 68px;
+                    border-radius: 34px;
+                    transform-scale: plus-touch.pressed ? 0.94 : 1.0;
+                    background: plus-touch.pressed ? Theme.surface-2 : #121622;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    opacity: root.sheet.available && root.shown-temp < root.effective-max ? 1.0 : 0.45;
+
+                    Icon {
+                        x: 20px;
+                        y: 20px;
+                        width: 28px;
+                        height: 28px;
+                        source: Icons.plus-36;
+                        color: Theme.text;
+                    }
+                    plus-touch := TouchArea {
+                        enabled: root.sheet.available;
+                        clicked => {
+                            Feedback.tap();
+                            root.opt-temp = clamp(
+                                round((root.shown-temp + root.effective-step) * 2.0) / 2.0,
+                                root.effective-min,
+                                root.effective-max,
+                            );
+                            root.temp-dirty = true;
+                            root.command(root.sheet.id, "set_temperature", "" + root.opt-temp);
+                        }
+                    }
+                }
+            }
+
+            // ---- LIGHT HERO ----
+            if root.is-light: Rectangle {
+                width: parent.width;
+                height: parent.height;
+
+                Text {
+                    x: 24px;
+                    y: root.portrait ? 28px : 40px;
+                    width: parent.width - 48px;
+                    text: root.sheet-lit ? (root.shown-level + "%") : "Off";
+                    font-family: "Inter Tnum";
+                    font-size: 56px;
+                    font-weight: 500;
+                    color: root.sheet-lit ? Theme.text : Theme.text-3;
+                    horizontal-alignment: center;
+                }
+
+                // Brightness capsule slider.
+                Rectangle {
+                    x: 24px;
+                    y: root.portrait ? 106px : 138px;
+                    width: parent.width - 48px;
+                    height: 68px;
+                    border-radius: 34px;
+                    background: #141824;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        height: parent.height;
+                        width: parent.width * ((root.sheet-lit || light-slider.pressed) ? root.shown-level : 0) / 100;
+                        border-radius: 34px;
+                        background: Theme.accent;
+                        animate width { duration: light-slider.pressed || root.still ? 0ms : 140ms; easing: ease-out; }
+                    }
+                    light-slider := TouchArea {
+                        enabled: root.sheet.available;
+                        pointer-event(ev) => {
+                            if ev.kind == PointerEventKind.down {
+                                root.opt-level = clamp(round(self.mouse-x / self.width * 100), 0, 100);
+                                root.level-dirty = true;
+                            }
+                            if ev.kind == PointerEventKind.up {
+                                Feedback.tap();
+                                root.command(root.sheet.id, "on_brightness", "" + root.opt-level);
+                            }
+                        }
+                        moved => {
+                            if self.pressed {
+                                root.opt-level = clamp(round(self.mouse-x / self.width * 100), 0, 100);
+                                root.level-dirty = true;
+                            }
+                        }
+                    }
+                }
+
+                // Power toggle pill.
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: root.portrait ? 188px : 264px;
+                    width: root.portrait ? 220px : parent.width - 48px;
+                    height: 56px;
+                    border-radius: 28px;
+                    background: light-pwr.pressed ? Theme.surface-2 : root.sheet-lit ? Theme.accent-deep : #121622;
+                    border-width: root.sheet-lit ? 1.5px : 1px;
+                    border-color: root.sheet-lit ? Theme.accent : Theme.line;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.sheet-lit ? "Turn Off" : "Turn On";
+                        font-size: 19px;
+                        font-weight: 500;
+                        color: root.sheet-lit ? Theme.accent : Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    light-pwr := TouchArea {
+                        enabled: root.sheet.available;
+                        clicked => {
+                            Feedback.tap();
+                            root.command(root.sheet.id, root.sheet-lit ? "off" : "on", "");
+                        }
+                    }
+                }
+            }
+
+            // ---- FAN HERO ----
+            if root.is-fan: Rectangle {
+                width: parent.width;
+                height: parent.height;
+
+                Text {
+                    x: 24px;
+                    y: root.portrait ? 48px : 84px;
+                    width: parent.width - 48px;
+                    text: root.sheet-lit ? (root.shown-level + "%") : "Off";
+                    font-family: "Inter Tnum";
+                    font-size: 58px;
+                    font-weight: 500;
+                    color: root.sheet-lit ? Theme.text : Theme.text-3;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    x: 24px;
+                    y: root.portrait ? 120px : 158px;
+                    width: parent.width - 48px;
+                    text: root.active-fan != "" ? root.pretty-mode(root.active-fan) : (root.sheet-lit ? "Running" : "Stopped");
+                    font-size: 18px;
+                    color: root.sheet-lit ? Theme.accent : Theme.text-3;
+                    horizontal-alignment: center;
+                }
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: root.portrait ? 174px : 264px;
+                    width: root.portrait ? 220px : parent.width - 48px;
+                    height: 56px;
+                    border-radius: 28px;
+                    background: fan-pwr.pressed ? Theme.surface-2 : root.sheet-lit ? Theme.accent-deep : #121622;
+                    border-width: root.sheet-lit ? 1.5px : 1px;
+                    border-color: root.sheet-lit ? Theme.accent : Theme.line;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.sheet-lit ? "Turn Off" : "Turn On";
+                        font-size: 19px;
+                        font-weight: 500;
+                        color: root.sheet-lit ? Theme.accent : Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    fan-pwr := TouchArea {
+                        enabled: root.sheet.available;
+                        clicked => {
+                            Feedback.tap();
+                            root.command(root.sheet.id, root.sheet-lit ? "off" : "on", "");
+                        }
+                    }
+                }
+            }
+
+            // ---- COVER HERO ----
+            if root.is-cover: Rectangle {
+                width: parent.width;
+                height: parent.height;
+
+                Text {
+                    x: 24px;
+                    y: root.portrait ? 38px : 72px;
+                    width: parent.width - 48px;
+                    text: root.sheet.supports-position ? (root.shown-level + "%") : (root.sheet.on ? "Open" : "Closed");
+                    font-family: "Inter Tnum";
+                    font-size: 58px;
+                    font-weight: 500;
+                    color: root.sheet-lit ? Theme.text : Theme.text-3;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    x: 24px;
+                    y: root.portrait ? 110px : 146px;
+                    width: parent.width - 48px;
+                    text: root.shown-level == 0 ? "Closed" : root.shown-level == 100 ? "Fully Open" : "Partially Open";
+                    font-size: 18px;
+                    color: Theme.text-3;
+                    horizontal-alignment: center;
+                }
+
+                if root.sheet.supports-position: Rectangle {
+                    x: 24px;
+                    y: root.portrait ? 158px : 220px;
+                    width: parent.width - 48px;
+                    height: 68px;
+                    border-radius: 34px;
+                    background: #141824;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        height: parent.height;
+                        width: parent.width * root.shown-level / 100;
+                        border-radius: 34px;
+                        background: Theme.accent;
+                        animate width { duration: cover-slider.pressed || root.still ? 0ms : 140ms; easing: ease-out; }
+                    }
+                    cover-slider := TouchArea {
+                        enabled: root.sheet.available;
+                        pointer-event(ev) => {
+                            if ev.kind == PointerEventKind.down {
+                                root.opt-level = clamp(round(self.mouse-x / self.width * 100), 0, 100);
+                                root.level-dirty = true;
+                            }
+                            if ev.kind == PointerEventKind.up {
+                                Feedback.tap();
+                                root.command(root.sheet.id, "set_position", "" + root.opt-level);
+                            }
+                        }
+                        moved => {
+                            if self.pressed {
+                                root.opt-level = clamp(round(self.mouse-x / self.width * 100), 0, 100);
+                                root.level-dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Right / Bottom Controls Column ----
+        ctrl := Rectangle {
+            x: root.portrait ? 24px : 350px;
+            y: root.portrait ? 388px : 108px;
+            width: root.portrait ? parent.width - 48px : 406px;
+            height: root.portrait ? 348px : 388px;
+
+            // ---- CLIMATE MODES ----
+            if root.is-climate: climate-ctrl := Rectangle {
+                property <int> hvac-cols: root.hvac-modes.length <= 4 ? max(1, root.hvac-modes.length) : 3;
+                property <int> hvac-rows: root.hvac-modes.length > 0 ? ceil(root.hvac-modes.length / self.hvac-cols) : 0;
+                property <length> hvac-sec-h: self.hvac-rows > 0 ? (26px + self.hvac-rows * 44px + (self.hvac-rows - 1) * 8px + 18px) : 0px;
+
+                property <int> fan-cols: root.fan-modes.length <= 4 ? max(1, root.fan-modes.length) : 3;
+                property <int> fan-rows: root.fan-modes.length > 0 ? ceil(root.fan-modes.length / self.fan-cols) : 0;
+                property <length> fan-sec-h: self.fan-rows > 0 ? (26px + self.fan-rows * 44px + (self.fan-rows - 1) * 8px + 18px) : 0px;
+
+                property <int> swing-cols: root.swing-modes.length <= 4 ? max(1, root.swing-modes.length) : 3;
+
+                width: parent.width;
+                height: parent.height;
+
+                if root.hvac-modes.length > 0: Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: climate-ctrl.hvac-sec-h;
+
+                    Text {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 20px;
+                        text: "MODE";
+                        font-size: 13px;
+                        font-weight: 600;
+                        letter-spacing: 1.2px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                    for mode[i] in root.hvac-modes: MintSheetPill {
+                        property <int> cols: climate-ctrl.hvac-cols;
+                        property <length> gap: 8px;
+                        property <length> pill-w: (parent.width - (self.cols - 1) * self.gap) / self.cols;
+                        x: mod(i, self.cols) * (self.pill-w + self.gap);
+                        y: 26px + floor(i / self.cols) * 52px;
+                        width: self.pill-w;
+                        label: root.pretty-hvac(mode);
+                        active: root.active-hvac == mode;
+                        tint: root.climate-tint;
+                        still: root.still;
+                        clicked => {
+                            root.opt-hvac = mode;
+                            root.hvac-dirty = true;
+                            root.command(root.sheet.id, "set_hvac_mode", mode);
+                        }
+                    }
+                }
+
+                if root.fan-modes.length > 0: Rectangle {
+                    x: 0;
+                    y: climate-ctrl.hvac-sec-h;
+                    width: parent.width;
+                    height: climate-ctrl.fan-sec-h;
+
+                    Text {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 20px;
+                        text: "FAN";
+                        font-size: 13px;
+                        font-weight: 600;
+                        letter-spacing: 1.2px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                    for mode[i] in root.fan-modes: MintSheetPill {
+                        property <int> cols: climate-ctrl.fan-cols;
+                        property <length> gap: 8px;
+                        property <length> pill-w: (parent.width - (self.cols - 1) * self.gap) / self.cols;
+                        x: mod(i, self.cols) * (self.pill-w + self.gap);
+                        y: 26px + floor(i / self.cols) * 52px;
+                        width: self.pill-w;
+                        label: root.pretty-mode(mode);
+                        active: root.active-fan == mode;
+                        tint: root.sheet-tint;
+                        still: root.still;
+                        clicked => {
+                            root.opt-fan = mode;
+                            root.fan-dirty = true;
+                            root.command(root.sheet.id, "set_fan_mode", mode);
+                        }
+                    }
+                }
+
+                if root.swing-modes.length > 0: Rectangle {
+                    x: 0;
+                    y: climate-ctrl.hvac-sec-h + climate-ctrl.fan-sec-h;
+                    width: parent.width;
+                    height: parent.height - self.y;
+
+                    Text {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 20px;
+                        text: "SWING";
+                        font-size: 13px;
+                        font-weight: 600;
+                        letter-spacing: 1.2px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                    for mode[i] in root.swing-modes: MintSheetPill {
+                        property <int> cols: climate-ctrl.swing-cols;
+                        property <length> gap: 8px;
+                        property <length> pill-w: (parent.width - (self.cols - 1) * self.gap) / self.cols;
+                        x: mod(i, self.cols) * (self.pill-w + self.gap);
+                        y: 26px + floor(i / self.cols) * 52px;
+                        width: self.pill-w;
+                        label: root.pretty-mode(mode);
+                        active: root.active-swing == mode;
+                        tint: root.sheet-tint;
+                        still: root.still;
+                        clicked => {
+                            root.opt-swing = mode;
+                            root.swing-dirty = true;
+                            root.command(root.sheet.id, "set_swing_mode", mode);
+                        }
+                    }
+                }
+            }
+
+            // ---- LIGHT SWATCHES ----
+            if root.is-light: Rectangle {
+                width: parent.width;
+                height: parent.height;
+
+                if root.sheet.supports-color-temp: Rectangle {
+                    x: 0;
+                    y: 12px;
+                    width: parent.width;
+                    height: 96px;
+
+                    Text {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 20px;
+                        text: "WARMTH";
+                        font-size: 13px;
+                        font-weight: 600;
+                        letter-spacing: 1.2px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                    for kelvin[i] in root.kelvin-presets: k-swatch := Rectangle {
+                        property <int> target-k: root.clamp-kelvin(kelvin, root.sheet.min-kelvin, root.sheet.max-kelvin);
+                        property <bool> selected: root.sheet.color-temp-kelvin > 0
+                            && abs(root.sheet.color-temp-kelvin - self.target-k) <= 250;
+                        x: i * (52px + (parent.width - 5 * 52px) / 4);
+                        y: 28px;
+                        width: 52px;
+                        height: 52px;
+                        border-radius: 26px;
+                        background: root.kelvin-colors[i];
+                        border-width: self.selected ? 3px : 1px;
+                        border-color: self.selected ? Theme.text : #ffffff33;
+                        transform-scale: k-touch.pressed ? 0.92 : 1.0;
+
+                        k-touch := TouchArea {
+                            clicked => {
+                                Feedback.tap();
+                                root.command(root.sheet.id, "on_kelvin", "" + k-swatch.target-k);
+                            }
+                        }
+                    }
+                }
+
+                if root.sheet.supports-rgb: Rectangle {
+                    x: 0;
+                    y: root.sheet.supports-color-temp ? 132px : 12px;
+                    width: parent.width;
+                    height: 96px;
+
+                    Text {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 20px;
+                        text: "COLOR";
+                        font-size: 13px;
+                        font-weight: 600;
+                        letter-spacing: 1.2px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                    for c[i] in root.rgb-colors: Rectangle {
+                        x: i * (52px + (parent.width - 6 * 52px) / 5);
+                        y: 28px;
+                        width: 52px;
+                        height: 52px;
+                        border-radius: 26px;
+                        background: c;
+                        border-width: 1.5px;
+                        border-color: #ffffff38;
+                        transform-scale: rgb-touch.pressed ? 0.92 : 1.0;
+
+                        rgb-touch := TouchArea {
+                            clicked => {
+                                Feedback.tap();
+                                root.command(root.sheet.id, "on_rgb", root.rgb-args[i]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- FAN SPEEDS & PRESETS ----
+            if root.is-fan: Rectangle {
+                width: parent.width;
+                height: parent.height;
+
+                Text {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 20px;
+                    text: "SPEED";
+                    font-size: 13px;
+                    font-weight: 600;
+                    letter-spacing: 1.2px;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                }
+                for pct[i] in (root.sheet.percentage-step >= 30 ? [0, 33, 66, 100] : [0, 25, 50, 75, 100]): MintSheetPill {
+                    property <int> cols: root.sheet.percentage-step >= 30 ? 4 : 5;
+                    property <length> gap: 8px;
+                    property <length> pill-w: (parent.width - (self.cols - 1) * self.gap) / self.cols;
+                    x: i * (self.pill-w + self.gap);
+                    y: 26px;
+                    width: self.pill-w;
+                    label: pct == 0 ? "Off" : (pct + "%");
+                    active: pct == 0 ? !root.sheet-lit : (root.sheet-lit && abs(root.shown-level - pct) <= 10);
+                    tint: Theme.accent;
+                    still: root.still;
+                    clicked => {
+                        root.opt-level = pct;
+                        root.level-dirty = true;
+                        if pct == 0 {
+                            root.command(root.sheet.id, "off", "");
+                        } else {
+                            root.command(root.sheet.id, "set_percentage", "" + pct);
+                        }
+                    }
+                }
+
+                if root.fan-modes.length > 0: Rectangle {
+                    x: 0;
+                    y: 96px;
+                    width: parent.width;
+                    height: parent.height - 96px;
+
+                    Text {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 20px;
+                        text: "PRESET";
+                        font-size: 13px;
+                        font-weight: 600;
+                        letter-spacing: 1.2px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                    for mode[i] in root.fan-modes: MintSheetPill {
+                        property <int> cols: root.fan-modes.length <= 4 ? max(1, root.fan-modes.length) : 3;
+                        property <length> gap: 8px;
+                        property <length> pill-w: (parent.width - (self.cols - 1) * self.gap) / self.cols;
+                        x: mod(i, self.cols) * (self.pill-w + self.gap);
+                        y: 26px + floor(i / self.cols) * 52px;
+                        width: self.pill-w;
+                        label: root.pretty-mode(mode);
+                        active: root.active-fan == mode;
+                        tint: Theme.accent;
+                        still: root.still;
+                        clicked => {
+                            root.opt-fan = mode;
+                            root.fan-dirty = true;
+                            root.command(root.sheet.id, "set_fan_mode", mode);
+                        }
+                    }
+                }
+            }
+
+            // ---- COVER CONTROLS ----
+            if root.is-cover: Rectangle {
+                width: parent.width;
+                height: parent.height;
+
+                Text {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 20px;
+                    text: "POSITION";
+                    font-size: 13px;
+                    font-weight: 600;
+                    letter-spacing: 1.2px;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                }
+                HorizontalLayout {
+                    x: 0;
+                    y: 28px;
+                    width: parent.width;
+                    height: 64px;
+                    spacing: 12px;
+
+                    for action[i] in ["open", "stop", "close"]: Rectangle {
+                        property <bool> lit: (action == "open" && root.shown-level == 100)
+                            || (action == "close" && root.shown-level == 0 && !root.sheet.on);
+                        border-radius: 18px;
+                        background: cov-touch.pressed ? Theme.surface-2 : self.lit ? Theme.accent-deep : #121622;
+                        border-width: self.lit ? 1.5px : 1px;
+                        border-color: self.lit ? Theme.accent : Theme.line;
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: action == "open" ? "Open" : action == "stop" ? "Stop" : "Close";
+                            font-size: 20px;
+                            font-weight: parent.lit ? 600 : 500;
+                            color: parent.lit ? Theme.accent : Theme.text;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        cov-touch := TouchArea {
+                            enabled: root.sheet.available;
+                            clicked => {
+                                Feedback.tap();
+                                root.command(root.sheet.id, action, "");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component QuackMintHomeApp inherits Rectangle {
     // "ready" | "connecting" | "reauth" | "offline"
     in property <string> connection: "connecting";
@@ -683,11 +1736,18 @@ export component QuackMintHomeApp inherits Rectangle {
     // Cap rendered tiles per page (<= 16) so 120+ HA entities stay <16 ms per UI tick.
     in property <int> page-size: 16;
     in-out property <int> page-index: 0;
+    in property <MintControlSheet> control-sheet;
+    in property <[string]> sheet-hvac-modes: [];
+    in property <[string]> sheet-fan-modes: [];
+    in property <[string]> sheet-swing-modes: [];
 
     callback back();
     callback scene-activated(string);
     callback room-selected(string);
     callback device-toggled(string);
+    callback device-sheet-opened(string);
+    callback device-sheet-closed();
+    callback device-command(string, string, string);
     callback device-level-changed(string, int);
     // (entity id, wanted locked state) after the explicit confirm.
     callback lock-confirmed(string, bool);
@@ -926,6 +1986,7 @@ export component QuackMintHomeApp inherits Rectangle {
             still: root.still;
             locks-controllable: root.locks-controllable;
             toggled(id) => { root.device-toggled(id); }
+            controls-opened(id) => { root.device-sheet-opened(id); }
             level-changed(id, level) => { root.device-level-changed(id, level); }
             lock-requested(id) => {
                 root.confirm-index = self.dev-idx;
@@ -1015,6 +2076,19 @@ export component QuackMintHomeApp inherits Rectangle {
             still: root.still;
             toggled(on) => { root.guest-mode-toggled(on); }
         }
+    }
+
+    // ---- Device Control Sheet (Climate, Light, Fan, Cover) ----
+    if root.control-sheet.open: MintDeviceSheet {
+        width: root.width;
+        height: root.height;
+        sheet: root.control-sheet;
+        hvac-modes: root.sheet-hvac-modes;
+        fan-modes: root.sheet-fan-modes;
+        swing-modes: root.sheet-swing-modes;
+        still: root.still;
+        closed => { root.device-sheet-closed(); }
+        command(id, action, arg) => { root.device-command(id, action, arg); }
     }
 
     // ---- Lock confirm sheet (static scrim, explicit confirm for every lock change) ----

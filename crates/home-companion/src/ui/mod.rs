@@ -244,6 +244,39 @@ pub struct HomeTileView {
     pub detail: String,
     pub level: i32,
     pub available: bool,
+    pub has_controls: bool,
+}
+
+/// Active domain control sheet state on the v0 Home App (`MintControlSheet`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HomeControlSheetView {
+    pub open: bool,
+    pub id: String,
+    pub name: String,
+    pub room: String,
+    pub kind: String,
+    pub on: bool,
+    pub available: bool,
+    pub hvac_mode: String,
+    pub hvac_action: String,
+    pub current_temp: String,
+    pub target_temp: f32,
+    pub min_temp: f32,
+    pub max_temp: f32,
+    pub temp_step: f32,
+    pub fan_mode: String,
+    pub swing_mode: String,
+    pub level: i32,
+    pub supports_color_temp: bool,
+    pub color_temp_kelvin: i32,
+    pub min_kelvin: i32,
+    pub max_kelvin: i32,
+    pub supports_rgb: bool,
+    pub supports_position: bool,
+    pub percentage_step: i32,
+    pub hvac_modes: Vec<String>,
+    pub fan_modes: Vec<String>,
+    pub swing_modes: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -715,8 +748,12 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_youtube_link_cancelled(&self, f: impl Fn() + 'static);
     fn set_home_tiles(&self, tiles: &[HomeTileView]);
     fn set_home_scenes(&self, scenes: &[HomeSceneView]);
+    fn set_home_control_sheet(&self, sheet: &HomeControlSheetView);
     fn on_home_tile_toggled(&self, f: impl Fn(String) + 'static);
     fn on_home_scene_clicked(&self, f: impl Fn(String) + 'static);
+    fn on_home_sheet_opened(&self, f: impl Fn(String) + 'static);
+    fn on_home_sheet_closed(&self, f: impl Fn() + 'static);
+    fn on_home_device_command(&self, f: impl Fn(String, String, String) + 'static);
     fn set_youtube_browse(
         &self,
         videos: &[YouTubeVideoView],
@@ -848,6 +885,7 @@ macro_rules! impl_screen {
             fn qa_snapshot(&self) -> serde_json::Value {
                 use slint::Model as _;
                 let tiles = self.get_home_tiles();
+                let control_sheet = self.get_home_control_sheet();
                 let mut snap = serde_json::json!({
                     "page": self.get_page().as_str(),
                     "state": self.get_state().as_str(),
@@ -876,6 +914,8 @@ macro_rules! impl_screen {
                         tile.id.split_once('.').map(|(domain, _)| domain.to_string())
                     }).collect::<Vec<_>>(),
                     "home_room": self.get_home_room().as_str(),
+                    "home_sheet_open": control_sheet.open,
+                    "home_sheet_entity_id": control_sheet.id.as_str(),
                     "presence_names": self.get_home_people().iter().map(|p| p.name.to_string()).collect::<Vec<_>>(),
                     "voice_heard": self.get_heard().as_str(),
                     "voice_answer": self.get_answer().as_str(),
@@ -2349,7 +2389,7 @@ macro_rules! impl_screen {
                     id: tile.id.as_str().into(), name: tile.name.as_str().into(),
                     room: tile.room.as_str().into(), kind: tile.kind.as_str().into(),
                     on: tile.on, detail: tile.detail.as_str().into(), level: tile.level,
-                    available: tile.available, pending: false,
+                    available: tile.available, pending: false, has_controls: tile.has_controls,
                 }).collect();
                 let current = $m::CompanionWindow::get_home_tiles(self);
                 if let Some(vec_model) = current.as_any().downcast_ref::<slint::VecModel<$m::MintDevice>>()
@@ -2391,11 +2431,59 @@ macro_rules! impl_screen {
                     $m::CompanionWindow::set_home_scenes(self, model!(rows));
                 }
             }
+            fn set_home_control_sheet(&self, sheet: &HomeControlSheetView) {
+                let mint = $m::MintControlSheet {
+                    open: sheet.open,
+                    id: sheet.id.as_str().into(),
+                    name: sheet.name.as_str().into(),
+                    room: sheet.room.as_str().into(),
+                    kind: sheet.kind.as_str().into(),
+                    on: sheet.on,
+                    available: sheet.available,
+                    hvac_mode: sheet.hvac_mode.as_str().into(),
+                    hvac_action: sheet.hvac_action.as_str().into(),
+                    current_temp: sheet.current_temp.as_str().into(),
+                    target_temp: sheet.target_temp,
+                    min_temp: sheet.min_temp,
+                    max_temp: sheet.max_temp,
+                    temp_step: sheet.temp_step,
+                    fan_mode: sheet.fan_mode.as_str().into(),
+                    swing_mode: sheet.swing_mode.as_str().into(),
+                    level: sheet.level,
+                    supports_color_temp: sheet.supports_color_temp,
+                    color_temp_kelvin: sheet.color_temp_kelvin,
+                    min_kelvin: sheet.min_kelvin,
+                    max_kelvin: sheet.max_kelvin,
+                    supports_rgb: sheet.supports_rgb,
+                    supports_position: sheet.supports_position,
+                    percentage_step: sheet.percentage_step,
+                };
+                if $m::CompanionWindow::get_home_control_sheet(self) != mint {
+                    $m::CompanionWindow::set_home_control_sheet(self, mint);
+                }
+                let hvac: Vec<slint::SharedString> = sheet.hvac_modes.iter().map(|s| s.as_str().into()).collect();
+                let fan: Vec<slint::SharedString> = sheet.fan_modes.iter().map(|s| s.as_str().into()).collect();
+                let swing: Vec<slint::SharedString> = sheet.swing_modes.iter().map(|s| s.as_str().into()).collect();
+                $m::CompanionWindow::set_home_sheet_hvac_modes(self, model!(hvac));
+                $m::CompanionWindow::set_home_sheet_fan_modes(self, model!(fan));
+                $m::CompanionWindow::set_home_sheet_swing_modes(self, model!(swing));
+            }
             fn on_home_tile_toggled(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_home_tile_toggled(self, move |id| f(id.into()))
             }
             fn on_home_scene_clicked(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_home_scene_clicked(self, move |id| f(id.into()))
+            }
+            fn on_home_sheet_opened(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_home_sheet_opened(self, move |id| f(id.into()))
+            }
+            fn on_home_sheet_closed(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_home_sheet_closed(self, f)
+            }
+            fn on_home_device_command(&self, f: impl Fn(String, String, String) + 'static) {
+                $m::CompanionWindow::on_home_device_command(self, move |id, action, arg| {
+                    f(id.into(), action.into(), arg.into())
+                })
             }
             fn set_youtube_browse(
                 &self,

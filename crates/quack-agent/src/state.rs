@@ -2109,6 +2109,51 @@ impl MockHomeAdapter {
             entities: Mutex::new(map),
         }
     }
+
+    /// Construct a mock adapter pre-populated with custom entities (useful for unit tests).
+    pub fn with_entities(entities: impl IntoIterator<Item = HomeEntity>) -> Self {
+        let mut map = BTreeMap::new();
+        for ent in entities {
+            map.insert(ent.entity_id.clone(), ent);
+        }
+        Self {
+            base_url: "http://ha.example:8123".to_string(),
+            entities: Mutex::new(map),
+        }
+    }
+
+    /// Insert or replace one mock entity in place.
+    pub fn upsert_entity(&self, entity: HomeEntity) {
+        self.entities
+            .lock()
+            .unwrap()
+            .insert(entity.entity_id.clone(), entity);
+    }
+}
+
+fn mock_clamped_u64(val: &Value, min: u64, max: u64) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        Some(u.clamp(min, max))
+    } else if let Some(i) = val.as_i64() {
+        if i <= 0 {
+            Some(min)
+        } else {
+            Some((i as u64).clamp(min, max))
+        }
+    } else if let Some(f) = val.as_f64().filter(|f| f.is_finite()) {
+        Some(f.round().clamp(min as f64, max as f64) as u64)
+    } else {
+        None
+    }
+}
+
+fn mock_non_empty_str(params: &Value, key: &str) -> Option<String> {
+    let s = params.get(key).and_then(Value::as_str)?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.chars().take(32).collect())
+    }
 }
 
 impl HomeAdapter for MockHomeAdapter {
@@ -2131,23 +2176,251 @@ impl HomeAdapter for MockHomeAdapter {
             return Err(format!("entity '{entity_id}' not found"));
         };
         let norm = action.trim().to_ascii_lowercase();
-        let new_state = match norm.as_str() {
-            "on" | "turn_on" => "on",
-            "off" | "turn_off" => "off",
-            "toggle" => {
-                if entity.state == "on" {
-                    "off"
-                } else {
-                    "on"
+        if !entity.attributes.is_object() {
+            entity.attributes = json!({});
+        }
+
+        match entity.domain.as_str() {
+            "climate" => match norm.as_str() {
+                "set_hvac_mode" => {
+                    let mode = mock_non_empty_str(params, "hvac_mode")
+                        .ok_or_else(|| "set_hvac_mode requires non-empty hvac_mode".to_string())?;
+                    entity.state = mode.clone();
+                    entity.attributes["hvac_action"] = json!(if mode == "off" { "off" } else { "idle" });
+                }
+                "set_temperature" => {
+                    let raw = params
+                        .get("temperature")
+                        .and_then(Value::as_f64)
+                        .filter(|t| t.is_finite())
+                        .ok_or_else(|| "set_temperature requires finite temperature".to_string())?;
+                    let rounded = (raw.clamp(5.0, 40.0) * 2.0).round() / 2.0;
+                    entity.attributes["temperature"] = json!(rounded);
+                    if let Some(mode) = mock_non_empty_str(params, "hvac_mode") {
+                        entity.state = mode;
+                    }
+                }
+                "set_fan_mode" => {
+                    let mode = mock_non_empty_str(params, "fan_mode")
+                        .ok_or_else(|| "set_fan_mode requires non-empty fan_mode".to_string())?;
+                    entity.attributes["fan_mode"] = json!(mode);
+                }
+                "set_swing_mode" => {
+                    let mode = mock_non_empty_str(params, "swing_mode")
+                        .ok_or_else(|| "set_swing_mode requires non-empty swing_mode".to_string())?;
+                    entity.attributes["swing_mode"] = json!(mode);
+                }
+                "off" | "turn_off" => {
+                    entity.state = "off".to_string();
+                    entity.attributes["hvac_action"] = json!("off");
+                }
+                "on" | "turn_on" => {
+                    let next_mode = mock_non_empty_str(params, "hvac_mode").unwrap_or_else(|| {
+                        if entity.state != "off" {
+                            entity.state.clone()
+                        } else {
+                            entity
+                                .attributes
+                                .get("hvac_modes")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .find(|m| *m != "off")
+                                        .map(String::from)
+                                })
+                                .unwrap_or_else(|| "auto".to_string())
+                        }
+                    });
+                    entity.state = next_mode;
+                    entity.attributes["hvac_action"] = json!("idle");
+                }
+                "toggle" => {
+                    if entity.state == "off" {
+                        let next_mode = entity
+                            .attributes
+                            .get("hvac_modes")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .find(|m| *m != "off")
+                                    .map(String::from)
+                            })
+                            .unwrap_or_else(|| "auto".to_string());
+                        entity.state = next_mode;
+                        entity.attributes["hvac_action"] = json!("idle");
+                    } else {
+                        entity.state = "off".to_string();
+                        entity.attributes["hvac_action"] = json!("off");
+                    }
+                }
+                other => {
+                    entity.state = other.to_string();
+                }
+            },
+            "light" => {
+                let new_state = match norm.as_str() {
+                    "on" | "turn_on" => "on",
+                    "off" | "turn_off" => "off",
+                    "toggle" => {
+                        if entity.state == "on" {
+                            "off"
+                        } else {
+                            "on"
+                        }
+                    }
+                    other => other,
+                };
+                entity.state = new_state.to_string();
+                if let Some(brightness) = params
+                    .get("brightness_pct")
+                    .and_then(|v| mock_clamped_u64(v, 0, 100))
+                {
+                    entity.attributes["brightness_pct"] = json!(brightness);
+                }
+                if let Some(kelvin) = params
+                    .get("color_temp_kelvin")
+                    .and_then(|v| mock_clamped_u64(v, 1500, 10000))
+                {
+                    if let Some(obj) = entity.attributes.as_object_mut() {
+                        obj.remove("rgb_color");
+                    }
+                    entity.attributes["color_temp_kelvin"] = json!(kelvin);
+                } else if let Some(arr) = params.get("rgb_color").and_then(Value::as_array) {
+                    if arr.len() == 3 {
+                        let rgb: Option<Vec<u64>> =
+                            arr.iter().map(|v| mock_clamped_u64(v, 0, 255)).collect();
+                        if let Some(rgb) = rgb {
+                            if let Some(obj) = entity.attributes.as_object_mut() {
+                                obj.remove("color_temp_kelvin");
+                            }
+                            entity.attributes["rgb_color"] = json!(rgb);
+                        }
+                    }
                 }
             }
-            "open" | "open_cover" => "open",
-            "close" | "close_cover" => "closed",
-            other => other,
-        };
-        entity.state = new_state.to_string();
-        if let Some(brightness) = params.get("brightness_pct").and_then(Value::as_u64) {
-            entity.attributes["brightness_pct"] = json!(brightness.min(100));
+            "fan" => match norm.as_str() {
+                "set_fan_mode" => {
+                    let mode = mock_non_empty_str(params, "fan_mode")
+                        .ok_or_else(|| "set_fan_mode requires non-empty fan_mode".to_string())?;
+                    entity.attributes["preset_mode"] = json!(mode);
+                }
+                "set_percentage" => {
+                    let pct = params
+                        .get("percentage")
+                        .and_then(|v| mock_clamped_u64(v, 0, 100))
+                        .ok_or_else(|| "set_percentage requires percentage".to_string())?;
+                    entity.attributes["percentage"] = json!(pct);
+                    entity.state = if pct == 0 { "off" } else { "on" }.to_string();
+                }
+                "off" | "turn_off" => {
+                    entity.state = "off".to_string();
+                    entity.attributes["percentage"] = json!(0);
+                }
+                "on" | "turn_on" => {
+                    entity.state = "on".to_string();
+                    if let Some(pct) = params
+                        .get("percentage")
+                        .and_then(|v| mock_clamped_u64(v, 0, 100))
+                    {
+                        entity.attributes["percentage"] = json!(pct);
+                        if pct == 0 {
+                            entity.state = "off".to_string();
+                        }
+                    } else if entity
+                        .attributes
+                        .get("percentage")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        == 0
+                    {
+                        entity.attributes["percentage"] = json!(50);
+                    }
+                }
+                "toggle" => {
+                    if entity.state == "on" {
+                        entity.state = "off".to_string();
+                    } else {
+                        entity.state = "on".to_string();
+                        if entity
+                            .attributes
+                            .get("percentage")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            == 0
+                        {
+                            entity.attributes["percentage"] = json!(50);
+                        }
+                    }
+                }
+                other => {
+                    entity.state = other.to_string();
+                }
+            },
+            "cover" => match norm.as_str() {
+                "set_position" | "set_cover_position" => {
+                    let pos = params
+                        .get("position")
+                        .and_then(|v| mock_clamped_u64(v, 0, 100))
+                        .ok_or_else(|| "set_position requires position".to_string())?;
+                    entity.attributes["current_position"] = json!(pos);
+                    entity.state = if pos == 0 { "closed" } else { "open" }.to_string();
+                }
+                "open" | "open_cover" | "on" => {
+                    entity.state = "open".to_string();
+                    entity.attributes["current_position"] = json!(100);
+                }
+                "close" | "close_cover" | "off" => {
+                    entity.state = "closed".to_string();
+                    entity.attributes["current_position"] = json!(0);
+                }
+                "stop" | "stop_cover" => {
+                    if entity.state != "open" && entity.state != "closed" {
+                        let pos = entity
+                            .attributes
+                            .get("current_position")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(50);
+                        entity.state = if pos == 0 { "closed" } else { "open" }.to_string();
+                    }
+                }
+                "toggle" => {
+                    if entity.state == "closed" {
+                        entity.state = "open".to_string();
+                        entity.attributes["current_position"] = json!(100);
+                    } else {
+                        entity.state = "closed".to_string();
+                        entity.attributes["current_position"] = json!(0);
+                    }
+                }
+                other => {
+                    entity.state = other.to_string();
+                }
+            },
+            _ => {
+                let new_state = match norm.as_str() {
+                    "on" | "turn_on" => "on",
+                    "off" | "turn_off" => "off",
+                    "toggle" => {
+                        if entity.state == "on" {
+                            "off"
+                        } else {
+                            "on"
+                        }
+                    }
+                    "open" | "open_cover" | "open_valve" => "open",
+                    "close" | "close_cover" | "close_valve" => "closed",
+                    other => other,
+                };
+                entity.state = new_state.to_string();
+                if let Some(brightness) = params
+                    .get("brightness_pct")
+                    .and_then(|v| mock_clamped_u64(v, 0, 100))
+                {
+                    entity.attributes["brightness_pct"] = json!(brightness);
+                }
+            }
         }
         Ok(entity.clone())
     }
@@ -2609,5 +2882,66 @@ image_id = "duck-img-2"
             ),
             "Duck · Утка"
         );
+    }
+
+    #[test]
+    fn mock_home_adapter_mutates_climate_light_fan_and_cover_realistically() {
+        let mock = MockHomeAdapter::sample_household();
+        mock.upsert_entity(HomeEntity {
+            entity_id: "climate.living_room".into(),
+            domain: "climate".into(),
+            friendly_name: "Living Room AC".into(),
+            device_class: String::new(),
+            state: "off".into(),
+            attributes: json!({
+                "temperature": 22.0,
+                "hvac_modes": ["off", "cool", "heat"],
+                "fan_mode": "auto",
+                "swing_mode": "off"
+            }),
+        });
+        mock.upsert_entity(HomeEntity {
+            entity_id: "fan.bedroom".into(),
+            domain: "fan".into(),
+            friendly_name: "Bedroom Fan".into(),
+            device_class: String::new(),
+            state: "off".into(),
+            attributes: json!({ "percentage": 0 }),
+        });
+
+        let c = mock.set_entity("climate.living_room", "toggle", &json!({})).unwrap();
+        assert_eq!(c.state, "cool");
+        let c = mock.set_entity("climate.living_room", "set_temperature", &json!({ "temperature": 24.3 })).unwrap();
+        assert_eq!(c.attributes["temperature"], 24.5);
+        let c = mock.set_entity("climate.living_room", "set_fan_mode", &json!({ "fan_mode": "medium" })).unwrap();
+        assert_eq!(c.attributes["fan_mode"], "medium");
+        let c = mock.set_entity("climate.living_room", "set_swing_mode", &json!({ "swing_mode": "both" })).unwrap();
+        assert_eq!(c.attributes["swing_mode"], "both");
+        let c = mock.set_entity("climate.living_room", "off", &json!({})).unwrap();
+        assert_eq!(c.state, "off");
+
+        let l = mock.set_entity("light.kitchen", "on", &json!({ "brightness_pct": 120, "color_temp_kelvin": 3000 })).unwrap();
+        assert_eq!(l.attributes["brightness_pct"], 100);
+        assert_eq!(l.attributes["color_temp_kelvin"], 3000);
+        let l = mock.set_entity("light.kitchen", "on", &json!({ "rgb_color": [10, 20, 300] })).unwrap();
+        assert_eq!(l.attributes["rgb_color"], json!([10, 20, 255]));
+        assert!(l.attributes.get("color_temp_kelvin").is_none());
+
+        let f = mock.set_entity("fan.bedroom", "set_percentage", &json!({ "percentage": 50 })).unwrap();
+        assert_eq!(f.state, "on");
+        assert_eq!(f.attributes["percentage"], 50);
+        let f = mock.set_entity("fan.bedroom", "set_percentage", &json!({ "percentage": 0 })).unwrap();
+        assert_eq!(f.state, "off");
+        let f = mock.set_entity("fan.bedroom", "set_fan_mode", &json!({ "fan_mode": "nature" })).unwrap();
+        assert_eq!(f.attributes["preset_mode"], "nature");
+
+        let cov = mock.set_entity("cover.living_room_shutter", "set_position", &json!({ "position": 35 })).unwrap();
+        assert_eq!(cov.state, "open");
+        assert_eq!(cov.attributes["current_position"], 35);
+        let cov = mock.set_entity("cover.living_room_shutter", "close", &json!({})).unwrap();
+        assert_eq!(cov.state, "closed");
+        assert_eq!(cov.attributes["current_position"], 0);
+        let cov = mock.set_entity("cover.living_room_shutter", "stop", &json!({})).unwrap();
+        assert_eq!(cov.state, "closed");
     }
 }

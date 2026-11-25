@@ -22,7 +22,7 @@ import "../fixtures/fonts/NotoSansHebrew-Regular.ttf";
 import "../fixtures/fonts/NotoSansHebrew-Bold.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Regular-subset.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Bold-subset.ttf";
-import { FamilySprite, MintScene, MintDevice, MintRoom, MintPresence, QuackFamilyStage, QuackMintHomeApp } from "design/quack-home-presence.slint";
+import { FamilySprite, MintScene, MintDevice, MintControlSheet, MintRoom, MintPresence, QuackFamilyStage, QuackMintHomeApp } from "design/quack-home-presence.slint";
 import { QuackCamerasApp, CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
 export { CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
 import { Theme, Grid } from "design/tokens.slint";
@@ -697,8 +697,15 @@ export component CompanionWindow inherits Window {
     // v0 Home App (only surfaced in Apps Launcher when ha-configured == true).
     in property <[MintDevice]> home-tiles: [];
     in property <[MintScene]> home-scenes: [];
+    in property <MintControlSheet> home-control-sheet;
+    in property <[string]> home-sheet-hvac-modes: [];
+    in property <[string]> home-sheet-fan-modes: [];
+    in property <[string]> home-sheet-swing-modes: [];
     callback home-tile-toggled(string);
     callback home-scene-clicked(string);
+    callback home-sheet-opened(string);
+    callback home-sheet-closed();
+    callback home-device-command(string, string, string);
     // v0 YouTube App (browse grid + lean playback shell paired with WPE viewer on-device).
     in property <[YouTubeVideoRow]> youtube-videos: [];
     in-out property <string> youtube-category: "All";
@@ -1386,7 +1393,8 @@ export component CompanionWindow inherits Window {
         || root.norm-page == "home-app" || root.norm-page == "youtube" || root.norm-page == "cameras"
         || root.norm-page == "airplay" || root.norm-page == "quack-settings" || root.norm-page == "wake-words");
     property <bool> can-swipe-back: !CasaBridge.visible && !root.control-open && !root.clock-editor-open
-        && !root.wake-enroll-open && root.page != "mirror" && !root.starting && !root.ringing
+        && !root.wake-enroll-open && !root.home-control-sheet.open
+        && root.page != "mirror" && !root.starting && !root.ringing
         && (root.sounds-title != "" || (root.desk && root.norm-page != "home"));
 
     // Global 4-direction gesture live tracking state.
@@ -2461,9 +2469,16 @@ export component CompanionWindow inherits Window {
             presence-label: root.presence-auto-sync ? "Who's home" : "Presence off";
             guest-mode: root.home-guest-mode;
             guest-available: root.home-guest-available;
+            control-sheet: root.home-control-sheet;
+            sheet-hvac-modes: root.home-sheet-hvac-modes;
+            sheet-fan-modes: root.home-sheet-fan-modes;
+            sheet-swing-modes: root.home-sheet-swing-modes;
             still: root.is-night || root.still;
             device-toggled(id) => { root.home-tile-toggled(id); }
             device-level-changed(id, level) => { root.home-level-changed(id, level); }
+            device-sheet-opened(id) => { root.home-sheet-opened(id); }
+            device-sheet-closed => { root.home-sheet-closed(); }
+            device-command(id, action, arg) => { root.home-device-command(id, action, arg); }
             scene-activated(id) => { root.home-scene-clicked(id); }
             room-selected(room) => { root.home-room-selected(); }
             guest-mode-toggled(allow) => { root.home-guest-changed(allow); }

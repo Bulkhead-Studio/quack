@@ -489,3 +489,123 @@ fn test_system_wide_orientation_animation_across_apps_and_overlays() {
     );
     let _ = std::fs::remove_dir_all(&qa_dir);
 }
+
+#[test]
+fn test_home_climate_sheet_opens_controls_and_closes() {
+    use quack_agent::state::{HomeAdapter, HomeEntity, MockHomeAdapter};
+    use std::sync::Arc;
+
+    let home = Arc::new(MockHomeAdapter::with_entities([HomeEntity {
+        entity_id: "climate.living_room".into(),
+        domain: "climate".into(),
+        friendly_name: "Living Room AC".into(),
+        device_class: String::new(),
+        state: "cool".into(),
+        attributes: json!({
+            "area_name": "Living Room",
+            "hvac_action": "cooling",
+            "current_temperature": 24.5,
+            "temperature": 22.0,
+            "min_temp": 16.0,
+            "max_temp": 30.0,
+            "target_temp_step": 0.5,
+            "fan_mode": "auto",
+            "swing_mode": "off",
+            "hvac_modes": ["off", "cool", "heat", "auto", "dry", "fan_only"],
+            "fan_modes": ["auto", "low", "medium", "high"],
+            "swing_modes": ["off", "vertical", "horizontal", "both"],
+        }),
+    }]));
+
+    let mut app = Appliance::new_with_home(Some(home.clone()), "");
+    app.app("home");
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "home-app");
+    assert_eq!(app.snap()["home_sheet_open"], false);
+
+    // Tile 0 sits at x=82..346, y=156..352 (no scenes -> grid-y=156px).
+    // Tapping the tile body outside the top-left 76x76 badge opens the control sheet without toggling.
+    app.gesture(&[[252.0, 266.0]]);
+    assert!(
+        app.wait(Duration::from_secs(2), |a| {
+            let s = a.snap();
+            s["home_sheet_open"] == true && s["home_sheet_entity_id"] == "climate.living_room"
+        }),
+        "tile body tap did not open Climate control sheet: {}",
+        app.snap()
+    );
+    assert_eq!(home.get_entity("climate.living_room").unwrap().state, "cool");
+
+    // Left-edge swipe while the sheet is open dismisses the sheet without leaving Home App.
+    app.gesture(&[[28.0, 400.0], [70.0, 400.0], [120.0, 400.0], [180.0, 400.0]]);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "home-app");
+    assert_eq!(app.snap()["home_sheet_open"], false);
+
+    // Re-open the Climate sheet via tile body to verify controls.
+    app.gesture(&[[252.0, 266.0]]);
+    assert!(
+        app.wait(Duration::from_secs(2), |a| {
+            let s = a.snap();
+            s["home_sheet_open"] == true && s["home_sheet_entity_id"] == "climate.living_room"
+        }),
+        "tile body tap did not re-open Climate control sheet: {}",
+        app.snap()
+    );
+
+    // Landscape modal card is 780x520 at (250, 140); Hero '+' stepper sits at (498, 558).
+    app.gesture(&[[498.0, 558.0]]);
+    assert!(
+        app.wait(Duration::from_secs(2), |_| {
+            home.get_entity("climate.living_room")
+                .and_then(|e| e.attributes["temperature"].as_f64())
+                .is_some_and(|t| (t - 22.5).abs() < 0.01)
+        }),
+        "Climate '+' stepper did not update target temperature: {:?}",
+        home.get_entity("climate.living_room")
+    );
+
+    // HVAC mode pill 'Heat' (index 2 in 3-col grid at right column x=600, y=248) -> center (941, 296).
+    app.gesture(&[[941.0, 296.0]]);
+    assert!(
+        app.wait(Duration::from_secs(2), |_| {
+            home.get_entity("climate.living_room")
+                .is_some_and(|e| e.state == "heat")
+        }),
+        "HVAC mode pill 'Heat' did not dispatch set_hvac_mode: {:?}",
+        home.get_entity("climate.living_room")
+    );
+
+    // Fan mode pill 'High' (index 3 in 4-col grid at y=388+26=414..458) -> center (957, 436).
+    app.gesture(&[[957.0, 436.0]]);
+    assert!(
+        app.wait(Duration::from_secs(2), |_| {
+            home.get_entity("climate.living_room")
+                .and_then(|e| e.attributes["fan_mode"].as_str().map(str::to_owned))
+                .as_deref()
+                == Some("high")
+        }),
+        "Fan mode pill 'High' did not dispatch set_fan_mode: {:?}",
+        home.get_entity("climate.living_room")
+    );
+
+    // Backdrop tap outside the centered modal dismisses the sheet cleanly.
+    app.gesture(&[[40.0, 400.0]]);
+    assert!(
+        app.wait(Duration::from_secs(2), |a| a.snap()["home_sheet_open"] == false),
+        "backdrop tap did not close control sheet: {}",
+        app.snap()
+    );
+
+    // Icon badge tap at (82 + 48, 156 + 48) = (130, 204) toggles power directly without opening sheet.
+    app.gesture(&[[130.0, 204.0]]);
+    assert!(
+        app.wait(Duration::from_secs(2), |_| {
+            home.get_entity("climate.living_room")
+                .is_some_and(|e| e.state == "off")
+        }),
+        "badge tap did not toggle climate power: {:?}",
+        home.get_entity("climate.living_room")
+    );
+    assert_eq!(app.snap()["home_sheet_open"], false);
+}

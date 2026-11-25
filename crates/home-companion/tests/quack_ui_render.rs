@@ -27,9 +27,9 @@ use home_companion::ui::renderer::{Kind, prepare_fb};
 use home_companion::ui::screen::{load_pose, save_png};
 use home_companion::ui::sounds_bench::validate_pack_visual;
 use home_companion::ui::{
-    CardView, CharacterTileView, FamilySpriteView, HomeSceneView, HomeTileView, JobCardView, MusicView,
-    QuackSettingsView, Screen, SoundPackTileView, WakeEnrollView, WakePresetItemView,
-    WakeWordItemView, WakeWordsPageView, YouTubeVideoView,
+    CardView, CharacterTileView, FamilySpriteView, HomeControlSheetView, HomeSceneView,
+    HomeTileView, JobCardView, MusicView, QuackSettingsView, Screen, SoundPackTileView,
+    WakeEnrollView, WakePresetItemView, WakeWordItemView, WakeWordsPageView, YouTubeVideoView,
 };
 use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
 
@@ -1306,6 +1306,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             detail: "80%".into(),
             available: true,
             level: -1,
+            has_controls: true,
         },
         HomeTileView {
             id: "light.living".into(),
@@ -1316,6 +1317,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             detail: "Warm".into(),
             available: true,
             level: -1,
+            has_controls: true,
         },
         HomeTileView {
             id: "cover.shades".into(),
@@ -1326,6 +1328,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             detail: "Closed".into(),
             available: true,
             level: -1,
+            has_controls: true,
         },
         HomeTileView {
             id: "climate.living".into(),
@@ -1336,6 +1339,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             detail: "22°".into(),
             available: true,
             level: -1,
+            has_controls: true,
         },
         HomeTileView {
             id: "switch.espresso".into(),
@@ -1346,6 +1350,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             detail: "Off".into(),
             available: true,
             level: -1,
+            has_controls: false,
         },
         HomeTileView {
             id: "light.nursery".into(),
@@ -1356,6 +1361,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             detail: "Off".into(),
             available: true,
             level: -1,
+            has_controls: true,
         },
     ];
     w.set_ha_configured(true);
@@ -1369,6 +1375,60 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     assert!(count_bright_pixels(&s22, 82, 104, 1198, 176, 120) > 250, "scene strip is visible");
     assert!(count_bright_pixels(&s22, 82, 664, 1198, 760, 85) > 250, "presence strip is visible");
     assert_eq!(count_bright_pixels(&s22, 300, 772, 980, 798, 40), 0);
+
+    // 28-home-climate-sheet.png (1280x800 Climate/AC Control Sheet modal over Home App)
+    w.set_home_control_sheet(&HomeControlSheetView {
+        open: true,
+        id: "climate.living".into(),
+        name: "Living Room AC".into(),
+        room: "Living Room".into(),
+        kind: "climate".into(),
+        on: true,
+        available: true,
+        hvac_mode: "cool".into(),
+        hvac_action: "Cooling".into(),
+        current_temp: "24.5°".into(),
+        target_temp: 22.0,
+        min_temp: 16.0,
+        max_temp: 30.0,
+        temp_step: 0.5,
+        fan_mode: "auto".into(),
+        swing_mode: "off".into(),
+        level: 0,
+        supports_color_temp: false,
+        color_temp_kelvin: 0,
+        min_kelvin: 0,
+        max_kelvin: 0,
+        supports_rgb: false,
+        supports_position: false,
+        percentage_step: 25,
+        hvac_modes: vec![
+            "off".into(),
+            "cool".into(),
+            "heat".into(),
+            "auto".into(),
+            "dry".into(),
+            "fan_only".into(),
+        ],
+        fan_modes: vec![
+            "auto".into(),
+            "low".into(),
+            "medium".into(),
+            "high".into(),
+        ],
+        swing_modes: vec![
+            "off".into(),
+            "vertical".into(),
+            "horizontal".into(),
+            "both".into(),
+        ],
+    });
+    let s28_climate = render_and_save(w, &out_dir, "28-home-climate-sheet.png");
+    assert!(
+        count_bright_pixels(&s28_climate, 260, 150, 1020, 650, 120) > 2_000,
+        "Climate control sheet modal must render bright dial and mode pills"
+    );
+    w.set_home_control_sheet(&HomeControlSheetView::default());
 
     // 23. 23-youtube-browse.png (3x2 16:9 YouTube browse grid + TV-code link pill + category chips)
     let yt_videos = vec![

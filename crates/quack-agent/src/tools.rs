@@ -3614,9 +3614,37 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "entity_id": { "type": "string", "description": "Allowlisted entity_id (e.g. light.kitchen)." },
-                "action": { "type": "string", "enum": ["on", "off", "toggle", "open", "close"] },
-                "brightness_pct": { "type": "integer", "description": "Optional brightness 0..100." },
+                "entity_id": { "type": "string", "description": "Allowlisted entity_id (e.g. light.kitchen, climate.living_room)." },
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "on",
+                        "off",
+                        "toggle",
+                        "open",
+                        "close",
+                        "stop",
+                        "set_hvac_mode",
+                        "set_temperature",
+                        "set_fan_mode",
+                        "set_swing_mode",
+                        "set_percentage",
+                        "set_position"
+                    ]
+                },
+                "brightness_pct": { "type": "integer", "description": "Optional light brightness 0..100." },
+                "color_temp_kelvin": { "type": "integer", "description": "Optional light color temperature in Kelvin 1500..10000." },
+                "rgb_color": {
+                    "type": "array",
+                    "items": { "type": "integer" },
+                    "description": "Optional light RGB color as 3 integers 0..255 [r, g, b]."
+                },
+                "temperature": { "type": "number", "description": "Target climate temperature in Celsius (5.0..40.0, 0.5 step)." },
+                "hvac_mode": { "type": "string", "description": "Target climate HVAC mode (e.g. off, heat, cool, heat_cool, auto, dry, fan_only)." },
+                "fan_mode": { "type": "string", "description": "Target climate fan mode (e.g. auto, low, medium, high)." },
+                "swing_mode": { "type": "string", "description": "Target climate swing mode (e.g. off, vertical, horizontal, both)." },
+                "percentage": { "type": "integer", "description": "Target fan speed percentage 0..100." },
+                "position": { "type": "integer", "description": "Target cover position percentage 0..100." },
                 "confirmed": { "type": "boolean", "description": "Explicit user confirmation for sensitive domains." }
             },
             "required": ["entity_id", "action"]
@@ -4969,5 +4997,171 @@ mod tests {
         assert_eq!(rt.ctx.language_for_transcript_with_hint("שלום", Some("en")), "he");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn home_set_supports_climate_light_fan_and_cover_control_sheets() {
+        let dir = tempdir().unwrap();
+        let mock = Arc::new(MockHomeAdapter::sample_household());
+        mock.upsert_entity(HomeEntity {
+            entity_id: "climate.living_room".into(),
+            domain: "climate".into(),
+            friendly_name: "Living Room AC".into(),
+            device_class: String::new(),
+            state: "cool".into(),
+            attributes: json!({
+                "temperature": 22.0,
+                "min_temp": 16.0,
+                "max_temp": 30.0,
+                "hvac_modes": ["off", "cool", "heat", "auto", "dry", "fan_only"],
+                "fan_mode": "auto",
+                "fan_modes": ["auto", "low", "medium", "high"],
+                "swing_mode": "off",
+                "swing_modes": ["off", "vertical", "horizontal"]
+            }),
+        });
+        mock.upsert_entity(HomeEntity {
+            entity_id: "fan.bedroom".into(),
+            domain: "fan".into(),
+            friendly_name: "Bedroom Fan".into(),
+            device_class: String::new(),
+            state: "off".into(),
+            attributes: json!({
+                "percentage": 0,
+                "percentage_step": 25
+            }),
+        });
+
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.home_adapter = Some(mock);
+        cfg.safety.allowed_ha_entities = [
+            "climate.living_room",
+            "light.kitchen",
+            "fan.bedroom",
+            "cover.living_room_shutter",
+            "cover.garage",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        // Climate: set_hvac_mode, set_temperature (rounded/clamped), set_fan_mode, set_swing_mode, off.
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": "climate.living_room", "action": "set_hvac_mode", "hvac_mode": "heat" }),
+            )
+            .await;
+        assert!(r.ok, "{:?}", r.output);
+        assert_eq!(r.output["observed"]["state"], "heat");
+
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": "climate.living_room", "action": "set_temperature", "temperature": 23.4 }),
+            )
+            .await;
+        assert!(r.ok, "{:?}", r.output);
+        assert_eq!(r.output["observed"]["attributes"]["temperature"], 23.5);
+
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": "climate.living_room", "action": "set_fan_mode", "fan_mode": "high" }),
+            )
+            .await;
+        assert!(r.ok, "{:?}", r.output);
+        assert_eq!(r.output["observed"]["attributes"]["fan_mode"], "high");
+
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": "climate.living_room", "action": "set_swing_mode", "swing_mode": "vertical" }),
+            )
+            .await;
+        assert!(r.ok, "{:?}", r.output);
+        assert_eq!(r.output["observed"]["attributes"]["swing_mode"], "vertical");
+
+        let r = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "home.set",
+                json!({ "entity_id": "climate.living_room", "action": "off" }),
+            )
+            .await;
+        assert!(r.ok, "{:?}", r.output);
+        assert_eq!(r.output["observed"]["state"], "off");
+
+        // Light: color_temp_kelvin and rgb_color (and kelvin takes precedence over rgb_color).
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": "light.kitchen", "action": "on", "brightness_pct": 85, "color_temp_kelvin": 2700 }),
+            )
+            .await;
+        assert!(r.ok, "{:?}", r.output);
+        assert_eq!(r.output["observed"]["attributes"]["brightness_pct"], 85);
+        assert_eq!(r.output["observed"]["attributes"]["color_temp_kelvin"], 2700);
+
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": "light.kitchen", "action": "on", "rgb_color": [255, 120, 40] }),
+            )
+            .await;
+        assert!(r.ok, "{:?}", r.output);
+        assert_eq!(r.output["observed"]["attributes"]["rgb_color"], json!([255, 120, 40]));
+        assert!(r.output["observed"]["attributes"].get("color_temp_kelvin").is_none());
+
+        // Fan: set_percentage.
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": "fan.bedroom", "action": "set_percentage", "percentage": 75 }),
+            )
+            .await;
+        assert!(r.ok, "{:?}", r.output);
+        assert_eq!(r.output["observed"]["state"], "on");
+        assert_eq!(r.output["observed"]["attributes"]["percentage"], 75);
+
+        // Cover: set_position respects confirm gate on shutter and never gate on garage door.
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": "cover.living_room_shutter", "action": "set_position", "position": 40 }),
+            )
+            .await;
+        assert!(r.ok, "{:?}", r.output);
+        assert_eq!(r.output["status"], "confirmation_required");
+
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": "cover.living_room_shutter", "action": "set_position", "position": 40, "confirmed": true }),
+            )
+            .await;
+        assert!(r.ok, "{:?}", r.output);
+        assert_eq!(r.output["observed"]["state"], "open");
+        assert_eq!(r.output["observed"]["attributes"]["current_position"], 40);
+
+        let garage = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                json!({ "entity_id": "cover.garage", "action": "set_position", "position": 50, "confirmed": true }),
+            )
+            .await;
+        assert!(!garage.ok, "garage door must remain never-by-voice for set_position");
+        assert_eq!(garage.output["code"], "quack.policy.never_domain");
     }
 }

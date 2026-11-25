@@ -576,14 +576,7 @@ impl HaRestClient {
     ) -> Result<HomeEntity, String> {
         let clean_id = validate_entity_id(entity_id)?;
         let domain = clean_id.split('.').next().unwrap_or("");
-        let service = map_action_to_ha_service(domain, action)?;
-
-        let mut payload = serde_json::Map::new();
-        payload.insert("entity_id".into(), json!(clean_id));
-        if let Some(brightness_pct) = params.get("brightness_pct").and_then(Value::as_u64) {
-            payload.insert("brightness_pct".into(), json!(brightness_pct.min(100)));
-        }
-        let payload = Value::Object(payload);
+        let (service, payload) = build_ha_service_payload(domain, action, &clean_id, params)?;
 
         let url = format!("{}/api/services/{}/{}", self.base_url, domain, service);
         let label = format!("POST /api/services/{domain}/{service}");
@@ -674,6 +667,14 @@ fn validate_entity_id(entity_id: &str) -> Result<String, String> {
 fn map_action_to_ha_service(domain: &str, action: &str) -> Result<&'static str, String> {
     let norm = action.trim().to_ascii_lowercase();
     match (domain, norm.as_str()) {
+        ("climate", "set_hvac_mode") => Ok("set_hvac_mode"),
+        ("climate", "set_temperature") => Ok("set_temperature"),
+        ("climate", "set_fan_mode") => Ok("set_fan_mode"),
+        ("climate", "set_swing_mode") => Ok("set_swing_mode"),
+        ("climate", "off" | "turn_off") => Ok("set_hvac_mode"),
+        ("fan", "set_percentage") => Ok("set_percentage"),
+        ("fan", "set_fan_mode") => Ok("set_preset_mode"),
+        ("cover", "set_position" | "set_cover_position") => Ok("set_cover_position"),
         ("cover", "open" | "open_cover" | "on") => Ok("open_cover"),
         ("cover", "close" | "close_cover" | "off") => Ok("close_cover"),
         ("cover", "stop" | "stop_cover") => Ok("stop_cover"),
@@ -689,6 +690,145 @@ fn map_action_to_ha_service(domain: &str, action: &str) -> Result<&'static str, 
             "unsupported Home Assistant action '{action}' for domain '{domain}'"
         )),
     }
+}
+
+fn clamped_u64(val: &Value, min: u64, max: u64) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        Some(u.clamp(min, max))
+    } else if let Some(i) = val.as_i64() {
+        if i <= 0 {
+            Some(min)
+        } else {
+            Some((i as u64).clamp(min, max))
+        }
+    } else if let Some(f) = val.as_f64().filter(|f| f.is_finite()) {
+        Some(f.round().clamp(min as f64, max as f64) as u64)
+    } else {
+        None
+    }
+}
+
+fn sanitized_mode(params: &Value, key: &str) -> Option<String> {
+    let raw = params.get(key).and_then(Value::as_str)?;
+    let cleaned: String = sanitize_text(raw.trim(), 32)
+        .trim()
+        .chars()
+        .take(32)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Build the validated/clamped Home Assistant service name and JSON payload for a `set_entity` call.
+pub(crate) fn build_ha_service_payload(
+    domain: &str,
+    action: &str,
+    entity_id: &str,
+    params: &Value,
+) -> Result<(&'static str, Value), String> {
+    let service = map_action_to_ha_service(domain, action)?;
+    let norm = action.trim().to_ascii_lowercase();
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("entity_id".into(), json!(entity_id));
+
+    if let Some(brightness_pct) = params
+        .get("brightness_pct")
+        .and_then(|v| clamped_u64(v, 0, 100))
+    {
+        payload.insert("brightness_pct".into(), json!(brightness_pct));
+    }
+
+    if let Some(kelvin) = params
+        .get("color_temp_kelvin")
+        .and_then(|v| clamped_u64(v, 1500, 10000))
+    {
+        payload.insert("color_temp_kelvin".into(), json!(kelvin));
+    } else if let Some(arr) = params.get("rgb_color").and_then(Value::as_array) {
+        if arr.len() == 3 {
+            let rgb: Option<Vec<u64>> = arr.iter().map(|v| clamped_u64(v, 0, 255)).collect();
+            if let Some(rgb) = rgb {
+                payload.insert("rgb_color".into(), json!(rgb));
+            }
+        }
+    }
+
+    if let Some(raw_temp) = params
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite())
+    {
+        let clamped = raw_temp.clamp(5.0, 40.0);
+        let rounded = (clamped * 2.0).round() / 2.0;
+        payload.insert("temperature".into(), json!(rounded));
+    }
+
+    if service == "set_hvac_mode" {
+        if domain == "climate" && matches!(norm.as_str(), "off" | "turn_off") {
+            payload.insert("hvac_mode".into(), json!("off"));
+        } else if let Some(mode) = sanitized_mode(params, "hvac_mode") {
+            payload.insert("hvac_mode".into(), json!(mode));
+        }
+    }
+
+    // Home Assistant's climate.set_temperature supports an optional hvac_mode.
+    if service == "set_temperature" {
+        if let Some(mode) = sanitized_mode(params, "hvac_mode") {
+            payload.insert("hvac_mode".into(), json!(mode));
+        }
+    }
+
+    if service == "set_fan_mode" {
+        if let Some(mode) = sanitized_mode(params, "fan_mode") {
+            payload.insert("fan_mode".into(), json!(mode));
+        }
+    }
+
+    if service == "set_preset_mode" {
+        if let Some(mode) = sanitized_mode(params, "fan_mode") {
+            payload.insert("preset_mode".into(), json!(mode));
+        }
+    }
+
+    if service == "set_swing_mode" {
+        if let Some(mode) = sanitized_mode(params, "swing_mode") {
+            payload.insert("swing_mode".into(), json!(mode));
+        }
+    }
+
+    if let Some(pct) = params.get("percentage").and_then(|v| clamped_u64(v, 0, 100)) {
+        payload.insert("percentage".into(), json!(pct));
+    }
+
+    if let Some(pos) = params.get("position").and_then(|v| clamped_u64(v, 0, 100)) {
+        payload.insert("position".into(), json!(pos));
+    }
+
+    match service {
+        "set_temperature" if !payload.contains_key("temperature") => {
+            return Err("action 'set_temperature' requires a finite 'temperature' parameter".into());
+        }
+        "set_hvac_mode" if !payload.contains_key("hvac_mode") => {
+            return Err("action 'set_hvac_mode' requires a non-empty 'hvac_mode' parameter".into());
+        }
+        "set_fan_mode" if !payload.contains_key("fan_mode") => {
+            return Err("action 'set_fan_mode' requires a non-empty 'fan_mode' parameter".into());
+        }
+        "set_preset_mode" if !payload.contains_key("preset_mode") => {
+            return Err("action 'set_fan_mode' requires a non-empty 'fan_mode' parameter".into());
+        }
+        "set_swing_mode" if !payload.contains_key("swing_mode") => {
+            return Err("action 'set_swing_mode' requires a non-empty 'swing_mode' parameter".into());
+        }
+        "set_percentage" if !payload.contains_key("percentage") => {
+            return Err("action 'set_percentage' requires a 'percentage' parameter".into());
+        }
+        "set_cover_position" if !payload.contains_key("position") => {
+            return Err("action 'set_position' requires a 'position' parameter".into());
+        }
+        _ => {}
+    }
+
+    Ok((service, Value::Object(payload)))
 }
 
 fn parse_ha_state(raw: Value) -> Option<HomeEntity> {
@@ -784,7 +924,176 @@ mod tests {
         assert_eq!(map_action_to_ha_service("light", "off").unwrap(), "turn_off");
         assert_eq!(map_action_to_ha_service("cover", "close").unwrap(), "close_cover");
         assert_eq!(map_action_to_ha_service("cover", "open").unwrap(), "open_cover");
+        assert_eq!(map_action_to_ha_service("cover", "stop").unwrap(), "stop_cover");
+        assert_eq!(map_action_to_ha_service("cover", "set_position").unwrap(), "set_cover_position");
+        assert_eq!(map_action_to_ha_service("cover", "set_cover_position").unwrap(), "set_cover_position");
         assert_eq!(map_action_to_ha_service("valve", "close").unwrap(), "close_valve");
+        assert_eq!(map_action_to_ha_service("climate", "set_hvac_mode").unwrap(), "set_hvac_mode");
+        assert_eq!(map_action_to_ha_service("climate", "set_temperature").unwrap(), "set_temperature");
+        assert_eq!(map_action_to_ha_service("climate", "set_fan_mode").unwrap(), "set_fan_mode");
+        assert_eq!(map_action_to_ha_service("climate", "set_swing_mode").unwrap(), "set_swing_mode");
+        assert_eq!(map_action_to_ha_service("climate", "off").unwrap(), "set_hvac_mode");
+        assert_eq!(map_action_to_ha_service("climate", "turn_off").unwrap(), "set_hvac_mode");
+        assert_eq!(map_action_to_ha_service("fan", "set_percentage").unwrap(), "set_percentage");
+        assert_eq!(map_action_to_ha_service("fan", "set_fan_mode").unwrap(), "set_preset_mode");
+    }
+
+    #[test]
+    fn builds_validated_and_clamped_ha_service_payloads() {
+        // Climate off/turn_off maps to set_hvac_mode with injected hvac_mode: "off".
+        let (svc, payload) = build_ha_service_payload("climate", "off", "climate.living_room", &json!({})).unwrap();
+        assert_eq!(svc, "set_hvac_mode");
+        assert_eq!(payload, json!({ "entity_id": "climate.living_room", "hvac_mode": "off" }));
+
+        let (svc, payload) = build_ha_service_payload(
+            "climate",
+            "off",
+            "climate.living_room",
+            &json!({ "hvac_mode": "heat" }),
+        )
+        .unwrap();
+        assert_eq!(svc, "set_hvac_mode");
+        assert_eq!(payload["hvac_mode"], "off", "off always forces hvac_mode off");
+
+        let (svc, payload) = build_ha_service_payload("climate", "turn_off", "climate.living_room", &json!({})).unwrap();
+        assert_eq!(svc, "set_hvac_mode");
+        assert_eq!(payload, json!({ "entity_id": "climate.living_room", "hvac_mode": "off" }));
+
+        // Climate set_temperature clamps 5.0..=40.0 and rounds to 0.5 step.
+        let (svc, payload) = build_ha_service_payload(
+            "climate",
+            "set_temperature",
+            "climate.living_room",
+            &json!({ "temperature": 22.74 }),
+        )
+        .unwrap();
+        assert_eq!(svc, "set_temperature");
+        assert_eq!(payload["temperature"], 22.5);
+
+        let (_, payload) = build_ha_service_payload(
+            "climate",
+            "set_temperature",
+            "climate.living_room",
+            &json!({ "temperature": 23.0, "hvac_mode": "heat" }),
+        )
+        .unwrap();
+        assert_eq!(payload["hvac_mode"], "heat");
+
+        let (_, low) = build_ha_service_payload(
+            "climate",
+            "set_temperature",
+            "climate.living_room",
+            &json!({ "temperature": 1.2 }),
+        )
+        .unwrap();
+        assert_eq!(low["temperature"], 5.0);
+
+        let (_, high) = build_ha_service_payload(
+            "climate",
+            "set_temperature",
+            "climate.living_room",
+            &json!({ "temperature": 99.0 }),
+        )
+        .unwrap();
+        assert_eq!(high["temperature"], 40.0);
+
+        // Climate modes sanitize invisible chars and enforce <= 32 chars.
+        let long_mode = format!("\u{200B}{}", "a".repeat(48));
+        let (svc, payload) = build_ha_service_payload(
+            "climate",
+            "set_fan_mode",
+            "climate.living_room",
+            &json!({ "fan_mode": long_mode }),
+        )
+        .unwrap();
+        assert_eq!(svc, "set_fan_mode");
+        assert_eq!(payload["fan_mode"].as_str().unwrap().chars().count(), 32);
+
+        let (svc, payload) = build_ha_service_payload(
+            "climate",
+            "set_swing_mode",
+            "climate.living_room",
+            &json!({ "swing_mode": "vertical\u{202E}" }),
+        )
+        .unwrap();
+        assert_eq!(svc, "set_swing_mode");
+        assert_eq!(payload["swing_mode"], "vertical");
+
+        // The existing fan preset action maps fan_mode to HA's preset_mode field.
+        let (svc, payload) = build_ha_service_payload(
+            "fan",
+            "set_fan_mode",
+            "fan.bedroom",
+            &json!({ "fan_mode": "nature", "hvac_mode": "ignored", "swing_mode": "ignored" }),
+        )
+        .unwrap();
+        assert_eq!(svc, "set_preset_mode");
+        assert_eq!(payload, json!({ "entity_id": "fan.bedroom", "preset_mode": "nature" }));
+
+        // Light clamps brightness_pct, color_temp_kelvin, rgb_color and prefers color_temp_kelvin over rgb_color.
+        let (svc, payload) = build_ha_service_payload(
+            "light",
+            "on",
+            "light.kitchen",
+            &json!({
+                "brightness_pct": 140,
+                "color_temp_kelvin": 800,
+                "rgb_color": [300, -5, 128]
+            }),
+        )
+        .unwrap();
+        assert_eq!(svc, "turn_on");
+        assert_eq!(payload["brightness_pct"], 100);
+        assert_eq!(payload["color_temp_kelvin"], 1500);
+        assert!(payload.get("rgb_color").is_none());
+
+        let (_, payload_rgb) = build_ha_service_payload(
+            "light",
+            "on",
+            "light.kitchen",
+            &json!({ "rgb_color": [300, -5, 128] }),
+        )
+        .unwrap();
+        assert_eq!(payload_rgb["rgb_color"], json!([255, 0, 128]));
+
+        let (_, payload_kelvin_hi) = build_ha_service_payload(
+            "light",
+            "on",
+            "light.kitchen",
+            &json!({ "color_temp_kelvin": 20000 }),
+        )
+        .unwrap();
+        assert_eq!(payload_kelvin_hi["color_temp_kelvin"], 10000);
+
+        // Fan set_percentage and cover set_position clamp 0..=100.
+        let (svc, payload) = build_ha_service_payload(
+            "fan",
+            "set_percentage",
+            "fan.bedroom",
+            &json!({ "percentage": 120 }),
+        )
+        .unwrap();
+        assert_eq!(svc, "set_percentage");
+        assert_eq!(payload["percentage"], 100);
+
+        let (svc, payload) = build_ha_service_payload(
+            "cover",
+            "set_position",
+            "cover.living_room_shutter",
+            &json!({ "position": -10 }),
+        )
+        .unwrap();
+        assert_eq!(svc, "set_cover_position");
+        assert_eq!(payload["position"], 0);
+
+        // Reject missing or empty required parameters.
+        assert!(build_ha_service_payload("climate", "set_temperature", "climate.living_room", &json!({})).is_err());
+        assert!(build_ha_service_payload("climate", "set_hvac_mode", "climate.living_room", &json!({ "hvac_mode": "  \u{200B} " })).is_err());
+        assert!(build_ha_service_payload("climate", "set_fan_mode", "climate.living_room", &json!({})).is_err());
+        assert!(build_ha_service_payload("fan", "set_fan_mode", "fan.bedroom", &json!({})).is_err());
+        assert!(build_ha_service_payload("climate", "set_swing_mode", "climate.living_room", &json!({})).is_err());
+        assert!(build_ha_service_payload("fan", "set_percentage", "fan.bedroom", &json!({})).is_err());
+        assert!(build_ha_service_payload("cover", "set_position", "cover.living_room_shutter", &json!({})).is_err());
     }
 
     /// Minimal loopback HTTP/1.1 server: `GET /api/states` returns one light when the bearer
