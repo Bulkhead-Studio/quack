@@ -24,6 +24,11 @@ WEB_MESA_DROPIN=$UNITS/home-companion-web.service.d/mesa-gmem.conf
 MESA_GMEM_FIXED=26.3.0-2
 UDEV_RULE=/etc/udev/rules.d/99-home-companion-backlight.rules
 NFT_FILE=/etc/nftables.d/home-companion.nft
+BTPROXY_NFT_FILE=/etc/nftables.d/btproxy.nft
+BTPROXY_LIMITS_DROPIN=$UNITS/btproxy.service.d/limits.conf
+BTPROXY_VERSION=0.7.4
+BTPROXY_URL=https://github.com/yuzi-co/btproxy/releases/download/v${BTPROXY_VERSION}/btproxy-linux-arm64.deb
+BTPROXY_SHA256=5653bc94125d45ef2dea73c961f60d0d6c2c1448eb24f32009a4cc989242b103
 ARCH_LIBS=/usr/lib/aarch64-linux-gnu
 
 # The Vosk model of each language the reflexes know (a characters/*/grammar/<lang>.toml in the bundle):
@@ -63,6 +68,8 @@ address are chosen on the device's screen at first start unless given here.
   --no-web              no Home Assistant view on the screen (default: on when the system has
                         WPE WebKit 2.54, thinksmart-view-debian WEB=1)
   --web                 the view on, or stop when WPE WebKit 2.54 is missing
+  --no-btproxy          do not install/configure yuzi-co/btproxy (default: on when hci0 is present)
+  --btproxy             install/configure yuzi-co/btproxy (ESPHome BLE proxy on TCP 6053)
   --no-reflexes         no reflexes: the Vosk models are not downloaded
   --keep-config         keep an existing configuration without asking (the default with --yes)
   --new-config          write a new configuration over an existing one (the old one is kept as *.prev)
@@ -75,7 +82,7 @@ address are chosen on the device's screen at first start unless given here.
 EOF
 }
 
-LANGUAGE='' DEVICE_NAME='' HA_URL='' AIRPLAY='' WEB='' REFLEXES=yes CONFIG_MODE='' YES='' DRY='' UNINSTALL='' PURGE=''
+LANGUAGE='' DEVICE_NAME='' HA_URL='' AIRPLAY='' WEB='' BTPROXY='' REFLEXES=yes CONFIG_MODE='' YES='' DRY='' UNINSTALL='' PURGE=''
 _keep=''
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -89,6 +96,8 @@ while [ $# -gt 0 ]; do
     --no-airplay) AIRPLAY=no ;;
     --web) WEB=yes ;;
     --no-web) WEB=no ;;
+    --btproxy) BTPROXY=yes ;;
+    --no-btproxy) BTPROXY=no ;;
     --no-reflexes) REFLEXES=no ;;
     --keep-config) CONFIG_MODE=keep ;;
     --new-config) CONFIG_MODE=new ;;
@@ -152,12 +161,13 @@ if [ -n "$UNINSTALL" ]; then
         have_unit "$u.service" && run systemctl disable --now "$u.service"
     done
     have_unit home-companion-update.path && run systemctl disable --now home-companion-update.path
-    for f in "$UNITS/home-companion.service" "$UNITS/home-companion-web.service" "$UNITS/home-companion-brain.service" "$UNITS/home-companion-update.service" "$UNITS/home-companion-update.path" "$UDEV_RULE" "$WEB_MESA_DROPIN"; do
+    for f in "$UNITS/home-companion.service" "$UNITS/home-companion-web.service" "$UNITS/home-companion-brain.service" "$UNITS/home-companion-update.service" "$UNITS/home-companion-update.path" "$UDEV_RULE" "$WEB_MESA_DROPIN" "$BTPROXY_LIMITS_DROPIN"; do
         [ -e "$f" ] && run rm -f "$f"
     done
     [ -d "$UNITS/home-companion.service.wants" ] && run rm -rf "$UNITS/home-companion.service.wants"
-    if [ -e "$NFT_FILE" ]; then
-        run rm -f "$NFT_FILE"
+    if [ -e "$NFT_FILE" ] || [ -e "$BTPROXY_NFT_FILE" ]; then
+        [ -e "$NFT_FILE" ] && run rm -f "$NFT_FILE"
+        [ -e "$BTPROXY_NFT_FILE" ] && run rm -f "$BTPROXY_NFT_FILE"
         systemctl -q is-active nftables 2>/dev/null && run systemctl reload nftables
     fi
     [ -d "$PREFIX" ] && run rm -rf "$PREFIX"
@@ -502,6 +512,71 @@ if [ -d /etc/nftables.d ] && grep -qs 'nftables.d' /etc/nftables.conf; then
     fi
 else
     warn "this system's firewall does not include /etc/nftables.d/*.nft (thinksmart-view-debian before v0.3-rc2): open TCP 8124, 10700, 10701 (and AirPlay TCP 6010-6011, UDP 6010-6012) from the LAN by hand"
+fi
+
+# ---------------------------------------------------------------- btproxy (ESPHome BLE proxy)
+if [ -z "$BTPROXY" ]; then
+    if [ -e /sys/class/bluetooth/hci0 ]; then
+        BTPROXY=yes
+    else
+        BTPROXY=no
+    fi
+fi
+if [ "$BTPROXY" = yes ]; then
+    say "Bluetooth proxy (btproxy $BTPROXY_VERSION)"
+    if installed btproxy && dpkg --compare-versions "$(pkg_version btproxy)" ge "$BTPROXY_VERSION" 2>/dev/null; then
+        note "btproxy $(pkg_version btproxy) already installed"
+    elif [ -n "$DRY" ]; then
+        printf '    + curl -fsSL %s && sha256sum verify && dpkg -i btproxy-linux-arm64.deb\n' "$BTPROXY_URL"
+    else
+        _btdeb=$(mktemp /tmp/btproxy-arm64.XXXXXX.deb)
+        curl -fsSL -o "$_btdeb" "$BTPROXY_URL"
+        printf '%s  %s\n' "$BTPROXY_SHA256" "$_btdeb" | sha256sum -c - >/dev/null || {
+            rm -f "$_btdeb"
+            die "btproxy $BTPROXY_VERSION SHA-256 verification failed"
+        }
+        dpkg -i "$_btdeb"
+        rm -f "$_btdeb"
+    fi
+    run mkdir -p "$UNITS/btproxy.service.d"
+    put "$HERE/packaging/btproxy-limits.conf" "$BTPROXY_LIMITS_DROPIN" 0644
+    if [ ! -s /etc/btproxy/config.json ] || [ "$(tr -d ' \n\r\t' < /etc/btproxy/config.json 2>/dev/null)" = '{}' ]; then
+        _bt_host=$(hostname -s 2>/dev/null || hostname)
+        _bt_slug=$(printf '%s' "$_bt_host" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')
+        if [ -n "$DEVICE_NAME" ]; then
+            _bt_friendly=$DEVICE_NAME
+        else
+            _bt_friendly=$(printf '%s' "$_bt_slug" | sed -E 's/^quack-ops-/quack-ops /; s/-/ /g')
+        fi
+        if [ -n "$DRY" ]; then
+            printf '    + write /etc/btproxy/config.json (name "%s", friendly-name "%s")\n' "$_bt_slug" "$_bt_friendly"
+        else
+            install -d -m 0700 /etc/btproxy
+            printf '{\n  "name": "%s",\n  "friendly-name": "%s"\n}\n' "$_bt_slug" "$_bt_friendly" > /etc/btproxy/config.json
+            chmod 600 /etc/btproxy/config.json
+        fi
+    else
+        note "btproxy: /etc/btproxy/config.json kept"
+    fi
+    if [ -d /etc/nftables.d ] && grep -qs 'nftables.d' /etc/nftables.conf; then
+        if [ -e "$BTPROXY_NFT_FILE" ] && cmp -s "$HERE/packaging/btproxy.nft" "$BTPROXY_NFT_FILE"; then
+            note "firewall: $BTPROXY_NFT_FILE unchanged"
+        else
+            [ -e "$BTPROXY_NFT_FILE" ] && run cp -p "$BTPROXY_NFT_FILE" "$BTPROXY_NFT_FILE.prev"
+            put "$HERE/packaging/btproxy.nft" "$BTPROXY_NFT_FILE" 0644
+            if [ -n "$DRY" ]; then
+                printf '    + nft -c -f /etc/nftables.conf && systemctl reload nftables\n'
+            elif nft -c -f /etc/nftables.conf; then
+                rm -f "$BTPROXY_NFT_FILE.prev"
+                systemctl -q is-active nftables && systemctl reload nftables
+            else
+                if [ -e "$BTPROXY_NFT_FILE.prev" ]; then mv -f "$BTPROXY_NFT_FILE.prev" "$BTPROXY_NFT_FILE"; else rm -f "$BTPROXY_NFT_FILE"; fi
+                die "the firewall rejects $BTPROXY_NFT_FILE (left as it was): see the nft error above"
+            fi
+        fi
+    fi
+    run systemctl daemon-reload
+    run systemctl enable --now btproxy.service
 fi
 
 # ---------------------------------------------------------------- libraries check

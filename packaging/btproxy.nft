@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# btproxy's inbound firewall rules, for thinksmart-view-debian's /etc/nftables.d/ (rule lines of its
+# input chain; $LAN_V4 and $LAN_V6 are the local network of the image's config.env). Install as
+# /etc/nftables.d/btproxy.nft, then `nft -c -f /etc/nftables.conf && systemctl reload nftables`.
+# Only from the LAN; discovery is mDNS (UDP 5353), already opened by the system image for avahi.
+
+ip saddr $LAN_V4 tcp dport 6053 accept comment "btproxy: ESPHome native API"
+ip6 saddr $LAN_V6 tcp dport 6053 accept comment "btproxy: ESPHome native API (IPv6)"
