@@ -300,7 +300,7 @@ def audit_unit01_hw_health(pre: dict, post: dict, journal: list[dict], timings: 
         issues.append("journal contains Rust panic ('panicked at')")
     if re.search(r"not-negotiated", body_text, re.IGNORECASE):
         issues.append("journal contains GStreamer 'not-negotiated'")
-    if re.search(r"alsa.*xrun|underrun", body_text, re.IGNORECASE):
+    if re.search(r"\b(?:xruns?|underruns?)\b(?!\s*=\s*0\b)", body_text, re.IGNORECASE):
         issues.append("journal contains ALSA xrun/underrun")
     if re.search(r"\b1007\b", body_text):
         issues.append("journal contains WebSocket error 1007")
@@ -2035,8 +2035,12 @@ def run_self_test() -> int:
         "rotation_to_portrait_ms": 110.0, "rotation_to_landscape_ms": 102.0,
         "kms_rendered_frames": 72, "kms_cpu_clock_failures": 0,
     }
-    clean_journal = [{"PRIORITY": "6", "MESSAGE": "INFO startup complete"}]
+    clean_journal = [{"PRIORITY": "6", "MESSAGE": "event=stats underruns=0 overruns=0"}]
     assert audit_unit01_hw_health(clean_pre, clean_post, clean_journal, clean_timings) == [], "expected clean audit pass"
+
+    for message in ("ALSA playback xrun", "event=stats underruns=2"):
+        issues = audit_unit01_hw_health(clean_pre, clean_post, [{"PRIORITY": "6", "MESSAGE": message}], clean_timings)
+        assert any("xrun/underrun" in issue for issue in issues)
 
     missing = audit_unit01_hw_health({}, {}, [], {})
     assert any("max_frame_cpu_ms measurement" in x for x in missing)
