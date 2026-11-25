@@ -8,6 +8,9 @@
 #[cfg(target_os = "linux")]
 mod fullscreenwindowadapter;
 
+#[cfg(all(target_os = "linux", feature = "quack-qa-frame-cpu"))]
+pub mod quack_qa_frame_cpu;
+
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 

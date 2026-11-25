@@ -19,7 +19,7 @@ name = "home-companion"
 path = "src/main.rs"
 
 [features]
-qa = ["audio/qa", "dep:i-slint-backend-testing"]
+qa = ["audio/qa", "dep:i-slint-backend-testing", "i-slint-backend-linuxkms?/quack-qa-frame-cpu"]
 default = ["simulator"]
 # Desktop window (winit, software renderer) and the laptop's microphone and speaker (cpal).
 simulator = ["slint/backend-winit", "slint/backend-winit-x11", "audio/cpal"]

@@ -826,7 +826,10 @@ mod tests {
             .unwrap(),
         );
         let (j1, c1) = good_pipe
-            .enqueue_create("Noa", None, Some("friendly cartoon fox"), Some("#03050d"), None)
+            .enqueue_create(
+                "Noa", None, Some("friendly cartoon fox"), Some("#03050d"),
+                Some(crate::character::CharacterPresence::new("pet", Some(110)).unwrap()),
+            )
             .unwrap();
         let (j2, c2) = good_pipe
             .enqueue_create("Noa", Some("noa"), None, None, None)
@@ -857,5 +860,10 @@ mod tests {
         assert!(noa.has_dnd_prop);
         assert!(noa.has_music_prop);
         assert!(noa.thumb_path.is_some());
+        let pack = catalog.get("noa").unwrap();
+        let manifest: toml::Table = std::fs::read_to_string(pack.dir.join("character.toml"))
+            .unwrap().parse().unwrap();
+        assert_eq!(manifest["presence"]["role"].as_str(), Some("pet"));
+        assert_eq!(manifest["presence"]["height_cm"].as_integer(), Some(110));
     }
 }

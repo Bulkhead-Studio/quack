@@ -2971,6 +2971,13 @@ impl QuackUiDriver {
         value["character_state"] = json!(self.switcher.as_ref()
             .and_then(CharacterSwitcher::qa_pose_state)
             .map(|state| format!("{state:?}")));
+        value["character_loaded_id"] = json!(self.switcher.as_ref().and_then(CharacterSwitcher::active_id));
+        #[cfg(all(target_os = "linux", feature = "gpu"))]
+        {
+            let stats = i_slint_backend_linuxkms::quack_qa_frame_cpu::snapshot();
+            value["kms_submitted_frames"] = json!(stats.submitted_frames);
+            value["kms_submitted_rotation"] = json!(stats.submitted_rotation);
+        }
         value["stage_mood"] = json!(self.stage_mood.as_str());
         value["stage_pose"] = json!(format!("{:?}", self.stage_pose));
         value["stage_order"] = json!(self.stage_members.iter().map(|member| &member.slug).collect::<Vec<_>>());
@@ -3040,6 +3047,8 @@ impl QuackUiDriver {
         let Some(lease) = self.qa.lease.take() else {
             return json!({ "released": false, "active": false });
         };
+        #[cfg(all(target_os = "linux", feature = "gpu"))]
+        i_slint_backend_linuxkms::quack_qa_frame_cpu::end_sample();
         if let Some(voice) = self.qa.voice.take() {
             voice.push(VoiceEvent::TurnComplete);
         }
@@ -3209,6 +3218,30 @@ impl QuackUiDriver {
         match name.as_str() {
             "qa.snapshot" => {
                 let _ = reply.send(Ok(self.qa_snapshot(screen)));
+            }
+            #[cfg(all(target_os = "linux", feature = "gpu"))]
+            "qa.frame_cpu" => {
+                use i_slint_backend_linuxkms::quack_qa_frame_cpu as sample;
+                let result = if self.qa.lease.is_none() {
+                    Err("qa.frame_cpu requires an active QA lease".into())
+                } else {
+                    match args["action"].as_str() {
+                        Some("start") => {
+                            sample::begin_sample();
+                            Ok(json!({"sampling": true}))
+                        }
+                        Some("stop") => {
+                            let stats = sample::end_sample();
+                            Ok(json!({
+                                "rendered_frames": stats.measured_frames,
+                                "clock_failures": stats.clock_failures,
+                                "max_frame_cpu_ms": stats.max_cpu_ns as f64 / 1_000_000.0,
+                            }))
+                        }
+                        _ => Err("qa.frame_cpu expects start or stop".into()),
+                    }
+                };
+                let _ = reply.send(result);
             }
             "qa.lease" => {
                 let action = args["action"].as_str().unwrap_or("acquire");

@@ -18,8 +18,10 @@ import base64
 import contextlib
 import io
 import json
+import math
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -163,12 +165,13 @@ def rgb_channel_stddevs(source) -> tuple[float, float, float]:
 def collect_unit01_hw_snapshot(ssh_cmd_base: list[str], host: str) -> dict:
     """Read live home-companion RSS, FDs, threads, and zombie process count on Unit 01."""
     script = r"""
-pid=$(pidof -s home-companion || pgrep -xo home-companion || true)
+set -euo pipefail
+pid=$(systemctl show --property=MainPID --value home-companion.service)
+test "$pid" -gt 0
 echo "PID=$pid"
-if [ -n "$pid" ] && [ -r "/proc/$pid/status" ]; then
-    awk '/^(VmRSS|Threads):/ { print $1, $2 }' "/proc/$pid/status"
-    echo "FDS=$(ls -1 "/proc/$pid/fd" 2>/dev/null | wc -l)"
-fi
+awk '/^(VmRSS|Threads):/ { print $1, $2 }' "/proc/$pid/status"
+fds=$(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 -printf '.' | wc -c)
+echo "FDS=$fds"
 echo "---PS---"
 ps -eo stat=,ppid=,comm=
 """
@@ -181,9 +184,9 @@ ps -eo stat=,ppid=,comm=
         check=True,
     )
     pid = None
-    rss_kb = 0
-    threads = 0
-    fds = 0
+    rss_kb = None
+    threads = None
+    fds = None
     zombies = 0
     zombie_lines = []
     in_ps = False
@@ -214,64 +217,86 @@ ps -eo stat=,ppid=,comm=
         "rss_kb": rss_kb,
         "threads": threads,
         "fds": fds,
-        "zombies": zombies,
+        "zombies": zombies if in_ps else None,
         "zombie_lines": zombie_lines,
     }
 
 
-def collect_unit01_journal(ssh_cmd_base: list[str], host: str, since_epoch: int) -> str:
-    """Fetch journalctl output for home-companion since the given UNIX timestamp."""
+def collect_unit01_journal(ssh_cmd_base: list[str], host: str, *argv: str) -> list[dict]:
+    """Fetch structured Unit 01 journal entries without comparing host/device clocks."""
+    args = ["journalctl", "-u", "home-companion.service", "--no-pager", "--output=json", *argv]
     res = subprocess.run(
-        [*ssh_cmd_base, host, "journalctl", "-u", "home-companion", "--since", f"@{since_epoch}", "--no-pager"],
+        [*ssh_cmd_base, host, shlex.join(args)],
         text=True,
         capture_output=True,
         timeout=15,
         check=True,
     )
-    return res.stdout
+    return [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
 
 
-def _strip_journal_prefix(line: str) -> str:
-    # Strip standard systemd prefix `Nov 25 22:10:07 host unit[pid]: ` to avoid matching PID/time.
-    match = re.match(r"^[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\S+\s+\S+?\[\d+\]:\s*(.*)$", line)
-    return match.group(1) if match else line
+MIN_RENDERED_FRAMES = 30
+UNIT01_RSS_LIMIT_MIB = 120  # v1 roadmap and auto-portrait hardware gate.
 
 
-def audit_unit01_hw_health(pre: dict, post: dict, journal_text: str, timings: dict) -> list[str]:
-    """Validate Unit 01 resource stability, frame/open timings, and clean journald logs."""
+def audit_unit01_hw_health(pre: dict, post: dict, journal: list[dict], timings: dict) -> list[str]:
+    """Validate Unit 01 resource evidence, actual KMS CPU and action timings, and clean logs."""
     issues = []
-    if pre.get("pid") and post.get("pid") and pre["pid"] != post["pid"]:
-        issues.append(f"home-companion PID changed mid-run ({pre['pid']} -> {post['pid']})")
+    valid = {}
+    for label, snapshot in (("pre-tour", pre), ("post-tour", post)):
+        good = True
+        for key in ("pid", "rss_kb", "threads", "fds", "zombies"):
+            value = snapshot.get(key)
+            if type(value) is not int or value < (0 if key == "zombies" else 1):
+                issues.append(f"{label} {key} measurement is missing or invalid")
+                good = False
+        valid[label] = good
+    if all(valid.values()):
+        if pre["pid"] != post["pid"]:
+            issues.append(f"home-companion PID changed mid-run ({pre['pid']} -> {post['pid']})")
+        rss_delta_mib = (post["rss_kb"] - pre["rss_kb"]) / 1024.0
+        if rss_delta_mib > 35.0:
+            issues.append(f"VmRSS grew by {rss_delta_mib:.1f} MiB (> 35.0 MiB limit)")
+        fd_delta = post["fds"] - pre["fds"]
+        if fd_delta > 16:
+            issues.append(f"Open FDs grew by {fd_delta} (> 16 limit)")
+        thread_delta = post["threads"] - pre["threads"]
+        if thread_delta > 8:
+            issues.append(f"Thread count grew by {thread_delta} (> 8 limit)")
+    for label, snapshot in (("pre-tour", pre), ("post-tour", post)):
+        if not valid[label]:
+            continue
+        rss_mib = snapshot["rss_kb"] / 1024
+        if rss_mib >= UNIT01_RSS_LIMIT_MIB:
+            issues.append(f"{label} VmRSS={rss_mib:.1f} MiB (requires < {UNIT01_RSS_LIMIT_MIB} MiB)")
+        if snapshot["zombies"]:
+            issues.append(f"{label} detected {snapshot['zombies']} zombie processes")
 
-    rss_delta_mib = (post.get("rss_kb", 0) - pre.get("rss_kb", 0)) / 1024.0
-    if rss_delta_mib > 35.0:
-        issues.append(f"VmRSS grew by {rss_delta_mib:.1f} MiB (> 35.0 MiB limit)")
+    for name, limit in (("max_frame_cpu_ms", 16.6), ("home_open_ms", 600.0),
+                        ("character_switch_ms", 250.0), ("rotation_to_portrait_ms", 250.0),
+                        ("rotation_to_landscape_ms", 250.0)):
+        value = timings.get(name)
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            issues.append(f"{name} measurement is missing or invalid")
+        elif value >= limit:
+            issues.append(f"{name}={value:.2f} ms (requires < {limit:.1f} ms)")
+    frames = timings.get("kms_rendered_frames")
+    if type(frames) is not int or frames < MIN_RENDERED_FRAMES:
+        issues.append(f"KMS CPU sample requires at least {MIN_RENDERED_FRAMES} successful frames (got {frames})")
+    clock_failures = timings.get("kms_cpu_clock_failures")
+    if type(clock_failures) is not int or clock_failures != 0:
+        issues.append("KMS thread CPU clock was unavailable or failed during sampling")
 
-    fd_delta = post.get("fds", 0) - pre.get("fds", 0)
-    if fd_delta > 16:
-        issues.append(f"Open FDs grew by {fd_delta} (> 16 limit)")
-
-    thread_delta = post.get("threads", 0) - pre.get("threads", 0)
-    if thread_delta > 8:
-        issues.append(f"Thread count grew by {thread_delta} (> 8 limit)")
-
-    zombies = post.get("zombies", 0)
-    if zombies != 0:
-        issues.append(f"Detected {zombies} zombie processes ({post.get('zombie_lines', [])})")
-
-    max_tick = float(timings.get("max_ui_tick_ms", 0.0))
-    if max_tick > 16.6:
-        issues.append(f"max_ui_tick_ms={max_tick:.2f}ms (> 16.6ms budget)")
-
-    if "home_open_ms" in timings:
-        home_open = float(timings["home_open_ms"])
-        if home_open > 600.0:
-            issues.append(f"home_open_ms={home_open:.1f}ms (> 600.0ms budget)")
-
-    body_lines = [_strip_journal_prefix(line) for line in journal_text.splitlines()]
-    body_text = "\n".join(body_lines)
-
-    if re.search(r"panicked at", body_text):
+    messages = [str(entry.get("MESSAGE", "")) for entry in journal]
+    body_text = "\n".join(messages)
+    severe = sum(
+        str(entry.get("PRIORITY", "")) in ("0", "1", "2", "3")
+        or re.search(r"\b(?:ERROR|CRITICAL|PANIC)\b", message) is not None
+        for entry, message in zip(journal, messages)
+    )
+    if severe:
+        issues.append(f"journal contains {severe} error, critical or panic entries")
+    if re.search(r"panicked at", body_text, re.IGNORECASE):
         issues.append("journal contains Rust panic ('panicked at')")
     if re.search(r"not-negotiated", body_text, re.IGNORECASE):
         issues.append("journal contains GStreamer 'not-negotiated'")
@@ -282,7 +307,6 @@ def audit_unit01_hw_health(pre: dict, post: dict, journal_text: str, timings: di
     ebusy_hits = len(re.findall(r"\bEBUSY\b", body_text))
     if ebusy_hits >= 5:
         issues.append(f"journal contains EBUSY loop ({ebusy_hits} occurrences >= 5)")
-
     return issues
 
 
@@ -693,9 +717,19 @@ def run_workflows(
     pre_hw = None
     post_hw = None
     hw_audit = None
-    run_start_epoch = int(time.time())
-    if unit01 and ssh_ctx is not None:
-        pre_hw = collect_unit01_hw_snapshot(ssh_ctx[0], ssh_ctx[1])
+    journal_cursor = None
+    telemetry_errors = []
+    if unit01:
+        try:
+            if ssh_ctx is None:
+                raise RuntimeError("Unit 01 telemetry requires its SSH session")
+            pre_hw = collect_unit01_hw_snapshot(*ssh_ctx)
+            recent = collect_unit01_journal(*ssh_ctx, "-n", "1")
+            journal_cursor = recent[-1].get("__CURSOR") if recent else None
+            if not journal_cursor:
+                raise RuntimeError("no readable Unit 01 service journal cursor")
+        except Exception as exc:
+            telemetry_errors.append(f"Unable to collect pre-tour telemetry ({type(exc).__name__})")
 
     def check(workflow: str, condition: bool, detail: str):
         workflow_results.append({"workflow": workflow, "ok": bool(condition), "detail": detail})
@@ -1011,12 +1045,13 @@ def run_workflows(
                 time.sleep(0.04)
                 home_snap = client.call("qa.snapshot")
             home_ms = (time.monotonic() - t0) * 1000.0
-            timings["home_open_ms"] = home_ms
+            if home_snap["page"] == "home-app" and home_snap["home_tile_count"] > 0:
+                timings["home_open_ms"] = home_ms
             time.sleep(0.3)
             grab("09-home-app", annotate=False, expect_non_black=0.01)
 
             home_budget = 600.0 if unit01 else 1500.0
-            check("04-gate3-home-open", home_snap["page"] == "home-app" and home_ms < home_budget,
+            check("04-gate3-home-open", "home_open_ms" in timings and home_ms < home_budget,
                   f"tiles={home_snap['home_tile_count']} open_ms={home_ms:.0f}")
 
             home_tree = client.call("qa.ui_tree")
@@ -1567,6 +1602,76 @@ def run_workflows(
             client.call("display.orientation_set", mode="landscape")
             client.call("qa.wait_for", portrait=False, timeout_ms=4000)
 
+        if unit01:
+            with collect_workflow("unit01-kms-character-latency"):
+                reset_clock()
+                client.call("settings.patch", character_visible=True, presence_auto_sync=False,
+                            custom_family_group=[])
+                before = client.call("qa.wait_for", character_ready=True, timeout_ms=3000)["snapshot"]
+                current = before.get("character_loaded_id")
+                if not current:
+                    raise RuntimeError("cannot identify the initially loaded character")
+                kits = client.call("character.list")["characters"]
+                target = next((kit["id"] for kit in kits if kit["enabled"] and kit["id"] != current), None)
+                if target is None:
+                    raise RuntimeError("character switch measurement requires two enabled kits")
+                started = time.monotonic()
+                client.call("character.set", id=target)
+                changed = client.call("qa.wait_for", page="home", character_ready=True,
+                                      character_loaded_id=target, stage_order=[target], timeout_ms=3000)["snapshot"]
+                previous = changed["kms_submitted_frames"]
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    shown = client.call("qa.snapshot")
+                    if shown["kms_submitted_frames"] > previous:
+                        timings["character_switch_ms"] = (time.monotonic() - started) * 1000
+                        break
+                    time.sleep(0.005)
+
+            with collect_workflow("unit01-kms-rotation-latency"):
+                reset_clock()
+                client.call("qa.wait_for", kms_submitted_rotation=270, portrait=False, timeout_ms=3000)
+                for orientation, degrees, viewport in (
+                    ("portrait", 0, (800, 1280)), ("landscape", 270, (1280, 800)),
+                ):
+                    before = client.call("qa.snapshot")
+                    if before.get("kms_submitted_rotation") == degrees:
+                        raise RuntimeError(f"screen already at the {orientation} KMS rotation")
+                    started = time.monotonic()
+                    client.call("display.orientation_set", mode=orientation)
+                    rotated = client.call(
+                        "qa.wait_for", kms_submitted_rotation=degrees, portrait=orientation == "portrait",
+                        viewport_width=viewport[0], viewport_height=viewport[1], timeout_ms=3000,
+                    )["snapshot"]
+                    if rotated["kms_submitted_frames"] <= before["kms_submitted_frames"]:
+                        raise RuntimeError(f"no new KMS frame submitted for {orientation}")
+                    timings[f"rotation_to_{orientation}_ms"] = (time.monotonic() - started) * 1000
+
+            with collect_workflow("unit01-frame-cpu"):
+                reset_clock()
+                client.call("display.orientation_set", mode="landscape")
+                client.call("qa.wait_for", portrait=False, timeout_ms=3000)
+                client.call("qa.act", action="swipe", dispatch=dispatch, points=[[640, 18], [640, 310]],
+                            duration_ms=260, settle_ms=350)
+                client.call("qa.wait_for", control_open=True, settled=True, timeout_ms=3000)
+                # Warm the visible slider before sampling. Avoid recorder/screenshot work in this window.
+                client.call("qa.act", action="drag", dispatch=dispatch, points=[[360, 400], [680, 400]],
+                            duration_ms=600, settle_ms=150)
+                start_volume = client.call("qa.snapshot")["volume"]
+                client.call("qa.frame_cpu", action="start")
+                try:
+                    for start_x, end_x in ((680, 360), (360, 680), (680, 360)):
+                        client.call("qa.act", action="drag", dispatch=dispatch,
+                                    points=[[start_x, 400], [end_x, 400]], duration_ms=760, settle_ms=0)
+                finally:
+                    sample = client.call("qa.frame_cpu", action="stop")
+                    timings["kms_rendered_frames"] = sample["rendered_frames"]
+                    timings["kms_cpu_clock_failures"] = sample["clock_failures"]
+                    timings["max_frame_cpu_ms"] = sample["max_frame_cpu_ms"]
+                end = client.call("qa.snapshot")
+                check("10-unit01-frame-cpu-workload", end["control_open"] and end["volume"] != start_volume,
+                      "warmed Control Tray slider changed during the CPU sample")
+
         if stage_fixtures:
             with collect_workflow("stage-fixtures"):
                 def wait_for_stage(predicate, detail, timeout=8):
@@ -1781,15 +1886,27 @@ def run_workflows(
                     check("00-qa-lease-settings-restored", False,
                           f"could not verify settings restoration ({type(exc).__name__})")
 
-    if unit01 and ssh_ctx is not None and pre_hw is not None:
-        post_hw = collect_unit01_hw_snapshot(ssh_ctx[0], ssh_ctx[1])
-        journal_text = collect_unit01_journal(ssh_ctx[0], ssh_ctx[1], run_start_epoch)
-        hw_issues = audit_unit01_hw_health(pre_hw, post_hw, journal_text, timings)
+    if unit01:
+        journal = []
+        if ssh_ctx is not None:
+            try:
+                post_hw = collect_unit01_hw_snapshot(*ssh_ctx)
+            except Exception as exc:
+                telemetry_errors.append(f"Unable to collect post-tour resource telemetry ({type(exc).__name__})")
+            if journal_cursor:
+                try:
+                    journal = collect_unit01_journal(*ssh_ctx, "--after-cursor", journal_cursor)
+                except Exception as exc:
+                    telemetry_errors.append(f"Unable to collect service journal ({type(exc).__name__})")
+        hw_issues = telemetry_errors + audit_unit01_hw_health(pre_hw or {}, post_hw or {}, journal, timings)
         hw_audit = {
             "pre": pre_hw,
             "post": post_hw,
+            "timings": timings,
+            "journal_entries": len(journal),
             "issues": hw_issues,
         }
+        (out_dir / "hw-telemetry.json").write_text(json.dumps(hw_audit, indent=2), encoding="utf-8")
         check("10-unit01-hw-telemetry", len(hw_issues) == 0, "; ".join(hw_issues) if hw_issues else "clean HW & logs")
 
     sheet = build_contact_sheet(out_dir, captures)
@@ -1840,24 +1957,43 @@ def run_self_test() -> int:
     """Run offline unit checks for telemetry auditing, pixel diffs, contact sheet, and MP4 encoding."""
     clean_pre = {"pid": 1234, "rss_kb": 100 * 1024, "threads": 12, "fds": 40, "zombies": 0}
     clean_post = {"pid": 1234, "rss_kb": 112 * 1024, "threads": 14, "fds": 45, "zombies": 0}
-    clean_timings = {"max_ui_tick_ms": 8.4, "home_open_ms": 220.0}
-    clean_journal = "Nov 25 22:10:07 host home-companion[1234]: INFO startup complete\n"
+    clean_timings = {
+        "max_frame_cpu_ms": 8.4, "home_open_ms": 220.0, "character_switch_ms": 141.0,
+        "rotation_to_portrait_ms": 110.0, "rotation_to_landscape_ms": 102.0,
+        "kms_rendered_frames": 72, "kms_cpu_clock_failures": 0,
+    }
+    clean_journal = [{"PRIORITY": "6", "MESSAGE": "INFO startup complete"}]
     assert audit_unit01_hw_health(clean_pre, clean_post, clean_journal, clean_timings) == [], "expected clean audit pass"
 
+    missing = audit_unit01_hw_health({}, {}, [], {})
+    assert any("max_frame_cpu_ms measurement" in x for x in missing)
+    assert any("home_open_ms measurement" in x for x in missing)
+    assert any("character_switch_ms measurement" in x for x in missing)
+    assert any("rotation_to_portrait_ms measurement" in x for x in missing)
+    assert any("post-tour fds measurement" in x for x in missing)
+    assert audit_unit01_hw_health(clean_pre, clean_post, [], clean_timings) == []
+    edge = {**clean_timings, "max_frame_cpu_ms": 16.6, "kms_rendered_frames": MIN_RENDERED_FRAMES - 1}
+    edge_issues = audit_unit01_hw_health(clean_pre, clean_post, clean_journal, edge)
+    assert any("max_frame_cpu_ms" in x for x in edge_issues)
+    assert any("successful frames" in x for x in edge_issues)
+
     rss_leak = {**clean_post, "rss_kb": 150 * 1024}
-    assert any("VmRSS" in x for x in audit_unit01_hw_health(clean_pre, rss_leak, clean_journal, clean_timings))
+    assert any("VmRSS grew" in x for x in audit_unit01_hw_health(clean_pre, rss_leak, clean_journal, clean_timings))
+    rss_high = {**clean_post, "rss_kb": UNIT01_RSS_LIMIT_MIB * 1024}
+    assert any("post-tour VmRSS=" in x for x in audit_unit01_hw_health(clean_pre, rss_high, clean_journal, clean_timings))
 
     zombie_post = {**clean_post, "zombies": 1, "zombie_lines": ["Z 1234 helper"]}
     assert any("zombie" in x for x in audit_unit01_hw_health(clean_pre, zombie_post, clean_journal, clean_timings))
 
-    gst_issues = audit_unit01_hw_health(clean_pre, clean_post, "GStreamer error: not-negotiated", clean_timings)
-    assert any("not-negotiated" in x for x in gst_issues)
-
-    ws_issues = audit_unit01_hw_health(clean_pre, clean_post, "Nov 25 22:10:07 host home-companion[1234]: WebSocket close 1007", clean_timings)
-    assert any("1007" in x for x in ws_issues)
-
-    ebusy_issues = audit_unit01_hw_health(clean_pre, clean_post, "EBUSY\n" * 5, clean_timings)
-    assert any("EBUSY" in x for x in ebusy_issues)
+    for msg, priority, expected in (
+        ("GStreamer error: not-negotiated", "6", "not-negotiated"),
+        ("WebSocket close 1007", "6", "1007"),
+        ("EBUSY " * 5, "6", "EBUSY"),
+        ("Renderer failed", "3", "error, critical or panic"),
+        (" ERROR renderer failed", "6", "error, critical or panic"),
+    ):
+        journal_issues = audit_unit01_hw_health(clean_pre, clean_post, [{"MESSAGE": msg, "PRIORITY": priority}], clean_timings)
+        assert any(expected in x for x in journal_issues), journal_issues
 
     img1 = Image.new("RGB", (640, 400), (10, 20, 30))
     img2 = Image.new("RGB", (640, 400), (110, 120, 130))

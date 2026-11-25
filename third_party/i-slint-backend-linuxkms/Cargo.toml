@@ -32,6 +32,7 @@ rustdoc-args = ["--generate-link-to-definition"]
 
 [features]
 default = []
+quack-qa-frame-cpu = ["nix/time"]
 libinput = [
     "dep:input",
     "dep:xkbcommon",
