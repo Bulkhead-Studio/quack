@@ -3324,6 +3324,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let level = args
                         .get("level")
+                        .or_else(|| args.get("sensitivity"))
                         .and_then(Value::as_str)
                         .and_then(normalize_wake_sensitivity)
                         .ok_or_else(|| tool_err("level must be less, normal, or more"))?;
@@ -3369,6 +3370,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let phrase = args.get("phrase").and_then(Value::as_str).map(String::from);
                     let language_hint = args
                         .get("language_hint")
+                        .or_else(|| args.get("language"))
                         .and_then(Value::as_str)
                         .map(String::from);
                     let append_to_id = args
@@ -4796,5 +4798,176 @@ mod tests {
             .await;
         assert!(back_auto.ok, "{:?}", back_auto.output);
         assert_eq!(rt.ctx.settings.get().orientation_mode, OrientationMode::Auto);
+    }
+
+    #[tokio::test]
+    async fn wake_tools_enforce_four_slot_cap_sensitivity_undo_and_language_hint() {
+        use crate::state::{WakeEnrollSnapshot, WakeModelSummary, WakeToolBackend};
+        use std::sync::Mutex;
+
+        struct MockWakeBackend {
+            models: Mutex<Vec<WakeModelSummary>>,
+            enrolling: Mutex<bool>,
+        }
+        impl WakeToolBackend for MockWakeBackend {
+            fn list_models(&self, active_ids: &[String]) -> Vec<WakeModelSummary> {
+                self.models
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(|mut m| {
+                        m.active = active_ids.iter().any(|a| a == &m.id);
+                        m
+                    })
+                    .collect()
+            }
+            fn enroll_start(
+                &self,
+                phrase: Option<String>,
+                language_hint: Option<String>,
+                _append_to_id: Option<String>,
+            ) -> Result<WakeEnrollSnapshot, String> {
+                *self.enrolling.lock().unwrap() = true;
+                Ok(WakeEnrollSnapshot {
+                    active: true,
+                    stage: "recording".into(),
+                    id: "quack_he".into(),
+                    phrase: phrase.unwrap_or_else(|| "היי קוואק".into()),
+                    language_hint,
+                    takes_required: 4,
+                    ..Default::default()
+                })
+            }
+            fn enroll_status(&self) -> WakeEnrollSnapshot {
+                let active = *self.enrolling.lock().unwrap();
+                WakeEnrollSnapshot {
+                    active,
+                    stage: if active {
+                        "recording".into()
+                    } else {
+                        "idle".into()
+                    },
+                    ..Default::default()
+                }
+            }
+            fn enroll_cancel(&self) -> WakeEnrollSnapshot {
+                *self.enrolling.lock().unwrap() = false;
+                self.enroll_status()
+            }
+            fn delete_model(&self, id: &str) -> Result<bool, String> {
+                let mut g = self.models.lock().unwrap();
+                let before = g.len();
+                g.retain(|m| m.id != id || m.read_only);
+                Ok(g.len() < before)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-wake-tools-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = QuackRuntimeConfig::new(dir.clone());
+        cfg.locale = LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+        let rt = QuackRuntime::new(cfg).unwrap();
+        rt.ctx.attach_wake_backend(Arc::new(MockWakeBackend {
+            models: Mutex::new(vec![
+                WakeModelSummary {
+                    id: "okay_nabu".into(),
+                    phrase: "Okay Nabu".into(),
+                    engine: "micro_wake_word".into(),
+                    language_hint: Some("en".into()),
+                    active: true,
+                    user_recorded: false,
+                    voice_clusters: 0,
+                    read_only: true,
+                },
+                WakeModelSummary {
+                    id: "quack_he".into(),
+                    phrase: "היי קוואק".into(),
+                    engine: "rustpotter".into(),
+                    language_hint: Some("he".into()),
+                    active: false,
+                    user_recorded: true,
+                    voice_clusters: 2,
+                    read_only: false,
+                },
+            ]),
+            enrolling: Mutex::new(false),
+        }));
+
+        // 1. Set 2 concurrent active wake words.
+        let set_ok = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "wake.set_active",
+                json!({ "ids": ["okay_nabu", "quack_he"] }),
+            )
+            .await;
+        assert!(set_ok.ok, "{:?}", set_ok.output);
+        assert_eq!(rt.ctx.settings.get().active_wake_words, vec!["okay_nabu", "quack_he"]);
+
+        // 2. Reject >4 active wake words cleanly.
+        let too_many = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "wake.set_active",
+                json!({ "ids": ["a", "b", "c", "d", "e"] }),
+            )
+            .await;
+        assert!(!too_many.ok);
+
+        // 3. Sensitivity & Undo.
+        let sens = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "wake_set_sensitivity",
+                json!({ "sensitivity": "more" }),
+            )
+            .await;
+        assert!(sens.ok);
+        assert_eq!(rt.ctx.settings.get().wake_sensitivity, "more");
+        let undone = rt.invoke(CallerPrincipal::TouchUi, "settings.undo", json!({})).await;
+        assert!(undone.ok);
+        assert_eq!(rt.ctx.settings.get().wake_sensitivity, "normal");
+
+        // 4. Enrollment lifecycle + wake.list + wake.delete.
+        let started = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "wake.enroll_start",
+                json!({ "phrase": "היי קוואק", "language": "he" }),
+            )
+            .await;
+        assert!(started.ok);
+        assert_eq!(started.output["stage"], "recording");
+        let cancelled = rt.invoke(CallerPrincipal::TouchUi, "wake.enroll_cancel", json!({})).await;
+        assert!(cancelled.ok);
+        assert_eq!(cancelled.output["stage"], "idle");
+
+        let listed = rt.invoke(CallerPrincipal::ExternalMcp, "wake.list", json!({})).await;
+        assert!(listed.ok);
+        assert_eq!(listed.output["models"].as_array().unwrap().len(), 2);
+
+        let deleted = rt
+            .invoke(CallerPrincipal::TouchUi, "wake.delete", json!({ "id": "quack_he" }))
+            .await;
+        assert!(deleted.ok);
+        assert_eq!(deleted.output["deleted"], true);
+
+        // 5. Soft opening-language bias from wake_language_hint.
+        let prompt_he = rt.prompt_preview_with_wake_hint(None, Some("he"));
+        assert!(prompt_he.contains("Hebrew"), "{prompt_he}");
+        assert_eq!(rt.ctx.language_for_transcript_with_hint("", Some("ru")), "ru");
+        assert_eq!(rt.ctx.language_for_transcript_with_hint("שלום", Some("en")), "he");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

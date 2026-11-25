@@ -28,7 +28,8 @@ use home_companion::ui::screen::{load_pose, save_png};
 use home_companion::ui::sounds_bench::validate_pack_visual;
 use home_companion::ui::{
     CardView, CharacterTileView, FamilySpriteView, HomeSceneView, HomeTileView, JobCardView, MusicView,
-    QuackSettingsView, Screen, SoundPackTileView, YouTubeVideoView,
+    QuackSettingsView, Screen, SoundPackTileView, WakeEnrollView, WakePresetItemView,
+    WakeWordItemView, WakeWordsPageView, YouTubeVideoView,
 };
 use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
 
@@ -86,7 +87,7 @@ fn tapered_wave(bars: usize, peak: f32) -> Vec<f32> {
     (0..bars)
         .map(|i| {
             let t = i as f32 / (bars.saturating_sub(1).max(1)) as f32;
-            let env = (std::f32::consts::PI * t).sin().powf(1.85);
+            let env = (std::f32::consts::PI * t).sin().max(0.0).powf(1.85);
             let ripple = 0.58 + 0.42 * ((i as f32 * 0.72).sin().abs());
             (env * ripple * peak).clamp(0.02, 1.0)
         })
@@ -1512,8 +1513,8 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         brightness: 80,
         focus_mode: quack_agent::FocusMode::Sleep,
         focus_subtitle: "Synced with Home".into(),
-        wake_word_label: "Okay Nabu".into(),
-        wake_word_subtitle: "4 installed · tap to switch".into(),
+        wake_word_label: format!("Okay Nabu · {}", wrap_rtl_isolate("היי קוואק")),
+        wake_word_subtitle: "2 of 4 active".into(),
         wake_word_switchable: true,
         orientation_mode: quack_agent::OrientationMode::Auto,
         orientation_sensor_available: true,
@@ -1642,4 +1643,147 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         assert!(count_bright_pixels(&s28, 40, 120, 600, 680, 40) > 10_000);
         assert!(count_bright_pixels(&s28, 680, 120, 1240, 680, 40) > 10_000);
     }
+
+    // 29. 29-wake-words-page.png (Multilingual EN + HE + RU Wake Words manager, up to 4 active)
+    w.set_wake_words_page(&WakeWordsPageView {
+        items: vec![
+            WakeWordItemView {
+                id: "quack_he".into(),
+                phrase: "היי קוואק".into(),
+                subtitle: "Hebrew · Recorded · 2 voices".into(),
+                active: true,
+                user_recorded: true,
+                can_add_voice: true,
+                read_only: false,
+            },
+            WakeWordItemView {
+                id: "quack_ru".into(),
+                phrase: "Привет Квак".into(),
+                subtitle: "Russian · Recorded · 1 voice".into(),
+                active: true,
+                user_recorded: true,
+                can_add_voice: true,
+                read_only: false,
+            },
+            WakeWordItemView {
+                id: "okay_nabu".into(),
+                phrase: "Okay Nabu".into(),
+                subtitle: "English · Built-in".into(),
+                active: true,
+                user_recorded: false,
+                can_add_voice: false,
+                read_only: true,
+            },
+            WakeWordItemView {
+                id: "hey_jarvis".into(),
+                phrase: "Hey Jarvis".into(),
+                subtitle: "English · Built-in".into(),
+                active: false,
+                user_recorded: false,
+                can_add_voice: false,
+                read_only: true,
+            },
+        ],
+        active_count: 3,
+        max_active: 4,
+        sensitivity: "normal".into(),
+        toast: String::new(),
+    });
+    w.set_wake_enroll(&WakeEnrollView::default());
+    w.set_page("wake-words");
+    let s29 = render_and_save(w, &out_dir, "29-wake-words-page.png");
+    let bg29 = pixel_at(&s29, 16, 200);
+    assert_eq!((bg29.r, bg29.g, bg29.b), (0, 0, 0), "Wake Words page bg must be #000000");
+    assert!(find_gold_ring_center_x(&s29).abs_diff(640) <= 3);
+    assert_eq!(count_bright_pixels(&s29, 300, 772, 980, 798, 40), 0);
+
+    // 30. 30-wake-enroll-step1.png (Localized 3-language Quack preset picker + Custom)
+    let presets = vec![
+        WakePresetItemView {
+            language_code: "en".into(),
+            language_label: "English".into(),
+            phrase: "Hey Quack".into(),
+        },
+        WakePresetItemView {
+            language_code: "he".into(),
+            language_label: "עברית".into(),
+            phrase: "היי קוואק".into(),
+        },
+        WakePresetItemView {
+            language_code: "ru".into(),
+            language_label: "Русский".into(),
+            phrase: "Привет Квак".into(),
+        },
+    ];
+    w.set_wake_enroll(&WakeEnrollView {
+        open: true,
+        step: 1,
+        phase: "choose_preset".into(),
+        phrase: "היי קוואק".into(),
+        status_title: "Choose a wake phrase".into(),
+        feedback: String::new(),
+        feedback_error: false,
+        takes_done: 0,
+        takes_total: 4,
+        voice_clusters: 0,
+        can_add_voice: false,
+        test_hits: 0,
+        heard_flash: false,
+        can_save: false,
+        selected_preset: 1,
+        custom_selected: false,
+        presets: presets.clone(),
+        wave: vec![0.1; 16],
+    });
+    let s30 = render_and_save(w, &out_dir, "30-wake-enroll-step1.png");
+    assert!(count_bright_pixels(&s30, 300, 150, 980, 650, 120) > 1500);
+
+    // 31. 31-wake-enroll-step2.png (Hands-free 4-take recorder with Mint gold wave & dots)
+    w.set_wake_enroll(&WakeEnrollView {
+        open: true,
+        step: 2,
+        phase: "recording".into(),
+        phrase: "היי קוואק".into(),
+        status_title: "Take 3 of 4".into(),
+        feedback: "Nice — try a little further back".into(),
+        feedback_error: false,
+        takes_done: 2,
+        takes_total: 4,
+        voice_clusters: 0,
+        can_add_voice: false,
+        test_hits: 0,
+        heard_flash: false,
+        can_save: false,
+        selected_preset: 1,
+        custom_selected: false,
+        presets: presets.clone(),
+        wave: tapered_wave(16, 0.85),
+    });
+    let s31 = render_and_save(w, &out_dir, "31-wake-enroll-step2.png");
+    assert!(count_bright_pixels(&s31, 450, 220, 830, 560, 120) > 1200);
+
+    // 32. 32-wake-enroll-step3.png (Live verification "Heard it!" + Add Voice + Save & Turn On)
+    w.set_wake_enroll(&WakeEnrollView {
+        open: true,
+        step: 3,
+        phase: "testing".into(),
+        phrase: "היי קוואק".into(),
+        status_title: "Heard it! (2×)".into(),
+        feedback: "Heard it!".into(),
+        feedback_error: false,
+        takes_done: 4,
+        takes_total: 4,
+        voice_clusters: 1,
+        can_add_voice: true,
+        test_hits: 2,
+        heard_flash: true,
+        can_save: true,
+        selected_preset: 1,
+        custom_selected: false,
+        presets,
+        wave: tapered_wave(16, 0.92),
+    });
+    let s32 = render_and_save(w, &out_dir, "32-wake-enroll-step3.png");
+    assert!(count_bright_pixels(&s32, 320, 200, 960, 660, 120) > 2000);
+    w.set_wake_enroll(&WakeEnrollView::default());
 }

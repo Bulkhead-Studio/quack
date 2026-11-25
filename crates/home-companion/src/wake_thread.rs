@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! The wake word thread: consumes the capture frames. In `Wake` mode it runs the detector
+//! The wake word thread: consumes the capture frames. In `Wake` mode it runs the detector(s)
 //! and reports detections; in `Stream` mode it bypasses the detector and forwards the frames
-//! to the core (which writes them to Home Assistant); in `Off` mode it drops them.
+//! to the core; in `Enroll` mode it forwards frames non-blockingly to the on-device enrollment
+//! worker; in `Off` mode it drops them.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use audio::CaptureFrame;
+use wakeword::WakeDetectorGroup;
 
 use crate::core::{CoreEvent, MicControl, MicMode};
 
 /// Frames of audio from before a detection sent with the utterance (8 x 20 ms).
 const PRE_ROLL_FRAMES: usize = 8;
 
+/// Legacy single-detector wake thread (preserved for stock Alfred mode & legacy integration tests).
 pub fn spawn(
     frames: Receiver<CaptureFrame>,
     mut detector: Option<wakeword::Detector>,
@@ -122,11 +126,6 @@ pub fn spawn(
                         }
                         match result {
                             Ok(Some(det)) => {
-                                // Forward the very next frame: people often go on speaking right
-                                // after "Okay Alfred", and the frames until the core has started
-                                // the conversation used to go to the detector and be lost (the
-                                // first word of "che ore sono"). The core puts the mode back to
-                                // Wake if it does not start one.
                                 mic.set(MicMode::Stream);
                                 if core.send(CoreEvent::WakeWord(det)).is_err() {
                                     break;
@@ -152,7 +151,7 @@ pub fn spawn(
                             break;
                         }
                     }
-                    MicMode::Off => recent.clear(),
+                    MicMode::Enroll | MicMode::Off => recent.clear(),
                 }
                 if last_stats.elapsed() >= Duration::from_secs(1) {
                     last_stats = Instant::now();
@@ -165,5 +164,202 @@ pub fn spawn(
                 *s = Some(d.stats());
             }
             log::debug!("wake word thread stopped");
+        })
+}
+
+/// Pluggable multi-slot wake thread (ADR 0018): runs up to 4 concurrent `microWakeWord v2`
+/// and/or `Rustpotter` wake words via [`wakeword::WakeManager`], shares a single `MwwFrontend`
+/// across stop words, supports zero-restart atomic slot swaps, and routes `MicMode::Enroll`
+/// frames non-blockingly to the on-device enrollment worker.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_manager(
+    frames: Receiver<CaptureFrame>,
+    mut manager: Option<wakeword::WakeManager>,
+    mut stop_group: Option<wakeword::MicroWakeWordGroup>,
+    refractory: Duration,
+    mic: Arc<MicControl>,
+    core: Sender<CoreEvent>,
+    enroll_tx: Option<SyncSender<CaptureFrame>>,
+    stats: Arc<Mutex<Option<wakeword::Stats>>>,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("wakeword".into())
+        .spawn(move || {
+            let mut last_stats = Instant::now();
+            let mut stop_was_on = false;
+            let mut pre_roll_limit = manager
+                .as_ref()
+                .map_or(PRE_ROLL_FRAMES, wakeword::WakeManager::recommended_pre_roll_frames);
+            let mut recent: VecDeque<CaptureFrame> = VecDeque::with_capacity(24);
+
+            while let Ok(frame) = frames.recv() {
+                // Zero-restart atomic multi-slot hot-swap (1..=4 microWakeWord + Rustpotter slots).
+                if let Some((slots, sens)) = mic.take_wake_slots() {
+                    let mut adjusted = slots;
+                    for s in &mut adjusted {
+                        s.sensitivity = sens;
+                    }
+                    match wakeword::WakeManager::from_slots(&adjusted, refractory) {
+                        Ok(new_mgr) => {
+                            let ids: Vec<String> = new_mgr
+                                .active_metas()
+                                .into_iter()
+                                .map(|m| m.id.clone())
+                                .collect();
+                            pre_roll_limit = new_mgr.recommended_pre_roll_frames();
+                            log::info!(
+                                event = "wake_slots_switched",
+                                count = ids.len() as u64,
+                                sensitivity = sens.as_str();
+                                "wake word slots hot-swapped to [{}] (sensitivity={}, pre_roll={} frames)",
+                                ids.join(", "),
+                                sens.as_str(),
+                                pre_roll_limit
+                            );
+                            manager = Some(new_mgr);
+                            recent.clear();
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                event = "wake_slots_switch_error";
+                                "wake word multi-slot hot-swap failed: {e}"
+                            );
+                        }
+                    }
+                }
+                // Legacy single-slot swap path (kept compatible if triggered).
+                if let Some((manifest_path, dc)) = mic.take_wake_model() {
+                    if let Some(meta) = wakeword::inspect_mww_manifest(&manifest_path, true)
+                        .or_else(|| wakeword::inspect_rustpotter_entry(&manifest_path, true, false))
+                    {
+                        let spec = wakeword::WakeSlotSpec {
+                            meta,
+                            detector_cfg: dc,
+                            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+                        };
+                        match wakeword::WakeManager::from_slots(&[spec], refractory) {
+                            Ok(new_mgr) => {
+                                pre_roll_limit = new_mgr.recommended_pre_roll_frames();
+                                manager = Some(new_mgr);
+                                recent.clear();
+                            }
+                            Err(e) => log::warn!("single wake swap failed: {e}"),
+                        }
+                    }
+                }
+                if mic.take_reset() {
+                    if let Some(m) = &mut manager {
+                        m.reset();
+                    }
+                }
+                if let Some(level) = mic.take_wake_sensitivity_level() {
+                    if let Some(m) = &mut manager {
+                        m.set_sensitivity(level);
+                        log::info!(
+                            event = "wake_sensitivity",
+                            sensitivity = level.as_str();
+                            "wake manager sensitivity set to {}",
+                            level.as_str()
+                        );
+                    }
+                }
+                if let Some(s) = mic.take_wake_sensitivity() {
+                    let level = match s {
+                        crate::settings::WakeSensitivity::Less => wakeword::WakeSensitivityLevel::Less,
+                        crate::settings::WakeSensitivity::Normal => wakeword::WakeSensitivityLevel::Normal,
+                        crate::settings::WakeSensitivity::More => wakeword::WakeSensitivityLevel::More,
+                    };
+                    if let Some(m) = &mut manager {
+                        m.set_sensitivity(level);
+                    }
+                }
+
+                // Stop words (shared MwwFrontend across stop/basta) only while speaking/thinking/ringing.
+                let stop_on = mic.stop_listening() && mic.mode() == MicMode::Wake;
+                let mut gone = false;
+                if stop_on {
+                    if let Some(sg) = &mut stop_group {
+                        if !stop_was_on {
+                            sg.reset();
+                        }
+                        let at_samples = frame.index.saturating_mul(audio::FRAME_SAMPLES as u64);
+                        match sg.feed(&frame.samples, at_samples) {
+                            Ok(Some(det)) => {
+                                let legacy = wakeword::Detection {
+                                    name: det.id,
+                                    probability: det.score,
+                                    at: det.at,
+                                    at_samples: det.at_samples,
+                                };
+                                if core.send(CoreEvent::StopWord(legacy)).is_err() {
+                                    gone = true;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => log::warn!("stop word group: {e}"),
+                        }
+                    }
+                }
+                if gone {
+                    break;
+                }
+                stop_was_on = stop_on;
+
+                match mic.mode() {
+                    MicMode::Wake => {
+                        let Some(m) = &mut manager else { continue };
+                        let result = m.feed(&frame.samples);
+                        recent.push_back(frame);
+                        while recent.len() > pre_roll_limit {
+                            recent.pop_front();
+                        }
+                        match result {
+                            Ok(Some(det)) => {
+                                mic.set(MicMode::Stream);
+                                if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
+                                    break;
+                                }
+                                let mut gone = false;
+                                for f in recent.drain(..) {
+                                    if core.send(CoreEvent::MicFrame(f)).is_err() {
+                                        gone = true;
+                                        break;
+                                    }
+                                }
+                                if gone {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => log::warn!("wake manager: {e}"),
+                        }
+                    }
+                    MicMode::Stream => {
+                        recent.clear();
+                        if core.send(CoreEvent::MicFrame(frame)).is_err() {
+                            break;
+                        }
+                    }
+                    MicMode::Enroll => {
+                        recent.clear();
+                        if let Some(tx) = &enroll_tx {
+                            // Never block capture thread during enrollment.
+                            let _ = tx.try_send(frame);
+                        }
+                    }
+                    MicMode::Off => recent.clear(),
+                }
+
+                if last_stats.elapsed() >= Duration::from_secs(1) {
+                    last_stats = Instant::now();
+                    if let (Some(m), Ok(mut s)) = (&manager, stats.lock()) {
+                        *s = Some(m.stats());
+                    }
+                }
+            }
+            if let (Some(m), Ok(mut s)) = (&manager, stats.lock()) {
+                *s = Some(m.stats());
+            }
+            log::debug!("wake word manager thread stopped");
         })
 }

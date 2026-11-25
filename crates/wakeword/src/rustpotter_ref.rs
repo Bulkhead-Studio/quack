@@ -1040,7 +1040,9 @@ impl RustpotterSpotter {
                     }
                 }
             }
-            self.countdown = (self.max_mfcc_frames / 2).max(1);
+            // Settle window after peak match: 80..180 ms (fast, snappy response while still
+            // letting the best-scoring alignment win across nearby frames).
+            self.countdown = (self.max_mfcc_frames / 5).clamp(8, 18);
         }
         None
     }

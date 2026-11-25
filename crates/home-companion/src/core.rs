@@ -111,6 +111,8 @@ pub enum UiEvent {
 pub enum CoreEvent {
     Server(ServerEvent),
     WakeWord(wakeword::Detection),
+    /// Multi-engine wake detection (ADR 0018: microWakeWord v2 or Rustpotter + optional language hint).
+    QuackWakeDetected(wakeword::WakeDetection),
     /// The stop word ("basta", "stop"), while the character thinks, speaks or rings.
     StopWord(wakeword::Detection),
     /// Only while streaming to Home Assistant.
@@ -125,6 +127,12 @@ pub enum CoreEvent {
         manifest_path: Option<PathBuf>,
         detector_cfg: wakeword::DetectorConfig,
         phrase: String,
+    },
+    QuackWakeSlots {
+        slots: Vec<wakeword::WakeSlotSpec>,
+        sensitivity: wakeword::WakeSensitivityLevel,
+        summary_phrase: String,
+        apply_engine: bool,
     },
     /// The reflex helper (crates/home-companion/src/reflex.rs).
     Reflex(ReflexEvent),
@@ -304,9 +312,11 @@ pub struct MirrorInfo {
 pub enum MicMode {
     /// Into the wake word detector.
     Wake = 0,
-    /// To the core, which streams them to Home Assistant.
+    /// To the core, which streams them to Home Assistant / Gemini Live.
     Stream = 1,
     Off = 2,
+    /// Into the on-device wake-word enrollment worker (ADR 0018).
+    Enroll = 3,
 }
 
 #[derive(Debug, Default)]
@@ -317,8 +327,12 @@ pub struct MicControl {
     stop: AtomicBool,
     /// A wake word sensitivity to apply before the next frame (0: none; 1 + the stepper's -1..=1).
     sensitivity: AtomicU8,
+    /// Pending Quack pluggable wake-word sensitivity level (0: none, 1: less, 2: normal, 3: more).
+    sensitivity_level: AtomicU8,
     /// Pending live microWakeWord model hot-swap (manifest path + detector config).
     wake_model: std::sync::Mutex<Option<(PathBuf, wakeword::DetectorConfig)>>,
+    /// Pending live multi-slot wake-word swap (1..=4 microWakeWord + Rustpotter slots).
+    wake_slots: std::sync::Mutex<Option<(Vec<wakeword::WakeSlotSpec>, wakeword::WakeSensitivityLevel)>>,
 }
 
 impl MicControl {
@@ -326,6 +340,7 @@ impl MicControl {
         match self.mode.load(Ordering::Acquire) {
             1 => MicMode::Stream,
             2 => MicMode::Off,
+            3 => MicMode::Enroll,
             _ => MicMode::Wake,
         }
     }
@@ -364,6 +379,25 @@ impl MicControl {
         }
     }
 
+    /// Asks the multi-slot wake manager to apply this sensitivity before the next frame.
+    pub fn set_wake_sensitivity_level(&self, level: wakeword::WakeSensitivityLevel) {
+        let v = match level {
+            wakeword::WakeSensitivityLevel::Less => 1,
+            wakeword::WakeSensitivityLevel::Normal => 2,
+            wakeword::WakeSensitivityLevel::More => 3,
+        };
+        self.sensitivity_level.store(v, Ordering::Release);
+    }
+
+    pub fn take_wake_sensitivity_level(&self) -> Option<wakeword::WakeSensitivityLevel> {
+        match self.sensitivity_level.swap(0, Ordering::AcqRel) {
+            1 => Some(wakeword::WakeSensitivityLevel::Less),
+            2 => Some(wakeword::WakeSensitivityLevel::Normal),
+            3 => Some(wakeword::WakeSensitivityLevel::More),
+            _ => None,
+        }
+    }
+
     /// Asks the wake word thread to load and swap to a new microWakeWord manifest live.
     pub fn set_wake_model(&self, manifest_path: PathBuf, detector_cfg: wakeword::DetectorConfig) {
         if let Ok(mut guard) = self.wake_model.lock() {
@@ -373,6 +407,23 @@ impl MicControl {
 
     pub fn take_wake_model(&self) -> Option<(PathBuf, wakeword::DetectorConfig)> {
         self.wake_model.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Asks the multi-slot wake thread to atomically swap active slots (1..=4) live.
+    pub fn set_wake_slots(
+        &self,
+        slots: Vec<wakeword::WakeSlotSpec>,
+        sensitivity: wakeword::WakeSensitivityLevel,
+    ) {
+        if let Ok(mut guard) = self.wake_slots.lock() {
+            *guard = Some((slots, sensitivity));
+        }
+    }
+
+    pub fn take_wake_slots(
+        &self,
+    ) -> Option<(Vec<wakeword::WakeSlotSpec>, wakeword::WakeSensitivityLevel)> {
+        self.wake_slots.lock().ok().and_then(|mut g| g.take())
     }
 }
 
@@ -1005,6 +1056,7 @@ impl Core {
         match ev {
             CoreEvent::Server(e) => self.on_server(e),
             CoreEvent::WakeWord(d) => self.on_wake(d),
+            CoreEvent::QuackWakeDetected(d) => self.on_quack_wake(d),
             CoreEvent::StopWord(d) => self.on_stop_word(d),
             CoreEvent::MicFrame(f) => self.on_mic(f),
             CoreEvent::Audio(e) => self.on_audio(e),
@@ -1024,6 +1076,19 @@ impl Core {
                     self.d.mic.set_wake_model(path, detector_cfg);
                 }
                 self.ui(UiCommand::QuackWakePhrase(phrase));
+            }
+            CoreEvent::QuackWakeSlots {
+                slots,
+                sensitivity,
+                summary_phrase,
+                apply_engine,
+            } => {
+                if apply_engine {
+                    self.d.mic.set_wake_slots(slots, sensitivity);
+                } else {
+                    self.d.mic.set_wake_sensitivity_level(sensitivity);
+                }
+                self.ui(UiCommand::QuackWakePhrase(summary_phrase));
             }
             CoreEvent::Reflex(e) => self.on_reflex(e),
             CoreEvent::Music(e) => self.on_music(e),
@@ -1412,11 +1477,21 @@ impl Core {
     // ---- conversations ----------------------------------------------------------------
 
     fn start_conversation(&mut self, trigger: Trigger) {
-        self.start_conversation_for(trigger, None);
+        self.start_conversation_with_hint(trigger, None, None);
     }
 
     /// A new conversation; `answering`: the brain's question it hears the answer to.
     fn start_conversation_for(&mut self, trigger: Trigger, answering: Option<i64>) {
+        self.start_conversation_with_hint(trigger, answering, None);
+    }
+
+    /// A new conversation with optional wake-word spoken language hint (`"en"`, `"he"`, `"ru"`, ...).
+    fn start_conversation_with_hint(
+        &mut self,
+        trigger: Trigger,
+        answering: Option<i64>,
+        wake_language_hint: Option<String>,
+    ) {
         // Project Quack direct-voice mode: stream 16 kHz PCM16 straight to Gemini Live /
         // `adk-realtime`, skipping Wyoming and Vosk reflexes completely.
         if let Some((controller, core_tx)) = self.quack.clone() {
@@ -1430,6 +1505,7 @@ impl Core {
                 self.d.player.clone(),
                 core_tx,
                 self.d.ui.clone(),
+                wake_language_hint.clone(),
             ) {
                 Ok(handle) => {
                     self.quack_voice = Some(handle);
@@ -1440,9 +1516,11 @@ impl Core {
                     self.set_phase(Phase::Listening);
                     log::info!(
                         event = "quack_voice_start",
-                        trigger = trigger.name();
-                        "Project Quack direct voice turn started ({})",
-                        trigger.name()
+                        trigger = trigger.name(),
+                        wake_lang = wake_language_hint.as_deref().unwrap_or("");
+                        "Project Quack direct voice turn started ({}, wake_lang={:?})",
+                        trigger.name(),
+                        wake_language_hint
                     );
                 }
                 Err(e) => {
@@ -1733,6 +1811,39 @@ impl Core {
         }
         // The wake thread already streams the frames after a detection: back to the detector
         // when no conversation listens to them.
+        if self.phase != Phase::Listening {
+            self.mic_idle();
+            self.d.mic.request_reset();
+        }
+    }
+
+    fn on_quack_wake(&mut self, d: wakeword::WakeDetection) {
+        self.last_wake = Some((d.id.clone(), d.score));
+        log::info!(
+            event = "wake_word",
+            name = d.id.as_str(),
+            phrase = d.phrase.as_str(),
+            engine = d.engine.as_str(),
+            probability = d.score as f64,
+            language_hint = d.language_hint.as_deref().unwrap_or(""),
+            at_s = d.at.as_secs_f64();
+            "wake word {} \"{}\" ({}, score {:.3}, lang={:?})",
+            d.id,
+            d.phrase,
+            d.engine.as_str(),
+            d.score,
+            d.language_hint
+        );
+        match self.phase {
+            Phase::Home | Phase::Offline | Phase::Error => {
+                self.start_conversation_with_hint(Trigger::Wake, None, d.language_hint.clone());
+            }
+            Phase::Ringing => {
+                self.stop_bell();
+                self.start_conversation_with_hint(Trigger::Wake, None, d.language_hint.clone());
+            }
+            _ => log::debug!("wake word {} ignored in {}", d.id, self.phase.name()),
+        }
         if self.phase != Phase::Listening {
             self.mic_idle();
             self.d.mic.request_reset();
@@ -3925,7 +4036,11 @@ impl Core {
     // ---- music and the control center ----------------------------------------------------
 
     /// Back to waiting for the wake word, or to nothing while the microphone is switched off.
+    /// Preserves `MicMode::Enroll` while the household is actively recording a custom wake word.
     fn mic_idle(&self) {
+        if self.d.mic.mode() == MicMode::Enroll && !self.mic_muted && !self.mic_switch_off {
+            return;
+        }
         self.d.mic.set(if self.mic_muted || self.mic_switch_off {
             MicMode::Off
         } else {
