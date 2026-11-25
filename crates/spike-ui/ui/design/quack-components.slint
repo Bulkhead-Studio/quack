@@ -5658,6 +5658,7 @@ export component QuackWakeWordsPage inherits Rectangle {
 
     property <int> cols: root.width >= 900px ? 2 : 1;
     property <length> pad-x: root.width >= 900px ? 82px : 32px;
+    out property <length> record-button-x: record-button.x;
 
     width: 100%;
     height: 100%;
@@ -5700,7 +5701,7 @@ export component QuackWakeWordsPage inherits Rectangle {
     }
 
     // Top-right warm-gold "+ Record New" primary pill (opens 3-tap guided enrollment overlay).
-    Rectangle {
+    record-button := Rectangle {
         x: parent.width - 24px - self.width;
         y: 22px;
         width: max(168px, rec-btn-txt.preferred-width + 38px);
@@ -5931,7 +5932,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
             }
 
             // 2-column preset chips (household's spoken languages + Custom).
-            property <length> chip-w: (parent.width - 18px) / 2;
+            property <length> chip-w: (self.width - 18px) / 2;
             for p[i] in root.presets: Rectangle {
                 x: mod(i, 2) * (parent.chip-w + 18px);
                 y: 86px + floor(i / 2) * 102px;

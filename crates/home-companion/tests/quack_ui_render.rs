@@ -157,6 +157,15 @@ fn render_and_save<S: Screen>(
     out_dir: &Path,
     filename: &str,
 ) -> SharedPixelBuffer<Rgba8Pixel> {
+    render_and_save_at_size(w, out_dir, filename, (1280, 800))
+}
+
+fn render_and_save_at_size<S: Screen>(
+    w: &S,
+    out_dir: &Path,
+    filename: &str,
+    expected_size: (u32, u32),
+) -> SharedPixelBuffer<Rgba8Pixel> {
     let path = out_dir.join(filename);
     save_png(w, &path).unwrap_or_else(|e| panic!("save {}: {e}", path.display()));
     let meta = std::fs::metadata(&path).expect("saved PNG metadata");
@@ -167,8 +176,7 @@ fn render_and_save<S: Screen>(
         meta.len()
     );
     let snap = w.window().take_snapshot().expect("snapshot");
-    assert_eq!(snap.width(), 1280);
-    assert_eq!(snap.height(), 800);
+    assert_eq!((snap.width(), snap.height()), expected_size, "{filename}");
     snap
 }
 
@@ -411,6 +419,24 @@ fn render_all_13_quack_ui_screens() {
 fn render_gathering_screenshot() {
     let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
     render_gathering(&prepared.screen);
+}
+
+#[test]
+fn render_wake_words_portrait_800x1280() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    }
+    let w = &prepared.screen;
+    w.set_still(true);
+    Screen::set_night(w, false, "", false);
+    w.set_character_visible(false);
+    Screen::set_state(w, "home");
+    render_wake_words(w, &out_dir, true);
 }
 
 fn render_gathering(w: &impl Screen) {
@@ -1644,7 +1670,20 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         assert!(count_bright_pixels(&s28, 680, 120, 1240, 680, 40) > 10_000);
     }
 
-    // 29. 29-wake-words-page.png (Multilingual EN + HE + RU Wake Words manager, up to 4 active)
+    render_wake_words(w, &out_dir, false);
+}
+
+fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
+    let save = |landscape_name, portrait_name| {
+        let (name, size) = if portrait {
+            (portrait_name, (800, 1280))
+        } else {
+            (landscape_name, (1280, 800))
+        };
+        render_and_save_at_size(w, out_dir, name, size)
+    };
+
+    // Wake Words manager with three active phrases across three languages.
     w.set_wake_words_page(&WakeWordsPageView {
         items: vec![
             WakeWordItemView {
@@ -1691,11 +1730,15 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     });
     w.set_wake_enroll(&WakeEnrollView::default());
     w.set_page("wake-words");
-    let s29 = render_and_save(w, &out_dir, "29-wake-words-page.png");
-    let bg29 = pixel_at(&s29, 16, 200);
-    assert_eq!((bg29.r, bg29.g, bg29.b), (0, 0, 0), "Wake Words page bg must be #000000");
-    assert!(find_gold_ring_center_x(&s29).abs_diff(640) <= 3);
-    assert_eq!(count_bright_pixels(&s29, 300, 772, 980, 798, 40), 0);
+    let page = save("29-wake-words-page.png", "33-portrait-wake-words.png");
+    let bg = pixel_at(&page, 16, 200);
+    assert_eq!((bg.r, bg.g, bg.b), (0, 0, 0), "Wake Words page background");
+    if portrait {
+        assert!(count_bright_pixels(&page, 32, 100, 768, 960, 80) > 4_000);
+    } else {
+        assert!(find_gold_ring_center_x(&page).abs_diff(640) <= 3);
+        assert_eq!(count_bright_pixels(&page, 300, 772, 980, 798, 40), 0);
+    }
 
     // 30. 30-wake-enroll-step1.png (Localized 3-language Quack preset picker + Custom)
     let presets = vec![
@@ -1735,8 +1778,18 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         presets: presets.clone(),
         wave: vec![0.1; 16],
     });
-    let s30 = render_and_save(w, &out_dir, "30-wake-enroll-step1.png");
-    assert!(count_bright_pixels(&s30, 300, 150, 980, 650, 120) > 1500);
+    let s30 = save("30-wake-enroll-step1.png", "34-portrait-wake-enroll-step1.png");
+    if portrait {
+        assert!(count_bright_pixels(&s30, 60, 360, 740, 920, 100) > 1500);
+        // The modal spans x=32..768, with its preset content ending at x=736.
+        assert_eq!(
+            count_bright_pixels(&s30, 742, 505, 764, 705, 60),
+            0,
+            "preset chips overflow the modal's right padding"
+        );
+    } else {
+        assert!(count_bright_pixels(&s30, 300, 150, 980, 650, 120) > 1500);
+    }
 
     // 31. 31-wake-enroll-step2.png (Hands-free 4-take recorder with Mint gold wave & dots)
     w.set_wake_enroll(&WakeEnrollView {
@@ -1759,8 +1812,12 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         presets: presets.clone(),
         wave: tapered_wave(16, 0.85),
     });
-    let s31 = render_and_save(w, &out_dir, "31-wake-enroll-step2.png");
-    assert!(count_bright_pixels(&s31, 450, 220, 830, 560, 120) > 1200);
+    let s31 = save("31-wake-enroll-step2.png", "35-portrait-wake-enroll-step2.png");
+    if portrait {
+        assert!(count_bright_pixels(&s31, 210, 460, 590, 800, 120) > 1200);
+    } else {
+        assert!(count_bright_pixels(&s31, 450, 220, 830, 560, 120) > 1200);
+    }
 
     // 32. 32-wake-enroll-step3.png (Live verification "Heard it!" + Add Voice + Save & Turn On)
     w.set_wake_enroll(&WakeEnrollView {
@@ -1783,7 +1840,11 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         presets,
         wave: tapered_wave(16, 0.92),
     });
-    let s32 = render_and_save(w, &out_dir, "32-wake-enroll-step3.png");
-    assert!(count_bright_pixels(&s32, 320, 200, 960, 660, 120) > 2000);
+    let s32 = save("32-wake-enroll-step3.png", "36-portrait-wake-enroll-step3.png");
+    if portrait {
+        assert!(count_bright_pixels(&s32, 60, 360, 740, 920, 100) > 2000);
+    } else {
+        assert!(count_bright_pixels(&s32, 320, 200, 960, 660, 120) > 2000);
+    }
     w.set_wake_enroll(&WakeEnrollView::default());
 }

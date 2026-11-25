@@ -188,6 +188,7 @@ impl Appliance {
         let chars = scratch.0.join("characters");
         character_fixtures::install(&chars, &repo().join("characters"));
         let mut cfg = Config::default();
+        cfg.paths.state_dir = scratch.0.join("state").display().to_string();
         cfg.quack.enabled = true;
         cfg.quack.packs_dir = scratch.0.join("packs").display().to_string();
         cfg.quack.characters_dir = chars.display().to_string();

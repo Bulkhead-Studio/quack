@@ -186,6 +186,57 @@ fn test_settings_focus_segments_select_each_mode() {
 }
 
 #[test]
+fn test_wake_enrollment_from_settings_in_both_orientations() {
+    use home_companion::core::{MicControl, MicMode};
+    use std::sync::{Arc, mpsc};
+
+    let mut app = Appliance::new(false);
+    let mic = Arc::new(MicControl::default());
+    mic.set(MicMode::Wake);
+    let (_frame_tx, frame_rx) = mpsc::channel();
+    app.controller.attach_wake_enrollment(mic.clone(), frame_rx);
+    let enrollment = app.controller.wake_enroll_controller().unwrap();
+    let timeout = Duration::from_secs(2);
+    for (orientation, settings, record, chip, gutter, start, close) in [
+        (
+            "landscape", [925.0, 392.0], [1170.0, 45.0], [816.0, 285.0],
+            [1006.0, 285.0], [888.0, 619.0], [986.0, 162.0],
+        ),
+        (
+            "portrait", [400.0, 864.0], [690.0, 45.0], [572.0, 549.0],
+            [752.0, 549.0], [626.0, 859.0], [724.0, 402.0],
+        ),
+    ] {
+        app.call("display.orientation_set", json!({"mode": orientation}));
+        app.app("settings");
+        app.settle(ANIMATE);
+        app.gesture(&[settings]);
+        app.settle(ANIMATE);
+        assert_eq!(app.snap()["page"], "wake-words", "{orientation}");
+        app.gesture(&[record]);
+        assert!(
+            app.wait(timeout, |_| enrollment.snapshot().phase == "choose_preset"),
+            "Record New did not open enrollment in {orientation}"
+        );
+        app.settle(ANIMATE);
+
+        // The Custom chip must respond in the grid and leave the modal's right gutter inert.
+        app.gesture(&[gutter]);
+        app.settle(Duration::from_millis(100));
+        assert!(!enrollment.snapshot().custom_selected, "{orientation} gutter accepted a tap");
+        app.gesture(&[chip]);
+        assert!(app.wait(timeout, |_| enrollment.snapshot().custom_selected), "{orientation}");
+        app.gesture(&[start]);
+        assert!(app.wait(timeout, |_| enrollment.snapshot().step == 2), "{orientation}");
+        assert_eq!(mic.mode(), MicMode::Enroll);
+        app.settle(ANIMATE);
+        app.gesture(&[close]);
+        assert!(app.wait(timeout, |_| !enrollment.snapshot().open), "{orientation}");
+        assert_eq!(mic.mode(), MicMode::Wake);
+    }
+}
+
+#[test]
 fn test_home_focus_changes_respect_a_local_override() {
     use appliance_harness::focus_fixture;
     let mut app = Appliance::new_with_home(

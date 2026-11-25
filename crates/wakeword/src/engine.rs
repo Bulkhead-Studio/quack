@@ -986,4 +986,119 @@ mod tests {
             .expect("expected okay_alfred hit among concurrent slots");
         assert_eq!(hit.id, "okay_alfred");
     }
+
+    #[test]
+    #[ignore = "manual release-mode timing benchmark"]
+    fn four_concurrent_hybrid_slots_measure_realtime_budget() {
+        use crate::enroll::{build_calibrated_cluster, save_enrolled_wakeword};
+        let alfred = fixture_root().join("../../characters/alfred/wakeword/okay_alfred.json");
+        let nabu = fixture_root().join("fixtures/okay_nabu/okay_nabu.json");
+        let dir = std::env::temp_dir().join(format!("quack-wake-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Build two four-take templates from synthetic sweeps.
+        let make_take = |f0: f32, f1: f32| -> Vec<i16> {
+            (0..12_800)
+                .map(|i| {
+                    let t = i as f32 / 16_000.0;
+                    let f = f0 + (f1 - f0) * (i as f32 / 12_800.0);
+                    let env = (std::f32::consts::PI * (i as f32 / 12_800.0)).sin().powf(0.4);
+                    (0.28 * env * (std::f32::consts::TAU * f * t).sin() * 32767.0) as i16
+                })
+                .collect()
+        };
+        let he_takes: Vec<Vec<i16>> = (0..4)
+            .map(|k| make_take(280.0 + k as f32 * 4.0, 880.0 + k as f32 * 6.0))
+            .collect();
+        let ru_takes: Vec<Vec<i16>> = (0..4)
+            .map(|k| make_take(420.0 + k as f32 * 5.0, 220.0 + k as f32 * 3.0))
+            .collect();
+        let he_slices: Vec<&[i16]> = he_takes.iter().map(Vec::as_slice).collect();
+        let ru_slices: Vec<&[i16]> = ru_takes.iter().map(Vec::as_slice).collect();
+        let (rpw_he, _, _, _) = build_calibrated_cluster("quack_he", &he_slices).unwrap();
+        let (rpw_ru, _, _, _) = build_calibrated_cluster("quack_ru", &ru_slices).unwrap();
+        let meta_he = save_enrolled_wakeword(
+            &dir,
+            "quack_he",
+            "היי קוואק",
+            Some("he".into()),
+            &rpw_he,
+            false,
+            1_700_000_000,
+        )
+        .unwrap();
+        let meta_ru = save_enrolled_wakeword(
+            &dir,
+            "quack_ru",
+            "Привет Квак",
+            Some("ru".into()),
+            &rpw_ru,
+            false,
+            1_700_000_000,
+        )
+        .unwrap();
+
+        let mww_slot = |p: &Path| WakeSlotSpec {
+            meta: inspect_mww_manifest(p, true).unwrap(),
+            detector_cfg: DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let rpw_slot = |meta: WakeModelMeta| WakeSlotSpec {
+            meta,
+            detector_cfg: DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+
+        // Ten seconds per workload: near silence and a synthetic speech-band signal.
+        let quiet_frame = vec![8i16; 320];
+        let speech_frames: Vec<Vec<i16>> = (0..500)
+            .map(|fi| {
+                (0..320)
+                    .map(|i| {
+                        let t = (fi * 320 + i) as f32 / 16_000.0;
+                        let s = 0.18 * (std::f32::consts::TAU * 220.0 * t).sin()
+                            + 0.14 * (std::f32::consts::TAU * 710.0 * t).sin()
+                            + 0.08 * (std::f32::consts::TAU * 1650.0 * t).sin();
+                        (s * 32767.0) as i16
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let bench = |slots: &[WakeSlotSpec], frames: &[Vec<i16>]| -> f64 {
+            let mut mgr = WakeManager::from_slots(slots, Duration::from_secs(2)).unwrap();
+            assert_eq!(mgr.active_count(), slots.len());
+            let t0 = std::time::Instant::now();
+            for f in frames {
+                let _ = mgr.feed(f).unwrap();
+            }
+            // Elapsed processing time as a percentage of the input audio duration.
+            t0.elapsed().as_secs_f64() / 10.0 * 100.0
+        };
+        let quiet_frames: Vec<Vec<i16>> = vec![quiet_frame; 500];
+
+        let pct_1mww_quiet = bench(&[mww_slot(&alfred)], &quiet_frames);
+        let pct_2mww_quiet = bench(&[mww_slot(&alfred), mww_slot(&nabu)], &quiet_frames);
+        let hybrid4 = [
+            mww_slot(&alfred),
+            mww_slot(&nabu),
+            rpw_slot(meta_he),
+            rpw_slot(meta_ru),
+        ];
+        let pct_4hybrid_quiet = bench(&hybrid4, &quiet_frames);
+        let pct_4hybrid_speech = bench(&hybrid4, &speech_frames);
+
+        eprintln!(
+            "10s wake benchmark (elapsed/audio time): 1xMWW={pct_1mww_quiet:.2}%, \
+             2xMWW(shared)={pct_2mww_quiet:.2}%, \
+             4xHybrid(2xMWW+2xRPW quiet)={pct_4hybrid_quiet:.2}%, \
+             4xHybrid(2xMWW+2xRPW speech-band tones)={pct_4hybrid_speech:.2}%"
+        );
+        assert!(
+            pct_4hybrid_quiet < 100.0 && pct_4hybrid_speech < 100.0,
+            "4-slot hybrid exceeded real-time: quiet={pct_4hybrid_quiet:.2}%, speech={pct_4hybrid_speech:.2}%"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
