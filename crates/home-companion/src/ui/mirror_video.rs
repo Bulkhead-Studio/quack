@@ -207,7 +207,6 @@ fn caps_range(caps: &str) -> Option<YuvRange> {
 }
 
 /// Locate a GstVideoMeta offset in the concatenated GstBuffer memories.
-#[cfg(any(feature = "gpu", test))]
 fn locate_plane(memories: &[(u64, u64)], mut offset: u64) -> Option<(usize, u64)> {
     for (index, &(_, len)) in memories.iter().enumerate() {
         if offset < len {
@@ -356,7 +355,6 @@ impl Mirror {
         img.map(|i| (i, vw, vh))
     }
 
-    #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
     fn draw(&mut self, l: &Layout, fds: &[OwnedFd], vw: u32, vh: u32) -> Option<slint::Image> {
         if l.format != GST_FORMAT_NV12
             || l.planes.len() != 2
@@ -372,6 +370,14 @@ impl Mirror {
             );
             return None;
         }
+        let range = self
+            .range_override
+            .or(self.caps_range)
+            .unwrap_or(if l.dmabuf {
+                YuvRange::Full
+            } else {
+                YuvRange::Narrow
+            });
         #[cfg(feature = "gpu")]
         {
             if self.gpu.is_none() {
@@ -383,14 +389,6 @@ impl Mirror {
                     }
                 }
             }
-            let range = self
-                .range_override
-                .or(self.caps_range)
-                .unwrap_or(if l.dmabuf {
-                    YuvRange::Full
-                } else {
-                    YuvRange::Narrow
-                });
             match self.gpu.as_mut()?.convert(l, fds, vw, vh, range) {
                 Ok(img) => {
                     self.frames += 1;
@@ -407,8 +405,12 @@ impl Mirror {
         }
         #[cfg(not(feature = "gpu"))]
         {
+            let img = cpu::convert(l, fds, vw, vh, range)?;
             self.frames += 1;
-            None
+            if self.frames == 1 {
+                log::info!(event = "mirror", width = l.width, height = l.height; "mirroring: first frame {}x{}", l.width, l.height);
+            }
+            Some(img)
         }
     }
 
@@ -929,6 +931,171 @@ void main() {
     }
 }
 
+#[cfg(not(feature = "gpu"))]
+pub use cpu::nv12_to_rgba_buffer;
+
+#[cfg(not(feature = "gpu"))]
+mod cpu {
+    use super::{Layout, YuvRange, locate_plane};
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    /// RAII read-only shared mapping of a memfd/SHM file descriptor from offset 0.
+    struct MappedFd {
+        ptr: *mut libc::c_void,
+        len: usize,
+    }
+
+    impl MappedFd {
+        fn map(fd: &OwnedFd) -> Option<Self> {
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `stat` is valid uninitialized storage and `fd` stays open across the call.
+            if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+                log::warn!("mirroring: fstat failed: {}", std::io::Error::last_os_error());
+                return None;
+            }
+            // SAFETY: `fstat` succeeded above.
+            let st_size = unsafe { stat.assume_init() }.st_size;
+            let len = usize::try_from(st_size).ok().filter(|&n| n > 0)?;
+            // SAFETY: `fd` is open and mapped read-only across `len` bytes from offset 0.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED || ptr.is_null() {
+                log::warn!("mirroring: mmap failed: {}", std::io::Error::last_os_error());
+                return None;
+            }
+            Some(Self { ptr, len })
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            // SAFETY: `ptr` is non-null and valid for `len` read-only bytes until `Drop`.
+            unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+        }
+    }
+
+    impl Drop for MappedFd {
+        fn drop(&mut self) {
+            // SAFETY: `ptr` and `len` were returned by `libc::mmap`.
+            unsafe {
+                let _ = libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+
+    /// Convert BT.709 NV12 planes (`Y` + interleaved `UV`) cropped to `width x height` into RGBA8.
+    pub fn nv12_to_rgba_buffer(
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        width: u32,
+        height: u32,
+        range: YuvRange,
+    ) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+        if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+            return None;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let uv_w = width.div_ceil(2) as usize;
+        let uv_h = height.div_ceil(2) as usize;
+        if y_stride < w || uv_stride < uv_w.checked_mul(2)? {
+            return None;
+        }
+        let y_needed = y_stride.checked_mul(h)?;
+        let uv_needed = uv_stride.checked_mul(uv_h)?;
+        if y_plane.len() < y_needed || uv_plane.len() < uv_needed {
+            return None;
+        }
+
+        let (y_off, y_scale, uv_scale) = match range {
+            YuvRange::Full => (0.0_f32, 1.0_f32 / 255.0, 1.0_f32 / 255.0),
+            YuvRange::Narrow => (16.0_f32, 1.0_f32 / 219.0, 1.0_f32 / 224.0),
+        };
+
+        let mut out = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
+        let pixels = out.make_mut_slice();
+        for row in 0..h {
+            let y_row = &y_plane[row * y_stride..row * y_stride + w];
+            let uv_row = &uv_plane[(row / 2) * uv_stride..(row / 2) * uv_stride + uv_w * 2];
+            let dst_row = &mut pixels[row * w..(row + 1) * w];
+            for (col, (&y_raw, dst)) in y_row.iter().zip(dst_row.iter_mut()).enumerate() {
+                let uv_idx = (col / 2) * 2;
+                let u = (uv_row[uv_idx] as f32 - 128.0) * uv_scale;
+                let v = (uv_row[uv_idx + 1] as f32 - 128.0) * uv_scale;
+                let y = (y_raw as f32 - y_off) * y_scale;
+                let r = ((y + 1.5748 * v).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g = ((y - 0.1873 * u - 0.4681 * v).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b = ((y + 1.8556 * u).clamp(0.0, 1.0) * 255.0).round() as u8;
+                *dst = slint::Rgba8Pixel { r, g, b, a: 255 };
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn convert(
+        l: &Layout,
+        fds: &[OwnedFd],
+        vw: u32,
+        vh: u32,
+        range: YuvRange,
+    ) -> Option<slint::Image> {
+        if l.dmabuf {
+            log::warn!("mirroring: dma-buf frame dropped (no GPU renderer)");
+            return None;
+        }
+        if vw == 0 || vh == 0 || vw > l.width || vh > l.height {
+            return None;
+        }
+        let y_stride = usize::try_from(l.planes[0].1).ok()?;
+        let uv_stride = usize::try_from(l.planes[1].1).ok()?;
+        let min_uv_stride = (l.width.div_ceil(2) as usize).checked_mul(2)?;
+        if y_stride < l.width as usize || uv_stride < min_uv_stride {
+            return None;
+        }
+
+        let (y_fd_idx, y_mem_off) = locate_plane(&l.memories, l.planes[0].0)?;
+        let (uv_fd_idx, uv_mem_off) = locate_plane(&l.memories, l.planes[1].0)?;
+        let y_mem = *l.memories.get(y_fd_idx)?;
+        let uv_mem = *l.memories.get(uv_fd_idx)?;
+
+        let y_bytes = y_stride.checked_mul(vh as usize)?;
+        let uv_bytes = uv_stride.checked_mul(vh.div_ceil(2) as usize)?;
+        if y_mem_off.checked_add(y_bytes as u64)? > y_mem.1
+            || uv_mem_off.checked_add(uv_bytes as u64)? > uv_mem.1
+        {
+            log::warn!("mirroring: NV12 plane exceeds GstMemory bounds");
+            return None;
+        }
+
+        let y_map = MappedFd::map(fds.get(y_fd_idx)?)?;
+        let uv_map_owned = if uv_fd_idx == y_fd_idx {
+            None
+        } else {
+            Some(MappedFd::map(fds.get(uv_fd_idx)?)?)
+        };
+        let uv_map = uv_map_owned.as_ref().unwrap_or(&y_map);
+
+        let y_fd_off = usize::try_from(y_mem.0.checked_add(y_mem_off)?).ok()?;
+        let y_end = y_fd_off.checked_add(y_bytes)?;
+        let y_slice = y_map.as_slice().get(y_fd_off..y_end)?;
+
+        let uv_fd_off = usize::try_from(uv_mem.0.checked_add(uv_mem_off)?).ok()?;
+        let uv_end = uv_fd_off.checked_add(uv_bytes)?;
+        let uv_slice = uv_map.as_slice().get(uv_fd_off..uv_end)?;
+
+        let buf = nv12_to_rgba_buffer(y_slice, y_stride, uv_slice, uv_stride, vw, vh, range)?;
+        Some(slint::Image::from_rgba8(buf))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,5 +1190,54 @@ mod tests {
         let m = release_message(7);
         assert_eq!(&m[0..8], &[1, 0, 0, 0, 8, 0, 0, 0]);
         assert_eq!(u64::from_le_bytes(m[8..].try_into().unwrap()), 7);
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    #[test]
+    fn cpu_nv12_bt709_narrow_full_and_bounds() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+
+        // 4x2 frame with stride 6 (cropped to 4x2): left half red, right half blue.
+        let y_narrow = [
+            63, 63, 32, 32, 0, 0, // row 0 + padding
+            63, 63, 32, 32, 0, 0, // row 1 + padding
+        ];
+        let uv_narrow = [102, 240, 240, 118, 0, 0];
+        let buf = nv12_to_rgba_buffer(&y_narrow, 6, &uv_narrow, 6, 4, 2, YuvRange::Narrow)
+            .expect("narrow NV12 decode");
+        let px = buf.as_slice();
+        assert_eq!(px.len(), 8);
+        assert!(px[0].r > 240 && px[0].g < 15 && px[0].b < 15);
+        assert!(px[2].b > 240 && px[2].r < 15 && px[2].g < 15);
+
+        // Full range white (Y=255, U=128, V=128) and black (Y=0, U=128, V=128).
+        let y_full = [255, 255, 0, 0];
+        let uv_full = [128, 128];
+        let full_buf =
+            nv12_to_rgba_buffer(&y_full, 2, &uv_full, 2, 2, 2, YuvRange::Full).expect("full");
+        let fpx = full_buf.as_slice();
+        assert_eq!((fpx[0].r, fpx[0].g, fpx[0].b, fpx[0].a), (255, 255, 255, 255));
+        assert_eq!((fpx[2].r, fpx[2].g, fpx[2].b, fpx[2].a), (0, 0, 0, 255));
+
+        // Short slice must return None.
+        assert!(nv12_to_rgba_buffer(&y_full[..3], 2, &uv_full, 2, 2, 2, YuvRange::Full).is_none());
+
+        // Out-of-bounds memfd must return None cleanly in cpu::convert.
+        let fd = unsafe { libc::memfd_create(c"nv12-short".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        file.write_all(&[16u8; 4]).unwrap();
+        let fds = [file.into()];
+        let bad_layout = Layout {
+            id: 9,
+            dmabuf: false,
+            memories: vec![(0, 12)],
+            format: GST_FORMAT_NV12,
+            width: 4,
+            height: 2,
+            planes: vec![(0, 4), (8, 4)],
+        };
+        assert!(cpu::convert(&bad_layout, &fds, 4, 2, YuvRange::Narrow).is_none());
     }
 }
