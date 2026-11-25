@@ -338,8 +338,34 @@ impl QuackApplianceController {
                         }
                         ctx.youtube.open_dial(url);
                     }
+                    crate::dial::DialEvent::LaunchYouTubeMusic { url } => {
+                        if let Err(err) = ctx.settings.set_active_app("youtube") {
+                            log::warn!("DIAL could not open YouTube Music: {err}");
+                            if let Some(owner) = dial.upgrade() && let Some(server) = owner.lock().unwrap().as_ref() {
+                                server.mark_youtube_stopped();
+                            }
+                            continue;
+                        }
+                        ctx.music.ingest_receiver_state(
+                            "youtube_music",
+                            quack_agent::music::MusicProviderKind::YouTubeMusic,
+                            "YouTube Music",
+                            "YouTube Music Cast",
+                            "Connected via DIAL",
+                            None,
+                            None,
+                            true,
+                            0,
+                            None,
+                            150,
+                            quack_agent::music::ClockConfidence::Estimated,
+                            None,
+                        );
+                        ctx.youtube.open_dial(url);
+                    }
                     crate::dial::DialEvent::StopYouTube => {
                         ctx.youtube.stop();
+                        ctx.music.stop_local();
                         crate::ui::webview::request_close_youtube();
                     }
                 }
@@ -2664,6 +2690,7 @@ fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRunt
     rt_cfg.packs_dir = Some(resolve_packs_dir(cfg));
     rt_cfg.strict_disk_packs = true;
     rt_cfg.cameras = cfg.quack.cameras.clone();
+    rt_cfg.music_config = cfg.quack.music.clone();
     rt_cfg.visual_provider = Some(Arc::new(ChainedVisualProvider::from_env()?));
     rt_cfg.audio_provider = Some(Arc::new(ChainedAudioProvider::from_env()?));
     rt_cfg.archive_dir =

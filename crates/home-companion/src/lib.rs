@@ -19,6 +19,7 @@ pub mod cues;
 pub mod ha;
 pub mod history;
 pub mod logger;
+pub mod music;
 pub mod presence;
 pub mod quack_bridge;
 pub mod reflex;
