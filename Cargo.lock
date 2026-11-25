@@ -2391,6 +2391,7 @@ dependencies = [
  "fontique",
  "hound",
  "i-slint-backend-linuxkms",
+ "i-slint-backend-testing",
  "i-slint-core",
  "image",
  "libc",

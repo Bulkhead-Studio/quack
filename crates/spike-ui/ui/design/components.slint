@@ -949,6 +949,7 @@ export component TimerLine inherits Rectangle {
     in property <float> remaining;
     in property <bool> paused: false;
     in property <bool> first: false;
+    in property <bool> can-pause: true;
     callback pause-resume();
     callback cancel();
     height: 96px;
@@ -990,7 +991,7 @@ export component TimerLine inherits Rectangle {
         color: root.paused ? Theme.text-2 : Theme.text;
         vertical-alignment: center;
     }
-    RingButton {
+    if root.can-pause: RingButton {
         x: parent.width - 168px;
         y: 16px;
         icon: root.paused ? Icons.play-28 : Icons.pause-28;

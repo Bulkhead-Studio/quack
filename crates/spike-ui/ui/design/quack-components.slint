@@ -1122,7 +1122,9 @@ export component QuackSoundsOverlay inherits Rectangle {
         }
 
         // 1. Dice — Different
-        GlassActionButton {
+        different-button := GlassActionButton {
+            accessible-role: button;
+            accessible-label: "Different";
             x: 0;
             y: 4px;
             diameter: 68px;
@@ -1180,6 +1182,9 @@ component GridAppTile inherits Rectangle {
     in property <bool> hero: false;
     in property <bool> still: false;
     callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
 
     width: 268px;
     height: 196px;

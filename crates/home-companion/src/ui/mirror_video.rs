@@ -206,6 +206,53 @@ fn caps_range(caps: &str) -> Option<YuvRange> {
     }
 }
 
+#[cfg(all(feature = "qa", not(feature = "gpu")))]
+fn packed_nv12_caps(caps: &str) -> Option<(u32, u32)> {
+    let mut fields = caps.trim_end_matches('\0').split(',').map(str::trim);
+    if fields.next()? != "video/x-raw" {
+        return None;
+    }
+    let mut width: u32 = 0;
+    let mut height: u32 = 0;
+    let mut nv12 = false;
+    for field in fields {
+        match field.split_once('=') {
+            Some(("format", "(string)NV12")) => nv12 = true,
+            Some(("width", w)) => width = w.strip_prefix("(int)")?.parse().ok()?,
+            Some(("height", h)) => height = h.strip_prefix("(int)")?.parse().ok()?,
+            Some(("interlace-mode", mode)) if mode != "(string)progressive" => return None,
+            _ => {}
+        }
+    }
+    (nv12 && (1..=8192).contains(&width) && (1..=8192).contains(&height))
+        .then_some((width, height))
+}
+
+#[cfg(all(feature = "qa", not(feature = "gpu")))]
+fn packed_nv12_layout(payload: &[u8], (width, height): (u32, u32)) -> Option<Layout> {
+    // GStreamer may omit GstVideoMeta for default-layout shared memory. Accept a
+    // single segment of exactly the negotiated NV12 size. DMA-BUF always needs meta.
+    if payload.len() != 72 || payload[52..56] != [0, 1, 0, 0] {
+        return None;
+    }
+    let size = u64::from_le_bytes(payload[56..64].try_into().ok()?);
+    let offset = u64::from_le_bytes(payload[64..72].try_into().ok()?);
+    let stride = width.next_multiple_of(4);
+    let luma_size = u64::from(stride) * u64::from(height.next_multiple_of(2));
+    if size != luma_size * 3 / 2 {
+        return None;
+    }
+    Some(Layout {
+        id: u64::from_le_bytes(payload[0..8].try_into().ok()?),
+        dmabuf: false,
+        memories: vec![(offset, size)],
+        format: GST_FORMAT_NV12,
+        width,
+        height,
+        planes: vec![(0, stride as i32), (luma_size, stride as i32)],
+    })
+}
+
 /// Locate a GstVideoMeta offset in the concatenated GstBuffer memories.
 fn locate_plane(memories: &[(u64, u64)], mut offset: u64) -> Option<(usize, u64)> {
     for (index, &(_, len)) in memories.iter().enumerate() {
@@ -230,6 +277,8 @@ pub struct Mirror {
     aspect: Option<f32>,
     range_override: Option<YuvRange>,
     caps_range: Option<YuvRange>,
+    #[cfg(all(feature = "qa", not(feature = "gpu")))]
+    packed_nv12: Option<(u32, u32)>,
 }
 
 /// The part of a `w` x `h` frame that is picture, for the sender's aspect ratio: the decoder
@@ -263,6 +312,8 @@ impl Mirror {
             aspect: None,
             range_override: None,
             caps_range: None,
+            #[cfg(all(feature = "qa", not(feature = "gpu")))]
+            packed_nv12: None,
         }
     }
 
@@ -280,6 +331,10 @@ impl Mirror {
 
     pub fn connected(&self) -> bool {
         self.sock.is_some()
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames
     }
 
     /// Connected this long and not one frame: the decoder is stuck (seen when a sender starts
@@ -318,7 +373,7 @@ impl Mirror {
             match receive(sock) {
                 Ok(None) => break,
                 Ok(Some(m)) => match m.kind {
-                    CMD_NEW_BUFFER => match parse_new_buffer(&m.payload) {
+                    CMD_NEW_BUFFER => match self.frame_layout(&m.payload) {
                         Some(l) => {
                             if let Some((old, _)) = newest.replace((l, m.fds)) {
                                 self.release(old.id);
@@ -336,6 +391,10 @@ impl Mirror {
                     CMD_CAPS => {
                         let caps = String::from_utf8_lossy(&m.payload);
                         self.caps_range = caps_range(&caps);
+                        #[cfg(all(feature = "qa", not(feature = "gpu")))]
+                        {
+                            self.packed_nv12 = packed_nv12_caps(&caps);
+                        }
                         log::info!(event = "mirror", caps = caps.trim_end_matches('\0'); "mirroring: caps");
                     }
                     CMD_EOS => log::info!("mirroring: end of stream"),
@@ -353,6 +412,13 @@ impl Mirror {
         drop(fds);
         self.release(l.id);
         img.map(|i| (i, vw, vh))
+    }
+
+    fn frame_layout(&self, payload: &[u8]) -> Option<Layout> {
+        let layout = parse_new_buffer(payload);
+        #[cfg(all(feature = "qa", not(feature = "gpu")))]
+        let layout = layout.or_else(|| packed_nv12_layout(payload, self.packed_nv12?));
+        layout
     }
 
     fn draw(&mut self, l: &Layout, fds: &[OwnedFd], vw: u32, vh: u32) -> Option<slint::Image> {
@@ -426,6 +492,10 @@ impl Mirror {
     /// Mirroring is over (or the socket broke).
     pub fn disconnect(&mut self, why: &str) {
         self.caps_range = None;
+        #[cfg(all(feature = "qa", not(feature = "gpu")))]
+        {
+            self.packed_nv12 = None;
+        }
         if self.sock.take().is_some() {
             let secs = self.started.map_or(0.0, |t| t.elapsed().as_secs_f32());
             log::info!(event = "mirror", state = "closed", frames = self.frames; "mirroring: video socket closed ({why}), {} frames in {secs:.0} s", self.frames);
@@ -1099,6 +1169,25 @@ mod cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "qa", not(feature = "gpu")))]
+    #[test]
+    fn accepts_only_default_layout_shared_memory_without_video_meta() {
+        let caps = "video/x-raw, format=(string)NV12, width=(int)641, height=(int)359";
+        let dimensions = packed_nv12_caps(caps).unwrap();
+        let mut payload = [0; 72];
+        payload[53] = 1;
+        let luma = 644 * 360_u64;
+        payload[56..64].copy_from_slice(&(luma * 3 / 2).to_le_bytes());
+        let layout = packed_nv12_layout(&payload, dimensions).unwrap();
+        assert_eq!(layout.planes, [(0, 644), (luma, 644)]);
+        payload[52] = MEMORY_DMABUF;
+        assert!(packed_nv12_layout(&payload, dimensions).is_none());
+        payload[52] = 0;
+        payload[56] -= 1;
+        assert!(packed_nv12_layout(&payload, dimensions).is_none());
+        assert!(packed_nv12_caps(&caps.replace("NV12", "RGBA")).is_none());
+    }
 
     /// NEW_BUFFER as unixfdsink sent it for a 1280x592 frame from venus (captured on the device).
     fn sample() -> Vec<u8> {

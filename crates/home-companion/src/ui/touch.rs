@@ -100,6 +100,19 @@ pub fn map(u: f32, v: f32, rotation: u32, w: f32, h: f32) -> (f32, f32) {
     }
 }
 
+/// Inverse of [`map`]: logical `(lx, ly)` in `0..w × 0..h` → normalized physical panel `(u, v)`
+/// in `0..1`, used by kernel `evdev` QA touch injection across `0°`/`90°`/`180°`/`270°` rotations.
+pub fn unmap(lx: f32, ly: f32, rotation: u32, w: f32, h: f32) -> (f32, f32) {
+    let nx = (lx / w.max(1.0)).clamp(0.0, 1.0);
+    let ny = (ly / h.max(1.0)).clamp(0.0, 1.0);
+    match rotation {
+        90 => (1.0 - ny, nx),
+        180 => (1.0 - nx, 1.0 - ny),
+        270 => (ny, 1.0 - nx),
+        _ => (nx, ny),
+    }
+}
+
 /// Starts the reader thread with a fixed rotation (legacy helper).
 pub fn spawn(
     path: &Path,
@@ -222,6 +235,20 @@ mod tests {
         assert_eq!(map(0.0, 1.0, 270, 1280.0, 800.0), (0.0, 0.0));
         assert_eq!(map(0.5, 0.5, 180, 1280.0, 800.0), (640.0, 400.0));
         assert_eq!(map(0.25, 0.75, 0, 1280.0, 800.0), (320.0, 600.0));
+    }
+
+    #[test]
+    fn unmap_is_exact_inverse_of_map_across_all_rotations() {
+        for (rot, w, h) in [(0, 800.0, 1280.0), (90, 1280.0, 800.0), (180, 800.0, 1280.0), (270, 1280.0, 800.0)] {
+            for (lx, ly) in [(0.0, 0.0), (w * 0.5, h * 0.5), (140.0, 20.0), (w - 1.0, h - 1.0)] {
+                let (u, v) = unmap(lx, ly, rot, w, h);
+                let (rx, ry) = map(u, v, rot, w, h);
+                assert!(
+                    (rx - lx).abs() < 0.01 && (ry - ly).abs() < 0.01,
+                    "rot={rot} ({lx},{ly}) -> ({u},{v}) -> ({rx},{ry})"
+                );
+            }
+        }
     }
 
     #[test]

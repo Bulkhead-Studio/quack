@@ -286,6 +286,55 @@ impl Player {
     pub fn output_level(&self) -> Level {
         self.0.output_level()
     }
+
+    /// Engage or release the hardware zero-decibel silence gate + mono PCM tap.
+    pub fn set_silent_tap(&self, silent: bool, capacity_frames: usize) {
+        self.0.set_silent_tap(silent, capacity_frames);
+    }
+
+    pub fn is_silent_tap(&self) -> bool {
+        self.0.is_silent_tap()
+    }
+
+    pub fn clear_tap(&self) {
+        self.0.clear_tap();
+    }
+
+    pub fn tap_snapshot(&self) -> crate::mixer::TapStats {
+        self.0.tap_snapshot()
+    }
+
+    pub fn tap_samples(&self, max_frames: usize) -> Vec<i16> {
+        self.0.tap_samples(max_frames)
+    }
+
+    /// Write the buffered mono tap samples to a 16-bit PCM WAV file for silent QA inspection.
+    pub fn save_tap_wav(&self, path: &Path, max_frames: usize) -> Result<crate::mixer::TapStats, Error> {
+        let stats = self.0.tap_snapshot();
+        let samples = self.0.tap_samples(max_frames);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut writer = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: stats.sample_rate.max(1),
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .map_err(|e| Error::Device(format!("wav create {}: {e}", path.display())))?;
+        for sample in samples {
+            writer
+                .write_sample(sample)
+                .map_err(|e| Error::Device(format!("wav write {}: {e}", path.display())))?;
+        }
+        writer
+            .finalize()
+            .map_err(|e| Error::Device(format!("wav finalize {}: {e}", path.display())))?;
+        Ok(stats)
+    }
 }
 
 struct StreamConv {
