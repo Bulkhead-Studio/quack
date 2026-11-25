@@ -114,6 +114,11 @@ pub struct QuackApplianceController {
     roster: Arc<Mutex<Option<PresenceRoster>>>,
     presence_config: PresenceConfig,
     focus_config: FocusCfg,
+    state_dir: PathBuf,
+    character_dir: PathBuf,
+    configured_wake_model: String,
+    wake_detector_cfg: wakeword::DetectorConfig,
+    wake_models: Arc<Mutex<Vec<crate::wake_models::WakeWordModelInfo>>>,
     youtube_pairing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg(feature = "qa")]
     qa_tx: tokio::sync::mpsc::Sender<crate::quack_qa::Request>,
@@ -256,9 +261,22 @@ impl QuackApplianceController {
             youtube_pairing: Mutex::new(None),
             mcp_server: Mutex::new(None),
             active_lyrics: Mutex::new(None),
-            roster: Arc::new(Mutex::new(None)),
+            roster: Arc::new(Mutex::new(Some(PresenceRoster::from_entities(
+                std::iter::empty(),
+                &discover_character_packs(&characters_dir),
+                &cfg.quack.presence,
+            )))),
             presence_config: cfg.quack.presence.clone(),
             focus_config: cfg.quack.focus.clone(),
+            state_dir: cfg.state_dir(),
+            character_dir: PathBuf::from(&cfg.character.dir),
+            configured_wake_model: cfg.wake_word.model.clone(),
+            wake_detector_cfg: cfg.detector_config(),
+            wake_models: Arc::new(Mutex::new(crate::wake_models::discover_wake_models(
+                &cfg.state_dir(),
+                Path::new(&cfg.character.dir),
+                &cfg.wake_word.model,
+            ))),
             voice_speaking: Arc::new(AtomicBool::new(false)),
             live_turns: Arc::new(Mutex::new(0)),
             voice_sound_boundary: Arc::new(AtomicU64::new(0)),
@@ -445,6 +463,10 @@ impl QuackApplianceController {
         let focus_config = Arc::new(self.focus_config.clone());
         let last_observed_ha_focus_state = Arc::new(Mutex::new(None));
         let characters_dir = self.characters_dir.clone();
+        let state_dir = self.state_dir.clone();
+        let character_dir = self.character_dir.clone();
+        let configured_wake_model = self.configured_wake_model.clone();
+        let wake_models = Arc::clone(&self.wake_models);
         self.tokio_rt.spawn(async move {
             loop {
                 let worker_ctx = Arc::clone(&ctx);
@@ -454,6 +476,10 @@ impl QuackApplianceController {
                 let focus_config = Arc::clone(&focus_config);
                 let last_observed_ha_focus_state = Arc::clone(&last_observed_ha_focus_state);
                 let characters_dir = characters_dir.clone();
+                let state_dir = state_dir.clone();
+                let character_dir = character_dir.clone();
+                let configured_wake_model = configured_wake_model.clone();
+                let wake_models = Arc::clone(&wake_models);
                 if let Err(err) = tokio::task::spawn_blocking(move || {
                     if !worker_ctx.home_configured()
                         && let Some(config) = config
@@ -510,6 +536,12 @@ impl QuackApplianceController {
                         &presence_config,
                     );
                     *roster.lock().unwrap() = Some(roster_next);
+                    let discovered_wake = crate::wake_models::discover_wake_models(
+                        &state_dir,
+                        &character_dir,
+                        &configured_wake_model,
+                    );
+                    *wake_models.lock().unwrap() = discovered_wake;
                 })
                 .await
                 {
@@ -543,6 +575,47 @@ impl QuackApplianceController {
 
     pub fn language(&self) -> &str {
         &self.language
+    }
+
+    /// Cached list of installed post-install + bundled microWakeWord v2 models (zero UI-thread I/O).
+    pub fn available_wake_models(&self) -> Vec<crate::wake_models::WakeWordModelInfo> {
+        self.wake_models.lock().unwrap().clone()
+    }
+
+    /// Re-scan wake word directories off the UI thread so post-install drop-ins appear live.
+    pub fn refresh_wake_models(&self) {
+        let discovered = crate::wake_models::discover_wake_models(
+            &self.state_dir,
+            &self.character_dir,
+            &self.configured_wake_model,
+        );
+        *self.wake_models.lock().unwrap() = discovered;
+    }
+
+    /// Resolve the active wake word model for current settings (in-memory only).
+    pub fn active_wake_model(&self) -> Option<crate::wake_models::WakeWordModelInfo> {
+        let models = self.wake_models.lock().unwrap();
+        let preferred = self.runtime.ctx.settings.get().wake_word;
+        crate::wake_models::resolve_wake_model(
+            &models,
+            preferred.as_deref(),
+            &self.configured_wake_model,
+        )
+    }
+
+    /// Cycle to the next installed wake word model and persist it via `settings.patch`.
+    pub fn cycle_wake_word(&self) {
+        let models = self.available_wake_models();
+        if models.len() < 2 {
+            return;
+        }
+        let current_id = self
+            .active_wake_model()
+            .map(|m| m.id)
+            .unwrap_or_default();
+        if let Some(next) = crate::wake_models::next_wake_model(&models, &current_id) {
+            self.invoke_touch("settings.patch", json!({ "wake_word": next.id }));
+        }
     }
 
     pub fn mark_ui_dirty(&self) {
@@ -1294,8 +1367,15 @@ impl QuackApplianceController {
             .map(|c| {
                 let (r, g, b) = parse_hex_rgb(&c.background).unwrap_or((0x03, 0x05, 0x0d));
                 let thumb = char_thumbs.get(&c.id).cloned().unwrap_or_default();
+                let family_group_included = if settings.presence_auto_sync {
+                    settings.custom_family_group.contains(&c.id)
+                } else if !settings.custom_family_group.is_empty() {
+                    settings.custom_family_group.contains(&c.id)
+                } else {
+                    settings.character_visible && settings.active_character_id == c.id
+                };
                 CharacterTileView {
-                    family_group_included: settings.custom_family_group.contains(&c.id),
+                    family_group_included,
                     id: c.id,
                     name: c.name,
                     bg: Color::from_rgb_u8(r, g, b),
@@ -1948,6 +2028,7 @@ pub struct QuackUiDriver {
     ready_events: tokio::sync::broadcast::Receiver<quack_agent::sounds_pipeline::PackReadyEvent>,
     pack_ready_pending: bool,
     projected_focus: Option<FocusMode>,
+    projected_wake_id: Option<String>,
     last_volume: Option<u8>,
     last_brightness: Option<u8>,
     last_night: bool,
@@ -2008,6 +2089,7 @@ impl QuackUiDriver {
             ready_events,
             pack_ready_pending: true,
             projected_focus: None,
+            projected_wake_id: None,
             last_volume: None,
             last_brightness: None,
             last_night: false,
@@ -2366,6 +2448,18 @@ impl QuackUiDriver {
         if self.projected_focus != Some(settings.focus_mode) {
             let _ = self.core_tx.send(CoreEvent::QuackFocus(settings.focus_mode));
             self.projected_focus = Some(settings.focus_mode);
+        }
+        if let Some(wake) = self.controller.active_wake_model()
+            && self.projected_wake_id.as_deref() != Some(wake.id.as_str())
+        {
+            let first_sync = self.projected_wake_id.is_none();
+            self.projected_wake_id = Some(wake.id.clone());
+            screen.set_phrase_idle(&format!("Say \"{}\"", wake.phrase));
+            let _ = self.core_tx.send(CoreEvent::QuackWakeWord {
+                manifest_path: (!first_sync).then_some(wake.manifest_path),
+                detector_cfg: self.controller.wake_detector_cfg.clone(),
+                phrase: wake.phrase,
+            });
         }
         if self.last_brightness != Some(settings.brightness) {
             let _ = self.core_tx.send(CoreEvent::QuackBrightness(settings.brightness));

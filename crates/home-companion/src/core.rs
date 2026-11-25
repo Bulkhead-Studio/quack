@@ -121,6 +121,11 @@ pub enum CoreEvent {
     Volume(VolumeRequest),
     QuackBrightness(u8),
     QuackFocus(quack_agent::state::FocusMode),
+    QuackWakeWord {
+        manifest_path: Option<PathBuf>,
+        detector_cfg: wakeword::DetectorConfig,
+        phrase: String,
+    },
     /// The reflex helper (crates/home-companion/src/reflex.rs).
     Reflex(ReflexEvent),
     /// AirPlay: what plays (crates/home-companion/src/airplay.rs).
@@ -232,6 +237,7 @@ pub enum UiCommand {
     VolumeNow(u8),
     Brightness(u8),
     QuackFocus(quack_agent::state::FocusMode),
+    QuackWakePhrase(String),
     PackReady(String),
     /// The device is about to suspend: screen off now.
     Suspending,
@@ -311,6 +317,8 @@ pub struct MicControl {
     stop: AtomicBool,
     /// A wake word sensitivity to apply before the next frame (0: none; 1 + the stepper's -1..=1).
     sensitivity: AtomicU8,
+    /// Pending live microWakeWord model hot-swap (manifest path + detector config).
+    wake_model: std::sync::Mutex<Option<(PathBuf, wakeword::DetectorConfig)>>,
 }
 
 impl MicControl {
@@ -354,6 +362,17 @@ impl MicControl {
             0 => None,
             v => Some(WakeSensitivity::from_step(v as i32 - 2)),
         }
+    }
+
+    /// Asks the wake word thread to load and swap to a new microWakeWord manifest live.
+    pub fn set_wake_model(&self, manifest_path: PathBuf, detector_cfg: wakeword::DetectorConfig) {
+        if let Ok(mut guard) = self.wake_model.lock() {
+            *guard = Some((manifest_path, detector_cfg));
+        }
+    }
+
+    pub fn take_wake_model(&self) -> Option<(PathBuf, wakeword::DetectorConfig)> {
+        self.wake_model.lock().ok().and_then(|mut g| g.take())
     }
 }
 
@@ -995,6 +1014,16 @@ impl Core {
             CoreEvent::QuackFocus(mode) => {
                 self.focus_mode = mode;
                 self.ui(UiCommand::QuackFocus(mode));
+            }
+            CoreEvent::QuackWakeWord {
+                manifest_path,
+                detector_cfg,
+                phrase,
+            } => {
+                if let Some(path) = manifest_path {
+                    self.d.mic.set_wake_model(path, detector_cfg);
+                }
+                self.ui(UiCommand::QuackWakePhrase(phrase));
             }
             CoreEvent::Reflex(e) => self.on_reflex(e),
             CoreEvent::Music(e) => self.on_music(e),

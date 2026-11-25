@@ -1139,6 +1139,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .map(|v| serde_json::from_value::<LocaleConfig>(v.clone()))
                             .transpose()
                             .map_err(|_| tool_err("invalid locale object"))?,
+                        wake_word: args
+                            .get("wake_word")
+                            .and_then(Value::as_str)
+                            .map(String::from),
                     };
                     let updated = c.settings.patch(patch).map_err(tool_err)?;
                     if args.get("locale").is_some() {
@@ -1172,7 +1176,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "description": "Add or remove one pinned character."
                 },
                 "muted": { "type": "boolean", "description": "Software mute state." },
-                "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." }
+                "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." },
+                "wake_word": { "type": "string", "description": "Installed wake word model ID or path (empty resets to default)." }
             }
         })));
     }

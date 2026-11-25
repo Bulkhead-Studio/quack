@@ -1641,4 +1641,66 @@ mod tests {
         assert!(ha_names.contains(&"home_set".to_string()));
         assert!(!ha_names.contains(&"agent_turn".to_string()));
     }
+
+    #[test]
+    fn voice_tool_definitions_conform_to_gemini_live_schema() {
+        fn check_schema(tool: &str, path: &str, schema: &Value) {
+            let obj = schema
+                .as_object()
+                .unwrap_or_else(|| panic!("{tool}.{path}: schema must be a JSON object"));
+            for forbidden in ["oneOf", "anyOf", "allOf", "additionalProperties", "$schema", "default"] {
+                assert!(
+                    !obj.contains_key(forbidden),
+                    "{tool}.{path}: Gemini Live rejects JSON Schema keyword '{forbidden}'"
+                );
+            }
+            let ty = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{tool}.{path}: missing string 'type'"));
+            assert!(
+                matches!(ty, "object" | "string" | "integer" | "number" | "boolean" | "array"),
+                "{tool}.{path}: invalid Gemini Live schema type '{ty}'"
+            );
+            if let Some(enum_vals) = obj.get("enum") {
+                assert_eq!(
+                    ty, "string",
+                    "{tool}.{path}: Gemini Live Schema.enum requires type='string', got '{ty}'"
+                );
+                let arr = enum_vals
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{tool}.{path}: enum must be an array"));
+                assert!(!arr.is_empty(), "{tool}.{path}: enum must not be empty");
+                for (i, item) in arr.iter().enumerate() {
+                    assert!(
+                        item.is_string(),
+                        "{tool}.{path}.enum[{i}]: Gemini Live Schema.enum only accepts TYPE_STRING, got {item}"
+                    );
+                }
+            }
+            if ty == "array" {
+                let items = obj
+                    .get("items")
+                    .unwrap_or_else(|| panic!("{tool}.{path}: array schema must define 'items'"));
+                check_schema(tool, &format!("{path}[]"), items);
+            }
+            if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+                for (k, v) in props {
+                    check_schema(tool, &format!("{path}.{k}"), v);
+                }
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path().join("schema_check"));
+        cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
+        let rt = QuackRuntime::new(cfg).unwrap();
+        let defs = voice_tool_definitions(&rt);
+        assert!(!defs.is_empty());
+        for def in &defs {
+            if let Some(params) = &def.parameters {
+                check_schema(&def.name, "parameters", params);
+            }
+        }
+    }
 }

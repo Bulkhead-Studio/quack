@@ -34,6 +34,7 @@ pub mod update;
 pub mod usage;
 pub mod voice;
 pub mod volume;
+pub mod wake_models;
 pub mod wake_thread;
 
 pub mod signals {
@@ -118,8 +119,24 @@ pub mod exit {
     pub const RESTART: u8 = 5;
 }
 
-/// Loads the wake model named by the configuration and builds the `Info` Home Assistant gets.
+/// Loads the wake model named by the configuration (honoring persisted Quack `wake_word` choice
+/// when `[quack] enabled = true`) and builds the `Info` Home Assistant gets.
 pub fn wake_model(cfg: &config::Config) -> Result<wakeword::Model, String> {
+    if cfg.quack.enabled {
+        let preferred = quack_agent::state::SettingsStore::open(&cfg.state_dir())
+            .ok()
+            .and_then(|store| store.get().wake_word);
+        let models = wake_models::discover_wake_models(
+            &cfg.state_dir(),
+            std::path::Path::new(&cfg.character.dir),
+            &cfg.wake_word.model,
+        );
+        if let Some(chosen) =
+            wake_models::resolve_wake_model(&models, preferred.as_deref(), &cfg.wake_word.model)
+        {
+            return wakeword::Model::load(&chosen.manifest_path).map_err(|e| e.to_string());
+        }
+    }
     if cfg.wake_word.model.is_empty() {
         return Err(format!(
             "no wake word model: {}/wakeword has no *.json and wake_word.model is empty",

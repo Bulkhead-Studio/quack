@@ -31,26 +31,62 @@ pub fn spawn(
         .spawn(move || {
             let mut last_stats = Instant::now();
             let mut stop_was_on = false;
+            let mut last_sensitivity: Option<crate::settings::WakeSensitivity> = None;
             // The last frames heard by the detector: sent after a detection, so the phrase keeps
             // a first word said without a pause (the detector fires a little after "Alfred").
             let mut recent: VecDeque<CaptureFrame> = VecDeque::with_capacity(PRE_ROLL_FRAMES + 1);
             // Ends when the audio subsystem stops (its sender is dropped).
             while let Ok(frame) = frames.recv() {
+                // Live microWakeWord model hot-swap from Settings / voice / MCP (zero restart).
+                if let Some((manifest_path, dc)) = mic.take_wake_model() {
+                    match wakeword::Model::load(&manifest_path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|m| {
+                            wakeword::Detector::new(&m, &dc)
+                                .map(|d| (m, d))
+                                .map_err(|e| e.to_string())
+                        }) {
+                        Ok((m, mut new_det)) => {
+                            if let Some(s) = last_sensitivity {
+                                let cutoff = s.cutoff(new_det.base_cutoff());
+                                new_det.set_cutoff(cutoff);
+                            }
+                            log::info!(
+                                event = "wake_model_switched",
+                                name = m.name.as_str(),
+                                phrase = m.phrase();
+                                "wake word hot-swapped to {} \"{}\"",
+                                m.name,
+                                m.phrase()
+                            );
+                            detector = Some(new_det);
+                            recent.clear();
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                event = "wake_model_switch_error";
+                                "wake word hot-swap {} failed: {e}",
+                                manifest_path.display()
+                            );
+                        }
+                    }
+                }
                 if mic.take_reset() {
                     if let Some(d) = &mut detector {
                         d.reset();
                     }
                 }
                 // Settings → the wake word's sensitivity: a step around the detector's own cutoff.
-                if let Some(s) = mic.take_wake_sensitivity()
-                    && let Some(d) = &mut detector
-                {
-                    let (was, cutoff) = (d.cutoff(), s.cutoff(d.base_cutoff()));
-                    d.set_cutoff(cutoff);
-                    log::info!(
-                        event = "wake_sensitivity", sensitivity = s.key(), cutoff = cutoff as f64;
-                        "wake word {}: {} sensitivity, cutoff {was:.2} -> {cutoff:.2}", d.name(), s.key()
-                    );
+                if let Some(s) = mic.take_wake_sensitivity() {
+                    last_sensitivity = Some(s);
+                    if let Some(d) = &mut detector {
+                        let (was, cutoff) = (d.cutoff(), s.cutoff(d.base_cutoff()));
+                        d.set_cutoff(cutoff);
+                        log::info!(
+                            event = "wake_sensitivity", sensitivity = s.key(), cutoff = cutoff as f64;
+                            "wake word {}: {} sensitivity, cutoff {was:.2} -> {cutoff:.2}", d.name(), s.key()
+                        );
+                    }
                 }
                 // The stop words: only while the core asks for them, from a clean state each time;
                 // any of them stops.

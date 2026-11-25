@@ -238,7 +238,7 @@ tidy_none = "Nog niet opgeruimd"
 
 # Reminders and morning briefing
 reminders = "Geheugensteuntjes"
-reminders_empty = "Geen geheugensteuntjes gepland: zeg \"Okay Alfred, herinner me eraan…\"."
+reminders_empty = "Geen geheugensteuntjes gepland: zeg \"{wake}, herinner me eraan…\"."
 tile_reminders = "{n} gepland"
 tile_reminders_none = "Geen"
 reminders_section = "GEHEUGENSTEUNTJES"

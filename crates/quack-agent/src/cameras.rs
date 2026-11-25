@@ -1287,7 +1287,9 @@ impl Tool for CameraTool {
     fn parameters_schema(&self) -> Option<Value> {
         let camera = json!({"type":"string"});
         let cameras = json!({"type":"array","items":camera});
-        let layout = json!({"type":"integer","enum":[1,2,3,4]});
+        // Gemini Live's protobuf Schema.enum only accepts TYPE_STRING; keep layout as an
+        // integer with explicit range guidance in the description so setup.tools never closes 1007.
+        let layout = json!({"type":"integer","description":"Number of camera tiles to display: 1, 2, 3, or 4."});
         let (properties, required) = match self.name {
             "cameras.open" => (
                 json!({"preset":camera,"cameras":cameras,"layout":layout,"audio":cameras}),

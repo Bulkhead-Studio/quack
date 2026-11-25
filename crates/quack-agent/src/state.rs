@@ -234,6 +234,10 @@ pub struct DeviceSettings {
     pub clock_scale: f32,
     #[serde(default)]
     pub locale: LocaleConfig,
+    /// Optional wake word model ID or manifest path override (e.g. `"okay_nabu"`, `"hey_jarvis"`,
+    /// `"okay_quack"`). `None` uses the configured `[wake_word] model` / default.
+    #[serde(default)]
+    pub wake_word: Option<String>,
 }
 
 fn default_character_id() -> String {
@@ -261,6 +265,7 @@ impl Default for DeviceSettings {
             rtl_enabled: true,
             clock_scale: 1.0,
             locale: LocaleConfig::default(),
+            wake_word: None,
         }
     }
 }
@@ -286,6 +291,8 @@ pub struct SettingsPatch {
     pub rtl_enabled: Option<bool>,
     pub clock_scale: Option<f32>,
     pub locale: Option<LocaleConfig>,
+    /// Set wake word model ID/path; empty string `""` resets to default.
+    pub wake_word: Option<String>,
 }
 
 /// Declarative layout proposal validated by `layout.preview` and committed by `layout.apply`.
@@ -469,8 +476,13 @@ impl SettingsStore {
             if let Some(v) = patch.launcher {
                 cur.launcher = v;
             }
+            let had_explicit_group = patch.custom_family_group.is_some();
+            let had_member_toggle = patch.family_group_member.is_some();
             if let Some(v) = patch.active_character_id {
-                cur.active_character_id = v;
+                cur.active_character_id = v.clone();
+                if !cur.presence_auto_sync && !had_explicit_group && !had_member_toggle {
+                    cur.custom_family_group = vec![v];
+                }
             }
             if let Some(v) = patch.disabled_characters {
                 cur.disabled_characters = v;
@@ -479,18 +491,59 @@ impl SettingsStore {
                 cur.character_visible = v;
             }
             if let Some(v) = patch.presence_auto_sync {
+                let switching_to_manual = cur.presence_auto_sync && !v;
                 cur.presence_auto_sync = v;
+                if switching_to_manual
+                    && !had_explicit_group
+                    && !had_member_toggle
+                    && cur.custom_family_group.is_empty()
+                    && cur.character_visible
+                    && !cur.active_character_id.is_empty()
+                    && !cur.disabled_characters.contains(&cur.active_character_id)
+                {
+                    cur.custom_family_group.push(cur.active_character_id.clone());
+                }
             }
             if let Some(v) = patch.custom_family_group {
                 cur.custom_family_group = v;
             }
             if let Some((id, included)) = patch.family_group_member {
                 if included {
+                    cur.disabled_characters.remove(&id);
+                    if !cur.presence_auto_sync
+                        && cur.custom_family_group.is_empty()
+                        && cur.character_visible
+                        && !cur.active_character_id.is_empty()
+                        && cur.active_character_id != id
+                        && !cur.disabled_characters.contains(&cur.active_character_id)
+                    {
+                        cur.custom_family_group.push(cur.active_character_id.clone());
+                    }
                     if !cur.custom_family_group.contains(&id) {
-                        cur.custom_family_group.push(id);
+                        cur.custom_family_group.push(id.clone());
+                    }
+                    if !cur.presence_auto_sync {
+                        cur.character_visible = true;
+                        if cur.custom_family_group.len() == 1 {
+                            cur.active_character_id = id;
+                        }
                     }
                 } else {
-                    cur.custom_family_group.retain(|member| member != &id);
+                    if !cur.presence_auto_sync
+                        && cur.custom_family_group.is_empty()
+                        && cur.active_character_id == id
+                    {
+                        cur.character_visible = false;
+                    } else {
+                        cur.custom_family_group.retain(|member| member != &id);
+                        if !cur.presence_auto_sync {
+                            if cur.custom_family_group.len() == 1 {
+                                cur.active_character_id = cur.custom_family_group[0].clone();
+                            } else if cur.custom_family_group.is_empty() {
+                                cur.character_visible = false;
+                            }
+                        }
+                    }
                 }
             }
             if let Some(v) = patch.muted {
@@ -504,6 +557,10 @@ impl SettingsStore {
             }
             if let Some(v) = patch.locale {
                 cur.locale = v.normalized();
+            }
+            if let Some(v) = patch.wake_word {
+                let trimmed = v.trim();
+                cur.wake_word = (!trimmed.is_empty()).then(|| trimmed.to_string());
             }
             cur.revision += 1;
             Ok(())
@@ -1966,6 +2023,68 @@ mod tests {
         }).unwrap();
         assert_eq!(store.get().custom_family_group, ["kid"]);
         assert_eq!(store.undo().unwrap().custom_family_group, ["alex", "kid"]);
+    }
+
+    #[test]
+    fn manual_multi_select_seeds_active_character_and_toggles_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        store
+            .patch(SettingsPatch {
+                active_character_id: Some("guy".into()),
+                character_visible: Some(true),
+                presence_auto_sync: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.get().custom_family_group, ["guy"]);
+
+        // Adding a 2nd character forms a 2-member Family Gathering immediately.
+        store
+            .patch(SettingsPatch {
+                family_group_member: Some(("character_c".into(), true)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.get().custom_family_group, ["guy", "character_c"]);
+        assert!(store.get().character_visible);
+
+        // Removing the 1st leaves 1 member and updates active_character_id.
+        store
+            .patch(SettingsPatch {
+                family_group_member: Some(("guy".into(), false)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.get().custom_family_group, ["character_c"]);
+        assert_eq!(store.get().active_character_id, "character_c");
+        assert!(store.get().character_visible);
+
+        // Removing the last member hides the stage cleanly.
+        store
+            .patch(SettingsPatch {
+                family_group_member: Some(("character_c".into(), false)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(store.get().custom_family_group.is_empty());
+        assert!(!store.get().character_visible);
+
+        // Wake word setting persists and clears cleanly.
+        store
+            .patch(SettingsPatch {
+                wake_word: Some("okay_nabu".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.get().wake_word.as_deref(), Some("okay_nabu"));
+        store
+            .patch(SettingsPatch {
+                wake_word: Some(String::new()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.get().wake_word, None);
     }
 
     #[test]

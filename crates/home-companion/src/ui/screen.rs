@@ -146,9 +146,24 @@ pub(crate) fn qr_image(text: &str) -> Option<Image> {
     Some(Image::from_rgba8(buf))
 }
 
+/// A word of the locale with `{wake}` and `{name}` filled in.
+fn word_with_wake(t: &Locale, key: &str, name: &str, wake: Option<&str>) -> String {
+    let default_wake;
+    let wake_str = match wake.filter(|s| !s.trim().is_empty()) {
+        Some(w) => w,
+        None => {
+            default_wake = format!("Okay {name}");
+            &default_wake
+        }
+    };
+    t.text(key)
+        .replace("{wake}", wake_str)
+        .replace("{name}", name)
+}
+
 /// A word of the locale with `{name}` filled in.
 fn word(t: &Locale, key: &str, name: &str) -> String {
-    t.text(key).replace("{name}", name)
+    word_with_wake(t, key, name, None)
 }
 
 /// The brain's `memory.list` as the "Ricordi" page shows it: what Alfred knows (in the order the
@@ -300,7 +315,11 @@ fn ha_picks(
 
 /// The body's words of a language (locales/<code>.toml).
 pub fn set_body_text<S: Screen>(app: &S, t: &Locale, name: &str) {
-    app.set_words(&|k| word(t, k, name));
+    set_body_text_with_wake(app, t, name, None);
+}
+
+pub fn set_body_text_with_wake<S: Screen>(app: &S, t: &Locale, name: &str, wake: Option<&str>) {
+    app.set_words(&|k| word_with_wake(t, k, name, wake));
     app.set_phrase_starting(t.text("starting"));
     // Monday first, one letter (L M M G V S D).
     let letters: Vec<String> = (1..=7)
@@ -1056,6 +1075,8 @@ struct Desk {
     mic_on: bool,
     /// The device's switch is on mute.
     mic_switch_off: bool,
+    /// Active wake phrase when dynamically driven by Project Quack (never hardcoded "Okay Alfred").
+    wake_phrase: Option<String>,
     /// The control center's Notte: night now (true) or day now (false) against the schedule,
     /// until the schedule itself comes to the same.
     night_override: Option<bool>,
@@ -2291,8 +2312,16 @@ impl<S: Screen> Ui<S> {
         let pose = if loading { State::Idle } else { pose };
         let lang = self.locale.borrow().code.clone();
         let phrases = self.character.phrases(&lang);
+        let custom_idle = self
+            .desk
+            .borrow()
+            .wake_phrase
+            .as_ref()
+            .map(|w| format!("Say \"{w}\""));
         self.screen.set_phrase_idle(if p == Phase::Offline {
             &phrases.offline
+        } else if let Some(ref idle) = custom_idle {
+            idle
         } else {
             &phrases.idle
         });
@@ -3637,6 +3666,28 @@ impl<S: Screen> Ui<S> {
                 self.screen.set_dnd(mode.is_quiet(), super::focus_line(mode));
                 self.update_night(Instant::now());
                 self.refresh_control();
+                self.step();
+            }
+            UiCommand::QuackWakePhrase(phrase) => {
+                let clean = phrase.trim().to_string();
+                let next = (!clean.is_empty()).then_some(clean);
+                self.desk.borrow_mut().wake_phrase = next.clone();
+                let display_name = if self.opts.quack_managed_character {
+                    "Quack"
+                } else {
+                    self.character.name.as_str()
+                };
+                let loc = self.locale.borrow();
+                set_body_text_with_wake(
+                    &self.screen,
+                    &loc,
+                    display_name,
+                    next.as_deref(),
+                );
+                drop(loc);
+                if let Some(ref w) = next {
+                    self.screen.set_phrase_idle(&format!("Say \"{w}\""));
+                }
                 self.step();
             }
             UiCommand::PackReady(announcement) => self.screen.show_pack_ready(&announcement),

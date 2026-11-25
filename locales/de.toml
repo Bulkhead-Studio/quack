@@ -224,7 +224,7 @@ tile_settings = "Sprache, Bildschirm, Ton"
 tidy_none = "Noch nicht aufgeräumt"
 
 reminders = "Erinnerungen"
-reminders_empty = "Keine Erinnerungen anstehend: Sagen Sie \"Okay Alfred, erinnere mich…\"."
+reminders_empty = "Keine Erinnerungen anstehend: Sagen Sie \"{wake}, erinnere mich…\"."
 tile_reminders = "{n} anstehend"
 tile_reminders_none = "Keine"
 reminders_section = "ERINNERUNGEN"

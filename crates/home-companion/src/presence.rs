@@ -109,22 +109,22 @@ pub enum MemberRole {
 }
 
 impl MemberRole {
-    /// Nominal drawing height before fitting a row to the stage.
+    /// Nominal drawing height in a multi-member Family Gathering (strictly proportional to adults).
     fn stage_height(self) -> i32 {
         match self {
             MemberRole::Adult | MemberRole::Guest => MAX_UNIT_HEIGHT,
             MemberRole::Child => 220,
-            MemberRole::Pet => 310,
+            MemberRole::Pet => 290,
         }
     }
 
-    /// Proportional scale factor when shown alone on the single-character Clock stage
-    /// (bottom-anchored to the floor line so a toddler/baby stays realistically proportional).
+    /// Graceful portrait scale when shown ALONE on the single-character Clock stage (no adult
+    /// beside them, so shorter characters are framed closer instead of stranded in an empty void).
     pub fn single_stage_scale(self) -> f32 {
         match self {
             MemberRole::Adult | MemberRole::Guest => 1.0,
-            MemberRole::Pet => 0.58,
-            MemberRole::Child => 0.45,
+            MemberRole::Pet => 0.80,
+            MemberRole::Child => 0.74,
         }
     }
 
@@ -132,8 +132,8 @@ impl MemberRole {
     pub fn card_portrait_scale(self) -> f32 {
         match self {
             MemberRole::Adult | MemberRole::Guest => 1.0,
-            MemberRole::Pet => 0.70,
-            MemberRole::Child => 0.54,
+            MemberRole::Pet => 0.78,
+            MemberRole::Child => 0.68,
         }
     }
 
