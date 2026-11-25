@@ -15,10 +15,10 @@ from PIL import Image, ImageDraw
 SCREENS = """
 01-clock-default 02-clock-character 03-control-tray-open 04-settings
 05-characters-picker 06-home-128-entities 07-sounds-grid 08-sounds-active
-09-voice-listening 10-voice-thinking 11-voice-speaking 12-apps-carousel
-13-apps-watch 14-apps-grid 15-youtube 16-night-mode 17-dnd-mode
+09-voice-listening 10-voice-thinking 11-voice-speaking 12-apps-grid
+13-youtube 14-night-mode 15-dnd-mode
 """.split()
-CONTENT = set(SCREENS[3:8] + SCREENS[11:15])
+CONTENT = set(SCREENS[3:8] + SCREENS[11:13])
 FORBIDDEN = re.compile(r"\btake[ -]1\b|482-910", re.IGNORECASE)
 
 
@@ -38,7 +38,7 @@ def audit(directory, manifest):
     entries = data["screens"]
     failures = list(data.get("health_failures", []))
     if [entry["id"] for entry in entries] != SCREENS:
-        failures.append("expected the exact 17 screen IDs in capture order")
+        failures.append(f"expected the exact {len(SCREENS)} screen IDs in capture order")
     by_id = {entry["id"]: entry for entry in entries}
     sheet = Image.new("RGB", (1320, 1050), "#101416")
     draw = ImageDraw.Draw(sheet)
@@ -74,8 +74,8 @@ def audit(directory, manifest):
                 failures.append(f"{label}: expected one Focus tile, got {keys}")
         focus = {
             "04-settings": ("off", False, False, False),
-            "16-night-mode": ("sleep", True, True, False),
-            "17-dnd-mode": ("do_not_disturb", False, True, True),
+            "14-night-mode": ("sleep", True, True, False),
+            "15-dnd-mode": ("do_not_disturb", False, True, True),
         }.get(label)
         if focus is not None:
             observed = tuple(snap.get(key) for key in ("focus_mode", "night", "dnd", "dnd_prop"))

@@ -625,8 +625,10 @@ export component CompanionWindow inherits Window {
 
     property <bool> orient-snapping: false;
     property <float> orient-settle: 1.0;
+    property <angle> orient-tilt: 0deg;
+    out property <float> orient-settle-progress: root.orient-settle;
     animate orient-settle {
-        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 220ms;
+        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 320ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     orient-settle-timer := Timer {
@@ -644,6 +646,7 @@ export component CompanionWindow inherits Window {
         }
         if (!root.is-night && !root.still) {
             root.orient-snapping = true;
+            root.orient-tilt = root.portrait ? 8deg : -8deg;
             root.orient-settle = 0.0;
             orient-settle-timer.running = true;
         }
@@ -802,7 +805,7 @@ export component CompanionWindow inherits Window {
     callback camera-action(string, int, string);
     in property <bool> camera-streaming: false;
     in property <string> camera-toast: "";
-    in-out property <string> apps-layout: "carousel";
+    in-out property <string> apps-layout: "grid";
     in-out property <int> apps-focus: 2;
     callback apps-layout-changed(string);
     callback app-opened(string);
@@ -1507,6 +1510,17 @@ export component CompanionWindow inherits Window {
     }
     property <float> casa-cover: CasaBridge.visible ? clamp(1 - max(CasaBridge.pull, root.casa-away) / root.casa-len, 0, 1) : 0;
 
+    property <bool> ask-done: !root.ask-shown && root.done-shown && root.done-popup && root.done-from-ask;
+
+    // ---- Unified 60 fps Orientation Choreography Stage (animates EVERY page & overlay, not only Clock) ----
+    orient-stage := Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        transform-scale: 0.90 + 0.10 * root.orient-settle;
+        transform-rotation: root.orient-tilt * (1.0 - root.orient-settle);
+
     // ---- Everything of Alfred's own screen, in one layer: while the view comes in it steps back
     // (scaled to 94 % around the centre, under a dark veil), and comes forward as it leaves or
     // follows the finger of the swipe. Not drawn at all while the view covers it.
@@ -1514,8 +1528,7 @@ export component CompanionWindow inherits Window {
         width: root.width;
         height: root.height;
         visible: root.covered < 0.999;
-        opacity: 0.35 + 0.65 * root.orient-settle;
-        transform-scale: (1 - 0.06 * root.covered) * (0.965 + 0.035 * root.orient-settle);
+        transform-scale: 1 - 0.06 * root.covered;
 
     // ---- The stage: optional full-height character (landscape left / portrait center-lower) ----
     if root.gathering-active: QuackFamilyStage {
@@ -5794,7 +5807,6 @@ export component CompanionWindow inherits Window {
     // After the yes the SAME window goes on: "Doing it…" with a turning icon and Cancel (a no
     // within a spoken yes's seconds, else an undo as soon as it is done), then the done ("Closed",
     // Cancel = Undo, its time left), then it closes. One window, one Cancel in one place.
-    property <bool> ask-done: !root.ask-shown && root.done-shown && root.done-popup && root.done-from-ask;
     if (root.ask-shown || root.ask-done) && !root.starting: Dialog {
         property <bool> asking: root.ask-shown && !root.ask-working;
         // The veil stays to the end: one window, and the page under it does not read through.
@@ -6328,7 +6340,7 @@ export component CompanionWindow inherits Window {
             || root.desk-page == "sounds-library" || root.desk-page == "character-library"
             || root.desk-page == "home-app" || root.desk-page == "airplay"
             || root.desk-page == "quack-settings"))): QuackJobCornerArc {
-        x: 1126px;
+        x: parent.width - 154px;
         y: 18px;
         running: root.jobs-any-running;
         ready: root.jobs-any-ready;
@@ -6536,5 +6548,16 @@ export component CompanionWindow inherits Window {
         icon-color: root.mic-hud-on ? Theme.text : Theme.danger;
         border: root.mic-hud-on ? Theme.line : Theme.danger;
         title: root.mic-hud-text;
+    }
+    } // end orient-stage
+
+    // Flat obsidian settle veil above orient-stage (avoids per-child opacity ghosting on stacked overlays).
+    if root.orient-settle < 0.999: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #000000;
+        opacity: 0.75 * (1.0 - root.orient-settle);
     }
 }

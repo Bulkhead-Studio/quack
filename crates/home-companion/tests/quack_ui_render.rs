@@ -449,7 +449,7 @@ fn render_gathering(w: &impl Screen) {
         std::thread::sleep(Duration::from_millis(10));
     }
     let slots = layout_members(&members, |member| loader.peek(member).map(|sprite| sprite.aspect()));
-    assert_eq!(slots.iter().map(|slot| slot.height).collect::<Vec<_>>(), [552, 536, 220, 310]);
+    assert_eq!(slots.iter().map(|slot| slot.height).collect::<Vec<_>>(), [552, 552, 220, 310]);
     assert!(slots.iter().all(|slot| slot.right() < 714));
     for (member, slot) in members.iter().zip(&slots) {
         let sprite = loader.peek(member).expect("decoded idle sprite");
@@ -1290,10 +1290,10 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
 
     // 22. 22-home-app-tiles.png (Pure #000000 Home App favorite tiles + scenes)
     let home_scenes = vec![
-        HomeSceneView { id: "dinner".into(), name: "Dinner".into() },
-        HomeSceneView { id: "movie".into(), name: "Movie".into() },
-        HomeSceneView { id: "goodnight".into(), name: "Goodnight".into() },
-        HomeSceneView { id: "all_off".into(), name: "All off".into() },
+        HomeSceneView { id: "dinner".into(), name: "Dinner".into(), icon_kind: "sparkle".into() },
+        HomeSceneView { id: "movie".into(), name: "Movie".into(), icon_kind: "tv".into() },
+        HomeSceneView { id: "goodnight".into(), name: "Goodnight".into(), icon_kind: "moon".into() },
+        HomeSceneView { id: "all_off".into(), name: "All off".into(), icon_kind: "plug".into() },
     ];
     let home_tiles = vec![
         HomeTileView {
@@ -1532,7 +1532,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     assert_eq!(count_bright_pixels(&s26, 300, 772, 980, 798, 40), 0);
 
     let focus_at = |x| {
-        let p = pixel_at(&s26, x, 408);
+        let p = pixel_at(&s26, x, 289);
         (p.r, p.g, p.b)
     };
     assert_ne!(focus_at(500), focus_at(140), "Sleep must be highlighted");

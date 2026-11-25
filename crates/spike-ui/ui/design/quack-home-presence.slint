@@ -16,6 +16,7 @@
 // `leaving: true` for `exit-ms` before Rust drops it.
 
 import { Theme } from "tokens.slint";
+import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
 import { QuackCornerButton } from "quack-components.slint";
@@ -117,6 +118,7 @@ export component QuackFamilyStage inherits Rectangle {
 export struct MintScene {
     id: string,        // scene.* entity
     name: string,
+    icon-kind: string, // "moon" | "sun" | "bulb" | "climate" | "blinds" | "clock" | "tv" | "music" | "plug" | "sparkle"
     active: bool,      // just activated (gold for a moment)
 }
 
@@ -150,24 +152,35 @@ component MintScenePill inherits Rectangle {
     callback activated(string);
 
     height: 52px;
-    width: clamp(label.preferred-width + 68px, 120px, 320px);
+    width: clamp(label.preferred-width + 76px, 128px, 340px);
     border-radius: 26px;
-    background: touch.pressed ? Theme.surface-2 : root.scene.active ? Theme.accent-deep : #0a0d16;
+    transform-scale: touch.pressed ? 0.97 : 1.0;
+    background: root.scene.active ? Theme.accent-deep : #0a0d16;
     border-width: root.scene.active ? 1.5px : 1px;
     border-color: root.scene.active ? Theme.accent : Theme.line;
     animate background, border-color { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+    animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
 
-    Rectangle {
-        x: 22px;
-        y: (parent.height - 8px) / 2;
-        width: 8px;
-        height: 8px;
-        border-radius: 4px;
-        background: Theme.accent.with-alpha(root.scene.active ? 1.0 : 0.6);
+    Icon {
+        x: 18px;
+        y: (parent.height - 18px) / 2;
+        width: 18px;
+        height: 18px;
+        source: root.scene.icon-kind == "moon" ? Icons.weather-night-28
+            : root.scene.icon-kind == "sun" ? Icons.weather-sunny-32
+            : root.scene.icon-kind == "bulb" ? QuackIcons.bulb
+            : root.scene.icon-kind == "climate" ? QuackIcons.climate
+            : root.scene.icon-kind == "blinds" ? QuackIcons.blinds
+            : root.scene.icon-kind == "clock" ? QuackIcons.clock
+            : root.scene.icon-kind == "tv" ? QuackIcons.youtube-play
+            : root.scene.icon-kind == "music" ? QuackIcons.sounds-note
+            : root.scene.icon-kind == "plug" ? QuackIcons.plug
+            : QuackIcons.sparkle;
+        color: Theme.accent.with-alpha(root.scene.active ? 1.0 : 0.78);
     }
     label := Text {
-        x: 40px;
-        width: parent.width - 58px;
+        x: 44px;
+        width: parent.width - 62px;
         height: parent.height;
         text: root.scene.name;
         font-size: 20px;
@@ -237,25 +250,48 @@ component MintDeviceTile inherits Rectangle {
     property <bool> is-lock: root.tile.kind == "lock";
     property <bool> dimmable: root.tile.level >= 0 && root.controllable;
     property <bool> controllable: root.tile.kind == "light" || root.tile.kind == "switch"
-        || root.tile.kind == "plug" || root.tile.kind == "climate";
+        || root.tile.kind == "plug" || root.tile.kind == "climate" || root.tile.kind == "fan";
     property <bool> tappable: root.tile.available && !root.tile.pending
         && (root.controllable || (root.is-lock && root.locks-controllable));
     property <int> drag-level: root.tile.level;
     property <int> shown-level: track-touch.pressed ? root.drag-level : root.tile.level;
     property <length> track-x: 22px;
     property <length> track-w: root.width - 44px;
-    // Locks read gold when locked (safe), lights when on.
-    property <bool> lit: root.tile.on && root.tile.available;
+
+    // Optimistic local toggle prevents the grey press/round-trip blink while HA confirms.
+    property <bool> optimistic-active: false;
+    property <bool> optimistic-on: false;
+    property <string> watched-id: root.tile.id;
+    property <bool> watched-on: root.tile.on;
+    changed watched-id => {
+        root.optimistic-active = false;
+    }
+    changed watched-on => {
+        root.optimistic-active = false;
+    }
+    Timer {
+        interval: 2500ms;
+        running: root.optimistic-active;
+        triggered => {
+            root.optimistic-active = false;
+        }
+    }
+
+    property <bool> effective-on: root.optimistic-active ? root.optimistic-on : root.tile.on;
+    // Locks read gold when locked (safe), lights/switches/climate/fans when on.
+    property <bool> lit: root.effective-on && root.tile.available;
 
     width: 264px;
     height: 196px;
     border-radius: 24px;
-    background: touch.pressed && root.tappable ? Theme.surface-2 : root.lit ? #18140d : #0a0d16;
+    transform-scale: touch.pressed && root.tappable ? 0.97 : 1.0;
+    background: root.lit ? #18140d : #0a0d16;
     border-width: root.lit ? 1.5px : 1px;
     border-color: root.tile.pending ? Theme.accent.with-alpha(0.4)
         : root.lit ? Theme.accent.with-alpha(0.78) : Theme.line;
     opacity: root.tile.available ? 1.0 : 0.45;
     animate background, border-color { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+    animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
 
     touch := TouchArea {
         enabled: root.tappable;
@@ -264,6 +300,8 @@ component MintDeviceTile inherits Rectangle {
             if root.is-lock {
                 root.lock-requested(root.tile.id);
             } else {
+                root.optimistic-on = !root.effective-on;
+                root.optimistic-active = true;
                 root.toggled(root.tile.id);
             }
         }
@@ -279,6 +317,7 @@ component MintDeviceTile inherits Rectangle {
         background: root.lit ? Theme.accent-deep : #15171f;
         border-width: 1px;
         border-color: root.lit ? Theme.accent.with-alpha(0.55) : Theme.line;
+        animate background, border-color { duration: root.still ? 0ms : 180ms; easing: ease-out; }
 
         if !root.is-lock: Icon {
             x: 12px;
@@ -289,6 +328,7 @@ component MintDeviceTile inherits Rectangle {
                 : root.tile.kind == "plug" || root.tile.kind == "switch" ? QuackIcons.plug
                 : root.tile.kind == "cover" || root.tile.kind == "blinds" ? QuackIcons.blinds
                 : root.tile.kind == "climate" ? QuackIcons.climate
+                : root.tile.kind == "fan" ? Icons.weather-windy-32
                 : QuackIcons.home-house;
             color: root.lit ? Theme.accent : Theme.text-3;
         }
@@ -297,7 +337,7 @@ component MintDeviceTile inherits Rectangle {
             y: 12px;
             width: 26px;
             height: 26px;
-            locked: root.tile.on;
+            locked: root.effective-on;
             stroke: root.lit ? Theme.accent : Theme.danger;
         }
     }
@@ -309,10 +349,11 @@ component MintDeviceTile inherits Rectangle {
         width: parent.width - 84px - 22px;
         text: !root.tile.available ? "Unavailable"
             : root.tile.pending ? "…"
+            : root.optimistic-active ? (root.effective-on ? "On" : "Off")
             : root.tile.detail != "" ? root.tile.detail
-            : root.is-lock ? (root.tile.on ? "Locked" : "Unlocked")
-            : root.dimmable && root.tile.on ? root.shown-level + "%"
-            : (root.tile.on ? "On" : "Off");
+            : root.is-lock ? (root.effective-on ? "Locked" : "Unlocked")
+            : root.dimmable && root.effective-on ? root.shown-level + "%"
+            : (root.effective-on ? "On" : "Off");
         font-family: "Inter Tnum";
         font-size: 20px;
         font-weight: 500;
@@ -321,23 +362,26 @@ component MintDeviceTile inherits Rectangle {
         overflow: elide;
     }
 
-    // Name & room.
+    // Name (wraps up to 2 clean lines) & room caption.
     Text {
-        x: 22px;
-        y: root.dimmable ? 92px : 110px;
-        width: parent.width - 44px;
+        x: 20px;
+        y: root.dimmable ? 80px : 84px;
+        width: parent.width - 40px;
+        height: root.dimmable ? 52px : 56px;
         text: root.tile.name;
-        font-size: 24px;
+        font-size: root.dimmable ? 19px : 20px;
         font-weight: 500;
         color: root.lit ? Theme.text : Theme.text-2;
+        wrap: word-wrap;
         overflow: elide;
+        vertical-alignment: bottom;
     }
     Text {
-        x: 22px;
-        y: root.dimmable ? 124px : 144px;
-        width: parent.width - 44px;
+        x: 20px;
+        y: root.dimmable ? 136px : 148px;
+        width: parent.width - 40px;
         text: root.tile.room;
-        font-size: 17px;
+        font-size: 16px;
         color: Theme.text-3;
         overflow: elide;
     }
@@ -355,7 +399,7 @@ component MintDeviceTile inherits Rectangle {
             x: 0;
             y: 0;
             height: parent.height;
-            width: parent.width * (root.tile.on || track-touch.pressed ? root.shown-level : 0) / 100;
+            width: parent.width * (root.effective-on || track-touch.pressed ? root.shown-level : 0) / 100;
             border-radius: 4px;
             background: Theme.accent;
             animate width { duration: track-touch.pressed || root.still ? 0ms : 160ms; easing: ease-out; }

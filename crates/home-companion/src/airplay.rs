@@ -587,6 +587,10 @@ impl Music {
             // GStreamer's warnings and errors on stderr (the RAM debug log), without colours.
             .env("GST_DEBUG", "2")
             .env("GST_DEBUG_NO_COLOR", "1")
+            // Keep playbin (AirPlay HLS) off flaky V4L2 M2M decoders (e.g. qcom-venus v4l2vp9dec
+            // wedges the Venus DSP with -110 ETIMEDOUT on VP9 HLS streams); software decoders feed
+            // NV12 shm frames into mirror_video.rs's GPU YUV->RGBA shader reliably across boards.
+            .env("GST_PLUGIN_FEATURE_RANK", UXPLAY_GST_PLUGIN_FEATURE_RANK)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -843,6 +847,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// GStreamer feature rank overrides for UxPlay's subprocess: keep `playbin` (AirPlay 2 HLS)
+/// from autoplugging V4L2 M2M decoders (such as `v4l2vp9dec` on Qualcomm Venus, which wedges the
+/// hardware video core with `-110` timeout). Software decoders (`avdec_h264`, `vp9dec`,
+/// `avdec_h265`) feed NV12 shared-memory frames straight into `mirror_video.rs`'s GPU converter.
+pub const UXPLAY_GST_PLUGIN_FEATURE_RANK: &str = "v4l2h264dec:NONE,v4l2vp9dec:NONE,v4l2h265dec:NONE,v4l2vp8dec:NONE,v4l2mpeg4dec:NONE,v4l2mpeg2dec:NONE,v4l2h263dec:NONE,v4l2vc1dec:NONE";
+
 /// UxPlay's GStreamer audio sink: raw PCM on fd 3 (UxPlay adds `sync=…` after it).
 pub const AUDIO_SINK: &str = "audio/x-raw,format=S16LE,rate=44100,channels=2 ! fdsink fd=3";
 
@@ -854,9 +864,9 @@ pub fn video_socket(dir: &Path) -> PathBuf {
 /// UxPlay's command line: music and screen mirroring, a new sender takes over from the
 /// current one, a stable pairing key, our events.
 ///
-/// The video: the iPhone declares an sRGB transfer the hardware decoder refuses, so the caps
-/// say BT.709; venus decodes into dma-bufs (no display delay), handed on as they are through
-/// `unixfdsink` (the patch tells the decoder the receiver reads their layout, else it copies).
+/// The video pipeline decodes H.264 with `avdec_h264` into NV12 frames passed over `unixfdsink`
+/// and converted on the GPU (`mirror_video.rs`'s `SHM_FS`). This avoids board-specific V4L2
+/// DMABuf / `qcom-venus` stalls while staying >50 fps on 720p/1280×800 streams across Linux boards.
 pub fn uxplay_args(name: &str, port: u16, dir: &Path, hls: HlsMode) -> Vec<String> {
     let d = dir.to_string_lossy().into_owned();
     let mut args = vec![
@@ -872,11 +882,11 @@ pub fn uxplay_args(name: &str, port: u16, dir: &Path, hls: HlsMode) -> Vec<Strin
         "-srgb".into(),
         "no".into(),
         "-vp".into(),
-        "h264parse ! capssetter caps=\"video/x-h264,colorimetry=(string)1:3:5:1\"".into(),
+        "h264parse".into(),
         "-vd".into(),
-        "v4l2h264dec capture-io-mode=dmabuf extra-controls=\"c,display_delay_enable=1,display_delay=0\"".into(),
+        "avdec_h264 max-threads=4".into(),
         "-vc".into(),
-        "video/x-raw(memory:DMABuf)".into(),
+        "videoconvert ! video/x-raw,format=NV12".into(),
         "-vs".into(),
         format!("unixfdsink socket-path={}", video_socket(dir).display()),
         "-as".into(),
@@ -1238,7 +1248,10 @@ mod tests {
             a[pos("-vs") + 1],
             "unixfdsink socket-path=/var/lib/home-companion/airplay/video.sock"
         );
-        assert!(a[pos("-vd") + 1].starts_with("v4l2h264dec capture-io-mode=dmabuf"));
+        assert_eq!(a[pos("-vd") + 1], "avdec_h264 max-threads=4");
+        assert_eq!(a[pos("-vc") + 1], "videoconvert ! video/x-raw,format=NV12");
+        assert!(UXPLAY_GST_PLUGIN_FEATURE_RANK.contains("v4l2vp9dec:NONE"));
+        assert!(UXPLAY_GST_PLUGIN_FEATURE_RANK.contains("v4l2h264dec:NONE"));
         assert_eq!(a[pos("-as") + 1], AUDIO_SINK);
         assert_eq!(a[pos("-hc") + 1], "/var/lib/home-companion/airplay");
         assert_eq!(

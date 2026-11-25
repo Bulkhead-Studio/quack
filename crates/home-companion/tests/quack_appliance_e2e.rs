@@ -540,7 +540,8 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
 
     controller.sync_runtime_to_screen(screen, Some(&mut switcher));
     assert_eq!(screen.get_clock_face(), "flip");
-    assert_eq!(screen.get_apps_layout(), "carousel");
+    // Apps UI is intentionally Grid-only while settings.undo still restores persisted launcher state.
+    assert_eq!(screen.get_apps_layout(), "grid");
     assert_eq!(screen.get_character_id(), "sam");
 
     // Verify Slint touchscreen callbacks hit the exact same QuackRuntime Tool Registry.
@@ -557,7 +558,7 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
         LauncherMode::Watch
     );
     controller.sync_runtime_to_screen(screen, Some(&mut switcher));
-    assert_eq!(screen.get_apps_layout(), "watch");
+    assert_eq!(screen.get_apps_layout(), "grid");
 
     let snap = screen
         .window()

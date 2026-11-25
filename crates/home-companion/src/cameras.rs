@@ -33,7 +33,7 @@ use crate::ui::mirror_video::{
 };
 
 const TICK: Duration = Duration::from_millis(25);
-const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(14);
 const BATTERY_IDLE: Duration = Duration::from_secs(120);
 const MAX_AUDIO_QUEUE: Duration = Duration::from_millis(250);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
@@ -935,6 +935,7 @@ pub fn pipeline_args_for_transport(
                 "hlsdemux".into(),
                 "!".into(),
                 "decodebin".into(),
+                "force-sw-decoders=true".into(),
                 "name=hlsdec".into(),
                 "hlsdec.".into(),
                 "!".into(),
@@ -1027,6 +1028,76 @@ impl Drop for ReceiverProcess {
     }
 }
 
+fn has_gst_hlsdemux() -> bool {
+    static PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PRESENT.get_or_init(|| {
+        Command::new("gst-inspect-1.0")
+            .arg("hlsdemux")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// Build arguments for `ffmpeg` HLS fallback when GStreamer's `hlsdemux` (`plugins-bad`) is absent.
+pub fn ffmpeg_hls_args(
+    url: &str,
+    auth_header: Option<&str>,
+    has_audio: bool,
+    layout: CameraLayout,
+) -> Result<Vec<String>, CameraError> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(CameraError::InvalidUrl);
+    }
+    let (width, height) = software_size(layout);
+    let mut args: Vec<String> = vec![
+        "-nostdin".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-reconnect".into(),
+        "1".into(),
+        "-reconnect_streamed".into(),
+        "1".into(),
+        "-reconnect_delay_max".into(),
+        "2".into(),
+    ];
+    if let Some(auth) = auth_header.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-headers".into());
+        args.push(format!("Authorization: {auth}\r\n"));
+    }
+    args.extend([
+        "-i".into(),
+        url.to_string(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-vf".into(),
+        format!(
+            "fps=10,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+        ),
+        "-pix_fmt".into(),
+        "rgba".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "pipe:1".into(),
+    ]);
+    if has_audio {
+        args.extend([
+            "-map".into(),
+            "0:a:0?".into(),
+            "-ac".into(),
+            "1".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-f".into(),
+            "s16le".into(),
+            "pipe:3".into(),
+        ]);
+    }
+    Ok(args)
+}
+
 fn spawn_receiver(
     config: &WorkerConfig,
     transport: &StreamTransport,
@@ -1037,17 +1108,40 @@ fn spawn_receiver(
         StreamTransport::Hls { .. } => VideoBackend::Software,
         StreamTransport::Rtsp { .. } => backend,
     };
-    let args = pipeline_args_for_transport(
-        transport,
-        config.descriptor.has_audio,
-        config.layout,
-        effective_backend,
-        path,
-    )
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let mut cmd = Command::new("gst-launch-1.0");
-    cmd.args(&args)
-        .stdin(Stdio::null())
+    let mut cmd = match transport {
+        StreamTransport::Hls {
+            url, auth_header, ..
+        } if !has_gst_hlsdemux() => {
+            let args = ffmpeg_hls_args(
+                url.as_str(),
+                auth_header.as_deref(),
+                config.descriptor.has_audio,
+                config.layout,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            let mut c = Command::new("ffmpeg");
+            c.args(&args);
+            c
+        }
+        _ => {
+            let args = pipeline_args_for_transport(
+                transport,
+                config.descriptor.has_audio,
+                config.layout,
+                effective_backend,
+                path,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            let mut c = Command::new("gst-launch-1.0");
+            c.args(&args)
+                .env(
+                    "GST_PLUGIN_FEATURE_RANK",
+                    crate::airplay::UXPLAY_GST_PLUGIN_FEATURE_RANK,
+                );
+            c
+        }
+    };
+    cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(if effective_backend == VideoBackend::Software {
             Stdio::piped()
@@ -1540,7 +1634,23 @@ mod tests {
         .unwrap();
         assert!(args.iter().any(|a| a == "souphttpsrc"));
         assert!(args.iter().any(|a| a == "hlsdemux"));
+        assert!(args.iter().any(|a| a == "force-sw-decoders=true"));
         assert!(args.iter().any(|a| a == "fd=3"));
+    }
+
+    #[test]
+    fn ffmpeg_hls_fallback_builds_rgba_and_optional_audio_pipes() {
+        let args = ffmpeg_hls_args(
+            "http://ha.example:8123/api/hls/signed/master_playlist.m3u8",
+            None,
+            true,
+            CameraLayout::OneUp,
+        )
+        .unwrap();
+        assert!(args.iter().any(|a| a == "pipe:1"));
+        assert!(args.iter().any(|a| a == "pipe:3"));
+        assert!(args.iter().any(|a| a == "0:a:0?"));
+        assert!(args.iter().any(|a| a.contains("scale=960:540")));
     }
 
     #[test]

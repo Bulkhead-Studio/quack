@@ -958,7 +958,7 @@ export component QuackSoundsOverlay inherits Rectangle {
     // Smooth dark bottom contrast scrim for high-contrast lower-left typography.
     Rectangle {
         x: 0;
-        y: 340px;
+        y: parent.height - 460px;
         width: parent.width;
         height: 460px;
         background: @linear-gradient(180deg, #00000000 0%, #00000038 34%, #000000ba 74%, #000000eb 100%);
@@ -1001,7 +1001,7 @@ export component QuackSoundsOverlay inherits Rectangle {
 
     // Tiny subtle circular AI-generated sparkle badge (ONLY when generated == true; NO "Recording" badge).
     if root.generated: Rectangle {
-        x: 1136px;
+        x: parent.width - 144px;
         y: 28px;
         width: 44px;
         height: 44px;
@@ -1037,7 +1037,7 @@ export component QuackSoundsOverlay inherits Rectangle {
     Rectangle {
         x: 44px;
         y: parent.height - 36px - 196px;
-        width: 820px;
+        width: min(820px, parent.width - (root.controls-visible ? 328px : 88px));
         height: 196px;
 
         VerticalLayout {
@@ -1173,242 +1173,7 @@ export component QuackSoundsOverlay inherits Rectangle {
     }
 }
 
-// Helper card for the Focus Carousel Arc launcher (60 fps animated position, scale, and swipe).
-component CarouselCard inherits Rectangle {
-    in property <image> icon;
-    in property <string> label;
-    in property <string> meta;
-    in property <int> offset: 0; // slot - active-focus (0 = center hero)
-    in property <length> drag-x: 0px;
-    in property <bool> dragging: false;
-    in property <bool> still: false;
-    in property <length> canvas-w: 1280px;
-    in property <length> center-y: 300px;
-    callback tapped();
-    callback drag-moved(length);
-    callback drag-ended(length);
-
-    property <int> rank: abs(root.offset);
-    property <bool> is-drag-local: false;
-    property <length> cx: root.canvas-w / 2;
-    property <length> step-1: root.canvas-w < 960px ? 228px : 246px;
-    property <length> step-2: root.canvas-w < 960px ? 396px : 432px;
-    property <length> target-cx: root.offset == 0 ? root.cx
-        : root.offset == -1 ? root.cx - root.step-1
-        : root.offset == 1 ? root.cx + root.step-1
-        : root.offset == -2 ? root.cx - root.step-2
-        : root.offset == 2 ? root.cx + root.step-2
-        : root.cx + root.offset * 214px;
-    property <length> target-cy: root.rank == 0 ? root.center-y
-        : root.rank == 1 ? root.center-y + 14px
-        : root.rank == 2 ? root.center-y + 28px : root.center-y + 44px;
-
-    x: root.target-cx + root.drag-x - self.width / 2;
-    y: root.target-cy - self.height / 2;
-    width: root.rank == 0 ? 260px : root.rank == 1 ? 184px : 144px;
-    height: root.rank == 0 ? 286px : root.rank == 1 ? 214px : 168px;
-    border-radius: root.rank == 0 ? 32px : root.rank == 1 ? 26px : 22px;
-    transform-scale: (touch.pressed && !root.dragging) ? 0.96 : 1.0;
-    background: touch.pressed ? Theme.surface-2 : root.rank == 0 ? #101218 : root.rank == 1 ? #0e1016 : #0c0e14;
-    border-width: root.rank == 0 ? 2px : 1px;
-    border-color: root.rank == 0 ? Theme.accent.with-alpha(0.75) : #262420;
-    opacity: root.rank == 0 ? 1.0 : root.rank == 1 ? 0.72 : root.rank == 2 ? 0.38 : 0.0;
-    visible: self.opacity > 0.01;
-
-    animate x {
-        duration: (root.still || root.dragging) ? 0ms : 340ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate y {
-        duration: root.still ? 0ms : 340ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate width {
-        duration: root.still ? 0ms : 340ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate height {
-        duration: root.still ? 0ms : 340ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate border-radius {
-        duration: root.still ? 0ms : 340ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate opacity {
-        duration: root.still ? 0ms : 260ms;
-        easing: ease-out;
-    }
-    animate border-color {
-        duration: root.still ? 0ms : 240ms;
-        easing: ease-out;
-    }
-    animate transform-scale {
-        duration: root.still ? 0ms : 140ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-
-    property <length> ico-sz: root.rank == 0 ? 64px : root.rank == 1 ? 44px : 36px;
-
-    Icon {
-        x: round((root.width - root.ico-sz) / 2 / 1px) * 1px;
-        y: root.rank == 0 ? 62px : root.rank == 1 ? 56px : 44px;
-        width: root.ico-sz;
-        height: root.ico-sz;
-        source: root.icon;
-        color: root.rank == 0 ? Theme.accent : Theme.text-2;
-    }
-
-    Text {
-        x: 16px;
-        y: root.rank == 0 ? 156px : root.rank == 1 ? 124px : 100px;
-        width: parent.width - 32px;
-        text: root.label;
-        font-size: root.rank == 0 ? 30px : root.rank == 1 ? 22px : 19px;
-        font-weight: root.rank == 0 ? 500 : 400;
-        color: root.rank == 0 ? Theme.text : Theme.text-2;
-        horizontal-alignment: center;
-        overflow: elide;
-    }
-
-    if root.rank == 0 && root.meta != "": Text {
-        x: 16px;
-        y: 204px;
-        width: parent.width - 32px;
-        text: root.meta;
-        font-size: 19px;
-        color: Theme.text-3;
-        horizontal-alignment: center;
-        overflow: elide;
-    }
-
-    touch := TouchArea {
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down) {
-                root.is-drag-local = false;
-            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                if (root.is-drag-local) {
-                    root.drag-ended(self.mouse-x - self.pressed-x);
-                } else if (ev.kind == PointerEventKind.up) {
-                    Feedback.tap();
-                    root.tapped();
-                }
-                root.is-drag-local = false;
-            }
-        }
-        moved => {
-            if (self.pressed) {
-                if (abs(self.mouse-x - self.pressed-x) > 14px) {
-                    root.is-drag-local = true;
-                }
-                if (root.is-drag-local) {
-                    root.drag-moved(self.mouse-x - self.pressed-x);
-                }
-            }
-        }
-    }
-}
-
-// Helper circular pod for the Apple Watch-inspired Obsidian Honeycomb launcher.
-// Dynamically scales based on live Euclidean distance from honeycomb center (640, 312).
-component WatchPod inherits Rectangle {
-    in property <image> icon;
-    in property <string> label;
-    in property <length> base-x: 0px;
-    in property <length> base-y: 0px;
-    in property <length> pan-x: 0px;
-    in property <length> pan-y: 0px;
-    in property <bool> panning: false;
-    in property <bool> still: false;
-    in property <length> center-x: 640px;
-    in property <length> center-y: 312px;
-    callback clicked();
-    callback pan-started();
-    callback pan-delta(length, length);
-    callback pan-ended();
-
-    property <length> off-x: root.base-x + root.pan-x;
-    property <length> off-y: root.base-y + root.pan-y;
-    property <float> dist: sqrt((root.off-x / 1px) * (root.off-x / 1px) + (root.off-y / 1px) * (root.off-y / 1px));
-    property <float> prox: clamp(1.0 - root.dist / 260.0, 0.0, 1.0);
-    property <bool> is-hero: root.prox > 0.72;
-    property <length> diameter: round(118 + 66 * root.prox) * 1px;
-    property <length> icon-sz: round(30 + 18 * root.prox) * 1px;
-    property <bool> pod-drag: false;
-
-    x: root.center-x + root.off-x - self.diameter / 2;
-    y: root.center-y + root.off-y - self.diameter / 2;
-    width: root.diameter;
-    height: root.diameter;
-    border-radius: root.diameter / 2;
-    transform-scale: (touch.pressed && !root.panning) ? 0.96 : 1.0;
-    background: touch.pressed ? Theme.surface-2 : root.is-hero ? #1a150e : Theme.surface;
-    border-width: root.is-hero ? 2px : 1.5px;
-    border-color: root.is-hero ? Theme.accent : Theme.line;
-    opacity: 0.72 + 0.28 * root.prox;
-
-    animate transform-scale {
-        duration: root.still ? 0ms : 140ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate border-color {
-        duration: root.still ? 0ms : 180ms;
-        easing: ease-out;
-    }
-
-    Icon {
-        x: round((parent.width - root.icon-sz) / 2 / 1px) * 1px;
-        y: round(parent.height * 0.23 / 1px) * 1px;
-        width: root.icon-sz;
-        height: root.icon-sz;
-        source: root.icon;
-        color: root.is-hero ? Theme.accent : Theme.text;
-    }
-
-    Text {
-        x: 8px;
-        y: round(parent.height * 0.59 / 1px) * 1px;
-        width: parent.width - 16px;
-        text: root.label;
-        font-size: round(17 + 7 * root.prox) * 1px;
-        font-weight: root.is-hero ? 500 : 400;
-        color: root.is-hero ? Theme.text : Theme.text-2;
-        horizontal-alignment: center;
-        overflow: elide;
-    }
-
-    touch := TouchArea {
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down) {
-                root.pod-drag = false;
-                root.pan-started();
-            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                if (root.pod-drag) {
-                    root.pan-ended();
-                } else if (ev.kind == PointerEventKind.up) {
-                    root.pan-ended();
-                    Feedback.tap();
-                    root.clicked();
-                } else {
-                    root.pan-ended();
-                }
-                root.pod-drag = false;
-            }
-        }
-        moved => {
-            if (self.pressed) {
-                if (abs(self.mouse-x - self.pressed-x) > 10px || abs(self.mouse-y - self.pressed-y) > 10px) {
-                    root.pod-drag = true;
-                }
-                if (root.pod-drag) {
-                    root.pan-delta(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
-                }
-            }
-        }
-    }
-}
-
-// Helper tile for the Quiet Regular Grid launcher.
+// Helper tile for the bounded Grid Apps launcher.
 component GridAppTile inherits Rectangle {
     in property <image> icon;
     in property <string> label;
@@ -1416,8 +1181,8 @@ component GridAppTile inherits Rectangle {
     in property <bool> still: false;
     callback clicked();
 
-    width: 204px;
-    height: 216px;
+    width: 268px;
+    height: 196px;
     border-radius: 26px;
     transform-scale: touch.pressed ? 0.96 : 1.0;
     background: touch.pressed ? Theme.surface-2 : Theme.surface;
@@ -1430,8 +1195,8 @@ component GridAppTile inherits Rectangle {
     }
 
     Icon {
-        x: 78px;
-        y: 54px;
+        x: (parent.width - 48px) / 2;
+        y: 44px;
         width: 48px;
         height: 48px;
         source: root.icon;
@@ -1440,7 +1205,7 @@ component GridAppTile inherits Rectangle {
 
     Text {
         x: 16px;
-        y: 132px;
+        y: 118px;
         width: parent.width - 32px;
         text: root.label;
         font-size: 24px;
@@ -1458,12 +1223,12 @@ component GridAppTile inherits Rectangle {
     }
 }
 
-// Creative Apps Launcher (pure #000000 canvas, NEVER shows character).
-// Cycles smoothly between "carousel", "watch", and "grid" via the top-right switcher.
-// Zero blank/disabled placeholder pods — every visible icon is a real, enabled app.
+// Bounded Grid-Only Apps Launcher (pure #000000 canvas, NEVER shows character).
+// Strictly capped to 3×2 tiles in landscape (852×416px centered) and 2×3 tiles in portrait
+// (560×636px centered) so apps can never overflow screen edges regardless of installed count.
 export component QuackAppsLauncher inherits Rectangle {
-    in-out property <string> layout-mode: "carousel";
-    in-out property <int> focus-index: 2; // 2 = Sounds centered in 5-item order
+    in-out property <string> layout-mode: "grid";
+    in-out property <int> focus-index: 0;
     in property <bool> ha-configured: true;
     in property <bool> cameras-available: false;
     in property <bool> still: false;
@@ -1474,47 +1239,18 @@ export component QuackAppsLauncher inherits Rectangle {
     callback sounds-clicked();
     callback talk-clicked();
 
-    // Carousel live swipe state.
     property <bool> portrait: root.width < root.height;
-    property <length> stage-h: root.portrait ? (root.height - 210px) : 580px;
-    property <int> item-count: (root.ha-configured ? 5 : 4) + (root.cameras-available ? 1 : 0);
-    property <int> active-focus: clamp(root.focus-index, 0, root.item-count - 1);
-    property <length> carousel-drag-x: 0px;
-    property <bool> carousel-dragging: false;
-
-    // Watch Honeycomb 2D pan state (clamped so any orbital pod can be panned to center).
-    property <length> watch-pan-x: 0px;
-    property <length> watch-pan-y: 0px;
-    property <length> watch-pan-start-x: 0px;
-    property <length> watch-pan-start-y: 0px;
-    property <bool> watch-panning: false;
-
-    animate watch-pan-x {
-        duration: (root.still || root.watch-panning) ? 0ms : 280ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate watch-pan-y {
-        duration: (root.still || root.watch-panning) ? 0ms : 280ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-
-    function finish-carousel-drag(dx: length) {
-        if (dx < -54px && root.active-focus < root.item-count - 1) {
-            Feedback.tap();
-            root.focus-index = root.active-focus + 1;
-        } else if (dx > 54px && root.active-focus > 0) {
-            Feedback.tap();
-            root.focus-index = root.active-focus - 1;
-        }
-        root.carousel-dragging = false;
-        root.carousel-drag-x = 0px;
-    }
+    property <length> tile-w: root.portrait ? 268px : 268px;
+    property <length> tile-h: 196px;
+    property <length> tile-gap: 24px;
+    property <int> max-cols: root.portrait ? 2 : 3;
+    property <length> grid-max-w: root.max-cols * root.tile-w + (root.max-cols - 1) * root.tile-gap;
 
     width: 100%;
     height: 100%;
     background: #000000;
 
-    // Top-left Back arrow button (optically centered SVG, symmetric with top-right).
+    // Top-left Back arrow button (consistent with all Quack Apps).
     QuackCornerButton {
         x: 22px;
         y: 18px;
@@ -1526,504 +1262,98 @@ export component QuackAppsLauncher inherits Rectangle {
         }
     }
 
-    // Top-right 4-square view-switcher button cycling carousel -> watch -> grid.
-    QuackCornerButton {
-        x: parent.width - 86px;
-        y: 18px;
-        icon: QuackIcons.view-switch;
-        still: root.still;
-        clicked => {
-            if (root.layout-mode == "carousel") {
-                root.layout-mode = "watch";
-                root.watch-pan-x = 0px;
-                root.watch-pan-y = 0px;
-            } else if (root.layout-mode == "watch") {
-                root.layout-mode = "grid";
-            } else {
-                root.layout-mode = "carousel";
-            }
-            root.layout-changed(root.layout-mode);
-        }
+    Text {
+        x: 112px;
+        y: 26px;
+        width: parent.width - 224px;
+        height: 48px;
+        text: "Apps";
+        font-size: 32px;
+        font-weight: 400;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
-    // ---- Mode A: Interactive Focus Carousel Arc (swipe left/right or tap to focus/open) ----
+    // ---- Bounded Centered Multi-Row Grid (Landscape: max 3×2 · Portrait: max 2×3) ----
     Rectangle {
-        x: 0;
-        y: root.layout-mode == "carousel" ? 0px : 14px;
-        width: parent.width;
-        height: root.stage-h;
+        x: (parent.width - min(root.grid-max-w, parent.width - 80px)) / 2;
+        y: root.portrait ? 212px : 132px;
+        width: min(root.grid-max-w, parent.width - 80px);
+        height: root.portrait ? 636px : 416px;
         clip: true;
-        opacity: root.layout-mode == "carousel" ? 1.0 : 0.0;
-        visible: self.opacity > 0.01;
-        animate opacity { duration: root.still ? 0ms : 280ms; easing: ease-out; }
-        animate y { duration: root.still ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
-        // Background horizontal swipe canvas (works in empty space between cards too).
-        TouchArea {
-            x: 0;
-            y: 88px;
+        // Landscape: strictly max 3 columns × 2 rows (each row centered inside 852px safe stage).
+        if !root.portrait: VerticalLayout {
             width: parent.width;
-            height: parent.height - 88px;
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
-                    root.carousel-dragging = false;
-                    root.carousel-drag-x = 0px;
-                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                    if (root.carousel-dragging) {
-                        root.finish-carousel-drag(self.mouse-x - self.pressed-x);
-                    }
-                    root.carousel-dragging = false;
-                    root.carousel-drag-x = 0px;
-                }
-            }
-            moved => {
-                if (self.pressed) {
-                    if (abs(self.mouse-x - self.pressed-x) > 14px) {
-                        root.carousel-dragging = true;
-                    }
-                    if (root.carousel-dragging) {
-                        root.carousel-drag-x = clamp(self.mouse-x - self.pressed-x, -260px, 260px);
-                    }
-                }
-            }
-        }
-
-        // Slot 0: AirPlay
-        CarouselCard {
-            canvas-w: root.width;
-            center-y: root.portrait ? 510px : 300px;
-            offset: 0 - root.active-focus;
-            drag-x: root.carousel-drag-x;
-            dragging: root.carousel-dragging;
-            icon: QuackIcons.airplay;
-            label: "AirPlay";
-            meta: "Speaker & lyrics";
-            still: root.still;
-            tapped => {
-                if (root.active-focus == 0) {
-                    root.app-opened("airplay");
-                } else {
-                    root.focus-index = 0;
-                }
-            }
-            drag-moved(dx) => {
-                root.carousel-dragging = true;
-                root.carousel-drag-x = clamp(dx, -260px, 260px);
-            }
-            drag-ended(dx) => { root.finish-carousel-drag(dx); }
-        }
-
-        // Slot 1 (when HA configured): Home
-        if root.ha-configured: CarouselCard {
-            canvas-w: root.width;
-            center-y: root.portrait ? 510px : 300px;
-            offset: 1 - root.active-focus;
-            drag-x: root.carousel-drag-x;
-            dragging: root.carousel-dragging;
-            icon: QuackIcons.home-house;
-            label: "Home";
-            meta: "Lights & scenes";
-            still: root.still;
-            tapped => {
-                if (root.active-focus == 1) {
-                    root.app-opened("home");
-                } else {
-                    root.focus-index = 1;
-                }
-            }
-            drag-moved(dx) => {
-                root.carousel-dragging = true;
-                root.carousel-drag-x = clamp(dx, -260px, 260px);
-            }
-            drag-ended(dx) => { root.finish-carousel-drag(dx); }
-        }
-
-        // Slot 2 (or 1 without HA): Sounds
-        CarouselCard {
-            property <int> slot: root.ha-configured ? 2 : 1;
-            canvas-w: root.width;
-            center-y: root.portrait ? 510px : 300px;
-            offset: self.slot - root.active-focus;
-            drag-x: root.carousel-drag-x;
-            dragging: root.carousel-dragging;
-            icon: QuackIcons.sounds-note;
-            label: "Sounds";
-            meta: "Voice & touch packs";
-            still: root.still;
-            tapped => {
-                if (root.active-focus == self.slot) {
-                    root.app-opened("sounds");
-                } else {
-                    root.focus-index = self.slot;
-                }
-            }
-            drag-moved(dx) => {
-                root.carousel-dragging = true;
-                root.carousel-drag-x = clamp(dx, -260px, 260px);
-            }
-            drag-ended(dx) => { root.finish-carousel-drag(dx); }
-        }
-
-        // Slot 3 (or 2 without HA): YouTube
-        CarouselCard {
-            property <int> slot: root.ha-configured ? 3 : 2;
-            canvas-w: root.width;
-            center-y: root.portrait ? 510px : 300px;
-            offset: self.slot - root.active-focus;
-            drag-x: root.carousel-drag-x;
-            dragging: root.carousel-dragging;
-            icon: QuackIcons.youtube-play;
-            label: "YouTube";
-            meta: "Videos & casting";
-            still: root.still;
-            tapped => {
-                if (root.active-focus == self.slot) {
-                    root.app-opened("youtube");
-                } else {
-                    root.focus-index = self.slot;
-                }
-            }
-            drag-moved(dx) => {
-                root.carousel-dragging = true;
-                root.carousel-drag-x = clamp(dx, -260px, 260px);
-            }
-            drag-ended(dx) => { root.finish-carousel-drag(dx); }
-        }
-
-        // Slot 4 (or 3 without HA): Settings
-        CarouselCard {
-            property <int> slot: root.ha-configured ? 4 : 3;
-            canvas-w: root.width;
-            center-y: root.portrait ? 510px : 300px;
-            offset: self.slot - root.active-focus;
-            drag-x: root.carousel-drag-x;
-            dragging: root.carousel-dragging;
-            icon: QuackIcons.settings-cog;
-            label: "Settings";
-            meta: "Clock, voice & display";
-            still: root.still;
-            tapped => {
-                if (root.active-focus == self.slot) {
-                    root.app-opened("settings");
-                } else {
-                    root.focus-index = self.slot;
-                }
-            }
-            drag-moved(dx) => {
-                root.carousel-dragging = true;
-                root.carousel-drag-x = clamp(dx, -260px, 260px);
-            }
-            drag-ended(dx) => { root.finish-carousel-drag(dx); }
-        }
-
-        if root.cameras-available: CarouselCard {
-            property <int> slot: root.item-count - 1;
-            canvas-w: root.width;
-            center-y: root.portrait ? 510px : 300px;
-            offset: self.slot - root.active-focus;
-            drag-x: root.carousel-drag-x;
-            dragging: root.carousel-dragging;
-            icon: Icons.camera-44;
-            label: "Cameras";
-            meta: "Live views";
-            still: root.still;
-            tapped => {
-                if (root.active-focus == self.slot) { root.app-opened("cameras"); }
-                else { root.focus-index = self.slot; }
-            }
-            drag-moved(dx) => {
-                root.carousel-dragging = true;
-                root.carousel-drag-x = clamp(dx, -260px, 260px);
-            }
-            drag-ended(dx) => { root.finish-carousel-drag(dx); }
-        }
-
-        // Dynamic gold active pill dot indicator (tracks active-focus at 60 fps).
-        HorizontalLayout {
-            x: (parent.width - self.preferred-width) / 2;
-            y: root.portrait ? 714px : 488px;
-            width: self.preferred-width;
-            height: 8px;
-            spacing: 10px;
-
-            for i in root.item-count: Rectangle {
-                width: root.active-focus == i ? 28px : 8px;
-                height: 8px;
-                border-radius: 4px;
-                background: root.active-focus == i ? Theme.accent : #262420;
-                animate width {
-                    duration: root.still ? 0ms : 260ms;
-                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-                }
-                animate background {
-                    duration: root.still ? 0ms : 220ms;
-                    easing: ease-out;
-                }
-                TouchArea {
-                    clicked => {
-                        Feedback.tap();
-                        root.focus-index = i;
-                    }
-                }
-            }
-        }
-    }
-
-    // ---- Mode B: Interactive Apple Watch-inspired Obsidian Honeycomb (2D pan + live center scaling) ----
-    Rectangle {
-        x: 0;
-        y: root.layout-mode == "watch" ? 0px : 14px;
-        width: parent.width;
-        height: root.stage-h;
-        clip: true;
-        opacity: root.layout-mode == "watch" ? 1.0 : 0.0;
-        visible: self.opacity > 0.01;
-        animate opacity { duration: root.still ? 0ms : 280ms; easing: ease-out; }
-        animate y { duration: root.still ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-
-        // Background 2D drag/pan surface (clamped pan offset so any pod can be centered).
-        TouchArea {
-            x: 0;
-            y: 88px;
-            width: parent.width;
-            height: parent.height - 88px;
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
-                    root.watch-pan-start-x = root.watch-pan-x;
-                    root.watch-pan-start-y = root.watch-pan-y;
-                    root.watch-panning = true;
-                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                    root.watch-panning = false;
-                }
-            }
-            moved => {
-                if (self.pressed) {
-                    root.watch-pan-x = clamp(root.watch-pan-start-x + (self.mouse-x - self.pressed-x), -210px, 210px);
-                    root.watch-pan-y = clamp(root.watch-pan-start-y + (self.mouse-y - self.pressed-y), -130px, 130px);
-                }
-            }
-        }
-
-        // Center Pod: Sounds
-        WatchPod {
-            center-x: root.width / 2;
-            center-y: root.portrait ? 520px : 312px;
-            base-x: 0px;
-            base-y: 0px;
-            pan-x: root.watch-pan-x;
-            pan-y: root.watch-pan-y;
-            panning: root.watch-panning;
-            still: root.still;
-            icon: QuackIcons.sounds-note;
-            label: "Sounds";
-            clicked => { root.app-opened("sounds"); }
-            pan-started => {
-                root.watch-pan-start-x = root.watch-pan-x;
-                root.watch-pan-start-y = root.watch-pan-y;
-            }
-            pan-delta(dx, dy) => {
-                root.watch-panning = true;
-                root.watch-pan-x = clamp(root.watch-pan-start-x + dx, -210px, 210px);
-                root.watch-pan-y = clamp(root.watch-pan-start-y + dy, -130px, 130px);
-            }
-            pan-ended => { root.watch-panning = false; }
-        }
-
-        // Upper-left Orbital Pod: Home (only when HA configured)
-        if root.ha-configured: WatchPod {
-            center-x: root.width / 2;
-            center-y: root.portrait ? 520px : 312px;
-            base-x: -166px;
-            base-y: -96px;
-            pan-x: root.watch-pan-x;
-            pan-y: root.watch-pan-y;
-            panning: root.watch-panning;
-            still: root.still;
-            icon: QuackIcons.home-house;
-            label: "Home";
-            clicked => { root.app-opened("home"); }
-            pan-started => {
-                root.watch-pan-start-x = root.watch-pan-x;
-                root.watch-pan-start-y = root.watch-pan-y;
-            }
-            pan-delta(dx, dy) => {
-                root.watch-panning = true;
-                root.watch-pan-x = clamp(root.watch-pan-start-x + dx, -210px, 210px);
-                root.watch-pan-y = clamp(root.watch-pan-start-y + dy, -130px, 130px);
-            }
-            pan-ended => { root.watch-panning = false; }
-        }
-
-        // Upper-right Orbital Pod: YouTube
-        WatchPod {
-            center-x: root.width / 2;
-            center-y: root.portrait ? 520px : 312px;
-            base-x: 166px;
-            base-y: -96px;
-            pan-x: root.watch-pan-x;
-            pan-y: root.watch-pan-y;
-            panning: root.watch-panning;
-            still: root.still;
-            icon: QuackIcons.youtube-play;
-            label: "YouTube";
-            clicked => { root.app-opened("youtube"); }
-            pan-started => {
-                root.watch-pan-start-x = root.watch-pan-x;
-                root.watch-pan-start-y = root.watch-pan-y;
-            }
-            pan-delta(dx, dy) => {
-                root.watch-panning = true;
-                root.watch-pan-x = clamp(root.watch-pan-start-x + dx, -210px, 210px);
-                root.watch-pan-y = clamp(root.watch-pan-start-y + dy, -130px, 130px);
-            }
-            pan-ended => { root.watch-panning = false; }
-        }
-
-        // Lower-left Orbital Pod: AirPlay (centered left when HA unconfigured)
-        WatchPod {
-            center-x: root.width / 2;
-            center-y: root.portrait ? 520px : 312px;
-            base-x: root.ha-configured ? -166px : -182px;
-            base-y: root.ha-configured ? 96px : 0px;
-            pan-x: root.watch-pan-x;
-            pan-y: root.watch-pan-y;
-            panning: root.watch-panning;
-            still: root.still;
-            icon: QuackIcons.airplay;
-            label: "AirPlay";
-            clicked => { root.app-opened("airplay"); }
-            pan-started => {
-                root.watch-pan-start-x = root.watch-pan-x;
-                root.watch-pan-start-y = root.watch-pan-y;
-            }
-            pan-delta(dx, dy) => {
-                root.watch-panning = true;
-                root.watch-pan-x = clamp(root.watch-pan-start-x + dx, -210px, 210px);
-                root.watch-pan-y = clamp(root.watch-pan-start-y + dy, -130px, 130px);
-            }
-            pan-ended => { root.watch-panning = false; }
-        }
-
-        if root.cameras-available: WatchPod {
-            center-x: root.width / 2;
-            center-y: root.portrait ? 520px : 312px;
-            base-x: 0px;
-            base-y: -192px;
-            pan-x: root.watch-pan-x;
-            pan-y: root.watch-pan-y;
-            panning: root.watch-panning;
-            still: root.still;
-            icon: Icons.camera-44;
-            label: "Cameras";
-            clicked => { root.app-opened("cameras"); }
-            pan-started => {
-                root.watch-pan-start-x = root.watch-pan-x;
-                root.watch-pan-start-y = root.watch-pan-y;
-            }
-            pan-delta(dx, dy) => {
-                root.watch-panning = true;
-                root.watch-pan-x = clamp(root.watch-pan-start-x + dx, -210px, 210px);
-                root.watch-pan-y = clamp(root.watch-pan-start-y + dy, -130px, 130px);
-            }
-            pan-ended => { root.watch-panning = false; }
-        }
-
-        // Lower-right Orbital Pod: Settings
-        WatchPod {
-            center-x: root.width / 2;
-            center-y: root.portrait ? 520px : 312px;
-            base-x: 166px;
-            base-y: 96px;
-            pan-x: root.watch-pan-x;
-            pan-y: root.watch-pan-y;
-            panning: root.watch-panning;
-            still: root.still;
-            icon: QuackIcons.settings-cog;
-            label: "Settings";
-            clicked => { root.app-opened("settings"); }
-            pan-started => {
-                root.watch-pan-start-x = root.watch-pan-x;
-                root.watch-pan-start-y = root.watch-pan-y;
-            }
-            pan-delta(dx, dy) => {
-                root.watch-panning = true;
-                root.watch-pan-x = clamp(root.watch-pan-start-x + dx, -210px, 210px);
-                root.watch-pan-y = clamp(root.watch-pan-start-y + dy, -130px, 130px);
-            }
-            pan-ended => { root.watch-panning = false; }
-        }
-    }
-
-    // ---- Mode C: Quiet Regular Grid ----
-    Rectangle {
-        x: 0;
-        y: root.layout-mode == "grid" ? 0px : 14px;
-        width: parent.width;
-        height: root.stage-h;
-        opacity: root.layout-mode == "grid" ? 1.0 : 0.0;
-        visible: self.opacity > 0.01;
-        animate opacity { duration: root.still ? 0ms : 280ms; easing: ease-out; }
-        animate y { duration: root.still ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-
-        if !root.portrait: HorizontalLayout {
-            x: (parent.width - self.preferred-width) / 2;
-            y: 204px;
-            width: self.preferred-width;
-            height: 216px;
-            spacing: 20px;
-
-            GridAppTile {
-                hero: true;
-                still: root.still;
-                icon: QuackIcons.sounds-note;
-                label: "Sounds";
-                clicked => { root.app-opened("sounds"); }
-            }
-
-            if root.ha-configured: GridAppTile {
-                still: root.still;
-                icon: QuackIcons.home-house;
-                label: "Home";
-                clicked => { root.app-opened("home"); }
-            }
-
-            GridAppTile {
-                still: root.still;
-                icon: QuackIcons.youtube-play;
-                label: "YouTube";
-                clicked => { root.app-opened("youtube"); }
-            }
-
-            GridAppTile {
-                still: root.still;
-                icon: QuackIcons.airplay;
-                label: "AirPlay";
-                clicked => { root.app-opened("airplay"); }
-            }
-
-            if root.cameras-available: GridAppTile {
-                still: root.still;
-                icon: Icons.camera-44;
-                label: "Cameras";
-                clicked => { root.app-opened("cameras"); }
-            }
-
-            GridAppTile {
-                still: root.still;
-                icon: QuackIcons.settings-cog;
-                label: "Settings";
-                clicked => { root.app-opened("settings"); }
-            }
-        }
-
-        if root.portrait: VerticalLayout {
-            x: (parent.width - 432px) / 2;
-            y: 212px;
-            width: 432px;
-            spacing: 24px;
+            height: parent.height;
+            spacing: root.tile-gap;
+            alignment: center;
 
             HorizontalLayout {
-                spacing: 24px;
+                spacing: root.tile-gap;
+                alignment: center;
+
+                GridAppTile {
+                    hero: true;
+                    still: root.still;
+                    icon: QuackIcons.sounds-note;
+                    label: "Sounds";
+                    clicked => { root.app-opened("sounds"); }
+                }
+
+                if root.ha-configured: GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.home-house;
+                    label: "Home";
+                    clicked => { root.app-opened("home"); }
+                }
+
+                GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.youtube-play;
+                    label: "YouTube";
+                    clicked => { root.app-opened("youtube"); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+
+                GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.airplay;
+                    label: "AirPlay";
+                    clicked => { root.app-opened("airplay"); }
+                }
+
+                if root.cameras-available: GridAppTile {
+                    still: root.still;
+                    icon: Icons.camera-44;
+                    label: "Cameras";
+                    clicked => { root.app-opened("cameras"); }
+                }
+
+                GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.settings-cog;
+                    label: "Settings";
+                    clicked => { root.app-opened("settings"); }
+                }
+            }
+        }
+
+        // Portrait: strictly max 2 columns × 3 rows (each row centered inside 560px safe stage).
+        if root.portrait: VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: root.tile-gap;
+            alignment: center;
+
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
                 GridAppTile {
                     hero: true;
                     still: root.still;
@@ -2045,7 +1375,8 @@ export component QuackAppsLauncher inherits Rectangle {
                 }
             }
             HorizontalLayout {
-                spacing: 24px;
+                spacing: root.tile-gap;
+                alignment: center;
                 if root.ha-configured: GridAppTile {
                     still: root.still;
                     icon: QuackIcons.youtube-play;
@@ -2066,7 +1397,7 @@ export component QuackAppsLauncher inherits Rectangle {
                 }
             }
             if root.ha-configured || root.cameras-available: HorizontalLayout {
-                spacing: 24px;
+                spacing: root.tile-gap;
                 alignment: center;
                 if root.cameras-available: GridAppTile {
                     still: root.still;
@@ -4035,27 +3366,6 @@ export component QuackYouTubeApp inherits Rectangle {
             }
         }
 
-        if root.videos.length > 0: Rectangle {
-            x: 92px;
-            y: 23px;
-            width: 184px;
-            height: 44px;
-            border-radius: 22px;
-            background: viewer-touch.pressed ? Theme.surface-2 : Theme.surface;
-            border-width: 1px;
-            border-color: Theme.line;
-            Text {
-                text: "Open YouTube TV";
-                color: Theme.text;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                font-size: 17px;
-            }
-            viewer-touch := TouchArea {
-                clicked => { Feedback.tap(); root.viewer-clicked(); }
-            }
-        }
-
         if root.videos.length == 0: Rectangle {
             x: (parent.width - self.width) / 2;
             y: root.portrait ? 340px : 166px;
@@ -4076,7 +3386,7 @@ export component QuackYouTubeApp inherits Rectangle {
                     horizontal-alignment: center;
                 }
                 Text {
-                    text: "Choose " + root.dial-name + " in the Cast menu";
+                    text: "Choose " + root.dial-name + " in the Cast menu, or link with TV code";
                     font-size: 22px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
@@ -4084,10 +3394,13 @@ export component QuackYouTubeApp inherits Rectangle {
                 HorizontalLayout {
                     alignment: center;
                     QuackPillChip {
-                        label: "Open YouTube TV";
+                        label: root.linked ? "YouTube Linked" : "Link TV";
                         active: true;
                         still: root.still;
-                        clicked => { root.viewer-clicked(); }
+                        clicked => {
+                            root.link-overlay-open = true;
+                            root.link-clicked();
+                        }
                     }
                 }
             }
@@ -4256,13 +3569,16 @@ export component QuackYouTubeApp inherits Rectangle {
                     }
                 }
 
-                // Live pairing code / status line (empty until supplied by runtime).
+                // Live pairing code / status line.
                 Text {
                     x: 32px;
                     y: 350px;
                     width: parent.width - 64px;
-                    text: root.link-status != "" ? root.link-status
-                        : (root.linked ? "Connected and ready to cast" : "Waiting for pairing code…");
+                    text: root.linked
+                        ? "Connected and ready to cast"
+                        : (root.link-status != "" && root.link-status != "Link TV" && root.link-status != "TV code"
+                            ? root.link-status
+                            : "Open YouTube on your phone");
                     font-family: "Inter Tnum";
                     font-size: 24px;
                     font-weight: 500;
@@ -4275,7 +3591,9 @@ export component QuackYouTubeApp inherits Rectangle {
                     x: 36px;
                     y: 392px;
                     width: parent.width - 72px;
-                    text: root.link-url != "" ? root.link-url : "Scan with your phone camera to pair";
+                    text: root.link-status != "" && root.link-status != "Link TV" && root.link-status != "TV code"
+                        ? (root.link-url != "" ? root.link-url : "Enter this code on your phone")
+                        : ("Scan to open YouTube, then tap Cast → " + root.dial-name);
                     font-size: 18px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
@@ -4971,7 +4289,7 @@ export component QuackSettingsPage inherits Rectangle {
     in property <bool> presence-auto-sync: true;
     callback presence-auto-sync-changed(bool);
     in-out property <string> clock-face: "flip";
-    in-out property <string> apps-layout: "carousel";
+    in-out property <string> apps-layout: "grid";
     in property <string> active-character: "Alfred";
     in-out property <string> speech-pace: "normal";
     in-out property <int> volume: 65;
@@ -5043,14 +4361,14 @@ export component QuackSettingsPage inherits Rectangle {
         vertical-alignment: center;
     }
 
-    // ---- Left / Upper column: Clock Face, Apps View, Focus, Orientation (y=104..562) ----
+    // ---- Left / Upper column: Clock Face, Focus, Orientation (y=104..444) ----
     // Strict 2-tier Settings typography: 20px primary labels/options/buttons, 14px eyebrows/subtitles.
-    // Volume & Brightness live exclusively in the top-down Control Tray.
+    // Volume & Brightness live exclusively in the top-down Control Tray. Apps uses bounded Grid only.
     Rectangle {
         x: root.col-x;
         y: 104px;
         width: root.col-w;
-        height: 458px;
+        height: 340px;
 
         // 1. Clock Face (4 equal segments + Gallery button opening the full visual Clock Face Editor)
         Rectangle {
@@ -5129,46 +4447,10 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 2. Apps View (3 equal segments)
+        // 2. Focus (3 equal segments: Off | DND | Sleep, screen y=222..326, bar y=266..312)
         Rectangle {
             x: 0;
             y: 118px;
-            width: parent.width;
-            height: 104px;
-            border-radius: 24px;
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.line;
-
-            Text {
-                x: 24px;
-                y: 14px;
-                text: "APPS VIEW";
-                font-size: 14px;
-                font-weight: 500;
-                letter-spacing: 1.4px;
-                color: Theme.text-3;
-            }
-            SettingsSegmentBar {
-                x: 18px;
-                y: 44px;
-                width: parent.width - 36px;
-                opt0: "Carousel";
-                opt1: "Watch";
-                opt2: "Grid";
-                still: root.still;
-                selected: root.apps-layout == "watch" ? 1 : root.apps-layout == "grid" ? 2 : 0;
-                picked(i) => {
-                    root.apps-layout = i == 1 ? "watch" : i == 2 ? "grid" : "carousel";
-                    root.apps-layout-changed(root.apps-layout);
-                }
-            }
-        }
-
-        // 3. Focus (3 equal segments: Off | DND | Sleep, screen y=340..444, bar y=384..430)
-        Rectangle {
-            x: 0;
-            y: 236px;
             width: parent.width;
             height: 104px;
             border-radius: 24px;
@@ -5207,10 +4489,10 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 4. Orientation (Auto | Landscape | Portrait — 4th segmented bar on left/upper stack)
+        // 3. Orientation (Auto | Landscape | Portrait)
         Rectangle {
             x: 0;
-            y: 354px;
+            y: 236px;
             width: parent.width;
             height: 104px;
             border-radius: 24px;
@@ -5258,7 +4540,7 @@ export component QuackSettingsPage inherits Rectangle {
     // ---- Right / Lower column: Characters, Presence Auto-Sync, Wake Word, Allow Camera ----
     Rectangle {
         x: root.portrait ? root.col-x : 654px;
-        y: root.portrait ? 576px : 104px;
+        y: root.portrait ? 458px : 104px;
         width: root.col-w;
         height: 458px;
 

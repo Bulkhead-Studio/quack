@@ -188,12 +188,15 @@ pub enum PresenceSource {
     PetFlag,
 }
 
-/// Optional household mappings. Roles can also be declared in `character.toml`.
+/// Optional household mappings. Roles and real heights can also be declared in `character.toml`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PresenceConfig {
     /// Kit slug, entity ID or member slug → role. Unlabelled matched kits default to adult.
     pub roles: HashMap<String, MemberRole>,
+    /// Optional real-world height in cm per kit slug, entity ID, or member slug (e.g. `180`, `155`)
+    /// so adults and family members stand in true relative proportions during a Family Gathering.
+    pub heights: HashMap<String, u16>,
     /// Explicit entity ID → kit slug.
     pub aliases: HashMap<String, String>,
     pub guest_entity: Option<String>,
@@ -209,6 +212,16 @@ impl PresenceConfig {
             .find(|(k, _)| k.trim().to_ascii_lowercase() == needle)
             .map(|(_, r)| *r)
             .unwrap_or(MemberRole::Adult)
+    }
+
+    /// Declarative height lookup in centimetres (case-insensitive key match).
+    pub fn height_cm_for(&self, key: &str) -> Option<u16> {
+        let needle = key.trim().to_ascii_lowercase();
+        self.heights
+            .iter()
+            .find(|(k, _)| k.trim().to_ascii_lowercase() == needle)
+            .map(|(_, h)| *h)
+            .filter(|h| *h > 0)
     }
 }
 
@@ -245,6 +258,7 @@ pub struct PresenceEntry {
     pub slug: Option<String>,
     pub pack_dir: Option<PathBuf>,
     pub role: MemberRole,
+    pub height_cm: Option<u16>,
 }
 
 /// A present member with an installed kit: who stands on stage.
@@ -254,6 +268,7 @@ pub struct GatheringMember {
     pub name: String,
     pub entity_id: String,
     pub role: MemberRole,
+    pub height_cm: Option<u16>,
     pub pack_dir: PathBuf,
 }
 
@@ -328,6 +343,10 @@ impl PresenceRoster {
             .iter()
             .filter_map(|kit| kit_role(&kit.dir).map(|role| (kit.id.as_str(), role)))
             .collect();
+        let kit_heights: HashMap<&str, u16> = kits
+            .iter()
+            .filter_map(|kit| kit_height_cm(&kit.dir).map(|cm| (kit.id.as_str(), cm)))
+            .collect();
         let mut roster = Self {
             guest_entity: cfg.guest_entity.clone(),
             occupancy_entity: cfg.occupancy_entity.clone(),
@@ -343,6 +362,9 @@ impl PresenceRoster {
                         .or_else(|| kit_roles.get(kit.id.as_str()))
                         .copied()
                         .unwrap_or(MemberRole::Adult),
+                    height_cm: cfg
+                        .height_cm_for(&kit.id)
+                        .or_else(|| kit_heights.get(kit.id.as_str()).copied()),
                     pack_dir: kit.dir.clone(),
                 })
                 .collect(),
@@ -391,7 +413,12 @@ impl PresenceRoster {
                     if role != MemberRole::Pet && !known {
                         roster.unknown_people.insert(e.entity_id.to_string());
                     }
-                    let next = entry(e, slug, source, home, kit, role);
+                    let height_cm = cfg
+                        .height_cm_for(e.entity_id)
+                        .or_else(|| cfg.height_cm_for(slug))
+                        .or_else(|| kit.and_then(|k| cfg.height_cm_for(&k.id)))
+                        .or_else(|| kit.and_then(|k| kit_heights.get(k.id.as_str()).copied()));
+                    let next = entry(e, slug, source, home, kit, role, height_cm);
                     let canonical_key = entry_canonical_key(&next, slug);
                     roster.raw_sources.push(RawPresenceSource {
                         entity_id: next.entity_id.clone(),
@@ -420,6 +447,9 @@ impl PresenceRoster {
                         if existing.slug.is_none() && next.slug.is_some() {
                             existing.slug = next.slug;
                             existing.pack_dir = next.pack_dir;
+                        }
+                        if existing.height_cm.is_none() && next.height_cm.is_some() {
+                            existing.height_cm = next.height_cm;
                         }
                         if existing.role != MemberRole::Pet && next.role == MemberRole::Pet {
                             existing.role = MemberRole::Pet;
@@ -542,6 +572,7 @@ impl PresenceRoster {
                     name: e.name.clone(),
                     entity_id: e.entity_id.clone(),
                     role: e.role,
+                    height_cm: e.height_cm,
                     pack_dir: dir.clone(),
                 })
             });
@@ -623,6 +654,7 @@ fn entry(
     home: bool,
     kit: Option<&CharacterPackMeta>,
     role: MemberRole,
+    height_cm: Option<u16>,
 ) -> PresenceEntry {
     let name = e
         .friendly_name
@@ -638,6 +670,7 @@ fn entry(
         slug: kit.map(|k| k.id.clone()),
         pack_dir: kit.map(|k| k.dir.clone()),
         role,
+        height_cm,
     }
 }
 
@@ -645,6 +678,21 @@ fn kit_role(pack_dir: &Path) -> Option<MemberRole> {
     let raw = std::fs::read_to_string(pack_dir.join("character.toml")).ok()?;
     let manifest: toml::Table = raw.parse().ok()?;
     manifest_role(&manifest)
+}
+
+fn kit_height_cm(pack_dir: &Path) -> Option<u16> {
+    let raw = std::fs::read_to_string(pack_dir.join("character.toml")).ok()?;
+    let manifest: toml::Table = raw.parse().ok()?;
+    manifest_height_cm(&manifest)
+}
+
+fn manifest_height_cm(manifest: &toml::Table) -> Option<u16> {
+    let cm = manifest
+        .get("presence")
+        .and_then(|presence| presence.get("height_cm"))
+        .or_else(|| manifest.get("height_cm"))?
+        .as_integer()?;
+    u16::try_from(cm).ok().filter(|v| *v > 0)
 }
 
 fn manifest_role(manifest: &toml::Table) -> Option<MemberRole> {
@@ -762,12 +810,13 @@ impl GatheringSlot {
     }
 }
 
-/// Layout input: a member's role and its sprite's width / height (use
-/// [`MemberRole::nominal_aspect`] until the sprite is decoded).
+/// Layout input: a member's role, optional real-world height in cm, and its sprite's width / height
+/// (use [`MemberRole::nominal_aspect`] until the sprite is decoded).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutMember {
     pub role: MemberRole,
     pub aspect: f32,
+    pub height_cm: Option<u16>,
 }
 
 impl LayoutMember {
@@ -775,6 +824,15 @@ impl LayoutMember {
         Self {
             role,
             aspect: role.nominal_aspect(),
+            height_cm: None,
+        }
+    }
+
+    pub fn with_height(role: MemberRole, height_cm: u16) -> Self {
+        Self {
+            role,
+            aspect: role.nominal_aspect(),
+            height_cm: Some(height_cm),
         }
     }
 }
@@ -812,6 +870,14 @@ pub fn layout_gathering_in(members: &[LayoutMember], portrait: bool) -> Vec<Gath
         n
     ];
 
+    let reference_cm = members
+        .iter()
+        .filter_map(|m| m.height_cm)
+        .filter(|&cm| cm > 0)
+        .max()
+        .map(|cm| f32::from(cm.max(175)))
+        .unwrap_or(180.0);
+
     let mut back_left = None;
     let mut back_right = None;
     let children_and_pets = members.iter().any(|m| m.role == MemberRole::Child)
@@ -828,13 +894,12 @@ pub fn layout_gathering_in(members: &[LayoutMember], portrait: bool) -> Vec<Gath
         let mut natural = Vec::with_capacity(row.len());
         let mut right = 0.0;
         let mut previous_width = 0.0f32;
-        for (rank, &(_, member)) in row.iter().enumerate() {
-            let height = member.role.stage_height() as f32
-                - if layer == 10 {
-                    (rank % 2) as f32 * 16.0
-                } else {
-                    0.0
-                };
+        for &(_, member) in &row {
+            let height = match member.height_cm {
+                Some(cm) if cm > 0 => (MAX_UNIT_HEIGHT as f32 * (f32::from(cm) / reference_cm))
+                    .clamp(160.0, MAX_UNIT_HEIGHT as f32),
+                _ => member.role.stage_height() as f32,
+            };
             let aspect = if member.aspect.is_finite() && member.aspect > 0.0 {
                 member.aspect.clamp(0.15, 1.6)
             } else {
@@ -866,7 +931,7 @@ pub fn layout_gathering_in(members: &[LayoutMember], portrait: bool) -> Vec<Gath
             let feet = match layer {
                 20 => child_row_feet,
                 30 => area.bottom(),
-                _ => back_row_feet + (rank % 2) as i32 * 8,
+                _ => back_row_feet,
             };
             slots[i] = GatheringSlot {
                 x,
@@ -911,6 +976,7 @@ pub fn layout_members_in(
         .map(|m| LayoutMember {
             role: m.role,
             aspect: aspect_of(m).unwrap_or_else(|| m.role.nominal_aspect()),
+            height_cm: m.height_cm,
         })
         .collect();
     layout_gathering_in(&input, portrait)
@@ -1713,7 +1779,11 @@ mod tests {
             for aspect in [f32::NAN, 0.15, 0.3, 0.66, 1.2, 1.6] {
                 let input: Vec<LayoutMember> = roles
                     .iter()
-                    .map(|r| LayoutMember { role: *r, aspect })
+                    .map(|r| LayoutMember {
+                        role: *r,
+                        aspect,
+                        height_cm: None,
+                    })
                     .collect();
                 assert_valid(&roles, &layout_gathering(&input));
             }
@@ -1734,7 +1804,7 @@ mod tests {
             assert_eq!(slots[0].height, 552);
             if n >= 2 {
                 let [left, right] = [slots[0], slots[1]];
-                assert_eq!(right.height, 536);
+                assert_eq!(right.height, 552);
                 let overlap = (left.right() - right.x) as f32 / left.width.min(right.width) as f32;
                 assert!((0.18..=0.28).contains(&overlap));
             }
@@ -1752,6 +1822,35 @@ mod tests {
                 assert!(pet.z_order > child.z_order && pet.bottom() > child.bottom());
             }
         }
+    }
+
+    #[test]
+    fn real_height_cm_scales_adults_proportionally_regardless_of_order() {
+        use MemberRole::*;
+        // Shorter adult first, taller adult second (155 cm vs 180 cm) + child + pet.
+        let order_a = [
+            LayoutMember::with_height(Adult, 155),
+            LayoutMember::with_height(Adult, 180),
+            LayoutMember::nominal(Child),
+            LayoutMember::nominal(Pet),
+        ];
+        let slots_a = layout_gathering(&order_a);
+        assert_valid(&[Adult, Adult, Child, Pet], &slots_a);
+        assert_eq!(slots_a[1].height, 552, "180 cm adult gets full height");
+        assert_eq!(slots_a[0].height, 475, "155 cm adult scales to 155/180 of 552");
+        assert!(
+            slots_a[1].y < slots_a[0].y,
+            "180 cm adult head must stand above 155 cm adult head"
+        );
+        assert_eq!(slots_a[0].bottom(), slots_a[1].bottom(), "same floor line");
+        assert_eq!(slots_a[2].height, 220, "child visible in front row");
+        assert_eq!(slots_a[3].height, 310, "pet visible in front row");
+
+        // Reversed order produces the exact same heights for each person.
+        let order_b = [order_a[1], order_a[0], order_a[2], order_a[3]];
+        let slots_b = layout_gathering(&order_b);
+        assert_eq!(slots_b[0].height, 552);
+        assert_eq!(slots_b[1].height, 475);
     }
 
     /// Prints the reference slots (`cargo test -p home-companion --lib presence -- --nocapture`).

@@ -260,6 +260,8 @@ pub struct FamilySpriteView {
 pub struct HomeSceneView {
     pub id: String,
     pub name: String,
+    /// Semantic icon key (`"moon" | "sun" | "bulb" | "climate" | "blinds" | "clock" | "music" | "tv" | "plug" | "sparkle"`).
+    pub icon_kind: String,
 }
 
 /// One 16:9 browse card on the v0 YouTube App (`page == "youtube"`).
@@ -825,6 +827,7 @@ macro_rules! impl_screen {
                     let sz = ComponentHandle::window(self).size();
                     obj.insert("orientation_mode".into(), serde_json::json!(self.get_orientation_mode().as_str()));
                     obj.insert("portrait".into(), serde_json::json!(self.get_portrait()));
+                    obj.insert("orient_settle".into(), serde_json::json!(self.get_orient_settle_progress()));
                     obj.insert("viewport_width".into(), serde_json::json!(sz.width));
                     obj.insert("viewport_height".into(), serde_json::json!(sz.height));
                 }
@@ -2274,19 +2277,52 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::on_youtube_link_cancelled(self, f)
             }
             fn set_home_tiles(&self, tiles: &[HomeTileView]) {
+                use slint::Model;
                 let rows: Vec<$m::MintDevice> = tiles.iter().map(|tile| $m::MintDevice {
                     id: tile.id.as_str().into(), name: tile.name.as_str().into(),
                     room: tile.room.as_str().into(), kind: tile.kind.as_str().into(),
                     on: tile.on, detail: tile.detail.as_str().into(), level: tile.level,
                     available: tile.available, pending: false,
                 }).collect();
-                $m::CompanionWindow::set_home_tiles(self, model!(rows));
+                let current = $m::CompanionWindow::get_home_tiles(self);
+                if let Some(vec_model) = current.as_any().downcast_ref::<slint::VecModel<$m::MintDevice>>()
+                    && vec_model.row_count() == rows.len()
+                    && (0..rows.len()).all(|i| {
+                        vec_model.row_data(i).is_some_and(|old| old.id == rows[i].id)
+                    })
+                {
+                    for (i, row) in rows.into_iter().enumerate() {
+                        if vec_model.row_data(i).as_ref() != Some(&row) {
+                            vec_model.set_row_data(i, row);
+                        }
+                    }
+                } else {
+                    $m::CompanionWindow::set_home_tiles(self, model!(rows));
+                }
             }
             fn set_home_scenes(&self, scenes: &[HomeSceneView]) {
+                use slint::Model;
                 let rows: Vec<$m::MintScene> = scenes.iter().map(|scene| $m::MintScene {
-                    id: scene.id.as_str().into(), name: scene.name.as_str().into(), active: false,
+                    id: scene.id.as_str().into(),
+                    name: scene.name.as_str().into(),
+                    icon_kind: scene.icon_kind.as_str().into(),
+                    active: false,
                 }).collect();
-                $m::CompanionWindow::set_home_scenes(self, model!(rows));
+                let current = $m::CompanionWindow::get_home_scenes(self);
+                if let Some(vec_model) = current.as_any().downcast_ref::<slint::VecModel<$m::MintScene>>()
+                    && vec_model.row_count() == rows.len()
+                    && (0..rows.len()).all(|i| {
+                        vec_model.row_data(i).is_some_and(|old| old.id == rows[i].id)
+                    })
+                {
+                    for (i, row) in rows.into_iter().enumerate() {
+                        if vec_model.row_data(i).as_ref() != Some(&row) {
+                            vec_model.set_row_data(i, row);
+                        }
+                    }
+                } else {
+                    $m::CompanionWindow::set_home_scenes(self, model!(rows));
+                }
             }
             fn on_home_tile_toggled(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_home_tile_toggled(self, move |id| f(id.into()))

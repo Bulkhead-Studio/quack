@@ -1247,9 +1247,9 @@ impl QuackApplianceController {
         let undo_depth = ctx.settings.undo_depth();
         let ha_configured = self.runtime.home_configured();
 
-        // 1. Settings, clock face, launcher mode, Focus, volume, and Quack Settings page.
+        // 1. Settings, clock face, launcher mode (Grid-only), Focus, volume, and Quack Settings page.
         let ui_clock_face = clock_face_to_ui(settings.clock_face);
-        let ui_launcher = launcher_to_ui(settings.launcher);
+        let ui_launcher = "grid";
         let focus = settings.focus_mode;
 
         screen.set_ha_configured(ha_configured);
@@ -1263,7 +1263,7 @@ impl QuackApplianceController {
 
         let yt_link_state = ctx.youtube.link_state();
         let yt_status = match &yt_link_state {
-            YouTubeLinkState::Unlinked => "TV code".to_string(),
+            YouTubeLinkState::Unlinked => "Link TV".to_string(),
             YouTubeLinkState::PendingCode { user_code, .. } => format!("Code {user_code}"),
             YouTubeLinkState::Linked { account_label } => format!("Linked · {account_label}"),
         };
@@ -1386,7 +1386,9 @@ impl QuackApplianceController {
             .map(|c| {
                 let (r, g, b) = parse_hex_rgb(&c.background).unwrap_or((0x03, 0x05, 0x0d));
                 let thumb = char_thumbs.get(&c.id).cloned().unwrap_or_default();
-                let family_group_included = if settings.presence_auto_sync {
+                let family_group_included = if !c.enabled {
+                    false
+                } else if settings.presence_auto_sync {
                     settings.custom_family_group.contains(&c.id)
                 } else if !settings.custom_family_group.is_empty() {
                     settings.custom_family_group.contains(&c.id)
@@ -1507,8 +1509,10 @@ impl QuackApplianceController {
             yt_paused,
         );
 
-        // 8. Sounds active stage + Grid Library metadata.
-        let lang = ctx.locale().ui_language;
+        // 8. Sounds active stage + Grid Library metadata (with multilingual secondary subtitles).
+        let locale = ctx.locale();
+        let lang = locale.ui_language;
+        let spoken_languages = locale.spoken_languages;
         let sound_tiles: Vec<SoundPackTileView> = ctx
             .sounds
             .list_packs()
@@ -1516,10 +1520,16 @@ impl QuackApplianceController {
             .map(|p| {
                 let thumb = sound_thumbs.get(&p.id).cloned().unwrap_or_default();
                 let title = p.title_for_lang(&lang);
+                let subtitle = quack_agent::state::multilingual_subtitle(
+                    &p.titles,
+                    &title,
+                    &spoken_languages,
+                    p.qualifier.as_deref().unwrap_or(""),
+                );
                 SoundPackTileView {
                     id: p.id,
                     title,
-                    subtitle: p.qualifier.unwrap_or_default(),
+                    subtitle,
                     thumb,
                     pinned: p.pinned,
                     generated: p.generated,
@@ -1534,9 +1544,13 @@ impl QuackApplianceController {
 
         if let Some(active_sound) = ctx.sounds.active() {
             if active_sound.playing {
+                // Keep the previous decoded frame visible while the next take's image decodes on
+                // the background thread so tapping "Different" (dice) never flashes back to the
+                // Sounds Library before showing the next photo.
                 let image = if async_switch {
                     sound_image
-                        .filter(|(path, _)| *path == active_sound.visual_path)
+                        .filter(|(path, img)| *path == active_sound.visual_path && img.size().width > 0)
+                        .or_else(|| sound_image.filter(|(_, img)| img.size().width > 0))
                         .map(|(_, image)| image.clone())
                 } else {
                     Some(
@@ -1546,10 +1560,16 @@ impl QuackApplianceController {
                     )
                 };
                 if let Some(image) = image {
+                    let overlay_subtitle = quack_agent::state::multilingual_subtitle(
+                        &active_sound.titles,
+                        &active_sound.title,
+                        &spoken_languages,
+                        &active_sound.subtitle,
+                    );
                     screen.set_sounds_pinned(ctx.sounds.get_pack(&active_sound.pack_id).is_some_and(|p| p.pinned));
                     screen.set_sounds_fullbleed(
                         &active_sound.title,
-                        &active_sound.subtitle,
+                        &overlay_subtitle,
                         image,
                         active_sound.generated,
                         "",
@@ -1599,9 +1619,12 @@ impl QuackApplianceController {
                     continue;
                 }
                 if ent.domain == "scene" {
+                    let mdi = ent.attributes.get("icon").and_then(Value::as_str);
+                    let icon_kind = scene_icon_kind(mdi, &ent.friendly_name).to_string();
                     scenes.push(HomeSceneView {
                         id: ent.entity_id,
                         name: ent.friendly_name,
+                        icon_kind,
                     });
                 } else if matches!(
                     ent.domain.as_str(),
@@ -1617,9 +1640,10 @@ impl QuackApplianceController {
                     if !room.is_empty() {
                         rooms.insert(room.clone());
                     }
+                    let state_lower = ent.state.to_ascii_lowercase();
                     let is_on = matches!(
-                        ent.state.to_ascii_lowercase().as_str(),
-                        "on" | "open" | "playing" | "heat" | "cool" | "locked"
+                        state_lower.as_str(),
+                        "on" | "open" | "playing" | "heat" | "cool" | "heat_cool" | "auto" | "dry" | "fan_only" | "locked"
                     );
                     let show = match selected_room.as_str() {
                         "" => true,
@@ -1640,9 +1664,33 @@ impl QuackApplianceController {
                                 .and_then(Value::as_u64)
                                 .map(|brightness| (brightness.min(255) * 100 + 127) / 255)
                         });
-                    let detail = level
-                        .map(|pct| format!("{pct}%"))
-                        .unwrap_or_else(|| ent.state.clone());
+                    let detail = if let Some(pct) = level {
+                        format!("{pct}%")
+                    } else if ent.domain == "climate" {
+                        let temp = ent
+                            .attributes
+                            .get("temperature")
+                            .and_then(Value::as_f64)
+                            .or_else(|| ent.attributes.get("current_temperature").and_then(Value::as_f64));
+                        let mode_label = match state_lower.as_str() {
+                            "cool" => Some("Cool"),
+                            "heat" => Some("Heat"),
+                            "heat_cool" | "auto" => Some("Auto"),
+                            "dry" => Some("Dry"),
+                            "fan_only" => Some("Fan"),
+                            _ => None,
+                        };
+                        match (temp, mode_label) {
+                            (Some(t), Some(m)) => format!("{}° · {m}", t.round() as i32),
+                            (Some(t), None) => format!("{}°", t.round() as i32),
+                            (None, Some(m)) => m.to_string(),
+                            (None, None) => String::new(),
+                        }
+                    } else if matches!(state_lower.as_str(), "on" | "off") {
+                        String::new()
+                    } else {
+                        ent.state.clone()
+                    };
                     tiles.push(HomeTileView {
                         id: ent.entity_id,
                         name: ent.friendly_name,
@@ -1655,13 +1703,21 @@ impl QuackApplianceController {
                     });
                 }
             }
+            scenes.sort_by(|a, b| {
+                (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id))
+            });
             if let Some(ids) = recent {
                 tiles.sort_by_key(|tile| ids.iter().position(|id| id == &tile.id));
-            } else if selected_room.is_empty() {
+            } else {
+                // Keep a deterministic stable order across Favorites, Active, and every Room tab
+                // so tapping switches never reshuffles tiles under the user's finger.
                 tiles.sort_by(|a, b| {
-                    (!a.available, &a.name, &a.id).cmp(&(!b.available, &b.name, &b.id))
+                    (!a.available, a.name.to_lowercase(), &a.id)
+                        .cmp(&(!b.available, b.name.to_lowercase(), &b.id))
                 });
-                tiles.truncate(HOME_FAVORITES_LIMIT);
+                if selected_room.is_empty() {
+                    tiles.truncate(HOME_FAVORITES_LIMIT);
+                }
             }
             screen.set_home_rooms(&rooms.into_iter().collect::<Vec<_>>());
             screen.set_home_tiles(&tiles);
@@ -1977,13 +2033,9 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_youtube_viewer_clicked(move || {
+                // Slow WPE YouTube web viewer removed: keep focus on native playback & Cast/TV linking.
                 c.cancel_youtube_pairing();
-                if c.runtime.ctx.youtube.viewer_backend() == YouTubeViewerBackend::WpeTv {
-                    crate::ui::webview::request_youtube(
-                        quack_agent::youtube::YOUTUBE_TV_URL.into(),
-                    );
-                }
-                c.invoke_touch("youtube.open", json!({}));
+                c.mark_ui_dirty();
             });
         }
         {
@@ -2049,6 +2101,7 @@ pub struct QuackUiDriver {
     last_sync: Instant,
     last_sound_presentation_id: Option<u64>,
     sound_image: Option<(String, Image)>,
+    sound_image_pending_path: Option<String>,
     sound_image_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
     sound_clip_rx: Option<tokio::sync::oneshot::Receiver<Option<Arc<Clip>>>>,
     pending_sound: Option<Arc<Clip>>,
@@ -2109,6 +2162,7 @@ impl QuackUiDriver {
             last_sync: Instant::now() - Duration::from_secs(10),
             last_sound_presentation_id: None,
             sound_image: None,
+            sound_image_pending_path: None,
             sound_image_rx: None,
             sound_clip_rx: None,
             pending_sound: None,
@@ -2303,8 +2357,10 @@ impl QuackUiDriver {
             && let Ok(image) = rx.try_recv()
         {
             self.sound_image_rx = None;
-            if let Some((_, slot)) = self.sound_image.as_mut() {
-                *slot = image.map(DecodedRgba::into_image).unwrap_or_default();
+            if let Some(path) = self.sound_image_pending_path.take()
+                && let Some(decoded) = image
+            {
+                self.sound_image = Some((path, decoded.into_image()));
             }
             ready = true;
         }
@@ -2491,7 +2547,6 @@ impl QuackUiDriver {
             &self.sound_thumbs,
             self.sound_image
                 .as_ref()
-                .filter(|_| self.sound_image_rx.is_none())
                 .map(|(path, image)| (path.as_str(), image)),
             true,
         );
@@ -2820,18 +2875,14 @@ impl QuackUiDriver {
         let playback = yt.playback_state();
         if playback.viewer_url != self.last_youtube_viewer_url {
             self.last_youtube_viewer_url = playback.viewer_url.clone();
-            if playback.viewer_url.is_none() && let Some(server) = self.controller.dial.lock().unwrap().as_ref() {
+            if playback.viewer_url.is_none()
+                && let Some(server) = self.controller.dial.lock().unwrap().as_ref()
+            {
                 server.mark_youtube_stopped();
             }
-            if playback.viewer_backend == YouTubeViewerBackend::WpeTv {
-                if let Some(url) = playback.viewer_url {
-                    crate::ui::webview::request_youtube(url);
-                } else {
-                    crate::ui::webview::request_close_youtube();
-                }
-            } else if playback.viewer_url.is_none() {
-                crate::ui::webview::request_close_youtube();
-            }
+            // WPE YouTube TV web viewer is retired in favor of native playback; ensure any stale
+            // webview instance stays closed.
+            crate::ui::webview::request_close_youtube();
         }
     }
 
@@ -2855,17 +2906,26 @@ impl QuackUiDriver {
         self.sound_clip_rx = None;
         self.sound_quiet_at = None;
 
-        let Some(active) = active else { return };
+        let Some(active) = active else {
+            self.sound_image = None;
+            self.sound_image_pending_path = None;
+            self.sound_image_rx = None;
+            return;
+        };
         let (clip_tx, clip_rx) = tokio::sync::oneshot::channel();
         self.sound_clip_rx = Some(clip_rx);
-        if self
+        let already_decoded = self
             .sound_image
             .as_ref()
-            .is_none_or(|(path, _)| path != &active.visual_path)
-        {
+            .is_some_and(|(path, img)| path == &active.visual_path && img.size().width > 0);
+        let already_pending = self
+            .sound_image_pending_path
+            .as_deref()
+            .is_some_and(|p| p == active.visual_path);
+        if !already_decoded && !already_pending {
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.sound_image_rx = Some(rx);
-            self.sound_image = Some((active.visual_path.clone(), Image::default()));
+            self.sound_image_pending_path = Some(active.visual_path.clone());
             let path = active.visual_path.clone();
             self.controller.tokio_handle().spawn_blocking(move || {
                 let _ = tx.send(decode_pack_image(Path::new(&path), None));
@@ -3180,11 +3240,70 @@ fn clock_face_to_ui(face: ClockFace) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 fn launcher_to_ui(mode: LauncherMode) -> &'static str {
     match mode {
         LauncherMode::Carousel => "carousel",
         LauncherMode::Watch => "watch",
         LauncherMode::Grid => "grid",
+    }
+}
+
+/// Automatically choose a crisp semantic icon for a Home Assistant scene pill from its `mdi:*`
+/// attribute (falling back to generic keywords in the scene's friendly name).
+fn scene_icon_kind(mdi_icon: Option<&str>, name: &str) -> &'static str {
+    let hay = format!(
+        "{} {}",
+        mdi_icon.unwrap_or("").to_ascii_lowercase(),
+        name.to_ascii_lowercase()
+    );
+    if ["movie", "cinema", "television", "tv", "video", "watch"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "tv"
+    } else if ["night", "sleep", "bed", "moon", "dusk", "sunset", "evening", "goodnight"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "moon"
+    } else if ["morning", "wake", "sun", "day", "bright", "sunrise"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "sun"
+    } else if ["light", "lamp", "bulb", "dim", "reading", "dinner"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "bulb"
+    } else if ["ac", "air", "cool", "heat", "warm", "boiler", "climate", "temp", "fan", "thermostat", "snowflake", "fire"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "climate"
+    } else if ["blind", "shade", "curtain", "shutter"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "blinds"
+    } else if ["timer", "minute", "clock", "schedule"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "clock"
+    } else if ["music", "relax", "party", "audio", "jazz"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "music"
+    } else if ["off", "away", "leave", "power", "plug"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "plug"
+    } else {
+        "sparkle"
     }
 }
 
@@ -3442,5 +3561,154 @@ mod tests {
         controller.mark_ui_dirty();
         driver.poll(&prepared.screen, crate::core::Phase::Home);
         assert!(!prepared.screen.get_music_playing());
+    }
+
+    #[test]
+    fn scene_icon_kind_maps_mdi_and_friendly_keywords() {
+        assert_eq!(scene_icon_kind(Some("mdi:weather-night"), "Anything"), "moon");
+        assert_eq!(scene_icon_kind(Some("mdi:television"), "Relax"), "tv");
+        assert_eq!(scene_icon_kind(None, "Goodnight"), "moon");
+        assert_eq!(scene_icon_kind(None, "Morning Coffee"), "sun");
+        assert_eq!(scene_icon_kind(None, "Movie Night"), "tv");
+        assert_eq!(scene_icon_kind(None, "Workout Lights"), "bulb");
+        assert_eq!(scene_icon_kind(None, "Cool Down AC"), "climate");
+        assert_eq!(scene_icon_kind(None, "Close Blinds"), "blinds");
+        assert_eq!(scene_icon_kind(None, "All Off"), "plug");
+        assert_eq!(scene_icon_kind(None, "Dinner"), "bulb");
+        assert_eq!(scene_icon_kind(None, "Welcome Home"), "sparkle");
+    }
+
+    #[test]
+    fn sounds_different_keeps_fullbleed_active_without_exit_flash() {
+        let temp = TestDirectory::new("sounds-dice-no-flash");
+        let config = config(&temp.0);
+        let pack = temp.0.join("packs/duck");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(
+            pack.join("pack.toml"),
+            r#"
+schema_version = 2
+id = "duck"
+subject = "duck"
+[titles]
+en = "Duck"
+he = "ברווז"
+ru = "Утка"
+[[images]]
+id = "img-1"
+path = "duck-1.png"
+[[images]]
+id = "img-2"
+path = "duck-2.png"
+[[takes]]
+id = "take-1"
+path = "duck-1.wav"
+[[takes]]
+id = "take-2"
+path = "duck-2.wav"
+"#,
+        )
+        .unwrap();
+        let speech = crate::voice::Speech {
+            format: StreamFormat {
+                rate: 24_000,
+                width: 2,
+                channels: 1,
+            },
+            pcm: vec![0u8; 24_000],
+        };
+        let wav = crate::voice::wav_bytes(&speech);
+        std::fs::write(pack.join("duck-1.wav"), &wav).unwrap();
+        std::fs::write(pack.join("duck-2.wav"), &wav).unwrap();
+        let make_png = |path: &Path, r: u8| {
+            let file = std::fs::File::create(path).unwrap();
+            let mut enc = png::Encoder::new(file, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut px = vec![0u8; 4 * 4 * 4];
+            for chunk in px.chunks_exact_mut(4) {
+                chunk[0] = r;
+                chunk[1] = 80;
+                chunk[2] = 160;
+                chunk[3] = 255;
+            }
+            writer.write_image_data(&px).unwrap();
+        };
+        make_png(&pack.join("duck-1.png"), 200);
+        make_png(&pack.join("duck-2.png"), 40);
+
+        let mut rt_cfg = QuackRuntimeConfig::new(temp.0.clone());
+        rt_cfg.locale = quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(rt_cfg)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+
+        let play = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "sounds.play",
+            json!({ "subject": "duck" }),
+        );
+        assert!(play.ok, "{}", play.output);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !prepared.screen.get_sounds_fullbleed() && Instant::now() < deadline {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(prepared.screen.get_sounds_fullbleed());
+        let first_path = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .unwrap()
+            .visual_path;
+        assert_eq!(
+            prepared.screen.get_sounds_subtitle().as_str(),
+            "ברווז · Утка"
+        );
+
+        let diff = controller.invoke_sync(CallerPrincipal::TouchUi, "sounds.different", json!({}));
+        assert!(diff.ok, "{}", diff.output);
+        let next_path = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .unwrap()
+            .visual_path;
+        assert_ne!(first_path, next_path);
+
+        // Poll immediately on every tick until the alternate image finishes decoding; full-bleed
+        // MUST stay true throughout (never flashing back to Sounds Library).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            assert!(
+                prepared.screen.get_sounds_fullbleed(),
+                "sounds.different cleared full-bleed overlay before alternate image decoded"
+            );
+            if driver
+                .sound_image
+                .as_ref()
+                .is_some_and(|(p, img)| p == &next_path && img.size().width > 0)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out decoding alternate take");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            prepared.screen.get_sounds_subtitle().as_str(),
+            "ברווז · Утка"
+        );
     }
 }

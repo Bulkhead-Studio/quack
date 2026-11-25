@@ -738,7 +738,7 @@ fn sanitize_json_strings(v: Value, depth: usize) -> Value {
         ),
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .take(32)
+                .take(96)
                 .map(|(k, val)| (sanitize_text(&k, 64), sanitize_json_strings(val, depth + 1)))
                 .collect(),
         ),

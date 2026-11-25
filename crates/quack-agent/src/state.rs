@@ -313,7 +313,7 @@ impl Default for DeviceSettings {
             focus_mode: FocusMode::Off,
             speech_pace: 1.0,
             clock_face: ClockFace::Flip,
-            launcher: LauncherMode::Carousel,
+            launcher: LauncherMode::Grid,
             active_character_id: default_character_id(),
             disabled_characters: BTreeSet::new(),
             character_visible: false, // Alfred off by default on pure #000000 black
@@ -383,6 +383,22 @@ fn default_true() -> bool {
     true
 }
 
+/// Keeps `custom_family_group` and `disabled_characters` disjoint so a character explicitly
+/// selected for display can never be silently hidden by a stale `disabled_characters` entry.
+fn sanitize_character_selection(settings: &mut DeviceSettings) {
+    for id in &settings.custom_family_group {
+        settings.disabled_characters.remove(id);
+    }
+    if settings.character_visible
+        && !settings.active_character_id.is_empty()
+        && settings.custom_family_group.is_empty()
+    {
+        settings
+            .disabled_characters
+            .remove(&settings.active_character_id);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutValidation {
     pub valid: bool,
@@ -435,7 +451,13 @@ impl SettingsStore {
             if let Some(history) = json.get_mut("undo_stack").and_then(Value::as_array_mut) {
                 history.iter_mut().for_each(migrate_focus);
             }
-            serde_json::from_value(json).map_err(|e| format!("parse settings.json: {e}"))?
+            let mut persisted: PersistedSettings =
+                serde_json::from_value(json).map_err(|e| format!("parse settings.json: {e}"))?;
+            sanitize_character_selection(&mut persisted.current);
+            for prev in &mut persisted.undo_stack {
+                sanitize_character_selection(prev);
+            }
+            persisted
         } else {
             PersistedSettings {
                 current: DeviceSettings::default(),
@@ -540,6 +562,7 @@ impl SettingsStore {
             let had_explicit_group = patch.custom_family_group.is_some();
             let had_member_toggle = patch.family_group_member.is_some();
             if let Some(v) = patch.active_character_id {
+                cur.disabled_characters.remove(&v);
                 cur.active_character_id = v.clone();
                 if !cur.presence_auto_sync && !had_explicit_group && !had_member_toggle {
                     cur.custom_family_group = vec![v];
@@ -547,6 +570,8 @@ impl SettingsStore {
             }
             if let Some(v) = patch.disabled_characters {
                 cur.disabled_characters = v;
+                cur.custom_family_group
+                    .retain(|id| !cur.disabled_characters.contains(id));
             }
             if let Some(v) = patch.character_visible {
                 cur.character_visible = v;
@@ -566,6 +591,9 @@ impl SettingsStore {
                 }
             }
             if let Some(v) = patch.custom_family_group {
+                for id in &v {
+                    cur.disabled_characters.remove(id);
+                }
                 cur.custom_family_group = v;
             }
             if let Some((id, included)) = patch.family_group_member {
@@ -973,6 +1001,39 @@ pub struct SoundPackEntry {
     /// Multi-take audio recordings for this Pack.
     #[serde(default)]
     pub takes: Vec<SoundTake>,
+}
+
+/// Format secondary spoken-language titles alongside `primary_title` (e.g. `"ברווז · Утка"`
+/// when UI language is English and `spoken_languages = ["en", "he", "ru"]`).
+/// Returns `""` for single-language setups and never exposes raw take IDs.
+pub fn multilingual_subtitle(
+    titles: &BTreeMap<String, String>,
+    primary_title: &str,
+    spoken_languages: &[String],
+    extra_subtitle: &str,
+) -> String {
+    let primary_norm = primary_title.trim().to_lowercase();
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    if !primary_norm.is_empty() {
+        seen.push(primary_norm);
+    }
+    for lang in spoken_languages {
+        let code = normalize_lang_tag(lang);
+        if let Some(raw) = titles.get(&code) {
+            let trimmed = raw.trim();
+            let norm = trimmed.to_lowercase();
+            if !trimmed.is_empty() && !seen.contains(&norm) {
+                seen.push(norm);
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+    let extra = extra_subtitle.trim();
+    if !extra.is_empty() && !seen.contains(&extra.to_lowercase()) {
+        parts.push(extra.to_string());
+    }
+    parts.join(" · ")
 }
 
 impl SoundPackEntry {
@@ -2364,6 +2425,84 @@ image_id = "duck-img-2"
         assert!(
             cat.play_pack_entry_with_options(3, missing, "en", "clock", true)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn selected_character_in_custom_group_clears_disabled_and_heals_persisted_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        // Simulate corrupted pre-fix persisted state where a selected group member is also disabled.
+        let mut stale = store.get();
+        stale.presence_auto_sync = false;
+        stale.character_visible = true;
+        stale.active_character_id = "kid".into();
+        stale.custom_family_group = vec!["kid".into(), "adult-a".into(), "adult-b".into()];
+        stale.disabled_characters = BTreeSet::from(["kid".into()]);
+        std::fs::write(
+            dir.path().join("settings.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "current": stale,
+                "undo_stack": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let reopened = SettingsStore::open(dir.path()).unwrap();
+        let healed = reopened.get();
+        assert!(!healed.disabled_characters.contains("kid"));
+        assert_eq!(healed.custom_family_group, vec!["kid", "adult-a", "adult-b"]);
+
+        // Disabling a character must also remove it from custom_family_group.
+        let after_disable = reopened
+            .patch(SettingsPatch {
+                disabled_characters: Some(BTreeSet::from(["kid".into()])),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after_disable.disabled_characters.contains("kid"));
+        assert!(!after_disable.custom_family_group.contains(&"kid".to_string()));
+
+        // Selecting that character again clears it from disabled_characters.
+        let after_select = reopened
+            .patch(SettingsPatch {
+                active_character_id: Some("kid".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!after_select.disabled_characters.contains("kid"));
+        assert_eq!(after_select.custom_family_group, vec!["kid"]);
+    }
+
+    #[test]
+    fn multilingual_subtitle_formats_secondary_spoken_languages() {
+        let titles = BTreeMap::from([
+            ("en".into(), "Duck".into()),
+            ("he".into(), "ברווז".into()),
+            ("ru".into(), "Утка".into()),
+        ]);
+        assert_eq!(
+            multilingual_subtitle(
+                &titles,
+                "Duck",
+                &["en".into(), "he".into(), "ru".into()],
+                ""
+            ),
+            "ברווז · Утка"
+        );
+        assert_eq!(
+            multilingual_subtitle(&titles, "Duck", &["en".into()], ""),
+            ""
+        );
+        assert_eq!(
+            multilingual_subtitle(
+                &titles,
+                "ברווז",
+                &["he".into(), "en".into(), "ru".into()],
+                ""
+            ),
+            "Duck · Утка"
         );
     }
 }

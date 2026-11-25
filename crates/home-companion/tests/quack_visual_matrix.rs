@@ -146,28 +146,22 @@ fn render_projected_17_screen_matrix() {
         voice.closed() && a.snap()["state"] == "home"
     }));
 
-    for (layout, label) in [
-        ("carousel", "12-apps-carousel"),
-        ("watch", "13-apps-watch"),
-        ("grid", "14-apps-grid"),
-    ] {
-        app.call("settings.patch", json!({"launcher": layout}));
-        app.app("apps");
-        capture(
-            &mut app,
-            label,
-            &[
-                ("page", json!("apps")),
-                ("state", json!("home")),
-                ("apps_layout", json!(layout)),
-            ],
-        );
-    }
+    app.call("settings.patch", json!({"launcher": "grid"}));
+    app.app("apps");
+    capture(
+        &mut app,
+        "12-apps-grid",
+        &[
+            ("page", json!("apps")),
+            ("state", json!("home")),
+            ("apps_layout", json!("grid")),
+        ],
+    );
     app.app("youtube");
-    capture(&mut app, "15-youtube", &[("page", json!("youtube"))]);
+    capture(&mut app, "13-youtube", &[("page", json!("youtube"))]);
     app.app("clock");
     app.call("focus.set", json!({"mode": "sleep"}));
-    capture(&mut app, "16-night-mode", &[
+    capture(&mut app, "14-night-mode", &[
         ("focus_mode", json!("sleep")),
         ("night", json!(true)),
         ("night_layout", json!(true)),
@@ -180,7 +174,7 @@ fn render_projected_17_screen_matrix() {
     );
     // The warm Idle pose can land before the character's secondary props are decoded.
     app.wait(Duration::from_secs(5), |a| a.snap()["dnd_prop"] == true);
-    capture(&mut app, "17-dnd-mode", &[
+    capture(&mut app, "15-dnd-mode", &[
         ("focus_mode", json!("do_not_disturb")),
         ("night", json!(false)),
         ("dnd", json!(true)),
@@ -425,6 +419,66 @@ fn render_portrait_800x1280_matrix() {
             ("night", json!(true)),
             ("night_layout", json!(true)),
         ],
+    );
+
+    // Exit Sleep Focus before capturing Portrait Sounds Grid & Active Full-Bleed Overlay.
+    app.call("focus.set", json!({"mode": "off"}));
+    app.app("sounds");
+    app.wait(Duration::from_secs(5), |a| {
+        a.snap()["sounds_thumbnails"].as_u64().unwrap_or(0) >= 2
+    });
+    capture(
+        &mut app,
+        "p11-sounds-grid",
+        &[("portrait", json!(true)), ("page", json!("sounds-library"))],
+    );
+    app.call("sounds.play", json!({"subject": "duck"}));
+    app.wait(Duration::from_secs(3), |a| {
+        a.snap()["sounds_image_ready"] == true
+    });
+    capture(
+        &mut app,
+        "p12-sounds-active",
+        &[
+            ("portrait", json!(true)),
+            ("sounds_image_ready", json!(true)),
+        ],
+    );
+    app.call("media.stop", json!({}));
+
+    // Pixel-level seam check: bottom scrim in 800x1280 portrait must NOT end at y=800.
+    let p12_path = dir.join("p12-sounds-active.png");
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(&p12_path).unwrap(),
+    ));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width, info.height), (800, 1280));
+    let channels = info.color_type.samples();
+    let mean_luma = |y_range: std::ops::Range<usize>| -> f64 {
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for y in y_range {
+            let row = &buf[y * info.line_size..];
+            for x in 120..680usize {
+                let p = &row[x * channels..];
+                sum += 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+                count += 1;
+            }
+        }
+        sum / count as f64
+    };
+    let mean_above = mean_luma(786..796);
+    let mean_below = mean_luma(804..814);
+    let jump = mean_below - mean_above;
+    eprintln!(
+        "p12-sounds-active y=800 luma check: above={mean_above:.2}, below={mean_below:.2}, jump={jump:.2}"
+    );
+    assert!(
+        jump < 25.0,
+        "p12-sounds-active has a sharp dark-to-bright seam at y=800: above={mean_above:.2}, below={mean_below:.2}, jump={jump:.2}"
     );
 
     std::fs::write(

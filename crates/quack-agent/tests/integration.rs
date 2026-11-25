@@ -123,7 +123,7 @@ async fn end_to_end_sounds_timers_layout_and_undo() {
         .await;
     assert!(undone.ok);
     assert_eq!(undone.output["settings"]["character_visible"], false);
-    assert_eq!(undone.output["settings"]["launcher"], "carousel");
+    assert_eq!(undone.output["settings"]["launcher"], "grid");
 }
 
 #[tokio::test]

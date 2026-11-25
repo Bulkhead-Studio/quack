@@ -70,7 +70,8 @@ pub use voice::{
     voice_tool_definitions,
 };
 pub use youtube::{
-    FixtureYouTubeProvider, HttpInvidiousProvider, YOUTUBE_DEVICE_SCOPES, YOUTUBE_TV_URL,
+    FixtureYouTubeProvider, HttpInvidiousProvider, YOUTUBE_DEVICE_SCOPES, YOUTUBE_PAIR_URL,
+    YOUTUBE_TV_URL,
     YouTubeCatalogProvider, YouTubeDeviceFlowConfig, YouTubeLinkState, YouTubePlaybackState,
     YouTubeService, YouTubeStatus, YouTubeVideo, YouTubeViewerBackend,
 };
