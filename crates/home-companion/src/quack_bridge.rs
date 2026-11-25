@@ -1253,6 +1253,7 @@ pub struct QuackUiDriver {
     active_sound_source: Option<SourceId>,
     last_volume: Option<u8>,
     last_active_app: String,
+    last_state: character::State,
     initialized: bool,
 }
 
@@ -1278,6 +1279,7 @@ impl QuackUiDriver {
             active_sound_source: None,
             last_volume: None,
             last_active_app: initial_app,
+            last_state: character::State::Idle,
             initialized: false,
         }
     }
@@ -1303,10 +1305,15 @@ impl QuackUiDriver {
     }
 
     /// Called every 20 ms from `renderer::run`'s Slint drain timer.
-    pub fn poll(&mut self, screen: &impl Screen) {
+    pub fn poll(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
+        let state = phase_to_character_state(phase);
         if let Some(ref mut switcher) = self.switcher {
-            let _ = switcher.poll(screen, character::State::Idle);
+            let _ = switcher.poll(screen, state);
+            if state != self.last_state && switcher.active_id().is_some() {
+                switcher.set_active_state_pose(screen, state);
+            }
         }
+        self.last_state = state;
         let dirty = self.controller.take_ui_dirty();
         if dirty || self.last_sync.elapsed() >= Duration::from_millis(250) {
             self.refresh_thumbnails();
@@ -1417,6 +1424,18 @@ impl QuackUiDriver {
     }
 }
 
+fn phase_to_character_state(phase: crate::core::Phase) -> character::State {
+    match phase {
+        crate::core::Phase::Listening => character::State::Listening,
+        crate::core::Phase::Thinking => character::State::Thinking,
+        crate::core::Phase::Speaking => character::State::Speaking,
+        crate::core::Phase::Error => character::State::Error,
+        crate::core::Phase::Ringing => character::State::TimerFinished,
+        crate::core::Phase::Offline => character::State::Offline,
+        crate::core::Phase::Home => character::State::Idle,
+    }
+}
+
 fn quack_app_to_slint_page(app: &str) -> Option<&'static str> {
     match app.trim().to_ascii_lowercase().as_str() {
         "clock" | "home_clock" => Some("home"),
@@ -1483,6 +1502,7 @@ fn discover_local_sound_packs(packs_dir: &Path, runtime: &QuackRuntime) {
         .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
+    let mut discovered = Vec::new();
     for dir in dirs {
         let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(String::from) else {
             continue;
@@ -1533,7 +1553,7 @@ fn discover_local_sound_packs(packs_dir: &Path, runtime: &QuackRuntime) {
         if takes.is_empty() {
             takes.push(format!("{id}-take-1"));
         }
-        runtime.ctx.sounds.register_pack(SoundPackEntry {
+        discovered.push(SoundPackEntry {
             id,
             subject,
             title,
@@ -1543,6 +1563,17 @@ fn discover_local_sound_packs(packs_dir: &Path, runtime: &QuackRuntime) {
             visual_path: visual_path.to_string_lossy().into_owned(),
             takes,
         });
+    }
+    if !discovered.is_empty() {
+        // Remove unbacked default stubs (e.g. 'lion') so every Sounds Library tile has real art.
+        for existing in runtime.ctx.sounds.list_packs() {
+            if !Path::new(&existing.visual_path).is_file() {
+                runtime.ctx.sounds.remove_pack(&existing.id);
+            }
+        }
+        for entry in discovered {
+            runtime.ctx.sounds.register_pack(entry);
+        }
     }
 }
 

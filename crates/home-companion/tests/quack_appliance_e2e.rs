@@ -14,15 +14,19 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use home_companion::config::Config;
+use home_companion::core::Phase;
 use home_companion::quack_bridge::QuackApplianceController;
+use home_companion::settings::FirstStart;
 use home_companion::ui::Screen;
 use home_companion::ui::character_switch::CharacterSwitcher;
 use home_companion::ui::renderer::{Kind, prepare_fb};
+use home_companion::ui::screen::{ScreenOptions, Ui, UiOptions};
 use home_companion::ui::sw::CompanionWindow;
 use quack_agent::policy::CallerPrincipal;
 use quack_agent::state::LauncherMode;
@@ -555,10 +559,165 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
     let _ = std::fs::remove_dir_all(&state_dir);
 }
 
+fn count_stage_left_diff_pixels(
+    a: &SharedPixelBuffer<Rgba8Pixel>,
+    b: &SharedPixelBuffer<Rgba8Pixel>,
+) -> usize {
+    let mut diff = 0usize;
+    for y in 80..760 {
+        for x in 20..460 {
+            let pa = pixel_at(a, x, y);
+            let pb = pixel_at(b, x, y);
+            let dr = (pa.r as i16 - pb.r as i16).abs();
+            let dg = (pa.g as i16 - pb.g as i16).abs();
+            let db = (pa.b as i16 - pb.b as i16).abs();
+            if dr + dg + db > 24 {
+                diff += 1;
+            }
+        }
+    }
+    diff
+}
+
+/// Test 4 — Regression: Live `Ui` loop (`alfred` base + `animations: true`) MUST NEVER overwrite
+/// a runtime Character Pack switch (`guy`, `character_a`) or re-paint Alfred when characters are off.
+///
+/// Reproduces the exact on-device Unit 01 bug where `CharacterSwitcher` switched to `guy` while
+/// `Ui::show` / `Ui::poll` / `Ui::set_pose` / `Ui::step` overwrote the stage with Alfred's pose
+/// or animation frames.
+fn scenario_4_quack_character_switch_not_overwritten_by_ui_alfred(screen: CompanionWindow) {
+    let state_dir = fresh_temp_dir("char-regression");
+    let cfg = no_ha_quack_config(&state_dir);
+    let controller =
+        QuackApplianceController::from_config(&cfg).expect("controller for char regression");
+    let mut switcher = CharacterSwitcher::new(vec![controller.characters_dir().to_path_buf()])
+        .expect("CharacterSwitcher init");
+
+    // Initialize full `Ui` with Alfred as the base character and animations enabled (same as device).
+    let alfred = Rc::new(character::load(&repo_root().join("characters/alfred")).expect("alfred"));
+    let (core_tx, _core_rx) = std::sync::mpsc::channel();
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: "en".into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            backlight: String::new(),
+            animations: true,
+            ..Default::default()
+        },
+        state_dir: Some(state_dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        update: None,
+        quack_managed_character: true,
+    };
+    let ui = Ui::new(screen, alfred, opts, core_tx).expect("Ui::new in Quack mode");
+    Screen::set_still(&ui.screen, true);
+    Screen::set_clock(&ui.screen, "06:40");
+    Screen::set_date(&ui.screen, "Wednesday 25 November");
+    Screen::set_page(&ui.screen, "home");
+
+    // 1. Show Alfred explicitly and capture stage-left baseline pixels.
+    let res = controller.invoke_sync(
+        CallerPrincipal::ExternalMcp,
+        "character.set",
+        json!({ "id": "alfred", "visible": true }),
+    );
+    assert!(res.ok, "character.set(alfred) must succeed");
+    controller.sync_runtime_to_screen(&ui.screen, Some(&mut switcher));
+    ui.show(Phase::Home);
+    ui.poll();
+    ui.step();
+    let snap_alfred = ui.screen.window().take_snapshot().expect("snapshot alfred");
+    assert_eq!(ui.screen.get_character_id(), "alfred");
+    assert_eq!(ui.screen.get_frame().size().width, 0);
+
+    // 2. Switch to Guy, then run every `Ui` refresh path that previously overwrote Guy with Alfred.
+    let res = controller.invoke_sync(
+        CallerPrincipal::ExternalMcp,
+        "character.set",
+        json!({ "id": "guy", "visible": true }),
+    );
+    assert!(res.ok, "character.set(guy) must succeed");
+    controller.sync_runtime_to_screen(&ui.screen, Some(&mut switcher));
+    ui.show(Phase::Home);
+    ui.poll();
+    ui.step();
+    ui.tick_clock();
+    let snap_guy = ui.screen.window().take_snapshot().expect("snapshot guy");
+    assert_eq!(ui.screen.get_character_id(), "guy");
+    assert_eq!(ui.screen.get_character_name(), "Guy");
+    assert!(ui.screen.get_character_visible());
+    assert_eq!(
+        ui.screen.get_frame().size().width,
+        0,
+        "Alfred animation frame must never overlay Guy"
+    );
+    let diff_alfred_guy = count_stage_left_diff_pixels(&snap_alfred, &snap_guy);
+    assert!(
+        diff_alfred_guy > 20_000,
+        "rendered stage-left pixels for Guy must differ markedly from Alfred (got only {diff_alfred_guy} changed px)"
+    );
+
+    // 3. Switch to character_a, verify rendered stage pixels differ from both Alfred and Guy, and Guy evicted.
+    let res = controller.invoke_sync(
+        CallerPrincipal::ExternalMcp,
+        "character.set",
+        json!({ "id": "character_a", "visible": true }),
+    );
+    assert!(res.ok, "character.set(character_a) must succeed");
+    controller.sync_runtime_to_screen(&ui.screen, Some(&mut switcher));
+    ui.show(Phase::Listening);
+    ui.poll();
+    ui.step();
+    let snap_pola = ui.screen.window().take_snapshot().expect("snapshot character_a");
+    assert_eq!(ui.screen.get_character_id(), "character_a");
+    assert_eq!(ui.screen.get_character_name(), "character_a");
+    assert_eq!(switcher.last_evicted_id(), Some("guy"));
+    assert!(
+        count_stage_left_diff_pixels(&snap_alfred, &snap_pola) > 20_000,
+        "character_a must not be overwritten by Alfred"
+    );
+    assert!(
+        count_stage_left_diff_pixels(&snap_guy, &snap_pola) > 20_000,
+        "character_a must differ visually from Guy"
+    );
+
+    // 4. Toggle character_visible=false and verify Ui::show does not resurrect Alfred on pure #000000.
+    let res = controller.invoke_sync(
+        CallerPrincipal::ExternalMcp,
+        "settings.patch",
+        json!({ "character_visible": false }),
+    );
+    assert!(res.ok);
+    controller.sync_runtime_to_screen(&ui.screen, Some(&mut switcher));
+    ui.show(Phase::Home);
+    ui.poll();
+    ui.step();
+    let snap_off = ui.screen.window().take_snapshot().expect("snapshot off");
+    assert!(!ui.screen.get_character_visible());
+    let stage_center = pixel_at(&snap_off, 220, 420);
+    assert_eq!(
+        (stage_center.r, stage_center.g, stage_center.b),
+        (0, 0, 0),
+        "stage-left must remain pure #000000 when character_visible is false"
+    );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
 #[test]
 fn quack_appliance_e2e_no_ha_direct_voice_and_mcp_http() {
     let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
     scenario_1_clean_no_ha_boot(&prepared.screen);
     scenario_2_direct_voice_to_tool_registry_to_slint_ui(&prepared.screen);
     scenario_3_live_inbound_mcp_http_to_slint_ui(&prepared.screen);
+    scenario_4_quack_character_switch_not_overwritten_by_ui_alfred(prepared.screen);
 }

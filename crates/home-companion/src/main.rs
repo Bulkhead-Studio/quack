@@ -227,6 +227,7 @@ fn run(a: &args::Args, cfg: Config, first: home_companion::settings::FirstStart)
         setup_at_start: matches!(kind, Kind::Gpu | Kind::Software),
         update: (a.state.is_none() && matches!(kind, Kind::Gpu | Kind::Software))
             .then(|| cfg.update.clone()),
+        quack_managed_character: cfg.quack.enabled,
         first_start: first,
         link: (a.state.is_none() && !cfg.home_assistant.url.is_empty()).then(|| {
             home_companion::ha::link::LinkSetup {

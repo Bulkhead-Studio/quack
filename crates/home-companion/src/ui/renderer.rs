@@ -437,7 +437,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
             }
             ui.poll();
             if let Some(driver) = &mut quack_driver {
-                driver.poll(&ui.screen);
+                driver.poll(&ui.screen, ui.phase());
             }
             if let Some(bench) = &mut sounds_bench {
                 bench.poll(&ui.screen);

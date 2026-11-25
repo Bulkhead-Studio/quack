@@ -950,6 +950,9 @@ pub struct UiOptions {
     pub link: Option<crate::ha::link::LinkSetup>,
     /// Updates (Settings → Info): where from; None: no checking (`--state`, the simulator, tests).
     pub update: Option<crate::update::UpdateCfg>,
+    /// Project Quack mode: `QuackUiDriver` + `CharacterSwitcher` own all character poses, props,
+    /// and dynamic character switching, so `Ui` does not load or overwrite stage poses with Alfred.
+    pub quack_managed_character: bool,
 }
 
 /// The animation side of the UI.
@@ -1370,7 +1373,7 @@ impl<S: Screen> Ui<S> {
         screen.set_notifications_hidden(false);
         let now = Instant::now();
         let demo = opts.demo.is_some();
-        let animated = opts.screen.animations && !demo;
+        let animated = opts.screen.animations && !demo && !opts.quack_managed_character;
         // The loading animation first, then what the home needs, then the states.
         let mut wanted: Vec<Animation> = Vec::new();
         if animated {
@@ -1534,15 +1537,17 @@ impl<S: Screen> Ui<S> {
         ui.set_welcome();
         ui.wire();
         ui.start_wifi();
-        ui.screen.set_error_pose(ui.pose(State::Error));
-        ui.screen.set_dnd_prop(load_prop(
-            &ui.character.dir.join("poses/dnd.png"),
-            ui.character.background,
-        ));
-        ui.screen.set_music_prop(load_prop(
-            &ui.character.dir.join("poses/music.png"),
-            ui.character.background,
-        ));
+        if !ui.opts.quack_managed_character {
+            ui.screen.set_error_pose(ui.pose(State::Error));
+            ui.screen.set_dnd_prop(load_prop(
+                &ui.character.dir.join("poses/dnd.png"),
+                ui.character.background,
+            ));
+            ui.screen.set_music_prop(load_prop(
+                &ui.character.dir.join("poses/music.png"),
+                ui.character.background,
+            ));
+        }
         match ui.opts.demo.clone() {
             Some(d) => ui.show_demo(d),
             None => {
@@ -2167,6 +2172,9 @@ impl<S: Screen> Ui<S> {
     }
 
     fn set_pose(&self, app: &S, state: State) {
+        if self.opts.quack_managed_character {
+            return;
+        }
         if state == State::Idle && self.desk.borrow().night_shown {
             let night = self.night_pose();
             app.set_pose(night);
@@ -3775,7 +3783,10 @@ impl<S: Screen> Ui<S> {
     /// Decodes the night's animations a little before the night, frees them a little after it
     /// (once a minute).
     fn night_sheets(&self) {
-        if self.opts.demo.is_some() || !self.opts.screen.animations {
+        if self.opts.demo.is_some()
+            || !self.opts.screen.animations
+            || self.opts.quack_managed_character
+        {
             return;
         }
         let (on, start, end) = self.desk.borrow().night;
@@ -6484,6 +6495,7 @@ mod tests {
             },
             link: None,
             update: None,
+            quack_managed_character: false,
         };
         let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
         let w = &ui.screen;
@@ -6587,6 +6599,7 @@ mod tests {
             },
             link: None,
             update: None,
+            quack_managed_character: false,
         };
         let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
         let (hub, fired) = std::sync::mpsc::channel();
