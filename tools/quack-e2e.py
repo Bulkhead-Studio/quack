@@ -34,6 +34,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageStat
+from quack_feature_controls import (
+    DEFAULT_FEATURE_SEEDS,
+    TouchJourney,
+    home_control_sequence,
+    portrait_timer_sequence,
+    timer_cancel_target,
+)
 
 
 class McpClient:
@@ -699,6 +706,8 @@ def run_workflows(
     stage_fixtures: bool = False,
     stage_pins: list[str] | None = None,
     stage_heights: dict[str, int] | None = None,
+    feature_seeds: tuple[int, ...] = DEFAULT_FEATURE_SEEDS,
+    feature_negative_control: bool = False,
 ) -> dict:
     """Run all 12 Quack app workflows and Gates 1-5 at 0 dB default silence."""
     if stage_fixtures and (unit01 or audible):
@@ -712,6 +721,7 @@ def run_workflows(
     failures = []
     recorded_clips = []
     stage_motion = {}
+    feature_journeys = []
     timings = {"max_ui_tick_ms": 0.0}
 
     pre_hw = None
@@ -732,9 +742,26 @@ def run_workflows(
             telemetry_errors.append(f"Unable to collect pre-tour telemetry ({type(exc).__name__})")
 
     def check(workflow: str, condition: bool, detail: str):
-        workflow_results.append({"workflow": workflow, "ok": bool(condition), "detail": detail})
+        status = "passed" if condition else "failed"
+        workflow_results.append({"workflow": workflow, "status": status, "ok": bool(condition), "detail": detail})
         if not condition:
             failures.append(f"[{workflow}] {detail}")
+
+    def skip(workflow: str, reason: str):
+        workflow_results.append({"workflow": workflow, "status": "skipped", "ok": None, "detail": reason})
+
+    def feature_journey(workflow, sequence, seed=None):
+        trace = []
+        evidence = {"workflow": workflow, "seed": seed, "trace": trace}
+        feature_journeys.append(evidence)
+        try:
+            sequence(TouchJourney(client, grab, trace))
+        except Exception as exc:
+            evidence["error"] = str(exc).partition("last snapshot: ")[0]
+            check(workflow, False, json.dumps(evidence, separators=(",", ":")))
+        else:
+            check(workflow, True, f"executed {len(trace)} actions and observations"
+                  + (f" with seed {seed}" if seed is not None else ""))
 
     @contextlib.contextmanager
     def collect_workflow(name: str):
@@ -851,6 +878,14 @@ def run_workflows(
         check("00-silence-guard", lease_acquired and lease.get("silent_0db") == (not audible), f"lease={lease}")
         if not lease_acquired or lease.get("silent_0db") != (not audible):
             raise RuntimeError(f"QA lease did not confirm requested audio mode: {lease}")
+
+        if unit01:
+            skip("04-home-fixture-control-sequences", "Home controls use synthetic entities in the simulator")
+            skip("06-live-airplay-source-unit01", "a live AirPlay sender was not provided")
+            skip("07-touch-timer-fixtures", "timer create and cancel require isolated simulator state")
+        else:
+            skip("10-unit01-hw-telemetry", "kernel evdev, KMS, resource and journal audit require Unit 01")
+            skip("08-gate5-cameras-wall-unit01", "live RTSP and go2rtc sources require Unit 01")
 
         # Normalize clean starting surface: Landscape Flip Clock, Focus Off, Character Off.
         client.call("display.orientation_set", mode="landscape")
@@ -1470,14 +1505,7 @@ def run_workflows(
                 tree = client.call("qa.ui_tree")
                 # Slint identifies the inner touch area by its defining component.
                 # Match the button inside a timer row to exclude alarm delete buttons.
-                elements = tree["elements"]
-                rows = [el["bounds"] for el in elements if el.get("type") == "TimerLine"]
-                cancel = next((
-                    el for el in elements
-                    if el.get("id") == "GlyphButton::touch" and el.get("type") == "TouchArea"
-                    and any(x <= el["center"][0] <= x + w and y <= el["center"][1] <= y + h
-                            for x, y, w, h in rows)
-                ), None)
+                cancel = timer_cancel_target(tree["elements"])
                 before_cancel = tm_snap["timer_count"]
                 after_cancel = before_cancel
                 if cancel and before_cancel == timers["timer_count"] + 1:
@@ -1490,6 +1518,23 @@ def run_workflows(
                 check("07-timer-cancel", bool(cancel) and after_cancel == before_cancel - 1
                       and after_cancel == timers["timer_count"],
                       f"cancel_target={bool(cancel)} timer_count={before_cancel}->{after_cancel}")
+
+        if not unit01 and not audible:
+            with collect_workflow("simulator-feature-fixtures"):
+                client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
+                # The server grants this hook only with a simulator Home adapter
+                # and a silent lease. Run it before fixture mutations.
+                client.call("qa.stage_fixture", music=False)
+                for seed in feature_seeds:
+                    feature_journey(
+                        f"04-home-controls-seed-{seed}",
+                        lambda journey: home_control_sequence(journey, seed, feature_negative_control),
+                        seed=seed,
+                    )
+                feature_journey("07-timer-portrait-reopen-cancel", portrait_timer_sequence)
+        elif not unit01:
+            skip("04-home-fixture-control-sequences", "feature fixtures require a silent QA lease")
+            skip("07-touch-timer-fixtures", "timer rotation requires a silent QA lease")
 
         # ---- 8. Gate 5: Cameras App Local & Remote Stream Verification -----------------------
         with collect_workflow("cameras"):
@@ -1555,8 +1600,7 @@ def run_workflows(
             else:
                 camera_id = os.environ.get("QUACK_UNIT01_CAMERA_ID", "").strip()
                 if not camera_id:
-                    check("08-gate5-cameras-wall-unit01", True,
-                          "skipped live feed; no explicitly permitted camera source was selected")
+                    skip("08-gate5-cameras-wall-unit01", "no explicitly permitted camera source was selected")
                 else:
                     cam_info = client.call("cameras.list")
                     selected = any(c.get("id") == camera_id for c in cam_info.get("cameras", []))
@@ -2067,6 +2111,7 @@ def run_workflows(
         "timings": timings,
         "hw_audit": hw_audit,
         "stage_motion": stage_motion,
+        "feature_journeys": feature_journeys,
         "workflows": workflow_results,
         "captures": captures,
         "failures": failures,
@@ -2218,6 +2263,10 @@ def main() -> int:
     parser.add_argument("--stage-height", action="append", default=[], metavar="ID=CM",
                         help="Set a private height measurement for a stage demo kit")
     parser.add_argument("--stage-fixtures", action="store_true", help="Exercise demo presence and Music fixtures")
+    parser.add_argument("--feature-seed", type=int, action="append",
+                        help="Replay specific simulator Home touch sequences (default: 23 and 101)")
+    parser.add_argument("--feature-negative-control", action="store_true",
+                        help="Tap the opposite thermostat step to demonstrate a failing simulator oracle")
     parser.add_argument("--dispatch", choices=["auto", "slint", "evdev"], default=None)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument(
@@ -2239,6 +2288,10 @@ def main() -> int:
 
     if args.stage_fixtures and (args.unit01 or args.allow_speaker_audio):
         parser.error("--stage-fixtures requires the silent simulator")
+    if (args.feature_seed or args.feature_negative_control) and (args.unit01 or args.allow_speaker_audio):
+        parser.error("feature replay requires the silent simulator")
+    if args.feature_negative_control and len(args.feature_seed or []) != 1:
+        parser.error("--feature-negative-control requires exactly one --feature-seed")
     if (args.stage_pins or args.stage_height) and not args.stage_fixtures:
         parser.error("--stage-pins and --stage-height require --stage-fixtures")
     stage_pins = [member.strip() for member in args.stage_pins.split(",")] if args.stage_pins else None
@@ -2284,13 +2337,15 @@ def main() -> int:
             stage_fixtures=args.stage_fixtures,
             stage_pins=stage_pins,
             stage_heights=stage_heights,
+            feature_seeds=tuple(args.feature_seed or DEFAULT_FEATURE_SEEDS),
+            feature_negative_control=args.feature_negative_control,
         )
 
     print(f"Contact sheet: {report['contact_sheet']}")
     if report.get("motion_video"):
         print(f"Motion proof:  {report['motion_video']}")
     for wf in report["workflows"]:
-        mark = "PASS" if wf["ok"] else "FAIL"
+        mark = {"passed": "PASS", "failed": "FAIL", "skipped": "SKIP"}[wf["status"]]
         print(f"  [{mark}] {wf['workflow']}: {wf['detail']}")
     if report["failures"]:
         print("\nDetected workflow issues:", file=sys.stderr)

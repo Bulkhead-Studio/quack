@@ -32,6 +32,12 @@ Use at least one fixture or starting state that exercises the changed behavior. 
 ```
 
 ## Required Visual & Telemetry Review
+
+- **Home controls:** The simulator runs seeds `23` and `101`. They visit Bedroom and Living Room in different orders, start with different thermostat and fan values, and use the Control Tray between real orientation and device-control touches. Compare the observed backend change and the reopened sheet value. Every other entity in the fixture's Home tool listing must retain its state and attributes.
+- **Timers after rotation:** Create a timer in landscape, rotate through Settings, and reopen Timers in portrait. Verify that the timer survives and its Cancel control is inside the viewport and actually removes the row. If the check fails, clean up the simulator timer in landscape and preserve the portrait capture and row bounds.
+- **Replays:** Pass `--feature-seed 23` to replay one sequence. With the same seed, add `--feature-negative-control` to make an opposite thermostat touch and require the backend comparison to fail. The report includes the seed and actual touch trace. These scripted decisions enforce repeatable, exact expected effects without involving a provider.
+- **Unavailable hardware checks:** A skipped check appears as `status: "skipped"` with a reason in `report.json`. A missing required measurement during a live hardware run still fails.
+
 - **Static Layout Proof:** Inspect `workflow-contact-sheet.png` (text wrapping, non-clipped bounds, 2-size Settings typography, character proportions, Apps grid bounds).
 - **Motion Proof Video:** Inspect/embed `motion-proof.mp4` (`![Motion Proof](/tmp/quack-sim-e2e/motion-proof.mp4)`) verifying smooth Control Tray pull-down (including in Sleep Focus), zero Home switch blink or tile reordering on click, direct Sounds "cube"/next swap without grid flash-back, live AirPlay video motion, and smooth orientation transitions.
 - **Hardware Telemetry (`--unit01`):** Read `hw-telemetry.json` or `report.json`'s `hw_audit` field. Missing measurements or unreadable journals fail the hardware gate.

@@ -21,6 +21,7 @@ Usage:
   ./tools/quack-sim.sh status
   ./tools/quack-sim.sh e2e [--out DIR] [--port PORT] [--ipc-dir DIR] [--skip-build] [--keep-alive]
                           [--stage-pins ID,ID,ID,ID] [--stage-height ID=CM ...]
+                          [--feature-seed N ...] [--feature-negative-control]
 EOF
 }
 
@@ -30,7 +31,7 @@ shift || true
 out_dir=/tmp/quack-sim-e2e
 keep_alive=false
 skip_build=false
-stage_args=()
+qa_args=()
 while (( $# > 0 )); do
     case "$1" in
         --port) PORT=$2; shift 2 ;;
@@ -38,7 +39,8 @@ while (( $# > 0 )); do
         --ipc-dir) IPC_DIR=$2; shift 2 ;;
         --skip-build) skip_build=true; shift ;;
         --keep-alive) keep_alive=true; shift ;;
-        --stage-pins|--stage-height) stage_args+=("$1" "$2"); shift 2 ;;
+        --stage-pins|--stage-height|--feature-seed) qa_args+=("$1" "$2"); shift 2 ;;
+        --feature-negative-control) qa_args+=("$1"); shift ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'Unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
@@ -255,7 +257,7 @@ case "$cmd" in
             trap cleanup_sim EXIT
         fi
         ./tools/quack-e2e.py --mcp "http://127.0.0.1:${PORT}/mcp" --out "$out_dir" --ipc-dir "$IPC_DIR" \
-            --stage-fixtures "${stage_args[@]}"
+            --stage-fixtures "${qa_args[@]}"
         ;;
     *)
         usage >&2
