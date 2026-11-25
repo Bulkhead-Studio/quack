@@ -4705,7 +4705,13 @@ impl<S: Screen> Ui<S> {
         if self.opts.demo.is_some() {
             return;
         }
-        let bt_status = self.bt_cache.status();
+        // Bluetooth Proxy is always on silently in Quack mode; keep its background cache and
+        // probe, but reserve its Control Tray slot for Home Assistant.
+        let bt_status = if self.opts.quack_managed_character {
+            BtStatus::Absent
+        } else {
+            self.bt_cache.status()
+        };
         let lens_covered = self.bt_cache.lens_covered();
         let bluetooth = match bt_status {
             BtStatus::Absent => None,
@@ -4745,8 +4751,8 @@ impl<S: Screen> Ui<S> {
         let w = |k: &str| l.text(k).to_string();
         let mut tiles = super::control::tiles(&st, &w);
 
-        // Adapt the Bluetooth tile to live `btproxy.service` / BlueZ status, or hide it cleanly
-        // when neither exists (shifting HA into slot 1 so the next tile stays at slot 4).
+        // In stock UI, adapt the Bluetooth tile to live `btproxy.service` / BlueZ status, or hide
+        // it cleanly when neither exists (shifting HA into slot 1 so the next tile stays at slot 4).
         match bt_status {
             BtStatus::BtProxy { active } => {
                 if let Some(t) = tiles.iter_mut().find(|t| t.key == "bluetooth") {
@@ -6938,6 +6944,67 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn quack_control_tray_uses_the_absent_bluetooth_slot_when_proxy_is_active() {
+        use slint::Model as _;
+
+        let dir = std::env::temp_dir().join(format!("quack-control-bt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prepared = super::super::renderer::prepare_fb(
+            super::super::renderer::Kind::Headless,
+            std::path::Path::new(""),
+            0,
+        )
+        .unwrap();
+        let character = std::rc::Rc::new(
+            character::load(&character::repo_characters().join("alfred")).unwrap(),
+        );
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let opts = UiOptions {
+            locales: locale::repo_locales(),
+            language: "en".into(),
+            sample_weather: false,
+            demo: None,
+            screen: ScreenOptions {
+                animations: false,
+                ..Default::default()
+            },
+            state_dir: Some(dir.clone()),
+            ha_linked: false,
+            ha_host: None,
+            setup_at_start: false,
+            first_start: crate::settings::FirstStart {
+                language: false,
+                home_assistant: false,
+            },
+            link: None,
+            update: None,
+            quack_managed_character: true,
+        };
+        let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+        ui.bt_cache
+            .finish_refresh(BtStatus::BtProxy { active: true }, Some(false));
+        ui.refresh_control();
+
+        let keys: Vec<_> = ui
+            .screen
+            .get_control_tiles()
+            .iter()
+            .map(|tile| tile.key.to_string())
+            .collect();
+        assert!(
+            !keys.iter().any(|key| key == "bluetooth"),
+            "Quack must not show the always-on proxy tile"
+        );
+        let ha = keys
+            .iter()
+            .position(|key| key == "ha")
+            .expect("Home Assistant tile");
+        assert_eq!(ha, 1, "Home Assistant keeps the Bluetooth slot");
+        assert_eq!(keys[2], "airplay", "remaining tile order stays unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn memories_tile_says_what_waits() {
