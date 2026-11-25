@@ -347,6 +347,11 @@ mod imp {
             }
             Ok(true)
         }
+
+        #[cfg(test)]
+        pub fn stats(&self) -> webrtc_audio_processing::Stats {
+            self.p.get_stats()
+        }
     }
 }
 
@@ -451,5 +456,127 @@ mod tests {
         assert_eq!(out.len(), 1600);
         let rms = (out[100..1500].iter().map(|s| s * s).sum::<f32>() / 1400.0).sqrt();
         assert!(rms < 0.08, "expected 10 kHz alias suppression, rms={rms}");
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn webrtc_aec3_cancels_playback_echo_and_bypasses_when_silent() {
+        let bus = AecRefBus::new(48_000);
+        let mut dec = Decimator48To16::new(48_000);
+        let mut aec = Aec3::new(CAPTURE_RATE).expect("init WebRTC AEC3");
+
+        // 1. When silent (gate closed), AEC3 is bypassed cleanly at 0% CPU.
+        let mut quiet_cap = vec![123i16; 320];
+        let processed = aec.process_if_active(&mut quiet_cap, &bus).unwrap();
+        assert!(!processed, "AEC3 must stay bypassed when playback gate is closed");
+        assert_eq!(quiet_cap[0], 123);
+
+        // 2. Drive 2.5 seconds of realistic broadband speech-band far-end audio (band-limited
+        // at 48 kHz via 1-pole low-pass so 3:1 decimation has zero aliasing) + acoustic echo on
+        // capture (20 ms delay, 0.5x coupling) and verify AEC3 converges and strongly cancels echo.
+        let mut rng: u32 = 0x1234_5678;
+        let mut lp1 = 0.0f32;
+        let mut lp2 = 0.0f32;
+        let mut echo_delay = VecDeque::from(vec![0i16; 320]); // 20 ms @ 16 kHz
+        let mut input_energy_tail = 0.0f64;
+        let mut output_energy_tail = 0.0f64;
+
+        for period in 0..125 {
+            // Synthesize 20 ms stereo @ 48 kHz (960 stereo frames), speech-band (< 3.5 kHz).
+            let mut play_48k = Vec::with_capacity(960 * 2);
+            let mut play_16k = Vec::with_capacity(320);
+            for i in 0..960 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let white = ((rng >> 16) as i16) as f32 / 32768.0;
+                // 2-pole low-pass @ ~2.5 kHz (fc << 8 kHz Nyquist -> clean 3:1 decimation).
+                lp1 += 0.28 * (white - lp1);
+                lp2 += 0.28 * (lp1 - lp2);
+                let s = (lp2 * 45_000.0).clamp(-24_000.0, 24_000.0) as i16;
+                play_48k.push(s);
+                play_48k.push(s);
+                if i % 3 == 0 {
+                    play_16k.push(s);
+                }
+            }
+            bus.push_playback(&play_48k, 2, true, Some(960), &mut dec);
+
+            // Microphone hears delayed echo of far-end playback.
+            let mut mic_frame = Vec::with_capacity(320);
+            for &s in &play_16k {
+                echo_delay.push_back((s as f32 * 0.5) as i16);
+                mic_frame.push(echo_delay.pop_front().unwrap_or(0));
+            }
+            let in_e: f64 = mic_frame.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            let ran = aec.process_if_active(&mut mic_frame, &bus).unwrap();
+            assert!(ran, "AEC3 must run while playback is active");
+            let out_e: f64 = mic_frame.iter().map(|&x| (x as f64) * (x as f64)).sum();
+
+            // Measure converged ERLE over the last 0.8 seconds (periods 85..125).
+            if period >= 85 {
+                input_energy_tail += in_e;
+                output_energy_tail += out_e;
+            }
+        }
+        let erle_db = 10.0 * (input_energy_tail / output_energy_tail.max(1.0)).log10();
+        let stats = aec.stats();
+        eprintln!("AEC3 test (20ms/20ms): erle_db={erle_db:.2} dB, stats={stats:?}");
+        assert!(
+            erle_db > 15.0,
+            "expected WebRTC AEC3 echo attenuation > 15 dB, got {erle_db:.2} dB (stats={stats:?})"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn webrtc_aec3_converges_when_true_acoustic_delay_exceeds_playback_hint() {
+        // On real ALSA hardware, Playback::delay_frames() reports playback buffer latency (~40 ms),
+        // while capture ALSA buffering + acoustics add another ~40 ms (true delay ~80 ms).
+        let bus = AecRefBus::new(48_000);
+        let mut dec = Decimator48To16::new(48_000);
+        let mut aec = Aec3::new(CAPTURE_RATE).expect("init WebRTC AEC3");
+
+        let mut rng: u32 = 0xCAFE_BABEu32;
+        let mut lp1 = 0.0f32;
+        let mut lp2 = 0.0f32;
+        let mut echo_delay = VecDeque::from(vec![0i16; 1280]); // 80 ms true round-trip delay
+        let mut in_tail = 0.0f64;
+        let mut out_tail = 0.0f64;
+
+        for period in 0..150 {
+            let mut play_48k = Vec::with_capacity(960 * 2);
+            let mut play_16k = Vec::with_capacity(320);
+            for i in 0..960 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let white = ((rng >> 16) as i16) as f32 / 32768.0;
+                lp1 += 0.28 * (white - lp1);
+                lp2 += 0.28 * (lp1 - lp2);
+                let s = (lp2 * 45_000.0).clamp(-24_000.0, 24_000.0) as i16;
+                play_48k.push(s);
+                play_48k.push(s);
+                if i % 3 == 0 {
+                    play_16k.push(s);
+                }
+            }
+            // Report only 40 ms playback delay while true echo arrives at 80 ms.
+            bus.push_playback(&play_48k, 2, true, Some(1920), &mut dec);
+            let mut mic_frame = Vec::with_capacity(320);
+            for &s in &play_16k {
+                echo_delay.push_back((s as f32 * 0.5) as i16);
+                mic_frame.push(echo_delay.pop_front().unwrap_or(0));
+            }
+            let in_e: f64 = mic_frame.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            aec.process_if_active(&mut mic_frame, &bus).unwrap();
+            let out_e: f64 = mic_frame.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            if period >= 100 {
+                in_tail += in_e;
+                out_tail += out_e;
+            }
+        }
+        let erle_db = 10.0 * (in_tail / out_tail.max(1.0)).log10();
+        eprintln!("AEC3 test (80ms true / 40ms hint): erle_db={erle_db:.2} dB, stats={:?}", aec.stats());
+        assert!(
+            erle_db > 15.0,
+            "expected WebRTC AEC3 echo attenuation > 15 dB with 40ms unmeasured capture latency, got {erle_db:.2} dB"
+        );
     }
 }
