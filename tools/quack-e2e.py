@@ -1614,16 +1614,20 @@ def run_workflows(
                         except Exception as exc:
                             raise RuntimeError("the explicitly selected camera source could not be opened") from exc
                         client.call("qa.wait_for", page="cameras", timeout_ms=4000)
-                        time.sleep(1.0)
-                        # Inspect only transient frame statistics; never persist camera pixels.
-                        cam_res = client.call("qa.screenshot", annotate=False)
-                        cam_snap = cam_res["snapshot"]
-                        cam_stats = cam_res["stats"]
+                        deadline = time.monotonic() + 8.0
+                        status = "connecting"
+                        while time.monotonic() < deadline:
+                            info = client.call("cameras.list")
+                            status = next((c.get("status") for c in info["cameras"] if c["id"] == camera_id), None)
+                            if info.get("open") and info.get("slots") == [camera_id] and status == "live":
+                                break
+                            time.sleep(0.15)
+                        # The camera manager publishes Live only after a decoded frame arrives.
+                        # A lit camera page or fallback snapshot cannot confirm a live feed.
                         check(
                             "08-gate5-cameras-wall-unit01",
-                            cam_snap["page"] == "cameras" and cam_stats["non_black_ratio"] > 0.10,
-                            f"selected stream active={bool(cam_snap.get('camera_streaming'))} "
-                            f"lit={cam_stats['non_black_ratio']:.3f}",
+                            info.get("open") and info.get("slots") == [camera_id] and status == "live",
+                            f"selected source decoder status={status}",
                         )
                         client.call("cameras.close")
                         test_camera_open = False
