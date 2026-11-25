@@ -1527,11 +1527,11 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     assert_eq!(count_bright_pixels(&s26, 300, 772, 980, 798, 40), 0);
 
     let focus_at = |x| {
-        let p = pixel_at(&s26, x, 441);
+        let p = pixel_at(&s26, x, 468);
         (p.r, p.g, p.b)
     };
-    assert_ne!(focus_at(1040), focus_at(700), "Sleep must be highlighted");
-    assert_eq!(focus_at(700), focus_at(870), "unselected Focus segments match");
+    assert_ne!(focus_at(500), focus_at(140), "Sleep must be highlighted");
+    assert_eq!(focus_at(140), focus_at(310), "unselected Focus segments match");
 
     // 27. 27-clock-calendar-glance.png (Flip Clock + optional Calendar Next-Event glance card)
     w.set_character_visible(false);

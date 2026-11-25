@@ -5893,7 +5893,11 @@ export component CompanionWindow inherits Window {
             level: root.volume;
             value: root.volume + "%";
             changed(v) => {
-                root.control-volume(v);
+                if (root.quack-character-managed) {
+                    root.quack-volume-changed(v);
+                } else {
+                    root.control-volume(v);
+                }
             }
         }
         LevelBar {
@@ -5905,7 +5909,11 @@ export component CompanionWindow inherits Window {
             value: root.brightness-auto ? "" : root.brightness + "%";
             dim: root.brightness-auto;
             changed(v) => {
-                root.control-brightness(v);
+                if (root.quack-character-managed) {
+                    root.quack-brightness-changed(v);
+                } else {
+                    root.control-brightness(v);
+                }
             }
         }
         Chip {

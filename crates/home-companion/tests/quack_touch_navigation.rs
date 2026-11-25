@@ -72,36 +72,40 @@ fn test_left_edge_swipe_back_from_every_screen() {
 #[test]
 fn test_settings_brightness_writes_hardware_backlight() {
     let mut app = Appliance::new(false);
-    app.app("settings");
+    app.gesture(&[[640.0, 20.0], [640.0, 90.0], [640.0, 180.0], [640.0, 260.0]]);
     app.settle(ANIMATE);
+    assert_eq!(app.snap()["control_open"], true);
     let before = std::fs::read_to_string(&app.backlight).unwrap();
     let brightness = app.snap()["brightness"].clone();
+    // Control Tray Brightness LevelBar spans y=448..520, x=238..890 (before Auto chip).
     app.gesture(&[
-        [810.0, 348.0],
-        [860.0, 348.0],
-        [945.0, 348.0],
-        [1000.0, 348.0],
+        [360.0, 484.0],
+        [450.0, 484.0],
+        [560.0, 484.0],
+        [680.0, 484.0],
     ]);
     let immediate = std::fs::read_to_string(&app.backlight).unwrap();
     app.settle(Duration::from_millis(100));
     assert_ne!(
         app.snap()["brightness"],
         brightness,
-        "pointer never moved the Settings brightness slider"
+        "pointer never moved the Control Tray brightness slider"
     );
     assert_ne!(
         immediate, before,
-        "Settings slider changed but hardware brightness remained {before} during the drag"
+        "Control Tray slider changed but hardware brightness remained {before} during the drag"
     );
 }
 
 #[test]
 fn test_settings_volume_never_flashes_hud() {
     let mut app = Appliance::new(false);
-    app.app("settings");
+    app.gesture(&[[640.0, 20.0], [640.0, 90.0], [640.0, 180.0], [640.0, 260.0]]);
     app.settle(ANIMATE);
+    assert_eq!(app.snap()["control_open"], true);
     let before = app.snap()["volume"].clone();
-    let points: Vec<_> = (0..=10).map(|i| [760.0 + i as f32 * 23.0, 211.0]).collect();
+    // Control Tray Volume LevelBar spans y=364..436, x=238..1042.
+    let points: Vec<_> = (0..=10).map(|i| [360.0 + i as f32 * 36.0, 400.0]).collect();
     app.gesture(&points);
     let mut flashes = Vec::new();
     for tick in 0..4 {
@@ -114,7 +118,7 @@ fn test_settings_volume_never_flashes_hud() {
     assert_ne!(
         app.snap()["volume"],
         before,
-        "pointer never moved the Settings volume slider"
+        "pointer never moved the Control Tray volume slider"
     );
     assert!(
         flashes.is_empty(),
@@ -169,8 +173,9 @@ fn test_settings_focus_segments_select_each_mode() {
     let mut app = Appliance::new(false);
     app.app("settings");
     app.settle(ANIMATE);
-    for (x, mode) in [(1090.0, "sleep"), (926.0, "do_not_disturb"), (760.0, "off")] {
-        app.gesture(&[[x, 437.0]]);
+    // Focus card sits at left column x=100..608, bar y=434..480 (3 equal segments).
+    for (x, mode) in [(524.0, "sleep"), (355.0, "do_not_disturb"), (186.0, "off")] {
+        app.gesture(&[[x, 457.0]]);
         assert!(app.wait(Duration::from_secs(2), |a| {
             let snap = a.snap();
             snap["focus_mode"] == mode && snap["dnd"] == (mode != "off")
@@ -191,7 +196,7 @@ fn test_home_focus_changes_respect_a_local_override() {
 
     app.app("settings");
     app.settle(ANIMATE);
-    app.gesture(&[[760.0, 437.0]]);
+    app.gesture(&[[186.0, 457.0]]);
     assert!(app.wait(Duration::from_secs(2), |a| a.snap()["focus_mode"] == "off"));
 
     app.controller.runtime().ctx.attach_home(focus_fixture(" NIGHT ", "Refreshed Focus"));

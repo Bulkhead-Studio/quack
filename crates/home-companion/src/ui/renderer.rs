@@ -484,7 +484,29 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
             platform_fb::run(&window, &mut out, &quit, ctx.fps.max(15));
             Ok(())
         }
-        None => ui.screen.run().map_err(|e| format!("event loop: {e}")),
+        None => {
+            let mut retries = 0u8;
+            loop {
+                match ui.screen.run() {
+                    Ok(()) => break Ok(()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if !quit.get()
+                            && retries < 5
+                            && msg.contains("Device or resource busy")
+                        {
+                            retries += 1;
+                            log::warn!(
+                                "event loop transient DRM EBUSY ({retries}/5): {msg}; retrying"
+                            );
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                        break Err(format!("event loop: {e}"));
+                    }
+                }
+            }
+        }
     };
     ui.on_exit();
     r
