@@ -1761,6 +1761,58 @@ def run_workflows(
                         lit_ratio = stage_lit_ratio(frame, (0, 80, 640, 730))
                     check(f"11-visible-{label}", lit_ratio > 0.02, f"lit fraction on stage={lit_ratio:.3f}")
 
+                def capture_stage_sizes(label, cast, portrait, pose):
+                    client.call("qa.wait_for", page="home", portrait=portrait, stage_pose=pose,
+                                stage_solo=None, stage_arrival=None, settled=True, timeout_ms=5000)
+                    size = (800, 1280) if portrait else (1280, 800)
+                    snapshot, _ = grab(label, annotate=False, expected_size=size)
+                    slots = snapshot["stage_sprites"]
+                    if snapshot["stage_pose"] != pose or len(slots) != len(cast) or {s["id"] for s in slots} != cast:
+                        raise RuntimeError(f"{label}: expected cast {sorted(cast)} in {pose}, got {slots}")
+
+                    def center_x(bounds):
+                        return bounds[0] + bounds[2] / 2
+
+                    tree = client.call("qa.ui_tree")["elements"]
+                    members = {tuple(elem["bounds"]) for elem in tree if elem.get("type") == "FamilyMember"}
+                    if len(members) != len(slots):
+                        raise RuntimeError(f"{label}: expected {len(slots)} rendered members, got {len(members)}")
+                    slots.sort(key=lambda sprite: center_x(sprite["bounds"]))
+                    visible = {}
+                    for slot, bounds in zip(slots, sorted(members, key=center_x)):
+                        x, y, width, height = bounds
+                        if x < -1 or y < -1 or x + width > size[0] + 1 or y + height > size[1] + 1:
+                            raise RuntimeError(f"{label}: {slot['id']} extends outside the viewport: {bounds}")
+                        if abs(center_x(bounds) - center_x(slot["bounds"])) > max(4, slot["bounds"][2] * 0.06):
+                            raise RuntimeError(f"{label}: rendered member does not align with slot {slot}: {bounds}")
+                        visible[slot["id"]] = (width, height)
+                    crop = (
+                        round(min(x for x, _, _, _ in members)),
+                        round(min(y for _, y, _, _ in members)),
+                        round(max(x + width for x, _, width, _ in members)),
+                        round(max(y + height for _, y, _, height in members)),
+                    )
+                    with Image.open(out_dir / f"{label}.png") as frame:
+                        lit_ratio = stage_lit_ratio(frame, crop)
+                    check(f"11-visible-{label}", lit_ratio > 0.02, f"lit fraction on stage={lit_ratio:.3f}")
+                    if pose == "Sleeping":
+                        check("11-sleep-still-portrait" if portrait else "11-sleep-still",
+                              snapshot["stage_solo"] is None and snapshot["stage_arrival"] is None,
+                              f"{pose} pose with no active choreography")
+                    return visible
+
+                def check_sleep_envelopes(stance, awake, asleep):
+                    # A reclining pose trades height for width. Its longest
+                    # dimension should preserve the scale of its upright body.
+                    ratios = {member: max(asleep[member]) / height
+                              for member, (_, height) in awake.items()}
+                    oversized = [member for member, ratio in ratios.items() if ratio > 1.12]
+                    undersized = [member for member, ratio in ratios.items() if ratio < 0.88]
+                    sizes = ", ".join(f"{member} {width:.0f}x{height:.0f}->{asleep[member][0]:.0f}x{asleep[member][1]:.0f}"
+                                      for member, (width, height) in awake.items())
+                    check(f"11-sleep-body-envelope-{stance}", not oversized and not undersized,
+                          f"{sizes}; oversized={oversized}; shrunk={undersized}")
+
                 client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
                 reset_clock()
                 client.call("display.orientation_set", mode="landscape")
@@ -1834,17 +1886,27 @@ def run_workflows(
                 build_stage_motion_proof(out_dir / "character-tap.mp4", [(tap_path, tap_film["frame_count"])])
                 stage_motion["character-tap.mp4"] = str(out_dir / "character-tap.mp4")
                 check("11-character-tap-recording", tap_film["black_frames"] == 0, f"{tap_film['frame_count']} frames")
-                for mode, mood, pose in (("do_not_disturb", "dnd", "Muted"), ("sleep", "sleep", "Sleeping")):
-                    client.call("focus.set", mode=mode)
-                    stage = client.call("qa.wait_for", stage_mood=mood, stage_pose=pose, timeout_ms=5000)["snapshot"]
-                    capture_visible_stage(f"stage-17-cast-{mood}")
-                    check(f"11-{mood}-still", stage["stage_solo"] is None and stage["stage_arrival"] is None,
-                          f"{pose} pose with no active choreography")
+                client.call("focus.set", mode="do_not_disturb")
+                stage = client.call("qa.wait_for", stage_mood="dnd", stage_pose="Muted", timeout_ms=5000)["snapshot"]
+                capture_visible_stage("stage-17-cast-dnd")
+                check("11-dnd-still", stage["stage_solo"] is None and stage["stage_arrival"] is None,
+                      "Muted pose with no active choreography")
+
                 client.call("qa.stage_fixture", music=False)
+                sleep_cast = set(pinned) if stage_pins else expected_cast
+                for stance, awake_label, sleep_label in (
+                    ("landscape", "stage-17-cast-awake", "stage-17-cast-sleep"),
+                    ("portrait", "stage-18-cast-portrait", "stage-18-cast-portrait-sleep"),
+                ):
+                    client.call("focus.set", mode="off")
+                    client.call("display.orientation_set", mode=stance)
+                    portrait = stance == "portrait"
+                    awake = capture_stage_sizes(awake_label, sleep_cast, portrait, "Idle")
+                    client.call("focus.set", mode="sleep")
+                    asleep = capture_stage_sizes(sleep_label, sleep_cast, portrait, "Sleeping")
+                    check_sleep_envelopes(stance, awake, asleep)
                 client.call("focus.set", mode="off")
-                client.call("display.orientation_set", mode="portrait")
                 client.call("qa.wait_for", portrait=True, stage_pose="Idle", settled=True, timeout_ms=5000)
-                grab("stage-18-cast-portrait", annotate=False, expected_size=(800, 1280))
                 client.call("qa.act", action="swipe", dispatch=dispatch, points=[[400, 1262], [400, 880]],
                             duration_ms=260, settle_ms=320)
                 client.call("qa.wait_for", page="apps", timeout_ms=4000)
