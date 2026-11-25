@@ -199,7 +199,7 @@ def timer_cancel_target(elements):
 
 
 def portrait_timer_sequence(journey):
-    """Create a touch timer, rotate, then cancel and reopen the portrait list."""
+    """Create a touch timer, rotate, exercise Cancel and Undo, then reopen."""
     journey.rotate(False)
     journey.open_page("timers", "timers")
     require(journey.call("qa.snapshot")["timer_count"] == 0, "portrait timer fixture requires an empty timer list")
@@ -220,6 +220,13 @@ def portrait_timer_sequence(journey):
                 f"timer row extends past the portrait viewport; row bounds={rows}")
         require(button is not None, "timer row has no visible Cancel touch target")
         journey.tap("cancel timer in portrait", point=button["center"])
+        journey.wait(timer_count=0)
+        journey.capture("feature-timer-portrait-undo", annotate=False, expected_size=(800, 1280))
+        journey.tap("undo cancellation in portrait", label="Undo")
+        journey.wait(timer_count=1)
+        restored_cancel = timer_cancel_target(journey.elements())
+        require(restored_cancel is not None, "restored timer has no visible Cancel touch target")
+        journey.tap("recancel restored timer in portrait", point=restored_cancel["center"])
         journey.wait(timer_count=0)
         journey.open_page("clock", "home")
         journey.open_page("timers", "timers")
