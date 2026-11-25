@@ -20,13 +20,22 @@ pub(crate) struct Request {
 
 /// Dispatch a tap or drag through Slint's normal pointer event handling.
 pub fn touch(window: &slint::Window, points: &[[f32; 2]]) -> Result<(), String> {
+    let logical = window.size().to_logical(window.scale_factor());
+    let (max_w, max_h) = if logical.width > 0.0 && logical.height > 0.0 {
+        (logical.width, logical.height)
+    } else {
+        (1280.0, 800.0)
+    };
     if !(1..=64).contains(&points.len())
         || points.iter().flatten().any(|n| !n.is_finite())
         || points
             .iter()
-            .any(|[x, y]| *x < 0.0 || *x >= 1280.0 || *y < 0.0 || *y >= 800.0)
+            .any(|[x, y]| *x < 0.0 || *x >= max_w || *y < 0.0 || *y >= max_h)
     {
-        return Err("expected 1–64 points within the 1280×800 logical screen".into());
+        return Err(format!(
+            "expected 1–64 points within the {}×{} logical screen",
+            max_w as u32, max_h as u32
+        ));
     }
     let position = |p: &[f32; 2]| LogicalPosition::new(p[0], p[1]);
     let start = position(&points[0]);

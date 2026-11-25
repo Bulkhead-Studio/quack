@@ -1148,6 +1148,7 @@ impl QuackApplianceController {
             "Off"
         };
 
+        let orientation_snap = ctx.orientation_snapshot();
         screen.set_quack_settings(&QuackSettingsView {
             clock_face: ui_clock_face.to_string(),
             apps_layout: ui_launcher.to_string(),
@@ -1160,6 +1161,8 @@ impl QuackApplianceController {
             } else {
                 String::new()
             },
+            orientation_mode: settings.orientation_mode,
+            orientation_sensor_available: orientation_snap.sensor_available,
             ha_status: ha_status.to_string(),
             youtube_status: yt_status.clone(),
             calendar_status: cal_status.to_string(),
@@ -1604,6 +1607,29 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
+            screen.on_orientation_mode_changed(move |mode| {
+                c.invoke_touch("display.orientation_set", json!({ "mode": mode }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_rotation_lock_toggled(move || {
+                let current_mode = c.runtime.ctx.settings.get().orientation_mode;
+                let next = if current_mode == quack_agent::state::OrientationMode::Auto {
+                    let stance = c.runtime.ctx.orientation_snapshot().active_stance;
+                    if stance == "portrait" {
+                        "portrait"
+                    } else {
+                        "landscape"
+                    }
+                } else {
+                    "auto"
+                };
+                c.invoke_touch("display.orientation_set", json!({ "mode": next }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
             screen.on_sounds_again(move || {
                 c.invoke_touch("sounds.replay", json!({}));
             });
@@ -1881,6 +1907,7 @@ pub struct QuackUiDriver {
     last_night: bool,
     last_active_app: String,
     last_state: character::State,
+    last_portrait: bool,
     initialized: bool,
     #[cfg(feature = "qa")]
     qa_voice: Option<Arc<crate::quack_qa::ScriptedVoice>>,
@@ -1934,6 +1961,7 @@ impl QuackUiDriver {
             last_night: false,
             last_active_app: initial_app,
             last_state: character::State::Idle,
+            last_portrait: false,
             initialized: false,
             #[cfg(feature = "qa")]
             qa_voice: None,
@@ -1996,13 +2024,34 @@ impl QuackUiDriver {
 
     /// Paint the initial state while image and audio workers load assets.
     pub fn sync_now(&mut self, screen: &impl Screen) {
+        let size = screen.window().size();
+        self.last_portrait = size.width > 0 && size.height > 0 && size.width < size.height;
         self.project(screen);
         self.initialized = true;
         self.last_sync = Instant::now();
     }
 
+    /// Current persisted display orientation policy (`Auto`, `Landscape`, `Portrait`).
+    pub fn orientation_mode(&self) -> quack_agent::state::OrientationMode {
+        self.controller.runtime.ctx.settings.get().orientation_mode
+    }
+
+    /// Publish live hardware orientation telemetry for `display.orientation_get`.
+    pub fn set_orientation_snapshot(&self, snap: quack_agent::state::DisplayOrientationSnapshot) {
+        self.controller.runtime.ctx.set_orientation_snapshot(snap);
+        self.controller.mark_ui_dirty();
+    }
+
     /// Called every 20 ms from `renderer::run`'s Slint drain timer.
     pub fn poll(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
+        let size = screen.window().size();
+        let portrait = size.width > 0 && size.height > 0 && size.width < size.height;
+        if portrait != self.last_portrait {
+            self.last_portrait = portrait;
+            // Re-layout pre-decoded gathering sprites for the new viewport with zero disk I/O.
+            self.project_gathering(screen);
+            self.controller.mark_ui_dirty();
+        }
         let settings = self.controller.runtime.ctx.settings.get();
         let night = settings.focus_mode.is_sleep();
         let state = if night && !phase.in_conversation() {
@@ -2363,7 +2412,9 @@ impl QuackUiDriver {
         if settings.character_visible && !members.is_empty() && !loader.all_ready(&members) {
             return;
         }
-        let slots = presence::layout_members(&members, |member| {
+        let size = screen.window().size();
+        let portrait = size.width > 0 && size.height > 0 && size.width < size.height;
+        let slots = presence::layout_members_in(&members, portrait, |member| {
             loader.peek(member).map(|sprite| sprite.aspect())
         });
         let mut next = members

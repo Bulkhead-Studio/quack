@@ -19,3 +19,15 @@ never use the atlas. The patch:
 
 Licence: femtovg's own (`femtovg/LICENSE-MIT`, `femtovg/LICENSE-APACHE`); the patch is under the same terms.
 Proposing it upstream is planned.
+
+## i-slint-backend-linuxkms 1.18.1 (GPL-3.0-only OR Slint commercial), patched
+
+`i-slint-backend-linuxkms/` is the crates.io release of `i-slint-backend-linuxkms` 1.18.1 with
+`i-slint-backend-linuxkms-1.18.1-dynamic-rotation.patch` applied via `[patch.crates-io]`.
+
+Why: upstream `FullscreenWindowAdapter` reads `SLINT_KMS_ROTATION` once at startup into an
+immutable field, even though `FemtoVGRenderer` already applies rotation and translation per frame on
+the fixed native DRM/GBM/EGL framebuffer. The ~40-line patch adds `set_runtime_rotation(degrees)`
+and makes `FullscreenWindowAdapter.rotation` a `Cell<RenderingRotation>`, updating the transform and
+dispatching `WindowEvent::Resized` in-place on the next frame with zero DRM modeset, zero EGL
+recreation, and zero audio/voice interruption.

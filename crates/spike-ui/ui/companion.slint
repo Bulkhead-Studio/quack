@@ -606,14 +606,47 @@ component PhotoFrame inherits Rectangle {
 }
 
 export component CompanionWindow inherits Window {
-    width: 1280px;
-    height: 800px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
     title: root.character-name;
     default-font-family: "Inter";
     background: root.stage-active ? root.character-background : #000000;
     animate background {
         duration: (root.is-night || root.still) ? 0ms : 320ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    // Automatic Portrait Mode state & 60 fps rotation settle animation (ADR 0017).
+    out property <bool> portrait: root.width < root.height;
+    in-out property <string> orientation-mode: "auto";
+    in property <bool> orientation-sensor-available: true;
+    callback orientation-mode-changed(string);
+    callback rotation-lock-toggled();
+
+    property <bool> orient-snapping: false;
+    property <float> orient-settle: 1.0;
+    animate orient-settle {
+        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 220ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    orient-settle-timer := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.orient-snapping = false;
+            root.orient-settle = 1.0;
+        }
+    }
+    changed portrait => {
+        if (!root.control-dragging) {
+            root.control-drag-y = -root.height;
+        }
+        if (!root.is-night && !root.still) {
+            root.orient-snapping = true;
+            root.orient-settle = 0.0;
+            orient-settle-timer.running = true;
+        }
     }
 
     // "home", "listening", "thinking", "speaking", "error" or "ringing".
@@ -1391,35 +1424,39 @@ export component CompanionWindow inherits Window {
         && root.state == "home" && !root.conversation && root.family-sprites.length > 0;
     property <bool> stage-active: root.character-visible && root.stage-allowed;
 
-    // Unified right desk column axis: full 1280px centered at x=640 when character is OFF,
-    // cleanly shifted onto x=440..1240 (width 800px, axis x=840) when stage-left Alfred is ON.
-    property <length> desk-x: root.gathering-active ? 640px : root.stage-active ? 440px : 0px;
-    property <length> desk-width: root.gathering-active ? 600px : root.stage-active ? 800px : 1280px;
-    property <length> desk-cx: root.gathering-active ? 940px : root.stage-active ? 840px : 640px;
+    // Unified desk geometry: landscape uses horizontal stage-left + desk-right split; portrait
+    // flips to a vertical top-clock / mid-stage / bottom-dock stack on the full 800 px width.
+    property <length> dock-y: root.portrait ? (root.height - 174px) : Grid.band-y;
+    property <length> desk-x: root.portrait ? 0px
+        : (root.gathering-active ? 640px : root.stage-active ? 440px : 0px);
+    property <length> desk-width: root.portrait ? root.width
+        : (root.gathering-active ? 600px : root.stage-active ? 800px : root.width);
+    property <length> desk-cx: root.portrait ? (root.width / 2)
+        : (root.gathering-active ? 940px : root.stage-active ? 840px : root.width / 2);
     animate desk-x {
-        duration: (root.is-night || root.still) ? 0ms : 320ms;
+        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     animate desk-width {
-        duration: (root.is-night || root.still) ? 0ms : 320ms;
+        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     animate desk-cx {
-        duration: (root.is-night || root.still) ? 0ms : 320ms;
+        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     property <length> desk-slot-left: root.desk-cx - Grid.slot-dx - Grid.slot-width / 2;
     property <length> desk-slot-mid: root.desk-cx - Grid.slot-width / 2;
     property <length> desk-slot-right: root.desk-cx + Grid.slot-dx - Grid.slot-width / 2;
 
-    // The stage's geometry (Rust reads it to place the mouth). Centered inside 440px stage with
-    // generous left margin so Alfred's coat and extended speaking arm never touch the left bezel.
-    out property <length> character-cx: 228px;
+    // The stage's geometry (Rust reads it to place the mouth). Centered inside 440px stage in
+    // landscape, or full-width centered vertically between the top date and bottom dock in portrait.
+    out property <length> character-cx: root.portrait ? (root.width / 2) : 228px;
     // Where the pop-ups over everything are centred: on the desk column while the character is on
     // the stage (they never cover it), on the screen over a full view (Home Assistant, mirroring).
     property <length> dialog-cx: CasaBridge.visible || root.mirror-t > 0.001 ? root.width / 2 : root.desk-cx;
-    out property <length> character-top: 38px;
-    out property <length> character-height: 724px;
+    out property <length> character-top: root.portrait ? 356px : 38px;
+    out property <length> character-height: root.portrait ? 708px : 724px;
     // Declarative role scale for single-character stage (e.g. child/pet proportional to adults,
     // bottom-anchored to the exact same floor line).
     in property <float> character-scale: 1.0;
@@ -1442,6 +1479,10 @@ export component CompanionWindow inherits Window {
             if (event.text == "4") { root.state = "speaking"; return accept; }
             if (event.text == "5") { root.state = "error"; return accept; }
             if (event.text == "n" || event.text == "N") { root.notifications-toggled(); return accept; }
+            if (event.text == "r" || event.text == "R") {
+                root.orientation-mode-changed(root.portrait ? "landscape" : "portrait");
+                return accept;
+            }
             if (event.text == "+" || event.text == "=") { root.volume-key(1); return accept; }
             if (event.text == "-") { root.volume-key(-1); return accept; }
             reject
@@ -1468,11 +1509,15 @@ export component CompanionWindow inherits Window {
         width: root.width;
         height: root.height;
         visible: root.covered < 0.999;
-        transform-scale: 1 - 0.06 * root.covered;
+        opacity: 0.35 + 0.65 * root.orient-settle;
+        transform-scale: (1 - 0.06 * root.covered) * (0.965 + 0.035 * root.orient-settle);
 
-    // ---- The stage: optional full-height Alfred (724px tall) sliding smoothly in from stage-left
-    // on exact #03050d (zero seam). Hidden when character-visible == false or on Apps/Chat.
+    // ---- The stage: optional full-height character (landscape left / portrait center-lower) ----
     if root.gathering-active: QuackFamilyStage {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
         members: root.family-sprites;
         still: root.is-night || root.still;
         night: root.night-home;
@@ -1480,20 +1525,20 @@ export component CompanionWindow inherits Window {
     // Shade the already-composited sprites as one stage, behind the clock and props.
     if root.gathering-active && root.night-home: Rectangle {
         x: 0;
-        y: 0;
-        width: 714px;
-        height: root.height;
+        y: root.portrait ? 352px : 0px;
+        width: root.portrait ? root.width : 714px;
+        height: root.portrait ? root.height - 352px : root.height;
         background: root.character-background.with-alpha(0.58);
     }
     stage-wrap := Rectangle {
-        x: root.stage-active ? 0px : -500px;
+        x: root.portrait ? 0px : (root.stage-active ? 0px : -500px);
         y: 0;
-        width: 492px;
+        width: root.portrait ? root.width : 492px;
         height: root.height;
         opacity: root.stage-active && !root.gathering-active ? 1.0 : 0.0;
         visible: self.opacity > 0.01;
         animate x {
-            duration: (root.is-night || root.still) ? 0ms : 340ms;
+            duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 340ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
         animate opacity {
@@ -1532,8 +1577,10 @@ export component CompanionWindow inherits Window {
             visible: root.frame.width > 0;
         }
         if root.stage-active: TouchArea {
-            width: 440px;
-            height: root.height;
+            x: 0;
+            y: root.portrait ? 356px : 0px;
+            width: root.portrait ? root.width : 440px;
+            height: root.portrait ? 708px : root.height;
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down) {
                     root.character-touched();
@@ -1560,9 +1607,11 @@ export component CompanionWindow inherits Window {
             && (!root.quack-character-managed || root.quack-focus-mode == "do_not_disturb");
         width: 130px;
         height: root.dnd-prop.width > 0 ? self.width * root.dnd-prop.height / root.dnd-prop.width : 0px;
-        x: root.gathering-active
-            ? min(root.desk-x - self.width - 12px, 624px - self.width)
-            : min(root.character-cx + 140px - self.width / 2, 440px - self.width - 8px);
+        x: root.portrait
+            ? (root.width - self.width - 24px)
+            : root.gathering-active
+                ? min(root.desk-x - self.width - 12px, 624px - self.width)
+                : min(root.character-cx + 140px - self.width / 2, 440px - self.width - 8px);
         y: root.character-top + root.character-height - (root.night-home ? 38px : 18px) - self.height;
         source: root.dnd-prop;
         image-fit: fill;
@@ -1581,13 +1630,15 @@ export component CompanionWindow inherits Window {
         property <bool> is-wide: root.music-prop.width > root.music-prop.height;
         height: self.is-tall ? 356px : self.is-wide ? 112px : 170px;
         width: root.music-prop.height > 0 ? self.height * root.music-prop.width / root.music-prop.height : 0px;
-        x: root.gathering-active
-            ? (self.is-tall ? min(root.desk-x - self.width - 8px, 632px - self.width) : 16px)
-            : self.is-tall
-                ? min(root.character-cx + 104px, 488px - self.width)
-                : self.is-wide
-                    ? max(16px, root.character-cx - 78px - self.width)
-                    : max(12px, root.character-cx - 74px - self.width);
+        x: root.portrait
+            ? (self.is-tall ? (root.width - self.width - 24px) : 24px)
+            : root.gathering-active
+                ? (self.is-tall ? min(root.desk-x - self.width - 8px, 632px - self.width) : 16px)
+                : self.is-tall
+                    ? min(root.character-cx + 104px, 488px - self.width)
+                    : self.is-wide
+                        ? max(16px, root.character-cx - 78px - self.width)
+                        : max(12px, root.character-cx - 74px - self.width);
         y: root.character-top + root.character-height - (self.is-tall || self.is-wide ? 14px : 18px) - self.height;
         source: root.music-prop;
         image-fit: fill;
@@ -1662,21 +1713,45 @@ export component CompanionWindow inherits Window {
 
     // ---- Night: the clock alone, dim, still, zero bright chrome, zero animations.
     if root.night-home: Rectangle {
-        Text {
+        if !root.portrait || root.stage-active: Text {
             x: root.desk-x;
-            y: root.night-line != "" ? 248px : 292px;
+            y: root.portrait ? 112px : (root.night-line != "" ? 248px : 292px);
             width: root.desk-width;
             text: root.clock;
             font-family: "Inter Tnum";
-            font-size: root.stage-active ? 144px : 168px;
+            font-size: root.portrait ? 136px : (root.stage-active ? 144px : 168px);
             font-weight: 300;
             letter-spacing: -3px;
             color: Theme.night;
             horizontal-alignment: center;
         }
+        if root.portrait && !root.stage-active: Text {
+            x: 0px;
+            y: root.night-line != "" ? 384px : 428px;
+            width: root.width;
+            text: root.display-hours;
+            font-family: "Inter Tnum";
+            font-size: 204px;
+            font-weight: 300;
+            letter-spacing: -4px;
+            color: Theme.night;
+            horizontal-alignment: center;
+        }
+        if root.portrait && !root.stage-active: Text {
+            x: 0px;
+            y: root.night-line != "" ? 588px : 632px;
+            width: root.width;
+            text: root.clock-minutes;
+            font-family: "Inter Tnum";
+            font-size: 204px;
+            font-weight: 300;
+            letter-spacing: -4px;
+            color: Theme.night;
+            horizontal-alignment: center;
+        }
         if root.night-line != "": HorizontalLayout {
             x: root.desk-cx - self.width / 2;
-            y: 456px;
+            y: root.portrait ? (root.stage-active ? 286px : 848px) : 456px;
             width: self.preferred-width;
             height: 44px;
             spacing: 12px;
@@ -1748,7 +1823,7 @@ export component CompanionWindow inherits Window {
             x: root.desk-x;
             y: 56px;
             width: root.desk-width;
-            height: Grid.band-y - 56px;
+            height: root.dock-y - 56px;
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     home-view.lp-armed = true;
@@ -1806,26 +1881,54 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // Flip Clock (default face): two spacious obsidian split-flap tiles.
+        // Flip Clock (default face): two spacious obsidian split-flap tiles (stacked in portrait).
         if root.clock-face != "minimal" && root.clock-face != "analog" && root.clock-face != "night": QuackFlipClock {
             x: root.desk-cx - self.width / 2;
-            y: home-view.has-cards ? (root.stage-active ? 112px : 96px) : (root.stage-active ? 172px : 152px);
+            y: root.portrait
+                ? (root.stage-active ? 84px : (home-view.has-cards ? 118px : 274px))
+                : (home-view.has-cards ? (root.stage-active ? 112px : 96px) : (root.stage-active ? 172px : 152px));
             hours: root.display-hours;
             minutes: root.clock-minutes;
             compact-stage: root.stage-active;
+            stacked: root.portrait && !root.stage-active;
             still: root.is-night || root.still;
         }
 
-        // Mint Minimal Light face: iconic 168px (144px with character) Inter Tnum Light.
-        if root.clock-face == "minimal" || root.clock-face == "night": Text {
+        // Mint Minimal Light face: iconic 168px (144px with character) Inter Tnum Light;
+        // stacked 204px HH / MM in portrait without stage.
+        if (root.clock-face == "minimal" || root.clock-face == "night") && (!root.portrait || root.stage-active): Text {
             x: root.desk-x;
-            y: home-view.has-cards ? (root.stage-active ? 124px : 112px) : (root.stage-active ? 184px : 168px);
+            y: root.portrait ? 104px : (home-view.has-cards ? (root.stage-active ? 124px : 112px) : (root.stage-active ? 184px : 168px));
             width: root.desk-width;
             text: root.display-clock;
             font-family: "Inter Tnum";
-            font-size: root.stage-active ? 144px : 168px;
+            font-size: root.portrait ? 136px : (root.stage-active ? 144px : 168px);
             font-weight: 300;
             letter-spacing: -3px;
+            color: root.clock-face == "night" ? Theme.night : Theme.text;
+            horizontal-alignment: center;
+        }
+        if (root.clock-face == "minimal" || root.clock-face == "night") && root.portrait && !root.stage-active: Text {
+            x: 0px;
+            y: home-view.has-cards ? 144px : 284px;
+            width: root.width;
+            text: root.display-hours;
+            font-family: "Inter Tnum";
+            font-size: 204px;
+            font-weight: 300;
+            letter-spacing: -4px;
+            color: root.clock-face == "night" ? Theme.night : Theme.text;
+            horizontal-alignment: center;
+        }
+        if (root.clock-face == "minimal" || root.clock-face == "night") && root.portrait && !root.stage-active: Text {
+            x: 0px;
+            y: home-view.has-cards ? 348px : 488px;
+            width: root.width;
+            text: root.clock-minutes;
+            font-family: "Inter Tnum";
+            font-size: 204px;
+            font-weight: 300;
+            letter-spacing: -4px;
             color: root.clock-face == "night" ? Theme.night : Theme.text;
             horizontal-alignment: center;
         }
@@ -1833,7 +1936,9 @@ export component CompanionWindow inherits Window {
         // Obsidian & Gold Analog Clock face.
         if root.clock-face == "analog": QuackAnalogClock {
             x: root.desk-cx - self.width / 2;
-            y: home-view.has-cards ? (root.stage-active ? 92px : 76px) : (root.stage-active ? 148px : 128px);
+            y: root.portrait
+                ? (root.stage-active ? 64px : (home-view.has-cards ? 164px : 344px))
+                : (home-view.has-cards ? (root.stage-active ? 92px : 76px) : (root.stage-active ? 148px : 128px));
             hours: root.clock-hours;
             minutes: root.clock-minutes;
             compact-stage: root.stage-active;
@@ -1843,13 +1948,22 @@ export component CompanionWindow inherits Window {
         // Quiet date + optional weather line aligned to the unified desk axis.
         if root.clock-show-date || root.weather-shown: HorizontalLayout {
             x: root.desk-cx - self.width / 2;
-            y: home-view.has-cards
-                ? (root.clock-face == "minimal" ? (root.stage-active ? 312px : 324px)
-                    : root.clock-face == "analog" ? (root.stage-active ? 334px : 352px)
-                    : (root.stage-active ? 330px : 346px))
-                : (root.clock-face == "minimal" ? (root.stage-active ? 372px : 384px)
-                    : root.clock-face == "analog" ? (root.stage-active ? 394px : 412px)
-                    : (root.stage-active ? 392px : 408px));
+            y: root.portrait
+                ? (root.stage-active
+                    ? (root.clock-face == "minimal" || root.clock-face == "night" ? 284px
+                        : root.clock-face == "analog" ? 316px : 298px)
+                    : home-view.has-cards
+                        ? (root.clock-face == "minimal" || root.clock-face == "night" ? 592px
+                            : root.clock-face == "analog" ? 452px : 636px)
+                        : (root.clock-face == "minimal" || root.clock-face == "night" ? 736px
+                            : root.clock-face == "analog" ? 632px : 792px))
+                : (home-view.has-cards
+                    ? (root.clock-face == "minimal" ? (root.stage-active ? 312px : 324px)
+                        : root.clock-face == "analog" ? (root.stage-active ? 334px : 352px)
+                        : (root.stage-active ? 330px : 346px))
+                    : (root.clock-face == "minimal" ? (root.stage-active ? 372px : 384px)
+                        : root.clock-face == "analog" ? (root.stage-active ? 394px : 412px)
+                        : (root.stage-active ? 392px : 408px)));
             width: min(self.preferred-width, root.desk-width - 64px);
             height: 40px;
             spacing: 12px;
@@ -1907,7 +2021,9 @@ export component CompanionWindow inherits Window {
         // A tap on the weather opens its page.
         if root.weather-shown: TouchArea {
             x: root.desk-x + 40px;
-            y: home-view.has-cards ? 320px : 372px;
+            y: root.portrait
+                ? (root.stage-active ? 286px : (home-view.has-cards ? 620px : 704px))
+                : (home-view.has-cards ? 320px : 372px);
             width: root.desk-width - 80px;
             height: 72px;
             clicked => {
@@ -1919,9 +2035,11 @@ export component CompanionWindow inherits Window {
         // Sleek quiet hairline context card(s) + active background job cards + optional Calendar glance.
         if home-view.has-cards: VerticalLayout {
             x: root.desk-cx - home-view.card-w / 2;
-            y: root.clock-face == "minimal" ? 396px : 412px;
+            y: root.portrait
+                ? (root.stage-active ? 356px : 704px)
+                : (root.clock-face == "minimal" ? 396px : 412px);
             width: home-view.card-w;
-            height: 196px;
+            height: root.portrait ? (root.stage-active ? 104px : 356px) : 196px;
             spacing: Grid.card-gap;
             alignment: start;
             if root.calendar-glance-shown: QuackCalendarGlanceCard {
@@ -2055,7 +2173,7 @@ export component CompanionWindow inherits Window {
         // Bottom 3-slot action band aligned on the unified desk axis with ~42px bottom margin.
         BareButton {
             x: root.desk-slot-left;
-            y: Grid.band-y;
+            y: root.dock-y;
             icon: QuackIcons.sounds-note;
             label: "Sounds";
             clicked => {
@@ -2064,7 +2182,7 @@ export component CompanionWindow inherits Window {
         }
         PrimaryButton {
             x: root.desk-slot-mid;
-            y: Grid.band-y;
+            y: root.dock-y;
             icon: Icons.microphone-44;
             label: root.t.talk;
             clicked => {
@@ -2073,7 +2191,7 @@ export component CompanionWindow inherits Window {
         }
         BareButton {
             x: root.desk-slot-right;
-            y: Grid.band-y;
+            y: root.dock-y;
             icon: QuackIcons.view-switch;
             label: "Apps";
             clicked => {
@@ -2083,7 +2201,7 @@ export component CompanionWindow inherits Window {
 
         // Consistent quiet top-right circular toggle: slides Alfred smoothly stage-left.
         if !root.control-open: QuackCornerButton {
-            x: 1194px;
+            x: root.width - 86px;
             y: 18px;
             icon: QuackIcons.person;
             active: root.character-visible;
@@ -2449,6 +2567,9 @@ export component CompanionWindow inherits Window {
             camera-allow: root.camera-allow;
             camera-status: root.camera-privacy-status;
             camera-allow-changed(allow) => { root.camera-allow-changed(allow); }
+            orientation-mode: root.orientation-mode;
+            orientation-sensor-available: root.orientation-sensor-available;
+            orientation-mode-changed(mode) => { root.orientation-mode-changed(mode); }
             revision: root.quack-settings-revision;
             can-undo: root.quack-settings-can-undo;
             still: root.is-night || root.still;
@@ -2508,18 +2629,19 @@ export component CompanionWindow inherits Window {
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
-        property <length> wave-w: root.stage-active ? 540px : 600px;
-        property <length> wave-cy: (root.state == "speaking" || root.answer-early)
+        property <length> wave-w: root.portrait ? min(560px, root.width - 120px) : (root.stage-active ? 540px : 600px);
+        property <length> portrait-y-shift: root.portrait ? (root.stage-active ? -48px : 224px) : 0px;
+        property <length> wave-cy: ((root.state == "speaking" || root.answer-early)
             ? (root.voice-tool-text != "" ? 196px : 224px)
-            : 232px;
+            : 232px) + self.portrait-y-shift;
         property <length> text-w: min(760px, root.desk-width - 80px);
 
         animate wave-w {
-            duration: (root.is-night || root.still) ? 0ms : 300ms;
+            duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 300ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
         animate wave-cy {
-            duration: (root.is-night || root.still) ? 0ms : 260ms;
+            duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 260ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
@@ -2543,7 +2665,7 @@ export component CompanionWindow inherits Window {
 
         if (root.state == "listening" || root.state == "thinking" || root.state == "error") && !root.answer-early: Text {
             x: root.desk-cx - voice-view.text-w / 2;
-            y: root.state == "thinking" && root.heard != "" ? 344px : 368px;
+            y: (root.state == "thinking" && root.heard != "" ? 344px : 368px) + voice-view.portrait-y-shift;
             width: voice-view.text-w;
             text: root.state == "listening" ? root.phrase-listening
                 : root.state == "thinking" ? root.phrase-thinking
@@ -2554,7 +2676,7 @@ export component CompanionWindow inherits Window {
         }
         if root.state == "thinking" && root.heard != "" && !root.answer-early: Text {
             x: root.desk-cx - voice-view.text-w / 2;
-            y: 420px;
+            y: 420px + voice-view.portrait-y-shift;
             width: voice-view.text-w;
             height: 76px;
             text: "«" + root.heard + "»";
@@ -2566,7 +2688,7 @@ export component CompanionWindow inherits Window {
         }
         if root.state == "error": Text {
             x: root.desk-cx - voice-view.text-w / 2;
-            y: 438px;
+            y: 438px + voice-view.portrait-y-shift;
             width: voice-view.text-w;
             text: root.t.error-hint;
             font-size: 24px;
@@ -2576,7 +2698,7 @@ export component CompanionWindow inherits Window {
         }
         if (root.state == "speaking" || root.answer-early) && root.heard != "": Text {
             x: root.desk-cx - voice-view.text-w / 2;
-            y: root.voice-tool-text != "" ? 308px : 340px;
+            y: (root.voice-tool-text != "" ? 308px : 340px) + voice-view.portrait-y-shift;
             width: voice-view.text-w;
             text: "«" + root.heard + "»";
             font-size: 22px;
@@ -2586,7 +2708,7 @@ export component CompanionWindow inherits Window {
         }
         if root.state == "speaking" || root.answer-early: Text {
             x: root.desk-cx - voice-view.text-w / 2;
-            y: root.voice-tool-text != "" ? 350px : 384px;
+            y: (root.voice-tool-text != "" ? 350px : 384px) + voice-view.portrait-y-shift;
             width: voice-view.text-w;
             height: root.voice-tool-text != "" ? 136px : 210px;
             text: root.answer;
@@ -2601,7 +2723,7 @@ export component CompanionWindow inherits Window {
         // or warm gold dot + 'Creating "Duck in a cave"').
         if root.voice-tool-text != "": QuackVoiceToolPill {
             x: root.desk-cx - self.width / 2;
-            y: 484px;
+            y: 484px + voice-view.portrait-y-shift;
             text: root.voice-tool-text;
             ok: root.voice-tool-ok;
             undo-shown: root.voice-tool-undo-shown;
@@ -2613,7 +2735,7 @@ export component CompanionWindow inherits Window {
 
         if root.state != "error": PrimaryButton {
             x: root.desk-slot-mid;
-            y: Grid.band-y;
+            y: root.dock-y;
             stop: true;
             still: root.is-night || root.still;
             label: root.t.stop;
@@ -2625,7 +2747,7 @@ export component CompanionWindow inherits Window {
         }
         if root.false-wake-shown && (root.state == "listening" || root.state == "thinking"): BareButton {
             x: root.desk-slot-right;
-            y: Grid.band-y;
+            y: root.dock-y;
             icon: Icons.ear-hearing-off-48;
             label: root.t.false-wake;
             clicked => {
@@ -2634,7 +2756,7 @@ export component CompanionWindow inherits Window {
         }
         if root.state == "error": PrimaryButton {
             x: root.desk-slot-mid;
-            y: Grid.band-y;
+            y: root.dock-y;
             icon: Icons.microphone-44;
             label: root.t.talk;
             clicked => {
@@ -2644,7 +2766,7 @@ export component CompanionWindow inherits Window {
 
         // Consistent quiet top-right circular toggle for Alfred / stage.
         QuackCornerButton {
-            x: 1194px;
+            x: root.width - 86px;
             y: 18px;
             icon: QuackIcons.person;
             active: root.character-visible;
@@ -5739,7 +5861,7 @@ export component CompanionWindow inherits Window {
     if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.night && !root.clock-editor-open && root.page != "mirror": TouchArea {
         x: root.norm-page == "home" ? 0px : 92px;
         y: 0px;
-        width: root.norm-page == "home" ? 1188px : 1096px;
+        width: root.norm-page == "home" ? (root.width - 92px) : (root.width - 184px);
         height: 68px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
@@ -5801,9 +5923,14 @@ export component CompanionWindow inherits Window {
         }
     }
     control := Rectangle {
-        x: root.stage-active ? Grid.col-x - 24px : (root.width - (Grid.col-width + 48px)) / 2;
+        property <length> content-w: root.portrait ? (root.width - 48px) : Grid.col-width;
+        property <int> total-tiles: root.control-tiles.length + (root.quack-character-managed ? 2 : 0);
+        property <int> last-row: floor(max(0, self.total-tiles - 1) / 3);
+        property <int> last-row-count: max(1, self.total-tiles - self.last-row * 3);
+        property <length> tile-w: (self.content-w - 2 * 24px) / 3;
+        x: (root.width - self.width) / 2;
         y: root.control-dragging ? root.control-drag-y : (root.control-open ? 0px : -root.height);
-        width: Grid.col-width + 48px;
+        width: self.content-w + 48px;
         height: root.height;
         background: Theme.bg;
         border-bottom-left-radius: 28px;
@@ -5811,7 +5938,7 @@ export component CompanionWindow inherits Window {
         clip: true;
         visible: self.y > -root.height + 1px;
         animate y {
-            duration: (root.control-dragging || root.is-night || root.still) ? 0ms : 300ms;
+            duration: (root.control-dragging || root.is-night || root.still || root.orient-snapping) ? 0ms : 300ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
         // Live finger-tracking swipe-up to close the Control Tray.
@@ -5843,14 +5970,16 @@ export component CompanionWindow inherits Window {
                 }
             }
         }
-        // Three rows of compact tiles.
+        // Three rows of compact tiles (complete centered 3x3 grid including Presence & Rotation).
         for t[i] in root.control-tiles: ControlTile {
+            property <int> tile-row: floor(i / 3);
+            property <int> cols-here: self.tile-row < control.last-row ? 3 : control.last-row-count;
+            property <length> row-x: (control.width - (self.cols-here * control.tile-w + (self.cols-here - 1) * 24px)) / 2;
             compact: true;
             clip: true;
-            // Three to a row across the column.
-            width: (Grid.col-width - 2 * 24px) / 3;
-            x: 24px + mod(i, 3) * (self.width + 24px);
-            y: 24px + floor(i / 3) * (self.height + 12px);
+            width: control.tile-w;
+            x: self.row-x + mod(i, 3) * (self.width + 24px);
+            y: 24px + self.tile-row * (self.height + 12px);
             icon: t.key == "wifi" ? (Status.wifi-level >= 0 ? Status.wifi-icon(t.on ? Status.wifi-level : 0, true)
                     : t.on ? Icons.wifi-32 : Icons.wifi-off-32)
                 : t.key == "bluetooth" ? (t.on ? Icons.bluetooth-32 : Icons.bluetooth-off-32)
@@ -5875,11 +6004,15 @@ export component CompanionWindow inherits Window {
             }
         }
         if root.quack-character-managed: ControlTile {
+            property <int> idx: root.control-tiles.length;
+            property <int> tile-row: floor(self.idx / 3);
+            property <int> cols-here: self.tile-row < control.last-row ? 3 : control.last-row-count;
+            property <length> row-x: (control.width - (self.cols-here * control.tile-w + (self.cols-here - 1) * 24px)) / 2;
             compact: true;
             clip: true;
-            width: (Grid.col-width - 2 * 24px) / 3;
-            x: 24px + mod(root.control-tiles.length, 3) * (self.width + 24px);
-            y: 24px + floor(root.control-tiles.length / 3) * (self.height + 12px);
+            width: control.tile-w;
+            x: self.row-x + mod(self.idx, 3) * (self.width + 24px);
+            y: 24px + self.tile-row * (self.height + 12px);
             icon: QuackIcons.person;
             label: "Presence";
             status: root.presence-auto-sync ? "On" : "Off";
@@ -5888,10 +6021,28 @@ export component CompanionWindow inherits Window {
             tappable: true;
             clicked => { root.presence-auto-sync-changed(!root.presence-auto-sync); }
         }
+        if root.quack-character-managed: ControlTile {
+            property <int> idx: root.control-tiles.length + 1;
+            property <int> tile-row: floor(self.idx / 3);
+            property <int> cols-here: self.tile-row < control.last-row ? 3 : control.last-row-count;
+            property <length> row-x: (control.width - (self.cols-here * control.tile-w + (self.cols-here - 1) * 24px)) / 2;
+            compact: true;
+            clip: true;
+            width: control.tile-w;
+            x: self.row-x + mod(self.idx, 3) * (self.width + 24px);
+            y: 24px + self.tile-row * (self.height + 12px);
+            icon: QuackIcons.replay;
+            label: "Rotation";
+            status: root.orientation-mode == "auto" ? "Auto" : (root.portrait ? "Portrait" : "Landscape");
+            on: root.orientation-mode == "auto";
+            enabled: true;
+            tappable: true;
+            clicked => { root.rotation-lock-toggled(); }
+        }
         LevelBar {
             x: 24px;
             y: 364px;
-            width: Grid.col-width;
+            width: control.content-w;
             icon: root.volume == 0 ? Icons.volume-off-28
                 : root.volume >= 67 ? Icons.volume-high-28
                 : root.volume >= 34 ? Icons.volume-medium-28 : Icons.volume-low-28;
@@ -5908,7 +6059,7 @@ export component CompanionWindow inherits Window {
         LevelBar {
             x: 24px;
             y: 448px;
-            width: Grid.col-width - 136px - 16px;
+            width: control.content-w - 136px - 16px;
             icon: Icons.brightness-6-28;
             level: root.brightness;
             value: root.brightness-auto ? "" : root.brightness + "%";
@@ -5922,7 +6073,7 @@ export component CompanionWindow inherits Window {
             }
         }
         Chip {
-            x: 24px + Grid.col-width - 136px;
+            x: 24px + control.content-w - 136px;
             y: 452px;
             width: 136px;
             label: root.brightness-label;
@@ -5934,7 +6085,7 @@ export component CompanionWindow inherits Window {
         if root.music-playing: Rectangle {
             x: 24px;
             y: 532px;
-            width: Grid.col-width;
+            width: control.content-w;
             height: 104px;
             border-radius: Grid.tile-radius;
             background: Theme.surface;
@@ -5997,7 +6148,7 @@ export component CompanionWindow inherits Window {
         if !root.music-playing && root.cards.length > 0: Rectangle {
             x: 24px;
             y: 532px;
-            width: Grid.col-width;
+            width: control.content-w;
             height: 76px;
             border-radius: Grid.tile-radius;
             background: Theme.surface;
@@ -6033,8 +6184,8 @@ export component CompanionWindow inherits Window {
             }
         }
         BareButton {
-            x: Grid.col-cx - (Grid.col-x - 24px) - self.width / 2;
-            y: Grid.band-y;
+            x: (control.width - self.width) / 2;
+            y: root.dock-y;
             icon: Icons.chevron-up-48;
             label: root.t.close;
             clicked => {
@@ -6079,6 +6230,10 @@ export component CompanionWindow inherits Window {
     }
 
     if root.sounds-title != "" && root.sounds-fullbleed: QuackSoundsOverlay {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
         image: root.sounds-image;
         title: root.sounds-title;
         subtitle: root.sounds-subtitle;
@@ -6350,7 +6505,7 @@ export component CompanionWindow inherits Window {
         }
     }
     if root.volume-shown: VolumeHud {
-        x: Grid.col-x + Grid.col-width - self.width;
+        x: root.portrait ? (root.width - 24px - self.width) : (Grid.col-x + Grid.col-width - self.width);
         y: 16px;
         level: root.volume;
     }

@@ -449,7 +449,7 @@ fn render_gathering(w: &impl Screen) {
         std::thread::sleep(Duration::from_millis(10));
     }
     let slots = layout_members(&members, |member| loader.peek(member).map(|sprite| sprite.aspect()));
-    assert_eq!(slots.iter().map(|slot| slot.height).collect::<Vec<_>>(), [552, 536, 285, 310]);
+    assert_eq!(slots.iter().map(|slot| slot.height).collect::<Vec<_>>(), [552, 536, 220, 310]);
     assert!(slots.iter().all(|slot| slot.right() < 714));
     for (member, slot) in members.iter().zip(&slots) {
         let sprite = loader.peek(member).expect("decoded idle sprite");
@@ -1512,6 +1512,8 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         brightness: 80,
         focus_mode: quack_agent::FocusMode::Sleep,
         focus_subtitle: "Synced with Home".into(),
+        orientation_mode: quack_agent::OrientationMode::Auto,
+        orientation_sensor_available: true,
         ha_status: "Connected".into(),
         youtube_status: "TV code".into(),
         calendar_status: "Linked".into(),

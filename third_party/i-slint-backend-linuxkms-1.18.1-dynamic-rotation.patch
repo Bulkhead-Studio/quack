@@ -1,0 +1,104 @@
+diff -ru '--exclude=.cargo-ok' '--exclude=.cargo_vcs_info.json' '--exclude=Cargo.lock' /home/user/.cache/quack-cargo/src/index.crates.io-1949cf8c6b5b557f/i-slint-backend-linuxkms-1.18.1/calloop_backend.rs third_party/i-slint-backend-linuxkms/calloop_backend.rs
+--- /home/user/.cache/quack-cargo/src/index.crates.io-1949cf8c6b5b557f/i-slint-backend-linuxkms-1.18.1/calloop_backend.rs	2006-07-24 04:21:28.000000000 +0300
++++ third_party/i-slint-backend-linuxkms/calloop_backend.rs	2026-11-25 18:39:24.753919107 +0200
+@@ -295,6 +295,9 @@
+             }
+ 
+             if let Some(adapter) = self.window.borrow().as_ref() {
++                if let Some(rotation) = crate::take_pending_rotation() {
++                    adapter.set_rotation(rotation);
++                }
+                 adapter.clone().render_if_needed(mouse_position_property.as_ref())?;
+             };
+ 
+diff -ru '--exclude=.cargo-ok' '--exclude=.cargo_vcs_info.json' '--exclude=Cargo.lock' /home/user/.cache/quack-cargo/src/index.crates.io-1949cf8c6b5b557f/i-slint-backend-linuxkms-1.18.1/fullscreenwindowadapter.rs third_party/i-slint-backend-linuxkms/fullscreenwindowadapter.rs
+--- /home/user/.cache/quack-cargo/src/index.crates.io-1949cf8c6b5b557f/i-slint-backend-linuxkms-1.18.1/fullscreenwindowadapter.rs	2006-07-24 04:21:28.000000000 +0300
++++ third_party/i-slint-backend-linuxkms/fullscreenwindowadapter.rs	2026-11-25 18:39:23.349903190 +0200
+@@ -35,7 +35,7 @@
+     window: i_slint_core::api::Window,
+     renderer: Box<dyn FullscreenRenderer>,
+     redraw_requested: Cell<bool>,
+-    rotation: RenderingRotation,
++    rotation: Cell<RenderingRotation>,
+     loop_signal: RefCell<Option<calloop::LoopSignal>>,
+     mouse_cursor: RefCell<MouseCursorInner>,
+ }
+@@ -46,7 +46,7 @@
+     }
+ 
+     fn size(&self) -> i_slint_core::api::PhysicalSize {
+-        self.rotation.screen_size_to_rotated_window_size(self.renderer.size())
++        self.rotation.get().screen_size_to_rotated_window_size(self.renderer.size())
+     }
+ 
+     fn renderer(&self) -> &dyn i_slint_core::renderer::Renderer {
+@@ -106,7 +106,7 @@
+             window: i_slint_core::api::Window::new(self_weak.clone()),
+             renderer,
+             redraw_requested: Cell::new(true),
+-            rotation,
++            rotation: Cell::new(rotation),
+             loop_signal: RefCell::new(None),
+             mouse_cursor: RefCell::new(MouseCursorInner::default()),
+         }))
+@@ -116,12 +116,23 @@
+         *self.loop_signal.borrow_mut() = Some(signal);
+     }
+ 
++    /// PATCH (home-companion): apply a runtime rotation change in-place and resize the logical window.
++    pub fn set_rotation(&self, rotation: RenderingRotation) {
++        if self.rotation.get() == rotation {
++            return;
++        }
++        self.rotation.set(rotation);
++        let logical = self.size().to_logical(self.window.scale_factor());
++        let _ = self.window.dispatch_event_with_result(WindowEvent::Resized { size: logical });
++        self.request_redraw();
++    }
++
+     pub fn render_if_needed(
+         self: Rc<Self>,
+         mouse_position: Pin<&Property<Option<LogicalPosition>>>,
+     ) -> Result<(), PlatformError> {
+         if self.redraw_requested.replace(false) {
+-            let outcome = self.renderer.render_and_present(self.rotation, &|item_renderer| {
++            let outcome = self.renderer.render_and_present(self.rotation.get(), &|item_renderer| {
+                 if let Some(mouse_position) = mouse_position.get() {
+                     // The image is drawn at its natural size, so the hotspot is just clamped into it.
+                     let image_and_hotspot = match &*self.mouse_cursor.borrow() {
+diff -ru '--exclude=.cargo-ok' '--exclude=.cargo_vcs_info.json' '--exclude=Cargo.lock' /home/user/.cache/quack-cargo/src/index.crates.io-1949cf8c6b5b557f/i-slint-backend-linuxkms-1.18.1/lib.rs third_party/i-slint-backend-linuxkms/lib.rs
+--- /home/user/.cache/quack-cargo/src/index.crates.io-1949cf8c6b5b557f/i-slint-backend-linuxkms-1.18.1/lib.rs	2006-07-24 04:21:28.000000000 +0300
++++ third_party/i-slint-backend-linuxkms/lib.rs	2026-11-25 18:39:19.201856172 +0200
+@@ -136,6 +136,32 @@
+     }
+ }
+ 
++#[cfg(target_os = "linux")]
++static PENDING_ROTATION: std::sync::atomic::AtomicU16 =
++    std::sync::atomic::AtomicU16::new(u16::MAX);
++
++/// PATCH (home-companion): request a runtime KMS rendering rotation (`0`, `90`, `180`, or `270`
++/// degrees clockwise), applied on the next linuxkms event-loop tick without recreating DRM/GBM/EGL.
++pub fn set_runtime_rotation(degrees: u16) -> Result<(), String> {
++    if !matches!(degrees, 0 | 90 | 180 | 270) {
++        return Err(format!("invalid KMS rotation {degrees}: expected 0, 90, 180, or 270"));
++    }
++    #[cfg(target_os = "linux")]
++    PENDING_ROTATION.store(degrees, std::sync::atomic::Ordering::Release);
++    Ok(())
++}
++
++#[cfg(target_os = "linux")]
++pub(crate) fn take_pending_rotation() -> Option<crate::display::RenderingRotation> {
++    match PENDING_ROTATION.swap(u16::MAX, std::sync::atomic::Ordering::AcqRel) {
++        0 => Some(crate::display::RenderingRotation::NoRotation),
++        90 => Some(crate::display::RenderingRotation::Rotate90),
++        180 => Some(crate::display::RenderingRotation::Rotate180),
++        270 => Some(crate::display::RenderingRotation::Rotate270),
++        _ => None,
++    }
++}
++
+ #[doc(hidden)]
+ pub type NativeWidgets = ();
+ #[doc(hidden)]

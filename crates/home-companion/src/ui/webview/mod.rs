@@ -1220,7 +1220,7 @@ impl<S: Screen> Casa<S> {
             }
             None => system::Freezer::none(),
         };
-        if hello.width != 1280 || hello.height != 800 {
+        if !matches!((hello.width, hello.height), (1280, 800) | (800, 1280)) {
             log::warn!(
                 "web view: the helper renders {}x{}: drawn scaled to the screen",
                 hello.width,

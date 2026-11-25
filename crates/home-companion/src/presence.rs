@@ -53,6 +53,15 @@ pub const GATHERING_STAGE: StageRect = StageRect {
     height: STAGE_BOTTOM - STAGE_TOP,
 };
 
+/// Full-width portrait stage box for a gathering of 2–5 on an 800×1280 portrait screen:
+/// sits cleanly centered between the compact top Flip Clock + date (y=84..338) and bottom dock (y=1106).
+pub const PORTRAIT_GATHERING_STAGE: StageRect = StageRect {
+    x: 24,
+    y: 364,
+    width: 752,
+    height: 704,
+};
+
 /// Stage-left box for a lone member: the classic single stage (x 16..440, centre x 228, the
 /// same centre as `companion.slint`'s `character-cx`), so 1 ⇄ 2 transitions never jump.
 pub const SINGLE_STAGE: StageRect = StageRect {
@@ -70,8 +79,6 @@ pub const COMPACT_CLOCK_WIDTH: i32 = 452;
 
 /// Tallest an adult is drawn on stage, independent of the sprite's decoded resolution.
 pub const MAX_UNIT_HEIGHT: i32 = 552;
-const BACK_ROW_FEET: i32 = STAGE_BOTTOM - 46;
-const CHILD_ROW_FEET: i32 = STAGE_BOTTOM - 10;
 const ROW_OVERLAP: f32 = 0.23;
 
 /// Five sprites fit even at the maximum decoded width and height.
@@ -775,16 +782,24 @@ impl LayoutMember {
 /// Places up to [`MAX_GATHERING`] members in three overlapping depth layers, in input order.
 /// Each layer fits independently so a child or pet in front does not shrink the adults.
 pub fn layout_gathering(members: &[LayoutMember]) -> Vec<GatheringSlot> {
+    layout_gathering_in(members, false)
+}
+
+pub fn layout_gathering_in(members: &[LayoutMember], portrait: bool) -> Vec<GatheringSlot> {
     let n = members.len().min(MAX_GATHERING);
     if n == 0 {
         return Vec::new();
     }
     let members = &members[..n];
-    let area = if n == 1 {
+    let area = if portrait {
+        PORTRAIT_GATHERING_STAGE
+    } else if n == 1 {
         SINGLE_STAGE
     } else {
         GATHERING_STAGE
     };
+    let back_row_feet = area.bottom() - 46;
+    let child_row_feet = area.bottom() - 10;
     let center = area.x + area.width / 2;
     let mut slots = vec![
         GatheringSlot {
@@ -849,9 +864,9 @@ pub fn layout_gathering(members: &[LayoutMember]) -> Vec<GatheringSlot> {
             let right = row_left + ((left + width) * scale).round() as i32;
             let height = (height * scale).round() as i32;
             let feet = match layer {
-                20 => CHILD_ROW_FEET,
+                20 => child_row_feet,
                 30 => area.bottom(),
-                _ => BACK_ROW_FEET + (rank % 2) as i32 * 8,
+                _ => back_row_feet + (rank % 2) as i32 * 8,
             };
             slots[i] = GatheringSlot {
                 x,
@@ -883,6 +898,14 @@ pub fn layout_members(
     members: &[GatheringMember],
     aspect_of: impl Fn(&GatheringMember) -> Option<f32>,
 ) -> Vec<GatheringSlot> {
+    layout_members_in(members, false, aspect_of)
+}
+
+pub fn layout_members_in(
+    members: &[GatheringMember],
+    portrait: bool,
+    aspect_of: impl Fn(&GatheringMember) -> Option<f32>,
+) -> Vec<GatheringSlot> {
     let input: Vec<LayoutMember> = members
         .iter()
         .map(|m| LayoutMember {
@@ -890,7 +913,7 @@ pub fn layout_members(
             aspect: aspect_of(m).unwrap_or_else(|| m.role.nominal_aspect()),
         })
         .collect();
-    layout_gathering(&input)
+    layout_gathering_in(&input, portrait)
 }
 
 // ---- RAM-safe pre-scaled idle sprites -------------------------------------------------------

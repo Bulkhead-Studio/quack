@@ -20,6 +20,7 @@ pub mod lists;
 pub mod mirror;
 pub mod mirror_video;
 pub mod next;
+pub mod orientation;
 pub mod platform_fb;
 pub mod renderer;
 pub mod screen;
@@ -291,6 +292,8 @@ pub struct QuackSettingsView {
     pub brightness: i32,
     pub focus_mode: quack_agent::state::FocusMode,
     pub focus_subtitle: String,
+    pub orientation_mode: quack_agent::state::OrientationMode,
+    pub orientation_sensor_available: bool,
     pub ha_status: String,
     pub youtube_status: String,
     pub calendar_status: String,
@@ -418,6 +421,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_photo_open(&self, f: impl Fn(usize) + 'static);
     fn on_control_refresh(&self, f: impl Fn() + 'static);
     fn on_focus_changed(&self, f: impl Fn(String) + 'static);
+    fn on_orientation_mode_changed(&self, f: impl Fn(String) + 'static);
+    fn on_rotation_lock_toggled(&self, f: impl Fn() + 'static);
     fn set_volume_level(&self, percent: u8);
     fn set_sounds_pinned(&self, pinned: bool);
     fn on_sounds_active_pin_toggled(&self, f: impl Fn() + 'static);
@@ -770,7 +775,7 @@ macro_rules! impl_screen {
             fn qa_snapshot(&self) -> serde_json::Value {
                 use slint::Model as _;
                 let tiles = self.get_home_tiles();
-                serde_json::json!({
+                let mut snap = serde_json::json!({
                     "page": self.get_page().as_str(),
                     "state": self.get_state().as_str(),
                     "control_open": self.get_control_open(),
@@ -811,7 +816,15 @@ macro_rules! impl_screen {
                     "youtube_subtitle": self.get_youtube_current_channel().as_str(),
                     "youtube_link_status": self.get_youtube_link_status().as_str(),
                     "apps_layout": self.get_apps_layout().as_str(),
-                })
+                });
+                if let Some(obj) = snap.as_object_mut() {
+                    let sz = ComponentHandle::window(self).size();
+                    obj.insert("orientation_mode".into(), serde_json::json!(self.get_orientation_mode().as_str()));
+                    obj.insert("portrait".into(), serde_json::json!(self.get_portrait()));
+                    obj.insert("viewport_width".into(), serde_json::json!(sz.width));
+                    obj.insert("viewport_height".into(), serde_json::json!(sz.height));
+                }
+                snap
             }
 
             fn get_page(&self) -> String {
@@ -1372,6 +1385,12 @@ macro_rules! impl_screen {
             }
             fn on_focus_changed(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_focus_changed(self, move |mode| f(mode.into()));
+            }
+            fn on_orientation_mode_changed(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_orientation_mode_changed(self, move |mode| f(mode.into()));
+            }
+            fn on_rotation_lock_toggled(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_rotation_lock_toggled(self, f);
             }
             fn set_volume_level(&self, percent: u8) {
                 $m::CompanionWindow::set_volume(self, i32::from(percent));
@@ -2350,6 +2369,8 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_brightness(self, v.brightness.clamp(0, 100));
                 $m::CompanionWindow::set_quack_focus_mode(self, v.focus_mode.as_str().into());
                 $m::CompanionWindow::set_quack_focus_subtitle(self, v.focus_subtitle.as_str().into());
+                $m::CompanionWindow::set_orientation_mode(self, v.orientation_mode.as_str().into());
+                $m::CompanionWindow::set_orientation_sensor_available(self, v.orientation_sensor_available);
                 $m::CompanionWindow::set_quack_ha_status(self, v.ha_status.as_str().into());
                 $m::CompanionWindow::set_quack_youtube_status(self, v.youtube_status.as_str().into());
                 $m::CompanionWindow::set_quack_calendar_status(self, v.calendar_status.as_str().into());

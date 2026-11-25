@@ -41,8 +41,9 @@ use crate::sounds_pipeline::{
     SoundsPipeline, VisualProvider, validate_wav_bytes,
 };
 use crate::state::{
-    ClockFace, FocusMode, HomeAdapter, HomeEntity, LauncherMode, LayoutProposal, LocaleConfig, SettingsPatch,
-    SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore, available_apps, normalize_lang_tag,
+    ClockFace, DisplayOrientationSnapshot, FocusMode, HomeAdapter, HomeEntity, LauncherMode,
+    LayoutProposal, LocaleConfig, OrientationMode, SettingsPatch, SettingsStore, SoundPackEntry,
+    SoundsCatalog, TimerStore, available_apps, normalize_lang_tag,
 };
 use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
 
@@ -85,9 +86,18 @@ pub struct RuntimeContext {
     home_cache: Mutex<Option<(Instant, Vec<HomeEntity>)>>,
     home_action_version: AtomicU64,
     home_recent: Mutex<std::collections::VecDeque<String>>,
+    /// Live runtime display orientation telemetry updated by the UI/board layer.
+    orientation_status: std::sync::RwLock<DisplayOrientationSnapshot>,
 }
 
 impl RuntimeContext {
+    pub fn orientation_snapshot(&self) -> DisplayOrientationSnapshot {
+        self.orientation_status.read().unwrap().clone()
+    }
+
+    pub fn set_orientation_snapshot(&self, snap: DisplayOrientationSnapshot) {
+        *self.orientation_status.write().unwrap() = snap;
+    }
     pub fn locale(&self) -> LocaleConfig {
         self.locale.read().unwrap().clone()
     }
@@ -568,6 +578,7 @@ impl QuackRuntime {
             home_cache: Mutex::new(None),
             home_action_version: AtomicU64::new(0),
             home_recent: Mutex::new(std::collections::VecDeque::new()),
+            orientation_status: std::sync::RwLock::new(DisplayOrientationSnapshot::default()),
         });
         if cfg.strict_disk_packs {
             runtime_ctx.reconcile_sound_packs(&packs_root)?;
@@ -881,6 +892,23 @@ fn focus_status(mode: FocusMode) -> Value {
     json!({ "mode": mode, "quiet": mode.is_quiet(), "sleep": mode.is_sleep() })
 }
 
+fn parse_orientation_mode(value: &Value) -> AdkResult<OrientationMode> {
+    value
+        .as_str()
+        .and_then(OrientationMode::from_str_loose)
+        .ok_or_else(|| tool_err("Orientation mode must be auto, landscape, or portrait"))
+}
+
+fn orientation_status_json(mode: OrientationMode, snap: &DisplayOrientationSnapshot) -> Value {
+    json!({
+        "mode": mode.as_str(),
+        "active_stance": snap.active_stance,
+        "rotation_deg": snap.rotation_deg,
+        "viewport": snap.viewport,
+        "sensor_available": snap.sensor_available,
+    })
+}
+
 fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<RuntimeContext>) {
     let mut add = |tool: SchemaFunctionTool| {
         tools.insert(tool.name().to_string(), Arc::new(tool));
@@ -1113,6 +1141,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .get("clock_scale")
                             .and_then(Value::as_f64)
                             .map(|v| v as f32),
+                        orientation_mode: args
+                            .get("orientation_mode")
+                            .map(parse_orientation_mode)
+                            .transpose()?,
                         locale: args
                             .get("locale")
                             .map(|v| serde_json::from_value::<LocaleConfig>(v.clone()))
@@ -1151,7 +1183,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "description": "Add or remove one pinned character."
                 },
                 "muted": { "type": "boolean", "description": "Software mute state." },
-                "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." }
+                "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." },
+                "orientation_mode": { "type": "string", "enum": ["auto", "landscape", "portrait"] }
             }
         })));
     }
@@ -1191,6 +1224,55 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "type": "object",
             "properties": {
                 "mode": { "type": "string", "description": "off, do_not_disturb, or sleep" }
+            },
+            "required": ["mode"]
+        })));
+    }
+
+    // 5c. display.orientation_get / display.orientation_set
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "display.orientation_get",
+            "Read the display orientation mode (auto, landscape, or portrait) and live active stance.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    let mode = c.settings.get().orientation_mode;
+                    let snap = c.orientation_snapshot();
+                    Ok(orientation_status_json(mode, &snap))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({"type": "object", "properties": {}})));
+    }
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "display.orientation_set",
+            "Set display orientation mode to auto (follow stand angle), landscape, or portrait.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let mode = parse_orientation_mode(&args["mode"])?;
+                    let updated = c
+                        .settings
+                        .patch(SettingsPatch {
+                            orientation_mode: Some(mode),
+                            ..Default::default()
+                        })
+                        .map_err(tool_err)?;
+                    let snap = c.orientation_snapshot();
+                    Ok(orientation_status_json(updated.orientation_mode, &snap))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "mode": { "type": "string", "enum": ["auto", "landscape", "portrait"], "description": "auto, landscape, or portrait" }
             },
             "required": ["mode"]
         })));
@@ -4330,5 +4412,55 @@ mod tests {
             .await;
         assert!(stop.ok);
         assert_eq!(stop.output["stopped_music"], true);
+    }
+
+    #[tokio::test]
+    async fn display_orientation_tools_and_settings_patch_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        let initial = rt
+            .invoke(CallerPrincipal::TouchUi, "display.orientation_get", json!({}))
+            .await;
+        assert!(initial.ok, "{:?}", initial.output);
+        assert_eq!(initial.output["mode"], "auto");
+        assert_eq!(initial.output["active_stance"], "landscape");
+
+        let portrait = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "display_orientation_set",
+                json!({ "mode": "portrait" }),
+            )
+            .await;
+        assert!(portrait.ok, "{:?}", portrait.output);
+        assert_eq!(portrait.output["mode"], "portrait");
+        assert_eq!(rt.ctx.settings.get().orientation_mode, OrientationMode::Portrait);
+
+        let patched = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "settings.patch",
+                json!({ "orientation_mode": "landscape" }),
+            )
+            .await;
+        assert!(patched.ok, "{:?}", patched.output);
+        assert_eq!(rt.ctx.settings.get().orientation_mode, OrientationMode::Landscape);
+
+        let undone = rt
+            .invoke(CallerPrincipal::TouchUi, "settings.undo", json!({}))
+            .await;
+        assert!(undone.ok, "{:?}", undone.output);
+        assert_eq!(rt.ctx.settings.get().orientation_mode, OrientationMode::Portrait);
+
+        let back_auto = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "display.orientation_set",
+                json!({ "mode": "auto" }),
+            )
+            .await;
+        assert!(back_auto.ok, "{:?}", back_auto.output);
+        assert_eq!(rt.ctx.settings.get().orientation_mode, OrientationMode::Auto);
     }
 }

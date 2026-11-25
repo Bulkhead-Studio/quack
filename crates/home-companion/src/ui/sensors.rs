@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use super::backlight::WakeSource;
 use super::keycombo::{self, Key, Output};
+use super::orientation::{BoardOrientationProfile, OrientationClassifier};
 use crate::core::CoreEvent;
 use crate::volume::VolumeRequest;
 
@@ -266,6 +267,20 @@ pub fn spawn_motion(
     tx: Sender<WakeSource>,
     light: Option<super::light::Als>,
 ) {
+    spawn_motion_with_orientation(dir, threshold, period, tx, light, None);
+}
+
+/// Reads the accelerometer with adaptive polling (`idle_poll_ms` at rest, `burst_poll_ms` during
+/// motion or tilt dwell), waking the screen on motion and optionally emitting committed rotation
+/// changes (degrees clockwise) through `orientation`.
+pub fn spawn_motion_with_orientation(
+    dir: PathBuf,
+    threshold: f32,
+    period: Duration,
+    tx: Sender<WakeSource>,
+    light: Option<super::light::Als>,
+    orientation: Option<(BoardOrientationProfile, u16, Sender<u16>)>,
+) {
     let scale = std::fs::read_to_string(dir.join("in_accel_scale"))
         .ok()
         .and_then(|s| s.trim().parse().ok())
@@ -276,7 +291,7 @@ pub fn spawn_motion(
         return;
     };
     log::info!(
-        "accelerometer {} ({}): {:.1} {:.1} {:.1} m/s², movement over {threshold} m/s² wakes the screen",
+        "accelerometer {} ({}): {:.2} {:.2} {:.2} m/s², movement over {threshold} m/s² wakes the screen",
         dir.display(),
         name.trim(),
         first[0],
@@ -299,20 +314,63 @@ pub fn spawn_motion(
         .name("motion".into())
         .spawn(move || {
             let mut prev = first;
-            let mut n = 0u32;
+            let mut orient = orientation.map(|(profile, initial, otx)| {
+                let idle = Duration::from_millis(profile.idle_poll_ms.max(50));
+                let burst = Duration::from_millis(profile.burst_poll_ms.max(25));
+                let burst_dur = Duration::from_millis(profile.burst_duration_ms.max(200));
+                (OrientationClassifier::new(profile, initial), otx, idle, burst, burst_dur)
+            });
+            let mut burst_until: Option<std::time::Instant> = None;
+            let mut last_light = std::time::Instant::now() - Duration::from_secs(10);
+            let light_interval = period.saturating_mul(LIGHT_EVERY);
             loop {
-                if n % LIGHT_EVERY == 0
-                    && let Some(lux) = light.as_ref().and_then(super::light::Als::read_lux)
-                {
-                    super::light::set_lux(lux);
+                let now = std::time::Instant::now();
+                if now.saturating_duration_since(last_light) >= light_interval {
+                    last_light = now;
+                    if let Some(lux) = light.as_ref().and_then(super::light::Als::read_lux) {
+                        super::light::set_lux(lux);
+                    }
                 }
-                n = n.wrapping_add(1);
-                std::thread::sleep(period);
+                let sleep_for = match &orient {
+                    Some((clf, _, idle, burst, _)) => {
+                        let in_burst = clf.has_pending_candidate()
+                            || burst_until.is_some_and(|until| now < until);
+                        if in_burst { *burst } else { *idle }
+                    }
+                    None => period,
+                };
+                std::thread::sleep(sleep_for);
                 let Some(g) = read_accel(&dir, scale) else {
                     continue;
                 };
-                if moved(prev, g, threshold) && tx.send(WakeSource::Motion).is_err() {
-                    return;
+                let sample_now = std::time::Instant::now();
+                let did_move = threshold > 0.0 && moved(prev, g, threshold);
+                if did_move {
+                    if let Some((_, _, _, _, burst_dur)) = &orient {
+                        burst_until = Some(sample_now + *burst_dur);
+                    }
+                    if tx.send(WakeSource::Motion).is_err() {
+                        return;
+                    }
+                }
+                if let Some((clf, otx, _, _, _)) = &mut orient
+                    && let Some(new_rot) = clf.feed(g, sample_now)
+                {
+                    log::info!(
+                        event = "orientation_detected",
+                        rotation = new_rot,
+                        gx = g[0] as f64,
+                        gy = g[1] as f64,
+                        gz = g[2] as f64;
+                        "accelerometer orientation committed: {}° (g={:.2}, {:.2}, {:.2} m/s²)",
+                        new_rot,
+                        g[0],
+                        g[1],
+                        g[2]
+                    );
+                    if otx.send(new_rot).is_err() {
+                        return;
+                    }
                 }
                 prev = g;
             }

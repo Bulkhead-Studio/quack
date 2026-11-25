@@ -82,6 +82,7 @@ if "$QUACK_FULL"; then
         --no-fail-fast -p audio -p home-companion --test sound_pcm_qa --test quack_visual_matrix \
         --test quack_touch_navigation --test quack_voice_multiturn_e2e -- --nocapture --test-threads=1
     chown -- "$QUACK_ARTIFACT_OWNER" /tmp/quack-qa-matrix/{manifest.json,[0-9][0-9]-*.png} 2>/dev/null || true
+    chown -R -- "$QUACK_ARTIFACT_OWNER" /tmp/quack-qa-matrix/portrait 2>/dev/null || true
 fi
 exit "$failed"
 BUILDER

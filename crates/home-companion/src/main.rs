@@ -324,7 +324,12 @@ fn go<S: Screen>(
         match dev {
             Some(d) => {
                 let (tx, rx) = mpsc::channel();
-                match home_companion::ui::touch::spawn(&d, prepared.rotation, tx, || {}) {
+                match home_companion::ui::touch::spawn_shared(
+                    &d,
+                    prepared.orientation.clone(),
+                    tx,
+                    || {},
+                ) {
                     Ok(_) => Some(rx),
                     Err(e) => {
                         log::warn!("touch: {e}");
@@ -341,7 +346,18 @@ fn go<S: Screen>(
         None
     };
 
-    // Volume keys (volume and wake) and the accelerometer (wake), device only.
+    // Declarative board orientation profile synced to the detected panel geometry (ADR 0013/0017).
+    let mut orientation_profile = cfg.quack.orientation.clone();
+    orientation_profile.native_width = prepared.panel_size.0;
+    orientation_profile.native_height = prepared.panel_size.1;
+    orientation_profile.default_rotation = prepared.rotation as u16;
+    if prepared.panel_size.0 >= prepared.panel_size.1 && orientation_profile.allowed_rotations == [270, 0] {
+        orientation_profile.allowed_rotations = vec![0, 90];
+    }
+
+    // Volume keys (volume and wake) and the accelerometer (wake + auto-portrait), device only.
+    let mut orientation_rx = None;
+    let mut orientation_sensor_available = false;
     let wake_sources = if matches!(prepared.kind, Kind::Gpu | Kind::Software) {
         let (tx, rx) = mpsc::channel();
         if cfg.screen.keys {
@@ -369,15 +385,21 @@ fn go<S: Screen>(
         } else {
             None
         };
-        if cfg.screen.motion_threshold > 0.0 {
+        if cfg.screen.motion_threshold > 0.0 || cfg.quack.enabled {
             match home_companion::ui::sensors::find_accelerometer(&cfg.screen.accelerometer) {
-                Some(dir) => home_companion::ui::sensors::spawn_motion(
-                    dir,
-                    cfg.screen.motion_threshold,
-                    Duration::from_millis(500),
-                    tx,
-                    light,
-                ),
+                Some(dir) => {
+                    orientation_sensor_available = true;
+                    let (otx, orx) = mpsc::channel();
+                    orientation_rx = Some(orx);
+                    home_companion::ui::sensors::spawn_motion_with_orientation(
+                        dir,
+                        cfg.screen.motion_threshold,
+                        Duration::from_millis(500),
+                        tx,
+                        light,
+                        Some((orientation_profile.clone(), prepared.rotation as u16, otx)),
+                    );
+                }
                 None if !cfg.screen.accelerometer.is_empty() => {
                     log::info!("accelerometer: none found")
                 }
@@ -820,6 +842,9 @@ fn go<S: Screen>(
         sounds_bench,
         web,
         quack: quack_controller.map(|c| (c, ui_player)),
+        orientation_rx,
+        orientation_profile,
+        orientation_sensor_available,
     };
     let ui_result = renderer::run(prepared, ctx);
     if let Err(e) = &ui_result {

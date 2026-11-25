@@ -77,11 +77,12 @@ export component QuackCornerButton inherits Rectangle {
 export component QuackFlipTile inherits Rectangle {
     in property <string> digits: "07";
     in property <bool> compact-stage: false;
+    in property <bool> stacked-portrait: false;
     in property <bool> still: false;
 
-    width: root.compact-stage ? 210px : 248px;
-    height: root.compact-stage ? 194px : 228px;
-    border-radius: root.compact-stage ? 22px : 26px;
+    width: root.stacked-portrait ? 316px : root.compact-stage ? 210px : 248px;
+    height: root.stacked-portrait ? 236px : root.compact-stage ? 194px : 228px;
+    border-radius: root.stacked-portrait ? 30px : root.compact-stage ? 22px : 26px;
     background: #101218;
     border-width: 1.5px;
     border-color: #262420;
@@ -151,26 +152,28 @@ export component QuackFlipTile inherits Rectangle {
     }
 }
 
-// Two split-flap tiles with subtle centered colon dots.
+// Two split-flap tiles with subtle centered colon dots (horizontal in landscape/stage,
+// monumental stacked HH over MM in calm default portrait mode).
 export component QuackFlipClock inherits Rectangle {
     in property <string> hours: "07";
     in property <string> minutes: "24";
     in property <bool> compact-stage: false;
+    in property <bool> stacked: false;
     in property <bool> still: false;
 
-    property <length> tile-w: root.compact-stage ? 210px : 248px;
-    property <length> tile-h: root.compact-stage ? 194px : 228px;
-    property <length> gap: root.compact-stage ? 32px : 36px;
+    property <length> tile-w: root.stacked ? 316px : root.compact-stage ? 210px : 248px;
+    property <length> tile-h: root.stacked ? 236px : root.compact-stage ? 194px : 228px;
+    property <length> gap: root.stacked ? 22px : root.compact-stage ? 32px : 36px;
 
-    width: self.tile-w * 2 + self.gap;
-    height: self.tile-h;
+    width: root.stacked ? self.tile-w : self.tile-w * 2 + self.gap;
+    height: root.stacked ? self.tile-h * 2 + self.gap : self.tile-h;
 
     animate width {
-        duration: root.still ? 0ms : 320ms;
+        duration: root.still ? 0ms : 260ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     animate height {
-        duration: root.still ? 0ms : 320ms;
+        duration: root.still ? 0ms : 260ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -179,11 +182,12 @@ export component QuackFlipClock inherits Rectangle {
         y: 0;
         digits: root.hours;
         compact-stage: root.compact-stage;
+        stacked-portrait: root.stacked;
         still: root.still;
     }
 
-    // Two subtle 8px separator dots centered between the hour and minute tiles.
-    Rectangle {
+    // Two subtle 8px separator dots centered between the hour and minute tiles (horizontal mode).
+    if !root.stacked: Rectangle {
         x: root.tile-w + (root.gap - 8px) / 2;
         y: root.height / 2 - 22px;
         width: 8px;
@@ -191,7 +195,7 @@ export component QuackFlipClock inherits Rectangle {
         border-radius: 4px;
         background: #625c54;
     }
-    Rectangle {
+    if !root.stacked: Rectangle {
         x: root.tile-w + (root.gap - 8px) / 2;
         y: root.height / 2 + 14px;
         width: 8px;
@@ -201,10 +205,11 @@ export component QuackFlipClock inherits Rectangle {
     }
 
     QuackFlipTile {
-        x: root.tile-w + root.gap;
-        y: 0;
+        x: root.stacked ? 0px : root.tile-w + root.gap;
+        y: root.stacked ? root.tile-h + root.gap : 0px;
         digits: root.minutes;
         compact-stage: root.compact-stage;
+        stacked-portrait: root.stacked;
         still: root.still;
     }
 }
@@ -372,8 +377,8 @@ export component QuackClockEditorOverlay inherits Rectangle {
         root.clock-face-changed(root.clock-face);
     }
 
-    width: 1280px;
-    height: 800px;
+    width: 100%;
+    height: 100%;
     background: #000000eb;
     opacity: root.open ? 1.0 : 0.0;
     visible: self.opacity > 0.01;
@@ -929,8 +934,8 @@ export component QuackSoundsOverlay inherits Rectangle {
         && root.subtitle != "take-2"
         && root.subtitle != "take-3";
 
-    width: 1280px;
-    height: 800px;
+    width: 100%;
+    height: 100%;
     background: #000000;
     clip: true;
 
@@ -1017,7 +1022,7 @@ export component QuackSoundsOverlay inherits Rectangle {
 
     // Consistent quiet top-right corner toggle button.
     QuackCornerButton {
-        x: 1194px;
+        x: parent.width - 86px;
         y: 18px;
         icon: QuackIcons.sliders;
         glass: true;
@@ -1177,21 +1182,26 @@ component CarouselCard inherits Rectangle {
     in property <length> drag-x: 0px;
     in property <bool> dragging: false;
     in property <bool> still: false;
+    in property <length> canvas-w: 1280px;
+    in property <length> center-y: 300px;
     callback tapped();
     callback drag-moved(length);
     callback drag-ended(length);
 
     property <int> rank: abs(root.offset);
     property <bool> is-drag-local: false;
-    property <length> target-cx: root.offset == 0 ? 640px
-        : root.offset == -1 ? 394px
-        : root.offset == 1 ? 886px
-        : root.offset == -2 ? 208px
-        : root.offset == 2 ? 1072px
-        : 640px + root.offset * 214px;
-    property <length> target-cy: root.rank == 0 ? 300px
-        : root.rank == 1 ? 314px
-        : root.rank == 2 ? 328px : 344px;
+    property <length> cx: root.canvas-w / 2;
+    property <length> step-1: root.canvas-w < 960px ? 228px : 246px;
+    property <length> step-2: root.canvas-w < 960px ? 396px : 432px;
+    property <length> target-cx: root.offset == 0 ? root.cx
+        : root.offset == -1 ? root.cx - root.step-1
+        : root.offset == 1 ? root.cx + root.step-1
+        : root.offset == -2 ? root.cx - root.step-2
+        : root.offset == 2 ? root.cx + root.step-2
+        : root.cx + root.offset * 214px;
+    property <length> target-cy: root.rank == 0 ? root.center-y
+        : root.rank == 1 ? root.center-y + 14px
+        : root.rank == 2 ? root.center-y + 28px : root.center-y + 44px;
 
     x: root.target-cx + root.drag-x - self.width / 2;
     y: root.target-cy - self.height / 2;
@@ -1310,6 +1320,8 @@ component WatchPod inherits Rectangle {
     in property <length> pan-y: 0px;
     in property <bool> panning: false;
     in property <bool> still: false;
+    in property <length> center-x: 640px;
+    in property <length> center-y: 312px;
     callback clicked();
     callback pan-started();
     callback pan-delta(length, length);
@@ -1324,8 +1336,8 @@ component WatchPod inherits Rectangle {
     property <length> icon-sz: round(30 + 18 * root.prox) * 1px;
     property <bool> pod-drag: false;
 
-    x: 640px + root.off-x - self.diameter / 2;
-    y: 312px + root.off-y - self.diameter / 2;
+    x: root.center-x + root.off-x - self.diameter / 2;
+    y: root.center-y + root.off-y - self.diameter / 2;
     width: root.diameter;
     height: root.diameter;
     border-radius: root.diameter / 2;
@@ -1463,6 +1475,8 @@ export component QuackAppsLauncher inherits Rectangle {
     callback talk-clicked();
 
     // Carousel live swipe state.
+    property <bool> portrait: root.width < root.height;
+    property <length> stage-h: root.portrait ? (root.height - 210px) : 580px;
     property <int> item-count: (root.ha-configured ? 5 : 4) + (root.cameras-available ? 1 : 0);
     property <int> active-focus: clamp(root.focus-index, 0, root.item-count - 1);
     property <length> carousel-drag-x: 0px;
@@ -1496,8 +1510,8 @@ export component QuackAppsLauncher inherits Rectangle {
         root.carousel-drag-x = 0px;
     }
 
-    width: 1280px;
-    height: 800px;
+    width: 100%;
+    height: 100%;
     background: #000000;
 
     // Top-left Back arrow button (optically centered SVG, symmetric with top-right).
@@ -1514,7 +1528,7 @@ export component QuackAppsLauncher inherits Rectangle {
 
     // Top-right 4-square view-switcher button cycling carousel -> watch -> grid.
     QuackCornerButton {
-        x: 1194px;
+        x: parent.width - 86px;
         y: 18px;
         icon: QuackIcons.view-switch;
         still: root.still;
@@ -1537,7 +1551,7 @@ export component QuackAppsLauncher inherits Rectangle {
         x: 0;
         y: root.layout-mode == "carousel" ? 0px : 14px;
         width: parent.width;
-        height: 580px;
+        height: root.stage-h;
         clip: true;
         opacity: root.layout-mode == "carousel" ? 1.0 : 0.0;
         visible: self.opacity > 0.01;
@@ -1576,6 +1590,8 @@ export component QuackAppsLauncher inherits Rectangle {
 
         // Slot 0: AirPlay
         CarouselCard {
+            canvas-w: root.width;
+            center-y: root.portrait ? 510px : 300px;
             offset: 0 - root.active-focus;
             drag-x: root.carousel-drag-x;
             dragging: root.carousel-dragging;
@@ -1599,6 +1615,8 @@ export component QuackAppsLauncher inherits Rectangle {
 
         // Slot 1 (when HA configured): Home
         if root.ha-configured: CarouselCard {
+            canvas-w: root.width;
+            center-y: root.portrait ? 510px : 300px;
             offset: 1 - root.active-focus;
             drag-x: root.carousel-drag-x;
             dragging: root.carousel-dragging;
@@ -1623,6 +1641,8 @@ export component QuackAppsLauncher inherits Rectangle {
         // Slot 2 (or 1 without HA): Sounds
         CarouselCard {
             property <int> slot: root.ha-configured ? 2 : 1;
+            canvas-w: root.width;
+            center-y: root.portrait ? 510px : 300px;
             offset: self.slot - root.active-focus;
             drag-x: root.carousel-drag-x;
             dragging: root.carousel-dragging;
@@ -1647,6 +1667,8 @@ export component QuackAppsLauncher inherits Rectangle {
         // Slot 3 (or 2 without HA): YouTube
         CarouselCard {
             property <int> slot: root.ha-configured ? 3 : 2;
+            canvas-w: root.width;
+            center-y: root.portrait ? 510px : 300px;
             offset: self.slot - root.active-focus;
             drag-x: root.carousel-drag-x;
             dragging: root.carousel-dragging;
@@ -1671,6 +1693,8 @@ export component QuackAppsLauncher inherits Rectangle {
         // Slot 4 (or 3 without HA): Settings
         CarouselCard {
             property <int> slot: root.ha-configured ? 4 : 3;
+            canvas-w: root.width;
+            center-y: root.portrait ? 510px : 300px;
             offset: self.slot - root.active-focus;
             drag-x: root.carousel-drag-x;
             dragging: root.carousel-dragging;
@@ -1694,6 +1718,8 @@ export component QuackAppsLauncher inherits Rectangle {
 
         if root.cameras-available: CarouselCard {
             property <int> slot: root.item-count - 1;
+            canvas-w: root.width;
+            center-y: root.portrait ? 510px : 300px;
             offset: self.slot - root.active-focus;
             drag-x: root.carousel-drag-x;
             dragging: root.carousel-dragging;
@@ -1715,7 +1741,7 @@ export component QuackAppsLauncher inherits Rectangle {
         // Dynamic gold active pill dot indicator (tracks active-focus at 60 fps).
         HorizontalLayout {
             x: (parent.width - self.preferred-width) / 2;
-            y: 488px;
+            y: root.portrait ? 714px : 488px;
             width: self.preferred-width;
             height: 8px;
             spacing: 10px;
@@ -1748,7 +1774,7 @@ export component QuackAppsLauncher inherits Rectangle {
         x: 0;
         y: root.layout-mode == "watch" ? 0px : 14px;
         width: parent.width;
-        height: 580px;
+        height: root.stage-h;
         clip: true;
         opacity: root.layout-mode == "watch" ? 1.0 : 0.0;
         visible: self.opacity > 0.01;
@@ -1780,6 +1806,8 @@ export component QuackAppsLauncher inherits Rectangle {
 
         // Center Pod: Sounds
         WatchPod {
+            center-x: root.width / 2;
+            center-y: root.portrait ? 520px : 312px;
             base-x: 0px;
             base-y: 0px;
             pan-x: root.watch-pan-x;
@@ -1803,6 +1831,8 @@ export component QuackAppsLauncher inherits Rectangle {
 
         // Upper-left Orbital Pod: Home (only when HA configured)
         if root.ha-configured: WatchPod {
+            center-x: root.width / 2;
+            center-y: root.portrait ? 520px : 312px;
             base-x: -166px;
             base-y: -96px;
             pan-x: root.watch-pan-x;
@@ -1826,6 +1856,8 @@ export component QuackAppsLauncher inherits Rectangle {
 
         // Upper-right Orbital Pod: YouTube
         WatchPod {
+            center-x: root.width / 2;
+            center-y: root.portrait ? 520px : 312px;
             base-x: 166px;
             base-y: -96px;
             pan-x: root.watch-pan-x;
@@ -1849,6 +1881,8 @@ export component QuackAppsLauncher inherits Rectangle {
 
         // Lower-left Orbital Pod: AirPlay (centered left when HA unconfigured)
         WatchPod {
+            center-x: root.width / 2;
+            center-y: root.portrait ? 520px : 312px;
             base-x: root.ha-configured ? -166px : -182px;
             base-y: root.ha-configured ? 96px : 0px;
             pan-x: root.watch-pan-x;
@@ -1871,6 +1905,8 @@ export component QuackAppsLauncher inherits Rectangle {
         }
 
         if root.cameras-available: WatchPod {
+            center-x: root.width / 2;
+            center-y: root.portrait ? 520px : 312px;
             base-x: 0px;
             base-y: -192px;
             pan-x: root.watch-pan-x;
@@ -1894,6 +1930,8 @@ export component QuackAppsLauncher inherits Rectangle {
 
         // Lower-right Orbital Pod: Settings
         WatchPod {
+            center-x: root.width / 2;
+            center-y: root.portrait ? 520px : 312px;
             base-x: 166px;
             base-y: 96px;
             pan-x: root.watch-pan-x;
@@ -1921,13 +1959,13 @@ export component QuackAppsLauncher inherits Rectangle {
         x: 0;
         y: root.layout-mode == "grid" ? 0px : 14px;
         width: parent.width;
-        height: 580px;
+        height: root.stage-h;
         opacity: root.layout-mode == "grid" ? 1.0 : 0.0;
         visible: self.opacity > 0.01;
         animate opacity { duration: root.still ? 0ms : 280ms; easing: ease-out; }
         animate y { duration: root.still ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
-        HorizontalLayout {
+        if !root.portrait: HorizontalLayout {
             x: (parent.width - self.preferred-width) / 2;
             y: 204px;
             width: self.preferred-width;
@@ -1977,26 +2015,93 @@ export component QuackAppsLauncher inherits Rectangle {
                 clicked => { root.app-opened("settings"); }
             }
         }
+
+        if root.portrait: VerticalLayout {
+            x: (parent.width - 432px) / 2;
+            y: 212px;
+            width: 432px;
+            spacing: 24px;
+
+            HorizontalLayout {
+                spacing: 24px;
+                GridAppTile {
+                    hero: true;
+                    still: root.still;
+                    icon: QuackIcons.sounds-note;
+                    label: "Sounds";
+                    clicked => { root.app-opened("sounds"); }
+                }
+                if root.ha-configured: GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.home-house;
+                    label: "Home";
+                    clicked => { root.app-opened("home"); }
+                }
+                if !root.ha-configured: GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.youtube-play;
+                    label: "YouTube";
+                    clicked => { root.app-opened("youtube"); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 24px;
+                if root.ha-configured: GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.youtube-play;
+                    label: "YouTube";
+                    clicked => { root.app-opened("youtube"); }
+                }
+                GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.airplay;
+                    label: "AirPlay";
+                    clicked => { root.app-opened("airplay"); }
+                }
+                if !root.ha-configured: GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.settings-cog;
+                    label: "Settings";
+                    clicked => { root.app-opened("settings"); }
+                }
+            }
+            if root.ha-configured || root.cameras-available: HorizontalLayout {
+                spacing: 24px;
+                alignment: center;
+                if root.cameras-available: GridAppTile {
+                    still: root.still;
+                    icon: Icons.camera-44;
+                    label: "Cameras";
+                    clicked => { root.app-opened("cameras"); }
+                }
+                if root.ha-configured: GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.settings-cog;
+                    label: "Settings";
+                    clicked => { root.app-opened("settings"); }
+                }
+            }
+        }
     }
 
-    // ---- Bottom 3-slot Action Band (centered at x = 640, y = 626) ----
+    // ---- Bottom 3-slot Action Band ----
     BareButton {
-        x: 640px - Grid.slot-dx - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.width / 2 - Grid.slot-dx - Grid.slot-width / 2;
+        y: root.height - 174px;
         icon: QuackIcons.sounds-note;
         label: "Sounds";
         clicked => { root.sounds-clicked(); }
     }
     PrimaryButton {
-        x: 640px - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.width / 2 - Grid.slot-width / 2;
+        y: root.height - 174px;
         icon: Icons.microphone-44;
         label: root.talk-label;
         clicked => { root.talk-clicked(); }
     }
     BareButton {
-        x: 640px + Grid.slot-dx - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.width / 2 + Grid.slot-dx - Grid.slot-width / 2;
+        y: root.height - 174px;
         icon: QuackIcons.clock;
         label: "Clock";
         leaves: true;
@@ -2298,8 +2403,15 @@ export component QuackSoundsLibrary inherits Rectangle {
     callback talk-clicked();
     callback apps-clicked();
 
-    width: 1280px;
-    height: 800px;
+    property <bool> portrait: root.width < root.height;
+    property <int> grid-cols: root.portrait ? 2 : 3;
+    property <length> grid-x: root.portrait ? 34px : 82px;
+    property <length> grid-w: root.width - root.grid-x * 2;
+    property <length> card-gap: root.portrait ? 20px : 24px;
+    property <length> card-w: root.portrait ? (root.grid-w - root.card-gap) / 2 : 356px;
+
+    width: 100%;
+    height: 100%;
     background: #000000;
 
     // Top-left optically centered Back button (cy = 50px).
@@ -2315,9 +2427,9 @@ export component QuackSoundsLibrary inherits Rectangle {
 
     // Quiet centered page title — zero status clutter.
     Text {
-        x: 120px;
+        x: 112px;
         y: 26px;
-        width: parent.width - 240px;
+        width: parent.width - 224px;
         height: 48px;
         text: "Sounds";
         font-size: 32px;
@@ -2327,17 +2439,18 @@ export component QuackSoundsLibrary inherits Rectangle {
         vertical-alignment: center;
     }
 
-    // 3-column 16:10 visual grid (pinned favorites first, then recently explored / generated).
+    // 3-column (landscape) or 2-column (portrait) 16:10 visual grid.
     Flickable {
-        x: 82px;
+        x: root.grid-x;
         y: 102px;
-        width: 1116px;
-        height: 492px;
-        content-height: max(self.height, ceil(root.packs.length / 3) * 246px - 24px);
+        width: root.grid-w;
+        height: root.height - 294px;
+        content-height: max(self.height, ceil(root.packs.length / root.grid-cols) * (222px + root.card-gap) - root.card-gap);
 
         for p[i] in root.packs: SoundLibraryCard {
-            x: mod(i, 3) * (356px + 24px);
-            y: floor(i / 3) * (222px + 24px);
+            width: root.card-w;
+            x: mod(i, root.grid-cols) * (root.card-w + root.card-gap);
+            y: floor(i / root.grid-cols) * (222px + root.card-gap);
             pack: p;
             still: root.still;
             opened(id) => {
@@ -2349,25 +2462,25 @@ export component QuackSoundsLibrary inherits Rectangle {
         }
     }
 
-    // Clean 3-slot bottom action band with ~42px safe-area margin above y=800.
+    // Clean 3-slot bottom action band with ~42px safe-area margin above bottom edge.
     BareButton {
-        x: 640px - Grid.slot-dx - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.width / 2 - Grid.slot-dx - Grid.slot-width / 2;
+        y: root.height - 174px;
         icon: QuackIcons.clock;
         label: "Clock";
         leaves: true;
         clicked => { root.back(); }
     }
     PrimaryButton {
-        x: 640px - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.width / 2 - Grid.slot-width / 2;
+        y: root.height - 174px;
         icon: Icons.microphone-44;
         label: root.talk-label;
         clicked => { root.talk-clicked(); }
     }
     BareButton {
-        x: 640px + Grid.slot-dx - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.width / 2 + Grid.slot-dx - Grid.slot-width / 2;
+        y: root.height - 174px;
         icon: QuackIcons.view-switch;
         label: "Apps";
         clicked => { root.apps-clicked(); }
@@ -2752,8 +2865,11 @@ export component QuackCharacterLibrary inherits Rectangle {
     callback talk-clicked();
     callback apps-clicked();
 
-    width: 1280px;
-    height: 800px;
+    property <bool> portrait: root.width < root.height;
+    property <int> grid-cols: root.portrait ? 3 : 5;
+
+    width: 100%;
+    height: 100%;
     background: #000000;
 
     // Top-left optically centered Back button (cy = 50px).
@@ -2769,9 +2885,9 @@ export component QuackCharacterLibrary inherits Rectangle {
 
     // Quiet centered page header — zero top-bar status chrome.
     Text {
-        x: 120px;
+        x: 112px;
         y: 26px;
-        width: parent.width - 240px;
+        width: parent.width - 224px;
         height: 48px;
         text: "Characters";
         font-size: 32px;
@@ -2821,22 +2937,23 @@ export component QuackCharacterLibrary inherits Rectangle {
         }
     }
 
-    // Responsive scrollable 5-column portrait card grid (centers cleanly when <= 5 characters).
+    // Responsive scrollable 5-column (landscape) or 3-column (portrait) portrait card grid.
     char-grid := Flickable {
-        x: 90px;
+        property <length> grid-x: root.portrait ? 74px : 90px;
+        x: self.grid-x;
         y: root.ready-text != "" ? 144px : 114px;
-        width: 1100px;
-        height: root.ready-text != "" ? 452px : 482px;
-        content-height: max(self.height, ceil(root.characters.length / 5) * 336px - 20px);
+        width: root.width - self.grid-x * 2;
+        height: root.height - (root.ready-text != "" ? 344px : 314px);
+        content-height: max(self.height, ceil(root.characters.length / root.grid-cols) * 336px - 20px);
 
-        property <length> single-row-y: root.characters.length <= 5 ? (self.height - 316px) / 2 : 0px;
-        property <length> row-offset-x: root.characters.length < 5
+        property <length> single-row-y: root.characters.length <= root.grid-cols ? (self.height - 316px) / 2 : 0px;
+        property <length> row-offset-x: root.characters.length < root.grid-cols
             ? (self.width - (root.characters.length * 204px + max(0, root.characters.length - 1) * 20px)) / 2
             : 0px;
 
         for c[i] in root.characters: CharacterLibraryCard {
-            x: char-grid.row-offset-x + mod(i, 5) * (204px + 20px);
-            y: char-grid.single-row-y + floor(i / 5) * (316px + 20px);
+            x: char-grid.row-offset-x + mod(i, root.grid-cols) * (204px + 20px);
+            y: char-grid.single-row-y + floor(i / root.grid-cols) * (316px + 20px);
             item: c;
             presence-auto-sync: root.presence-auto-sync;
             still: root.still;
@@ -2852,25 +2969,25 @@ export component QuackCharacterLibrary inherits Rectangle {
         }
     }
 
-    // Clean 3-slot bottom action band with ~42px safe-area margin above y=800.
+    // Clean 3-slot bottom action band with ~42px safe-area margin above bottom edge.
     BareButton {
-        x: 640px - Grid.slot-dx - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.width / 2 - Grid.slot-dx - Grid.slot-width / 2;
+        y: root.height - 174px;
         icon: QuackIcons.clock;
         label: "Clock";
         leaves: true;
         clicked => { root.back(); }
     }
     PrimaryButton {
-        x: 640px - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.width / 2 - Grid.slot-width / 2;
+        y: root.height - 174px;
         icon: Icons.microphone-44;
         label: root.talk-label;
         clicked => { root.talk-clicked(); }
     }
     BareButton {
-        x: 640px + Grid.slot-dx - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.width / 2 + Grid.slot-dx - Grid.slot-width / 2;
+        y: root.height - 174px;
         icon: QuackIcons.view-switch;
         label: "Apps";
         clicked => { root.apps-clicked(); }
@@ -3206,8 +3323,8 @@ export component QuackJobsSheet inherits Rectangle {
 
     property <length> card-h: clamp(118px + root.jobs.length * 96px, 240px, 560px);
 
-    width: 1280px;
-    height: 800px;
+    width: 100%;
+    height: 100%;
     background: #000000cc;
 
     // Tap scrim outside sheet to close.
@@ -3318,28 +3435,30 @@ component QuackDrawerActionBand inherits Rectangle {
     callback talk-clicked();
     callback apps-clicked();
 
-    width: 1280px;
-    height: 800px;
+    width: 100%;
+    height: 100%;
+    property <length> dock-cx: self.width / 2;
+    property <length> dock-y: self.height - 174px;
 
     BareButton {
-        x: 640px - Grid.slot-dx - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.dock-cx - Grid.slot-dx - Grid.slot-width / 2;
+        y: root.dock-y;
         icon: QuackIcons.clock;
         label: "Clock";
         leaves: true;
         clicked => { root.clock-clicked(); }
     }
     PrimaryButton {
-        x: 640px - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.dock-cx - Grid.slot-width / 2;
+        y: root.dock-y;
         icon: Icons.microphone-44;
         label: root.talk-label;
         still: root.still;
         clicked => { root.talk-clicked(); }
     }
     BareButton {
-        x: 640px + Grid.slot-dx - Grid.slot-width / 2;
-        y: Grid.band-y;
+        x: root.dock-cx + Grid.slot-dx - Grid.slot-width / 2;
+        y: root.dock-y;
         icon: QuackIcons.view-switch;
         label: "Apps";
         clicked => { root.apps-clicked(); }
@@ -3561,8 +3680,15 @@ export component QuackHomeApp inherits Rectangle {
     callback talk-clicked();
     callback apps-clicked();
 
-    width: 1280px;
-    height: 800px;
+    property <bool> portrait: root.width < root.height;
+    property <int> grid-cols: root.portrait ? 2 : 3;
+    property <length> grid-x: root.portrait ? 34px : 82px;
+    property <length> grid-w: root.width - root.grid-x * 2;
+    property <length> card-gap: root.portrait ? 20px : 24px;
+    property <length> card-w: root.portrait ? (root.grid-w - root.card-gap) / 2 : 356px;
+
+    width: 100%;
+    height: 100%;
     background: #000000;
 
     QuackCornerButton {
@@ -3592,7 +3718,7 @@ export component QuackHomeApp inherits Rectangle {
     if root.scenes.length > 0: HorizontalLayout {
         x: (parent.width - self.preferred-width) / 2;
         y: 96px;
-        width: min(self.preferred-width, 1116px);
+        width: min(self.preferred-width, root.grid-w);
         height: 44px;
         spacing: 12px;
         alignment: center;
@@ -3604,17 +3730,18 @@ export component QuackHomeApp inherits Rectangle {
         }
     }
 
-    // 3x2 favorite device tiles grid (generous breathing room above action band).
+    // 3x2 (landscape) or 2-col (portrait) favorite device tiles grid.
     Flickable {
-        x: 82px;
+        x: root.grid-x;
         y: root.scenes.length > 0 ? 164px : 118px;
-        width: 1116px;
-        height: root.scenes.length > 0 ? 412px : 460px;
-        content-height: max(self.height, ceil(root.tiles.length / 3) * 206px - 22px);
+        width: root.grid-w;
+        height: root.height - (root.scenes.length > 0 ? 388px : 340px);
+        content-height: max(self.height, ceil(root.tiles.length / root.grid-cols) * 206px - 22px);
 
         for t[i] in root.tiles: HomeFavoriteTile {
-            x: mod(i, 3) * (356px + 24px);
-            y: floor(i / 3) * (184px + 22px);
+            width: root.card-w;
+            x: mod(i, root.grid-cols) * (root.card-w + root.card-gap);
+            y: floor(i / root.grid-cols) * (184px + 22px);
             tile: t;
             still: root.still;
             toggled(id) => { root.tile-toggled(id); }
@@ -3784,8 +3911,15 @@ export component QuackYouTubeApp inherits Rectangle {
     callback talk-clicked();
     callback apps-clicked();
 
-    width: 1280px;
-    height: 800px;
+    property <bool> portrait: root.width < root.height;
+    property <int> grid-cols: root.portrait ? 2 : 3;
+    property <length> grid-x: root.portrait ? 34px : 82px;
+    property <length> grid-w: root.width - root.grid-x * 2;
+    property <length> card-gap: root.portrait ? 20px : 24px;
+    property <length> card-w: root.portrait ? (root.grid-w - root.card-gap) / 2 : 356px;
+
+    width: 100%;
+    height: 100%;
     background: #000000;
 
     // ---- Browse mode ----
@@ -3806,9 +3940,9 @@ export component QuackYouTubeApp inherits Rectangle {
         }
 
         Text {
-            x: 260px;
+            x: 112px;
             y: 26px;
-            width: parent.width - 520px;
+            width: parent.width - 224px;
             height: 48px;
             text: "YouTube";
             font-size: 32px;
@@ -3897,8 +4031,8 @@ export component QuackYouTubeApp inherits Rectangle {
 
         if root.videos.length == 0: Rectangle {
             x: (parent.width - self.width) / 2;
-            y: 166px;
-            width: 800px;
+            y: root.portrait ? 340px : 166px;
+            width: min(800px, parent.width - 80px);
             height: 370px;
             background: Theme.surface;
             border-width: 1px;
@@ -3952,17 +4086,18 @@ export component QuackYouTubeApp inherits Rectangle {
             }
         }
 
-        // 3x2 crisp 16:9 thumbnail grid (356x200 each).
+        // 3x2 (landscape) or 2-col (portrait) crisp 16:9 thumbnail grid.
         if root.videos.length > 0: Flickable {
-            x: 82px;
+            x: root.grid-x;
             y: 148px;
-            width: 1116px;
-            height: 428px;
-            content-height: max(self.height, ceil(root.videos.length / 3) * 220px - 20px);
+            width: root.grid-w;
+            height: root.height - 372px;
+            content-height: max(self.height, ceil(root.videos.length / root.grid-cols) * 220px - 20px);
 
             for v[i] in root.videos: YouTubeCard {
-                x: mod(i, 3) * (356px + 24px);
-                y: floor(i / 3) * (200px + 20px);
+                width: root.card-w;
+                x: mod(i, root.grid-cols) * (root.card-w + root.card-gap);
+                y: floor(i / root.grid-cols) * (200px + 20px);
                 video: v;
                 still: root.still;
                 clicked(id) => { root.video-clicked(id); }
@@ -4133,9 +4268,9 @@ export component QuackYouTubeApp inherits Rectangle {
         // 16:9 video frame centered on #000000.
         Image {
             x: 0;
-            y: 40px;
-            width: 1280px;
-            height: 720px;
+            width: parent.width;
+            height: min(parent.height - 80px, parent.width * 9 / 16);
+            y: (parent.height - self.height) / 2;
             source: root.frame;
             image-fit: cover;
         }
@@ -4152,7 +4287,7 @@ export component QuackYouTubeApp inherits Rectangle {
         // Bottom scrim.
         Rectangle {
             x: 0;
-            y: 520px;
+            y: parent.height - 280px;
             width: parent.width;
             height: 280px;
             background: @linear-gradient(180deg, #00000000 0%, #00000099 42%, #000000eb 100%);
@@ -4195,8 +4330,8 @@ export component QuackYouTubeApp inherits Rectangle {
         // Thin warm-gold scrubber bar + tabular timestamps.
         Rectangle {
             x: 64px;
-            y: 620px;
-            width: 1152px;
+            y: parent.height - 180px;
+            width: parent.width - 128px;
             height: 4px;
             border-radius: 2px;
             background: #ffffff33;
@@ -4211,8 +4346,8 @@ export component QuackYouTubeApp inherits Rectangle {
             }
         }
         Rectangle {
-            x: 64px + max(6px, 1152px * clamp(root.progress, 0.0, 1.0)) - 6px;
-            y: 616px;
+            x: 64px + max(6px, (parent.width - 128px) * clamp(root.progress, 0.0, 1.0)) - 6px;
+            y: parent.height - 184px;
             width: 12px;
             height: 12px;
             border-radius: 6px;
@@ -4221,15 +4356,15 @@ export component QuackYouTubeApp inherits Rectangle {
 
         Text {
             x: 64px;
-            y: 634px;
+            y: parent.height - 166px;
             text: root.position;
             font-family: "Inter Tnum";
             font-size: 18px;
             color: #efe9dfcc;
         }
         Text {
-            x: 1216px - self.preferred-width;
-            y: 634px;
+            x: parent.width - 64px - self.preferred-width;
+            y: parent.height - 166px;
             width: self.preferred-width;
             text: root.duration;
             font-family: "Inter Tnum";
@@ -4240,7 +4375,7 @@ export component QuackYouTubeApp inherits Rectangle {
         // Clean centered circular glass transport controls (-10s, Play/Pause, +10s, Stop).
         Rectangle {
             x: (parent.width - 332px) / 2;
-            y: 676px;
+            y: parent.height - 124px;
             width: 332px;
             height: 76px;
 
@@ -4311,12 +4446,14 @@ export component QuackAirPlayApp inherits Rectangle {
     callback talk-clicked();
     callback apps-clicked();
 
-    property <length> cover-size: root.lyrics-open ? 280px : 360px;
+    property <bool> portrait: root.width < root.height;
+    property <length> cover-size: root.portrait ? (root.lyrics-open ? 240px : 360px)
+        : (root.lyrics-open ? 280px : 360px);
     property <length> cover-radius: root.lyrics-open ? 25px : 32px;
     property <string> source-caption: root.source != "" ? root.source : "Music · AirPlay";
 
-    width: 1280px;
-    height: 800px;
+    width: 100%;
+    height: 100%;
     background: #000000;
 
     // Top-left optically centered Back button.
@@ -4332,9 +4469,9 @@ export component QuackAirPlayApp inherits Rectangle {
 
     // Quiet top title when idle, or subtle AirPlay source pill when playing.
     if !root.playing: Text {
-        x: 160px;
+        x: 112px;
         y: 26px;
-        width: parent.width - 320px;
+        width: parent.width - 224px;
         height: 48px;
         text: "AirPlay";
         font-size: 32px;
@@ -4346,7 +4483,7 @@ export component QuackAirPlayApp inherits Rectangle {
 
     // Top-right quiet lyrics toggle button (only when playing; gold highlight when lyrics active).
     if root.playing: QuackCornerButton {
-        x: 1194px;
+        x: parent.width - 86px;
         y: 18px;
         icon: QuackIcons.lyrics;
         active: root.lyrics-open;
@@ -4355,15 +4492,17 @@ export component QuackAirPlayApp inherits Rectangle {
         }
     }
 
-    // ---- Active Playing Stage (hero centered cover <-> 60 fps split cover + synced lyrics) ----
+    // ---- Active Playing Stage (hero centered cover <-> 60 fps split/vertical cover + synced lyrics) ----
     if root.playing: Rectangle {
         width: parent.width;
         height: parent.height;
 
-        // Animated Album Cover Art (360x360 centered hero -> 280x280 left stage in Lyrics mode).
+        // Animated Album Cover Art.
         cover-box := Rectangle {
-            x: root.lyrics-open ? 108px : (parent.width - 360px) / 2;
-            y: root.lyrics-open ? 124px : 88px;
+            x: root.portrait ? (parent.width - root.cover-size) / 2
+                : (root.lyrics-open ? 108px : (parent.width - 360px) / 2);
+            y: root.portrait ? (root.lyrics-open ? 96px : 180px)
+                : (root.lyrics-open ? 124px : 88px);
             width: root.cover-size;
             height: root.cover-size;
             border-radius: root.cover-radius;
@@ -4429,13 +4568,13 @@ export component QuackAirPlayApp inherits Rectangle {
             }
         }
 
-        // Track title + artist + source (centered below 360px hero cover when lyrics closed).
+        // Track title + artist + source (centered below cover; stays centered in portrait even with lyrics).
         Rectangle {
-            x: 140px;
-            y: 472px;
-            width: 1000px;
+            x: root.portrait ? 48px : 140px;
+            y: root.portrait ? (root.lyrics-open ? 364px : 576px) : 472px;
+            width: root.portrait ? parent.width - 96px : 1000px;
             height: 112px;
-            opacity: root.lyrics-open ? 0.0 : 1.0;
+            opacity: root.portrait || !root.lyrics-open ? 1.0 : 0.0;
             visible: self.opacity > 0.01;
             animate opacity { duration: root.still ? 0ms : 220ms; easing: ease-out; }
 
@@ -4444,7 +4583,7 @@ export component QuackAirPlayApp inherits Rectangle {
                 y: 0;
                 width: parent.width;
                 text: root.title != "" ? root.title : "Now Playing";
-                font-size: 34px;
+                font-size: root.portrait && root.lyrics-open ? 28px : 34px;
                 font-weight: 500;
                 color: Theme.text;
                 horizontal-alignment: center;
@@ -4452,23 +4591,23 @@ export component QuackAirPlayApp inherits Rectangle {
             }
             Text {
                 x: 0;
-                y: 48px;
+                y: root.portrait && root.lyrics-open ? 40px : 48px;
                 width: parent.width;
                 text: root.artist != "" ? (root.artist + " · " + root.source-caption) : root.source-caption;
-                font-size: 21px;
+                font-size: root.portrait && root.lyrics-open ? 19px : 21px;
                 color: Theme.text-2;
                 horizontal-alignment: center;
                 overflow: elide;
             }
         }
 
-        // Stacked left metadata beneath 280px cover when lyrics are open.
+        // Stacked left metadata beneath 280px cover when lyrics are open (landscape only).
         Rectangle {
             x: 108px;
             y: 428px;
             width: 316px;
             height: 140px;
-            opacity: root.lyrics-open ? 1.0 : 0.0;
+            opacity: !root.portrait && root.lyrics-open ? 1.0 : 0.0;
             visible: self.opacity > 0.01;
             animate opacity { duration: root.still ? 0ms : 260ms; easing: ease-out; }
 
@@ -4502,12 +4641,12 @@ export component QuackAirPlayApp inherits Rectangle {
             }
         }
 
-        // Apple Music-inspired synced lyrics stage on the right half (pure #000000, zero clutter).
+        // Apple Music-inspired synced lyrics stage (right half in landscape, centered vertical stack in portrait).
         Rectangle {
-            x: root.lyrics-open ? 464px : 504px;
-            y: 112px;
-            width: 720px;
-            height: 472px;
+            x: root.portrait ? 56px : (root.lyrics-open ? 464px : 504px);
+            y: root.portrait ? 464px : 112px;
+            width: root.portrait ? parent.width - 112px : 720px;
+            height: root.portrait ? max(300px, parent.height - 624px) : 472px;
             opacity: root.lyrics-open ? 1.0 : 0.0;
             visible: self.opacity > 0.01;
             animate opacity {
@@ -4589,7 +4728,7 @@ export component QuackAirPlayApp inherits Rectangle {
         // Sleek centered circular transport controls above the ~48px bottom safe-area margin.
         Rectangle {
             x: (parent.width - 332px) / 2;
-            y: 672px;
+            y: parent.height - 128px;
             width: 332px;
             height: 76px;
 
@@ -4640,9 +4779,10 @@ export component QuackAirPlayApp inherits Rectangle {
 
     // ---- Idle Ready Card ----
     if !root.playing: Rectangle {
-        x: (parent.width - 680px) / 2;
-        y: 210px;
-        width: 680px;
+        property <length> card-w: min(680px, parent.width - 80px);
+        x: (parent.width - self.card-w) / 2;
+        y: root.portrait ? 410px : 210px;
+        width: self.card-w;
         height: 244px;
         border-radius: 28px;
         background: Theme.surface;
@@ -4812,6 +4952,9 @@ export component QuackSettingsPage inherits Rectangle {
     in property <string> focus-mode: "off";
     in property <string> focus-subtitle: "";
     callback focus-changed(string);
+    in-out property <string> orientation-mode: "auto";
+    in property <bool> orientation-sensor-available: true;
+    callback orientation-mode-changed(string);
     in property <string> ha-status: "Connected";
     in property <string> youtube-status: "TV code";
     in property <string> calendar-status: "Linked";
@@ -4837,8 +4980,12 @@ export component QuackSettingsPage inherits Rectangle {
     callback talk-clicked();
     callback apps-clicked();
 
-    width: 1280px;
-    height: 800px;
+    property <bool> portrait: root.width < root.height;
+    property <length> col-x: root.portrait ? 40px : 82px;
+    property <length> col-w: root.portrait ? root.width - 80px : 544px;
+
+    width: 100%;
+    height: 100%;
     background: #000000;
 
     QuackCornerButton {
@@ -4853,9 +5000,9 @@ export component QuackSettingsPage inherits Rectangle {
     }
 
     Text {
-        x: 200px;
+        x: 112px;
         y: 26px;
-        width: parent.width - 400px;
+        width: parent.width - 224px;
         height: 48px;
         text: "Settings";
         font-size: 32px;
@@ -4865,14 +5012,14 @@ export component QuackSettingsPage inherits Rectangle {
         vertical-alignment: center;
     }
 
-    // ---- Left column: Clock Face, Apps View, Focus (x=82, w=544, y=120..496) ----
+    // ---- Left / Upper column: Clock Face, Apps View, Focus ----
     // Strict 2-tier Settings typography: 20px primary labels/options/buttons, 14px eyebrows/subtitles.
     // Volume & Brightness live exclusively in the top-down Control Tray.
     Rectangle {
-        x: 82px;
-        y: 120px;
-        width: 544px;
-        height: 376px;
+        x: root.col-x;
+        y: root.portrait ? 104px : 120px;
+        width: root.col-w;
+        height: root.portrait ? 504px : 376px;
 
         // 1. Clock Face (4 equal segments + Gallery button opening the full visual Clock Face Editor)
         Rectangle {
@@ -5030,11 +5177,11 @@ export component QuackSettingsPage inherits Rectangle {
         }
     }
 
-    // ---- Right column: Characters, Presence Auto-Sync, Allow Camera (x=654, w=544, y=120..496) ----
+    // ---- Right / Lower column: Characters, Presence Auto-Sync, Allow Camera ----
     Rectangle {
-        x: 654px;
-        y: 120px;
-        width: 544px;
+        x: root.portrait ? root.col-x : 654px;
+        y: root.portrait ? 624px : 120px;
+        width: root.col-w;
         height: 376px;
 
         // 1. Characters
@@ -5192,6 +5339,54 @@ export component QuackSettingsPage inherits Rectangle {
                 toggled(allow) => {
                     root.camera-allow-changed(allow);
                 }
+            }
+        }
+    }
+
+    // ---- Orientation (Auto | Landscape | Portrait): symmetric full-width card below columns in
+    // landscape (preserving exact x/y of cards 1..6) and 4th stacked card in portrait ----
+    Rectangle {
+        x: root.col-x;
+        y: root.portrait ? 496px : 512px;
+        width: root.portrait ? root.col-w : 1116px;
+        height: root.portrait ? 112px : 98px;
+        border-radius: 24px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        Text {
+            x: 24px;
+            y: root.portrait ? 16px : 12px;
+            text: "ORIENTATION";
+            font-size: 14px;
+            font-weight: 500;
+            letter-spacing: 1.4px;
+            color: Theme.text-3;
+        }
+        Text {
+            x: parent.width - 24px - self.preferred-width;
+            y: root.portrait ? 16px : 12px;
+            text: root.orientation-sensor-available ? "Follows stand angle" : "Manual lock";
+            font-size: 14px;
+            color: Theme.text-3;
+        }
+        SettingsSegmentBar {
+            x: 18px;
+            y: root.portrait ? 50px : 40px;
+            width: parent.width - 36px;
+            opt0: root.orientation-sensor-available ? "Auto" : "Landscape";
+            opt1: root.orientation-sensor-available ? "Landscape" : "Portrait";
+            opt2: root.orientation-sensor-available ? "Portrait" : "";
+            selected: root.orientation-sensor-available
+                ? (root.orientation-mode == "portrait" ? 2 : root.orientation-mode == "landscape" ? 1 : 0)
+                : (root.orientation-mode == "portrait" ? 1 : 0);
+            still: root.still;
+            picked(i) => {
+                root.orientation-mode = root.orientation-sensor-available
+                    ? (i == 2 ? "portrait" : i == 1 ? "landscape" : "auto")
+                    : (i == 1 ? "portrait" : "landscape");
+                root.orientation-mode-changed(root.orientation-mode);
             }
         }
     }

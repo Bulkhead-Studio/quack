@@ -100,8 +100,8 @@ export component QuackFamilyStage inherits Rectangle {
     // Keep in sync with Rust's exit delay before dropping a `leaving` member.
     out property <duration> exit-ms: (root.still || root.night) ? 0ms : 320ms;
 
-    width: 1280px;
-    height: 800px;
+    width: 100%;
+    height: 100%;
     background: transparent;
 
     for m in root.members: FamilyMember {
@@ -655,16 +655,22 @@ export component QuackMintHomeApp inherits Rectangle {
     property <bool> empty: root.ready && root.devices.length == 0;
     property <bool> has-scenes: root.ready && root.scenes.length > 0;
     property <bool> has-filter-bar: root.ready && (root.rooms.length > 0 || root.devices.length > 0 || root.selected-room != "");
-    property <int> safe-page-size: clamp(root.page-size, 4, 24);
+    property <bool> portrait: root.width < root.height;
+    property <int> safe-page-size: root.portrait ? min(8, clamp(root.page-size, 4, 24)) : clamp(root.page-size, 4, 24);
     property <int> total-pages: max(1, ceil(root.devices.length / root.safe-page-size));
     property <int> clamped-page: clamp(root.page-index, 0, root.total-pages - 1);
     property <int> page-start: root.clamped-page * root.safe-page-size;
     property <int> page-tile-count: clamp(root.devices.length - root.page-start, 0, root.safe-page-size);
-    property <length> band-x: 82px;
-    property <length> band-w: 1116px;
+    property <int> grid-cols: root.portrait ? 2 : 4;
+    property <length> band-x: root.portrait ? 40px : 82px;
+    property <length> band-w: root.width - root.band-x * 2;
+    property <length> tile-gap: 20px;
+    property <length> tile-w: root.portrait ? (root.band-w - root.tile-gap) / 2 : 264px;
+    property <length> tile-h: root.portrait ? 196px : 196px;
+    property <length> presence-y: root.height - 136px;
     property <length> grid-y: root.has-scenes ? (root.has-filter-bar ? 236px : 176px)
         : (root.has-filter-bar ? 156px : 104px);
-    property <length> grid-h: 644px - root.grid-y;
+    property <length> grid-h: root.presence-y - 20px - root.grid-y;
 
     // Lock confirm sheet.
     property <bool> confirm-open: false;
@@ -686,8 +692,8 @@ export component QuackMintHomeApp inherits Rectangle {
         }
     }
 
-    width: 1280px;
-    height: 800px;
+    width: 100%;
+    height: 100%;
     background: #000000;
 
     QuackCornerButton {
@@ -700,9 +706,9 @@ export component QuackMintHomeApp inherits Rectangle {
         }
     }
     Text {
-        x: 240px;
+        x: 112px;
         y: 26px;
-        width: parent.width - 480px;
+        width: parent.width - 224px;
         height: 48px;
         text: root.title;
         font-size: 32px;
@@ -864,12 +870,14 @@ export component QuackMintHomeApp inherits Rectangle {
         y: root.grid-y;
         width: root.band-w;
         height: root.grid-h;
-        content-height: max(self.height, ceil(root.page-tile-count / 4) * 216px - 20px);
+        content-height: max(self.height, ceil(root.page-tile-count / root.grid-cols) * (root.tile-h + root.tile-gap) - root.tile-gap);
         for slot in root.page-tile-count: MintDeviceTile {
             property <int> dev-idx: root.page-start + slot;
             property <MintDevice> dev: root.devices[self.dev-idx];
-            x: mod(slot, 4) * (264px + 20px);
-            y: floor(slot / 4) * (196px + 20px);
+            width: root.tile-w;
+            height: root.tile-h;
+            x: mod(slot, root.grid-cols) * (root.tile-w + root.tile-gap);
+            y: floor(slot / root.grid-cols) * (root.tile-h + root.tile-gap);
             tile: self.dev;
             still: root.still;
             locks-controllable: root.locks-controllable;
@@ -919,7 +927,7 @@ export component QuackMintHomeApp inherits Rectangle {
     // ---- Band 3: Household Presence strip ----
     Rectangle {
         x: root.band-x;
-        y: 664px;
+        y: root.presence-y;
         width: root.band-w;
         height: 96px;
         border-radius: 28px;
@@ -928,26 +936,26 @@ export component QuackMintHomeApp inherits Rectangle {
         border-color: Theme.line;
 
         Text {
-            x: 28px;
-            width: 150px;
+            x: root.portrait ? 18px : 28px;
+            width: root.portrait ? 96px : 150px;
             height: parent.height;
             text: root.presence-label;
-            font-size: 18px;
+            font-size: root.portrait ? 15px : 18px;
             font-weight: 500;
-            letter-spacing: 0.6px;
+            letter-spacing: 0.4px;
             color: Theme.text-3;
             vertical-alignment: center;
             overflow: elide;
         }
         Flickable {
-            x: 180px;
+            x: root.portrait ? 118px : 180px;
             y: 20px;
-            width: parent.width - 180px - guest.width - 40px;
+            width: max(80px, parent.width - (root.portrait ? 118px : 180px) - guest.width - (root.portrait ? 22px : 32px));
             height: 56px;
             content-width: max(self.width, people-row.preferred-width);
             people-row := HorizontalLayout {
                 height: 56px;
-                spacing: 10px;
+                spacing: root.portrait ? 8px : 10px;
                 for p in root.people: MintPresencePill {
                     person: p;
                     still: root.still;
@@ -955,11 +963,11 @@ export component QuackMintHomeApp inherits Rectangle {
             }
         }
         guest := MintGuestToggle {
-            x: parent.width - self.width - 20px;
+            x: parent.width - self.width - (root.portrait ? 14px : 20px);
             y: 20px;
             enabled: root.ready && root.guest-available;
             on: root.guest-mode;
-            label: root.guest-label;
+            label: root.portrait && root.guest-label == "Guest mode" ? "Guest" : root.guest-label;
             still: root.still;
             toggled(on) => { root.guest-mode-toggled(on); }
         }
