@@ -27,7 +27,8 @@ contributor or a coding assistant: [docs/android-port.md](docs/android-port.md).
 | `crates/reflex` | the closed Vosk grammar (`characters/*/grammar/<lang>.toml`) and the `home-companion-reflex` helper |
 | `crates/wyoming` | Wyoming protocol, the satellite server and a fake Home Assistant for tests |
 | `crates/brain` | `home-companion-brain`: MCP tools for Home Assistant's agent, memory (SQLite FTS5), reminders, gates |
-| `crates/character`, `crates/locale` | character packages (`characters/`), the body's words (`locales/`) |
+| `crates/quack-agent` | Project Quack modular `adk-rust` voice runtime, 37-tool governed registry, SQLite FTS5 Pack/memory store, loopback HTTP MCP (`127.0.0.1:8765`), `quackctl` |
+| `crates/character`, `crates/locale` | character packages (`characters/`: `alfred`, `guy`, `character_a`, `character_c`, `character_b`), the body's words (`locales/`) |
 | `crates/webview-*` | the protocol and test tools of the Home Assistant view helper (`web/`, C) |
 | `crates/spike-*` | M0 experiments, kept for measurements |
 
@@ -59,3 +60,4 @@ Device build (arm64, from an amd64 Debian with the arm64 multiarch libraries): `
 - Never control locks, alarms, doors, gates or garage doors by voice; covers and valves only after a yes.
 - Commits small and described (what and why). Do not change the design, the licenses or the public repos'
   history; open a question instead.
+- **Project Quack v0 invariants:** When `[quack] enabled = true`, `UiOptions::quack_managed_character` must stay `true` so `QuackUiDriver` + `CharacterSwitcher` (wired *after* `Ui::new()`) exclusively own stage poses/props without Alfred overwrites (guarded by `quack_appliance_e2e` scenario 4). Always install `rustls::crypto::ring::default_provider()` before WSS connects. Run `./tools/check-spdx.sh` and `./tools/check-private.sh` before every commit. Keep `rusqlite` aligned across workspace crates (`0.37`).
