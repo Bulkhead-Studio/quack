@@ -1203,6 +1203,7 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
         stage: "Pose 4/8".into(),
         progress: 0.50,
         just_settled: false,
+        ..Default::default()
     });
     assert_eq!(gen_idx, 4);
     assert_eq!(w.character_tile_count(), 5);
@@ -1231,6 +1232,7 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
         stage: String::new(),
         progress: 1.0,
         just_settled: true,
+        ..Default::default()
     });
     assert_eq!(
         settled_idx, gen_idx,
