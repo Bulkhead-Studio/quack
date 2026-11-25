@@ -2180,6 +2180,8 @@ def main() -> int:
         parser.error("--stage-height expects ID=CM with a whole-centimeter measurement")
 
     if args.unit01:
+        if args.dispatch not in (None, "evdev"):
+            parser.error("--unit01 requires --dispatch evdev")
         default_unit = Path(
             os.environ.get("QUACK_UNIT_DIR")
             or Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "quack/units/unit01"
