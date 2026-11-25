@@ -39,6 +39,19 @@ contributor or a coding assistant: [docs/android-port.md](docs/android-port.md).
 - **Linux-first, similar-hardware-facing & multi-board testable:** Target Linux touchscreen appliances broadly, treating Lenovo ThinkSmart View (`msm8953` / Adreno 506) as **Reference Board #1** behind a declarative `BoardProfile` (`boards/*.toml`) and standard Linux subsystem abstractions (`DRM/KMS`/`fbdev`, ALSA, `evdev`, `sysfs`/IIO, kernel HCI `btproxy`, `libcamera`/V4L2, `SLINT_SCALE_FACTOR`) so Quack can be generalized and tested cleanly on other Linux touchscreens, SBCs, and desktops without hardcoded GPIOs or board-specific branches in core app logic.
 - **Mandatory pre-public gate (remove personal character kits before going public):** Keep only the generic reference kit (`characters/alfred/`) in public `quack`. Before making this repository public, remove any personal household character kits tracked in `characters/`, move them to private storage (`/var/lib/home-companion/packs/characters/`), scrub those paths from git history (`git filter-repo`), and enforce the `characters/` allowlist in `./tools/check-private.sh`.
 
+## Agentic-First Workflow Design
+
+For any new or materially changed workflow, consider whether a configurable `DecisionProvider`
+can choose the next eligible action from the goal and current facts. Consider replacing a whole
+rule tree with an agent that observes each result and chooses again when the state changes.
+For every new or materially changed hardcoded workflow rule, record what it decides and why code
+should make that choice in the change or PR rationale. Cite the guarantee, explicit instruction,
+single eligible action, offline or latency requirement, or measured accuracy and cost that justify it.
+
+For model-driven choices, document the facts and actions supplied, the fallback, and evaluation of
+representative outcomes and failures. Rust owns permissions, explicit user choices, state transitions,
+resource and time bounds, execution, readback, and cancellation.
+
 ## Map
 
 | Crate | What |

@@ -1622,7 +1622,7 @@ export component CompanionWindow inherits Window {
         }
         if root.stage-arrival-greeting-opacity > 0: Rectangle {
             x: root.stage-arrival-x * 1px; y: root.stage-arrival-y * 1px + root.stage-arrival-h * 1px + 8px;
-            width: min(230px, max(128px, root.stage-arrival-w * 1px + 40px)); height: 32px; border-radius: 16px;
+            width: min(208px, max(126px, root.stage-arrival-w * 1px)); height: 32px; border-radius: 16px;
             background: #19150d; border-width: 1px; border-color: #b99347;
             opacity: root.stage-arrival-greeting-opacity;
             Text { width: parent.width - 12px; height: parent.height; text: root.stage-arrival-greeting; color: #f1dfb5; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
