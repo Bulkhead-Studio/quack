@@ -71,13 +71,14 @@ class TouchJourney:
     def entities(self):
         return {entity["entity_id"]: entity for entity in self.call("home.list")["entities"]}
 
-    def visible_value(self, value, element_id=None):
+    def visible_value(self, value, element_id=None, *, min_height=0):
         return any(
             e.get("label") == value and (element_id is None or e.get("id") == element_id)
+            and e["bounds"][3] >= min_height
             for e in self.elements()
         )
 
-    def change_and_verify(self, entity, field, expected, action, visible, *, element_id=None):
+    def change_and_verify(self, entity, field, expected, action, visible, **readout):
         baseline = self.entities()
         previous = baseline[entity]["attributes"][field]
         require(previous != expected, f"{entity} {field} already at {expected} before the touch")
@@ -98,7 +99,7 @@ class TouchJourney:
         changed = sorted(key for key in observed.keys() | expected_entities.keys()
                          if observed.get(key) != expected_entities.get(key))
         require(not changed, f"unexpected fixture entity changes: {changed}")
-        require(self.visible_value(visible, element_id), f"control sheet did not show {visible!r}")
+        require(self.visible_value(visible, **readout), f"control sheet did not show {visible!r}")
 
     def check_tray(self):
         self.open_page("clock", "home")
@@ -159,12 +160,13 @@ def home_control_sequence(journey, seed, negative_control=False):
             journey.change_and_verify(
                 CLIMATE, "temperature", target,
                 lambda: journey.tap(f"thermostat {direction}", element_id=f"MintDeviceSheet::{direction}-touch"),
-                f"{target:g}°",
+                # Match the 68px target dial readout to exclude the 40px room temperature.
+                f"{target:g}°", min_height=60,
             )
             journey.capture(f"feature-{seed}-climate", annotate=True, expected_size=size)
             journey.close_sheet()
             journey.open_sheet("Living Room", "Thermostat", CLIMATE)
-            require(journey.visible_value(f"{target:g}°"), "thermostat value lost on reopen")
+            require(journey.visible_value(f"{target:g}°", min_height=60), "thermostat value lost on reopen")
         else:
             percentage = f"{fan_target}%"
             journey.open_sheet("Bedroom", "Bedroom Ceiling Fan", FAN)
