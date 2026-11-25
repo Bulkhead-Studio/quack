@@ -329,6 +329,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_frame_rect(&self, x: f32, y: f32, w: f32, h: f32);
     fn set_character_name(&self, s: &str);
     fn set_character_background(&self, c: Color);
+    fn set_character_scale(&self, scale: f32);
     fn set_color_listening(&self, c: Color);
     fn set_color_thinking(&self, c: Color);
     fn set_color_speaking(&self, c: Color);
@@ -863,6 +864,9 @@ macro_rules! impl_screen {
             }
             fn set_character_background(&self, c: Color) {
                 $m::CompanionWindow::set_character_background(self, c)
+            }
+            fn set_character_scale(&self, scale: f32) {
+                $m::CompanionWindow::set_character_scale(self, scale)
             }
             fn set_color_listening(&self, c: Color) {
                 $m::CompanionWindow::set_color_listening(self, c)

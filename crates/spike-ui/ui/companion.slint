@@ -1420,6 +1420,11 @@ export component CompanionWindow inherits Window {
     property <length> dialog-cx: CasaBridge.visible || root.mirror-t > 0.001 ? root.width / 2 : root.desk-cx;
     out property <length> character-top: 38px;
     out property <length> character-height: 724px;
+    // Declarative role scale for single-character stage (e.g. child/pet proportional to adults,
+    // bottom-anchored to the exact same floor line).
+    in property <float> character-scale: 1.0;
+    property <length> stage-pose-height: root.character-height * clamp(root.character-scale, 0.35, 1.0);
+    property <length> stage-pose-top: root.character-top + root.character-height - self.stage-pose-height;
     // Legacy action band slots for unchanged secondary Alfred pages.
     property <length> slot-left: Grid.col-cx - Grid.slot-dx - Grid.slot-width / 2;
     property <length> slot-mid: Grid.col-cx - Grid.slot-width / 2;
@@ -1499,8 +1504,8 @@ export component CompanionWindow inherits Window {
         // Outgoing character pose gliding smoothly out (-24px, opacity 1 -> 0) during live switch.
         if root.outgoing-pose.width > 0 && root.character-swap-t < 0.999: Image {
             x: root.character-cx - self.width / 2 - 24px * root.character-swap-t;
-            y: root.character-top;
-            height: root.character-height;
+            y: root.stage-pose-top;
+            height: root.stage-pose-height;
             width: root.outgoing-pose.height > 0 ? self.height * root.outgoing-pose.width / root.outgoing-pose.height : 0px;
             source: root.outgoing-pose;
             image-fit: fill;
@@ -1509,8 +1514,8 @@ export component CompanionWindow inherits Window {
         // Active / incoming character pose gliding smoothly in (+24px -> 0, opacity 0 -> 1).
         Image {
             x: root.character-cx - self.width / 2 + 24px * (1.0 - root.character-swap-t);
-            y: root.character-top;
-            height: root.character-height;
+            y: root.stage-pose-top;
+            height: root.stage-pose-height;
             width: root.pose.height > 0 ? self.height * root.pose.width / root.pose.height : 0px;
             source: root.pose;
             image-fit: fill;

@@ -113,8 +113,27 @@ impl MemberRole {
     fn stage_height(self) -> i32 {
         match self {
             MemberRole::Adult | MemberRole::Guest => MAX_UNIT_HEIGHT,
-            MemberRole::Child => 285,
+            MemberRole::Child => 220,
             MemberRole::Pet => 310,
+        }
+    }
+
+    /// Proportional scale factor when shown alone on the single-character Clock stage
+    /// (bottom-anchored to the floor line so a toddler/baby stays realistically proportional).
+    pub fn single_stage_scale(self) -> f32 {
+        match self {
+            MemberRole::Adult | MemberRole::Guest => 1.0,
+            MemberRole::Pet => 0.58,
+            MemberRole::Child => 0.45,
+        }
+    }
+
+    /// Proportional height fraction inside Character Library portrait cards (bottom-anchored).
+    pub fn card_portrait_scale(self) -> f32 {
+        match self {
+            MemberRole::Adult | MemberRole::Guest => 1.0,
+            MemberRole::Pet => 0.70,
+            MemberRole::Child => 0.54,
         }
     }
 
@@ -172,6 +191,18 @@ pub struct PresenceConfig {
     pub aliases: HashMap<String, String>,
     pub guest_entity: Option<String>,
     pub occupancy_entity: Option<String>,
+}
+
+impl PresenceConfig {
+    /// Declarative role lookup for an installed character kit slug (defaults to `Adult`).
+    pub fn role_for_kit(&self, kit_id: &str) -> MemberRole {
+        let needle = kit_id.trim().to_ascii_lowercase();
+        self.roles
+            .iter()
+            .find(|(k, _)| k.trim().to_ascii_lowercase() == needle)
+            .map(|(_, r)| *r)
+            .unwrap_or(MemberRole::Adult)
+    }
 }
 
 /// One HA entity state, borrowed from a `/api/states` array or a WebSocket `state_changed`.
@@ -1686,7 +1717,7 @@ mod tests {
             }
             if n >= 3 {
                 let (right, child) = (slots[1], slots[2]);
-                assert_eq!(child.height, 285);
+                assert_eq!(child.height, 220);
                 assert!((right.x..right.right()).contains(&child.x));
                 assert!(child.z_order > right.z_order && child.bottom() > right.bottom());
             }

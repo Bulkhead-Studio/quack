@@ -512,6 +512,9 @@ impl QuackRuntime {
             sessions.clone(),
             jobs.clone(),
         )?);
+        if cfg.strict_disk_packs {
+            let _ = pack_index.sync_disk_packs(&packs_root, &sounds);
+        }
 
         let character_provider = cfg
             .character_provider

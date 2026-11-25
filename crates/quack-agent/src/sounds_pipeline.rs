@@ -1145,6 +1145,8 @@ impl SoundsPipeline {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from),
+            category: None,
+            thumb: None,
             tags: match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(q) => vec![
                     q.to_string(),

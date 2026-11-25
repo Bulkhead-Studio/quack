@@ -721,7 +721,9 @@ impl TimerStore {
 /// One visual image asset belonging to a Sound Pack (multi-photo support).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SoundImage {
+    #[serde(default)]
     pub id: String,
+    #[serde(alias = "file")]
     pub path: String,
     #[serde(default)]
     pub thumb_path: Option<String>,
@@ -749,7 +751,9 @@ impl SoundImage {
 /// One audio take belonging to a Sound Pack (multi-take support).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SoundTake {
+    #[serde(default)]
     pub id: String,
+    #[serde(alias = "file")]
     pub path: String,
     /// Optional localized human-readable variation labels (e.g. `en -> "Mallard call"`).
     /// NEVER falls back to internal IDs like `"duck-take-1"` or `"lion-take-1"`.
@@ -797,7 +801,9 @@ impl SoundTake {
 pub struct SoundPackTomlManifest {
     #[serde(default = "default_pack_schema_v2")]
     pub schema_version: u32,
+    #[serde(default, alias = "canonical_id")]
     pub id: String,
+    #[serde(default)]
     pub subject: String,
     #[serde(default)]
     pub title: String,
@@ -810,10 +816,14 @@ pub struct SoundPackTomlManifest {
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub thumb: Option<String>,
+    #[serde(default)]
     pub generated: bool,
     #[serde(default)]
     pub pinned: bool,
-    #[serde(default)]
+    #[serde(default, alias = "photos")]
     pub images: Vec<SoundImage>,
     #[serde(default)]
     pub takes: Vec<SoundTake>,
@@ -947,7 +957,7 @@ impl SoundPackEntry {
                 parsed.id.clone()
             };
             let subject = if parsed.subject.trim().is_empty() {
-                id.replace('-', " ")
+                id.replace(['-', '_'], " ")
             } else {
                 parsed.subject.clone()
             };
@@ -960,13 +970,27 @@ impl SoundPackEntry {
                 subject.clone()
             };
             titles.entry("en".into()).or_insert_with(|| title.clone());
+            let top_thumb = parsed
+                .thumb
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(resolve_rel)
+                .filter(|p| Path::new(p).is_file());
 
             let mut images: Vec<SoundImage> = parsed
                 .images
                 .into_iter()
-                .map(|mut img| {
+                .enumerate()
+                .map(|(idx, mut img)| {
+                    if img.id.trim().is_empty() {
+                        img.id = format!("{id}-img-{}", idx + 1);
+                    }
                     img.path = resolve_rel(&img.path);
-                    img.thumb_path = img.thumb_path.map(|tp| resolve_rel(&tp));
+                    img.thumb_path = img
+                        .thumb_path
+                        .map(|tp| resolve_rel(&tp))
+                        .or_else(|| (idx == 0).then(|| top_thumb.clone()).flatten());
                     img
                 })
                 .filter(|img| Path::new(&img.path).is_file())
@@ -982,7 +1006,11 @@ impl SoundPackEntry {
             let mut takes: Vec<SoundTake> = parsed
                 .takes
                 .into_iter()
-                .map(|mut take| {
+                .enumerate()
+                .map(|(idx, mut take)| {
+                    if take.id.trim().is_empty() {
+                        take.id = format!("{id}-take-{}", idx + 1);
+                    }
                     take.path = resolve_rel(&take.path);
                     take
                 })

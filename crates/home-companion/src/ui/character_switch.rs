@@ -1089,10 +1089,42 @@ pub(crate) fn decode_portrait_thumbnail(
     max_w: u32,
     max_h: u32,
 ) -> Result<DecodedRgba, String> {
+    decode_portrait_thumbnail_scaled(pack, max_w, max_h, 1.0)
+}
+
+/// Decodes a character's `Idle` pose thumbnail scaled by `height_scale` (clamped `0.35..=1.0`)
+/// and bottom-centered inside a `max_w × max_h` transparent RGBA plate when scaled down, so
+/// child/pet portraits stay proportional to adults in the Character Library grid.
+pub(crate) fn decode_portrait_thumbnail_scaled(
+    pack: &CharacterPackMeta,
+    max_w: u32,
+    max_h: u32,
+    height_scale: f32,
+) -> Result<DecodedRgba, String> {
     let character = character::load(&pack.dir).map_err(|errs| errs.join("; "))?;
     let (rel, crop) = character.pose(State::Idle);
     let full = decode_cropped_rgba(&pack.dir.join(rel), crop, character.background, false)?;
-    Ok(downscale_box(&full, max_w, max_h))
+    let scale = height_scale.clamp(0.35, 1.0);
+    if scale >= 0.99 {
+        return Ok(downscale_box(&full, max_w, max_h));
+    }
+    let fig_h = ((max_h as f32 * scale).round() as u32).max(1);
+    let fig = downscale_box(&full, max_w, fig_h);
+    let mut canvas = vec![0u8; (max_w * max_h * 4) as usize];
+    let x_off = (max_w.saturating_sub(fig.width)) / 2;
+    let y_off = max_h.saturating_sub(fig.height);
+    for y in 0..fig.height {
+        let src_start = (y * fig.width * 4) as usize;
+        let dst_start = (((y_off + y) * max_w + x_off) * 4) as usize;
+        let row_bytes = (fig.width * 4) as usize;
+        canvas[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&fig.pixels[src_start..src_start + row_bytes]);
+    }
+    Ok(DecodedRgba {
+        width: max_w,
+        height: max_h,
+        pixels: canvas,
+    })
 }
 
 /// Clean box-averaged downscale of `full` to fit within `max_w × max_h` (never upscales), without

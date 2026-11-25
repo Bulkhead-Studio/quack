@@ -48,8 +48,8 @@ slint = { version = "1.18.1", default-features = false, features = ["compat-1-18
 # already, the fbdev-only build needs it too.
 i-slint-core = { version = "=1.18.1", default-features = false, features = ["svg", "image-decoders"] }
 png = "0.18"
-# AirPlay cover art (JPEG or PNG), decoded here: Slint caches an image by its path.
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# AirPlay cover art & Sound Pack thumbnails/photos (JPEG, PNG, WebP).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 memmap2 = "0.9"
 libc = "0.2"
 log = { version = "0.4", features = ["kv_std"] }

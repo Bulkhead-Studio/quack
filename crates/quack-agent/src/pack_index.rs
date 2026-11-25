@@ -560,6 +560,142 @@ impl PackIndex {
         Ok(purged)
     }
 
+    /// Reconcile stale rows and scan `packs_dir` (and legacy `packs_dir/installed`) for every valid
+    /// on-disk Sound Pack (`pack.toml` / `manifest.json`), registering each into `sounds` and
+    /// upserting its localized EN/HE/RU metadata & aliases into SQLite FTS5.
+    pub fn sync_disk_packs(
+        &self,
+        packs_dir: &Path,
+        sounds: &crate::state::SoundsCatalog,
+    ) -> Result<usize, String> {
+        let _ = self.reconcile_disk(packs_dir)?;
+        let mut dirs_to_scan = Vec::new();
+        for base in [packs_dir.to_path_buf(), packs_dir.join("installed")] {
+            if let Ok(read) = std::fs::read_dir(&base) {
+                for entry in read.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let name = entry.file_name();
+                        let name_s = name.to_string_lossy();
+                        if matches!(name_s.as_ref(), "installed" | "staging" | ".staging" | ".cache")
+                        {
+                            continue;
+                        }
+                        dirs_to_scan.push(path);
+                    }
+                }
+            }
+        }
+        dirs_to_scan.sort();
+
+        let mut loaded = 0usize;
+        for dir in dirs_to_scan {
+            let Ok(entry) = crate::state::SoundPackEntry::from_pack_dir(&dir) else {
+                continue;
+            };
+            let toml_meta = std::fs::read_to_string(dir.join("pack.toml"))
+                .ok()
+                .and_then(|raw| toml::from_str::<crate::state::SoundPackTomlManifest>(&raw).ok());
+
+            let aliases_for = |lang: &str| -> String {
+                let mut terms: Vec<String> = toml_meta
+                    .as_ref()
+                    .and_then(|m| m.aliases.get(lang))
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(t) = entry.titles.get(lang)
+                    && !terms.iter().any(|x| x.eq_ignore_ascii_case(t))
+                {
+                    terms.push(t.clone());
+                }
+                if lang == "en" {
+                    let spaced = entry.id.replace(['-', '_'], " ");
+                    if !terms.iter().any(|x| x.eq_ignore_ascii_case(&spaced)) {
+                        terms.push(spaced);
+                    }
+                }
+                terms.join(", ")
+            };
+
+            let thumb_path = entry
+                .images
+                .first()
+                .and_then(|img| img.thumb_path.clone())
+                .or_else(|| {
+                    ["thumb.webp", "thumb.png", "thumb.jpg"]
+                        .iter()
+                        .map(|f| dir.join(f))
+                        .find(|p| p.is_file())
+                        .map(|p| p.display().to_string())
+                });
+            let tags = toml_meta
+                .as_ref()
+                .map(|m| {
+                    let mut t = m.tags.clone();
+                    if let Some(ref cat) = m.category
+                        && !cat.trim().is_empty()
+                    {
+                        t.push(cat.clone());
+                    }
+                    t.join(", ")
+                })
+                .unwrap_or_default();
+            let visual_format = Path::new(&entry.visual_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("webp")
+                .to_ascii_lowercase();
+            let audio_format = entry
+                .takes
+                .first()
+                .and_then(|t| Path::new(&t.path).extension().and_then(|e| e.to_str()))
+                .unwrap_or("ogg")
+                .to_ascii_lowercase();
+
+            let mut size_bytes = 0u64;
+            for img in &entry.images {
+                if let Ok(m) = std::fs::metadata(&img.path) {
+                    size_bytes += m.len();
+                }
+            }
+            for take in &entry.takes {
+                if let Ok(m) = std::fs::metadata(&take.path) {
+                    size_bytes += m.len();
+                }
+            }
+
+            let rec = PackRecord {
+                canonical_id: entry.id.clone(),
+                subject: entry.subject.clone(),
+                title: entry.title.clone(),
+                aliases_en: aliases_for("en"),
+                aliases_he: aliases_for("he"),
+                aliases_ru: aliases_for("ru"),
+                qualifier: entry.qualifier.clone().unwrap_or_default(),
+                tags,
+                generated: entry.generated,
+                pinned: entry.pinned,
+                size_bytes,
+                last_played_at: self
+                    .get(&entry.id)
+                    .ok()
+                    .flatten()
+                    .map(|existing| existing.last_played_at)
+                    .unwrap_or(0),
+                local_path: Some(dir.display().to_string()),
+                thumb_path,
+                archive_uri: None,
+                sha256: String::new(),
+                visual_format,
+                audio_format,
+            };
+            self.upsert(&rec)?;
+            sounds.register_pack(entry);
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
     /// Strict exact subject resolution for `sounds.play(subject, qualifier?)`.
     ///
     /// Matches ONLY exact `canonical_id`, normalized exact `subject`, normalized exact `title`,
@@ -706,13 +842,15 @@ fn pack_dir_has_real_media(packs_dir: &Path, rec: &PackRecord) -> bool {
         let has_visual = ["visual.webp", "visual.jpg", "visual.jpeg", "visual.png"]
             .iter()
             .any(|f| dir.join(f).is_file())
-            || dir.join("images").is_dir()
-                && std::fs::read_dir(dir.join("images"))
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .any(|e| e.path().is_file());
+            || ["images", "photos"].iter().any(|sub| {
+                dir.join(sub).is_dir()
+                    && std::fs::read_dir(dir.join(sub))
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|e| e.path().is_file())
+            });
         if !has_visual {
             return false;
         }
@@ -1141,5 +1279,75 @@ mod tests {
         assert!(idx.get("duck").unwrap().is_some());
         assert!(idx.get("lion").unwrap().is_none());
         assert!(idx.resolve_for_play("lion", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn sync_disk_packs_loads_builder_v2_manifest_and_resolves_en_he_ru() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs_dir = dir.path().join("packs");
+        let gt_dir = packs_dir.join("garbage_truck");
+        std::fs::create_dir_all(gt_dir.join("photos")).unwrap();
+        std::fs::create_dir_all(gt_dir.join("takes")).unwrap();
+        std::fs::write(gt_dir.join("thumb.webp"), b"RIFFfakewebp").unwrap();
+        std::fs::write(gt_dir.join("photos/photo_1.webp"), b"RIFFfakewebp1").unwrap();
+        std::fs::write(gt_dir.join("takes/take_1.ogg"), b"OggSfakeopus1").unwrap();
+        std::fs::write(
+            gt_dir.join("pack.toml"),
+            r#"
+schema_version = 2
+canonical_id = "garbage_truck"
+category = "vehicles"
+pinned = true
+thumb = "thumb.webp"
+
+[titles]
+en = "Garbage Truck"
+he = "משאית זבל"
+ru = "Мусоровоз"
+
+[aliases]
+en = ["garbage truck", "trash truck"]
+he = ["משאית זבל", "אוטו זבל"]
+ru = ["мусоровоз", "мусорная машина"]
+
+[[photos]]
+file = "photos/photo_1.webp"
+width = 1280
+height = 800
+
+[[takes]]
+id = "garbage_truck-take-1"
+file = "takes/take_1.ogg"
+format = "opus"
+duration_ms = 4200
+"#,
+        )
+        .unwrap();
+
+        let idx = PackIndex::open(&dir.path().join("packs.db")).unwrap();
+        let sounds = crate::state::SoundsCatalog::empty();
+        let loaded = idx.sync_disk_packs(&packs_dir, &sounds).unwrap();
+        assert_eq!(loaded, 1);
+
+        // Surviving a second reconcile_disk proves photos/ + takes/ media detection works.
+        let purged = idx.reconcile_disk(&packs_dir).unwrap();
+        assert!(!purged.contains(&"garbage_truck".to_string()));
+
+        assert_eq!(
+            idx.resolve_for_play("garbage truck", None).unwrap().map(|h| h.canonical_id),
+            Some("garbage_truck".to_string())
+        );
+        assert_eq!(
+            idx.resolve_for_play("משאית זבל", None).unwrap().map(|h| h.canonical_id),
+            Some("garbage_truck".to_string())
+        );
+        assert_eq!(
+            idx.resolve_for_play("мусоровоз", None).unwrap().map(|h| h.canonical_id),
+            Some("garbage_truck".to_string())
+        );
+        let entry = sounds.list_packs().into_iter().find(|p| p.id == "garbage_truck").unwrap();
+        assert_eq!(entry.title_for_lang("he"), "משאית זבל");
+        assert_eq!(entry.title_for_lang("ru"), "Мусоровоз");
+        assert!(entry.images[0].thumb_path.as_deref().unwrap().ends_with("thumb.webp"));
     }
 }

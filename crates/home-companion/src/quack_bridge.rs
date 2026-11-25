@@ -32,7 +32,7 @@ use quack_agent::lyrics::{SyncedLyrics, active_lyric_window};
 use quack_agent::mcp_server;
 use quack_agent::policy::CallerPrincipal;
 use quack_agent::state::{
-    ClockFace, FocusMode, HomeAdapter, LauncherMode, SettingsPatch, SoundPackEntry,
+    ClockFace, FocusMode, HomeAdapter, LauncherMode, SettingsPatch,
 };
 use quack_agent::tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
 use quack_agent::trace::{ActiveTurnTimer, ToolTraceEntry};
@@ -52,7 +52,7 @@ use crate::config::{Config, FocusCfg};
 use crate::core::{CoreEvent, UiCommand, UiEvent};
 use crate::presence::{self, GatheringSpriteLoader, PresenceConfig, PresenceRoster, StageMode};
 use crate::ui::character_switch::{
-    CharacterSwitcher, decode_portrait_thumbnail, discover_character_packs,
+    CharacterSwitcher, discover_character_packs,
 };
 use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{
@@ -207,9 +207,7 @@ impl QuackApplianceController {
             None => build_runtime_config(cfg, &characters_dir)?,
         };
         let runtime = QuackRuntime::new(rt_cfg)?;
-        if !production {
-            discover_local_sound_packs(&packs_dir, &runtime);
-        }
+        discover_local_sound_packs(&packs_dir, &runtime);
 
         let language = if cfg.character.language.trim().is_empty() {
             "en".to_string()
@@ -1183,6 +1181,11 @@ impl QuackApplianceController {
         );
         let character_id = single_member.as_ref().map_or(settings.active_character_id.as_str(), |member| member.slug.as_str());
         screen.set_character_id(character_id);
+        screen.set_character_scale(
+            self.presence_config
+                .role_for_kit(character_id)
+                .single_stage_scale(),
+        );
         if settings.character_visible {
             if let Some(switcher) = char_switcher {
                 if let Err(err) =
@@ -2154,7 +2157,10 @@ impl QuackUiDriver {
                 voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
                 voice.push(VoiceEvent::AudioPcm24k(vec![0; 4800]));
             }
-            Some("finish") => voice.push(VoiceEvent::TurnComplete),
+            Some("finish") => {
+                voice.push(VoiceEvent::TurnComplete);
+                let _ = self.core_tx.send(CoreEvent::Ui(UiEvent::Stop));
+            }
             _ => return Err("unknown QA voice step".into()),
         }
         Ok(json!({}))
@@ -2166,6 +2172,7 @@ impl QuackUiDriver {
         let root = self.controller.characters_dir().to_owned();
         let packs_dir = self.controller.packs_dir().to_owned();
         let sounds = self.controller.runtime().ctx.sounds.list_packs();
+        let presence_cfg = self.controller.presence_config.clone();
         let cached: std::collections::HashSet<_> = if characters {
             self.char_thumbs.keys().cloned().collect()
         } else {
@@ -2181,9 +2188,12 @@ impl QuackUiDriver {
                     .iter()
                     .filter(|pack| !cached.contains(&pack.id))
                     .filter_map(|pack| {
-                        decode_portrait_thumbnail(pack, 220, 260)
-                            .ok()
-                            .map(|image| (pack.id.clone(), image))
+                        let scale = presence_cfg.role_for_kit(&pack.id).card_portrait_scale();
+                        crate::ui::character_switch::decode_portrait_thumbnail_scaled(
+                            pack, 220, 260, scale,
+                        )
+                        .ok()
+                        .map(|image| (pack.id.clone(), image))
                     })
                     .collect();
                 (Some(packs), images)
@@ -2194,6 +2204,7 @@ impl QuackUiDriver {
                     .filter_map(|pack| {
                         let dir = packs_dir.join(&pack.id);
                         let image = [
+                            dir.join("thumb.webp"),
                             dir.join("thumb.png"),
                             dir.join("thumb.jpg"),
                             PathBuf::from(pack.visual_path),
@@ -2615,12 +2626,12 @@ async fn drain_voice_audio(
 }
 
 fn discover_local_sound_packs(packs_dir: &Path, runtime: &QuackRuntime) {
-    if let Ok(dirs) = std::fs::read_dir(packs_dir) {
-        for dir in dirs.flatten().map(|entry| entry.path()) {
-            if let Ok(entry) = SoundPackEntry::from_pack_dir(&dir) {
-                runtime.ctx.sounds.register_pack(entry);
-            }
-        }
+    if let Err(err) = runtime
+        .ctx
+        .pack_index
+        .sync_disk_packs(packs_dir, &runtime.ctx.sounds)
+    {
+        log::warn!("quack: sync_disk_packs {}: {err}", packs_dir.display());
     }
 }
 
