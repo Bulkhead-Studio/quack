@@ -996,44 +996,75 @@ def run_workflows(
             )
 
             if not unit01:
-                client.call(
-                    "settings.patch",
-                    character_visible=True,
-                    presence_auto_sync=False,
-                    custom_family_group=["atlas", "nova", "pip", "bark"],
+                def capture_family(order, label):
+                    def ready(snapshot):
+                        rows = snapshot.get("family_sprites", [])
+                        return (
+                            [row["id"] for row in rows] == order
+                            and all(not row["leaving"] and row["w"] > 0 and row["h"] > 0 for row in rows)
+                        )
+
+                    client.call(
+                        "settings.patch",
+                        character_visible=True,
+                        presence_auto_sync=False,
+                        custom_family_group=order,
+                        character_order=order,
+                    )
+                    client.call("app.open", app="clock")
+                    client.call("qa.wait_for", page="home", stage_order=order, settled=True, timeout_ms=4000)
+                    # An exiting sprite stays in the model temporarily, and a new
+                    # sprite can be decoded before its entrance fade has rendered.
+                    deadline = time.monotonic() + 3.0
+                    previous_lit = None
+                    while True:
+                        rendered = client.call("qa.screenshot", annotate=False)
+                        fam = rendered["snapshot"]
+                        lit = rendered["stats"]["non_black_ratio"]
+                        if ready(fam) and lit >= 0.08:
+                            if previous_lit is not None and abs(lit - previous_lit) <= 0.002:
+                                break
+                            previous_lit = lit
+                        else:
+                            previous_lit = None
+                        if time.monotonic() >= deadline:
+                            ids = [(row["id"], row["leaving"]) for row in fam.get("family_sprites", [])]
+                            raise RuntimeError(f"Family {order} did not settle: rows={ids}, lit={lit:.3f}")
+                        time.sleep(0.08)
+
+                    fam, stats = grab(label, annotate=False, expect_non_black=0.08)
+                    if not ready(fam):
+                        raise RuntimeError(f"{label}: family rows changed before capture")
+                    tree = client.call("qa.ui_tree")["elements"]
+                    clock_bounds = {tuple(elem["bounds"]) for elem in tree if elem.get("type") == "QuackFlipClock"}
+                    sprite_bounds = {tuple(elem["bounds"]) for elem in tree if elem.get("type") == "FamilyMember"}
+                    if len(clock_bounds) != 1 or len(sprite_bounds) != len(order):
+                        raise RuntimeError(f"{label}: visible clock bounds {clock_bounds}, sprite bounds {sprite_bounds}")
+                    stage_right = max(left + width for left, _, width, _ in sprite_bounds)
+                    clock_left = next(iter(clock_bounds))[0]
+                    taller, shorter, *_ = sorted(sprite_bounds, key=lambda bounds: bounds[3], reverse=True)
+                    sprites = {row["id"]: row for row in fam["family_sprites"]}
+                    return sprites, stats["non_black_ratio"], clock_left - stage_right, (taller[0], shorter[0])
+
+                sprites_a, lit_a, gap_a, adult_positions_a = capture_family(
+                    ["atlas", "nova", "pip", "bark"], "08-family-gathering-4",
                 )
-                client.call("app.open", app="clock")
-                client.call("qa.wait_for", page="home", timeout_ms=4000)
-                deadline = time.monotonic() + 4.0
-                fam_a = client.call("qa.snapshot")
-                while len(fam_a.get("family_sprites", [])) < 4 and time.monotonic() < deadline:
-                    time.sleep(0.08)
-                    fam_a = client.call("qa.snapshot")
-                time.sleep(0.2)
-                fam_a, stats_a = grab("08-family-gathering-4", annotate=False, expect_non_black=0.08)
-
-                sprites_a = {s["id"]: s for s in fam_a.get("family_sprites", [])}
-                all_4_a = len(sprites_a) == 4 and all(k in sprites_a for k in ("atlas", "nova", "pip", "bark"))
-                no_clock_overlap_a = all_4_a and all(s["left"] + s["w"] < 714 for s in sprites_a.values())
-                order_heights_a = all_4_a and (
-                    sprites_a["bark"]["h"] < sprites_a["pip"]["h"] < sprites_a["nova"]["h"] < sprites_a["atlas"]["h"]
+                sprites_b, lit_b, gap_b, adult_positions_b = capture_family(
+                    ["nova", "atlas", "pip", "bark"], "08b-family-gathering-swapped",
                 )
-                ratio_a = (sprites_a["nova"]["h"] / sprites_a["atlas"]["h"]) if all_4_a and sprites_a["atlas"]["h"] else 0.0
-                ratio_a_ok = 0.83 <= ratio_a <= 0.89
-
-                # Order B: swap adults [nova, atlas, pip, bark] and verify order-invariance.
-                client.call("settings.patch", custom_family_group=["nova", "atlas", "pip", "bark"])
-                time.sleep(0.35)
-                fam_b = client.call("qa.snapshot")
-                sprites_b = {s["id"]: s for s in fam_b.get("family_sprites", [])}
-                all_4_b = len(sprites_b) == 4 and all(k in sprites_b for k in ("atlas", "nova", "pip", "bark"))
-                ratio_b = (sprites_b["nova"]["h"] / sprites_b["atlas"]["h"]) if all_4_b and sprites_b["atlas"]["h"] else 0.0
-                invariant_ok = all_4_b and abs(ratio_a - ratio_b) <= 0.01
-
+                heights_ok = all(
+                    sprites["bark"]["h"] < sprites["pip"]["h"] < sprites["nova"]["h"] < sprites["atlas"]["h"]
+                    for sprites in (sprites_a, sprites_b)
+                )
+                ratio_a = sprites_a["nova"]["h"] / sprites_a["atlas"]["h"]
+                ratio_b = sprites_b["nova"]["h"] / sprites_b["atlas"]["h"]
+                swapped = adult_positions_a[0] < adult_positions_a[1] and adult_positions_b[0] > adult_positions_b[1]
                 check(
                     "03-gate2-family-height-calibration",
-                    all_4_a and stats_a["non_black_ratio"] > 0.08 and no_clock_overlap_a and order_heights_a and ratio_a_ok and invariant_ok,
-                    f"sprites={len(sprites_a)} lit={stats_a['non_black_ratio']:.3f} r_a={ratio_a:.4f} r_b={ratio_b:.4f} overlap_ok={no_clock_overlap_a}",
+                    heights_ok and swapped and gap_a > 0 and gap_b > 0
+                    and abs(ratio_a - 155 / 180) <= 0.015 and abs(ratio_a - ratio_b) <= 0.01,
+                    f"sprites=4/4 lit={lit_a:.3f}/{lit_b:.3f} ratios={ratio_a:.4f}/{ratio_b:.4f} "
+                    f"clock gaps={gap_a:.1f}/{gap_b:.1f}px adults swapped={swapped}",
                 )
 
         # ---- 4. Gate 3: Home App UX Invariants (2-Line, Zero-Blink, Stable Order, Sheet) ---
@@ -1175,6 +1206,8 @@ def run_workflows(
                         opened = client.call("qa.snapshot").get("home_sheet_open") is True
                         check(f"04-gate3-climate-sheet-{orientation}", opened, f"thermostat={bool(thermostat)} opened={opened}")
                         if opened:
+                            grab(f"09-climate-{orientation}", annotate=False,
+                                 expected_size=(800, 1280) if portrait else (1280, 800))
                             client.call("qa.act", action="tap", dispatch=dispatch, x=32, y=32, settle_ms=300)
                             check(f"04-gate3-climate-dismiss-{orientation}",
                                   client.call("qa.snapshot").get("home_sheet_open") is False, "backdrop tap")
@@ -1531,8 +1564,11 @@ def run_workflows(
                         check("08-gate5-cameras-wall-unit01", False,
                               "the explicitly selected camera source is unavailable")
                     else:
-                        client.call("cameras.open", cameras=[camera_id], layout=1)
                         test_camera_open = True
+                        try:
+                            client.call("cameras.open", cameras=[camera_id], layout=1)
+                        except Exception as exc:
+                            raise RuntimeError("the explicitly selected camera source could not be opened") from exc
                         client.call("qa.wait_for", page="cameras", timeout_ms=4000)
                         time.sleep(1.0)
                         # Inspect only transient frame statistics; never persist camera pixels.
@@ -1863,6 +1899,10 @@ def run_workflows(
                     if key in settings_before
                 }
                 for tool_name, arguments in (
+                    ("character.set", {
+                        "id": settings_before.get("active_character_id", "alfred"),
+                        "visible": settings_before.get("character_visible", False),
+                    }),
                     ("settings.patch", restore_patch),
                     ("focus.set", {"mode": settings_before.get("focus_mode", "off")}),
                     ("display.orientation_set", {"mode": settings_before.get("orientation_mode", "auto")}),
@@ -1968,6 +2008,26 @@ def run_workflows(
 
 def run_self_test() -> int:
     """Run offline unit checks for telemetry auditing, pixel diffs, contact sheet, and MP4 encoding."""
+    class FailingSetupClient(McpClient):
+        def __init__(self):
+            self.released = False
+
+        def call(self, name, **arguments):
+            if name in {"settings.get", "qa.snapshot"}:
+                return {}
+            if name == "qa.lease" and arguments.get("action") == "acquire":
+                return {"active": True, "silent_0db": True}
+            if name == "qa.lease" and arguments.get("action") == "release":
+                self.released = True
+                return {"active": False}
+            raise RuntimeError("synthetic failure after lease acquisition")
+
+    with tempfile.TemporaryDirectory(prefix="quack-e2e-failure-") as tmp:
+        client = FailingSetupClient()
+        report = run_workflows(client, Path(tmp), dispatch="slint", audible=False)
+        assert client.released, "runner must release the silent lease when setup fails"
+        assert not report["ok"] and (Path(tmp) / "report.json").is_file()
+
     clean_pre = {"pid": 1234, "rss_kb": 100 * 1024, "threads": 12, "fds": 40, "zombies": 0}
     clean_post = {"pid": 1234, "rss_kb": 112 * 1024, "threads": 14, "fds": 45, "zombies": 0}
     clean_timings = {
