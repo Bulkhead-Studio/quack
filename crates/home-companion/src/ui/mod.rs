@@ -825,6 +825,7 @@ macro_rules! impl_screen {
                     let sz = ComponentHandle::window(self).size();
                     obj.insert("orientation_mode".into(), serde_json::json!(self.get_orientation_mode().as_str()));
                     obj.insert("portrait".into(), serde_json::json!(self.get_portrait()));
+                    obj.insert("orient_settle".into(), serde_json::json!(self.get_orient_settle_progress()));
                     obj.insert("viewport_width".into(), serde_json::json!(sz.width));
                     obj.insert("viewport_height".into(), serde_json::json!(sz.height));
                 }

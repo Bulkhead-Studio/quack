@@ -339,3 +339,153 @@ fn test_portrait_orientation_switch_gestures_and_16ms_budget() {
         app.snap()
     );
 }
+
+#[test]
+fn test_system_wide_orientation_animation_across_apps_and_overlays() {
+    fn decode_rgb(path: &std::path::Path) -> Vec<u8> {
+        let mut decoder = png::Decoder::new(std::io::BufReader::new(
+            std::fs::File::open(path).unwrap(),
+        ));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let channels = info.color_type.samples();
+        let mut rgb = Vec::with_capacity((info.width * info.height * 3) as usize);
+        for y in 0..info.height as usize {
+            let row = &buf[y * info.line_size..];
+            for x in 0..info.width as usize {
+                let p = &row[x * channels..];
+                rgb.push(p[0]);
+                rgb.push(p[1]);
+                rgb.push(p[2]);
+            }
+        }
+        rgb
+    }
+
+    fn mean_abs_rgb_delta(a: &[u8], b: &[u8]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let sum: u64 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
+            .sum();
+        sum as f64 / a.len() as f64
+    }
+
+    fn verify_flip(
+        app: &mut Appliance,
+        qa_dir: &std::path::Path,
+        label: &str,
+        mid_export: Option<&std::path::Path>,
+    ) -> (f64, serde_json::Value, serde_json::Value) {
+        app.call("display.orientation_set", json!({"mode": "portrait"}));
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(16));
+            app.tick();
+        }
+        let mid_snap = app.snap();
+        let mid_path = qa_dir.join(format!("{label}-mid.png"));
+        app.save(&mid_path);
+        if let Some(export_path) = mid_export {
+            if let Some(parent) = export_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&mid_path, export_path);
+        }
+
+        app.settle(Duration::from_millis(450));
+        let settled_snap = app.snap();
+        let settled_path = qa_dir.join(format!("{label}-settled.png"));
+        app.save(&settled_path);
+
+        let delta = mean_abs_rgb_delta(&decode_rgb(&mid_path), &decode_rgb(&settled_path));
+        eprintln!(
+            "{label}: mean_abs_rgb_delta={delta:.3}, mid_orient_settle={}, settled_orient_settle={}",
+            mid_snap["orient_settle"], settled_snap["orient_settle"]
+        );
+        (delta, mid_snap, settled_snap)
+    }
+
+    let mut app = Appliance::new(true);
+    app.sound_fixture("duck");
+    let qa_dir = std::env::temp_dir().join(format!("quack-orient-anim-{}", std::process::id()));
+    std::fs::create_dir_all(&qa_dir).unwrap();
+
+    // 1. Settings (quack-settings) Landscape -> Portrait.
+    app.app("settings");
+    app.settle(ANIMATE);
+    let (settings_delta, settings_mid, settings_settled) =
+        verify_flip(&mut app, &qa_dir, "settings", None);
+
+    // Reset back to Landscape for Sounds full-bleed overlay check.
+    app.call("display.orientation_set", json!({"mode": "landscape"}));
+    assert!(app.wait(Duration::from_secs(2), |a| a.snap()["portrait"] == false));
+    app.settle(Duration::from_millis(450));
+
+    // 2. Sounds full-bleed overlay (outside home-layer before fix) Landscape -> Portrait.
+    app.app("sounds");
+    app.call("sounds.play", json!({"subject": "duck"}));
+    assert!(app.wait(Duration::from_secs(3), |a| a.snap()["sounds_image_ready"] == true));
+    app.settle(ANIMATE);
+    let matrix_mid = std::env::var_os("QUACK_QA_MATRIX_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/quack-portrait-fix-qa"))
+        .join("portrait/p12-sounds-active-mid.png");
+    let (sounds_delta, sounds_mid, sounds_settled) =
+        verify_flip(&mut app, &qa_dir, "sounds", Some(&matrix_mid));
+    app.call("media.stop", json!({}));
+
+    assert!(
+        settings_delta > 3.0,
+        "Settings orientation animation pixel delta too small: {settings_delta:.3}"
+    );
+    assert!(
+        sounds_delta > 3.0,
+        "QuackSoundsOverlay orientation animation pixel delta too small: {sounds_delta:.3}"
+    );
+    for (label, mid, settled) in [
+        ("settings", &settings_mid, &settings_settled),
+        ("sounds", &sounds_mid, &sounds_settled),
+    ] {
+        let mid_settle = mid["orient_settle"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label} snapshot missing orient_settle: {mid}"));
+        let settled_settle = settled["orient_settle"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label} settled snapshot missing orient_settle: {settled}"));
+        assert!(
+            mid_settle < 0.90,
+            "{label} expected mid-flight orient_settle < 0.90, got {mid_settle}"
+        );
+        assert!(
+            settled_settle >= 0.99,
+            "{label} expected settled orient_settle >= 0.99, got {settled_settle}"
+        );
+    }
+
+    // 3. Sleep Focus (0 ms still invariant): flipping orientation must settle immediately.
+    app.call("display.orientation_set", json!({"mode": "landscape"}));
+    assert!(app.wait(Duration::from_secs(2), |a| a.snap()["portrait"] == false));
+    app.settle(Duration::from_millis(450));
+    app.app("clock");
+    app.call("focus.set", json!({"mode": "sleep"}));
+    app.settle(ANIMATE);
+    app.call("display.orientation_set", json!({"mode": "portrait"}));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(16));
+        app.tick();
+    }
+    let sleep_snap = app.snap();
+    assert_eq!(sleep_snap["portrait"], true, "{sleep_snap}");
+    assert_eq!(sleep_snap["focus_mode"], "sleep", "{sleep_snap}");
+    let sleep_settle = sleep_snap["orient_settle"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("sleep snapshot missing orient_settle: {sleep_snap}"));
+    assert!(
+        sleep_settle >= 0.99,
+        "Sleep focus must keep 0ms orientation snap (orient_settle >= 0.99), got {sleep_settle}"
+    );
+    let _ = std::fs::remove_dir_all(&qa_dir);
+}

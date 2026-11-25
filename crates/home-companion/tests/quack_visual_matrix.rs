@@ -427,6 +427,66 @@ fn render_portrait_800x1280_matrix() {
         ],
     );
 
+    // Exit Sleep Focus before capturing Portrait Sounds Grid & Active Full-Bleed Overlay.
+    app.call("focus.set", json!({"mode": "off"}));
+    app.app("sounds");
+    app.wait(Duration::from_secs(5), |a| {
+        a.snap()["sounds_thumbnails"].as_u64().unwrap_or(0) >= 2
+    });
+    capture(
+        &mut app,
+        "p11-sounds-grid",
+        &[("portrait", json!(true)), ("page", json!("sounds-library"))],
+    );
+    app.call("sounds.play", json!({"subject": "duck"}));
+    app.wait(Duration::from_secs(3), |a| {
+        a.snap()["sounds_image_ready"] == true
+    });
+    capture(
+        &mut app,
+        "p12-sounds-active",
+        &[
+            ("portrait", json!(true)),
+            ("sounds_image_ready", json!(true)),
+        ],
+    );
+    app.call("media.stop", json!({}));
+
+    // Pixel-level seam check: bottom scrim in 800x1280 portrait must NOT end at y=800.
+    let p12_path = dir.join("p12-sounds-active.png");
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(&p12_path).unwrap(),
+    ));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width, info.height), (800, 1280));
+    let channels = info.color_type.samples();
+    let mean_luma = |y_range: std::ops::Range<usize>| -> f64 {
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for y in y_range {
+            let row = &buf[y * info.line_size..];
+            for x in 120..680usize {
+                let p = &row[x * channels..];
+                sum += 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+                count += 1;
+            }
+        }
+        sum / count as f64
+    };
+    let mean_above = mean_luma(786..796);
+    let mean_below = mean_luma(804..814);
+    let jump = mean_below - mean_above;
+    eprintln!(
+        "p12-sounds-active y=800 luma check: above={mean_above:.2}, below={mean_below:.2}, jump={jump:.2}"
+    );
+    assert!(
+        jump < 25.0,
+        "p12-sounds-active has a sharp dark-to-bright seam at y=800: above={mean_above:.2}, below={mean_below:.2}, jump={jump:.2}"
+    );
+
     std::fs::write(
         dir.join("manifest.json"),
         serde_json::to_vec_pretty(&json!({"screens": screens})).unwrap(),

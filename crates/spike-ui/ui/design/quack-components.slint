@@ -958,7 +958,7 @@ export component QuackSoundsOverlay inherits Rectangle {
     // Smooth dark bottom contrast scrim for high-contrast lower-left typography.
     Rectangle {
         x: 0;
-        y: 340px;
+        y: parent.height - 460px;
         width: parent.width;
         height: 460px;
         background: @linear-gradient(180deg, #00000000 0%, #00000038 34%, #000000ba 74%, #000000eb 100%);
@@ -1001,7 +1001,7 @@ export component QuackSoundsOverlay inherits Rectangle {
 
     // Tiny subtle circular AI-generated sparkle badge (ONLY when generated == true; NO "Recording" badge).
     if root.generated: Rectangle {
-        x: 1136px;
+        x: parent.width - 144px;
         y: 28px;
         width: 44px;
         height: 44px;
@@ -1037,7 +1037,7 @@ export component QuackSoundsOverlay inherits Rectangle {
     Rectangle {
         x: 44px;
         y: parent.height - 36px - 196px;
-        width: 820px;
+        width: min(820px, parent.width - (root.controls-visible ? 328px : 88px));
         height: 196px;
 
         VerticalLayout {
