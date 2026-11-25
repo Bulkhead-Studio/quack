@@ -3623,10 +3623,15 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Timers and alarms: what runs and what is set; new ones by touch or by voice.
-    if root.desk && root.desk-page == "timers": Rectangle {
+    if root.desk && root.desk-page == "timers": timers-page := Rectangle {
+        property <length> column-x: root.portrait ? 32px : Grid.col-x;
+        property <length> column-width: root.portrait ? root.width - 2 * self.column-x : Grid.col-width;
+        property <length> middle-slot: root.portrait ? (root.width - Grid.slot-width) / 2 : root.slot-mid;
+        property <length> action-y: root.portrait ? root.height - Grid.slot-height - 32px : Grid.band-y;
         PageHeader {
-            x: Grid.col-x;
+            x: timers-page.column-x;
             y: Grid.header-y;
+            width: timers-page.column-width;
             title: root.t.timers-alarms;
             clock: root.clock;
             back => {
@@ -3634,10 +3639,10 @@ export component CompanionWindow inherits Window {
             }
         }
         Flickable {
-            x: Grid.col-x;
+            x: timers-page.column-x;
             y: Grid.page-y;
-            width: Grid.col-width;
-            height: Grid.page-height;
+            width: timers-page.column-width;
+            height: root.portrait ? timers-page.action-y - self.y - 24px : Grid.page-height;
             content-height: max(self.height, timers-col.preferred-height);
             timers-col := VerticalLayout {
                 alignment: start;
@@ -3722,8 +3727,8 @@ export component CompanionWindow inherits Window {
             }
         }
         BareButton {
-            x: root.slot-left;
-            y: Grid.band-y;
+            x: timers-page.middle-slot - Grid.slot-dx;
+            y: timers-page.action-y;
             icon: Icons.timer-plus-48;
             label: root.t.new-timer;
             clicked => {
@@ -3731,8 +3736,8 @@ export component CompanionWindow inherits Window {
             }
         }
         PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
+            x: timers-page.middle-slot;
+            y: timers-page.action-y;
             icon: Icons.microphone-44;
             label: root.t.talk;
             clicked => {
@@ -3740,8 +3745,8 @@ export component CompanionWindow inherits Window {
             }
         }
         BareButton {
-            x: root.slot-right;
-            y: Grid.band-y;
+            x: timers-page.middle-slot + Grid.slot-dx;
+            y: timers-page.action-y;
             icon: Icons.alarm-plus-48;
             label: root.t.new-alarm;
             clicked => {
@@ -5156,8 +5161,8 @@ export component CompanionWindow inherits Window {
 
     // ---- The undo chip after a timer or an alarm was removed (5 s), above the action band.
     if root.desk && root.undo-text != "": Rectangle {
-        x: Grid.col-cx - self.width / 2;
-        y: 560px;
+        x: (root.portrait ? root.width / 2 : Grid.col-cx) - self.width / 2;
+        y: root.portrait ? root.height - Grid.slot-height - 48px - self.height : 560px;
         width: undo-label.preferred-width + 200px;
         height: 64px;
         border-radius: 32px;
@@ -5338,6 +5343,7 @@ export component CompanionWindow inherits Window {
         }
     }
     if root.dialog == "new-timer": new-timer := Dialog {
+        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         property <int> minutes: 5;
         title: root.t.new-timer;
         cancel: root.t.cancel;
@@ -5370,6 +5376,7 @@ export component CompanionWindow inherits Window {
         }
     }
     if root.dialog == "new-alarm": new-alarm := Dialog {
+        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         property <int> hour: 7;
         property <int> minute: 0;
         // Bit i (Monday = 0) set: the alarm rings that day.

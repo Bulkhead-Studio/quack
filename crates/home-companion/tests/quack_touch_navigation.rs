@@ -37,6 +37,109 @@ fn test_quack_timer_projection_keeps_native_core_timer_rows() {
 }
 
 #[test]
+fn test_portrait_timer_list_and_dialog_touch_targets() {
+    let mut app = Appliance::new(false);
+    app.core_tx
+        .send(CoreEvent::Ui(UiEvent::TimerStart(
+            3600,
+            Some("Native timer".into()),
+        )))
+        .unwrap();
+    app.call(
+        "timer.set",
+        json!({"duration_secs": 3600, "label": "Agent timer"}),
+    );
+    app.app("timers");
+    app.settle(ANIMATE);
+
+    let landscape = app.ui.screen.qa_ui_tree().0;
+    let landscape_rows: Vec<_> = landscape["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|el| el["type"] == "TimerLine")
+        .collect();
+    assert!(!landscape_rows.is_empty());
+    assert!(
+        landscape_rows
+            .iter()
+            .all(|el| el["bounds"][0] == 424.0 && el["bounds"][2] == 808.0)
+    );
+
+    app.call("display.orientation_set", json!({"mode": "portrait"}));
+    app.app("timers");
+    app.settle(ANIMATE);
+    let bounds = |el: &serde_json::Value| -> [f32; 4] {
+        serde_json::from_value(el["bounds"].clone()).unwrap()
+    };
+    let fits = |el: &serde_json::Value| {
+        let [x, y, w, h] = bounds(el);
+        x >= 0.0 && y >= 0.0 && x + w <= 800.0 && y + h <= 1280.0
+    };
+    let tree = app.ui.screen.qa_ui_tree().0;
+    let elements = tree["elements"].as_array().unwrap();
+    let clock = elements
+        .iter()
+        .find(|el| el["id"] == "PageHeader::clock-text")
+        .unwrap();
+    assert!(fits(clock), "portrait header clock outside viewport: {clock}");
+    let mut row_y = Vec::new();
+    for row in elements.iter().filter(|el| el["type"] == "TimerLine") {
+        assert!(fits(row), "portrait timer row outside viewport: {row}");
+        let [_, y, _, _] = bounds(row);
+        if !row_y.contains(&y) {
+            row_y.push(y);
+        }
+    }
+    assert_eq!(row_y.len(), 2);
+
+    let tap_label = |app: &mut Appliance, label: &str| {
+        let tree = app.ui.screen.qa_ui_tree().0;
+        let target = tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|el| el["label"] == label)
+            .unwrap_or_else(|| panic!("missing portrait {label} control"));
+        assert!(fits(target), "portrait {label} outside viewport: {target}");
+        let center: [f32; 2] = serde_json::from_value(target["center"].clone()).unwrap();
+        app.gesture(&[center]);
+        app.settle(ANIMATE);
+    };
+
+    // Cancel and undo a native timer, then remove both the native and agent rows.
+    for (remaining, undo) in [(1, true), (1, false), (0, false)] {
+        let tree = app.ui.screen.qa_ui_tree().0;
+        let elements = tree["elements"].as_array().unwrap();
+        let row = elements.iter().find(|el| el["type"] == "TimerLine").unwrap();
+        let [_, row_y, _, row_h] = bounds(row);
+        let cancel = elements
+            .iter()
+            .find(|el| {
+                if el["id"] != "GlyphButton::touch" {
+                    return false;
+                }
+                let [_, y, _, h] = bounds(el);
+                y >= row_y && y + h <= row_y + row_h
+            })
+            .unwrap();
+        assert!(fits(cancel), "portrait cancel outside viewport: {cancel}");
+        let center: [f32; 2] = serde_json::from_value(cancel["center"].clone()).unwrap();
+        app.gesture(&[center]);
+        assert!(app.wait(Duration::from_secs(2), |a| a.snap()["timer_count"] == remaining));
+        if undo {
+            tap_label(&mut app, "Undo");
+            assert_eq!(app.snap()["timer_count"], 2);
+        }
+    }
+
+    // New timer stays reachable from the empty list and Start fits inside the portrait dialog.
+    tap_label(&mut app, "New timer");
+    tap_label(&mut app, "Start");
+    assert_eq!(app.snap()["timer_count"], 1);
+}
+
+#[test]
 fn test_control_tray_swipe_down_full_width() {
     let mut app = Appliance::new(false);
     let mut failures = Vec::new();
