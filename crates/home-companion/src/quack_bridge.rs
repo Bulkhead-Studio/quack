@@ -4411,6 +4411,7 @@ impl QuackUiDriver {
         let slots = presence::layout_members_with_heights_in(
             &members,
             portrait,
+            pose,
             |member| loader.peek_state(member, pose).map(|sprite| sprite.aspect()),
             |member| heights.get(&member.slug).copied(),
         );

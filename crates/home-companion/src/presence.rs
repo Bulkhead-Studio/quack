@@ -1016,6 +1016,14 @@ pub fn sort_back_to_front(
     members.sort_by_key(|m| order.iter().position(|id| id == &m.slug));
 }
 pub fn layout_gathering_in(members: &[LayoutMember], portrait: bool) -> Vec<GatheringSlot> {
+    layout_gathering_for_pose(members, portrait, State::Idle)
+}
+
+fn layout_gathering_for_pose(
+    members: &[LayoutMember],
+    portrait: bool,
+    pose: State,
+) -> Vec<GatheringSlot> {
     let n = members.len().min(MAX_GATHERING_CEILING);
     if n == 0 {
         return Vec::new();
@@ -1038,13 +1046,19 @@ pub fn layout_gathering_in(members: &[LayoutMember], portrait: bool) -> Vec<Gath
     let mut right = 0.;
     let mut previous_width = 0f32;
     for member in members {
-        let height = MAX_UNIT_HEIGHT as f32 * figure_height_cm(member) / tallest_cm;
+        let body_scale = MAX_UNIT_HEIGHT as f32 * figure_height_cm(member) / tallest_cm;
         let aspect = if member.aspect.is_finite() && member.aspect > 0.0 {
-            member.aspect.clamp(0.15, 1.6)
+            member.aspect
         } else {
             member.role.nominal_aspect()
         };
-        let width = height * aspect;
+        // A reclining figure uses its longest axis for the same body scale as Idle.
+        // Keep its native aspect so a wide sleeping sprite is neither enlarged nor squashed.
+        let (width, height) = if pose == State::Sleeping && aspect > 1.0 {
+            (body_scale, body_scale / aspect)
+        } else {
+            (body_scale * aspect.clamp(0.15, 1.6), body_scale)
+        };
         let left = right - overlap * previous_width.min(width);
         natural.push((left, width, height));
         right = left + width;
@@ -1063,7 +1077,7 @@ pub fn layout_gathering_in(members: &[LayoutMember], portrait: bool) -> Vec<Gath
         .enumerate()
         .map(|(i, (left, w, h))| {
             let x = origin + (left * scale).round() as i32;
-            let height = (h * scale).round() as i32;
+            let height = (h * scale).round().max(1.0) as i32;
             let feet = area.bottom()
                 - if n == 1 {
                     0
@@ -1095,12 +1109,13 @@ pub fn layout_members_in(
     portrait: bool,
     aspect_of: impl Fn(&GatheringMember) -> Option<f32>,
 ) -> Vec<GatheringSlot> {
-    layout_members_with_heights_in(members, portrait, aspect_of, |_| None)
+    layout_members_with_heights_in(members, portrait, State::Idle, aspect_of, |_| None)
 }
 
 pub fn layout_members_with_heights_in(
     members: &[GatheringMember],
     portrait: bool,
+    pose: State,
     aspect_of: impl Fn(&GatheringMember) -> Option<f32>,
     height_of: impl Fn(&GatheringMember) -> Option<f32>,
 ) -> Vec<GatheringSlot> {
@@ -1112,7 +1127,7 @@ pub fn layout_members_with_heights_in(
             aspect: aspect_of(m).unwrap_or_else(|| m.role.nominal_aspect()),
         })
         .collect();
-    layout_gathering_in(&input, portrait)
+    layout_gathering_for_pose(&input, portrait, pose)
 }
 
 // ---- RAM-safe pre-scaled idle sprites -------------------------------------------------------
@@ -2573,6 +2588,27 @@ rect = [0, 0, 10, 10]
         let a = ratio(&[atlas, nova, pip, bark], 0);
         let b = ratio(&[nova, atlas, pip, bark], 1);
         assert!((a - b).abs() <= 0.01);
+    }
+
+    #[test]
+    fn reclining_sleep_pose_preserves_body_scale() {
+        let adult = LayoutMember {
+            height_cm: Some(180.0),
+            ..LayoutMember::nominal(MemberRole::Adult)
+        };
+        let pet = LayoutMember {
+            aspect: 1.76,
+            height_cm: Some(100.0),
+            ..LayoutMember::nominal(MemberRole::Pet)
+        };
+        for portrait in [false, true] {
+            let slots = layout_gathering_for_pose(&[adult, pet], portrait, State::Sleeping);
+            let adult = slots[0];
+            let pet = slots[1];
+            let expected_length = adult.height as f32 * 100.0 / 180.0;
+            assert!((pet.width as f32 - expected_length).abs() <= 2.0);
+            assert!((pet.width as f32 / pet.height as f32 - 1.76).abs() <= 0.02);
+        }
     }
 
     fn family_config() -> PresenceConfig {
