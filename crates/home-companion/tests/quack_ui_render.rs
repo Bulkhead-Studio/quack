@@ -1515,6 +1515,8 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         wake_word_label: "Okay Nabu".into(),
         wake_word_subtitle: "4 installed · tap to switch".into(),
         wake_word_switchable: true,
+        orientation_mode: quack_agent::OrientationMode::Auto,
+        orientation_sensor_available: true,
         ha_status: "Connected".into(),
         youtube_status: "TV code".into(),
         calendar_status: "Linked".into(),

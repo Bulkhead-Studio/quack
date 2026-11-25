@@ -24,6 +24,8 @@ use slint::platform::software_renderer::{
 };
 use slint::platform::{Platform, WindowAdapter};
 
+use super::orientation::SharedOrientation;
+
 // ---- the panel's pixel ----------------------------------------------------------------------
 
 /// 32 bpp, bytes B, G, R, X in memory (little-endian XRGB8888, msm's fbdev emulation).
@@ -349,6 +351,27 @@ impl Output {
         }
     }
 
+    /// Update the active rotation in-place without reallocating a real framebuffer back buffer.
+    pub fn set_rotation(&mut self, rotation: u32) {
+        let norm = (rotation / 90 % 4) * 90;
+        if self.rotation == norm {
+            return;
+        }
+        self.rotation = norm;
+        if self.fb.is_none() {
+            let (width, height) = if norm % 180 == 90 {
+                (SCREEN_H, SCREEN_W)
+            } else {
+                (SCREEN_W, SCREEN_H)
+            };
+            if self.width != width || self.height != height {
+                self.width = width;
+                self.height = height;
+                self.back.resize((width * height) as usize, Bgrx::BLACK);
+            }
+        }
+    }
+
     /// Copies the dirty bounding box (buffer coordinates) to the framebuffer.
     fn present(&mut self, region: &slint::platform::software_renderer::PhysicalRegion) {
         let Some(fb) = self.fb.as_mut() else { return };
@@ -377,11 +400,24 @@ impl Output {
 
 /// The event loop: timers, then draw if needed, then sleep until the next timer (or one frame
 /// while an animation runs). Leaves when `quit` is set (by a Slint timer).
-pub fn run(window: &MinimalSoftwareWindow, out: &mut Output, quit: &Rc<Cell<bool>>, fps: u32) {
+pub fn run(
+    window: &MinimalSoftwareWindow,
+    out: &mut Output,
+    orientation: &SharedOrientation,
+    quit: &Rc<Cell<bool>>,
+    fps: u32,
+) {
     let tick = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
-    let rotation = out.rendering_rotation();
+    let mut applied_rotation = out.rotation;
     window.set_size(out.window_size());
     loop {
+        let desired = orientation.rotation_deg() as u32;
+        if desired != applied_rotation {
+            out.set_rotation(desired);
+            applied_rotation = out.rotation;
+            window.set_size(out.window_size());
+        }
+        let rotation = out.rendering_rotation();
         slint::platform::update_timers_and_animations();
         window.draw_if_needed(|renderer| {
             renderer.set_rendering_rotation(rotation);

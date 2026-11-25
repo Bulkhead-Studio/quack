@@ -239,3 +239,206 @@ fn loopback_snapshot_and_touch_use_the_same_window() {
         }
     }
 }
+
+#[test]
+fn render_portrait_800x1280_matrix() {
+    let mut app = Appliance::new(true);
+    app.sound_fixture("duck");
+    app.sound_fixture("dump-truck");
+
+    // Flip live to portrait (800x1280) via display.orientation_set and verify viewport resize.
+    app.call("display.orientation_set", json!({"mode": "portrait"}));
+    assert!(
+        app.wait(Duration::from_secs(2), |a| {
+            let s = a.snap();
+            s["portrait"] == true && s["viewport_width"] == 800 && s["viewport_height"] == 1280
+        }),
+        "portrait viewport never settled: {}",
+        app.snap()
+    );
+
+    let dir = std::env::var_os("QUACK_PORTRAIT_QA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("QUACK_QA_MATRIX_DIR")
+                .map(|p| PathBuf::from(p).join("portrait"))
+                .unwrap_or_else(|| PathBuf::from("/tmp/quack-qa-matrix/portrait"))
+        });
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut screens = Vec::new();
+    let mut capture = |app: &mut Appliance, label: &str, expected: &[(&str, Value)]| {
+        app.settle(TRANSITION);
+        let file = format!("{label}.png");
+        let path = dir.join(&file);
+        app.save(&path);
+        // Verify exact upright 800x1280 PNG header dimensions.
+        let decoder = png::Decoder::new(std::io::BufReader::new(
+            std::fs::File::open(&path).unwrap(),
+        ));
+        let reader = decoder.read_info().unwrap();
+        assert_eq!(
+            (reader.info().width, reader.info().height),
+            (800, 1280),
+            "{label} rendered wrong dimensions"
+        );
+        let snap = app.snap();
+        let mismatches: Vec<_> = expected
+            .iter()
+            .filter_map(|(key, value)| {
+                (snap[*key] != *value)
+                    .then(|| format!("{key}: expected {value}, got {}", snap[*key]))
+            })
+            .collect();
+        screens
+            .push(json!({"id": label, "file": file, "snapshot": snap, "mismatches": mismatches}));
+    };
+
+    app.app("clock");
+    capture(
+        &mut app,
+        "p01-clock-default",
+        &[
+            ("page", json!("home")),
+            ("portrait", json!(true)),
+            ("viewport_width", json!(800)),
+            ("viewport_height", json!(1280)),
+            ("character_visible", json!(false)),
+        ],
+    );
+
+    // Single character in vertical top-clock + full-width stage stack.
+    app.call("character.set", json!({"id": "alex", "visible": true}));
+    app.call("settings.patch", json!({"presence_auto_sync": false}));
+    app.wait(Duration::from_secs(3), |a| a.snap()["character_ready"] == true);
+    capture(
+        &mut app,
+        "p02-clock-character",
+        &[("portrait", json!(true)), ("character_ready", json!(true))],
+    );
+
+    // Family Gathering in portrait preserving proportional role scaling.
+    app.call("settings.patch", json!({"presence_auto_sync": true}));
+    app.controller.runtime().ctx.home_refresh.notify_one();
+    app.wait(Duration::from_secs(3), |a| a.snap()["family_gathering"] == true);
+    capture(
+        &mut app,
+        "p03-clock-family-stage",
+        &[("portrait", json!(true)), ("family_gathering", json!(true))],
+    );
+
+    // Full-width 800px portrait Control Tray with 3x3 grid (incl. Rotation tile).
+    app.ui.open_control();
+    capture(
+        &mut app,
+        "p04-control-tray",
+        &[
+            ("portrait", json!(true)),
+            ("control_open", json!(true)),
+            ("control_y", json!(0.0)),
+        ],
+    );
+    app.gesture(&[[400.0, 1180.0]]);
+    app.settle(TRANSITION);
+
+    // Single-column strict 2-size typography Settings with Orientation selector.
+    app.app("settings");
+    capture(
+        &mut app,
+        "p05-settings",
+        &[
+            ("portrait", json!(true)),
+            ("page", json!("quack-settings")),
+            ("orientation_mode", json!("portrait")),
+        ],
+    );
+
+    // 2x4 Home devices grid + Who's home strip.
+    app.app("home");
+    capture(
+        &mut app,
+        "p06-home-2x4",
+        &[("portrait", json!(true)), ("page", json!("home-app"))],
+    );
+
+    // 2-column Apps grid.
+    app.call("settings.patch", json!({"launcher": "grid"}));
+    app.app("apps");
+    capture(
+        &mut app,
+        "p07-apps-grid",
+        &[
+            ("portrait", json!(true)),
+            ("page", json!("apps")),
+            ("apps_layout", json!("grid")),
+        ],
+    );
+
+    // Vertical Music + Synced Lyrics screen.
+    app.call(
+        "music.play",
+        json!({"query": "Golden Hour", "provider": "spotify"}),
+    );
+    app.call("music.lyrics", json!({"action": "show"}));
+    app.app("airplay");
+    capture(
+        &mut app,
+        "p08-music-lyrics",
+        &[("portrait", json!(true)), ("page", json!("airplay"))],
+    );
+    app.call("media.stop", json!({}));
+
+    // Portrait Voice Speaking view.
+    app.call("settings.patch", json!({"character_visible": false}));
+    app.app("clock");
+    let voice = app.start_voice();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "Rotate to portrait".into(),
+    )));
+    voice.push(VoiceEvent::OutputTranscript(
+        "Portrait mode is ready.".into(),
+    ));
+    voice.push(VoiceEvent::AudioPcm24k(vec![0; 4800]));
+    capture(
+        &mut app,
+        "p09-voice-speaking",
+        &[("portrait", json!(true)), ("state", json!("speaking"))],
+    );
+    voice.push(VoiceEvent::TurnComplete);
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "portrait-end".into(),
+        name: "conversation_end".into(),
+        arguments: json!({}),
+    });
+    assert!(app.wait(Duration::from_secs(5), |a| {
+        voice.closed() && a.snap()["state"] == "home"
+    }));
+
+    // Sleep Focus stacked dim clock (zero chrome, zero animation).
+    app.call("focus.set", json!({"mode": "sleep"}));
+    capture(
+        &mut app,
+        "p10-night-mode",
+        &[
+            ("portrait", json!(true)),
+            ("focus_mode", json!("sleep")),
+            ("night", json!(true)),
+            ("night_layout", json!(true)),
+        ],
+    );
+
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&json!({"screens": screens})).unwrap(),
+    )
+    .unwrap();
+    let failures: Vec<_> = screens
+        .iter()
+        .filter(|s| s["mismatches"].as_array().is_some_and(|m| !m.is_empty()))
+        .map(|s| (&s["id"], &s["mismatches"]))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "incorrect portrait screens: {failures:#?}"
+    );
+}

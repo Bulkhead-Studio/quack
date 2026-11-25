@@ -207,6 +207,63 @@ impl FocusMode {
     }
 }
 
+/// Display orientation policy (`auto` follows the hardware accelerometer; `landscape` / `portrait`
+/// lock the active stance).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrientationMode {
+    #[default]
+    Auto,
+    Landscape,
+    Portrait,
+}
+
+impl OrientationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Landscape => "landscape",
+            Self::Portrait => "portrait",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace([' ', '-'], "_")
+            .as_str()
+        {
+            "auto" | "automatic" | "unlocked" => Some(Self::Auto),
+            "landscape" | "horizontal" | "lock_landscape" | "locked_landscape" => {
+                Some(Self::Landscape)
+            }
+            "portrait" | "vertical" | "lock_portrait" | "locked_portrait" => Some(Self::Portrait),
+            _ => None,
+        }
+    }
+}
+
+/// Live runtime display orientation telemetry exposed by `display.orientation_get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayOrientationSnapshot {
+    pub active_stance: String,
+    pub rotation_deg: u16,
+    pub viewport: [u32; 2],
+    pub sensor_available: bool,
+}
+
+impl Default for DisplayOrientationSnapshot {
+    fn default() -> Self {
+        Self {
+            active_stance: "landscape".to_string(),
+            rotation_deg: 270,
+            viewport: [1280, 800],
+            sensor_available: false,
+        }
+    }
+}
+
 /// Persisted device settings with monotonic revision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceSettings {
@@ -232,6 +289,8 @@ pub struct DeviceSettings {
     pub active_app: String,
     pub rtl_enabled: bool,
     pub clock_scale: f32,
+    #[serde(default)]
+    pub orientation_mode: OrientationMode,
     #[serde(default)]
     pub locale: LocaleConfig,
     /// Optional wake word model ID or manifest path override (e.g. `"okay_nabu"`, `"hey_jarvis"`,
@@ -264,6 +323,7 @@ impl Default for DeviceSettings {
             active_app: "clock".to_string(),
             rtl_enabled: true,
             clock_scale: 1.0,
+            orientation_mode: OrientationMode::Auto,
             locale: LocaleConfig::default(),
             wake_word: None,
         }
@@ -290,6 +350,7 @@ pub struct SettingsPatch {
     pub muted: Option<bool>,
     pub rtl_enabled: Option<bool>,
     pub clock_scale: Option<f32>,
+    pub orientation_mode: Option<OrientationMode>,
     pub locale: Option<LocaleConfig>,
     /// Set wake word model ID/path; empty string `""` resets to default.
     pub wake_word: Option<String>,
@@ -554,6 +615,9 @@ impl SettingsStore {
             }
             if let Some(v) = patch.clock_scale {
                 cur.clock_scale = v;
+            }
+            if let Some(v) = patch.orientation_mode {
+                cur.orientation_mode = v;
             }
             if let Some(v) = patch.locale {
                 cur.locale = v.normalized();

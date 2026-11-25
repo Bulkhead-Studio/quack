@@ -59,7 +59,7 @@ pub fn card(title: &str, hint: &str, info: &MirrorInfo) -> (String, String) {
 /// screenshots, in place of the video): a dark gradient, a status bar, rows of rounded app
 /// squares and a dock. Generated, nothing real on it.
 pub fn placeholder(w: u32, h: u32) -> Image {
-    let (w, h) = (w.clamp(128, 1280), h.clamp(128, 800));
+    let (w, h) = (w.clamp(128, 1280), h.clamp(128, 1280));
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
     let px = buf.make_mut_slice();
     // The wallpaper: deep blue at the top to plum at the bottom.

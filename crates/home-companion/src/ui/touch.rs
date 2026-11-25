@@ -13,6 +13,8 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
+use super::orientation::SharedOrientation;
+
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_ABS: u16 = 3;
@@ -98,10 +100,31 @@ pub fn map(u: f32, v: f32, rotation: u32, w: f32, h: f32) -> (f32, f32) {
     }
 }
 
-/// Starts the reader thread. Returns the device used.
+/// Starts the reader thread with a fixed rotation (legacy helper).
 pub fn spawn(
     path: &Path,
     rotation: u32,
+    tx: Sender<TouchEvent>,
+    wake: impl Fn() + Send + 'static,
+) -> Result<PathBuf, String> {
+    let (panel_w, panel_h) = if rotation % 180 == 90 {
+        (800, 1280)
+    } else {
+        (1280, 800)
+    };
+    spawn_shared(
+        path,
+        SharedOrientation::new(panel_w, panel_h, rotation as u16),
+        tx,
+        wake,
+    )
+}
+
+/// Starts the reader thread driven by a lock-free [`SharedOrientation`] so runtime rotation
+/// realigns touch coordinates on the very next `SYN_REPORT`.
+pub fn spawn_shared(
+    path: &Path,
+    orientation: SharedOrientation,
     tx: Sender<TouchEvent>,
     wake: impl Fn() + Send + 'static,
 ) -> Result<PathBuf, String> {
@@ -118,13 +141,14 @@ pub fn spawn(
         _ => return Err(format!("{}: no absolute position axes", path.display())),
     };
     log::info!(
-        "touch: {} ({}), x {}..{}, y {}..{}, rotation {rotation}",
+        "touch: {} ({}), x {}..{}, y {}..{}, initial rotation {}°",
         path.display(),
         if mt { "multi-touch" } else { "single-touch" },
         ix.minimum,
         ix.maximum,
         iy.minimum,
-        iy.maximum
+        iy.maximum,
+        orientation.rotation_deg()
     );
     let p = path.to_path_buf();
     std::thread::Builder::new()
@@ -158,7 +182,9 @@ pub fn spawn(
                         (EV_SYN, SYN_REPORT) => {
                             let u = (x - ix.minimum) as f32 / (ix.maximum - ix.minimum) as f32;
                             let v = (y - iy.minimum) as f32 / (iy.maximum - iy.minimum) as f32;
-                            let (lx, ly) = map(u, v, rotation, 1280.0, 800.0);
+                            let rotation = orientation.rotation_deg() as u32;
+                            let (lw, lh) = orientation.logical_size();
+                            let (lx, ly) = map(u, v, rotation, lw as f32, lh as f32);
                             let kind = match (was_down, down) {
                                 (false, true) => Some(TouchKind::Down),
                                 (true, false) => Some(TouchKind::Up),

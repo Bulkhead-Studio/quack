@@ -165,6 +165,9 @@ pub struct Appliance {
     pub controller: Arc<QuackApplianceController>,
     pub player: audio::Player,
     pub core_tx: mpsc::Sender<CoreEvent>,
+    fb_window: Option<Rc<slint::platform::software_renderer::MinimalSoftwareWindow>>,
+    orientation_profile: home_companion::ui::orientation::BoardOrientationProfile,
+    applied_rotation: u16,
     driver: QuackUiDriver,
     core: Core,
     core_rx: mpsc::Receiver<CoreEvent>,
@@ -195,6 +198,16 @@ impl Appliance {
         let controller =
             QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
         let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let fb_window = prepared.fb_window();
+        let orientation_profile = home_companion::ui::orientation::BoardOrientationProfile::thinksmart_view();
+        controller.runtime().ctx.set_orientation_snapshot(
+            quack_agent::state::DisplayOrientationSnapshot {
+                active_stance: "landscape".into(),
+                rotation_deg: 270,
+                viewport: [1280, 800],
+                sensor_available: true,
+            },
+        );
         let alfred = Rc::new(character::load(&repo().join("characters/alfred")).unwrap());
         let (core_tx, core_rx) = mpsc::channel();
         let (ui_tx, ui_rx) = mpsc::channel();
@@ -286,6 +299,9 @@ impl Appliance {
             controller,
             player,
             core_tx,
+            fb_window,
+            orientation_profile,
+            applied_rotation: 270,
             driver,
             core,
             core_rx,
@@ -313,6 +329,27 @@ impl Appliance {
         }
         while let Ok(command) = self.ui_rx.try_recv() {
             self.ui.apply(command);
+        }
+        let desired_rot = self
+            .orientation_profile
+            .resolve_rotation(self.driver.orientation_mode(), self.applied_rotation);
+        if desired_rot != self.applied_rotation {
+            self.applied_rotation = desired_rot;
+            let (lw, lh) = home_companion::ui::orientation::logical_size_for(800, 1280, desired_rot);
+            if let Some(win) = &self.fb_window {
+                win.set_size(slint::PhysicalSize::new(lw, lh));
+                // Force one software render pass so resized item geometry & TouchArea bounds
+                // are materialized immediately (as the live 60 fps display loop does).
+                let _ = self.ui.screen.window().take_snapshot();
+            }
+            self.driver.set_orientation_snapshot(
+                quack_agent::state::DisplayOrientationSnapshot {
+                    active_stance: if lw < lh { "portrait" } else { "landscape" }.into(),
+                    rotation_deg: desired_rot,
+                    viewport: [lw, lh],
+                    sensor_available: true,
+                },
+            );
         }
         slint::platform::update_timers_and_animations();
         let start = Instant::now();
@@ -343,6 +380,8 @@ impl Appliance {
     }
 
     pub fn settle(&mut self, duration: Duration) {
+        // Materialize lazy repeaters/conditionals (e.g. FamilyMember entrance timers) on frame 0.
+        let _ = self.ui.screen.window().take_snapshot();
         self.wait(duration, |_| false);
     }
 

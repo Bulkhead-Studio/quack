@@ -25,6 +25,10 @@ use slint::{LogicalPosition, Timer, TimerMode};
 
 use super::Screen;
 use super::backlight::WakeSource;
+use super::orientation::{
+    BoardOrientationProfile, CAMERA_ORIENTATION_FILE, SharedOrientation,
+    write_camera_orientation_file,
+};
 use super::platform_fb::{self, Framebuffer, Output, VtGuard};
 use super::screen::{Ui, UiOptions, save_png};
 use super::touch::{TouchEvent, TouchKind};
@@ -187,8 +191,17 @@ pub struct Prepared<S: Screen> {
     pub screen: S,
     pub kind: Kind,
     pub rotation: u32,
+    pub panel_size: (u32, u32),
+    pub orientation: SharedOrientation,
     fb: Option<(Rc<MinimalSoftwareWindow>, Output)>,
     _vt: Option<VtGuard>,
+}
+
+impl<S: Screen> Prepared<S> {
+    /// Software/headless `MinimalSoftwareWindow` handle (for runtime resize in tests/QA).
+    pub fn fb_window(&self) -> Option<Rc<MinimalSoftwareWindow>> {
+        self.fb.as_ref().map(|(w, _)| Rc::clone(w))
+    }
 }
 
 /// Software, headless: our platform, the `sw` build of the screen.
@@ -221,6 +234,17 @@ pub fn prepare_fb(
         None
     };
     let window = platform_fb::install()?;
+    let panel_size = fb
+        .as_ref()
+        .map(|f| (f.xres, f.yres))
+        .unwrap_or_else(|| {
+            if rotation % 180 == 90 {
+                (platform_fb::SCREEN_H, platform_fb::SCREEN_W)
+            } else {
+                (platform_fb::SCREEN_W, platform_fb::SCREEN_H)
+            }
+        });
+    let orientation = SharedOrientation::new(panel_size.0, panel_size.1, rotation as u16);
     let out = Output::new(fb, rotation);
     window.set_size(out.window_size());
     let screen =
@@ -229,6 +253,8 @@ pub fn prepare_fb(
         screen,
         kind,
         rotation,
+        panel_size,
+        orientation,
         fb: Some((window, out)),
         _vt: vt,
     })
@@ -243,10 +269,13 @@ pub fn prepare_window() -> Result<Prepared<super::sw::CompanionWindow>, String> 
         .map_err(|e| format!("winit backend (software renderer): {e}"))?;
     let screen =
         <super::sw::CompanionWindow as Screen>::create().map_err(|e| format!("window: {e}"))?;
+    let panel_size = (platform_fb::SCREEN_W, platform_fb::SCREEN_H);
     Ok(Prepared {
         screen,
         kind: Kind::Window,
         rotation: 0,
+        panel_size,
+        orientation: SharedOrientation::new(panel_size.0, panel_size.1, 0),
         fb: None,
         _vt: None,
     })
@@ -269,15 +298,27 @@ pub fn prepare_gpu(rotation: u32) -> Result<Prepared<super::gpu::CompanionWindow
     let screen = <super::gpu::CompanionWindow as Screen>::create()
         .map_err(|e| format!("linuxkms + femtovg window: {e}"))?;
     let size = screen.window().size();
+    let panel_size = panel_size().unwrap_or_else(|| {
+        if rotation % 180 == 90 {
+            (size.height, size.width)
+        } else {
+            (size.width, size.height)
+        }
+    });
+    let orientation = SharedOrientation::new(panel_size.0, panel_size.1, rotation as u16);
     log::info!(
-        "gpu output {}x{} (rotation {rotation})",
+        "gpu output {}x{} (panel {}x{}, rotation {rotation})",
         size.width,
-        size.height
+        size.height,
+        panel_size.0,
+        panel_size.1
     );
     Ok(Prepared {
         screen,
         kind: Kind::Gpu,
         rotation,
+        panel_size,
+        orientation,
         fb: None,
         _vt: vt,
     })
@@ -315,6 +356,12 @@ pub struct UiContext {
         std::sync::Arc<crate::quack_bridge::QuackApplianceController>,
         audio::Player,
     )>,
+    /// Committed accelerometer orientation changes in degrees clockwise (sensors.rs).
+    pub orientation_rx: Option<Receiver<u16>>,
+    /// Declarative board orientation profile (ADR 0013 / ADR 0017).
+    pub orientation_profile: BoardOrientationProfile,
+    /// True when a hardware accelerometer was probed at startup.
+    pub orientation_sensor_available: bool,
 }
 
 /// Runs the screen until quit (signal, `--exit-after`, window closed).
@@ -322,6 +369,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
     let Prepared {
         screen,
         kind,
+        orientation,
         fb,
         _vt,
         ..
@@ -329,6 +377,19 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
     let ui = Ui::new(screen, ctx.character.clone(), ctx.opts, ctx.core.clone())?;
     // Wire Project Quack UI driver AFTER `Ui::new` (`ui.wire`) so Quack callbacks are active.
     let mut quack_driver = ctx.quack.map(|(controller, player)| {
+        let (lw, lh) = orientation.logical_size();
+        controller.runtime().ctx.set_orientation_snapshot(
+            quack_agent::state::DisplayOrientationSnapshot {
+                active_stance: orientation.stance_name().to_string(),
+                rotation_deg: orientation.rotation_deg(),
+                viewport: [lw, lh],
+                sensor_available: ctx.orientation_sensor_available,
+            },
+        );
+        let initial_stance = orientation.stance_name();
+        std::thread::spawn(move || {
+            write_camera_orientation_file(Path::new(CAMERA_ORIENTATION_FILE), initial_stance);
+        });
         let mut driver = crate::quack_bridge::QuackUiDriver::new(
             controller,
             player,
@@ -376,6 +437,12 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
             (ctx.exit_after, ctx.screenshot.clone(), ctx.stop_requested);
         let mut sounds_bench = ctx.sounds_bench;
         let pressed = Cell::new(false);
+        let orientation_rx = ctx.orientation_rx;
+        let orientation_profile = ctx.orientation_profile;
+        let orientation_sensor_available = ctx.orientation_sensor_available;
+        let shared_orientation = orientation.clone();
+        let mut last_sensor_deg = shared_orientation.rotation_deg();
+        let mut applied_deg = shared_orientation.rotation_deg();
         drain.start(TimerMode::Repeated, Duration::from_millis(20), move || {
             while let Ok(cmd) = commands.try_recv() {
                 ui.apply(cmd);
@@ -437,7 +504,63 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                 ui.request_screenshot();
             }
             ui.poll();
+            if let Some(orx) = &orientation_rx {
+                while let Ok(sensor_deg) = orx.try_recv() {
+                    last_sensor_deg = sensor_deg;
+                }
+            }
             if let Some(driver) = &mut quack_driver {
+                let mode = driver.orientation_mode();
+                let desired_deg = orientation_profile.resolve_rotation(mode, last_sensor_deg);
+                if desired_deg != applied_deg {
+                    applied_deg = desired_deg;
+                    shared_orientation.set_rotation_deg(desired_deg);
+                    let (lw, lh) = shared_orientation.logical_size();
+                    match kind {
+                        #[cfg(feature = "gpu")]
+                        Kind::Gpu => {
+                            if let Err(err) = i_slint_backend_linuxkms::set_runtime_rotation(desired_deg) {
+                                log::warn!("runtime KMS rotation {desired_deg}° failed: {err}");
+                            } else {
+                                let _ = slint::invoke_from_event_loop(|| {});
+                            }
+                        }
+                        #[cfg(not(feature = "gpu"))]
+                        Kind::Gpu => {}
+                        Kind::Window => {
+                            ui.screen
+                                .window()
+                                .set_size(slint::PhysicalSize::new(lw, lh));
+                        }
+                        Kind::Software | Kind::Headless => {
+                            // `platform_fb::run` picks up `shared_orientation` on the next frame.
+                        }
+                    }
+                    let stance = shared_orientation.stance_name();
+                    driver.set_orientation_snapshot(
+                        quack_agent::state::DisplayOrientationSnapshot {
+                            active_stance: stance.to_string(),
+                            rotation_deg: desired_deg,
+                            viewport: [lw, lh],
+                            sensor_available: orientation_sensor_available,
+                        },
+                    );
+                    std::thread::spawn(move || {
+                        write_camera_orientation_file(Path::new(CAMERA_ORIENTATION_FILE), stance);
+                    });
+                    log::info!(
+                        event = "orientation_applied",
+                        rotation = desired_deg,
+                        stance = stance,
+                        width = lw,
+                        height = lh;
+                        "display rotated to {} ({}°, {}×{})",
+                        stance,
+                        desired_deg,
+                        lw,
+                        lh
+                    );
+                }
                 driver.poll(&ui.screen, ui.phase());
             }
             if let Some(bench) = &mut sounds_bench {
@@ -481,7 +604,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
     log::info!(event = "renderer", renderer = kind.name(); "renderer {}", kind.name());
     let r = match fb {
         Some((window, mut out)) => {
-            platform_fb::run(&window, &mut out, &quit, ctx.fps.max(15));
+            platform_fb::run(&window, &mut out, &orientation, &quit, ctx.fps.max(15));
             Ok(())
         }
         None => {

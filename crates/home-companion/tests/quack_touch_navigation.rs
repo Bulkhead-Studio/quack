@@ -146,8 +146,8 @@ fn test_focus_tile_cycles_and_projects_character_state() {
         let tiles = before["control_tiles"].as_array().unwrap();
         assert_eq!(tiles.iter().filter(|tile| *tile == "focus").count(), 1);
         assert!(!tiles.iter().any(|tile| tile == "night" || tile == "dnd"));
-        // Character shifts the tray into the right clock column.
-        app.gesture(&[[830.0, 176.0]]);
+        // Control Tray is centered horizontally (x=212..1068); Focus tile is row 1 col 1 (cx=640).
+        app.gesture(&[[640.0, 176.0]]);
         assert!(app.wait(Duration::from_secs(2), |a| a.snap()["focus_mode"] == mode));
         if app.snap()["control_open"] == true {
             app.gesture(&[[100.0, 250.0]]);
@@ -173,9 +173,9 @@ fn test_settings_focus_segments_select_each_mode() {
     let mut app = Appliance::new(false);
     app.app("settings");
     app.settle(ANIMATE);
-    // Focus card sits at left column x=100..608, bar y=434..480 (3 equal segments).
+    // Focus card sits at left column x=100..608, bar y=384..430 (3 equal segments).
     for (x, mode) in [(524.0, "sleep"), (355.0, "do_not_disturb"), (186.0, "off")] {
-        app.gesture(&[[x, 457.0]]);
+        app.gesture(&[[x, 407.0]]);
         assert!(app.wait(Duration::from_secs(2), |a| {
             let snap = a.snap();
             snap["focus_mode"] == mode && snap["dnd"] == (mode != "off")
@@ -196,7 +196,7 @@ fn test_home_focus_changes_respect_a_local_override() {
 
     app.app("settings");
     app.settle(ANIMATE);
-    app.gesture(&[[186.0, 457.0]]);
+    app.gesture(&[[186.0, 407.0]]);
     assert!(app.wait(Duration::from_secs(2), |a| a.snap()["focus_mode"] == "off"));
 
     app.controller.runtime().ctx.attach_home(focus_fixture(" NIGHT ", "Refreshed Focus"));
@@ -260,5 +260,82 @@ fn test_home_128_entities_under_16ms_tick() {
     assert!(
         elapsed.iter().all(|t| *t < Duration::from_millis(16)),
         "UI poll timings {elapsed:?}"
+    );
+}
+
+#[test]
+fn test_portrait_orientation_switch_gestures_and_16ms_budget() {
+    let mut app = Appliance::new(true);
+    assert_eq!(app.snap()["portrait"], false);
+    assert_eq!(app.snap()["viewport_width"], 1280);
+    assert_eq!(app.snap()["viewport_height"], 800);
+
+    // Switch to portrait and assert <16 ms UI-thread poll invariant across the live flip.
+    app.call("display.orientation_set", json!({"mode": "portrait"}));
+    let mut flip_ticks = Vec::new();
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(16));
+        flip_ticks.push(app.tick());
+    }
+    let snap = app.snap();
+    assert_eq!(snap["portrait"], true, "{snap}");
+    assert_eq!(snap["viewport_width"], 800, "{snap}");
+    assert_eq!(snap["viewport_height"], 1280, "{snap}");
+    assert_eq!(snap["orientation_mode"], "portrait", "{snap}");
+    eprintln!("Portrait flip UI poll timings: {flip_ticks:?}");
+    assert!(
+        flip_ticks.iter().all(|t| *t < Duration::from_millis(16)),
+        "portrait flip exceeded 16 ms UI budget: {flip_ticks:?}"
+    );
+
+    // Swipe down Control Tray in portrait (800px wide) and verify it opens cleanly.
+    app.gesture(&[[400.0, 20.0], [400.0, 90.0], [400.0, 180.0], [400.0, 260.0]]);
+    app.settle(ANIMATE);
+    let tray = app.snap();
+    assert_eq!(tray["control_open"], true, "{tray}");
+    assert_eq!(tray["control_y"], 0.0, "{tray}");
+
+    // Tap the Rotation tile in portrait Control Tray (centered partial last row; Portrait lock -> Auto).
+    let base_tiles = tray["control_tiles"].as_array().unwrap().len();
+    let total_tiles = base_tiles + 2;
+    let tile_index = base_tiles + 1;
+    let last_row = (total_tiles - 1) / 3;
+    let row = tile_index / 3;
+    let cols_here = if row < last_row { 3 } else { total_tiles - last_row * 3 };
+    let tile_w = (752.0 - 48.0) / 3.0;
+    let row_w = cols_here as f32 * tile_w + (cols_here - 1) as f32 * 24.0;
+    let row_x = (800.0 - row_w) * 0.5;
+    let col = (tile_index % 3) as f32;
+    let rot_x = row_x + col * (tile_w + 24.0) + tile_w * 0.5;
+    let rot_y = 24.0 + row as f32 * (100.0 + 12.0) + 50.0;
+    app.gesture(&[[rot_x, rot_y]]);
+    assert!(
+        app.wait(Duration::from_secs(2), |a| a.snap()["orientation_mode"] == "auto"),
+        "Rotation tile tap at ({rot_x}, {rot_y}) did not unlock to auto: {}",
+        app.snap()
+    );
+
+    // Tap Close button at portrait bottom dock (x=400, y=1180).
+    app.gesture(&[[400.0, 1180.0]]);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["control_open"], false);
+
+    // Open Settings and swipe back from the portrait left edge.
+    app.app("settings");
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "quack-settings");
+    app.gesture(&[[28.0, 640.0], [70.0, 640.0], [120.0, 640.0], [180.0, 640.0]]);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "home");
+
+    // Lock back to landscape and verify clean 1280x800 restoration.
+    app.call("display.orientation_set", json!({"mode": "landscape"}));
+    assert!(
+        app.wait(Duration::from_secs(2), |a| {
+            let s = a.snap();
+            s["portrait"] == false && s["viewport_width"] == 1280 && s["viewport_height"] == 800
+        }),
+        "landscape restoration failed: {}",
+        app.snap()
     );
 }

@@ -294,10 +294,12 @@ export component QuackCamerasApp inherits Rectangle {
     private property <int> selected-slot: 0;
     private property <duration> idle-time;
     private property <CameraTile> empty-tile;
+    private property <bool> portrait: root.width < root.height;
     private property <length> gutter: 4px;
     private property <length> half-width: (self.width - self.gutter) / 2;
     private property <length> half-height: (self.height - self.gutter) / 2;
     private property <length> hero-width: (self.width - self.gutter) * (850 / 1276);
+    private property <length> portrait-hero-height: (self.height - self.gutter) * 0.56;
 
     background: #000000;
     clip: true;
@@ -334,13 +336,28 @@ export component QuackCamerasApp inherits Rectangle {
 
     for slot in root.safe-layout: CameraWallTile {
         property <bool> is-hero: root.safe-layout == 3 && slot == 0;
-        property <bool> is-left: root.safe-layout == 4 ? mod(slot, 2) == 0 : slot == 0;
-        x: is-left ? 0px : (root.safe-layout == 3 ? root.hero-width : root.half-width) + root.gutter;
-        y: (root.safe-layout == 4 && slot >= 2) || (root.safe-layout == 3 && slot == 2)
-            ? root.half-height + root.gutter : 0px;
-        width: root.safe-layout == 1 ? root.width : is-hero ? root.hero-width
+        property <bool> is-left: root.portrait
+            ? (root.safe-layout <= 2 || is-hero || (root.safe-layout == 3 && slot == 1) || (root.safe-layout == 4 && mod(slot, 2) == 0))
+            : (root.safe-layout == 4 ? mod(slot, 2) == 0 : slot == 0);
+        x: is-left ? 0px
+            : root.portrait ? root.half-width + root.gutter
+            : (root.safe-layout == 3 ? root.hero-width : root.half-width) + root.gutter;
+        y: root.portrait
+            ? (root.safe-layout == 2 && slot == 1 ? root.half-height + root.gutter
+                : root.safe-layout == 3 && slot >= 1 ? root.portrait-hero-height + root.gutter
+                : root.safe-layout == 4 && slot >= 2 ? root.half-height + root.gutter : 0px)
+            : ((root.safe-layout == 4 && slot >= 2) || (root.safe-layout == 3 && slot == 2)
+                ? root.half-height + root.gutter : 0px);
+        width: root.safe-layout == 1 ? root.width
+            : root.portrait ? (root.safe-layout == 2 || is-hero ? root.width : root.half-width)
+            : is-hero ? root.hero-width
             : root.safe-layout == 3 ? root.width - self.x : root.half-width;
-        height: root.safe-layout <= 2 || is-hero ? root.height : root.half-height;
+        height: root.portrait
+            ? (root.safe-layout == 1 ? root.height
+                : is-hero ? root.portrait-hero-height
+                : root.safe-layout == 3 ? root.height - self.y
+                : root.half-height)
+            : (root.safe-layout <= 2 || is-hero ? root.height : root.half-height);
         tile: slot < root.tiles.length ? root.tiles[slot] : root.empty-tile;
         hud: root.hud-shown && !root.picker-open;
         interactive: root.active && !root.picker-open;

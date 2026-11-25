@@ -4,7 +4,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["third_party/femtovg"]
+exclude = ["third_party/femtovg", "third_party/i-slint-backend-linuxkms"]
 
 [workspace.package]
 version = "0.3.1"
@@ -30,3 +30,4 @@ opt-level = 3
 # third_party/README.md.
 [patch.crates-io]
 femtovg = { path = "third_party/femtovg" }
+i-slint-backend-linuxkms = { path = "third_party/i-slint-backend-linuxkms" }

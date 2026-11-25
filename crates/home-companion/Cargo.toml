@@ -26,7 +26,7 @@ simulator = ["slint/backend-winit", "slint/backend-winit-x11", "audio/cpal"]
 # Our own software platform on /dev/fb0 (no extra dependencies); also the `headless` renderer.
 fbdev = []
 # Slint's DRM/KMS backend with the femtovg renderer (OpenGL ES through EGL/GBM, page flipping).
-gpu = ["slint/backend-linuxkms", "slint/renderer-femtovg"]
+gpu = ["slint/backend-linuxkms", "slint/renderer-femtovg", "dep:i-slint-backend-linuxkms"]
 # WebRTC AGC2 against a prebuilt libwebrtc-audio-processing-2 (crates/audio/tools/build-aarch64.sh).
 webrtc-system = ["audio/webrtc-system"]
 # WebRTC AGC2 built from the bundled sources (host only).
@@ -47,6 +47,7 @@ slint = { version = "1.18.1", default-features = false, features = ["compat-1-18
 # The icons are SVG files drawn at run time (resvg): the GPU and window backends turn this on
 # already, the fbdev-only build needs it too.
 i-slint-core = { version = "=1.18.1", default-features = false, features = ["svg", "image-decoders"] }
+i-slint-backend-linuxkms = { version = "=1.18.1", default-features = false, optional = true }
 png = "0.18"
 # AirPlay cover art & Sound Pack thumbnails/photos (JPEG, PNG, WebP).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
