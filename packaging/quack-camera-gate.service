@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+[Unit]
+Description=Project Quack hardware privacy shutter monitor
+Before=mediamtx.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/quack-camera-gate
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

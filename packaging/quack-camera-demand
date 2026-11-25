@@ -1,0 +1,32 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+set -euo pipefail
+STREAM="${1:-main}"
+REFDIR="/run/quack-camera/refs"
+SHUTTER_FILE="/run/quack-camera/shutter"
+mkdir -p "$REFDIR"
+
+if [ -f "$SHUTTER_FILE" ] && [ "$(cat "$SHUTTER_FILE")" != "open" ]; then
+  echo "quack-camera-demand: privacy shutter is closed" >&2
+  exit 1
+fi
+
+REF="$REFDIR/${STREAM}.$$"
+touch "$REF"
+cleanup() {
+  rm -f "$REF"
+  if [ -z "$(ls -A "$REFDIR" 2>/dev/null)" ]; then
+    systemctl stop --no-block quack-camera-publisher.service || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+systemctl start quack-camera-publisher.service
+
+while true; do
+  if [ -f "$SHUTTER_FILE" ] && [ "$(cat "$SHUTTER_FILE")" != "open" ]; then
+    exit 0
+  fi
+  sleep 1
+done

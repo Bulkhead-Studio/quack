@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Quack front-camera RTSP and WebRTC inbound firewall rules, for thinksmart-view-debian's
+# /etc/nftables.d/ ($LAN_V4 and $LAN_V6 are defined in /etc/nftables.conf).
+
+ip saddr $LAN_V4 tcp dport { 8554, 8889 } accept comment "Quack camera RTSP and WebRTC from LAN"
+ip6 saddr $LAN_V6 tcp dport { 8554, 8889 } accept comment "Quack camera RTSP and WebRTC from LAN (IPv6)"
+ip saddr $LAN_V4 udp dport { 8189 } accept comment "Quack camera WebRTC ICE UDP from LAN"
+ip6 saddr $LAN_V6 udp dport { 8189 } accept comment "Quack camera WebRTC ICE UDP from LAN (IPv6)"

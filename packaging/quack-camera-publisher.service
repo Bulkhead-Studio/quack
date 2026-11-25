@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+[Unit]
+Description=Project Quack camera capture and H.264 RTSP publisher
+After=mediamtx.service quack-camera-gate.service
+Requires=mediamtx.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/quack-camera-publisher
+KillMode=control-group
+TimeoutStopSec=5
+Restart=no

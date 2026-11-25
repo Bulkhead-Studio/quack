@@ -1,0 +1,25 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+set -euo pipefail
+
+SHUTTER_FILE="/run/quack-camera/shutter"
+if [ -f "$SHUTTER_FILE" ] && [ "$(cat "$SHUTTER_FILE")" != "open" ]; then
+  echo "quack-camera-publisher: refusing to start while privacy shutter is closed" >&2
+  exit 1
+fi
+
+# Capture upright 1280x960 RGBA via GPU SoftISP (Adreno 506) and publish dual
+# Scrypted/HKSV-friendly H.264 streams (Constrained Baseline, repeat SPS/PPS on
+# every 1s IDR keyframe, zero B-frames):
+#   - main: 1280x960 @ 20 fps (~1.5 Mbps)
+#   - sub:  640x480  @ 15 fps (~500 kbps)
+exec bash -c '
+  set -o pipefail
+  gst-launch-1.0 -q libcamerasrc ! video/x-raw,width=1280,height=960,format=RGBA ! fdsink fd=1 2>/dev/null | \
+  ffmpeg -hide_banner -loglevel warning \
+    -f rawvideo -pix_fmt rgba -s 1280x960 -r 20 -i pipe:0 \
+    -filter_complex "[0:v]split=2[vmain][vsub];[vmain]format=yuv420p[m];[vsub]fps=15,scale=640:480,format=yuv420p[s]" \
+    -map "[m]" -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -b:v 1500k -maxrate 2000k -bufsize 3000k -g 20 -x264-params "keyint=20:min-keyint=20:scenecut=0:repeat-headers=1" -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/main \
+    -map "[s]" -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -b:v 500k -maxrate 700k -bufsize 1000k -g 15 -x264-params "keyint=15:min-keyint=15:scenecut=0:repeat-headers=1" -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/sub
+'

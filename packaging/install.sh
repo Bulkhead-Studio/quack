@@ -29,6 +29,11 @@ BTPROXY_LIMITS_DROPIN=$UNITS/btproxy.service.d/limits.conf
 BTPROXY_VERSION=0.7.4
 BTPROXY_URL=https://github.com/yuzi-co/btproxy/releases/download/v${BTPROXY_VERSION}/btproxy-linux-arm64.deb
 BTPROXY_SHA256=5653bc94125d45ef2dea73c961f60d0d6c2c1448eb24f32009a4cc989242b103
+CAMERA_NFT_FILE=/etc/nftables.d/60-quack-camera.nft
+CAMERA_UDEV_RULE=/etc/udev/rules.d/70-camera-dma-heap.rules
+MEDIAMTX_VERSION=1.21.4
+MEDIAMTX_URL=https://github.com/bluenviron/mediamtx/releases/download/v${MEDIAMTX_VERSION}/mediamtx_v${MEDIAMTX_VERSION}_linux_arm64.tar.gz
+MEDIAMTX_SHA256=47784081da54c0608ea4dc359f5cfb19880209434769c532b3ed3a67ea99c29d
 ARCH_LIBS=/usr/lib/aarch64-linux-gnu
 
 # The Vosk model of each language the reflexes know (a characters/*/grammar/<lang>.toml in the bundle):
@@ -70,6 +75,8 @@ address are chosen on the device's screen at first start unless given here.
   --web                 the view on, or stop when WPE WebKit 2.54 is missing
   --no-btproxy          do not install/configure yuzi-co/btproxy (default: on when hci0 is present)
   --btproxy             install/configure yuzi-co/btproxy (ESPHome BLE proxy on TCP 6053)
+  --no-camera           do not install/configure shutter-gated MediaMTX RTSP/WebRTC camera stack
+  --camera              install/configure shutter-gated MediaMTX RTSP/WebRTC camera stack (default: on when /dev/media0 is present)
   --no-reflexes         no reflexes: the Vosk models are not downloaded
   --keep-config         keep an existing configuration without asking (the default with --yes)
   --new-config          write a new configuration over an existing one (the old one is kept as *.prev)
@@ -98,6 +105,8 @@ while [ $# -gt 0 ]; do
     --no-web) WEB=no ;;
     --btproxy) BTPROXY=yes ;;
     --no-btproxy) BTPROXY=no ;;
+    --camera) CAMERA=yes ;;
+    --no-camera) CAMERA=no ;;
     --no-reflexes) REFLEXES=no ;;
     --keep-config) CONFIG_MODE=keep ;;
     --new-config) CONFIG_MODE=new ;;
@@ -577,6 +586,161 @@ if [ "$BTPROXY" = yes ]; then
     fi
     run systemctl daemon-reload
     run systemctl enable --now btproxy.service
+fi
+
+# ---------------------------------------------------------------- front camera (shutter-gated MediaMTX RTSP/WebRTC)
+if [ -z "${CAMERA:-}" ]; then
+    if [ -e /dev/media0 ]; then
+        CAMERA=yes
+    else
+        CAMERA=no
+    fi
+fi
+if [ "$CAMERA" = yes ]; then
+    say "Front camera RTSP/WebRTC (MediaMTX $MEDIAMTX_VERSION + hardware shutter gate)"
+    if [ ! -f /etc/apt/sources.list.d/debian-backports.sources ]; then
+        if [ -n "$DRY" ]; then
+            printf '    + write /etc/apt/sources.list.d/debian-backports.sources (trixie-backports)\n'
+        else
+            cat > /etc/apt/sources.list.d/debian-backports.sources << 'EOF'
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie-backports
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+EOF
+        fi
+    fi
+    if ! installed libcamera0.7 || ! installed gstreamer1.0-libcamera || ! installed ffmpeg; then
+        if [ -n "$DRY" ]; then
+            printf '    + apt-get install --no-install-recommends libcamera0.7/trixie-backports libcamera-ipa/trixie-backports gstreamer1.0-libcamera/trixie-backports gstreamer1.0-tools v4l-utils ffmpeg\n'
+        else
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            _cam_dry=$(apt-get install -s --no-install-recommends \
+                libcamera0.7/trixie-backports libcamera-ipa/trixie-backports \
+                gstreamer1.0-libcamera/trixie-backports gstreamer1.0-tools v4l-utils ffmpeg)
+            if printf '%s\n' "$_cam_dry" | grep -qiE '^(Inst|Remv).*mesa'; then
+                die "camera apt install would touch Mesa (aborting to protect mesa-freedreno)"
+            fi
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                libcamera0.7/trixie-backports libcamera-ipa/trixie-backports \
+                gstreamer1.0-libcamera/trixie-backports gstreamer1.0-tools v4l-utils ffmpeg
+        fi
+    else
+        note "camera packages (libcamera 0.7 + gstreamer1.0-libcamera + ffmpeg) already installed"
+    fi
+    if [ -x /usr/local/bin/mediamtx ] && /usr/local/bin/mediamtx --version 2>/dev/null | grep -q "v${MEDIAMTX_VERSION}"; then
+        note "mediamtx v${MEDIAMTX_VERSION} already installed"
+    elif [ -n "$DRY" ]; then
+        printf '    + curl -fsSL %s && sha256sum verify && install /usr/local/bin/mediamtx\n' "$MEDIAMTX_URL"
+    else
+        _mtx_tgz=$(mktemp /tmp/mediamtx-arm64.XXXXXX.tar.gz)
+        _mtx_dir=$(mktemp -d /tmp/mediamtx-extract.XXXXXX)
+        curl -fsSL -o "$_mtx_tgz" "$MEDIAMTX_URL"
+        printf '%s  %s\n' "$MEDIAMTX_SHA256" "$_mtx_tgz" | sha256sum -c - >/dev/null || {
+            rm -rf "$_mtx_tgz" "$_mtx_dir"
+            die "mediamtx $MEDIAMTX_VERSION SHA-256 verification failed"
+        }
+        tar -xzf "$_mtx_tgz" -C "$_mtx_dir" mediamtx
+        install -m 0755 "$_mtx_dir/mediamtx" /usr/local/bin/mediamtx
+        rm -rf "$_mtx_tgz" "$_mtx_dir"
+    fi
+    put "$HERE/packaging/70-camera-dma-heap.rules" "$CAMERA_UDEV_RULE" 0644
+    put "$HERE/packaging/quack-camera-gate" /usr/local/bin/quack-camera-gate 0755
+    put "$HERE/packaging/quack-camera-publisher" /usr/local/bin/quack-camera-publisher 0755
+    put "$HERE/packaging/quack-camera-demand" /usr/local/bin/quack-camera-demand 0755
+    put "$HERE/packaging/quack-camera-gate.service" "$UNITS/quack-camera-gate.service" 0644
+    put "$HERE/packaging/quack-camera-publisher.service" "$UNITS/quack-camera-publisher.service" 0644
+    put "$HERE/packaging/mediamtx.service" "$UNITS/mediamtx.service" 0644
+    if [ ! -f /etc/mediamtx/credentials.env ]; then
+        if [ -n "$DRY" ]; then
+            printf '    + generate /etc/mediamtx/credentials.env and /etc/mediamtx/mediamtx.yml\n'
+        else
+            install -d -m 0755 /etc/mediamtx
+            _rtsp_pass=$(python3 -c 'import secrets, string; print("".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16)))')
+            printf 'RTSP_USER=quack\nRTSP_PASS=%s\n' "$_rtsp_pass" > /etc/mediamtx/credentials.env
+            chmod 0600 /etc/mediamtx/credentials.env
+        fi
+    else
+        note "camera: /etc/mediamtx/credentials.env kept"
+    fi
+    if [ ! -f /etc/mediamtx/mediamtx.yml ]; then
+        if [ -n "$DRY" ]; then
+            printf '    + write /etc/mediamtx/mediamtx.yml\n'
+        else
+            # shellcheck disable=SC1091
+            . /etc/mediamtx/credentials.env
+            cat > /etc/mediamtx/mediamtx.yml << EOF
+logLevel: info
+logDestinations: [stdout]
+
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp, udp]
+
+rtmp: no
+hls: no
+srt: no
+
+webrtc: yes
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1"]
+    permissions:
+      - action: publish
+      - action: read
+  - user: $RTSP_USER
+    pass: $RTSP_PASS
+    ips: []
+    permissions:
+      - action: read
+        path: main
+      - action: read
+        path: sub
+
+paths:
+  main:
+    source: publisher
+    runOnDemand: /usr/local/bin/quack-camera-demand main
+    runOnDemandRestart: yes
+    runOnDemandStartTimeout: 12s
+    runOnDemandCloseAfter: 10s
+  sub:
+    source: publisher
+    runOnDemand: /usr/local/bin/quack-camera-demand sub
+    runOnDemandRestart: yes
+    runOnDemandStartTimeout: 12s
+    runOnDemandCloseAfter: 10s
+EOF
+            chmod 0640 /etc/mediamtx/mediamtx.yml
+        fi
+    else
+        note "camera: /etc/mediamtx/mediamtx.yml kept"
+    fi
+    if [ -d /etc/nftables.d ] && grep -qs 'nftables.d' /etc/nftables.conf; then
+        if [ -e "$CAMERA_NFT_FILE" ] && cmp -s "$HERE/packaging/60-quack-camera.nft" "$CAMERA_NFT_FILE"; then
+            note "firewall: $CAMERA_NFT_FILE unchanged"
+        else
+            [ -e "$CAMERA_NFT_FILE" ] && run cp -p "$CAMERA_NFT_FILE" "$CAMERA_NFT_FILE.prev"
+            put "$HERE/packaging/60-quack-camera.nft" "$CAMERA_NFT_FILE" 0644
+            if [ -n "$DRY" ]; then
+                printf '    + nft -c -f /etc/nftables.conf && systemctl reload nftables\n'
+            elif nft -c -f /etc/nftables.conf; then
+                rm -f "$CAMERA_NFT_FILE.prev"
+                systemctl -q is-active nftables && systemctl reload nftables
+            else
+                [ -e "$CAMERA_NFT_FILE.prev" ] && mv "$CAMERA_NFT_FILE.prev" "$CAMERA_NFT_FILE" || rm -f "$CAMERA_NFT_FILE"
+                die "the firewall rejects $CAMERA_NFT_FILE (left as it was): see the nft error above"
+            fi
+        fi
+    fi
+    run systemctl daemon-reload
+    run systemctl enable --now quack-camera-gate.service mediamtx.service
 fi
 
 # ---------------------------------------------------------------- libraries check
