@@ -40,7 +40,7 @@ use crate::sounds_pipeline::{
     SoundsPipeline, VisualProvider, validate_wav_bytes,
 };
 use crate::state::{
-    ClockFace, HomeAdapter, HomeEntity, LauncherMode, LayoutProposal, LocaleConfig, SettingsPatch,
+    ClockFace, FocusMode, HomeAdapter, HomeEntity, LauncherMode, LayoutProposal, LocaleConfig, SettingsPatch,
     SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore, available_apps, normalize_lang_tag,
 };
 use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
@@ -759,7 +759,7 @@ impl QuackRuntime {
             clock_face: settings.clock_face.as_str().to_string(),
             active_character: settings.active_character_id,
             character_visible: settings.character_visible,
-            night_mode: settings.night_mode,
+            focus_mode: settings.focus_mode,
             muted: settings.muted,
             active_sound,
             active_timers,
@@ -860,6 +860,15 @@ impl FunctionToolSchemaExt for FunctionTool {
     }
 }
 
+fn parse_focus_mode(value: &Value) -> AdkResult<FocusMode> {
+    value.as_str().and_then(FocusMode::from_str_loose)
+        .ok_or_else(|| tool_err("Focus mode must be off, do_not_disturb, or sleep"))
+}
+
+fn focus_status(mode: FocusMode) -> Value {
+    json!({ "mode": mode, "quiet": mode.is_quiet(), "sleep": mode.is_sleep() })
+}
+
 fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<RuntimeContext>) {
     let mut add = |tool: SchemaFunctionTool| {
         tools.insert(tool.name().to_string(), Arc::new(tool));
@@ -889,6 +898,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "volume": s.volume,
                         "brightness": s.brightness,
                         "night_mode": s.night_mode,
+                        "focus_mode": s.focus_mode,
                         "muted": s.muted,
                         "revision": s.revision,
                         "active_timers": c.timers.list().len(),
@@ -1003,7 +1013,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "settings.get",
-            "Read revisioned device settings and undo stack depth.",
+            "Read revisioned device settings, including focus_mode and legacy night_mode, and undo stack depth.",
             move |_tctx, _args| {
                 let c = c.clone();
                 async move {
@@ -1057,6 +1067,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .and_then(Value::as_u64)
                             .map(|v| v.min(255) as u8),
                         night_mode: args.get("night_mode").and_then(Value::as_bool),
+                        focus_mode: args.get("focus_mode").map(parse_focus_mode).transpose()?,
                         speech_pace: args
                             .get("speech_pace")
                             .and_then(Value::as_f64)
@@ -1113,7 +1124,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "expected_revision": { "type": "integer", "description": "Optimistic concurrency revision guard." },
                 "volume": { "type": "integer", "description": "Speaker volume 0..100." },
                 "brightness": { "type": "integer", "description": "Display brightness 0..100." },
-                "night_mode": { "type": "boolean", "description": "Enable low-motion obsidian night mode." },
+                "night_mode": { "type": "boolean", "description": "Legacy Sleep Focus toggle. focus_mode takes precedence." },
+                "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
                 "speech_pace": { "type": "number", "description": "Speech rate 0.5..2.0." },
                 "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
@@ -1129,6 +1141,46 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "muted": { "type": "boolean", "description": "Software mute state." },
                 "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." }
             }
+        })));
+    }
+
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "focus.get",
+            "Read the current Focus mode, quiet state, and Sleep state.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move { Ok(focus_status(c.settings.get().focus_mode)) }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({"type": "object", "properties": {}})));
+    }
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "focus.set",
+            "Set Focus to Off, Do Not Disturb, or Sleep.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let mode = parse_focus_mode(&args["mode"])?;
+                    let updated = c.settings.patch(SettingsPatch {
+                        focus_mode: Some(mode),
+                        ..Default::default()
+                    }).map_err(tool_err)?;
+                    Ok(focus_status(updated.focus_mode))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "mode": { "type": "string", "description": "off, do_not_disturb, or sleep" }
+            },
+            "required": ["mode"]
         })));
     }
 
@@ -1217,6 +1269,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                 "character_visible": { "type": "boolean" },
                 "clock_scale": { "type": "number" },
+                "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
                 "night_mode": { "type": "boolean" },
                 "rtl_ready": { "type": "boolean" },
                 "include_stop_control": { "type": "boolean" },
@@ -1267,6 +1320,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                 "character_visible": { "type": "boolean" },
                 "clock_scale": { "type": "number" },
+                "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
                 "night_mode": { "type": "boolean" }
             }
         })));
@@ -2788,6 +2842,7 @@ fn parse_layout_proposal(args: &Value, cur: &crate::state::DeviceSettings) -> Ad
             .map(|v| v as f32)
             .unwrap_or(cur.clock_scale),
         night_mode: args.get("night_mode").and_then(Value::as_bool),
+        focus_mode: args.get("focus_mode").map(parse_focus_mode).transpose()?,
         rtl_ready: args
             .get("rtl_ready")
             .and_then(Value::as_bool)
@@ -3259,6 +3314,32 @@ mod tests {
     use super::*;
     use crate::state::MockHomeAdapter;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn focus_tools_work_for_voice_and_mcp() {
+        let dir = tempdir().unwrap();
+        let runtime = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        for (alias, mode, quiet, sleep) in [
+            (" dnd ", "do_not_disturb", true, false),
+            ("bedtime", "sleep", true, true),
+            ("none", "off", false, false),
+        ] {
+            let expected = json!({ "mode": mode, "quiet": quiet, "sleep": sleep });
+            let result = runtime.invoke(CallerPrincipal::FamilyVoice, "focus_set", json!({"mode": alias})).await;
+            assert!(result.ok, "{}", result.output);
+            assert_eq!(result.output, expected);
+            let result = runtime.invoke(CallerPrincipal::ExternalMcp, "focus.get", json!({})).await;
+            assert!(result.ok, "{}", result.output);
+            assert_eq!(result.output, expected);
+            let result = runtime.invoke(CallerPrincipal::ExternalMcp, "settings.get", json!({})).await;
+            assert_eq!(result.output["settings"]["focus_mode"], mode);
+            assert_eq!(result.output["settings"]["night_mode"], sleep);
+        }
+        let invalid = runtime.invoke(CallerPrincipal::FamilyVoice, "focus.set", json!({"mode": "unknown"})).await;
+        assert!(!invalid.ok);
+        assert_eq!(runtime.ctx.settings.get().focus_mode, FocusMode::Off);
+        assert!(runtime.prompt_preview(None).contains("`focus_set`"));
+    }
 
     #[tokio::test]
     async fn home_tools_and_app_hidden_when_ha_unconfigured() {

@@ -24,6 +24,6 @@ exec bash -c '
   ffmpeg -hide_banner -loglevel warning \
     -f rawvideo -pix_fmt rgba -s 1280x960 -r 20 -i pipe:0 \
     -filter_complex "[0:v]split=2[vmain][vsub];[vmain]format=yuv420p[m];[vsub]fps=15,scale=640:480,format=yuv420p[s]" \
-    -map "[m]" -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -b:v 1500k -maxrate 2000k -bufsize 3000k -g 20 -x264-params "keyint=20:min-keyint=20:scenecut=0:repeat-headers=1" -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/main \
-    -map "[s]" -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -b:v 500k -maxrate 700k -bufsize 1000k -g 15 -x264-params "keyint=15:min-keyint=15:scenecut=0:repeat-headers=1" -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/sub
+    -map "[m]" -c:v libx264 -threads 3 -preset ultrafast -tune zerolatency -profile:v baseline -b:v 1500k -maxrate 2000k -bufsize 3000k -g 20 -x264-params "keyint=20:min-keyint=20:scenecut=0:repeat-headers=1" -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/main \
+    -map "[s]" -c:v libx264 -threads 3 -preset ultrafast -tune zerolatency -profile:v baseline -b:v 500k -maxrate 700k -bufsize 1000k -g 15 -x264-params "keyint=15:min-keyint=15:scenecut=0:repeat-headers=1" -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/sub
 '

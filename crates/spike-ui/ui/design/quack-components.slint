@@ -4712,47 +4712,48 @@ component SettingsSegmentBar inherits Rectangle {
     in property <bool> still: false;
     callback picked(int);
 
+    property <int> count: root.opt3 != "" ? 4 : 3;
+    property <length> seg-w: (root.width - 6px - (root.count - 1) * 4px) / root.count;
+
     height: 46px;
     border-radius: 15px;
     background: #090b10;
     border-width: 1px;
     border-color: #1e1c19;
 
-    HorizontalLayout {
-        padding: 3px;
-        spacing: 4px;
+    for item[i] in (root.opt3 != "" ? [root.opt0, root.opt1, root.opt2, root.opt3] : [root.opt0, root.opt1, root.opt2]): Rectangle {
+        x: 3px + i * (root.seg-w + 4px);
+        y: 3px;
+        width: root.seg-w;
+        height: root.height - 6px;
+        border-radius: 12px;
+        transform-scale: seg-touch.pressed ? 0.96 : 1.0;
+        background: seg-touch.pressed ? Theme.surface-2 : root.selected == i ? Theme.accent-deep : transparent;
+        border-width: root.selected == i ? 1.5px : 0px;
+        border-color: Theme.accent.with-alpha(0.8);
 
-        for item[i] in (root.opt3 != "" ? [root.opt0, root.opt1, root.opt2, root.opt3] : [root.opt0, root.opt1, root.opt2]): Rectangle {
-            horizontal-stretch: 1;
-            border-radius: 12px;
-            transform-scale: seg-touch.pressed ? 0.96 : 1.0;
-            background: seg-touch.pressed ? Theme.surface-2 : root.selected == i ? Theme.accent-deep : transparent;
-            border-width: root.selected == i ? 1.5px : 0px;
-            border-color: Theme.accent.with-alpha(0.8);
+        animate transform-scale {
+            duration: root.still ? 0ms : 140ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+        animate background { duration: root.still ? 0ms : 160ms; easing: ease-out; }
+        animate border-color { duration: root.still ? 0ms : 160ms; easing: ease-out; }
 
-            animate transform-scale {
-                duration: root.still ? 0ms : 140ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-            animate background { duration: root.still ? 0ms : 160ms; easing: ease-out; }
-            animate border-color { duration: root.still ? 0ms : 160ms; easing: ease-out; }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: item;
+            font-size: root.opt3 != "" ? 17px : 19px;
+            font-weight: root.selected == i ? 500 : 400;
+            color: root.selected == i ? Theme.text : Theme.text-2;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
 
-            Text {
-                width: parent.width;
-                height: parent.height;
-                text: item;
-                font-size: root.opt3 != "" ? 17px : 19px;
-                font-weight: root.selected == i ? 500 : 400;
-                color: root.selected == i ? Theme.text : Theme.text-2;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-
-            seg-touch := TouchArea {
-                clicked => {
-                    Feedback.tap();
-                    root.picked(i);
-                }
+        seg-touch := TouchArea {
+            clicked => {
+                Feedback.tap();
+                root.picked(i);
             }
         }
     }
@@ -4808,7 +4809,9 @@ export component QuackSettingsPage inherits Rectangle {
     in-out property <string> speech-pace: "normal";
     in-out property <int> volume: 65;
     in-out property <int> brightness: 80;
-    in property <string> night-schedule: "23:00 – 07:00";
+    in property <string> focus-mode: "off";
+    in property <string> focus-subtitle: "";
+    callback focus-changed(string);
     in property <string> ha-status: "Connected";
     in property <string> youtube-status: "TV code";
     in property <string> calendar-status: "Linked";
@@ -5091,7 +5094,7 @@ export component QuackSettingsPage inherits Rectangle {
         }
     }
 
-    // ---- Right column: Volume, Brightness, Night Mode, Allow Camera (x=654, w=544, y=108..566) ----
+    // ---- Right column: Volume, Brightness, Focus, Allow Camera (x=654, w=544, y=108..566) ----
     Rectangle {
         x: 654px;
         y: 108px;
@@ -5144,57 +5147,53 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 3. Night Mode schedule card (screen y=386..466)
+        // 3. Focus card (screen y=382..474)
         Rectangle {
             x: 0;
-            y: 278px;
+            y: 274px;
             width: parent.width;
-            height: 80px;
+            height: 92px;
             border-radius: 24px;
             background: Theme.surface;
             border-width: 1px;
             border-color: Theme.line;
 
-            Icon {
-                x: 22px;
-                y: 26px;
-                width: 28px;
-                height: 28px;
-                source: Icons.weather-night-28;
-                color: Theme.accent;
-            }
             Text {
-                x: 62px;
-                y: 14px;
-                text: "NIGHT MODE";
-                font-size: 13px;
+                x: 24px;
+                y: 12px;
+                text: "FOCUS";
+                font-size: 14px;
                 font-weight: 500;
                 letter-spacing: 1.4px;
                 color: Theme.text-3;
             }
             Text {
-                x: 62px;
-                y: 38px;
-                text: root.night-schedule;
-                font-family: "Inter Tnum";
-                font-size: 23px;
-                font-weight: 500;
-                color: Theme.text;
-            }
-            Text {
                 x: parent.width - 24px - self.preferred-width;
-                y: 29px;
-                width: self.preferred-width;
-                text: "Dim clock";
-                font-size: 17px;
-                color: Theme.text-2;
+                y: 12px;
+                text: root.focus-subtitle;
+                font-size: 14px;
+                color: Theme.text-3;
+            }
+            SettingsSegmentBar {
+                x: 18px;
+                y: 38px;
+                width: parent.width - 36px;
+                height: 42px;
+                opt0: "Off";
+                opt1: "DND";
+                opt2: "Sleep";
+                selected: root.focus-mode == "sleep" ? 2 : root.focus-mode == "do_not_disturb" ? 1 : 0;
+                still: root.still;
+                picked(i) => {
+                    root.focus-changed(i == 2 ? "sleep" : i == 1 ? "do_not_disturb" : "off");
+                }
             }
         }
 
-        // 4. Allow Camera (calm card + short status subtitle + iOS sliding pill toggle, screen y=482..566)
+        // 4. Allow Camera (calm card + short status subtitle + iOS sliding pill toggle, screen y=488..572)
         if root.camera-available: Rectangle {
             x: 0;
-            y: 374px;
+            y: 380px;
             width: parent.width;
             height: 84px;
             border-radius: 24px;

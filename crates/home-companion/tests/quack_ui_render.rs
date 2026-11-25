@@ -506,7 +506,7 @@ fn render_gathering(w: &impl Screen) {
     }
 
     w.set_still(true);
-    w.set_dnd(true, "Do not disturb until 07:00");
+    w.set_dnd(true, "Focus · Do Not Disturb");
     let dnd = render_and_save(w, &out, "group-4-dnd.png");
     assert!(count_bright_pixels(&dnd, 714, 20, 1166, 56, 100) > 100);
     assert!((0..800).all(|y| (0..624).all(|x| pixel_at(&dnd, x, y) == pixel_at(&daylight, x, y))));
@@ -1510,7 +1510,8 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         speech_pace: "normal".into(),
         volume: 65,
         brightness: 80,
-        night_schedule: "23:00 – 07:00".into(),
+        focus_mode: quack_agent::FocusMode::Sleep,
+        focus_subtitle: "Synced with Home".into(),
         ha_status: "Connected".into(),
         youtube_status: "TV code".into(),
         calendar_status: "Linked".into(),
@@ -1524,6 +1525,13 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     assert_eq!((bg26.r, bg26.g, bg26.b), (0, 0, 0), "Quack Settings bg must be #000000");
     assert!(find_gold_ring_center_x(&s26).abs_diff(640) <= 3);
     assert_eq!(count_bright_pixels(&s26, 300, 772, 980, 798, 40), 0);
+
+    let focus_at = |x| {
+        let p = pixel_at(&s26, x, 441);
+        (p.r, p.g, p.b)
+    };
+    assert_ne!(focus_at(1040), focus_at(700), "Sleep must be highlighted");
+    assert_eq!(focus_at(700), focus_at(870), "unselected Focus segments match");
 
     // 27. 27-clock-calendar-glance.png (Flip Clock + optional Calendar Next-Event glance card)
     w.set_character_visible(false);

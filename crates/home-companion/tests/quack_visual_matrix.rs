@@ -166,20 +166,26 @@ fn render_projected_17_screen_matrix() {
     app.app("youtube");
     capture(&mut app, "15-youtube", &[("page", json!("youtube"))]);
     app.app("clock");
-    app.call("settings.patch", json!({"night_mode": true}));
-    capture(&mut app, "16-night-mode", &[("night", json!(true))]);
+    app.call("focus.set", json!({"mode": "sleep"}));
+    capture(&mut app, "16-night-mode", &[
+        ("focus_mode", json!("sleep")),
+        ("night", json!(true)),
+        ("night_layout", json!(true)),
+        ("dnd", json!(true)),
+        ("dnd_prop", json!(false)),
+    ]);
     app.call(
         "settings.patch",
-        json!({"night_mode": false, "character_visible": true, "presence_auto_sync": false}),
+        json!({"focus_mode": "do_not_disturb", "character_visible": true, "presence_auto_sync": false}),
     );
-    app.wait(Duration::from_secs(3), |a| {
-        a.snap()["character_ready"] == true
-    });
-    app.ui.open_control();
-    app.settle(TRANSITION);
-    app.gesture(&[[1090.0, 176.0]]);
-    app.gesture(&[[100.0, 250.0]]);
-    capture(&mut app, "17-dnd-mode", &[("dnd", json!(true))]);
+    // The warm Idle pose can land before the character's secondary props are decoded.
+    app.wait(Duration::from_secs(5), |a| a.snap()["dnd_prop"] == true);
+    capture(&mut app, "17-dnd-mode", &[
+        ("focus_mode", json!("do_not_disturb")),
+        ("night", json!(false)),
+        ("dnd", json!(true)),
+        ("dnd_prop", json!(true)),
+    ]);
 
     let path = dir.join("manifest.json");
     std::fs::write(

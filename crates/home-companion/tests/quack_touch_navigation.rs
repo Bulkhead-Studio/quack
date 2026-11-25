@@ -123,55 +123,87 @@ fn test_settings_volume_never_flashes_hud() {
 }
 
 #[test]
-fn test_night_and_dnd_trigger_character_state() {
+fn test_focus_tile_cycles_and_projects_character_state() {
     let mut app = Appliance::new(true);
     app.call("character.set", json!({"id":"alex","visible":true}));
     app.call("settings.patch", json!({"presence_auto_sync":false}));
-    assert!(
-        app.wait(Duration::from_secs(3), |a| a.snap()["character_ready"]
-            == true
-            && a.snap()["family_gathering"] == false)
-    );
-    // The tray gesture has its own regression. Open via its production callback here
-    // so a stuck tray cannot mask the separate Night and DND failures.
-    app.ui.open_control();
-    app.settle(ANIMATE);
-    assert_eq!(app.snap()["control_y"].as_f64(), Some(0.0), "tray setup");
-    // The character shifts the control tray to the right.
-    app.gesture(&[[1090.0, 176.0]]);
-    app.gesture(&[[830.0, 176.0]]);
-    app.gesture(&[[100.0, 250.0]]);
-    let night: Vec<_> = (0..5)
-        .map(|_| {
-            std::thread::sleep(Duration::from_millis(55));
-            app.tick();
-            app.snap()["night"].clone()
-        })
-        .collect();
-    app.settle(ANIMATE);
-    let single = app.snap();
+    assert!(app.wait(Duration::from_secs(3), |a| {
+        a.snap()["character_ready"] == true && a.snap()["family_gathering"] == false
+    }));
+
+    for (mode, night, quiet) in [
+        ("sleep", true, true),
+        ("do_not_disturb", false, true),
+        ("off", false, false),
+    ] {
+        app.ui.open_control();
+        app.settle(ANIMATE);
+        let before = app.snap();
+        let tiles = before["control_tiles"].as_array().unwrap();
+        assert_eq!(tiles.iter().filter(|tile| *tile == "focus").count(), 1);
+        assert!(!tiles.iter().any(|tile| tile == "night" || tile == "dnd"));
+        // Character shifts the tray into the right clock column.
+        app.gesture(&[[830.0, 176.0]]);
+        assert!(app.wait(Duration::from_secs(2), |a| a.snap()["focus_mode"] == mode));
+        if app.snap()["control_open"] == true {
+            app.gesture(&[[100.0, 250.0]]);
+        }
+        app.settle(ANIMATE);
+        let snap = app.snap();
+        assert_eq!(snap["night"], night, "{snap}");
+        assert_eq!(snap["night_layout"], night, "{snap}");
+        assert_eq!(snap["dnd"], quiet, "{snap}");
+        assert_eq!(snap["character_state"], if night { "Sleeping" } else { "Idle" }, "{snap}");
+        assert_eq!(snap["dnd_prop"], mode == "do_not_disturb", "{snap}");
+    }
+
+    app.call("focus.set", json!({"mode":"do_not_disturb"}));
     app.call("settings.patch", json!({"presence_auto_sync":true}));
-    app.controller.runtime().ctx.home_refresh.notify_one();
-    assert!(
-        app.wait(Duration::from_secs(3), |a| a.snap()["family_gathering"]
-            == true),
-        "Gathering fixture never showed"
-    );
+    assert!(app.wait(Duration::from_secs(3), |a| a.snap()["family_gathering"] == true));
     app.settle(ANIMATE);
-    let family = app.snap();
-    assert!(
-        night.iter().all(|v| v == true)
-            && single["character_state"] == "Sleeping"
-            && single["dnd_prop"] == true
-            && family["dnd_prop"] == true,
-        "night ticks {night:?}, single night={} pose={} DND={} prop={}, family DND={} prop={}",
-        single["night"],
-        single["character_state"],
-        single["dnd"],
-        single["dnd_prop"],
-        family["dnd"],
-        family["dnd_prop"]
+    assert_eq!(app.snap()["dnd_prop"], true);
+}
+
+#[test]
+fn test_settings_focus_segments_select_each_mode() {
+    let mut app = Appliance::new(false);
+    app.app("settings");
+    app.settle(ANIMATE);
+    for (x, mode) in [(1090.0, "sleep"), (926.0, "do_not_disturb"), (760.0, "off")] {
+        app.gesture(&[[x, 437.0]]);
+        assert!(app.wait(Duration::from_secs(2), |a| {
+            let snap = a.snap();
+            snap["focus_mode"] == mode && snap["dnd"] == (mode != "off")
+        }));
+        assert_eq!(app.snap()["page"], "quack-settings");
+        assert_eq!(app.snap()["dnd"], mode != "off");
+    }
+}
+
+#[test]
+fn test_home_focus_changes_respect_a_local_override() {
+    use appliance_harness::focus_fixture;
+    let mut app = Appliance::new_with_home(
+        Some(focus_fixture(" NIGHT ", "Example Focus")),
+        "input_select.example_focus",
     );
+    assert!(app.wait(Duration::from_secs(3), |a| a.snap()["focus_mode"] == "sleep"));
+
+    app.app("settings");
+    app.settle(ANIMATE);
+    app.gesture(&[[760.0, 437.0]]);
+    assert!(app.wait(Duration::from_secs(2), |a| a.snap()["focus_mode"] == "off"));
+
+    app.controller.runtime().ctx.attach_home(focus_fixture(" NIGHT ", "Refreshed Focus"));
+    assert!(app.wait(Duration::from_secs(3), |a| {
+        a.controller.runtime().ctx.cached_home_entities()
+            .iter().any(|entity| entity.friendly_name == "Refreshed Focus")
+    }));
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["focus_mode"], "off");
+
+    app.controller.runtime().ctx.attach_home(focus_fixture(" Work ", "Refreshed Focus"));
+    assert!(app.wait(Duration::from_secs(3), |a| a.snap()["focus_mode"] == "do_not_disturb"));
 }
 
 #[test]

@@ -1059,6 +1059,7 @@ struct Desk {
     /// The control center's Notte: night now (true) or day now (false) against the schedule,
     /// until the schedule itself comes to the same.
     night_override: Option<bool>,
+    focus_mode: quack_agent::state::FocusMode,
     /// The control center's brightness by hand, in percent (None: automatic).
     brightness_manual: Option<u8>,
     music_paused: bool,
@@ -1619,7 +1620,11 @@ impl<S: Screen> Ui<S> {
     }
 
     fn dnd_on(&self) -> bool {
-        self.dnd.get().active(now_unix() as u64)
+        if self.opts.quack_managed_character {
+            self.desk.borrow().focus_mode.is_quiet()
+        } else {
+            self.dnd.get().active(now_unix() as u64)
+        }
     }
 
     /// The home's cards: three, four on the compact home.
@@ -2473,18 +2478,24 @@ impl<S: Screen> Ui<S> {
             let dim_home = !casa
                 && m.loading_until.is_none()
                 && matches!(self.view.get(), Phase::Home | Phase::Offline);
-            // The light sensor's levels (or the configured ones). An explicit manual brightness
-            // drag is never clamped by `night_levels`; only automatic brightness respects the
-            // night/DND ceiling.
+            // Select the manual or ambient level first. Quack caps both in Sleep,
+            // while stock Night and DND cap automatic brightness.
             let mut levels = self
                 .auto
                 .borrow()
                 .as_ref()
                 .and_then(Auto::levels)
                 .unwrap_or(self.opts.screen.levels);
-            if let Some(p) = self.desk.borrow().brightness_manual {
+            let manual = self.desk.borrow().brightness_manual;
+            if let Some(p) = manual {
                 levels = manual_levels(self.opts.screen.levels, p);
-            } else if (night || self.dnd_on()) && !casa {
+            }
+            let capped = if self.opts.quack_managed_character {
+                night
+            } else {
+                manual.is_none() && (night || self.dnd_on())
+            };
+            if capped && !casa {
                 levels = levels.min(self.opts.screen.night_levels);
             }
             let level = if m.awake.is_asleep() && !casa {
@@ -2523,14 +2534,16 @@ impl<S: Screen> Ui<S> {
         }
     }
 
-    /// Immediately sets manual hardware brightness (0 ms fade), eliminating the 1500 ms
-    /// fade-reset storm during slider drags and bypassing `night_levels` clamping.
+    /// Immediately sets manual hardware brightness without restarting the fade on each drag.
     pub fn set_brightness_immediate(&self, percent: u8) {
         let pct = percent.clamp(5, 100);
         self.desk.borrow_mut().brightness_manual = Some(pct);
         self.fade.set(None);
         self.fade_timer.stop();
-        let levels = manual_levels(self.opts.screen.levels, pct);
+        let mut levels = manual_levels(self.opts.screen.levels, pct);
+        if self.opts.quack_managed_character && self.desk.borrow().focus_mode.is_sleep() {
+            levels = levels.min(self.opts.screen.night_levels);
+        }
         if self.opts.demo.is_none() {
             super::backlight::set_screen_off(false);
             self.motion.borrow_mut().backlight.set(levels.active);
@@ -2937,6 +2950,7 @@ impl<S: Screen> Ui<S> {
                 mic_on: !d.mic_switch_off,
                 mic_switch_off: d.mic_switch_off,
                 night_now: false,
+                focus: self.opts.quack_managed_character.then_some(Default::default()),
                 night_from: "23:00".into(),
                 dnd: d.dnd.then(|| "07:00".into()),
                 ha: Some(true),
@@ -3611,11 +3625,16 @@ impl<S: Screen> Ui<S> {
                 }
             }
             UiCommand::Brightness(percent) => self.set_brightness_immediate(percent),
-            UiCommand::QuackNight(on) => {
-                self.desk.borrow_mut().night_override = Some(on);
-                if on {
+            UiCommand::QuackFocus(mode) => {
+                let mut desk = self.desk.borrow_mut();
+                desk.focus_mode = mode;
+                desk.night_override = Some(mode.is_sleep());
+                drop(desk);
+                if mode.is_sleep() {
                     self.motion.borrow_mut().awake.clear_awake();
+                    self.screen.set_control_open(false);
                 }
+                self.screen.set_dnd(mode.is_quiet(), super::focus_line(mode));
                 self.update_night(Instant::now());
                 self.refresh_control();
                 self.step();
@@ -3627,7 +3646,11 @@ impl<S: Screen> Ui<S> {
                     me.open_camera(true);
                 }
             }
-            UiCommand::DoNotDisturb(until) => self.set_dnd(until),
+            UiCommand::DoNotDisturb(until) => {
+                if !self.opts.quack_managed_character {
+                    self.set_dnd(until);
+                }
+            }
             UiCommand::Announcing(on) => self.screen.set_announcing(on),
             UiCommand::Conversation {
                 state,
@@ -4646,6 +4669,7 @@ impl<S: Screen> Ui<S> {
                 mic_on: d.mic_on,
                 mic_switch_off: d.mic_switch_off,
                 night_now: d.night_now,
+                focus: self.opts.quack_managed_character.then_some(d.focus_mode),
                 night_from: format!("{:02}:00", d.night.1),
                 dnd: self.dnd_until_hm(),
                 ha: self.ha_linked.get().then_some(true),
@@ -4671,7 +4695,7 @@ impl<S: Screen> Ui<S> {
         let mut tiles = super::control::tiles(&st, &w);
 
         // Adapt the Bluetooth tile to live `btproxy.service` / BlueZ status, or hide it cleanly
-        // when neither exists (shifting HA into slot 1 so Night/DND stay fixed at slots 4 & 5).
+        // when neither exists (shifting HA into slot 1 so the next tile stays at slot 4).
         match bt_status {
             BtStatus::BtProxy { active } => {
                 if let Some(t) = tiles.iter_mut().find(|t| t.key == "bluetooth") {

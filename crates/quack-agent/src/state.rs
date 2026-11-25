@@ -162,6 +162,51 @@ pub fn language_display_name(code: &str) -> String {
     }
 }
 
+/// Household Focus mode. Sleep also enables the dim, still clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusMode {
+    #[default]
+    Off,
+    DoNotDisturb,
+    Sleep,
+}
+
+impl FocusMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::DoNotDisturb => "do_not_disturb",
+            Self::Sleep => "sleep",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+            "off" | "none" => Some(Self::Off),
+            "do_not_disturb" | "dnd" => Some(Self::DoNotDisturb),
+            "sleep" | "night" | "bedtime" => Some(Self::Sleep),
+            _ => None,
+        }
+    }
+
+    pub fn is_quiet(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn is_sleep(self) -> bool {
+        self == Self::Sleep
+    }
+
+    fn with_patch(self, focus_mode: Option<Self>, night_mode: Option<bool>) -> Self {
+        focus_mode.unwrap_or(match night_mode {
+            Some(true) => Self::Sleep,
+            Some(false) if self.is_sleep() => Self::Off,
+            _ => self,
+        })
+    }
+}
+
 /// Persisted device settings with monotonic revision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceSettings {
@@ -169,6 +214,8 @@ pub struct DeviceSettings {
     pub volume: u8,
     pub brightness: u8,
     pub night_mode: bool,
+    #[serde(default)]
+    pub focus_mode: FocusMode,
     pub speech_pace: f32,
     pub clock_face: ClockFace,
     pub launcher: LauncherMode,
@@ -200,6 +247,7 @@ impl Default for DeviceSettings {
             volume: 65,
             brightness: 80,
             night_mode: false,
+            focus_mode: FocusMode::Off,
             speech_pace: 1.0,
             clock_face: ClockFace::Flip,
             launcher: LauncherMode::Carousel,
@@ -224,6 +272,7 @@ pub struct SettingsPatch {
     pub volume: Option<u8>,
     pub brightness: Option<u8>,
     pub night_mode: Option<bool>,
+    pub focus_mode: Option<FocusMode>,
     pub speech_pace: Option<f32>,
     pub clock_face: Option<ClockFace>,
     pub launcher: Option<LauncherMode>,
@@ -249,6 +298,7 @@ pub struct LayoutProposal {
     pub clock_scale: f32,
     #[serde(default)]
     pub night_mode: Option<bool>,
+    pub focus_mode: Option<FocusMode>,
     #[serde(default = "default_true")]
     pub rtl_ready: bool,
     #[serde(default = "default_true")]
@@ -284,6 +334,7 @@ struct PersistedSettings {
 pub struct SettingsStore {
     path: PathBuf,
     inner: Mutex<PersistedSettings>,
+    writes: Mutex<()>,
     staged_preview: Mutex<Option<(String, LayoutProposal)>>,
 }
 
@@ -294,7 +345,29 @@ impl SettingsStore {
         let persisted = if path.exists() {
             let raw = std::fs::read_to_string(&path)
                 .map_err(|e| format!("read settings.json: {e}"))?;
-            serde_json::from_str(&raw).map_err(|e| format!("parse settings.json: {e}"))?
+            let mut json: Value =
+                serde_json::from_str(&raw).map_err(|e| format!("parse settings.json: {e}"))?;
+            // Migrate current settings and every undo entry, then mirror the legacy field.
+            fn migrate_focus(settings: &mut Value) {
+                if let Some(fields) = settings.as_object_mut() {
+                    let sleep = match fields.get("focus_mode") {
+                        Some(mode) => mode.as_str() == Some("sleep"),
+                        None => {
+                            let sleep = fields.get("night_mode").and_then(Value::as_bool) == Some(true);
+                            fields.insert("focus_mode".into(), json!(if sleep { "sleep" } else { "off" }));
+                            sleep
+                        }
+                    };
+                    fields.insert("night_mode".into(), json!(sleep));
+                }
+            }
+            if let Some(current) = json.get_mut("current") {
+                migrate_focus(current);
+            }
+            if let Some(history) = json.get_mut("undo_stack").and_then(Value::as_array_mut) {
+                history.iter_mut().for_each(migrate_focus);
+            }
+            serde_json::from_value(json).map_err(|e| format!("parse settings.json: {e}"))?
         } else {
             PersistedSettings {
                 current: DeviceSettings::default(),
@@ -304,19 +377,34 @@ impl SettingsStore {
         let store = Self {
             path,
             inner: Mutex::new(persisted),
+            writes: Mutex::new(()),
             staged_preview: Mutex::new(None),
         };
-        store.flush()?;
+        store.persist(&store.inner.lock().unwrap())?;
         Ok(store)
     }
 
-    fn flush(&self) -> Result<(), String> {
-        let g = self.inner.lock().unwrap();
-        let bytes = serde_json::to_vec_pretty(&*g).map_err(|e| e.to_string())?;
+    fn persist(&self, settings: &PersistedSettings) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, bytes).map_err(|e| format!("write settings tmp: {e}"))?;
         std::fs::rename(&tmp, &self.path).map_err(|e| format!("rename settings: {e}"))?;
         Ok(())
+    }
+
+    fn update(
+        &self,
+        change: impl FnOnce(&mut PersistedSettings) -> Result<(), String>,
+    ) -> Result<DeviceSettings, String> {
+        // Serialize writes from HA, touch, voice, and MCP. UI readers can keep using
+        // the committed state during disk I/O, including when a write fails.
+        let _write = self.writes.lock().unwrap();
+        let mut next = self.inner.lock().unwrap().clone();
+        change(&mut next)?;
+        self.persist(&next)?;
+        let current = next.current.clone();
+        *self.inner.lock().unwrap() = next;
+        Ok(current)
     }
 
     pub fn get(&self) -> DeviceSettings {
@@ -328,8 +416,7 @@ impl SettingsStore {
     }
 
     pub fn patch(&self, patch: SettingsPatch) -> Result<DeviceSettings, String> {
-        {
-            let mut g = self.inner.lock().unwrap();
+        self.update(|g| {
             if let Some(expected) = patch.expected_revision
                 && expected != g.current.revision
             {
@@ -371,9 +458,8 @@ impl SettingsStore {
             if let Some(v) = patch.brightness {
                 cur.brightness = v;
             }
-            if let Some(v) = patch.night_mode {
-                cur.night_mode = v;
-            }
+            cur.focus_mode = cur.focus_mode.with_patch(patch.focus_mode, patch.night_mode);
+            cur.night_mode = cur.focus_mode.is_sleep();
             if let Some(v) = patch.speech_pace {
                 cur.speech_pace = v;
             }
@@ -420,32 +506,27 @@ impl SettingsStore {
                 cur.locale = v.normalized();
             }
             cur.revision += 1;
-        }
-        self.flush()?;
-        Ok(self.get())
+            Ok(())
+        })
     }
 
     pub fn set_active_app(&self, app: &str) -> Result<DeviceSettings, String> {
-        {
-            let mut g = self.inner.lock().unwrap();
+        self.update(|g| {
             g.current.active_app = app.to_string();
-        }
-        self.flush()?;
-        Ok(self.get())
+            Ok(())
+        })
     }
 
     pub fn undo(&self) -> Result<DeviceSettings, String> {
-        {
-            let mut g = self.inner.lock().unwrap();
+        self.update(|g| {
             let Some(mut previous) = g.undo_stack.pop() else {
                 return Err("nothing to undo".into());
             };
             // Preserve monotonic revision counter while restoring all settings values.
             previous.revision = g.current.revision + 1;
             g.current = previous;
-        }
-        self.flush()?;
-        Ok(self.get())
+            Ok(())
+        })
     }
 
     /// Validate a declarative layout proposal for 1280x800 display bounds, RTL, night legibility,
@@ -476,7 +557,11 @@ impl SettingsStore {
         }
 
         // 3. Night legibility check (motion subsides to still; mint_light disallowed if night_mode forced).
-        let night = proposal.night_mode.unwrap_or(self.get().night_mode);
+        let night = self
+            .get()
+            .focus_mode
+            .with_patch(proposal.focus_mode, proposal.night_mode)
+            .is_sleep();
         if night && proposal.clock_face == ClockFace::MintLight {
             errors.push(
                 "night_legibility: mint_light face is too bright when night_mode is active; use night or flip"
@@ -556,6 +641,7 @@ impl SettingsStore {
             character_visible: Some(proposal.character_visible),
             clock_scale: Some(proposal.clock_scale),
             night_mode: proposal.night_mode,
+            focus_mode: proposal.focus_mode,
             ..Default::default()
         })?;
         *self.staged_preview.lock().unwrap() = None;
@@ -1777,6 +1863,46 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn legacy_focus_migrates_current_and_undo_and_mirrors_night() {
+        let dir = tempdir().unwrap();
+        let mut old = serde_json::to_value(DeviceSettings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("focus_mode");
+        old["night_mode"] = json!(true);
+        std::fs::write(
+            dir.path().join("settings.json"),
+            serde_json::to_vec(&json!({"current": old, "undo_stack": [old]})).unwrap(),
+        ).unwrap();
+
+        let store = SettingsStore::open(dir.path()).unwrap();
+        assert_eq!(store.get().focus_mode, FocusMode::Sleep);
+        assert_eq!(store.undo().unwrap().focus_mode, FocusMode::Sleep);
+        let patch = |focus_mode, night_mode| {
+            let updated = store.patch(SettingsPatch { focus_mode, night_mode, ..Default::default() }).unwrap();
+            assert_eq!(updated.night_mode, updated.focus_mode.is_sleep());
+            updated.focus_mode
+        };
+        assert_eq!(patch(None, Some(false)), FocusMode::Off);
+        assert_eq!(patch(Some(FocusMode::DoNotDisturb), Some(true)), FocusMode::DoNotDisturb);
+        assert_eq!(patch(None, Some(false)), FocusMode::DoNotDisturb);
+        assert_eq!(patch(None, Some(true)), FocusMode::Sleep);
+        assert_eq!(SettingsStore::open(dir.path()).unwrap().get().focus_mode, FocusMode::Sleep);
+    }
+
+    #[test]
+    fn failed_focus_write_leaves_current_and_undo_intact() {
+        let dir = tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        std::fs::create_dir(dir.path().join("settings.json.tmp")).unwrap();
+
+        assert!(store.patch(SettingsPatch {
+            focus_mode: Some(FocusMode::Sleep),
+            ..Default::default()
+        }).is_err());
+        assert_eq!(store.get(), DeviceSettings::default());
+        assert_eq!(store.undo_depth(), 0);
+    }
+
+    #[test]
     fn presence_settings_default_for_old_state_and_persist_selection() {
         let dir = tempfile::tempdir().unwrap();
         let mut old = serde_json::to_value(DeviceSettings::default()).unwrap();
@@ -1908,6 +2034,7 @@ mod tests {
             character_visible: true,
             clock_scale: 1.45, // overflows when character_visible=true (max 1.35)
             night_mode: Some(true),
+            focus_mode: None,
             rtl_ready: false,
             include_stop_control: false,
             include_talk_control: true,
@@ -1922,6 +2049,7 @@ mod tests {
             character_visible: true,
             clock_scale: 1.2,
             night_mode: Some(false),
+            focus_mode: None,
             rtl_ready: true,
             include_stop_control: true,
             include_talk_control: true,

@@ -7,6 +7,10 @@ Requires=mediamtx.service
 
 [Service]
 Type=simple
+Nice=10
+CPUQuota=200%
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
 ExecStart=/usr/local/bin/quack-camera-publisher
 KillMode=control-group
 TimeoutStopSec=5

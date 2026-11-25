@@ -31,7 +31,9 @@ use quack_agent::jobs::JobStatus;
 use quack_agent::lyrics::{SyncedLyrics, active_lyric_window};
 use quack_agent::mcp_server;
 use quack_agent::policy::CallerPrincipal;
-use quack_agent::state::{ClockFace, HomeAdapter, LauncherMode, SoundPackEntry};
+use quack_agent::state::{
+    ClockFace, FocusMode, HomeAdapter, LauncherMode, SettingsPatch, SoundPackEntry,
+};
 use quack_agent::tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
 use quack_agent::trace::{ActiveTurnTimer, ToolTraceEntry};
 use quack_agent::voice::{
@@ -46,7 +48,7 @@ use serde_json::{Value, json};
 use slint::{Color, Image};
 
 use crate::camera_ui::CameraPrivacyMonitor;
-use crate::config::Config;
+use crate::config::{Config, FocusCfg};
 use crate::core::{CoreEvent, UiCommand, UiEvent};
 use crate::presence::{self, GatheringSpriteLoader, PresenceConfig, PresenceRoster, StageMode};
 use crate::ui::character_switch::{
@@ -110,6 +112,7 @@ pub struct QuackApplianceController {
     camera_touch: Mutex<HashMap<String, bool>>,
     roster: Arc<Mutex<Option<PresenceRoster>>>,
     presence_config: PresenceConfig,
+    focus_config: FocusCfg,
     youtube_pairing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg(feature = "qa")]
     qa_tx: tokio::sync::mpsc::Sender<crate::quack_qa::Request>,
@@ -256,6 +259,7 @@ impl QuackApplianceController {
             active_lyrics: Mutex::new(None),
             roster: Arc::new(Mutex::new(None)),
             presence_config: cfg.quack.presence.clone(),
+            focus_config: cfg.quack.focus.clone(),
             voice_speaking: Arc::new(AtomicBool::new(false)),
             live_turns: Arc::new(Mutex::new(0)),
             voice_sound_boundary: Arc::new(AtomicU64::new(0)),
@@ -349,6 +353,8 @@ impl QuackApplianceController {
         let dirty = Arc::clone(&self.ui_dirty);
         let roster = Arc::clone(&self.roster);
         let presence_config = Arc::new(self.presence_config.clone());
+        let focus_config = Arc::new(self.focus_config.clone());
+        let last_observed_ha_focus_state = Arc::new(Mutex::new(None));
         let characters_dir = self.characters_dir.clone();
         self.tokio_rt.spawn(async move {
             loop {
@@ -356,6 +362,8 @@ impl QuackApplianceController {
                 let config = config.clone();
                 let roster = Arc::clone(&roster);
                 let presence_config = Arc::clone(&presence_config);
+                let focus_config = Arc::clone(&focus_config);
+                let last_observed_ha_focus_state = Arc::clone(&last_observed_ha_focus_state);
                 let characters_dir = characters_dir.clone();
                 if let Err(err) = tokio::task::spawn_blocking(move || {
                     if !worker_ctx.home_configured()
@@ -372,6 +380,28 @@ impl QuackApplianceController {
                     } else {
                         Vec::new()
                     };
+                    if !focus_config.ha_entity.trim().is_empty()
+                        && let Some(entity) = entities.iter().find(|entity| {
+                            entity.entity_id == focus_config.ha_entity.trim()
+                        })
+                    {
+                        let mut last = last_observed_ha_focus_state.lock().unwrap();
+                        if last.as_deref() != Some(entity.state.as_str()) {
+                            let result = match focus_config.map_ha_state(&entity.state) {
+                                Some(mode) if mode != worker_ctx.settings.get().focus_mode => {
+                                    worker_ctx.settings.patch(SettingsPatch {
+                                        focus_mode: Some(mode),
+                                        ..Default::default()
+                                    }).map(|_| ())
+                                }
+                                _ => Ok(()),
+                            };
+                            match result {
+                                Ok(()) => *last = Some(entity.state.clone()),
+                                Err(err) => log::warn!("quack: update Home Focus: {err}"),
+                            }
+                        }
+                    }
                     let auto_sync = worker_ctx.settings.get().presence_auto_sync;
                     let kits = discover_character_packs(&characters_dir);
                     let roster_next = PresenceRoster::from_entities(
@@ -1054,16 +1084,17 @@ impl QuackApplianceController {
         let undo_depth = ctx.settings.undo_depth();
         let ha_configured = self.runtime.home_configured();
 
-        // 1. Settings, clock face, launcher mode, Night mode, volume, and Quack Settings page.
+        // 1. Settings, clock face, launcher mode, Focus, volume, and Quack Settings page.
         let ui_clock_face = clock_face_to_ui(settings.clock_face);
         let ui_launcher = launcher_to_ui(settings.launcher);
-        let is_night = settings.night_mode || settings.clock_face == ClockFace::Night;
+        let focus = settings.focus_mode;
 
         screen.set_ha_configured(ha_configured);
         screen.set_clock_face(ui_clock_face);
         screen.set_apps_layout(ui_launcher);
         if !async_switch {
-            screen.set_night(is_night, "", false);
+            screen.set_night(focus.is_sleep(), "", false);
+            screen.set_dnd(focus.is_quiet(), crate::ui::focus_line(focus));
         }
         screen.set_volume_level(settings.volume);
 
@@ -1099,7 +1130,12 @@ impl QuackApplianceController {
             speech_pace: speech_pace_label(settings.speech_pace).to_string(),
             volume: settings.volume as i32,
             brightness: settings.brightness as i32,
-            night_schedule: "23:00 – 07:00".to_string(),
+            focus_mode: focus,
+            focus_subtitle: if !self.focus_config.ha_entity.trim().is_empty() {
+                "Synced with Home".into()
+            } else {
+                String::new()
+            },
             ha_status: ha_status.to_string(),
             youtube_status: yt_status.clone(),
             calendar_status: cal_status.to_string(),
@@ -1535,7 +1571,7 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
-            screen.on_night_toggled(move |on| c.invoke_touch("settings.patch", json!({"night_mode": on})));
+            screen.on_focus_changed(move |mode| c.invoke_touch("focus.set", json!({ "mode": mode })));
         }
         {
             let c = Arc::clone(&controller);
@@ -1810,7 +1846,7 @@ pub struct QuackUiDriver {
     active_sound_in_voice: bool,
     ready_events: tokio::sync::broadcast::Receiver<quack_agent::sounds_pipeline::PackReadyEvent>,
     pack_ready_pending: bool,
-    projected_night: Option<bool>,
+    projected_focus: Option<FocusMode>,
     last_volume: Option<u8>,
     last_brightness: Option<u8>,
     last_night: bool,
@@ -1863,7 +1899,7 @@ impl QuackUiDriver {
             active_sound_in_voice: false,
             ready_events,
             pack_ready_pending: true,
-            projected_night: None,
+            projected_focus: None,
             last_volume: None,
             last_brightness: None,
             last_night: false,
@@ -1939,7 +1975,7 @@ impl QuackUiDriver {
     /// Called every 20 ms from `renderer::run`'s Slint drain timer.
     pub fn poll(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
         let settings = self.controller.runtime.ctx.settings.get();
-        let night = settings.night_mode || settings.clock_face == ClockFace::Night;
+        let night = settings.focus_mode.is_sleep();
         let state = if night && !phase.in_conversation() {
             character::State::Sleeping
         } else {
@@ -2005,7 +2041,11 @@ impl QuackUiDriver {
             .as_mut()
             .is_some_and(GatheringSpriteLoader::poll);
         let dirty = self.controller.take_ui_dirty();
-        if ready || dirty || self.last_sync.elapsed() >= Duration::from_millis(250) {
+        if ready
+            || dirty
+            || self.projected_focus != Some(settings.focus_mode)
+            || self.last_sync.elapsed() >= Duration::from_millis(250)
+        {
             self.project(screen);
             self.last_sync = Instant::now();
         }
@@ -2181,10 +2221,9 @@ impl QuackUiDriver {
                 .send(CoreEvent::Volume(VolumeRequest::Set(settings.volume)));
         }
         self.last_volume = Some(settings.volume);
-        let night = settings.night_mode || settings.clock_face == ClockFace::Night;
-        if self.projected_night != Some(night) {
-            let _ = self.core_tx.send(CoreEvent::QuackNight(night));
-            self.projected_night = Some(night);
+        if self.projected_focus != Some(settings.focus_mode) {
+            let _ = self.core_tx.send(CoreEvent::QuackFocus(settings.focus_mode));
+            self.projected_focus = Some(settings.focus_mode);
         }
         if self.last_brightness != Some(settings.brightness) {
             let _ = self.core_tx.send(CoreEvent::QuackBrightness(settings.brightness));
@@ -2305,10 +2344,7 @@ impl QuackUiDriver {
             })
             .collect::<Vec<_>>();
 
-        if settings.character_visible
-            && !settings.night_mode
-            && settings.clock_face != ClockFace::Night
-        {
+        if settings.character_visible && !settings.focus_mode.is_sleep() {
             let exiting_now = self
                 .family_sprites
                 .iter()

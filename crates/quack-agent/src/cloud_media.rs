@@ -866,18 +866,20 @@ impl AudioProvider for HttpAudioProvider {
 fn build_visual_prompt(subject: &str, qualifier: Option<&str>) -> String {
     match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => format!(
-            "Full-bleed widescreen 16:10 photographic scene of a {subject} {q}, clear centered subject, natural lighting, no text or watermarks"
+            "Full-bleed widescreen 16:10 photographic scene of a {subject} {q}, clear centered subject, natural lighting, family-friendly and safe for all ages, no nudity, violence, gore, text, or watermarks"
         ),
         None => format!(
-            "Full-bleed widescreen 16:10 photographic scene of a {subject}, clear centered subject, natural lighting, no text or watermarks"
+            "Full-bleed widescreen 16:10 photographic scene of a {subject}, clear centered subject, natural lighting, family-friendly and safe for all ages, no nudity, violence, gore, text, or watermarks"
         ),
     }
 }
 
 fn build_audio_prompt(subject: &str, qualifier: Option<&str>) -> String {
     match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(q) => format!("Clear realistic sound effect of a {subject} {q}, no speech or music"),
-        None => format!("Clear realistic sound effect of a {subject}, no speech or music"),
+        Some(q) => format!(
+            "Clear realistic family-friendly sound effect of a {subject} {q}, no speech or music"
+        ),
+        None => format!("Clear realistic family-friendly sound effect of a {subject}, no speech or music"),
     }
 }
 

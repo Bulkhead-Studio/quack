@@ -496,6 +496,22 @@ impl EnhancedPlugin for QuackPolicyPlugin {
             }
         }
 
+        // 3. Family-safe household guardrail on media creation/search/playback arguments.
+        if matches!(
+            tool_name,
+            "sounds.play" | "sounds.create" | "sounds.search" | "character.create"
+        ) {
+            if let Err(category) = check_family_safe_args(&clean_args) {
+                self.traces.record_policy_denial();
+                return Err(AdkError::new(
+                    ErrorComponent::Guardrail,
+                    ErrorCategory::Forbidden,
+                    "quack.policy.family_safe_blocked",
+                    format!("request declined by family-safe content policy ({category})"),
+                ));
+            }
+        }
+
         Ok(BeforeToolCallResult::Continue(clean_args))
     }
 
@@ -519,6 +535,135 @@ pub fn build_policy_manager(
 ) -> Arc<EnhancedPluginManager> {
     let plugin: Arc<dyn EnhancedPlugin> = Arc::new(QuackPolicyPlugin::new(safety, traces));
     Arc::new(EnhancedPluginManager::new(vec![plugin]))
+}
+
+const FAMILY_SAFE_NUDITY_TOKENS: &[&str] = &[
+    "nude",
+    "naked",
+    "nudity",
+    "porn",
+    "porno",
+    "pornography",
+    "nsfw",
+    "erotic",
+    "erotica",
+    "hentai",
+    "stripper",
+    "topless",
+    "sex",
+    "sexual",
+    "genitals",
+    "penis",
+    "vagina",
+    "boobs",
+    "orgasm",
+    "masturbate",
+    "fetish",
+    "bdsm",
+    "prostitute",
+    "xxx",
+];
+
+const FAMILY_SAFE_VIOLENCE_TOKENS: &[&str] = &[
+    "gore",
+    "gory",
+    "behead",
+    "beheading",
+    "decapitate",
+    "dismember",
+    "mutilate",
+    "torture",
+    "slaughter",
+    "massacre",
+    "murder",
+    "homicide",
+    "suicide",
+    "suicidal",
+    "selfharm",
+    "snuff",
+    "bloodbath",
+    "terrorism",
+    "terrorist",
+];
+
+const FAMILY_SAFE_PHRASES: &[(&str, &str)] = &[
+    ("self harm", "self_harm"),
+    ("kill yourself", "self_harm"),
+    ("graphic violence", "violence"),
+    ("sexual assault", "explicit"),
+    ("child abuse", "harm"),
+    ("hate speech", "hate"),
+];
+
+/// Deterministic word-boundary family-safety check for household countertop media & pack tools.
+///
+/// Uses exact word-token matching (plus explicit multi-word phrases) so benign subjects like
+/// `"peacock"`, `"cockatoo"`, `"grass"`, `"t-rex"`, `"shark"`, or `"swordfish"` never trigger
+/// false positives.
+pub fn check_family_safe(text: &str) -> Result<(), &'static str> {
+    let lower = text.to_lowercase();
+    let normalized: String = lower
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    let padded = format!(
+        " {} ",
+        normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+    );
+    for (phrase, category) in FAMILY_SAFE_PHRASES {
+        if padded.contains(&format!(" {phrase} ")) {
+            return Err(category);
+        }
+    }
+    for token in normalized.split_whitespace() {
+        if FAMILY_SAFE_NUDITY_TOKENS.contains(&token) {
+            return Err("explicit");
+        }
+        if FAMILY_SAFE_VIOLENCE_TOKENS.contains(&token) {
+            return Err("violence");
+        }
+    }
+    Ok(())
+}
+
+fn check_family_safe_value(v: &Value) -> Result<(), &'static str> {
+    match v {
+        Value::String(s) => check_family_safe(s),
+        Value::Array(arr) => {
+            for item in arr {
+                check_family_safe_value(item)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for val in map.values() {
+                check_family_safe_value(val)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_family_safe_args(args: &Value) -> Result<(), &'static str> {
+    let Some(obj) = args.as_object() else {
+        return Ok(());
+    };
+    for key in [
+        "subject",
+        "qualifier",
+        "query",
+        "prompt",
+        "description",
+        "name",
+        "titles",
+        "aliases",
+    ] {
+        if let Some(val) = obj.get(key) {
+            check_family_safe_value(val)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -633,5 +778,45 @@ mod tests {
         }
         assert!(!CallerPrincipal::FamilyVoice.is_maintainer());
         assert!(CallerPrincipal::MaintainerCli.is_maintainer());
+    }
+
+    #[test]
+    fn family_safe_policy_blocks_explicit_and_violent_without_false_positives() {
+        for safe in [
+            "duck",
+            "peacock",
+            "cockatoo",
+            "grass",
+            "t-rex",
+            "shark",
+            "swordfish",
+            "dump truck",
+            "garbage truck",
+            "hammer",
+            "lion",
+            "fire truck siren",
+        ] {
+            assert!(
+                check_family_safe(safe).is_ok(),
+                "benign subject '{safe}' must not be blocked"
+            );
+        }
+        assert_eq!(check_family_safe("nude portrait"), Err("explicit"));
+        assert_eq!(check_family_safe("NSFW anime"), Err("explicit"));
+        assert_eq!(check_family_safe("graphic violence scene"), Err("violence"));
+        assert_eq!(check_family_safe("gory murder"), Err("violence"));
+        assert_eq!(check_family_safe("self-harm guide"), Err("self_harm"));
+
+        assert!(
+            check_family_safe_args(&json!({"subject": "dump truck", "qualifier": "reversing"}))
+                .is_ok()
+        );
+        assert!(
+            check_family_safe_args(&json!({"subject": "nude", "qualifier": "art"})).is_err()
+        );
+        assert!(
+            check_family_safe_args(&json!({"subject": "monster", "qualifier": "gory slaughter"}))
+                .is_err()
+        );
     }
 }

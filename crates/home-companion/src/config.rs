@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use quack_agent::state::FocusMode;
 use serde::{Deserialize, Serialize};
 
 /// The format version written by this program.
@@ -107,6 +108,8 @@ pub struct QuackCfg {
     pub ha_allowed_entities: Vec<String>,
     /// Optional household presence aliases, roles and Home Assistant helpers.
     pub presence: crate::presence::PresenceConfig,
+    /// Optional Home Assistant Focus sync (`[quack.focus]`).
+    pub focus: FocusCfg,
     /// Runtime UI and spoken language configuration (`[quack.locale]`).
     pub locale: LocaleConfig,
     /// YouTube TV viewer backend: `wpe_tv` | `cattube` | `mpv_ytdlp`.
@@ -130,12 +133,49 @@ impl Default for QuackCfg {
             calendar_ics_url: String::new(),
             ha_allowed_entities: Vec::new(),
             presence: crate::presence::PresenceConfig::default(),
+            focus: FocusCfg::default(),
             locale: LocaleConfig::default(),
             youtube_viewer: "wpe_tv".into(),
             dial_port: crate::dial::DEFAULT_DIAL_PORT,
             cameras: Vec::new(),
             go2rtc: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FocusCfg {
+    /// An input_select, input_boolean, or other state entity. Empty disables sync.
+    pub ha_entity: String,
+    pub sleep_states: Vec<String>,
+    pub dnd_states: Vec<String>,
+    pub off_states: Vec<String>,
+}
+
+impl Default for FocusCfg {
+    fn default() -> Self {
+        Self {
+            ha_entity: String::new(),
+            sleep_states: ["sleep", "night", "bedtime", "on"].map(String::from).into(),
+            dnd_states: ["do_not_disturb", "do not disturb", "dnd", "personal", "work"]
+                .map(String::from).into(),
+            off_states: ["off", "none", "normal", "day"].map(String::from).into(),
+        }
+    }
+}
+
+impl FocusCfg {
+    pub fn map_ha_state(&self, raw: &str) -> Option<FocusMode> {
+        let state = raw.trim().to_lowercase();
+        [
+            (&self.sleep_states, FocusMode::Sleep),
+            (&self.dnd_states, FocusMode::DoNotDisturb),
+            (&self.off_states, FocusMode::Off),
+        ]
+        .into_iter()
+        .find(|(states, _)| states.iter().any(|entry| entry.trim().to_lowercase() == state))
+        .map(|(_, mode)| mode)
     }
 }
 
@@ -1251,6 +1291,33 @@ mod tests {
     #[test]
     fn missing_explicit_file_is_an_error() {
         assert!(load(Some(Path::new("/nonexistent/home-companion.toml")), false).is_err());
+    }
+
+    #[test]
+    fn focus_config_maps_home_states_and_accepts_overrides() {
+        let defaults = FocusCfg::default();
+        assert!(defaults.ha_entity.is_empty());
+        for (raw, expected) in [
+            (" bEdTime ", Some(FocusMode::Sleep)),
+            ("ON", Some(FocusMode::Sleep)),
+            (" Do Not Disturb ", Some(FocusMode::DoNotDisturb)),
+            (" work ", Some(FocusMode::DoNotDisturb)),
+            ("normal", Some(FocusMode::Off)),
+            ("off", Some(FocusMode::Off)),
+            ("unavailable", None),
+        ] {
+            assert_eq!(defaults.map_ha_state(raw), expected, "{raw:?}");
+        }
+        let config: Config = toml::from_str(r#"
+            [quack.focus]
+            ha_entity = "input_select.example_focus"
+            sleep_states = ["Rest", "Сон"]
+        "#).unwrap();
+        assert_eq!(config.quack.focus.ha_entity, "input_select.example_focus");
+        assert_eq!(config.quack.focus.map_ha_state(" rest "), Some(FocusMode::Sleep));
+        assert_eq!(config.quack.focus.map_ha_state(" СОН "), Some(FocusMode::Sleep));
+        assert_eq!(config.quack.focus.map_ha_state("sleep"), None);
+        assert_eq!(config.quack.focus.map_ha_state("dnd"), Some(FocusMode::DoNotDisturb));
     }
 
     #[test]

@@ -685,6 +685,7 @@ def fetch_openverse_photo_candidates(
                 "category": "photograph",
                 "size": "large",
                 "license_type": "commercial,modification",
+                "mature": "false",
                 "page_size": "20",
             }
         )
@@ -891,6 +892,7 @@ def fetch_openverse_audio_candidates(
             {
                 "q": query,
                 "license_type": "commercial,modification",
+                "mature": "false",
                 "page_size": "20",
             }
         )

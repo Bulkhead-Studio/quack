@@ -272,3 +272,28 @@ Build: the screen is compiled once for both renderers with fonts and icons embed
 (fallback, simulator, screenshots) rasterizes glyphs at run time from the embedded fonts, so there are no
 pre-rendered glyph tables (with this type scale they would make the generated code and the release build huge; the
 stripped binary on the device is about 17 MB).
+
+
+## Quack Focus
+
+The Quack Control Tray has one Focus tile. Tap it to cycle Off → Sleep → Do Not
+Disturb → Off, or pick a mode directly in Settings. Do Not Disturb quiets chimes
+and announcements while keeping the daytime clock and brightness. Sleep also
+dims the clock, stops its motion, and puts the character to sleep. Alarms and
+timers still ring.
+
+To follow a household schedule or an Apple Focus automation from Home Assistant,
+set the entity in the device's private configuration.
+
+```toml
+[quack.focus]
+ha_entity = "input_select.example_focus"
+# Optional lists override each group's default mappings.
+sleep_states = ["sleep", "night", "bedtime", "on"]
+dnd_states = ["do_not_disturb", "do not disturb", "dnd", "personal", "work"]
+off_states = ["off", "none", "normal", "day"]
+```
+
+Quack reads Focus during its existing Home Assistant refresh. An observed state
+change applies the matching mode. Local touch and voice changes last until the
+entity reports a different state. Empty `ha_entity` disables sync.

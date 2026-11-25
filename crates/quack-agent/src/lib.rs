@@ -48,7 +48,7 @@ pub use pack_index::{PackIndex, PackRecord, PackSearchHit, PackSearchResponse};
 pub use policy::{CallerPrincipal, Gate, SafetyConfig};
 pub use session::{LifecycleAction, SessionLifecycleConfig, SessionManager};
 pub use sounds_pipeline::{PackBudget, SoundsPipeline};
-pub use state::{ClockFace, DeviceSettings, HomeAdapter, LauncherMode, MockHomeAdapter};
+pub use state::{ClockFace, DeviceSettings, FocusMode, HomeAdapter, LauncherMode, MockHomeAdapter};
 pub use tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
 pub use trace::{DiagnosticsSnapshot, TraceStore, TurnTrace};
 pub use voice::{

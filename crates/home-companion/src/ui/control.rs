@@ -5,6 +5,8 @@
 //! that can be on or off, what it is doing in one short line. Pure: the screen asks for the tiles
 //! with the current state and the words of the locale.
 
+use quack_agent::state::FocusMode;
+
 /// One tile as the screen draws it (`ControlRow` in companion.slint).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlTileView {
@@ -33,6 +35,8 @@ pub struct ControlState {
     pub mic_switch_off: bool,
     /// Night now, and the hour it starts ("23:00").
     pub night_now: bool,
+    /// Quack Focus replaces the stock Night and Do Not Disturb tiles.
+    pub focus: Option<FocusMode>,
     pub night_from: String,
     /// Do not disturb: None = off; Some("07:00") = on until then.
     pub dnd: Option<String>,
@@ -104,33 +108,52 @@ pub fn tiles(s: &ControlState, w: &dyn Fn(&str) -> String) -> Vec<ControlTileVie
                 true,
             )
         },
-        tile(
-            "night",
-            "cc_night",
-            if s.night_now {
-                w("cc_on")
-            } else {
-                w("cc_night_from").replace("{from}", &s.night_from)
-            },
-            s.night_now,
-            true,
-        ),
-        match &s.dnd {
-            None => tile("dnd", "cc_dnd", w("cc_off"), false, true),
-            Some(until) => tile(
-                "dnd",
-                "cc_dnd",
-                w("cc_until").replace("{t}", until),
-                true,
+    ];
+    if let Some(mode) = s.focus {
+        v.push(ControlTileView {
+            key: "focus",
+            label: "Focus".into(),
+            status: match mode {
+                FocusMode::Off => "Off",
+                FocusMode::DoNotDisturb => "Do Not Disturb",
+                FocusMode::Sleep => "Sleep",
+            }.into(),
+            on: mode.is_quiet(),
+            enabled: true,
+            tappable: true,
+        });
+    } else {
+        v.extend([
+            tile(
+                "night",
+                "cc_night",
+                if s.night_now {
+                    w("cc_on")
+                } else {
+                    w("cc_night_from").replace("{from}", &s.night_from)
+                },
+                s.night_now,
                 true,
             ),
-        },
+            match &s.dnd {
+                None => tile("dnd", "cc_dnd", w("cc_off"), false, true),
+                Some(until) => tile(
+                    "dnd",
+                    "cc_dnd",
+                    w("cc_until").replace("{t}", until),
+                    true,
+                    true,
+                ),
+            },
+        ]);
+    }
+    v.push(
         match s.ha {
             None => tile("ha", "ha_short", w("cc_not_linked"), false, true),
             Some(true) => tile("ha", "ha_short", w("cc_linked"), true, true),
             Some(false) => tile("ha", "ha_short", w("cc_check"), false, true),
         },
-    ];
+    );
     match s.camera {
         None => {}
         Some(Camera::Ready) => v.push(tile(

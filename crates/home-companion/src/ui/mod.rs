@@ -271,6 +271,15 @@ pub struct YouTubeVideoView {
     pub thumb: Image,
 }
 
+pub(crate) fn focus_line(mode: quack_agent::state::FocusMode) -> &'static str {
+    use quack_agent::state::FocusMode;
+    match mode {
+        FocusMode::Off => "",
+        FocusMode::DoNotDisturb => "Focus · Do Not Disturb",
+        FocusMode::Sleep => "Focus · Sleep",
+    }
+}
+
 /// Snapshot of the v0 Quack Settings page (`page == "quack-settings"`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuackSettingsView {
@@ -280,7 +289,8 @@ pub struct QuackSettingsView {
     pub speech_pace: String,
     pub volume: i32,
     pub brightness: i32,
-    pub night_schedule: String,
+    pub focus_mode: quack_agent::state::FocusMode,
+    pub focus_subtitle: String,
     pub ha_status: String,
     pub youtube_status: String,
     pub calendar_status: String,
@@ -406,7 +416,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_camera_shoot(&self, f: impl Fn() + 'static);
     fn on_photo_open(&self, f: impl Fn(usize) + 'static);
     fn on_control_refresh(&self, f: impl Fn() + 'static);
-    fn on_night_toggled(&self, f: impl Fn(bool) + 'static);
+    fn on_focus_changed(&self, f: impl Fn(String) + 'static);
     fn set_volume_level(&self, percent: u8);
     fn set_sounds_pinned(&self, pinned: bool);
     fn on_sounds_active_pin_toggled(&self, f: impl Fn() + 'static);
@@ -767,8 +777,12 @@ macro_rules! impl_screen {
                     "control_drag_y": self.get_control_drag_y(),
                     "control_visible": self.get_qa_control_visible(),
                     "control_y": self.get_qa_control_y(),
-                    "night": self.get_night(),
+                    "focus_mode": self.get_quack_focus_mode().as_str(),
+                    "night": self.get_quack_focus_mode() == "sleep",
+                    "night_layout": self.get_night(),
                     "dnd": self.get_dnd(),
+                    "dnd_line": self.get_dnd_line().as_str(),
+                    "control_tiles": self.get_control_tiles().iter().map(|tile| tile.key.to_string()).collect::<Vec<_>>(),
                     "dnd_prop": self.get_qa_dnd_prop_visible(),
                     "volume_shown": self.get_volume_shown(),
                     "volume": self.get_quack_volume(),
@@ -1352,8 +1366,8 @@ macro_rules! impl_screen {
             fn on_control_refresh(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_control_refresh(self, f);
             }
-            fn on_night_toggled(&self, f: impl Fn(bool) + 'static) {
-                $m::CompanionWindow::on_night_toggled(self, f);
+            fn on_focus_changed(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_focus_changed(self, move |mode| f(mode.into()));
             }
             fn set_volume_level(&self, percent: u8) {
                 $m::CompanionWindow::set_volume(self, i32::from(percent));
@@ -2330,7 +2344,8 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_speech_pace(self, v.speech_pace.as_str().into());
                 $m::CompanionWindow::set_quack_volume(self, v.volume.clamp(0, 100));
                 $m::CompanionWindow::set_quack_brightness(self, v.brightness.clamp(0, 100));
-                $m::CompanionWindow::set_quack_night_schedule(self, v.night_schedule.as_str().into());
+                $m::CompanionWindow::set_quack_focus_mode(self, v.focus_mode.as_str().into());
+                $m::CompanionWindow::set_quack_focus_subtitle(self, v.focus_subtitle.as_str().into());
                 $m::CompanionWindow::set_quack_ha_status(self, v.ha_status.as_str().into());
                 $m::CompanionWindow::set_quack_youtube_status(self, v.youtube_status.as_str().into());
                 $m::CompanionWindow::set_quack_calendar_status(self, v.calendar_status.as_str().into());

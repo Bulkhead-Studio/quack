@@ -16,7 +16,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::sanitize_text;
-use crate::state::LocaleConfig;
+use crate::state::{FocusMode, LocaleConfig};
 
 pub const DEFAULT_PERSONA_MD: &str = "\
 You are Quack, a calm, helpful household voice companion on a kitchen smart display.\n\
@@ -34,6 +34,7 @@ pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - When asked for a timer, call `timer_set` with `duration_secs`.\n\
 - When asked to control a home light, switch, fan, climate, or media player (if Home tools are available), call `home_set` with the exact `entity_id` from the Home Integration list; for scenes call `home_scene`. Call `home_list` if unsure which entity is meant.\n\
 - Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep every reply, story, search, and generated image or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
 - Keep replies brief (1-2 sentences) so audio feels snappy.\n";
 
 /// Earlier shipped defaults of `voice_rules.md`. A file still byte-identical to one of these was
@@ -52,6 +53,19 @@ const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
 - When asked what sound an animal, vehicle, or object makes, call `sounds_play` immediately with the English subject (e.g. `subject: \"duck\"`).\n\
 - When calling `sounds_play`, say only a brief 2–4 word lead-in (e.g., 'Here's a duck!') and NEVER imitate the sound yourself — the device will play the real sound right after you finish speaking.\n\
 - For \"again\" call `sounds_replay`; for \"a different one\" call `sounds_different`.\n\
+- When asked for a timer, call `timer_set` with `duration_secs`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if Home tools are available), call `home_set` with the exact `entity_id` from the Home Integration list; for scenes call `home_scene`. Call `home_list` if unsure which entity is meant.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n",
+    "\
+- Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared tool names (`sounds_play`, `sounds_create`, `sounds_replay`, `sounds_different`, `sounds_close`, `home_set`, `home_scene`, `home_list`, `timer_set`, `clock_now`, `conversation_end`).\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
+- When asked what sound an animal, vehicle, or object makes, call `sounds_play` immediately with the English subject (e.g. `subject: \"duck\"`).\n\
+- When calling `sounds_play`, say only a brief 2–4 word lead-in (e.g., 'Here's a duck!') and NEVER imitate the sound yourself — the device will play the real sound right after you finish speaking.\n\
+- On `sounds_play` `cache_miss`, immediately call `sounds_create` with localized `titles` and `aliases` for the configured spoken languages, and keep chatting warmly about the subject while it generates in the background.\n\
+- For \"again\" call `sounds_replay`; for \"a different one\" call `sounds_different`; to dismiss the sound screen call `sounds_close`.\n\
+- Call `conversation_end` ONLY when the user says goodbye, \"that's all\", or clearly finishes the conversation — otherwise stay ready for natural follow-up turns.\n\
 - When asked for a timer, call `timer_set` with `duration_secs`.\n\
 - When asked to control a home light, switch, fan, climate, or media player (if Home tools are available), call `home_set` with the exact `entity_id` from the Home Integration list; for scenes call `home_scene`. Call `home_list` if unsure which entity is meant.\n\
 - Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
@@ -196,7 +210,7 @@ pub struct PromptContextSnapshot {
     pub clock_face: String,
     pub active_character: String,
     pub character_visible: bool,
-    pub night_mode: bool,
+    pub focus_mode: FocusMode,
     pub muted: bool,
     pub active_sound: Option<String>,
     pub active_timers: Vec<String>,
@@ -281,15 +295,17 @@ impl PromptAssembler {
         }
         out.push_str("\n# Voice Rules\n");
         out.push_str(rules.trim());
+        out.push_str("\n- Focus modes are Off, Do Not Disturb (quiet), and Sleep (quiet with a dim, still clock). Use `focus_get` to check Focus or `focus_set` to change it. Use `sleep` for bedtime or night mode.");
+        out.push_str("\n\n# Family Safety\n- This is a shared family countertop display used around children. Keep all spoken replies, stories, searches, and generated visuals/audio strictly family-safe (G/PG): never generate, describe, depict, or search for nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous/illegal instructions. If asked, decline calmly in one brief sentence.");
         out.push_str("\n\n# Live Device State\n");
         out.push_str(&format!(
-            "- session_started_at: {} (call `clock_now` for exact current local date/time)\n- active_app: {}\n- clock_face: {}\n- active_character: {} (visible={})\n- night_mode: {}\n- muted: {}\n",
+            "- session_started_at: {} (call `clock_now` for exact current local date/time)\n- active_app: {}\n- clock_face: {}\n- active_character: {} (visible={})\n- focus_mode: {}\n- muted: {}\n",
             sanitize_text(&snapshot.local_time, 64),
             sanitize_text(&snapshot.active_app, 64),
             sanitize_text(&snapshot.clock_face, 64),
             sanitize_text(&snapshot.active_character, 64),
             snapshot.character_visible,
-            snapshot.night_mode,
+            snapshot.focus_mode.as_str(),
             snapshot.muted,
         ));
         if let Some(ref sound) = snapshot.active_sound {
@@ -378,7 +394,7 @@ mod tests {
             clock_face: "flip".into(),
             active_character: "alfred".into(),
             character_visible: false,
-            night_mode: false,
+            focus_mode: FocusMode::Off,
             muted: false,
             active_sound: None,
             active_timers: vec!["pasta (180s)".into()],

@@ -120,7 +120,7 @@ pub enum CoreEvent {
     /// A volume key (the keys thread) or, later, Home Assistant (MQTT, M2b).
     Volume(VolumeRequest),
     QuackBrightness(u8),
-    QuackNight(bool),
+    QuackFocus(quack_agent::state::FocusMode),
     /// The reflex helper (crates/home-companion/src/reflex.rs).
     Reflex(ReflexEvent),
     /// AirPlay: what plays (crates/home-companion/src/airplay.rs).
@@ -231,7 +231,7 @@ pub enum UiCommand {
     /// The volume as it is (at start): no bar.
     VolumeNow(u8),
     Brightness(u8),
-    QuackNight(bool),
+    QuackFocus(quack_agent::state::FocusMode),
     PackReady(String),
     /// The device is about to suspend: screen off now.
     Suspending,
@@ -631,6 +631,7 @@ pub struct Core {
     /// "Non disturbare" until then (seconds since the epoch): no card, reminder or announcement
     /// sounds, no final ticks; timers and alarms still ring.
     dnd_until: Option<u64>,
+    focus_mode: quack_agent::state::FocusMode,
     /// The brain's Yes/No question on the screen (UiEvent::Question).
     question: Option<i64>,
     /// The open question's words ("Chiudo la tapparella?"), said aloud and echoed on a yes.
@@ -861,6 +862,7 @@ impl Core {
             tape: crate::repeat::Tape::default(),
             replay: None,
             dnd_until: None,
+            focus_mode: Default::default(),
             question: None,
             question_text: String::new(),
             asking_voice: None,
@@ -990,7 +992,10 @@ impl Core {
             CoreEvent::Ui(e) => self.on_ui(e),
             CoreEvent::Volume(r) => self.on_volume(r),
             CoreEvent::QuackBrightness(p) => self.ui(UiCommand::Brightness(p)),
-            CoreEvent::QuackNight(on) => self.ui(UiCommand::QuackNight(on)),
+            CoreEvent::QuackFocus(mode) => {
+                self.focus_mode = mode;
+                self.ui(UiCommand::QuackFocus(mode));
+            }
             CoreEvent::Reflex(e) => self.on_reflex(e),
             CoreEvent::Music(e) => self.on_music(e),
             CoreEvent::Voice(r) => self.on_voice(r),
@@ -2526,11 +2531,18 @@ impl Core {
     }
 
     fn dnd(&self, now: f64) -> bool {
-        self.dnd_until.is_some_and(|u| now < u as f64)
+        if self.quack.is_some() {
+            self.focus_mode.is_quiet()
+        } else {
+            self.dnd_until.is_some_and(|u| now < u as f64)
+        }
     }
 
-    /// Night hours of Settings → Screen, now.
+    /// Quack Sleep Focus, or the stock Settings → Screen schedule.
     fn night(&self) -> bool {
+        if self.quack.is_some() {
+            return self.focus_mode.is_sleep();
+        }
         self.d.settings.as_ref().is_some_and(|s| {
             let (on, start, end) = s.night();
             crate::ui::screen::is_night(crate::alarms::Now::local().hour, on, start, end)
@@ -4115,7 +4127,7 @@ impl Core {
         self.ring_due();
         self.refresh_rows(false);
         let unix = now_unix();
-        if self.dnd_until.is_some() && !self.dnd(unix) {
+        if self.dnd_until.is_some_and(|until| unix >= until as f64) {
             self.set_dnd(None);
             self.ui(UiCommand::DoNotDisturb(None));
         }

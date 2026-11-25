@@ -58,6 +58,12 @@ impl Drop for Scratch {
 
 struct FixtureHome(Vec<HomeEntity>);
 
+pub fn focus_fixture(state: &str, name: &str) -> Arc<dyn HomeAdapter> {
+    Arc::new(FixtureHome(vec![entity(
+        "input_select.example_focus", name, state, "", json!({}),
+    )]))
+}
+
 impl HomeAdapter for FixtureHome {
     fn list_entities(&self) -> Vec<HomeEntity> {
         self.0.clone()
@@ -170,6 +176,11 @@ pub struct Appliance {
 
 impl Appliance {
     pub fn new(with_home: bool) -> Self {
+        Self::new_with_home(with_home.then(|| Arc::new(home_fixture()) as Arc<dyn HomeAdapter>), "")
+    }
+
+    pub fn new_with_home(home: Option<Arc<dyn HomeAdapter>>, focus_entity: &str) -> Self {
+        let with_home = home.is_some();
         let scratch = Scratch::new();
         let chars = scratch.0.join("characters");
         character_fixtures::install(&chars, &repo().join("characters"));
@@ -179,9 +190,8 @@ impl Appliance {
         cfg.quack.characters_dir = chars.display().to_string();
         let mut runtime = QuackRuntimeConfig::new(scratch.0.join("runtime"));
         runtime.characters_dir = Some(chars);
-        if with_home {
-            runtime.home_adapter = Some(Arc::new(home_fixture()));
-        }
+        runtime.home_adapter = home;
+        cfg.quack.focus.ha_entity = focus_entity.into();
         let controller =
             QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
         let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();

@@ -1523,29 +1523,31 @@ export component ControlTile inherits Rectangle {
     border-width: 1px;
     border-color: root.on ? Theme.accent.with-alpha(0.35) : Theme.line;
     Icon {
-        x: 20px;
-        y: root.compact ? 14px : 18px;
-        width: 32px;
-        height: 32px;
+        // Material/SVG 24x24 viewBoxes carry ~2px transparent edge inset; nudging x by -2px
+        // aligns the icon's visible stroke flush with the 20px text column below.
+        x: root.compact ? 18px : 20px;
+        y: root.compact ? 12px : 18px;
+        width: root.compact ? 28px : 32px;
+        height: root.compact ? 28px : 32px;
         source: root.icon;
         color: !root.enabled ? Theme.text-3.with-alpha(0.5) : root.on ? Theme.accent : Theme.text-2;
     }
     Text {
         x: 20px;
-        y: root.compact ? 48px : 58px;
-        width: parent.width - 32px;
+        y: root.compact ? 45px : 58px;
+        width: parent.width - 40px;
         text: root.label;
-        font-size: 24px;
+        font-size: root.compact ? 21px : 24px;
         font-weight: 500;
         color: root.enabled ? Theme.text : Theme.text-3;
         overflow: elide;
     }
     Text {
         x: 20px;
-        y: root.compact ? 72px : 86px;
-        width: parent.width - 32px;
+        y: root.compact ? 70px : 86px;
+        width: parent.width - 40px;
         text: root.status;
-        font-size: 20px;
+        font-size: root.compact ? 16px : 20px;
         color: root.on ? Theme.accent : Theme.text-3;
         overflow: elide;
     }

@@ -698,7 +698,8 @@ export component CompanionWindow inherits Window {
     in-out property <string> quack-speech-pace: "normal";
     in-out property <int> quack-volume: 65;
     in-out property <int> quack-brightness: 80;
-    in property <string> quack-night-schedule: "23:00 – 07:00";
+    in property <string> quack-focus-mode: "off";
+    in property <string> quack-focus-subtitle: "";
     in property <string> quack-ha-status: "Connected";
     in property <string> quack-youtube-status: "TV code";
     in property <string> quack-calendar-status: "Linked";
@@ -1096,6 +1097,7 @@ export component CompanionWindow inherits Window {
     // Do not disturb: on, and its line ("Do not disturb · until 07:00").
     in property <bool> dnd: false;
     in property <string> dnd-line: "";
+    property <bool> show-quiet-line: root.dnd && (!root.quack-character-managed || !root.is-night);
     // The microphone off (the switch on the device or the control center): its line over the
     // clock, next to do not disturb's ("Microfono spento").
     in property <bool> mic-off: false;
@@ -1133,8 +1135,7 @@ export component CompanionWindow inherits Window {
     callback control-refresh();
     // Opened once the pull commits on release (or invoked programmatically by QA).
     callback control-opened();
-    // Emitted when Night mode is toggled from the Control Tray so QuackRuntime stays in sync.
-    callback night-toggled(bool);
+    callback focus-changed(string);
     in property <bool> music-paused: false;
     callback control-volume(int);
     callback control-brightness(int);
@@ -1252,7 +1253,7 @@ export component CompanionWindow inherits Window {
     // What the desk shows when nothing takes it over.
     property <bool> noticing: root.notice-shown && !root.conversation && !root.ringing && !root.starting;
     property <bool> desk: !root.conversation && !root.ringing && !root.starting && !root.noticing;
-    property <bool> is-night: root.night || root.clock-face == "night";
+    property <bool> is-night: root.night || (!root.quack-character-managed && root.clock-face == "night");
     property <bool> night-home: root.is-night && root.desk && root.desk-page == "home";
 
     // The mirrored screen is on: only a ringing timer, a due reminder or the start-up take its
@@ -1550,7 +1551,8 @@ export component CompanionWindow inherits Window {
     // beside the Family Gathering, dimmed at night.
     dnd-prop-image := Image {
         property <bool> shown: (root.stage-active || root.gathering-active) && root.dnd
-            && root.dnd-prop.width > 0 && !root.starting && !root.control-open;
+            && root.dnd-prop.width > 0 && !root.starting && !root.control-open
+            && (!root.quack-character-managed || root.quack-focus-mode == "do_not_disturb");
         width: 130px;
         height: root.dnd-prop.width > 0 ? self.width * root.dnd-prop.height / root.dnd-prop.width : 0px;
         x: root.gathering-active
@@ -1800,7 +1802,7 @@ export component CompanionWindow inherits Window {
         }
 
         // Flip Clock (default face): two spacious obsidian split-flap tiles.
-        if root.clock-face != "minimal" && root.clock-face != "analog": QuackFlipClock {
+        if root.clock-face != "minimal" && root.clock-face != "analog" && root.clock-face != "night": QuackFlipClock {
             x: root.desk-cx - self.width / 2;
             y: home-view.has-cards ? (root.stage-active ? 112px : 96px) : (root.stage-active ? 172px : 152px);
             hours: root.display-hours;
@@ -1810,7 +1812,7 @@ export component CompanionWindow inherits Window {
         }
 
         // Mint Minimal Light face: iconic 168px (144px with character) Inter Tnum Light.
-        if root.clock-face == "minimal": Text {
+        if root.clock-face == "minimal" || root.clock-face == "night": Text {
             x: root.desk-x;
             y: home-view.has-cards ? (root.stage-active ? 124px : 112px) : (root.stage-active ? 184px : 168px);
             width: root.desk-width;
@@ -1819,7 +1821,7 @@ export component CompanionWindow inherits Window {
             font-size: root.stage-active ? 144px : 168px;
             font-weight: 300;
             letter-spacing: -3px;
-            color: Theme.text;
+            color: root.clock-face == "night" ? Theme.night : Theme.text;
             horizontal-alignment: center;
         }
 
@@ -2429,7 +2431,9 @@ export component CompanionWindow inherits Window {
             speech-pace <=> root.quack-speech-pace;
             volume <=> root.quack-volume;
             brightness <=> root.quack-brightness;
-            night-schedule: root.quack-night-schedule;
+            focus-mode: root.quack-focus-mode;
+            focus-subtitle: root.quack-focus-subtitle;
+            focus-changed(mode) => { root.focus-changed(mode); }
             ha-status: root.quack-ha-status;
             youtube-status: root.quack-youtube-status;
             calendar-status: root.quack-calendar-status;
@@ -4873,33 +4877,38 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Do not disturb and the microphone off: quiet lines over the clock (and over the
-    // night's clock), side by side when both are on.
-    if (root.dnd || root.mic-off) && (root.night-home || (root.desk && root.desk-page == "home" && !Grid.compact)): HorizontalLayout {
+    // Focus and microphone privacy appear side by side when both are on.
+    if (root.show-quiet-line || root.mic-off) && (root.night-home || (root.desk && root.desk-page == "home" && !Grid.compact)): HorizontalLayout {
         x: root.desk-cx - self.width / 2;
         y: 22px;
         width: min(self.preferred-width, root.desk-width - 140px);
         height: 32px;
         spacing: 10px;
-        if root.dnd: Rectangle {
-            width: 28px;
+        if root.show-quiet-line: Rectangle {
+            horizontal-stretch: 0;
+            min-width: quiet-text.preferred-width + (root.quack-character-managed ? 58px : 38px);
+            border-radius: 16px;
+            background: root.quack-character-managed ? Theme.accent-deep : transparent;
             Icon {
-                y: 2px;
-                width: 28px;
-                height: 28px;
+                x: root.quack-character-managed ? 10px : 0px;
+                y: 4px;
+                width: 24px;
+                height: 24px;
                 source: Icons.bell-off-28;
                 color: root.night-home ? Theme.night : Theme.text-3;
             }
+            quiet-text := Text {
+                x: root.quack-character-managed ? 42px : 38px;
+                width: parent.width - self.x - (root.quack-character-managed ? 16px : 0px);
+                height: parent.height;
+                text: root.dnd-line;
+                font-size: root.quack-character-managed ? 20px : 24px;
+                color: root.night-home ? Theme.night : Theme.text-2;
+                vertical-alignment: center;
+                overflow: elide;
+            }
         }
-        // 24 px: a state to see from across the room.
-        if root.dnd: Text {
-            text: root.dnd-line;
-            font-size: 24px;
-            color: root.night-home ? Theme.night : Theme.text-2;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-        if root.dnd && root.mic-off: Rectangle {
+        if root.show-quiet-line && root.mic-off: Rectangle {
             width: 14px;
         }
         if root.mic-off: Rectangle {
@@ -5842,7 +5851,7 @@ export component CompanionWindow inherits Window {
                 : t.key == "bluetooth" ? (t.on ? Icons.bluetooth-32 : Icons.bluetooth-off-32)
                 : t.key == "airplay" ? Icons.cast-audio-32
                 : t.key == "mic" ? (t.on ? Icons.microphone-32 : Icons.microphone-off-32)
-                : t.key == "night" ? Icons.weather-night-32
+                : (t.key == "focus" || t.key == "night") ? Icons.weather-night-32
                 : t.key == "dnd" ? (t.on ? Icons.bell-off-32 : Icons.bell-32)
                 : t.key == "camera" ? Icons.camera-32
                 : Icons.view-dashboard-32;
@@ -5852,10 +5861,12 @@ export component CompanionWindow inherits Window {
             enabled: t.enabled;
             tappable: t.tappable;
             clicked => {
-                if (t.key == "night") {
-                    root.night-toggled(!t.on);
+                if (t.key == "focus") {
+                    root.focus-changed(root.quack-focus-mode == "off" ? "sleep"
+                        : root.quack-focus-mode == "sleep" ? "do_not_disturb" : "off");
+                } else {
+                    root.control-tile(t.key);
                 }
-                root.control-tile(t.key);
             }
         }
         if root.quack-character-managed: ControlTile {

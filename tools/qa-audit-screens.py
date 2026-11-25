@@ -68,6 +68,20 @@ def audit(directory, manifest):
             ):
                 failures.append(f"{label}: default Favorites has {snap['home_tile_count']} tiles or contains sensor diagnostics")
 
+        if label == "03-control-tray-open":
+            keys = snap.get("control_tiles", [])
+            if keys.count("focus") != 1 or {"night", "dnd"}.intersection(keys):
+                failures.append(f"{label}: expected one Focus tile, got {keys}")
+        focus = {
+            "04-settings": ("off", False, False, False),
+            "16-night-mode": ("sleep", True, True, False),
+            "17-dnd-mode": ("do_not_disturb", False, True, True),
+        }.get(label)
+        if focus is not None:
+            observed = tuple(snap.get(key) for key in ("focus_mode", "night", "dnd", "dnd_prop"))
+            if observed != focus:
+                failures.append(f"{label}: expected Focus state {focus}, got {observed}")
+
         expected_file = f"{label}.png"
         try:
             if entry.get("file") != expected_file:
