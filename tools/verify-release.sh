@@ -76,7 +76,8 @@ check check_private
 
 export LD_LIBRARY_PATH="/work/crates/spike-native/third_party/vosk/aarch64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export QUACK_UI_QA_DIR=/target/quack-ui-qa
-check cargo test --locked --no-fail-fast --workspace --no-default-features --features home-companion/fbdev
+# The workspace includes wall-clock latency checks alongside CPU-intensive renders.
+check cargo test --locked --no-fail-fast --workspace --no-default-features --features home-companion/fbdev -- --test-threads=1
 if "$QUACK_FULL"; then
     check cargo test --locked --no-default-features --features home-companion/fbdev,home-companion/qa \
         --no-fail-fast -p audio -p home-companion --test sound_pcm_qa --test quack_visual_matrix \
