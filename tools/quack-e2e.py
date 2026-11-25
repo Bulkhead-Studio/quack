@@ -1762,12 +1762,19 @@ def run_workflows(
                     check(f"11-visible-{label}", lit_ratio > 0.02, f"lit fraction on stage={lit_ratio:.3f}")
 
                 def capture_stage_sizes(label, cast, portrait, pose):
+                    def complete_cast(snapshot):
+                        rows = snapshot["family_sprites"]
+                        return ({row["id"] for row in rows} == cast and len(rows) == len(cast)
+                                and all(not row["leaving"] for row in rows))
+
                     client.call("qa.wait_for", page="home", portrait=portrait, stage_pose=pose,
                                 stage_solo=None, stage_arrival=None, settled=True, timeout_ms=5000)
+                    wait_for_stage(complete_cast, f"{label}: outgoing cast did not clear")
                     size = (800, 1280) if portrait else (1280, 800)
                     snapshot, _ = grab(label, annotate=False, expected_size=size)
                     slots = snapshot["stage_sprites"]
-                    if snapshot["stage_pose"] != pose or len(slots) != len(cast) or {s["id"] for s in slots} != cast:
+                    if (snapshot["stage_pose"] != pose or not complete_cast(snapshot)
+                            or {s["id"] for s in slots} != cast or len(slots) != len(cast)):
                         raise RuntimeError(f"{label}: expected cast {sorted(cast)} in {pose}, got {slots}")
 
                     def center_x(bounds):
