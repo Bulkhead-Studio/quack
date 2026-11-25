@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use character::{Rgb, State};
 use home_companion::presence::{
-    GatheringSpriteLoader, MemberRole, PresenceConfig, PresenceRoster, SPRITE_CACHE_BUDGET_BYTES,
-    layout_members,
+    COMPACT_CLOCK_WIDTH, GATHERING_DESK_CX, GATHERING_STAGE, GatheringMember, GatheringSpriteLoader,
+    MAX_UNIT_HEIGHT, MemberMotion, MemberRole, PresenceConfig, PresenceRoster,
+    SPRITE_CACHE_BUDGET_BYTES, StageDirector, StageMood, layout_members_with_heights_in,
 };
 use home_companion::ui::bidi::wrap_rtl_isolate;
 use home_companion::ui::character_switch::{
@@ -461,6 +462,7 @@ fn render_gathering(w: &impl Screen) {
         roles: ids.iter().cloned().zip([
             MemberRole::Adult, MemberRole::Adult, MemberRole::Child, MemberRole::Pet,
         ]).collect(),
+        heights: ids.iter().cloned().zip([180.0, 155.0, 105.0, 45.0]).collect(),
         ..PresenceConfig::default()
     };
     let kits = discover_character_packs(&packs);
@@ -475,9 +477,30 @@ fn render_gathering(w: &impl Screen) {
         loader.poll();
         std::thread::sleep(Duration::from_millis(10));
     }
-    let slots = layout_members(&members, |member| loader.peek(member).map(|sprite| sprite.aspect()));
-    assert_eq!(slots.iter().map(|slot| slot.height).collect::<Vec<_>>(), [552, 552, 220, 310]);
-    assert!(slots.iter().all(|slot| slot.right() < 714));
+    let layout = |cast: &[GatheringMember]| {
+        layout_members_with_heights_in(
+            cast,
+            false,
+            State::Idle,
+            |member| Some(loader.peek(member).expect("decoded idle sprite").aspect()),
+            |member| cfg.heights.get(&member.slug).copied(),
+        )
+    };
+    let slots = layout(&members);
+    let mut reversed_members = members.clone();
+    reversed_members.reverse();
+    let reversed_slots = layout(&reversed_members);
+    let adult_height = slots[0].height;
+    let clock_left = GATHERING_DESK_CX - COMPACT_CLOCK_WIDTH / 2;
+    assert!((1..=MAX_UNIT_HEIGHT).contains(&adult_height));
+    for ((member, slot), reversed_slot) in members.iter().zip(&slots).zip(reversed_slots.iter().rev()) {
+        let proportional_height = (adult_height as f32 * cfg.heights[&member.slug] / 180.0).round() as i32;
+        assert!(slot.height.abs_diff(proportional_height) <= 1, "non-proportional slot: {slot:?}");
+        assert!(slot.height.abs_diff(reversed_slot.height) <= 1, "depth order resized {slot:?}");
+        assert!(slot.x >= GATHERING_STAGE.x && slot.y >= GATHERING_STAGE.y);
+        assert!(slot.right() <= GATHERING_STAGE.right() && slot.bottom() <= GATHERING_STAGE.bottom());
+        assert!(slot.right() < clock_left, "slot reaches the Flip Clock: {slot:?}");
+    }
     for (member, slot) in members.iter().zip(&slots) {
         let sprite = loader.peek(member).expect("decoded idle sprite");
         println!(
@@ -508,31 +531,42 @@ fn render_gathering(w: &impl Screen) {
     w.set_character_visible(true);
     w.set_family_stage(&sprites);
     let daylight = render_and_save(w, &out, "group-4.png");
-    assert_eq!(sprites.iter().map(|sprite| sprite.slot.bottom()).max(), Some(708));
+    assert_eq!(sprites.iter().map(|sprite| sprite.slot.bottom()).max(), Some(GATHERING_STAGE.bottom()));
 
     w.set_still(false);
     slint::platform::update_timers_and_animations();
     std::thread::sleep(Duration::from_millis(440));
     slint::platform::update_timers_and_animations();
-    let mut previous = w.window().take_snapshot().expect("gathering frame");
-    let mut moving = [false; 4];
-    for _ in 0..6 {
-        std::thread::sleep(Duration::from_millis(180));
-        slint::platform::update_timers_and_animations();
-        let frame = w.window().take_snapshot().expect("gathering frame");
-        for (sprite, moved) in sprites.iter().zip(&mut moving) {
-            let slot = sprite.slot;
-            let x = (slot.x + slot.width / 4) as usize;
-            let right = (slot.right() - slot.width / 4) as usize;
-            let y = slot.y as usize;
-            *moved |= (y..y + 60).any(|y| {
-                (x..right).any(|x| pixel_at(&frame, x, y) != pixel_at(&previous, x, y))
-            });
-        }
-        previous = frame;
+    let previous = w.window().take_snapshot().expect("settled gathering frame");
+    let same_stage = |left, right| {
+        (GATHERING_STAGE.y as usize..GATHERING_STAGE.bottom() as usize).all(|y| {
+            (GATHERING_STAGE.x as usize..GATHERING_STAGE.right() as usize)
+                .all(|x| pixel_at(left, x, y) == pixel_at(right, x, y))
+        })
+    };
+    assert!(same_stage(&daylight, &previous), "cast moved without a stage cue");
+    let mut director = StageDirector::new(18, 40).unwrap();
+    let now = Instant::now();
+    director.sync(now, StageMood::Idle, &members, None);
+    let (solo, _) = director.trigger_heartbeat_now(now).expect("idle solo");
+    let motion = |director: &StageDirector, at| {
+        members.iter().enumerate().map(|(index, member)| {
+            (member.slug.clone(), director.member_motion(at, member, index), None)
+        }).collect::<Vec<_>>()
+    };
+    let sample_time = now + Duration::from_millis(200);
+    let idle_motion = motion(&director, sample_time);
+    for (id, sample, _) in &idle_motion {
+        assert_eq!(*sample != MemberMotion::default(), id == &solo);
     }
+    w.update_family_motion(&idle_motion);
+    let animated = w.window().take_snapshot().expect("idle solo gathering frame");
+    assert!(!same_stage(&animated, &previous), "the idle solo did not render");
 
     w.set_still(true);
+    director.sync(sample_time, StageMood::Dnd, &members, None);
+    assert!(director.active_solo().is_none(), "DND should stop the active solo");
+    w.update_family_motion(&motion(&director, sample_time));
     w.set_dnd(true, "Focus · Do Not Disturb");
     let dnd = render_and_save(w, &out, "group-4-dnd.png");
     assert!(count_bright_pixels(&dnd, 714, 20, 1166, 56, 100) > 100);
@@ -585,7 +619,6 @@ fn render_gathering(w: &impl Screen) {
     w.set_family_stage(&[]);
     let single = w.window().take_snapshot().expect("single listening character");
     assert!(voice.as_slice() == single.as_slice(), "Voice must use the selected companion");
-    assert_eq!(moving, [true; 4], "every group member must move at idle");
 }
 
 fn write_family_pose_png(path: &Path, width: u32, height: u32) {
