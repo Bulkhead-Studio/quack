@@ -2380,7 +2380,7 @@ mod tests {
         }
     }
     #[test]
-    fn bust_is_square_centered_and_excludes_lower_body() {
+    fn bust_keeps_stage_aspect_and_excludes_lower_body() {
         let mut figure = DecodedRgba {
             width: 40,
             height: 100,
@@ -2397,8 +2397,7 @@ mod tests {
             }
         }
         let b = extract_bust_rgba(&figure);
-        assert_eq!(b.width, b.height);
-        assert!(b.width <= 128);
+        assert_eq!((b.width, b.height), (40, 44));
         assert!(b.pixels.chunks_exact(4).any(|p| p[0] == 255));
         assert!(b.pixels.chunks_exact(4).all(|p| p[1] == 0));
         assert_eq!(b.pixels[3], 0);
@@ -2491,7 +2490,6 @@ rect = [0, 0, 10, 10]
                 .unwrap()
                 .0
         );
-        let slot = layout_gathering(&[LayoutMember::nominal(MemberRole::Adult)])[0];
         for quiet in [StageMood::Dnd, StageMood::Sleep] {
             d.sync(now, StageMood::Idle, &members, None);
             let slot = layout_gathering(&[LayoutMember::nominal(members[0].role)])[0];
