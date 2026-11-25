@@ -19,6 +19,17 @@ const TRANSITION: Duration = Duration::from_millis(420);
 #[test]
 fn render_projected_17_screen_matrix() {
     let mut app = Appliance::new(true);
+    // Give the synthetic muted pose a distinct fill so the DND capture can
+    // distinguish it from an Idle fallback or the legacy detached prop.
+    let muted_path = app.controller.characters_dir().join("alex/poses/muted.png");
+    let muted_color = [201, 154, 89, 255];
+    let mut muted_pose = image::open(&muted_path).unwrap().to_rgba8();
+    for pixel in muted_pose.pixels_mut() {
+        if pixel.0 == [0x6b, 0x8e, 0x7b, 255] {
+            *pixel = image::Rgba(muted_color);
+        }
+    }
+    muted_pose.save(muted_path).unwrap();
     app.sound_fixture("duck");
     app.sound_fixture("dump-truck");
     let dir = std::env::var_os("QUACK_QA_MATRIX_DIR")
@@ -178,8 +189,22 @@ fn render_projected_17_screen_matrix() {
         ("night", json!(false)),
         ("dnd", json!(true)),
         ("dnd_prop", json!(false)),
+        ("stage_mood", json!("dnd")),
         ("stage_pose", json!("Muted")),
     ]);
+    let snap = app.snap();
+    let sprites = snap["stage_sprites"].as_array().unwrap();
+    assert_eq!(sprites.len(), 1, "expected the solo DND stage");
+    assert_eq!(sprites[0]["id"], "alex");
+    let bounds = sprites[0]["bounds"].as_array().unwrap();
+    let center_x = (bounds[0].as_f64().unwrap() + bounds[2].as_f64().unwrap() / 2.0) as u32;
+    let center_y = (bounds[1].as_f64().unwrap() + bounds[3].as_f64().unwrap() / 2.0) as u32;
+    let dnd_frame = image::open(dir.join("15-dnd-mode.png")).unwrap().to_rgba8();
+    assert_eq!(
+        dnd_frame.get_pixel(center_x, center_y).0,
+        muted_color,
+        "expected the integrated Muted asset inside the stage sprite"
+    );
 
     let path = dir.join("manifest.json");
     std::fs::write(

@@ -51,7 +51,10 @@ def audit(directory, manifest):
         snap = entry.get("snapshot", {})
         if not snap:
             failures.append(f"{label}: missing snapshot")
-        if any(FORBIDDEN.search(value) for value in strings(entry)):
+        # The QA-only take ID identifies the audio asset. Titles and subtitles
+        # are projected separately and remain in the forbidden-text scan.
+        presentation_entry = {**entry, "snapshot": {k: v for k, v in snap.items() if k != "sounds_take_id"}}
+        if any(FORBIDDEN.search(value) for value in strings(presentation_entry)):
             failures.append(f"{label}: visible take label or hardcoded TV code")
         if "{" in snap.get("voice_answer", ""):
             failures.append(f"{label}: raw JSON in voice answer")
@@ -75,12 +78,17 @@ def audit(directory, manifest):
         focus = {
             "04-settings": ("off", False, False, False),
             "14-night-mode": ("sleep", True, True, False),
-            "15-dnd-mode": ("do_not_disturb", False, True, True),
+            "15-dnd-mode": ("do_not_disturb", False, True, False),
         }.get(label)
         if focus is not None:
             observed = tuple(snap.get(key) for key in ("focus_mode", "night", "dnd", "dnd_prop"))
             if observed != focus:
                 failures.append(f"{label}: expected Focus state {focus}, got {observed}")
+        if label == "15-dnd-mode" and (
+            snap.get("stage_mood") != "dnd" or snap.get("stage_pose") != "Muted"
+            or not snap.get("stage_sprites")
+        ):
+            failures.append(f"{label}: expected a visible stage sprite in the integrated Muted pose")
 
         expected_file = f"{label}.png"
         try:
