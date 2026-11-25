@@ -291,6 +291,9 @@ pub struct QuackSettingsView {
     pub brightness: i32,
     pub focus_mode: quack_agent::state::FocusMode,
     pub focus_subtitle: String,
+    pub wake_word_label: String,
+    pub wake_word_subtitle: String,
+    pub wake_word_switchable: bool,
     pub ha_status: String,
     pub youtube_status: String,
     pub calendar_status: String,
@@ -690,6 +693,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_volume_changed(&self, f: impl Fn(i32) + 'static);
     fn on_quack_brightness_changed(&self, f: impl Fn(i32) + 'static);
     fn on_quack_settings_undo(&self, f: impl Fn() + 'static);
+    fn on_quack_wake_word_cycled(&self, f: impl Fn() + 'static);
 }
 
 /// A fact on the "Ricordi" page.
@@ -2362,6 +2366,9 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_brightness(self, v.brightness.clamp(0, 100));
                 $m::CompanionWindow::set_quack_focus_mode(self, v.focus_mode.as_str().into());
                 $m::CompanionWindow::set_quack_focus_subtitle(self, v.focus_subtitle.as_str().into());
+                $m::CompanionWindow::set_quack_wake_word_label(self, v.wake_word_label.as_str().into());
+                $m::CompanionWindow::set_quack_wake_word_subtitle(self, v.wake_word_subtitle.as_str().into());
+                $m::CompanionWindow::set_quack_wake_word_switchable(self, v.wake_word_switchable);
                 $m::CompanionWindow::set_quack_ha_status(self, v.ha_status.as_str().into());
                 $m::CompanionWindow::set_quack_youtube_status(self, v.youtube_status.as_str().into());
                 $m::CompanionWindow::set_quack_calendar_status(self, v.calendar_status.as_str().into());
@@ -2383,6 +2390,9 @@ macro_rules! impl_screen {
             }
             fn on_quack_settings_undo(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_settings_undo(self, f)
+            }
+            fn on_quack_wake_word_cycled(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_wake_word_cycled(self, f)
             }
         }
     };

@@ -1512,6 +1512,9 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         brightness: 80,
         focus_mode: quack_agent::FocusMode::Sleep,
         focus_subtitle: "Synced with Home".into(),
+        wake_word_label: "Okay Nabu".into(),
+        wake_word_subtitle: "4 installed · tap to switch".into(),
+        wake_word_switchable: true,
         ha_status: "Connected".into(),
         youtube_status: "TV code".into(),
         calendar_status: "Linked".into(),
@@ -1527,7 +1530,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     assert_eq!(count_bright_pixels(&s26, 300, 772, 980, 798, 40), 0);
 
     let focus_at = |x| {
-        let p = pixel_at(&s26, x, 468);
+        let p = pixel_at(&s26, x, 408);
         (p.r, p.g, p.b)
     };
     assert_ne!(focus_at(500), focus_at(140), "Sleep must be highlighted");

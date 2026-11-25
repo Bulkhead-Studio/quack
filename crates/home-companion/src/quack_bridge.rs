@@ -237,6 +237,11 @@ impl QuackApplianceController {
                 touch_dirty.store(true, Ordering::Release);
             }
         });
+        let initial_roster = PresenceRoster::from_entities(
+            std::iter::empty(),
+            &discover_character_packs(&characters_dir),
+            &cfg.quack.presence,
+        );
         #[cfg(feature = "qa")]
         let (qa_tx, qa_rx) = tokio::sync::mpsc::channel(4);
         let controller = Arc::new(Self {
@@ -261,11 +266,7 @@ impl QuackApplianceController {
             youtube_pairing: Mutex::new(None),
             mcp_server: Mutex::new(None),
             active_lyrics: Mutex::new(None),
-            roster: Arc::new(Mutex::new(Some(PresenceRoster::from_entities(
-                std::iter::empty(),
-                &discover_character_packs(&characters_dir),
-                &cfg.quack.presence,
-            )))),
+            roster: Arc::new(Mutex::new(Some(initial_roster))),
             presence_config: cfg.quack.presence.clone(),
             focus_config: cfg.quack.focus.clone(),
             state_dir: cfg.state_dir(),
@@ -1286,6 +1287,19 @@ impl QuackApplianceController {
             "Off"
         };
 
+        let wake_models = self.available_wake_models();
+        let active_wake = self.active_wake_model();
+        let wake_word_label = active_wake
+            .as_ref()
+            .map(|m| m.phrase.clone())
+            .unwrap_or_else(|| "Okay Quack".into());
+        let wake_word_switchable = wake_models.len() >= 2;
+        let wake_word_subtitle = if wake_word_switchable {
+            format!("{} installed · tap to switch", wake_models.len())
+        } else {
+            "Drop .tflite in wakewords/".into()
+        };
+
         screen.set_quack_settings(&QuackSettingsView {
             clock_face: ui_clock_face.to_string(),
             apps_layout: ui_launcher.to_string(),
@@ -1298,6 +1312,9 @@ impl QuackApplianceController {
             } else {
                 String::new()
             },
+            wake_word_label,
+            wake_word_subtitle,
+            wake_word_switchable,
             ha_status: ha_status.to_string(),
             youtube_status: yt_status.clone(),
             calendar_status: cal_status.to_string(),
@@ -1773,6 +1790,12 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_quack_settings_undo(move || {
                 c.invoke_touch("settings.undo", json!({}));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_wake_word_cycled(move || {
+                c.cycle_wake_word();
             });
         }
         {

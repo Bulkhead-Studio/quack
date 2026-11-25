@@ -114,7 +114,7 @@ impl MemberRole {
         match self {
             MemberRole::Adult | MemberRole::Guest => MAX_UNIT_HEIGHT,
             MemberRole::Child => 220,
-            MemberRole::Pet => 290,
+            MemberRole::Pet => 310,
         }
     }
 

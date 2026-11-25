@@ -700,6 +700,10 @@ export component CompanionWindow inherits Window {
     in-out property <int> quack-brightness: 80;
     in property <string> quack-focus-mode: "off";
     in property <string> quack-focus-subtitle: "";
+    in property <string> quack-wake-word-label: "Okay Quack";
+    in property <string> quack-wake-word-subtitle: "";
+    in property <bool> quack-wake-word-switchable: false;
+    callback quack-wake-word-cycled();
     in property <string> quack-ha-status: "Connected";
     in property <string> quack-youtube-status: "TV code";
     in property <string> quack-calendar-status: "Linked";
@@ -828,7 +832,7 @@ export component CompanionWindow inherits Window {
     property <bool> answer-early: root.state == "thinking" && root.answer != "";
     in property <string> phrase-error: "I didn't understand";
     // Shown in the home when there is nothing alive.
-    in property <string> phrase-idle: "Say \"Okay Alfred\"";
+    in property <string> phrase-idle: "Say \"Okay Quack\"";
     in property <string> phrase-starting: "Starting…";
     in property <Words> t: {
         ha-short: "HA", talk: "Talk", stop: "Stop", ok: "OK", more: "More",
@@ -837,36 +841,36 @@ export component CompanionWindow inherits Window {
         start: "Start", save: "Save", cancel: "Cancel", close: "Close", retry: "Retry",
         later: "Later", start-over: "Start over", clear: "Clear",
         clear-question: "Clear the conversations?",
-        clear-text: "What you said to Alfred and his answers go away from this device.",
-        chat-empty: "Nothing yet: say \"Okay Alfred\" and ask something.",
+        clear-text: "What you said to Quack and its answers go away from this device.",
+        chat-empty: "Nothing yet: say \"Okay Quack\" and ask something.",
         timers-section: "TIMERS", alarms-section: "ALARMS",
         timers-empty: "No timers: say \"set a timer for 5 minutes\".", alarms-empty: "No alarms.",
         minutes: "min", undo: "Undo", plus-minute: "+1 minute", timer-finished: "Timer finished",
         touch-to-stop: "Touch anywhere to stop", section-device: "DEVICE", brains: "Brains",
         save-conversations: "Keep conversations", volume: "Volume", screen: "Screen",
-        info: "About", suspend: "Suspend", suspend-row: "Suspend Alfred",
-        suspend-hint: "wakes with Vol+ / Vol–", suspend-question: "Suspend Alfred?",
-        suspend-text: "He won't listen or play until you press Vol+ or Vol–. A running timer wakes him by itself.",
+        info: "About", suspend: "Suspend", suspend-row: "Suspend Quack",
+        suspend-hint: "wakes with Vol+ / Vol–", suspend-question: "Suspend Quack?",
+        suspend-text: "It won't listen or play until you press Vol+ or Vol–. A running timer wakes it by itself.",
         night-mode: "Night mode", night-from: "From", night-to: "To",
         night-hint: "At night only the clock shows, dim. A touch shows the home.",
         setup-title: "Let's link Home Assistant", setup-subtitle: "It takes a minute, from your phone.",
         setup-step1: "Scan the code with your phone: Home Assistant opens",
-        setup-step2: "Log in if asked, then allow Alfred",
-        setup-step3: "Done: Alfred links by itself, no token to copy",
+        setup-step2: "Log in if asked, then allow Quack",
+        setup-step3: "Done: Quack links by itself, no token to copy",
         ha-unavailable: "Home Assistant's view\nis not available",
         ha-unavailable-text: "Home Assistant is not answering. I retry by myself; timers and alarms keep working.",
-        error-hint: "Say it again? Just say \"Okay Alfred\"",
+        error-hint: "Say it again? Just say \"Okay Quack\"",
         alarm: "Alarm",
         memories: "Memories",
         memories-about: "WHAT I KNOW",
         memories-confirm: "TO CONFIRM",
         memories-right: "Right", memories-wrong: "Wrong",
-        memories-empty: "Nothing yet: say \"Okay Alfred, remember that…\".",
+        memories-empty: "Nothing yet: say \"Okay Quack, remember that…\".",
         reminders-section: "REMINDERS", reminders: "Reminders",
-        reminders-empty: "No reminders coming: say \"Okay Alfred, remind me…\".",
+        reminders-empty: "No reminders coming: say \"Okay Quack, remind me…\".",
         delete-question: "Delete?", forget-all: "Forget all",
         forget-question: "Forget everything?",
-        forget-text: "What Alfred knows about you, his notes and the past conversations go away for good.",
+        forget-text: "What Quack knows about you, its notes and the past conversations go away for good.",
         shopping: "Shopping", shopping-empty: "The list is empty.",
     };
     // The character's languages, each named in itself (Settings → Language).
@@ -1421,11 +1425,11 @@ export component CompanionWindow inherits Window {
     property <length> dialog-cx: CasaBridge.visible || root.mirror-t > 0.001 ? root.width / 2 : root.desk-cx;
     out property <length> character-top: 38px;
     out property <length> character-height: 724px;
-    // Declarative role scale for single-character stage (e.g. child/pet proportional to adults,
-    // bottom-anchored to the exact same floor line).
+    // Declarative role scale for single-character stage: optically balanced vertically when solo
+    // (adults stay at full 724px top=38px; shorter characters frame cleanly without a huge top void).
     in property <float> character-scale: 1.0;
     property <length> stage-pose-height: root.character-height * clamp(root.character-scale, 0.35, 1.0);
-    property <length> stage-pose-top: root.character-top + root.character-height - self.stage-pose-height;
+    property <length> stage-pose-top: root.character-top + (root.character-height - self.stage-pose-height) * 0.62;
     // Legacy action band slots for unchanged secondary Alfred pages.
     property <length> slot-left: Grid.col-cx - Grid.slot-dx - Grid.slot-width / 2;
     property <length> slot-mid: Grid.col-cx - Grid.slot-width / 2;
@@ -2245,6 +2249,9 @@ export component CompanionWindow inherits Window {
             family-group-toggled(id, included) => {
                 root.family-group-toggled(id, included);
             }
+            presence-auto-sync-changed(enabled) => {
+                root.presence-auto-sync-changed(enabled);
+            }
             character-enabled-toggled(id, enabled) => {
                 root.character-enabled-toggled(id, enabled);
             }
@@ -2445,6 +2452,10 @@ export component CompanionWindow inherits Window {
             focus-mode: root.quack-focus-mode;
             focus-subtitle: root.quack-focus-subtitle;
             focus-changed(mode) => { root.focus-changed(mode); }
+            wake-word-label: root.quack-wake-word-label;
+            wake-word-subtitle: root.quack-wake-word-subtitle;
+            wake-word-switchable: root.quack-wake-word-switchable;
+            wake-word-cycled => { root.quack-wake-word-cycled(); }
             ha-status: root.quack-ha-status;
             youtube-status: root.quack-youtube-status;
             calendar-status: root.quack-calendar-status;

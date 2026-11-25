@@ -63,10 +63,10 @@ fn parse_manifest(path: &Path) -> Option<WakeWordModelInfo> {
         .file_stem()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())?;
-    let phrase_raw = v.get("wake_word").and_then(|w| w.as_str()).unwrap_or(&id);
+    let phrase = format_wake_phrase(v.get("wake_word").and_then(|w| w.as_str()).unwrap_or(&id));
     Some(WakeWordModelInfo {
         id,
-        phrase: format_wake_phrase(phrase_raw),
+        phrase,
         manifest_path: path.to_path_buf(),
     })
 }

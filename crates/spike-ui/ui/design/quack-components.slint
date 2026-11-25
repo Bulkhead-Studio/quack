@@ -2407,8 +2407,8 @@ component CharacterLibraryCard inherits Rectangle {
     // Presence mode 3-state: 0 = Off, 1 = When Home, 2 = Always On.
     property <int> presence-state: !root.item.enabled ? 0
         : root.item.family-group-included ? 2 : 1;
-    // Manual mode On/Off: enabled and included (or currently active single character).
-    property <bool> manual-on: root.item.enabled && (root.item.family-group-included || root.item.active);
+    // Manual mode On/Off: exact single source of truth from Rust custom_family_group.
+    property <bool> manual-on: root.item.family-group-included;
     property <bool> card-lit: root.presence-auto-sync ? root.item.enabled : root.manual-on;
 
     width: 204px;
@@ -2609,13 +2609,8 @@ component CharacterLibraryCard inherits Rectangle {
                         root.enabled-toggled(root.item.id, false);
                     }
                 } else {
-                    if (root.manual-on) {
-                        root.family-group-toggled(root.item.id, false);
-                        root.enabled-toggled(root.item.id, false);
-                    } else {
-                        root.enabled-toggled(root.item.id, true);
-                        root.family-group-toggled(root.item.id, true);
-                    }
+                    // Single atomic toggle: Rust handles seeding/adding/removing and stage visibility.
+                    root.family-group-toggled(root.item.id, !root.manual-on);
                 }
             }
         }
@@ -2748,6 +2743,7 @@ export component QuackCharacterLibrary inherits Rectangle {
     callback character-selected(string);
     callback character-enabled-toggled(string, bool);
     callback family-group-toggled(string, bool);
+    callback presence-auto-sync-changed(bool);
     callback back();
     callback talk-clicked();
     callback apps-clicked();
@@ -2769,9 +2765,9 @@ export component QuackCharacterLibrary inherits Rectangle {
 
     // Quiet centered page header — zero top-bar status chrome.
     Text {
-        x: 120px;
+        x: 240px;
         y: 26px;
-        width: parent.width - 240px;
+        width: parent.width - 480px;
         height: 48px;
         text: "Characters";
         font-size: 32px;
@@ -2779,6 +2775,37 @@ export component QuackCharacterLibrary inherits Rectangle {
         color: Theme.text;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+
+    // Top-right 1-tap mode toggle between Auto Home Presence and Manual Multi-Select.
+    Rectangle {
+        x: parent.width - 22px - self.width;
+        y: 24px;
+        width: mode-txt.preferred-width + 36px;
+        height: 48px;
+        border-radius: 24px;
+        background: mode-touch.pressed ? Theme.surface-2
+            : root.presence-auto-sync ? Theme.surface : Theme.accent-deep;
+        border-width: 1px;
+        border-color: root.presence-auto-sync ? Theme.line : Theme.accent;
+
+        mode-txt := Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.presence-auto-sync ? "Auto · Home" : "Multi-Select";
+            font-size: 16px;
+            font-weight: 500;
+            color: root.presence-auto-sync ? Theme.text-2 : Theme.accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        mode-touch := TouchArea {
+            clicked => {
+                Feedback.tap();
+                root.presence-auto-sync-changed(!root.presence-auto-sync);
+            }
+        }
     }
 
     // Optional subtle ready pill when a background character.create Pack finishes.
@@ -4812,6 +4839,10 @@ export component QuackSettingsPage inherits Rectangle {
     in property <string> focus-mode: "off";
     in property <string> focus-subtitle: "";
     callback focus-changed(string);
+    in property <string> wake-word-label: "Okay Quack";
+    in property <string> wake-word-subtitle: "";
+    in property <bool> wake-word-switchable: false;
+    callback wake-word-cycled();
     in property <string> ha-status: "Connected";
     in property <string> youtube-status: "TV code";
     in property <string> calendar-status: "Linked";
@@ -4865,21 +4896,21 @@ export component QuackSettingsPage inherits Rectangle {
         vertical-alignment: center;
     }
 
-    // ---- Left column: Clock Face, Apps View, Focus (x=82, w=544, y=120..496) ----
+    // ---- Left column: Clock Face, Apps View, Focus (x=82, w=544, y=104..444) ----
     // Strict 2-tier Settings typography: 20px primary labels/options/buttons, 14px eyebrows/subtitles.
     // Volume & Brightness live exclusively in the top-down Control Tray.
     Rectangle {
         x: 82px;
-        y: 120px;
+        y: 104px;
         width: 544px;
-        height: 376px;
+        height: 340px;
 
         // 1. Clock Face (4 equal segments + Gallery button opening the full visual Clock Face Editor)
         Rectangle {
             x: 0;
             y: 0;
             width: parent.width;
-            height: 112px;
+            height: 104px;
             border-radius: 24px;
             background: Theme.surface;
             border-width: 1px;
@@ -4887,7 +4918,7 @@ export component QuackSettingsPage inherits Rectangle {
 
             Text {
                 x: 24px;
-                y: 16px;
+                y: 14px;
                 text: "CLOCK FACE";
                 font-size: 14px;
                 font-weight: 500;
@@ -4897,10 +4928,10 @@ export component QuackSettingsPage inherits Rectangle {
 
             Rectangle {
                 x: parent.width - 18px - self.width;
-                y: 10px;
+                y: 9px;
                 width: gallery-txt.preferred-width + 24px;
-                height: 30px;
-                border-radius: 15px;
+                height: 28px;
+                border-radius: 14px;
                 transform-scale: gallery-touch.pressed ? 0.96 : 1.0;
                 background: gallery-touch.pressed ? #3b2d1a : Theme.accent-deep;
                 border-width: 1px;
@@ -4932,7 +4963,7 @@ export component QuackSettingsPage inherits Rectangle {
 
             SettingsSegmentBar {
                 x: 18px;
-                y: 50px;
+                y: 44px;
                 width: parent.width - 36px;
                 opt0: "Flip";
                 opt1: "Minimal";
@@ -4954,9 +4985,9 @@ export component QuackSettingsPage inherits Rectangle {
         // 2. Apps View (3 equal segments)
         Rectangle {
             x: 0;
-            y: 132px;
+            y: 118px;
             width: parent.width;
-            height: 112px;
+            height: 104px;
             border-radius: 24px;
             background: Theme.surface;
             border-width: 1px;
@@ -4964,7 +4995,7 @@ export component QuackSettingsPage inherits Rectangle {
 
             Text {
                 x: 24px;
-                y: 16px;
+                y: 14px;
                 text: "APPS VIEW";
                 font-size: 14px;
                 font-weight: 500;
@@ -4973,7 +5004,7 @@ export component QuackSettingsPage inherits Rectangle {
             }
             SettingsSegmentBar {
                 x: 18px;
-                y: 50px;
+                y: 44px;
                 width: parent.width - 36px;
                 opt0: "Carousel";
                 opt1: "Watch";
@@ -4987,12 +5018,12 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 3. Focus (3 equal segments: Off | DND | Sleep, screen y=384..496, bar y=434..480)
+        // 3. Focus (3 equal segments: Off | DND | Sleep, screen y=340..444, bar y=384..430)
         Rectangle {
             x: 0;
-            y: 264px;
+            y: 236px;
             width: parent.width;
-            height: 112px;
+            height: 104px;
             border-radius: 24px;
             background: Theme.surface;
             border-width: 1px;
@@ -5000,7 +5031,7 @@ export component QuackSettingsPage inherits Rectangle {
 
             Text {
                 x: 24px;
-                y: 16px;
+                y: 14px;
                 text: "FOCUS";
                 font-size: 14px;
                 font-weight: 500;
@@ -5009,14 +5040,14 @@ export component QuackSettingsPage inherits Rectangle {
             }
             Text {
                 x: parent.width - 24px - self.preferred-width;
-                y: 16px;
+                y: 14px;
                 text: root.focus-subtitle;
                 font-size: 14px;
                 color: Theme.text-3;
             }
             SettingsSegmentBar {
                 x: 18px;
-                y: 50px;
+                y: 44px;
                 width: parent.width - 36px;
                 opt0: "Off";
                 opt1: "DND";
@@ -5030,19 +5061,19 @@ export component QuackSettingsPage inherits Rectangle {
         }
     }
 
-    // ---- Right column: Characters, Presence Auto-Sync, Allow Camera (x=654, w=544, y=120..496) ----
+    // ---- Right column: Characters, Presence Auto-Sync, Wake Word, Allow Camera (x=654, w=544, y=104..562) ----
     Rectangle {
         x: 654px;
-        y: 120px;
+        y: 104px;
         width: 544px;
-        height: 376px;
+        height: 458px;
 
         // 1. Characters
         Rectangle {
             x: 0;
             y: 0;
             width: parent.width;
-            height: 112px;
+            height: 104px;
             border-radius: 24px;
             background: Theme.surface;
             border-width: 1px;
@@ -5050,7 +5081,7 @@ export component QuackSettingsPage inherits Rectangle {
 
             Text {
                 x: 24px;
-                y: 16px;
+                y: 14px;
                 text: "CHARACTERS";
                 font-size: 14px;
                 font-weight: 500;
@@ -5059,7 +5090,7 @@ export component QuackSettingsPage inherits Rectangle {
             }
             Text {
                 x: 24px;
-                y: 54px;
+                y: 50px;
                 width: parent.width - 270px;
                 text: root.active-character;
                 font-size: 20px;
@@ -5070,10 +5101,10 @@ export component QuackSettingsPage inherits Rectangle {
 
             Rectangle {
                 x: parent.width - 20px - self.width;
-                y: 33px;
+                y: 30px;
                 width: max(124px, lib-txt.preferred-width + 36px);
-                height: 46px;
-                border-radius: 23px;
+                height: 44px;
+                border-radius: 22px;
                 background: lib-touch.pressed ? #3b2d1a : Theme.accent-deep;
                 border-width: 1.5px;
                 border-color: Theme.accent;
@@ -5100,9 +5131,9 @@ export component QuackSettingsPage inherits Rectangle {
         // 2. Presence Auto-Sync (calm card + short subtitle + iOS sliding pill toggle)
         Rectangle {
             x: 0;
-            y: 132px;
+            y: 118px;
             width: parent.width;
-            height: 112px;
+            height: 104px;
             border-radius: 24px;
             background: presence-touch.pressed ? Theme.surface-2 : Theme.surface;
             border-width: 1px;
@@ -5117,7 +5148,7 @@ export component QuackSettingsPage inherits Rectangle {
 
             Text {
                 x: 24px;
-                y: 30px;
+                y: 26px;
                 width: parent.width - 116px;
                 text: "Presence Auto-Sync";
                 color: Theme.text;
@@ -5127,7 +5158,7 @@ export component QuackSettingsPage inherits Rectangle {
             }
             Text {
                 x: 24px;
-                y: 62px;
+                y: 58px;
                 width: parent.width - 116px;
                 text: "Match characters to who's home";
                 color: Theme.text-3;
@@ -5145,12 +5176,80 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 3. Allow Camera (calm card + short status subtitle + iOS sliding pill toggle)
+        // 3. Wake Word (fills Row 3 right cleanly; live zero-restart hot-swap)
+        Rectangle {
+            x: 0;
+            y: 236px;
+            width: parent.width;
+            height: 104px;
+            border-radius: 24px;
+            background: (root.wake-word-switchable && wake-touch.pressed) ? Theme.surface-2 : Theme.surface;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            wake-touch := TouchArea {
+                enabled: root.wake-word-switchable;
+                clicked => {
+                    Feedback.tap();
+                    root.wake-word-cycled();
+                }
+            }
+
+            Text {
+                x: 24px;
+                y: 14px;
+                text: "WAKE WORD";
+                font-size: 14px;
+                font-weight: 500;
+                letter-spacing: 1.4px;
+                color: Theme.text-3;
+            }
+            Text {
+                x: parent.width - 24px - self.preferred-width;
+                y: 14px;
+                text: root.wake-word-subtitle;
+                font-size: 14px;
+                color: Theme.text-3;
+            }
+            Text {
+                x: 24px;
+                y: 50px;
+                width: parent.width - 160px;
+                text: root.wake-word-label;
+                font-size: 20px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+            }
+            if root.wake-word-switchable: Rectangle {
+                x: parent.width - 20px - self.width;
+                y: 42px;
+                width: 108px;
+                height: 44px;
+                border-radius: 22px;
+                background: wake-touch.pressed ? #3b2d1a : Theme.accent-deep;
+                border-width: 1.5px;
+                border-color: Theme.accent;
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "Switch";
+                    font-size: 20px;
+                    font-weight: 500;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // 4. Allow Camera (calm card + short status subtitle + iOS sliding pill toggle)
         if root.camera-available: Rectangle {
             x: 0;
-            y: 264px;
+            y: 354px;
             width: parent.width;
-            height: 112px;
+            height: 104px;
             border-radius: 24px;
             background: camera-touch.pressed ? Theme.surface-2 : Theme.surface;
             border-width: 1px;
@@ -5165,7 +5264,7 @@ export component QuackSettingsPage inherits Rectangle {
 
             Text {
                 x: 24px;
-                y: 30px;
+                y: 26px;
                 width: parent.width - 116px;
                 text: "Allow Camera";
                 color: Theme.text;
@@ -5175,7 +5274,7 @@ export component QuackSettingsPage inherits Rectangle {
             }
             Text {
                 x: 24px;
-                y: 62px;
+                y: 58px;
                 width: parent.width - 116px;
                 text: root.camera-allow
                     ? (root.camera-status != "" ? root.camera-status : "Ready")
