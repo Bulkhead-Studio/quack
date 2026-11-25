@@ -1992,8 +1992,7 @@ def run_workflows(
                 client.call("display.orientation_set", mode="landscape")
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
-        failures.append(f"[workflow-aborted] {message}")
-        workflow_results.append({"workflow": "workflow-aborted", "ok": False, "detail": message})
+        check("workflow-aborted", False, message)
     finally:
         if lease_acquired:
             cleanup_calls = []
@@ -2146,6 +2145,7 @@ def run_self_test() -> int:
         client = FailingSetupClient()
         report = run_workflows(client, Path(tmp), dispatch="slint", audible=False)
         assert client.released, "runner must release the silent lease when setup fails"
+        assert any(w["workflow"] == "workflow-aborted" and w["status"] == "failed" for w in report["workflows"])
         assert not report["ok"] and (Path(tmp) / "report.json").is_file()
 
     clean_pre = {"pid": 1234, "rss_kb": 100 * 1024, "threads": 12, "fds": 40, "zombies": 0}
