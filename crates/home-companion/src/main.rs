@@ -549,6 +549,7 @@ fn go<S: Screen>(
             Ok(controller) => {
                 if matches!(prepared.kind, Kind::Gpu | Kind::Software) {
                     controller.start_dial(cfg);
+                    controller.start_spotify_connect(cfg, player.clone());
                 }
                 if !cfg.quack.mcp_bind.is_empty() {
                     match controller.start_mcp_http(&cfg.quack.mcp_bind) {

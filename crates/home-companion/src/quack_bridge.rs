@@ -56,8 +56,8 @@ use crate::ui::character_switch::{
 };
 use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{
-    CardView, CharacterTileView, HomeSceneView, HomeTileView, JobCardView, QuackSettingsView,
-    Screen, SoundPackTileView, TimerLineView,
+    CardView, CharacterTileView, HomeSceneView, HomeTileView, JobCardView, MusicView,
+    QuackSettingsView, Screen, SoundPackTileView, TimerLineView,
 };
 use crate::volume::VolumeRequest;
 
@@ -109,6 +109,7 @@ pub struct QuackApplianceController {
     camera: Option<CameraPrivacyMonitor>,
     voice_sound_boundary: Arc<AtomicU64>,
     dial: Arc<Mutex<Option<crate::dial::DialServer>>>,
+    spotify: Mutex<Option<crate::music::SpotifyConnectSupervisor>>,
     camera_touch: Mutex<HashMap<String, bool>>,
     roster: Arc<Mutex<Option<PresenceRoster>>>,
     presence_config: PresenceConfig,
@@ -262,6 +263,7 @@ impl QuackApplianceController {
             live_turns: Arc::new(Mutex::new(0)),
             voice_sound_boundary: Arc::new(AtomicU64::new(0)),
             dial: Arc::new(Mutex::new(None)),
+            spotify: Mutex::new(None),
             camera_touch: Mutex::new(HashMap::new()),
             camera: if production && cfg.quack.enabled {
                 CameraPrivacyMonitor::start()
@@ -394,6 +396,45 @@ impl QuackApplianceController {
                 dirty.store(true, Ordering::Release);
             }
         });
+    }
+
+    /// Start native Spotify Connect (`librespot`) when configured and installed on the host.
+    /// Audio streams into Quack's single `audio::Player` mixer; `--onevent` metadata feeds
+    /// `MusicService` and wakes the UI immediately.
+    pub fn start_spotify_connect(&self, cfg: &Config, player: Player) {
+        let Some(source) = cfg
+            .quack
+            .music
+            .effective_sources()
+            .into_iter()
+            .find(|s| s.enabled && s.kind == quack_agent::music::MusicProviderKind::Spotify)
+        else {
+            return;
+        };
+        match crate::music::SpotifyConnectSupervisor::start_if_available(
+            &source,
+            &self.airplay_device_name,
+            &cfg.state_dir(),
+            player,
+            Arc::clone(&self.runtime.ctx.music),
+            Some(Arc::clone(&self.ui_dirty)),
+        ) {
+            Ok(Some(supervisor)) => {
+                log::info!(
+                    event = "quack_spotify_connect_active",
+                    device = supervisor.device_name(),
+                    port = supervisor.zeroconf_port() as u64;
+                    "Spotify Connect active as '{}' on port {}",
+                    supervisor.device_name(),
+                    supervisor.zeroconf_port()
+                );
+                *self.spotify.lock().unwrap() = Some(supervisor);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!("Spotify Connect unavailable: {err}");
+            }
+        }
     }
 
     fn start_home_refresh(&self, config: Option<Config>) {
@@ -1892,6 +1933,13 @@ pub struct QuackUiDriver {
     camera_wall: Option<crate::cameras::CameraWallFeed>,
     youtube_qr: Option<(String, Image)>,
     last_youtube_viewer_url: Option<String>,
+    quack_music_active: bool,
+    last_music_key: Option<(String, String, String, String, bool)>,
+    last_music_cover_url: Option<String>,
+    music_cover: Option<Image>,
+    music_cover_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
+    music_cover_dirty: bool,
+    last_lyrics_track: Option<(String, String)>,
     gathering_loader: Option<GatheringSpriteLoader>,
     family_sprites: Vec<crate::ui::FamilySpriteView>,
     gathering_exit: Option<Instant>,
@@ -1943,6 +1991,13 @@ impl QuackUiDriver {
             camera_wall: None,
             youtube_qr: None,
             last_youtube_viewer_url: None,
+            quack_music_active: false,
+            last_music_key: None,
+            last_music_cover_url: None,
+            music_cover: None,
+            music_cover_rx: None,
+            music_cover_dirty: false,
+            last_lyrics_track: None,
             gathering_loader: GatheringSpriteLoader::new(presence::SPRITE_CACHE_BUDGET_BYTES)
                 .map_err(|err| log::warn!("gathering sprites: {err}"))
                 .ok(),
@@ -2106,6 +2161,14 @@ impl QuackUiDriver {
             self.sound_clip_rx = None;
             self.pending_sound = clip;
         }
+        if let Some(rx) = &mut self.music_cover_rx
+            && let Ok(cover) = rx.try_recv()
+        {
+            self.music_cover_rx = None;
+            self.music_cover = cover.map(DecodedRgba::into_image);
+            self.music_cover_dirty = true;
+            ready = true;
+        }
         ready |= self
             .gathering_loader
             .as_mut()
@@ -2267,6 +2330,7 @@ impl QuackUiDriver {
 
     fn project(&mut self, screen: &impl Screen) {
         self.prepare_sound();
+        self.project_music(screen);
         self.controller.sync_runtime_to_screen_with_thumbs(
             screen,
             self.switcher.as_mut(),
@@ -2306,6 +2370,115 @@ impl QuackUiDriver {
         if self.last_brightness != Some(settings.brightness) {
             let _ = self.core_tx.send(CoreEvent::QuackBrightness(settings.brightness));
             self.last_brightness = Some(settings.brightness);
+        }
+    }
+
+    fn project_music(&mut self, screen: &impl Screen) {
+        use quack_agent::music::MusicProviderKind;
+        let np = self.controller.runtime.ctx.music.now_playing();
+        let active = (np.playing || np.paused)
+            && !np.title.is_empty()
+            && matches!(
+                np.provider_kind,
+                Some(MusicProviderKind::Spotify | MusicProviderKind::HttpPlugin)
+            );
+        if !active {
+            if self.quack_music_active {
+                self.quack_music_active = false;
+                self.last_music_key = None;
+                self.last_music_cover_url = None;
+                self.music_cover = None;
+                self.music_cover_rx = None;
+                self.music_cover_dirty = false;
+                self.last_lyrics_track = None;
+                *self.controller.active_lyrics.lock().unwrap() = None;
+                screen.set_music(None);
+                screen.set_music_cover(None, false);
+            }
+            return;
+        }
+
+        self.quack_music_active = true;
+        if let Some(ref mut lyr) = *self.controller.active_lyrics.lock().unwrap() {
+            lyr.position_ms = np.position_ms;
+        }
+
+        let source = match np
+            .active_account_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+        {
+            Some(account) => format!("{} · {account}", np.source_label),
+            None => np.source_label.clone(),
+        };
+        let album = np.album.clone().unwrap_or_default();
+        let key = (
+            np.title.clone(),
+            np.artist.clone(),
+            album.clone(),
+            source.clone(),
+            np.paused,
+        );
+
+        let track_key = (np.title.clone(), np.artist.clone());
+        if self.last_lyrics_track.as_ref() != Some(&track_key) {
+            self.last_lyrics_track = Some(track_key);
+            *self.controller.active_lyrics.lock().unwrap() = None;
+            let artist = np.artist.clone();
+            let title = np.title.clone();
+            let initial_pos = np.position_ms;
+            let controller = Arc::clone(&self.controller);
+            self.controller.tokio_rt.spawn(async move {
+                if let Ok(Some(lyrics)) =
+                    quack_agent::lyrics::fetch_synced_lyrics(None, &artist, &title).await
+                {
+                    let cur = controller.runtime.ctx.music.now_playing();
+                    if cur.title == title && cur.artist == artist {
+                        *controller.active_lyrics.lock().unwrap() = Some(ActiveLyricsState {
+                            lyrics,
+                            position_ms: cur.position_ms.max(initial_pos),
+                        });
+                        controller.mark_ui_dirty();
+                    }
+                }
+            });
+        }
+
+        if self.last_music_cover_url != np.cover_url {
+            self.last_music_cover_url = np.cover_url.clone();
+            self.music_cover = None;
+            self.music_cover_rx = None;
+            self.music_cover_dirty = true;
+            if let Some(url) = np.cover_url.clone() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.music_cover_rx = Some(rx);
+                self.controller.tokio_rt.spawn(async move {
+                    let bytes = quack_agent::music::fetch_cover_art_bytes(&url).await;
+                    let decoded = match bytes {
+                        Some(raw) => tokio::task::spawn_blocking(move || {
+                            decode_image_bytes(&raw, Some((320, 320)))
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        None => None,
+                    };
+                    let _ = tx.send(decoded);
+                });
+            }
+        }
+
+        if self.last_music_key.as_ref() != Some(&key) || self.music_cover_dirty {
+            self.last_music_key = Some(key);
+            self.music_cover_dirty = false;
+            screen.set_music_layout(2);
+            screen.set_music(Some(&MusicView {
+                title: np.title,
+                artist: np.artist,
+                album,
+                source,
+            }));
+            screen.set_music_cover(self.music_cover.clone(), np.paused);
         }
     }
 
@@ -2683,6 +2856,7 @@ fn discover_local_sound_packs(packs_dir: &Path, runtime: &QuackRuntime) {
 impl Drop for QuackApplianceController {
     fn drop(&mut self) {
         self.stop_mcp_http();
+        self.spotify.lock().unwrap().take();
     }
 }
 
@@ -2898,6 +3072,20 @@ fn decode_pack_image(path: &Path, bounds: Option<(u32, u32)>) -> Option<DecodedR
     })
 }
 
+fn decode_image_bytes(bytes: &[u8], bounds: Option<(u32, u32)>) -> Option<DecodedRgba> {
+    let image = image::load_from_memory(bytes).ok()?;
+    let rgba = match bounds {
+        Some((width, height)) => image.thumbnail(width, height).to_rgba8(),
+        None => image.into_rgba8(),
+    };
+    let (width, height) = rgba.dimensions();
+    Some(DecodedRgba {
+        width,
+        height,
+        pixels: rgba.into_raw(),
+    })
+}
+
 #[cfg(all(test, feature = "fbdev"))]
 mod tests {
     use super::*;
@@ -3040,5 +3228,52 @@ mod tests {
             .active_sound_source
             .expect("WAV started after the gap");
         assert!(driver.player.is_active(source));
+    }
+
+    #[test]
+    fn spotify_now_playing_projects_and_clears_without_blocking_ui_thread() {
+        let temp = TestDirectory::new("spotify-ui");
+        let config = config(&temp.0);
+        let runtime = QuackRuntimeConfig::new(temp.0.clone());
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+        assert!(!prepared.screen.get_music_playing());
+
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            quack_agent::music::MusicProviderKind::Spotify,
+            "Spotify",
+            "Instant Crush",
+            "Daft Punk",
+            Some("Random Access Memories".into()),
+            None,
+            true,
+            10_000,
+            Some(337_000),
+            100,
+            quack_agent::music::ClockConfidence::Exact,
+            Some("family_user"),
+        );
+        controller.mark_ui_dirty();
+        let start = Instant::now();
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(start.elapsed() < Duration::from_millis(16));
+        assert!(prepared.screen.get_music_playing());
+        assert_eq!(prepared.screen.get_music_title().as_str(), "Instant Crush");
+        assert_eq!(prepared.screen.get_music_artist().as_str(), "Daft Punk");
+        assert_eq!(
+            prepared.screen.get_music_source().as_str(),
+            "Spotify · family_user"
+        );
+
+        controller.runtime.ctx.music.stop_local();
+        controller.mark_ui_dirty();
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(!prepared.screen.get_music_playing());
     }
 }

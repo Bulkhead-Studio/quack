@@ -73,6 +73,7 @@ pub fn apply_librespot_event(
         }
         "session_disconnected" => {
             *last_user.lock().unwrap() = None;
+            let _ = music.stop_local();
         }
         "track_changed" | "playing" | "paused" | "seeked" | "position_correction" => {
             let playing = matches!(
@@ -81,7 +82,14 @@ pub fn apply_librespot_event(
             );
             let cur = music.now_playing();
             let title = ev.name.as_deref().unwrap_or(&cur.title);
-            let artist = ev.artists.as_deref().unwrap_or(&cur.artist);
+            let joined_artists = ev.artists.as_deref().map(|raw| {
+                raw.lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            let artist = joined_artists.as_deref().unwrap_or(&cur.artist);
             let album = ev.album.clone().or(cur.album);
             let cover = ev
                 .covers
@@ -150,6 +158,56 @@ pub fn build_librespot_args(
     args
 }
 
+const LIBRESPOT_ONEVENT_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, socket, sys
+
+sock_path = os.environ.get("QUACK_SPOTIFY_SOCK", "")
+event = os.environ.get("PLAYER_EVENT", "")
+if not sock_path or not event:
+    sys.exit(0)
+
+def opt_int(key):
+    val = os.environ.get(key, "")
+    return int(val) if val.isdigit() else None
+
+artists_raw = os.environ.get("ARTISTS", "")
+artists = ", ".join(line.strip() for line in artists_raw.splitlines() if line.strip()) or None
+payload = {
+    "event": event,
+    "user_name": os.environ.get("USER_NAME") or None,
+    "name": os.environ.get("NAME") or None,
+    "artists": artists,
+    "album": os.environ.get("ALBUM") or None,
+    "covers": os.environ.get("COVERS") or None,
+    "duration_ms": opt_int("DURATION_MS"),
+    "position_ms": opt_int("POSITION_MS"),
+}
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        s.connect(sock_path)
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+except Exception:
+    pass
+"#;
+
+/// Write an executable `--onevent` JSON forwarder script when `/usr/bin/python3` is installed.
+pub fn write_librespot_onevent_script(state_dir: &Path) -> Option<PathBuf> {
+    if !Path::new("/usr/bin/python3").is_file() {
+        return None;
+    }
+    let path = state_dir.join("librespot-onevent.py");
+    if std::fs::write(&path, LIBRESPOT_ONEVENT_SCRIPT).is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
+    Some(path)
+}
+
 /// Supervised `librespot` child process + PCM drain thread + Unix-socket event listener.
 pub struct SpotifyConnectSupervisor {
     stop: Arc<AtomicBool>,
@@ -157,9 +215,19 @@ pub struct SpotifyConnectSupervisor {
     pcm_thread: Option<JoinHandle<()>>,
     event_thread: Option<JoinHandle<()>>,
     sock_path: PathBuf,
+    device_name: String,
+    zeroconf_port: u16,
 }
 
 impl SpotifyConnectSupervisor {
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    pub fn zeroconf_port(&self) -> u16 {
+        self.zeroconf_port
+    }
+
     /// Start `librespot` if enabled and binary exists. Returns `Ok(None)` cleanly if disabled or
     /// `librespot` is not installed (0 MB RAM overhead).
     pub fn start_if_available(
@@ -168,6 +236,7 @@ impl SpotifyConnectSupervisor {
         state_dir: &Path,
         player: Player,
         music: Arc<MusicService>,
+        ui_dirty: Option<Arc<AtomicBool>>,
     ) -> io::Result<Option<Self>> {
         if !cfg.enabled || cfg.kind != MusicProviderKind::Spotify {
             return Ok(None);
@@ -187,9 +256,17 @@ impl SpotifyConnectSupervisor {
         let sock_path = state_dir.join("music-spotify.sock");
         let _ = std::fs::remove_file(&sock_path);
 
-        let args = build_librespot_args(cfg, device_name, &cache_dir, None);
+        // Bind the Unix socket before spawning `librespot` so early `--onevent` callbacks
+        // never race startup.
+        let listener = UnixListener::bind(&sock_path).ok();
+        let onevent_script = listener
+            .as_ref()
+            .and_then(|_| write_librespot_onevent_script(state_dir));
+
+        let args = build_librespot_args(cfg, device_name, &cache_dir, onevent_script.as_deref());
         let mut child = match Command::new(bin)
             .args(&args)
+            .env("QUACK_SPOTIFY_SOCK", &sock_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -197,10 +274,16 @@ impl SpotifyConnectSupervisor {
         {
             Ok(c) => c,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                drop(listener);
+                let _ = std::fs::remove_file(&sock_path);
                 log::info!("Spotify Connect: '{bin}' not installed; skipping native receiver");
                 return Ok(None);
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                drop(listener);
+                let _ = std::fs::remove_file(&sock_path);
+                return Err(err);
+            }
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -237,7 +320,7 @@ impl SpotifyConnectSupervisor {
         };
         let stop_ev = Arc::clone(&stop);
         let sock_clone = sock_path.clone();
-        let event_thread = UnixListener::bind(&sock_path).ok().map(|listener| {
+        let event_thread = listener.map(|listener| {
             let _ = listener.set_nonblocking(true);
             thread::Builder::new()
                 .name("spotify-events".into())
@@ -257,6 +340,9 @@ impl SpotifyConnectSupervisor {
                                                 &ev,
                                                 &last_user,
                                             );
+                                            if let Some(ref dirty) = ui_dirty {
+                                                dirty.store(true, Ordering::Release);
+                                            }
                                         }
                                     }
                                 }
@@ -278,6 +364,8 @@ impl SpotifyConnectSupervisor {
             pcm_thread,
             event_thread,
             sock_path,
+            device_name: device_name.to_string(),
+            zeroconf_port: cfg.zeroconf_port,
         }))
     }
 }
@@ -571,5 +659,43 @@ mod tests {
         let payload = srv.events.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(payload.code, "auth123");
         assert_eq!(payload.state, "state-xyz");
+    }
+
+    #[test]
+    fn onevent_helper_delivers_json_over_unix_socket() {
+        if !Path::new("/usr/bin/python3").is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "quack-spotify-onevent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("music-spotify.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let script = write_librespot_onevent_script(&dir).expect("helper script written");
+        let status = Command::new(&script)
+            .env("QUACK_SPOTIFY_SOCK", &sock_path)
+            .env("PLAYER_EVENT", "track_changed")
+            .env("NAME", "Get Lucky")
+            .env("ARTISTS", "Daft Punk\nPharrell Williams")
+            .env("ALBUM", "Random Access Memories")
+            .env("COVERS", "https://img.example/a.jpg\nhttps://img.example/b.jpg")
+            .env("DURATION_MS", "248000")
+            .env("POSITION_MS", "1200")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let ev: LibrespotEvent = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(ev.event, "track_changed");
+        assert_eq!(ev.name.as_deref(), Some("Get Lucky"));
+        assert_eq!(ev.artists.as_deref(), Some("Daft Punk, Pharrell Williams"));
+        assert_eq!(ev.duration_ms, Some(248_000));
+        assert_eq!(ev.position_ms, Some(1_200));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

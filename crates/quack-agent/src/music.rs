@@ -2323,6 +2323,38 @@ pub fn pkce_s256_challenge(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
+const MAX_COVER_ART_BYTES: usize = 2 << 20;
+
+/// Fetch remote album cover bytes for Now Playing UI (bounded 4 s timeout, 2 MiB max).
+/// Returns `None` silently when offline, invalid, or oversized so UI never surfaces errors.
+pub async fn fetch_cover_art_bytes(url: &str) -> Option<Vec<u8>> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    ensure_rustls_crypto_provider();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .user_agent("ProjectQuack/0.3 (Music cover)")
+        .build()
+        .ok()?;
+    let mut resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp.content_length().is_some_and(|n| n as usize > MAX_COVER_ART_BYTES) {
+        return None;
+    }
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if out.len().saturating_add(chunk.len()) > MAX_COVER_ART_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 pub fn build_spotify_pkce_url(
     client_id: &str,
     redirect_uri: &str,
