@@ -967,9 +967,9 @@ def run_workflows(
             settings_tree = client.call("qa.ui_tree")
             check("02-settings-no-legacy-code", "482-910" not in json.dumps(settings_tree), "no legacy code in UI tree")
 
-            client.call("qa.act", action="tap", dispatch=dispatch, x=524, y=407, settle_ms=220)
+            client.call("qa.act", action="tap", dispatch=dispatch, label="Sleep", settle_ms=220)
             s_sleep = client.call("qa.wait_for", focus_mode="sleep", timeout_ms=2500)["snapshot"]
-            client.call("qa.act", action="tap", dispatch=dispatch, x=186, y=407, settle_ms=220)
+            client.call("qa.act", action="tap", dispatch=dispatch, label="Off", settle_ms=220)
             s_off = client.call("qa.wait_for", focus_mode="off", timeout_ms=2500)["snapshot"]
             check("02-settings-focus-segments", s_sleep["night"] is True and s_off["focus_mode"] == "off", "Focus segments OK")
 
@@ -1433,15 +1433,30 @@ def run_workflows(
             check("07-timers-app", tm_snap["page"] == "timers"
                   and (unit01 or tm_snap.get("timer_count") == timers["timer_count"] + 1),
                   f"timer_count={tm_snap.get('timer_count')}")
-            if not unit01 and tm_snap.get("timer_count") == 1:
+            if not unit01:
                 tree = client.call("qa.ui_tree")
-                cancel = next((el for el in tree.get("elements", [])
-                               if "TimerLine" in el.get("id", "") and "GlyphButton" in el.get("id", "")
-                               and el.get("type") == "TouchArea"), None)
-                if cancel:
+                # Slint identifies the inner touch area by its defining component.
+                # Match the button inside a timer row to exclude alarm delete buttons.
+                elements = tree["elements"]
+                rows = [el["bounds"] for el in elements if el.get("type") == "TimerLine"]
+                cancel = next((
+                    el for el in elements
+                    if el.get("id") == "GlyphButton::touch" and el.get("type") == "TouchArea"
+                    and any(x <= el["center"][0] <= x + w and y <= el["center"][1] <= y + h
+                            for x, y, w, h in rows)
+                ), None)
+                before_cancel = tm_snap["timer_count"]
+                after_cancel = before_cancel
+                if cancel and before_cancel == timers["timer_count"] + 1:
                     client.call("qa.act", action="tap", dispatch=dispatch, ref=cancel["ref"], settle_ms=300)
-                check("07-timer-cancel", bool(cancel) and client.call("qa.snapshot")["timer_count"] == 0,
-                      f"cancel_target={bool(cancel)}")
+                    deadline = time.monotonic() + 2
+                    after_cancel = client.call("qa.snapshot")["timer_count"]
+                    while after_cancel == before_cancel and time.monotonic() < deadline:
+                        time.sleep(0.10)
+                        after_cancel = client.call("qa.snapshot")["timer_count"]
+                check("07-timer-cancel", bool(cancel) and after_cancel == before_cancel - 1
+                      and after_cancel == timers["timer_count"],
+                      f"cancel_target={bool(cancel)} timer_count={before_cancel}->{after_cancel}")
 
         # ---- 8. Gate 5: Cameras App Local & Remote Stream Verification -----------------------
         with collect_workflow("cameras"):
