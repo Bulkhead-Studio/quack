@@ -116,7 +116,9 @@ pub struct QuackCfg {
     pub youtube_viewer: String,
     /// DIAL HTTP port. Zero disables LAN discovery.
     pub dial_port: u16,
-    pub cameras: Vec<quack_agent::cameras::CameraDescriptor>,
+    /// Declarative multi-source cameras (`[quack.cameras]` + `[[quack.cameras.sources]]`,
+    /// also accepts legacy `[[quack.cameras]]`).
+    pub cameras: quack_agent::cameras::CamerasConfig,
     pub go2rtc: Option<quack_agent::cameras::Go2RtcConfig>,
     /// Declarative multi-source music providers, default player & default account (`[quack.music]`).
     pub music: quack_agent::music::MusicConfig,
@@ -139,7 +141,7 @@ impl Default for QuackCfg {
             locale: LocaleConfig::default(),
             youtube_viewer: "wpe_tv".into(),
             dial_port: crate::dial::DEFAULT_DIAL_PORT,
-            cameras: Vec::new(),
+            cameras: quack_agent::cameras::CamerasConfig::default(),
             go2rtc: None,
             music: quack_agent::music::MusicConfig::default(),
         }

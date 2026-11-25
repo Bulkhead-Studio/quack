@@ -20,6 +20,15 @@ contributor or a coding assistant: [docs/android-port.md](docs/android-port.md).
 
 - Keep Quack's public code, tests and docs free of personal data, family names, household entity IDs,
   and hardcoded homelab paths or hostnames. Tests use synthetic fixtures.
+- **Declarative, abstract, pluggable provider architecture (default pattern for all integrations):**
+  Never hardcode vendor SDKs, single-backend assumptions, or homelab specifics in core Rust crates.
+  Define narrow, testable provider traits (`CameraProvider`, `MusicProvider`, `HomeAdapter`,
+  `BoardProfile`), declare multiple simultaneous sources in private TOML
+  (`[[quack.<domain>.sources]]` with priorities, overrides, and `${ENV_VAR}`-only secrets),
+  aggregate/deduplicate cleanly with isolated failure domains and fallback chains, expose tiny open
+  HTTP/MCP plugin contracts for third-party bridges (e.g., Scrypted, Frigate, UniFi Protect, custom
+  NVRs — see [docs/cameras-plugins.md](docs/cameras-plugins.md)), and keep the counter touchscreen
+  strictly household-friendly (rooms, friendly names, 1-tap presets — zero protocol/nerd knobs).
 - Build a protocol-first, plugin-friendly core and provide an opinionated reference setup that
   other households and their agents can adapt to their own stack.
 - Keep household state in private on-device configuration (`/etc/home-companion/*.toml` and

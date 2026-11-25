@@ -15,14 +15,26 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+pub use crate::cameras_providers::{
+    CameraAggregator, CameraOverrideConfig, CameraPreset, CameraPresetStore, CameraProvider,
+    CameraSourceConfig, CameraSourceRef, CamerasConfig, DEFAULT_CAMERA_REFRESH_SECONDS,
+    Go2RtcProvider, HaCameraAuth, HaStreamPreference, HomeAssistantCameraProvider,
+    HttpPluginProvider, ManualRtspProvider, ProviderBatch, ProviderCamera, ProviderHealth,
+    StreamQuality, StreamTransport, glob_match, merge_provider_catalogs, resolve_env_secret,
+    slugify_camera_id, strip_url_credentials,
+};
+
 pub const MAX_CAMERA_SLOTS: usize = 4;
-pub const TOOL_NAMES: [&str; 6] = [
+pub const TOOL_NAMES: [&str; 9] = [
     "cameras.list",
     "cameras.open",
     "cameras.show",
     "cameras.set_layout",
     "cameras.set_audio",
     "cameras.close",
+    "cameras.save_preset",
+    "cameras.delete_preset",
+    "cameras.refresh",
 ];
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -42,6 +54,29 @@ pub enum CameraSourceKind {
     #[serde(rename = "go2rtc")]
     Go2Rtc,
     LocalDevice,
+    HttpPlugin,
+}
+
+impl CameraSourceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::HomeAssistant => "home_assistant",
+            Self::Go2Rtc => "go2rtc",
+            Self::LocalDevice => "local_device",
+            Self::HttpPlugin => "http_plugin",
+        }
+    }
+
+    pub const fn default_badge(self) -> &'static str {
+        match self {
+            Self::Manual => "Direct",
+            Self::HomeAssistant => "HA",
+            Self::Go2Rtc => "go2rtc",
+            Self::LocalDevice => "Local",
+            Self::HttpPlugin => "Plugin",
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -62,6 +97,16 @@ pub struct CameraDescriptor {
     pub always_on: bool,
     #[serde(default)]
     pub source: CameraSourceKind,
+    #[serde(default)]
+    pub room: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub source_badge: Option<String>,
+    #[serde(default)]
+    pub fallback_sources: Vec<CameraSourceRef>,
 }
 
 impl fmt::Debug for CameraDescriptor {
@@ -188,8 +233,14 @@ pub enum CameraError {
     InvalidPlaceholder,
     #[error("a camera URL environment variable is missing")]
     MissingVariable,
-    #[error("could not discover go2rtc streams")]
+    #[error("could not discover camera streams")]
     Discovery,
+    #[error("camera preset not found")]
+    PresetNotFound,
+    #[error("camera preset name must be nonempty")]
+    InvalidPreset,
+    #[error("camera provider unavailable")]
+    ProviderUnavailable,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -199,7 +250,7 @@ struct Selection {
 }
 
 /// Shared application state. Hold the caller's mutex only for a state transition or a read.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct CamerasState {
     configured: Vec<CameraDescriptor>,
     discovered: Vec<CameraDescriptor>,
@@ -209,7 +260,27 @@ pub struct CamerasState {
     statuses: BTreeMap<String, CameraStatus>,
     open: bool,
     constant_monitor: bool,
+    presets: Vec<CameraPreset>,
+    preset_store: Option<Arc<CameraPresetStore>>,
+    sources_health: Vec<ProviderHealth>,
 }
+
+impl PartialEq for CamerasState {
+    fn eq(&self, other: &Self) -> bool {
+        self.configured == other.configured
+            && self.discovered == other.discovered
+            && self.selection == other.selection
+            && self.previous_grid == other.previous_grid
+            && self.unmuted == other.unmuted
+            && self.statuses == other.statuses
+            && self.open == other.open
+            && self.constant_monitor == other.constant_monitor
+            && self.presets == other.presets
+            && self.sources_health == other.sources_health
+    }
+}
+
+impl Eq for CamerasState {}
 
 impl Default for CamerasState {
     fn default() -> Self {
@@ -222,6 +293,9 @@ impl Default for CamerasState {
             statuses: BTreeMap::new(),
             open: false,
             constant_monitor: true,
+            presets: Vec::new(),
+            preset_store: None,
+            sources_health: Vec::new(),
         }
     }
 }
@@ -241,6 +315,30 @@ impl CamerasState {
         })
     }
 
+    pub fn attach_preset_store(&mut self, store: Arc<CameraPresetStore>) {
+        if let Ok(loaded) = store.list() {
+            self.presets = loaded;
+        }
+        self.preset_store = Some(store);
+    }
+
+    /// Replace the unified catalog produced by [`CameraAggregator::refresh_all`], preserving
+    /// active slots, mute state, and statuses for all surviving camera IDs.
+    pub fn replace_catalog(
+        &mut self,
+        merged: Vec<CameraDescriptor>,
+        health: Vec<ProviderHealth>,
+    ) {
+        let mut ids = BTreeSet::new();
+        self.configured.clear();
+        self.discovered = merged
+            .into_iter()
+            .filter(|cam| !cam.id.trim().is_empty() && ids.insert(cam.id.clone()))
+            .collect();
+        self.sources_health = health;
+        self.reconcile_after_catalog_change(&ids);
+    }
+
     /// Refresh discovered entries after a successful discovery. Manual IDs take precedence.
     pub fn replace_discovered(&mut self, descriptors: Vec<CameraDescriptor>) {
         let mut ids: BTreeSet<_> = self.configured.iter().map(|cam| cam.id.clone()).collect();
@@ -248,6 +346,10 @@ impl CamerasState {
             .into_iter()
             .filter(|cam| !cam.id.trim().is_empty() && ids.insert(cam.id.clone()))
             .collect();
+        self.reconcile_after_catalog_change(&ids);
+    }
+
+    fn reconcile_after_catalog_change(&mut self, ids: &BTreeSet<String>) {
         self.selection.slots.retain(|id| ids.contains(id));
         if let Some(grid) = &mut self.previous_grid {
             grid.slots.retain(|id| ids.contains(id));
@@ -270,6 +372,200 @@ impl CamerasState {
         self.configured == other.configured && self.discovered == other.discovered
             && self.selection == other.selection && self.unmuted == other.unmuted
             && self.open == other.open && self.constant_monitor == other.constant_monitor
+    }
+
+    /// True when both active streams and picker UI metadata (presets) are unchanged.
+    pub fn has_same_wall_ui(&self, other: &Self) -> bool {
+        self.has_same_wall_selection(other) && self.presets == other.presets
+    }
+
+    pub fn presets(&self) -> &[CameraPreset] {
+        &self.presets
+    }
+
+    pub fn sources_health(&self) -> &[ProviderHealth] {
+        &self.sources_health
+    }
+
+    pub fn save_preset(
+        &mut self,
+        name: &str,
+        cameras: Option<&[String]>,
+        layout: Option<CameraLayout>,
+        audio: Option<&[String]>,
+    ) -> Result<CameraPreset, CameraError> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(CameraError::InvalidPreset);
+        }
+        let id = slugify_camera_id(clean_name);
+        if id.is_empty() {
+            return Err(CameraError::InvalidPreset);
+        }
+        let (final_layout, slots, unmuted) = if let Some(cam_names) = cameras {
+            if cam_names.is_empty() || cam_names.len() > MAX_CAMERA_SLOTS {
+                return Err(CameraError::InvalidSelection);
+            }
+            let resolved: Vec<String> = cam_names
+                .iter()
+                .map(|n| self.resolve(n).map(|c| c.id.clone()))
+                .collect::<Result<_, _>>()?;
+            let distinct: BTreeSet<_> = resolved.iter().collect();
+            if distinct.len() != resolved.len() {
+                return Err(CameraError::InvalidSelection);
+            }
+            let target_layout =
+                layout.unwrap_or(CameraLayout::try_from(resolved.len() as u8)?);
+            if resolved.len() > target_layout.slots() {
+                return Err(CameraError::InvalidSelection);
+            }
+            let audio_ids = match audio {
+                Some(names) => names
+                    .iter()
+                    .map(|n| {
+                        let cam = self.resolve(n)?;
+                        if !resolved.contains(&cam.id) {
+                            return Err(CameraError::NotVisible);
+                        }
+                        if !cam.has_audio {
+                            return Err(CameraError::NoAudio);
+                        }
+                        Ok(cam.id.clone())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => Vec::new(),
+            };
+            (target_layout, resolved, audio_ids)
+        } else {
+            if !self.open || self.selection.slots.is_empty() {
+                return Err(CameraError::NotVisible);
+            }
+            let target_layout = layout.unwrap_or(self.selection.layout);
+            let slots: Vec<String> = self
+                .selection
+                .slots
+                .iter()
+                .take(target_layout.slots())
+                .cloned()
+                .collect();
+            let audio_ids = match audio {
+                Some(names) => names
+                    .iter()
+                    .map(|n| self.resolve(n).map(|c| c.id.clone()))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => self
+                    .unmuted
+                    .iter()
+                    .filter(|id| slots.contains(id))
+                    .cloned()
+                    .collect(),
+            };
+            (target_layout, slots, audio_ids)
+        };
+
+        let preset = CameraPreset {
+            id: id.clone(),
+            name: clean_name.to_string(),
+            layout: final_layout,
+            slots,
+            unmuted,
+        };
+        if let Some(store) = &self.preset_store {
+            let _ = store.upsert(&preset);
+        }
+        if let Some(existing) = self.presets.iter_mut().find(|p| p.id == id) {
+            *existing = preset.clone();
+        } else {
+            self.presets.push(preset.clone());
+        }
+        Ok(preset)
+    }
+
+    /// Pin the currently open wall view with either a custom name or an automatic clean label
+    /// such as `"Nursery + Entrance"` or `"All 4"`.
+    pub fn pin_current_view(&mut self, custom_name: Option<&str>) -> Result<CameraPreset, CameraError> {
+        if !self.open || self.selection.slots.is_empty() {
+            return Err(CameraError::NotVisible);
+        }
+        let auto_name = if let Some(name) = custom_name.map(str::trim).filter(|s| !s.is_empty()) {
+            name.to_string()
+        } else {
+            let names: Vec<String> = self
+                .active_slots()
+                .map(|c| c.name.clone())
+                .collect();
+            match names.len() {
+                0 => return Err(CameraError::NotVisible),
+                1 => names[0].clone(),
+                2 => format!("{} + {}", names[0], names[1]),
+                n => format!("All {n}"),
+            }
+        };
+        self.save_preset(&auto_name, None, None, None)
+    }
+
+    fn resolve_preset(&self, query: &str) -> Result<CameraPreset, CameraError> {
+        let trimmed = query.trim();
+        if let Some(p) = self.presets.iter().find(|p| p.id == trimmed) {
+            return Ok(p.clone());
+        }
+        let q = normalize(trimmed);
+        if q.is_empty() {
+            return Err(CameraError::PresetNotFound);
+        }
+        let mut best: (usize, Option<&CameraPreset>, bool) = (0, None, false);
+        for preset in &self.presets {
+            let score = [&preset.id, &preset.name]
+                .into_iter()
+                .map(|label| match_score(&q, &normalize(label)))
+                .max()
+                .unwrap_or(0);
+            if score > best.0 {
+                best = (score, Some(preset), false);
+            } else if score > 0 && score == best.0 {
+                best.2 = true;
+            }
+        }
+        if best.2 {
+            return Err(CameraError::Ambiguous);
+        }
+        best.1.cloned().ok_or(CameraError::PresetNotFound)
+    }
+
+    pub fn open_preset(&mut self, query: &str) -> Result<(), CameraError> {
+        let preset = self.resolve_preset(query)?;
+        let available_slots: Vec<String> = preset
+            .slots
+            .iter()
+            .filter(|id| self.camera(id).is_some())
+            .cloned()
+            .collect();
+        if available_slots.is_empty() {
+            return Err(CameraError::NotFound);
+        }
+        let available_audio: Vec<String> = preset
+            .unmuted
+            .iter()
+            .filter(|id| {
+                available_slots.contains(id)
+                    && self.camera(id).is_some_and(|c| c.has_audio)
+            })
+            .cloned()
+            .collect();
+        self.open(
+            Some(&available_slots),
+            Some(preset.layout),
+            Some(&available_audio),
+        )
+    }
+
+    pub fn delete_preset(&mut self, query: &str) -> Result<(), CameraError> {
+        let preset = self.resolve_preset(query)?;
+        self.presets.retain(|p| p.id != preset.id);
+        if let Some(store) = &self.preset_store {
+            let _ = store.delete(&preset.id);
+        }
+        Ok(())
     }
 
     pub fn cameras(&self) -> impl Iterator<Item = &CameraDescriptor> {
@@ -566,21 +862,38 @@ impl CamerasState {
                 json!({
                     "id": camera.id,
                     "name": camera.name,
+                    "room": camera.room,
                     "status": self.status(&camera.id),
                     "has_audio": camera.has_audio,
                     "always_on": camera.always_on,
                     "source": camera.source,
+                    "source_badge": camera.source_badge,
                     "unmuted": self.is_unmuted(&camera.id),
                 })
             })
             .collect();
         let slots: Vec<_> = self.active_slots().map(|camera| &camera.id).collect();
+        let presets: Vec<_> = self
+            .presets
+            .iter()
+            .map(|preset| {
+                json!({
+                    "id": preset.id,
+                    "name": preset.name,
+                    "layout": preset.layout,
+                    "slots": preset.slots,
+                    "unmuted": preset.unmuted,
+                })
+            })
+            .collect();
         json!({
             "open": self.open,
             "layout": self.layout(),
             "slots": slots,
             "constant_monitor": self.constant_monitor,
             "cameras": cameras,
+            "presets": presets,
+            "sources": self.sources_health,
         })
     }
 }
@@ -779,6 +1092,11 @@ pub fn parse_go2rtc_streams(
             has_audio: true,
             always_on: true,
             source: CameraSourceKind::Go2Rtc,
+            room: None,
+            provider_id: None,
+            external_id: Some(name.clone()),
+            source_badge: None,
+            fallback_sources: Vec::new(),
         });
     }
     result.sort_by(|left, right| left.id.cmp(&right.id));
@@ -826,6 +1144,20 @@ struct OpenArgs {
     cameras: Option<Vec<String>>,
     layout: Option<CameraLayout>,
     audio: Option<Vec<String>>,
+    preset: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SavePresetArgs {
+    name: Option<String>,
+    cameras: Option<Vec<String>>,
+    layout: Option<CameraLayout>,
+    audio: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct DeletePresetArgs {
+    preset: String,
 }
 
 #[derive(Deserialize)]
@@ -852,10 +1184,14 @@ fn decode<T: DeserializeOwned>(args: Value) -> Result<T, String> {
 /// Executes the state transition shared by voice, MCP and CLI entry points.
 pub fn handle_tool(state: &mut CamerasState, name: &str, args: Value) -> Result<Value, String> {
     let result = match name {
-        "cameras.list" => Ok(()),
+        "cameras.list" | "cameras.refresh" => Ok(()),
         "cameras.open" => {
             let args: OpenArgs = decode(args)?;
-            state.open(args.cameras.as_deref(), args.layout, args.audio.as_deref())
+            if let Some(preset) = args.preset.as_deref() {
+                state.open_preset(preset)
+            } else {
+                state.open(args.cameras.as_deref(), args.layout, args.audio.as_deref())
+            }
         }
         "cameras.show" => {
             let args: ShowArgs = decode(args)?;
@@ -870,6 +1206,26 @@ pub fn handle_tool(state: &mut CamerasState, name: &str, args: Value) -> Result<
             state.close();
             Ok(())
         }
+        "cameras.save_preset" => {
+            let args: SavePresetArgs = decode(args)?;
+            if args.cameras.is_none() && args.layout.is_none() && args.audio.is_none() {
+                state.pin_current_view(args.name.as_deref()).map(|_| ())
+            } else {
+                let title = args.name.as_deref().ok_or(CameraError::InvalidPreset.to_string())?;
+                state
+                    .save_preset(
+                        title,
+                        args.cameras.as_deref(),
+                        args.layout,
+                        args.audio.as_deref(),
+                    )
+                    .map(|_| ())
+            }
+        }
+        "cameras.delete_preset" => {
+            let args: DeletePresetArgs = decode(args)?;
+            state.delete_preset(&args.preset)
+        }
         _ => return Err("unknown cameras tool".into()),
     };
     result.map_err(|error| error.to_string())?;
@@ -878,10 +1234,19 @@ pub fn handle_tool(state: &mut CamerasState, name: &str, args: Value) -> Result<
 
 /// Insert into the regular tool registry so the same policy applies to every caller.
 pub fn camera_tools(state: Arc<Mutex<CamerasState>>) -> impl Iterator<Item = Arc<dyn Tool>> {
+    camera_tools_with_aggregator(state, None)
+}
+
+/// Insert camera tools wired to a live multi-source [`CameraAggregator`] for `cameras.refresh`.
+pub fn camera_tools_with_aggregator(
+    state: Arc<Mutex<CamerasState>>,
+    aggregator: Option<Arc<std::sync::RwLock<Option<Arc<CameraAggregator>>>>>,
+) -> impl Iterator<Item = Arc<dyn Tool>> {
     TOOL_NAMES.into_iter().map(move |name| {
         Arc::new(CameraTool {
             name,
             state: Arc::clone(&state),
+            aggregator: aggregator.clone(),
         }) as Arc<dyn Tool>
     })
 }
@@ -889,6 +1254,7 @@ pub fn camera_tools(state: Arc<Mutex<CamerasState>>) -> impl Iterator<Item = Arc
 struct CameraTool {
     name: &'static str,
     state: Arc<Mutex<CamerasState>>,
+    aggregator: Option<Arc<std::sync::RwLock<Option<Arc<CameraAggregator>>>>>,
 }
 
 #[async_trait]
@@ -900,15 +1266,20 @@ impl Tool for CameraTool {
     fn description(&self) -> &str {
         match self.name {
             "cameras.list" => {
-                "List configured cameras and the current monitor layout, status and audio."
+                "List configured cameras, pinned presets, provider health, and the current monitor layout, status and audio."
             }
             "cameras.open" => {
-                "Open Cameras with optional camera names, 1–4 tiles and audio selection."
+                "Open Cameras with a saved preset name or optional camera names, 1–4 tiles and audio selection."
             }
             "cameras.show" => "Focus a named camera in one tile, with optional audio.",
             "cameras.set_layout" => "Change the camera wall to 1, 2, 3 or 4 tiles.",
             "cameras.set_audio" => "Solo, unmute or mute a camera, or mute all camera audio.",
             "cameras.close" => "Close the camera wall and stop its streams.",
+            "cameras.save_preset" => {
+                "Save a named favorite camera wall preset (or pin the currently open wall)."
+            }
+            "cameras.delete_preset" => "Remove a saved camera wall preset by name or ID.",
+            "cameras.refresh" => "Refresh cameras from all configured sources.",
             _ => unreachable!(),
         }
     }
@@ -919,7 +1290,7 @@ impl Tool for CameraTool {
         let layout = json!({"type":"integer","enum":[1,2,3,4]});
         let (properties, required) = match self.name {
             "cameras.open" => (
-                json!({"cameras":cameras,"layout":layout,"audio":cameras}),
+                json!({"preset":camera,"cameras":cameras,"layout":layout,"audio":cameras}),
                 json!([]),
             ),
             "cameras.show" => (
@@ -933,6 +1304,11 @@ impl Tool for CameraTool {
                 }),
                 json!(["mode"]),
             ),
+            "cameras.save_preset" => (
+                json!({"name":camera,"cameras":cameras,"layout":layout,"audio":cameras}),
+                json!([]),
+            ),
+            "cameras.delete_preset" => (json!({"preset":camera}), json!(["preset"])),
             _ => (json!({}), json!([])),
         };
         Some(json!({"type":"object","properties":properties,"required":required}))
@@ -955,6 +1331,20 @@ impl Tool for CameraTool {
                 message,
             )
         };
+        if self.name == "cameras.refresh"
+            && let Some(agg_slot) = &self.aggregator
+        {
+            let agg = agg_slot.read().ok().and_then(|g| g.clone());
+            if let Some(agg) = agg {
+                let (merged, health) = agg.refresh_all().await;
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| tool_error("camera state unavailable".into()))?;
+                state.replace_catalog(merged, health);
+                return Ok(state.status_json());
+            }
+        }
         let mut state = self
             .state
             .lock()
@@ -1108,5 +1498,46 @@ mod tests {
             expand_with("rtsp://${BAD-NAME}", |_| Some("value".into())),
             Err(CameraError::InvalidPlaceholder)
         );
+    }
+
+    #[test]
+    fn presets_save_open_and_delete_round_trip_through_tools() {
+        let mut state = state();
+        handle_tool(
+            &mut state,
+            "cameras.open",
+            json!({"cameras": ["east", "west"], "layout": 2, "audio": ["east"]}),
+        )
+        .unwrap();
+        let saved = handle_tool(
+            &mut state,
+            "cameras.save_preset",
+            json!({"name": "East + West"}),
+        )
+        .unwrap();
+        assert_eq!(saved["presets"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["presets"][0]["id"], "east_west");
+        handle_tool(&mut state, "cameras.close", json!({})).unwrap();
+        assert!(!state.is_open());
+
+        let opened = handle_tool(
+            &mut state,
+            "cameras.open",
+            json!({"preset": "East + West"}),
+        )
+        .unwrap();
+        assert_eq!(opened["open"], true);
+        assert_eq!(opened["layout"], 2);
+        assert_eq!(opened["slots"], json!(["east", "west"]));
+        assert!(state.is_unmuted("east"));
+        assert!(!state.is_unmuted("west"));
+
+        let after_del = handle_tool(
+            &mut state,
+            "cameras.delete_preset",
+            json!({"preset": "east_west"}),
+        )
+        .unwrap();
+        assert!(after_del["presets"].as_array().unwrap().is_empty());
     }
 }

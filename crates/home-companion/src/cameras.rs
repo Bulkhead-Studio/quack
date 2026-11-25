@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use audio::{Player, Stream, StreamFormat};
 use quack_agent::cameras::{
-    CameraDescriptor, CameraError, CameraLayout, CameraSourceKind, CameraStatus, CamerasState,
-    RtspTransport, fetch_snapshot, resolve_rtsp_url,
+    CameraAggregator, CameraDescriptor, CameraError, CameraLayout, CameraPreset, CameraSourceKind,
+    CameraStatus, CamerasState, RtspTransport, StreamTransport, fetch_snapshot, resolve_rtsp_url,
 };
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use tokio::runtime::Handle;
@@ -218,6 +218,7 @@ impl TileWorker {
         config: WorkerConfig,
         player: Player,
         runtime: Handle,
+        aggregator: Option<Arc<CameraAggregator>>,
         gain: f32,
         touched: Option<Instant>,
     ) -> io::Result<Self> {
@@ -240,7 +241,7 @@ impl TileWorker {
                 thread::Builder::new()
                     .name("camera-tile".into())
                     .spawn(move || {
-                        run_tile(config, &shared, &player, &runtime);
+                        run_tile(config, &shared, &player, &runtime, aggregator.as_deref());
                     })?,
             )
         };
@@ -280,6 +281,7 @@ impl Drop for TileWorker {
 pub struct CameraWallManager {
     player: Player,
     runtime: Handle,
+    aggregator: Option<Arc<CameraAggregator>>,
     prefer_hardware: bool,
     order: Vec<String>,
     workers: BTreeMap<String, TileWorker>,
@@ -290,9 +292,19 @@ pub struct CameraWallManager {
 
 impl CameraWallManager {
     pub fn new(player: Player, runtime: Handle, prefer_hardware: bool) -> Self {
+        Self::with_aggregator(player, runtime, prefer_hardware, None)
+    }
+
+    pub fn with_aggregator(
+        player: Player,
+        runtime: Handle,
+        prefer_hardware: bool,
+        aggregator: Option<Arc<CameraAggregator>>,
+    ) -> Self {
         Self {
             player,
             runtime,
+            aggregator,
             prefer_hardware,
             order: Vec::new(),
             workers: BTreeMap::new(),
@@ -312,17 +324,22 @@ impl CameraWallManager {
         for descriptor in state.active_slots() {
             let shutter_closed =
                 descriptor.source == CameraSourceKind::LocalDevice && !local_capture_allowed;
-            let backend = if descriptor.stream_url(layout).is_none() {
+            let has_dynamic_stream = self.aggregator.is_some()
+                && (descriptor.provider_id.is_some()
+                    || descriptor
+                        .fallback_sources
+                        .iter()
+                        .any(|fb| fb.has_main_stream || fb.has_sub_stream));
+            let has_sub = descriptor.sub_url.as_deref().is_some_and(|s| !s.is_empty())
+                || descriptor.fallback_sources.iter().any(|fb| fb.has_sub_stream);
+            let backend = if descriptor.stream_url(layout).is_none() && !has_dynamic_stream {
                 VideoBackend::Snapshot
             } else if !self.prefer_hardware {
                 VideoBackend::Software
-            } else if layout.slots() >= 3
-                && descriptor.sub_url.as_deref().is_none_or(str::is_empty)
-                && !shutter_closed
-            {
+            } else if layout.slots() >= 3 && !has_sub && !shutter_closed {
                 // Reserve CMA for only one unknown-resolution/main-only camera in a large grid.
                 if main_only_hardware {
-                    if descriptor.snapshot_url.is_some() {
+                    if descriptor.snapshot_url.is_some() || has_dynamic_stream {
                         VideoBackend::Snapshot
                     } else {
                         VideoBackend::Software
@@ -379,6 +396,7 @@ impl CameraWallManager {
                     config,
                     self.player.clone(),
                     self.runtime.clone(),
+                    self.aggregator.clone(),
                     gain,
                     touched.remove(&id).flatten(),
                 ) {
@@ -467,11 +485,79 @@ impl CameraWallManager {
     }
 }
 
+pub struct CameraChoiceView {
+    pub id: String,
+    pub name: String,
+    pub room: String,
+    pub show_room_header: bool,
+    pub badge: String,
+    pub status: CameraStatus,
+    pub thumbnail: Option<SharedPixelBuffer<Rgba8Pixel>>,
+}
+
 pub struct CameraWallView {
     pub tiles: Vec<CameraWallTile>,
-    pub choices: Vec<(String, String)>,
+    pub choices: Vec<CameraChoiceView>,
+    pub presets: Vec<CameraPreset>,
     pub layout: usize,
     pub constant_monitor: bool,
+}
+
+/// Group camera choices by room when rooms exist (and there are >5 cameras or >=2 distinct rooms),
+/// collapsing to a clean flat list for small single-room households.
+pub fn build_room_grouped_choices(
+    state: &CamerasState,
+    thumbnails: &BTreeMap<String, SharedPixelBuffer<Rgba8Pixel>>,
+) -> Vec<CameraChoiceView> {
+    let mut cams: Vec<&CameraDescriptor> = state.cameras().collect();
+    let distinct_rooms: std::collections::BTreeSet<&str> = cams
+        .iter()
+        .filter_map(|c| c.room.as_deref().map(str::trim).filter(|r| !r.is_empty()))
+        .collect();
+    let use_groups = !distinct_rooms.is_empty() && (cams.len() > 5 || distinct_rooms.len() >= 2);
+    if use_groups {
+        cams.sort_by(|a, b| {
+            let ra = a.room.as_deref().map(str::trim).filter(|r| !r.is_empty());
+            let rb = b.room.as_deref().map(str::trim).filter(|r| !r.is_empty());
+            match (ra, rb) {
+                (Some(x), Some(y)) => x
+                    .to_ascii_lowercase()
+                    .cmp(&y.to_ascii_lowercase())
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            }
+        });
+    }
+    let mut last_room: Option<String> = None;
+    cams.into_iter()
+        .map(|cam| {
+            let room = if use_groups {
+                cam.room
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or("Other")
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let show_room_header = use_groups && last_room.as_deref() != Some(room.as_str());
+            if use_groups {
+                last_room = Some(room.clone());
+            }
+            CameraChoiceView {
+                id: cam.id.clone(),
+                name: cam.name.clone(),
+                room,
+                show_room_header,
+                badge: cam.source_badge.clone().unwrap_or_default(),
+                status: state.status(&cam.id),
+                thumbnail: thumbnails.get(&cam.id).cloned(),
+            }
+        })
+        .collect()
 }
 
 pub struct CameraWallTile {
@@ -491,6 +577,8 @@ struct WallRequest {
     phase: crate::core::Phase,
 }
 
+const THUMBNAIL_REFRESH: Duration = Duration::from_secs(30);
+
 pub struct CameraWallFeed {
     request: tokio::sync::watch::Sender<Option<WallRequest>>,
     view: Arc<Mutex<Option<CameraWallView>>>,
@@ -498,17 +586,32 @@ pub struct CameraWallFeed {
 }
 
 impl CameraWallFeed {
-    pub fn start(player: Player, runtime: Handle) -> Self {
+    pub fn start(
+        player: Player,
+        runtime: Handle,
+        aggregator: Option<Arc<CameraAggregator>>,
+    ) -> Self {
         let (request, mut requests) = tokio::sync::watch::channel::<Option<WallRequest>>(None);
         let view = Arc::new(Mutex::new(None));
         let output = Arc::clone(&view);
         let (touch, touches) = mpsc::sync_channel::<(String, bool)>(16);
         let worker_runtime = runtime.clone();
+        let thumb_runtime = runtime.clone();
+        let thumb_agg = aggregator.clone();
         runtime.spawn_blocking(move || {
             // Software frames are usable on both Slint renderers. DMA-BUF needs a GL importer.
-            let mut wall = CameraWallManager::new(player, worker_runtime, false);
+            let mut wall = CameraWallManager::with_aggregator(
+                player,
+                worker_runtime,
+                false,
+                aggregator,
+            );
             let mut current: Option<WallRequest> = None;
             let mut frames = BTreeMap::new();
+            let thumbs: Arc<Mutex<BTreeMap<String, (Instant, SharedPixelBuffer<Rgba8Pixel>)>>> =
+                Arc::new(Mutex::new(BTreeMap::new()));
+            let thumb_inflight: Arc<Mutex<std::collections::BTreeSet<String>>> =
+                Arc::new(Mutex::new(std::collections::BTreeSet::new()));
             loop {
                 match requests.has_changed() {
                     Err(_) => break,
@@ -519,7 +622,8 @@ impl CameraWallFeed {
                             next.phase == crate::core::Phase::Speaking,
                         );
                         if current.as_ref().is_none_or(|last| {
-                            !last.state.has_same_wall_selection(&next.state) || last.local_allowed != next.local_allowed
+                            !last.state.has_same_wall_selection(&next.state)
+                                || last.local_allowed != next.local_allowed
                         }) {
                             frames.clear();
                             if let Err(err) = wall.sync(&next.state, next.local_allowed) {
@@ -554,9 +658,60 @@ impl CameraWallFeed {
                             retry_seconds: view.and_then(|info| info.retry_in).map_or(0, |t| t.as_secs() as i32),
                         }
                     }).collect();
+
+                    // Spawn off-UI-thread thumbnail fetches for picker choices (at most 1 per camera per 30 s).
+                    for cam in state.cameras() {
+                        if cam.source == CameraSourceKind::LocalDevice && !request.local_allowed {
+                            continue;
+                        }
+                        let fresh = thumbs
+                            .lock()
+                            .unwrap()
+                            .get(&cam.id)
+                            .is_some_and(|(ts, _)| ts.elapsed() < THUMBNAIL_REFRESH);
+                        if fresh {
+                            continue;
+                        }
+                        if thumb_inflight.lock().unwrap().insert(cam.id.clone()) {
+                            let cam_clone = cam.clone();
+                            let agg = thumb_agg.clone();
+                            let thumbs_ref = Arc::clone(&thumbs);
+                            let inflight_ref = Arc::clone(&thumb_inflight);
+                            thumb_runtime.spawn(async move {
+                                let bytes = if let Some(agg) = agg {
+                                    agg.fetch_snapshot_for(&cam_clone).await.ok()
+                                } else if let Some(url) = cam_clone.snapshot_url.as_deref() {
+                                    fetch_snapshot(url).await.ok()
+                                } else {
+                                    None
+                                };
+                                if let Some(bytes) = bytes
+                                    && let Some(buf) = decode_rgba_thumbnail(&bytes, 192, 108)
+                                {
+                                    thumbs_ref
+                                        .lock()
+                                        .unwrap()
+                                        .insert(cam_clone.id.clone(), (Instant::now(), buf));
+                                }
+                                inflight_ref.lock().unwrap().remove(&cam_clone.id);
+                            });
+                        }
+                    }
+
+                    let mut thumb_map: BTreeMap<String, SharedPixelBuffer<Rgba8Pixel>> = thumbs
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, (_, v))| (k.clone(), v.clone()))
+                        .collect();
+                    for (id, frame) in &frames {
+                        thumb_map.entry(id.clone()).or_insert_with(|| frame.clone());
+                    }
+                    let choices = build_room_grouped_choices(state, &thumb_map);
                     *output.lock().unwrap() = Some(CameraWallView {
                         tiles,
-                        choices: state.cameras().map(|cam| (cam.id.clone(), cam.name.clone())).collect(),
+                        choices,
+                        presets: state.presets().to_vec(),
                         layout: state.layout().slots(),
                         constant_monitor: state.constant_monitor(),
                     });
@@ -570,7 +725,9 @@ impl CameraWallFeed {
     pub fn sync(&self, state: &CamerasState, local_allowed: bool, phase: crate::core::Phase) {
         self.request.send_if_modified(|prior| {
             if prior.as_ref().is_some_and(|req| {
-                req.state.has_same_wall_selection(state) && req.local_allowed == local_allowed && req.phase == phase
+                req.state.has_same_wall_ui(state)
+                    && req.local_allowed == local_allowed
+                    && req.phase == phase
             }) {
                 return false;
             }
@@ -633,112 +790,199 @@ pub fn pipeline_args(
             .stream_url(layout)
             .ok_or(CameraError::InvalidUrl)?,
     )?;
-    let transport = match descriptor.rtsp_transport {
-        RtspTransport::Tcp => "protocols=tcp",
-        RtspTransport::Udp => "protocols=udp",
-    };
-    let video_caps = if backend == VideoBackend::DmaBuf {
-        "application/x-rtp,media=video,encoding-name=H264"
-    } else {
-        "application/x-rtp,media=video"
-    };
-    let mut args: Vec<_> = [
-        "-q",
-        "rtspsrc",
-        "name=cam",
-        transport,
-        "latency=150",
-        "drop-on-latency=true",
-        "tcp-timeout=5000000",
-        "cam.",
-        "!",
-        video_caps,
-        "!",
-        "queue",
-        "!",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    args.insert(4, format!("location={}", gst_value(url.as_str())));
-    if backend == VideoBackend::DmaBuf {
-        args.extend(
-            [
-                "rtph264depay",
-                "!",
-                "h264parse",
-                "!",
-                "v4l2h264dec",
-                "capture-io-mode=dmabuf",
-                "extra-controls=c,display_delay_enable=1,display_delay=0",
-                "!",
-                "video/x-raw(memory:DMABuf)",
-                "!",
-                "unixfdsink",
-                "sync=false",
-                "async=false",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        );
-        let path = socket_path.to_str().ok_or(CameraError::InvalidUrl)?;
-        args.push(format!("socket-path={}", gst_value(path)));
-    } else {
-        let (width, height) = software_size(layout);
-        args.extend(
-            [
-                "decodebin",
-                "force-sw-decoders=true",
-                "!",
-                "videorate",
-                "drop-only=true",
-                "max-rate=10",
-                "!",
-                "videoscale",
-                "add-borders=true",
-                "!",
-                "videoconvert",
-                "!",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        );
-        args.push(format!(
-            "video/x-raw,format=RGBA,width={width},height={height},pixel-aspect-ratio=1/1"
-        ));
-        args.extend(
-            ["!", "fdsink", "fd=1", "sync=false", "async=false"]
-                .into_iter()
-                .map(str::to_string),
-        );
+    pipeline_args_for_transport(
+        &StreamTransport::Rtsp {
+            url,
+            protocol: descriptor.rtsp_transport,
+        },
+        descriptor.has_audio,
+        layout,
+        backend,
+        socket_path,
+    )
+}
+
+/// Build arguments for gst-launch from any resolved [`StreamTransport`] (RTSP or signed HLS).
+pub fn pipeline_args_for_transport(
+    transport: &StreamTransport,
+    has_audio: bool,
+    layout: CameraLayout,
+    backend: VideoBackend,
+    socket_path: &Path,
+) -> Result<Vec<String>, CameraError> {
+    if backend == VideoBackend::Snapshot {
+        return Err(CameraError::InvalidUrl);
     }
-    if descriptor.has_audio {
-        args.extend(
-            [
+    match transport {
+        StreamTransport::Rtsp { url, protocol } => {
+            let proto = match protocol {
+                RtspTransport::Tcp => "protocols=tcp",
+                RtspTransport::Udp => "protocols=udp",
+            };
+            let video_caps = if backend == VideoBackend::DmaBuf {
+                "application/x-rtp,media=video,encoding-name=H264"
+            } else {
+                "application/x-rtp,media=video"
+            };
+            let mut args: Vec<_> = [
+                "-q",
+                "rtspsrc",
+                "name=cam",
+                proto,
+                "latency=150",
+                "drop-on-latency=true",
+                "tcp-timeout=5000000",
                 "cam.",
                 "!",
-                "application/x-rtp,media=audio",
+                video_caps,
                 "!",
                 "queue",
                 "!",
-                "decodebin",
-                "!",
-                "audioconvert",
-                "!",
-                "audioresample",
-                "!",
-                "audio/x-raw,format=S16LE,rate=48000,channels=1",
-                "!",
-                "fdsink",
-                "fd=3",
-                "sync=false",
-                "async=false",
             ]
             .into_iter()
-            .map(str::to_string),
-        );
+            .map(str::to_string)
+            .collect();
+            args.insert(4, format!("location={}", gst_value(url.as_str())));
+            if backend == VideoBackend::DmaBuf {
+                args.extend(
+                    [
+                        "rtph264depay",
+                        "!",
+                        "h264parse",
+                        "!",
+                        "v4l2h264dec",
+                        "capture-io-mode=dmabuf",
+                        "extra-controls=c,display_delay_enable=1,display_delay=0",
+                        "!",
+                        "video/x-raw(memory:DMABuf)",
+                        "!",
+                        "unixfdsink",
+                        "sync=false",
+                        "async=false",
+                    ]
+                    .into_iter()
+                    .map(str::to_string),
+                );
+                let path = socket_path.to_str().ok_or(CameraError::InvalidUrl)?;
+                args.push(format!("socket-path={}", gst_value(path)));
+            } else {
+                let (width, height) = software_size(layout);
+                args.extend(
+                    [
+                        "decodebin",
+                        "force-sw-decoders=true",
+                        "!",
+                        "videorate",
+                        "drop-only=true",
+                        "max-rate=10",
+                        "!",
+                        "videoscale",
+                        "add-borders=true",
+                        "!",
+                        "videoconvert",
+                        "!",
+                    ]
+                    .into_iter()
+                    .map(str::to_string),
+                );
+                args.push(format!(
+                    "video/x-raw,format=RGBA,width={width},height={height},pixel-aspect-ratio=1/1"
+                ));
+                args.extend(
+                    ["!", "fdsink", "fd=1", "sync=false", "async=false"]
+                        .into_iter()
+                        .map(str::to_string),
+                );
+            }
+            if has_audio {
+                args.extend(
+                    [
+                        "cam.",
+                        "!",
+                        "application/x-rtp,media=audio",
+                        "!",
+                        "queue",
+                        "!",
+                        "decodebin",
+                        "!",
+                        "audioconvert",
+                        "!",
+                        "audioresample",
+                        "!",
+                        "audio/x-raw,format=S16LE,rate=48000,channels=1",
+                        "!",
+                        "fdsink",
+                        "fd=3",
+                        "sync=false",
+                        "async=false",
+                    ]
+                    .into_iter()
+                    .map(str::to_string),
+                );
+            }
+            Ok(args)
+        }
+        StreamTransport::Hls { url, .. } => {
+            if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+                return Err(CameraError::InvalidUrl);
+            }
+            let (width, height) = software_size(layout);
+            let mut args: Vec<String> = vec![
+                "-q".into(),
+                "souphttpsrc".into(),
+                format!("location={}", gst_value(url.as_str())),
+                "!".into(),
+                "hlsdemux".into(),
+                "!".into(),
+                "decodebin".into(),
+                "name=hlsdec".into(),
+                "hlsdec.".into(),
+                "!".into(),
+                "queue".into(),
+                "!".into(),
+                "videorate".into(),
+                "drop-only=true".into(),
+                "max-rate=10".into(),
+                "!".into(),
+                "videoscale".into(),
+                "add-borders=true".into(),
+                "!".into(),
+                "videoconvert".into(),
+                "!".into(),
+                format!(
+                    "video/x-raw,format=RGBA,width={width},height={height},pixel-aspect-ratio=1/1"
+                ),
+                "!".into(),
+                "fdsink".into(),
+                "fd=1".into(),
+                "sync=false".into(),
+                "async=false".into(),
+            ];
+            if has_audio {
+                args.extend(
+                    [
+                        "hlsdec.",
+                        "!",
+                        "queue",
+                        "!",
+                        "audioconvert",
+                        "!",
+                        "audioresample",
+                        "!",
+                        "audio/x-raw,format=S16LE,rate=48000,channels=1",
+                        "!",
+                        "fdsink",
+                        "fd=3",
+                        "sync=false",
+                        "async=false",
+                    ]
+                    .into_iter()
+                    .map(str::to_string),
+                );
+            }
+            Ok(args)
+        }
     }
-    Ok(args)
 }
 
 /// Unique private directory; remove the stale sink socket when the child is replaced.
@@ -785,16 +1029,27 @@ impl Drop for ReceiverProcess {
 
 fn spawn_receiver(
     config: &WorkerConfig,
+    transport: &StreamTransport,
     backend: VideoBackend,
     path: &Path,
 ) -> io::Result<(ReceiverProcess, Option<File>)> {
-    let args = pipeline_args(&config.descriptor, config.layout, backend, path)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let effective_backend = match transport {
+        StreamTransport::Hls { .. } => VideoBackend::Software,
+        StreamTransport::Rtsp { .. } => backend,
+    };
+    let args = pipeline_args_for_transport(
+        transport,
+        config.descriptor.has_audio,
+        config.layout,
+        effective_backend,
+        path,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let mut cmd = Command::new("gst-launch-1.0");
     cmd.args(&args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdout(if backend == VideoBackend::Software {
+        .stdout(if effective_backend == VideoBackend::Software {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -846,10 +1101,24 @@ fn should_sleep(config: &WorkerConfig, shared: &TileShared) -> bool {
             .is_none_or(|ts| ts.elapsed() >= BATTERY_IDLE)
 }
 
-fn run_tile(config: WorkerConfig, shared: &TileShared, player: &Player, runtime: &Handle) {
+fn run_tile(
+    config: WorkerConfig,
+    shared: &TileShared,
+    player: &Player,
+    runtime: &Handle,
+    aggregator: Option<&CameraAggregator>,
+) {
     let mut backend = config.backend;
     let mut backoff = Backoff::default();
     let mut next_snapshot = Instant::now();
+    let has_snapshot = config.descriptor.snapshot_url.is_some()
+        || (aggregator.is_some()
+            && (config.descriptor.provider_id.is_some()
+                || config
+                    .descriptor
+                    .fallback_sources
+                    .iter()
+                    .any(|fb| fb.has_snapshot)));
     while !shared.stop.load(Relaxed) {
         if should_sleep(&config, shared) {
             {
@@ -871,10 +1140,27 @@ fn run_tile(config: WorkerConfig, shared: &TileShared, player: &Player, runtime:
             view.retry_at = None;
         }
 
-        let live_for = if backend == VideoBackend::Snapshot {
-            Duration::ZERO
+        let resolved_transport = if backend == VideoBackend::Snapshot {
+            None
+        } else if let Some(agg) = aggregator {
+            runtime
+                .block_on(agg.resolve_stream_for(&config.descriptor, config.layout))
+                .ok()
+                .flatten()
         } else {
-            receive_video(&config, backend, shared, player)
+            config
+                .descriptor
+                .stream_url(config.layout)
+                .and_then(|u| resolve_rtsp_url(u).ok())
+                .map(|url| StreamTransport::Rtsp {
+                    url,
+                    protocol: config.descriptor.rtsp_transport,
+                })
+        };
+
+        let live_for = match resolved_transport {
+            Some(transport) => receive_video(&config, &transport, backend, shared, player),
+            None => Duration::ZERO,
         };
         if shared.stop.load(Relaxed) || should_sleep(&config, shared) {
             continue;
@@ -887,9 +1173,9 @@ fn run_tile(config: WorkerConfig, shared: &TileShared, player: &Player, runtime:
         if live_for >= FRAME_TIMEOUT {
             backoff.reset();
         }
-        if backend == VideoBackend::Snapshot && config.descriptor.snapshot_url.is_some() {
+        if backend == VideoBackend::Snapshot && has_snapshot {
             if Instant::now() >= next_snapshot {
-                let fetched = pull_snapshot(&config, shared, runtime).is_some();
+                let fetched = pull_snapshot(&config, shared, runtime, aggregator).is_some();
                 next_snapshot = Instant::now() + SNAPSHOT_INTERVAL;
                 if fetched {
                     backoff.reset();
@@ -910,8 +1196,8 @@ fn run_tile(config: WorkerConfig, shared: &TileShared, player: &Player, runtime:
             && !should_sleep(&config, shared)
             && Instant::now() < at
         {
-            if Instant::now() >= next_snapshot && config.descriptor.snapshot_url.is_some() {
-                let _ = pull_snapshot(&config, shared, runtime);
+            if Instant::now() >= next_snapshot && has_snapshot {
+                let _ = pull_snapshot(&config, shared, runtime, aggregator);
                 next_snapshot = Instant::now() + SNAPSHOT_INTERVAL;
             }
             thread::park_timeout(TICK.min(at.saturating_duration_since(Instant::now())));
@@ -919,9 +1205,7 @@ fn run_tile(config: WorkerConfig, shared: &TileShared, player: &Player, runtime:
     }
 }
 
-fn pull_snapshot(config: &WorkerConfig, shared: &TileShared, runtime: &Handle) -> Option<()> {
-    let url = config.descriptor.snapshot_url.as_deref()?;
-    let bytes = runtime.block_on(fetch_snapshot(url)).ok()?;
+fn decode_rgba_thumbnail(bytes: &[u8], max_w: u32, max_h: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     let mut reader = image::ImageReader::new(io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -930,15 +1214,32 @@ fn pull_snapshot(config: &WorkerConfig, shared: &TileShared, runtime: &Handle) -
     limits.max_image_height = Some(4096);
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
-    let decoded = reader.decode().ok()?.thumbnail(960, 540).into_rgba8();
-    if shared.stop.load(Relaxed) {
-        return None;
-    }
-    let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+    let decoded = reader.decode().ok()?.thumbnail(max_w, max_h).into_rgba8();
+    Some(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
         decoded.as_raw(),
         decoded.width(),
         decoded.height(),
-    );
+    ))
+}
+
+fn pull_snapshot(
+    config: &WorkerConfig,
+    shared: &TileShared,
+    runtime: &Handle,
+    aggregator: Option<&CameraAggregator>,
+) -> Option<()> {
+    let bytes = if let Some(agg) = aggregator {
+        runtime
+            .block_on(agg.fetch_snapshot_for(&config.descriptor))
+            .ok()?
+    } else {
+        let url = config.descriptor.snapshot_url.as_deref()?;
+        runtime.block_on(fetch_snapshot(url)).ok()?
+    };
+    let pixels = decode_rgba_thumbnail(&bytes, 960, 540)?;
+    if shared.stop.load(Relaxed) {
+        return None;
+    }
     shared
         .view
         .lock()
@@ -949,11 +1250,16 @@ fn pull_snapshot(config: &WorkerConfig, shared: &TileShared, runtime: &Handle) -
 
 fn receive_video(
     config: &WorkerConfig,
+    transport: &StreamTransport,
     backend: VideoBackend,
     shared: &TileShared,
     player: &Player,
 ) -> Duration {
-    let dir = if backend == VideoBackend::DmaBuf {
+    let effective_backend = match transport {
+        StreamTransport::Hls { .. } => VideoBackend::Software,
+        StreamTransport::Rtsp { .. } => backend,
+    };
+    let dir = if effective_backend == VideoBackend::DmaBuf {
         match SocketDir::new() {
             Ok(dir) => Some(dir),
             Err(_) => return Duration::ZERO,
@@ -962,7 +1268,7 @@ fn receive_video(
         None
     };
     let path = dir.as_ref().map(SocketDir::socket).unwrap_or_default();
-    let Ok((mut process, pcm)) = spawn_receiver(config, backend, &path) else {
+    let Ok((mut process, pcm)) = spawn_receiver(config, transport, effective_backend, &path) else {
         return Duration::ZERO;
     };
 
@@ -971,7 +1277,7 @@ fn receive_video(
     thread::scope(|scope| {
         let video_failed = &video_failed;
         let video_thread = thread::Builder::new().spawn_scoped(scope, move || {
-            if backend == VideoBackend::DmaBuf {
+            if effective_backend == VideoBackend::DmaBuf {
                 read_dma(&path, shared, video_failed);
             } else if let Some(stdout) = stdout {
                 read_rgba(stdout, shared, config.layout);
@@ -989,7 +1295,8 @@ fn receive_video(
         while !shared.stop.load(Relaxed)
             && !should_sleep(config, shared)
             && !shared.retry.load(Relaxed)
-            && (backend != VideoBackend::DmaBuf || !shared.reject_dma.load(Relaxed))
+            && !transport.is_expired()
+            && (effective_backend != VideoBackend::DmaBuf || !shared.reject_dma.load(Relaxed))
             && !video_failed.load(Relaxed)
             && video_thread.is_ok()
             && matches!(process.0.try_wait(), Ok(None))
@@ -1204,7 +1511,55 @@ mod tests {
             has_audio,
             always_on: true,
             source: CameraSourceKind::Manual,
+            room: None,
+            provider_id: None,
+            external_id: None,
+            source_badge: None,
+            fallback_sources: vec![],
         }
+    }
+
+    #[test]
+    fn hls_transport_builds_souphttpsrc_hlsdemux_pipeline() {
+        let url = quack_agent::cameras::resolve_rtsp_url("rtsp://camera.example/main").unwrap();
+        let _ = url;
+        let hls = StreamTransport::Hls {
+            url: "http://ha.example:8123/api/hls/signed/master_playlist.m3u8"
+                .parse()
+                .unwrap(),
+            expires_at: None,
+            auth_header: None,
+        };
+        let args = pipeline_args_for_transport(
+            &hls,
+            true,
+            CameraLayout::TwoUp,
+            VideoBackend::Software,
+            Path::new(""),
+        )
+        .unwrap();
+        assert!(args.iter().any(|a| a == "souphttpsrc"));
+        assert!(args.iter().any(|a| a == "hlsdemux"));
+        assert!(args.iter().any(|a| a == "fd=3"));
+    }
+
+    #[test]
+    fn room_grouped_choices_shows_headers_for_multi_room_households() {
+        let mut cam1 = descriptor(true);
+        cam1.id = "nursery".into();
+        cam1.name = "Nursery".into();
+        cam1.room = Some("Upstairs".into());
+        let mut cam2 = descriptor(true);
+        cam2.id = "entrance".into();
+        cam2.name = "Entrance".into();
+        cam2.room = Some("Entryway".into());
+        let state = CamerasState::new(vec![cam1, cam2]).unwrap();
+        let choices = build_room_grouped_choices(&state, &BTreeMap::new());
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].room, "Entryway");
+        assert!(choices[0].show_room_header);
+        assert_eq!(choices[1].room, "Upstairs");
+        assert!(choices[1].show_room_header);
     }
 
     #[test]

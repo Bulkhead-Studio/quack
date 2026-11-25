@@ -9,6 +9,7 @@
 
 pub mod calendar_ical;
 pub mod cameras;
+pub mod cameras_providers;
 pub mod character;
 pub mod character_pipeline;
 pub mod cloud_media;

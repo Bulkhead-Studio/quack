@@ -67,6 +67,7 @@ pub struct RuntimeContext {
     pub music: Arc<MusicService>,
     pub calendar: Arc<CalendarService>,
     pub cameras: Arc<Mutex<crate::cameras::CamerasState>>,
+    pub camera_aggregator: Arc<std::sync::RwLock<Option<Arc<crate::cameras::CameraAggregator>>>>,
     home: std::sync::RwLock<Option<Arc<dyn HomeAdapter>>>,
     pub home_refresh: tokio::sync::Notify,
     home_refresh_failed: std::sync::atomic::AtomicBool,
@@ -415,6 +416,7 @@ pub struct QuackRuntimeConfig {
     pub locale: LocaleConfig,
     pub strict_disk_packs: bool,
     pub cameras: Vec<crate::cameras::CameraDescriptor>,
+    pub cameras_config: crate::cameras::CamerasConfig,
     pub pack_budget: PackBudget,
     pub visual_provider: Option<Arc<dyn VisualProvider>>,
     pub audio_provider: Option<Arc<dyn AudioProvider>>,
@@ -436,6 +438,7 @@ impl QuackRuntimeConfig {
             locale: LocaleConfig::default(),
             strict_disk_packs: false,
             cameras: Vec::new(),
+            cameras_config: crate::cameras::CamerasConfig::default(),
             pack_budget: PackBudget::default(),
             visual_provider: None,
             audio_provider: None,
@@ -538,7 +541,22 @@ impl QuackRuntime {
             .calendar_service
             .unwrap_or_else(|| Arc::new(CalendarService::unlinked()));
 
+        let mut initial_cameras = cfg.cameras;
+        for cam in cfg.cameras_config.static_descriptors() {
+            if !initial_cameras.iter().any(|existing| existing.id == cam.id) {
+                initial_cameras.push(cam);
+            }
+        }
+        let mut cameras_state = crate::cameras::CamerasState::new(initial_cameras)
+            .map_err(|err| err.to_string())?;
+        cameras_state.set_constant_monitor(cfg.cameras_config.constant_monitor);
+        let preset_store = Arc::new(crate::cameras::CameraPresetStore::open(
+            &cfg.data_dir.join("cameras.db"),
+        )?);
+        cameras_state.attach_preset_store(preset_store);
+
         let plugins = build_policy_manager(safety.clone(), traces.clone());
+        let camera_aggregator = Arc::new(std::sync::RwLock::new(None));
         let runtime_ctx = Arc::new(RuntimeContext {
             data_dir: cfg.data_dir,
             settings,
@@ -552,8 +570,8 @@ impl QuackRuntime {
             youtube,
             music,
             calendar,
-            cameras: Arc::new(Mutex::new(crate::cameras::CamerasState::new(cfg.cameras)
-                .map_err(|err| err.to_string())?)),
+            cameras: Arc::new(Mutex::new(cameras_state)),
+            camera_aggregator: Arc::clone(&camera_aggregator),
             home: std::sync::RwLock::new(cfg.home_adapter),
             home_refresh: tokio::sync::Notify::new(),
             home_refresh_failed: std::sync::atomic::AtomicBool::new(false),
@@ -576,7 +594,10 @@ impl QuackRuntime {
         let mut tools = BTreeMap::<String, Arc<dyn Tool>>::new();
         register_core_tools(&mut tools, &runtime_ctx);
         register_home_tools(&mut tools, &runtime_ctx);
-        for tool in crate::cameras::camera_tools(Arc::clone(&runtime_ctx.cameras)) {
+        for tool in crate::cameras::camera_tools_with_aggregator(
+            Arc::clone(&runtime_ctx.cameras),
+            Some(Arc::clone(&runtime_ctx.camera_aggregator)),
+        ) {
             tools.insert(tool.name().to_owned(), tool);
         }
 

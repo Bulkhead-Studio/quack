@@ -1402,12 +1402,24 @@ macro_rules! impl_screen {
                     unmuted: tile.unmuted,
                     retry_seconds: tile.retry_seconds,
                 }).collect::<Vec<_>>();
-                let choices = view.choices.iter().map(|(id, name)| $m::CameraChoice {
-                    id: id.as_str().into(), name: name.as_str().into(),
-                    thumbnail: Image::default(), has_thumbnail: false,
+                let choices = view.choices.iter().map(|choice| $m::CameraChoice {
+                    id: choice.id.as_str().into(),
+                    name: choice.name.as_str().into(),
+                    room: choice.room.as_str().into(),
+                    show_room_header: choice.show_room_header,
+                    badge: choice.badge.as_str().into(),
+                    status: choice.status.as_str().into(),
+                    thumbnail: choice.thumbnail.clone().map(Image::from_rgba8).unwrap_or_default(),
+                    has_thumbnail: choice.thumbnail.is_some(),
+                }).collect::<Vec<_>>();
+                let presets = view.presets.iter().map(|preset| $m::CameraPresetItem {
+                    id: preset.id.as_str().into(),
+                    name: preset.name.as_str().into(),
+                    layout: preset.layout.slots() as i32,
                 }).collect::<Vec<_>>();
                 $m::CompanionWindow::set_camera_wall_tiles(self, model!(rows));
                 $m::CompanionWindow::set_camera_wall_choices(self, model!(choices));
+                $m::CompanionWindow::set_camera_wall_presets(self, model!(presets));
                 $m::CompanionWindow::set_camera_wall_layout(self, view.layout as i32);
                 $m::CompanionWindow::set_camera_wall_monitor(self, view.constant_monitor);
             }

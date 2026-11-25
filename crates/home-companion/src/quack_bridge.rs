@@ -272,22 +272,46 @@ impl QuackApplianceController {
             },
         });
         controller.start_home_refresh(production.then(|| cfg.clone()));
-        if let Some(config) = cfg.quack.go2rtc.clone() {
-            use quack_agent::cameras::{CameraSourceAdapter, Go2RtcAdapter};
-            let ctx = Arc::clone(&controller.runtime.ctx);
-            let dirty = Arc::clone(&controller.ui_dirty);
-            controller.tokio_rt.spawn(async move {
-                let discovery = Go2RtcAdapter::from_config(config);
-                match discovery.discover().await {
-                    Ok(cameras) => {
-                        ctx.cameras.lock().unwrap().replace_discovered(cameras);
-                        dirty.store(true, Ordering::Release);
-                    }
-                    Err(e) => log::warn!("camera discovery: {e}"),
-                }
-            });
-        }
+        controller.start_camera_discovery(cfg, production);
         Ok(controller)
+    }
+
+    fn start_camera_discovery(&self, cfg: &Config, production: bool) {
+        use quack_agent::cameras::CameraAggregator;
+
+        let ha_auth = if production {
+            discover_ha_camera_auth(cfg)
+        } else {
+            None
+        };
+        let aggregator = Arc::new(CameraAggregator::from_config(
+            &cfg.quack.cameras,
+            cfg.quack.go2rtc.as_ref(),
+            ha_auth,
+        ));
+        if !aggregator.has_providers() {
+            return;
+        }
+        *self.runtime.ctx.camera_aggregator.write().unwrap() = Some(Arc::clone(&aggregator));
+        let ctx = Arc::clone(&self.runtime.ctx);
+        let dirty = Arc::clone(&self.ui_dirty);
+        let refresh_secs = cfg.quack.cameras.refresh_interval_seconds;
+        self.tokio_rt.spawn(async move {
+            loop {
+                let (merged, health) = aggregator.refresh_all().await;
+                {
+                    let mut state = ctx.cameras.lock().unwrap();
+                    if !merged.is_empty() || !health.is_empty() {
+                        state.replace_catalog(merged, health);
+                    }
+                }
+                dirty.store(true, Ordering::Release);
+                if refresh_secs == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(refresh_secs.max(15))).await;
+            }
+        });
     }
 
     pub fn start_dial(&self, cfg: &Config) {
@@ -1967,6 +1991,23 @@ impl QuackUiDriver {
                     Ok(())
                 }
                 "monitor" => { state.set_constant_monitor(slot != 0); Ok(()) }
+                "preset_open" => state.open_preset(&name),
+                "preset_pin" => state.pin_current_view(None).map(|_| ()),
+                "preset_delete" => state.delete_preset(&name),
+                "refresh" => {
+                    drop(state);
+                    let agg = c.runtime.ctx.camera_aggregator.read().unwrap().clone();
+                    if let Some(agg) = agg {
+                        let ctx = Arc::clone(&c.runtime.ctx);
+                        let dirty = Arc::clone(&c.ui_dirty);
+                        c.tokio_rt.spawn(async move {
+                            let (merged, health) = agg.refresh_all().await;
+                            ctx.cameras.lock().unwrap().replace_catalog(merged, health);
+                            dirty.store(true, Ordering::Release);
+                        });
+                    }
+                    return;
+                }
                 _ => return,
             };
             if let Err(err) = result {
@@ -2281,7 +2322,10 @@ impl QuackUiDriver {
             if open {
                 #[cfg(target_os = "linux")]
                 screen.set_camera_wall(&crate::cameras::CameraWallView {
-                    tiles: Vec::new(), choices: Vec::new(), layout: state.layout().slots(),
+                    tiles: Vec::new(),
+                    choices: Vec::new(),
+                    presets: state.presets().to_vec(),
+                    layout: state.layout().slots(),
                     constant_monitor: state.constant_monitor(),
                 });
                 screen.set_page("cameras");
@@ -2296,8 +2340,9 @@ impl QuackUiDriver {
                 return;
             }
             let local_allowed = self.controller.camera.as_ref().is_some_and(|camera| camera.snapshot().capture_allowed());
+            let agg = ctx.camera_aggregator.read().unwrap().clone();
             let feed = self.camera_wall.get_or_insert_with(|| crate::cameras::CameraWallFeed::start(
-                self.player.clone(), self.controller.tokio_handle(),
+                self.player.clone(), self.controller.tokio_handle(), agg,
             ));
             feed.sync(&state, local_allowed, phase);
             for (id, retry) in self.controller.camera_touch.lock().unwrap().drain() {
@@ -2693,6 +2738,43 @@ fn discover_home_adapter(cfg: &Config) -> Result<Option<Arc<dyn HomeAdapter>>, S
     Ok(Some(Arc::new(adapter)))
 }
 
+fn discover_ha_camera_auth(cfg: &Config) -> Option<quack_agent::cameras::HaCameraAuth> {
+    let auth = Arc::new(cfg.ha_auth());
+    let linked = crate::ha::auth::load(auth.auth_file()).ok().flatten();
+    let url = if cfg.home_assistant.url.trim().is_empty() {
+        linked
+            .as_ref()
+            .map(|tokens| tokens.hass_url.as_str())
+            .unwrap_or("")
+    } else {
+        cfg.home_assistant.url.trim()
+    };
+    if url.is_empty() {
+        return None;
+    }
+    let env_token = std::env::var("QUACK_HA_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty());
+    if !auth.has_token() && env_token.is_none() {
+        return None;
+    }
+    let provider_auth = Arc::clone(&auth);
+    Some(quack_agent::cameras::HaCameraAuth {
+        base_url: url.to_string(),
+        token_provider: Arc::new(move || {
+            if !provider_auth.is_linked()
+                && let Some(token) = &env_token
+            {
+                return Ok(token.clone());
+            }
+            provider_auth.access_token().map_err(|err| err.to_string())
+        }),
+        token_refresher: Some(Arc::new(move || {
+            auth.force_refresh().map_err(|err| err.to_string())
+        })),
+    })
+}
+
 fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRuntimeConfig, String> {
     let data_dir = cfg.state_dir();
     let mut rt_cfg = QuackRuntimeConfig::new(data_dir);
@@ -2700,7 +2782,7 @@ fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRunt
     rt_cfg.locale = cfg.quack.locale.to_agent_locale();
     rt_cfg.packs_dir = Some(resolve_packs_dir(cfg));
     rt_cfg.strict_disk_packs = true;
-    rt_cfg.cameras = cfg.quack.cameras.clone();
+    rt_cfg.cameras_config = cfg.quack.cameras.clone();
     rt_cfg.music_config = cfg.quack.music.clone();
     rt_cfg.visual_provider = Some(Arc::new(ChainedVisualProvider::from_env()?));
     rt_cfg.audio_provider = Some(Arc::new(ChainedAudioProvider::from_env()?));

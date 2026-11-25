@@ -64,6 +64,7 @@ USAGE:
   quackctl eval
   quackctl mcp-stdio [--principal mcp|maintainer] [--mock-home]
   quackctl mcp-http [--bind 127.0.0.1:0] [--principal mcp|maintainer] [--mock-home]
+  quackctl cameras <sources|list|test <id>|presets [list|save|delete]> [--config <path>]
   quackctl live-spike [--model <id>] [--out-dir <path>]
 "
     );
@@ -213,6 +214,7 @@ async fn run_cli() -> Result<(), String> {
                 .await
                 .map_err(|e| format!("mcp-http error: {e}"))
         }
+        "cameras" => run_cameras_cli(&args[1..]).await,
         "live-spike" => {
             let api_key = std::env::var("GEMINI_API_KEY")
                 .ok()
@@ -249,4 +251,245 @@ async fn run_cli() -> Result<(), String> {
 fn die(msg: &str) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(1);
+}
+
+#[derive(Default, serde::Deserialize)]
+struct CliRootConfig {
+    #[serde(default)]
+    quack: CliQuackCamerasSection,
+    #[serde(default)]
+    home_assistant: CliHaSection,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct CliQuackCamerasSection {
+    #[serde(default)]
+    cameras: quack_agent::cameras::CamerasConfig,
+    #[serde(default)]
+    go2rtc: Option<quack_agent::cameras::Go2RtcConfig>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct CliHaSection {
+    #[serde(default)]
+    url: String,
+}
+
+fn load_cameras_cli_config(path: Option<String>) -> Result<CliRootConfig, String> {
+    let resolved = path
+        .map(PathBuf::from)
+        .or_else(|| {
+            let default = PathBuf::from("/etc/home-companion/home-companion.toml");
+            default.exists().then_some(default)
+        });
+    let Some(cfg_path) = resolved else {
+        return Ok(CliRootConfig::default());
+    };
+    let raw = std::fs::read_to_string(&cfg_path)
+        .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
+    toml::from_str(&raw).map_err(|e| format!("parse {}: {e}", cfg_path.display()))
+}
+
+fn build_cli_camera_aggregator(root: &CliRootConfig) -> quack_agent::cameras::CameraAggregator {
+    let ha_url = std::env::var("QUACK_HA_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!root.home_assistant.url.trim().is_empty()).then(|| root.home_assistant.url.clone()));
+    let ha_token = std::env::var("QUACK_HA_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let ha_auth = match (ha_url, ha_token) {
+        (Some(base_url), Some(tok)) => Some(quack_agent::cameras::HaCameraAuth {
+            base_url,
+            token_provider: Arc::new(move || Ok(tok.clone())),
+            token_refresher: None,
+        }),
+        _ => None,
+    };
+    quack_agent::cameras::CameraAggregator::from_config(
+        &root.quack.cameras,
+        root.quack.go2rtc.as_ref(),
+        ha_auth,
+    )
+}
+
+async fn run_cameras_cli(args: &[String]) -> Result<(), String> {
+    use quack_agent::cameras::{CameraLayout, CameraPreset, CameraPresetStore, slugify_camera_id};
+
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let config_path = parse_flag(args, "--config");
+    let root = load_cameras_cli_config(config_path)?;
+
+    match sub {
+        "sources" => {
+            let agg = build_cli_camera_aggregator(&root);
+            let (_, health) = agg.refresh_all().await;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "sources": health })).unwrap()
+            );
+            Ok(())
+        }
+        "list" => {
+            let agg = build_cli_camera_aggregator(&root);
+            let (cameras, health) = agg.refresh_all().await;
+            let entries: Vec<Value> = cameras
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "name": c.name,
+                        "room": c.room,
+                        "source": c.source,
+                        "provider_id": c.provider_id,
+                        "source_badge": c.source_badge,
+                        "has_audio": c.has_audio,
+                        "always_on": c.always_on,
+                        "has_sub_stream": c.sub_url.is_some() || c.fallback_sources.iter().any(|f| f.has_sub_stream),
+                        "fallback_count": c.fallback_sources.len(),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "count": entries.len(),
+                    "cameras": entries,
+                    "sources": health,
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+        "test" => {
+            let target = args
+                .get(1)
+                .filter(|s| !s.starts_with("--"))
+                .ok_or_else(|| "usage: quackctl cameras test <camera_id> [--config <path>]".to_string())?;
+            let agg = build_cli_camera_aggregator(&root);
+            let (cameras, _) = agg.refresh_all().await;
+            let cam = cameras
+                .iter()
+                .find(|c| c.id == *target || c.name.eq_ignore_ascii_case(target))
+                .ok_or_else(|| format!("camera '{target}' not found"))?;
+            let main_stream = agg.resolve_stream_for(cam, CameraLayout::OneUp).await;
+            let sub_stream = agg.resolve_stream_for(cam, CameraLayout::FourUp).await;
+            let snapshot = agg.fetch_snapshot_for(cam).await;
+            let snapshot_dims = snapshot.as_ref().ok().and_then(|bytes| {
+                image::ImageReader::new(std::io::Cursor::new(bytes))
+                    .with_guessed_format()
+                    .ok()?
+                    .into_dimensions()
+                    .ok()
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "id": cam.id,
+                    "name": cam.name,
+                    "room": cam.room,
+                    "provider_id": cam.provider_id,
+                    "main_stream": match &main_stream {
+                        Ok(Some(t)) => json!({"ok": true, "transport": t.kind_str()}),
+                        Ok(None) => json!({"ok": false, "detail": "none"}),
+                        Err(e) => json!({"ok": false, "error": e.to_string()}),
+                    },
+                    "sub_stream": match &sub_stream {
+                        Ok(Some(t)) => json!({"ok": true, "transport": t.kind_str()}),
+                        Ok(None) => json!({"ok": false, "detail": "none"}),
+                        Err(e) => json!({"ok": false, "error": e.to_string()}),
+                    },
+                    "snapshot": match &snapshot {
+                        Ok(bytes) => json!({
+                            "ok": true,
+                            "bytes": bytes.len(),
+                            "dimensions": snapshot_dims.map(|(w, h)| format!("{w}x{h}")),
+                        }),
+                        Err(e) => json!({"ok": false, "error": e.to_string()}),
+                    },
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+        "presets" => {
+            let store = CameraPresetStore::open(&default_data_dir().join("cameras.db"))?;
+            let action = args.get(1).map(String::as_str).unwrap_or("list");
+            match action {
+                "list" => {
+                    let presets = store.list()?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "presets": presets })).unwrap()
+                    );
+                    Ok(())
+                }
+                "save" => {
+                    let name = args
+                        .get(2)
+                        .filter(|s| !s.starts_with("--"))
+                        .ok_or_else(|| {
+                            "usage: quackctl cameras presets save <name> --slots id1,id2 [--layout 2] [--audio id1]"
+                                .to_string()
+                        })?;
+                    let slots_raw = parse_flag(args, "--slots").ok_or_else(|| {
+                        "missing --slots id1,id2".to_string()
+                    })?;
+                    let slots: Vec<String> = slots_raw
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect();
+                    if slots.is_empty() || slots.len() > 4 {
+                        return Err("provide 1 to 4 camera IDs in --slots".into());
+                    }
+                    let layout_num = parse_flag(args, "--layout")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(slots.len() as u8);
+                    let layout = CameraLayout::try_from(layout_num).map_err(|e| e.to_string())?;
+                    let unmuted: Vec<String> = parse_flag(args, "--audio")
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let id = slugify_camera_id(name);
+                    if id.is_empty() {
+                        return Err("preset name must contain alphanumeric characters".into());
+                    }
+                    let preset = CameraPreset {
+                        id,
+                        name: name.to_string(),
+                        layout,
+                        slots,
+                        unmuted,
+                    };
+                    store.upsert(&preset)?;
+                    println!("{}", serde_json::to_string_pretty(&preset).unwrap());
+                    Ok(())
+                }
+                "delete" => {
+                    let id = args
+                        .get(2)
+                        .filter(|s| !s.starts_with("--"))
+                        .ok_or_else(|| "usage: quackctl cameras presets delete <id>".to_string())?;
+                    let deleted = store.delete(id)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "id": id, "deleted": deleted }))
+                            .unwrap()
+                    );
+                    Ok(())
+                }
+                other => Err(format!("unknown cameras presets action '{other}'")),
+            }
+        }
+        other => Err(format!(
+            "unknown cameras subcommand '{other}' (expected sources, list, test, or presets)"
+        )),
+    }
 }

@@ -449,7 +449,7 @@ fn render_gathering(w: &impl Screen) {
         std::thread::sleep(Duration::from_millis(10));
     }
     let slots = layout_members(&members, |member| loader.peek(member).map(|sprite| sprite.aspect()));
-    assert_eq!(slots.iter().map(|slot| slot.height).collect::<Vec<_>>(), [552, 536, 285, 310]);
+    assert_eq!(slots.iter().map(|slot| slot.height).collect::<Vec<_>>(), [552, 536, 220, 310]);
     assert!(slots.iter().all(|slot| slot.right() < 714));
     for (member, slot) in members.iter().zip(&slots) {
         let sprite = loader.peek(member).expect("decoded idle sprite");
@@ -1564,4 +1564,77 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     );
     w.set_night(false, "", false);
     w.set_calendar_glance(false, "", "");
+
+    // 28. 28-cameras-multi-source.png (Multi-source 2-up wall with room-grouped choices & presets)
+    #[cfg(target_os = "linux")]
+    {
+        use home_companion::cameras::{CameraChoiceView, CameraWallTile, CameraWallView};
+        use quack_agent::cameras::{CameraLayout, CameraPreset, CameraStatus};
+        use slint::{Rgba8Pixel, SharedPixelBuffer};
+
+        let make_frame = |r: u8, g: u8, b: u8| {
+            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(320, 180);
+            for px in buf.make_mut_slice() {
+                *px = Rgba8Pixel::new(r, g, b, 255);
+            }
+            buf
+        };
+        w.set_cameras_available(true);
+        w.set_camera_wall(&CameraWallView {
+            tiles: vec![
+                CameraWallTile {
+                    id: "nursery".into(),
+                    name: "Nursery".into(),
+                    status: CameraStatus::Live,
+                    frame: Some(make_frame(38, 54, 72)),
+                    has_audio: true,
+                    unmuted: true,
+                    retry_seconds: 0,
+                },
+                CameraWallTile {
+                    id: "entrance".into(),
+                    name: "Entrance".into(),
+                    status: CameraStatus::Live,
+                    frame: Some(make_frame(44, 62, 52)),
+                    has_audio: true,
+                    unmuted: false,
+                    retry_seconds: 0,
+                },
+            ],
+            choices: vec![
+                CameraChoiceView {
+                    id: "entrance".into(),
+                    name: "Entrance".into(),
+                    room: "Entryway".into(),
+                    show_room_header: true,
+                    badge: String::new(),
+                    status: CameraStatus::Live,
+                    thumbnail: Some(make_frame(44, 62, 52)),
+                },
+                CameraChoiceView {
+                    id: "nursery".into(),
+                    name: "Nursery".into(),
+                    room: "Upstairs".into(),
+                    show_room_header: true,
+                    badge: String::new(),
+                    status: CameraStatus::Live,
+                    thumbnail: Some(make_frame(38, 54, 72)),
+                },
+            ],
+            presets: vec![CameraPreset {
+                id: "nursery_entrance".into(),
+                name: "Nursery + Entrance".into(),
+                layout: CameraLayout::TwoUp,
+                slots: vec!["nursery".into(), "entrance".into()],
+                unmuted: vec!["nursery".into()],
+            }],
+            layout: 2,
+            constant_monitor: true,
+        });
+        w.set_page("cameras");
+        let s28 = render_and_save(w, &out_dir, "28-cameras-multi-source.png");
+        // Both halves of the 2-up wall should render non-black live frames + bottom pills.
+        assert!(count_bright_pixels(&s28, 40, 120, 600, 680, 40) > 10_000);
+        assert!(count_bright_pixels(&s28, 680, 120, 1240, 680, 40) > 10_000);
+    }
 }

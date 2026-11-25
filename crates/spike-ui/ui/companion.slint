@@ -23,8 +23,8 @@ import "../fixtures/fonts/NotoSansHebrew-Bold.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Regular-subset.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Bold-subset.ttf";
 import { FamilySprite, MintScene, MintDevice, MintRoom, MintPresence, QuackFamilyStage, QuackMintHomeApp } from "design/quack-home-presence.slint";
-import { QuackCamerasApp, CameraTile, CameraChoice } from "design/quack-cameras.slint";
-export { CameraTile, CameraChoice } from "design/quack-cameras.slint";
+import { QuackCamerasApp, CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
+export { CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
 import { Theme, Grid } from "design/tokens.slint";
 import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
@@ -759,6 +759,7 @@ export component CompanionWindow inherits Window {
     in property <bool> cameras-available: false;
     in property <[CameraTile]> camera-wall-tiles;
     in property <[CameraChoice]> camera-wall-choices;
+    in property <[CameraPresetItem]> camera-wall-presets;
     in property <int> camera-wall-layout: 1;
     in property <bool> camera-wall-monitor: true;
     callback camera-action(string, int, string);
@@ -2164,6 +2165,7 @@ export component CompanionWindow inherits Window {
         layout: root.camera-wall-layout;
         tiles: root.camera-wall-tiles;
         cameras: root.camera-wall-choices;
+        presets: root.camera-wall-presets;
         constant-monitor: root.camera-wall-monitor;
         still: root.is-night || root.still;
         back => { root.camera-action("back", 0, ""); }
@@ -2175,6 +2177,10 @@ export component CompanionWindow inherits Window {
         retry-camera(n) => { root.camera-action("retry", n, ""); }
         touch-camera(n) => { root.camera-action("touch", n, ""); }
         set-constant-monitor(on) => { root.camera-action("monitor", on ? 1 : 0, ""); }
+        open-preset(id) => { root.camera-action("preset_open", 0, id); }
+        pin-preset => { root.camera-action("preset_pin", 0, ""); }
+        delete-preset(id) => { root.camera-action("preset_delete", 0, id); }
+        refresh-cameras => { root.camera-action("refresh", 0, ""); }
     }
 
     // ---- Quack Voices Grid Library (pure #000000, character NEVER shown, 60 fps glide transition).
