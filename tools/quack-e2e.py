@@ -508,7 +508,12 @@ def encode_motion_proof_mp4(
     }
 
 
-def build_stage_motion_proof(output: Path, filmstrips: list[tuple[Path, int]]):
+def stage_lit_ratio(frame, bounds):
+    stage = frame.crop(bounds).convert("L")
+    return sum(stage.histogram()[23:]) / (stage.width * stage.height)
+
+
+def build_stage_motion_proof(output: Path, filmstrips: list[tuple[Path, int]]) -> float:
     """Encode the 640×400 thumbs from qa.record without a speaker audio track."""
     frames = []
     for path, count in filmstrips:
@@ -524,6 +529,7 @@ def build_stage_motion_proof(output: Path, filmstrips: list[tuple[Path, int]]):
     _encode_png_frames_to_mp4(frames, output, os.environ.get("QUACK_QA_FFMPEG", "/usr/bin/ffmpeg"), framerate=8)
     if not output.is_file() or not output.stat().st_size:
         raise RuntimeError(f"stage encoder did not produce {output.name}")
+    return min(stage_lit_ratio(frame, (0, 40, 320, 365)) for frame in frames)
 
 
 def _start_camera_fixture_server():
@@ -1593,6 +1599,12 @@ def run_workflows(
                     check(f"11-peek-{id}", film["black_frames"] == 0, f"{film['frame_count']} frames")
                     return path, film["frame_count"]
 
+                def capture_visible_stage(label):
+                    grab(label, annotate=False)
+                    with Image.open(out_dir / f"{label}.png") as frame:
+                        lit_ratio = stage_lit_ratio(frame, (0, 80, 640, 730))
+                    check(f"11-visible-{label}", lit_ratio > 0.02, f"lit fraction on stage={lit_ratio:.3f}")
+
                 client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
                 reset_clock()
                 client.call("display.orientation_set", mode="landscape")
@@ -1608,15 +1620,18 @@ def run_workflows(
                 for member_id in arrivals:
                     client.call("qa.stage_fixture", id=member_id, home=False)
                 client.call("focus.set", mode="off")
+                height_edits = [{"id": member_id, "cm": cm} for member_id, cm in (stage_heights or {}).items()]
                 client.call("settings.patch", character_visible=True, presence_auto_sync=True,
-                            custom_family_group=pinned, character_order=[], character_heights_cm=stage_heights or {})
+                            custom_family_group=pinned, character_order=[], character_heights_cm=height_edits)
                 client.call("qa.wait_for", stage_mood="idle", timeout_ms=4000)
                 wait_for_stage(lambda stage: set(stage["stage_order"]) == set(pinned) and stage["stage_pose"] == "Idle",
                                "initial cast did not load")
                 check("11-initial-presence", client.call("qa.snapshot")["stage_arrival"] is None,
                       "startup presence did not greet")
                 arrival_films = [capture_arrival(member_id) for member_id in arrivals]
-                build_stage_motion_proof(out_dir / "corner-peek.mp4", arrival_films)
+                peek_lit_ratio = build_stage_motion_proof(out_dir / "corner-peek.mp4", arrival_films)
+                check("11-peek-cast-stays-visible", peek_lit_ratio > 0.015,
+                      f"minimum lit fraction on stage={peek_lit_ratio:.3f}")
                 stage_motion["corner-peek.mp4"] = str(out_dir / "corner-peek.mp4")
                 expected_cast = set(pinned) | set(arrivals)
                 cast = wait_for_stage(lambda stage: set(stage["stage_order"]) == expected_cast, "cast did not fill")
@@ -1628,7 +1643,7 @@ def run_workflows(
                         expected_ratio = stage_heights[first] / stage_heights[second]
                         check(f"11-measured-height-ratio-{first}-{second}", abs(ratio - expected_ratio) < 0.012,
                               f"rendered ratio={ratio:.3f}, measured ratio={expected_ratio:.3f}")
-                grab("stage-15-cast-landscape", annotate=False)
+                capture_visible_stage("stage-15-cast-landscape")
                 expected = list(reversed(client.call("qa.snapshot")["stage_order"]))
                 client.call("settings.patch", character_order=expected)
                 reordered = client.call("qa.wait_for", stage_order=expected, timeout_ms=4000)["snapshot"]
@@ -1641,7 +1656,7 @@ def run_workflows(
                     grab("stage-15-family-idle", annotate=False)
                 client.call("qa.stage_fixture", music=True)
                 music = client.call("qa.wait_for", stage_mood="music", stage_pose="Music", timeout_ms=5000)["snapshot"]
-                grab("stage-16-cast-music", annotate=False)
+                capture_visible_stage("stage-16-cast-music")
                 check("11-music-solo", music["stage_solo"] is not None, f"solo: {music['stage_solo']}")
                 still_music = wait_for_stage(lambda stage: stage["stage_solo"] is None,
                                              "music solo did not settle before the tap")
@@ -1666,7 +1681,7 @@ def run_workflows(
                 for mode, mood, pose in (("do_not_disturb", "dnd", "Muted"), ("sleep", "sleep", "Sleeping")):
                     client.call("focus.set", mode=mode)
                     stage = client.call("qa.wait_for", stage_mood=mood, stage_pose=pose, timeout_ms=5000)["snapshot"]
-                    grab(f"stage-17-cast-{mood}", annotate=False)
+                    capture_visible_stage(f"stage-17-cast-{mood}")
                     check(f"11-{mood}-still", stage["stage_solo"] is None and stage["stage_arrival"] is None,
                           f"{pose} pose with no active choreography")
                 client.call("qa.stage_fixture", music=False)
@@ -1683,7 +1698,7 @@ def run_workflows(
                 client.call("qa.wait_for", page="character-library", timeout_ms=4000)
                 wait_for_stage(lambda stage: stage.get("character_thumbnails", 0) >= len(enabled_ids),
                                "character thumbnails did not load")
-                client.call("settings.patch", character_heights_cm={"alfred": 180})
+                client.call("settings.patch", character_heights_cm=[{"id": "alfred", "cm": 180}])
                 client.call("qa.act", action="tap", dispatch=dispatch, x=249, y=467, settle_ms=340)
                 height_settings = client.call("settings.get")["settings"]["character_heights_cm"]
                 check("11-character-height-control", height_settings.get("alfred") == 185,

@@ -269,6 +269,7 @@ pub struct PresenceConfig {
     pub order: Vec<String>,
     pub heartbeat_min_secs: Option<u32>,
     pub heartbeat_max_secs: Option<u32>,
+    /// Enables the cropped greeting in the simulator fixture.
     pub arrival_animations: Option<bool>,
     /// Kit slug, entity ID or member slug → role. Unlabelled matched kits default to adult.
     pub roles: HashMap<String, MemberRole>,
@@ -291,7 +292,7 @@ impl PresenceConfig {
         (min, self.heartbeat_max_secs.unwrap_or(40).max(min))
     }
     pub fn arrival_animations_enabled(&self) -> bool {
-        self.arrival_animations.unwrap_or(true)
+        self.arrival_animations.unwrap_or(false)
     }
     fn role_for_pack(&self, pack: &CharacterPackMeta, kit_role: Option<MemberRole>) -> MemberRole {
         self.roles

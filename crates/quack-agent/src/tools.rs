@@ -1158,9 +1158,17 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map_err(|_| tool_err("character_order must be an array of character IDs"))?;
                     let character_heights_cm = args
                         .get("character_heights_cm")
-                        .map(|heights| serde_json::from_value::<std::collections::BTreeMap<String, Option<u16>>>(heights.clone()))
-                        .transpose()
-                        .map_err(|_| tool_err("character_heights_cm must map character IDs to centimeters or null"))?;
+                        .map(|heights| {
+                            #[derive(serde::Deserialize)]
+                            struct HeightEdit {
+                                id: String,
+                                cm: Option<u16>,
+                            }
+                            serde_json::from_value::<Vec<HeightEdit>>(heights.clone())
+                                .map(|edits| edits.into_iter().map(|edit| (edit.id, edit.cm)).collect())
+                                .map_err(|_| tool_err("character_heights_cm must be a list of {id, cm} edits"))
+                        })
+                        .transpose()?;
                     let character_order_move = args
                         .get("character_order_move")
                         .map(|mv| -> AdkResult<(String, i32)> {
@@ -1304,9 +1312,16 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "description": "Shift one character back (negative delta) or forward (positive delta) in stage depth order."
                 },
                 "character_heights_cm": {
-                    "type": "object",
-                    "additionalProperties": { "type": ["integer", "null"], "minimum": 1, "maximum": 999 },
-                    "description": "Set per-character height overrides in centimeters. Null resets a character to the installation default."
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "cm": { "type": "integer", "minimum": 1, "maximum": 999 }
+                        },
+                        "required": ["id"]
+                    },
+                    "description": "Set height overrides in centimeters. An item with only an ID resets that character."
                 },
                 "family_group_member": {
                     "type": "object",

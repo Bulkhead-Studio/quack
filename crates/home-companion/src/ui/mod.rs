@@ -2443,6 +2443,23 @@ macro_rules! impl_screen {
                     z_order: sprite.slot.z_order, leaving: sprite.leaving,
                     dx: 0.0, dy: 0.0, sx: 1.0, sy: 1.0, motion_sprite: Image::default(),
                 }).collect::<Vec<_>>();
+                let current = $m::CompanionWindow::get_family_sprites(self);
+                if let Some(model) = current.as_any().downcast_ref::<VecModel<$m::FamilySprite>>() {
+                    let count = rows.len();
+                    // Keep mounted rows during pose changes, depth edits, and arrivals.
+                    // Only new rows get the entrance fade.
+                    for (index, row) in rows.into_iter().enumerate() {
+                        if index < model.row_count() {
+                            model.set_row_data(index, row);
+                        } else {
+                            model.push(row);
+                        }
+                    }
+                    while model.row_count() > count {
+                        model.remove(model.row_count() - 1);
+                    }
+                    return;
+                }
                 $m::CompanionWindow::set_family_sprites(self, model!(rows));
             }
             fn update_family_motion(&self, sprites: &[(String, crate::presence::MemberMotion, Option<Image>)]) {

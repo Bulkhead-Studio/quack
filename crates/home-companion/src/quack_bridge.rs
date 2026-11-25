@@ -2118,7 +2118,7 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_character_height_changed(move |id, cm| {
-                c.invoke_touch("settings.patch", json!({ "character_heights_cm": { (id): cm } }));
+                c.invoke_touch("settings.patch", json!({ "character_heights_cm": [{ "id": id, "cm": cm }] }));
             });
         }
         {
@@ -3061,6 +3061,13 @@ impl QuackUiDriver {
             .map(|id| (id.clone(), None))
             .collect::<std::collections::BTreeMap<_, _>>();
         heights.extend(s.character_heights_cm.iter().map(|(id, &cm)| (id.clone(), Some(cm))));
+        let heights = heights
+            .into_iter()
+            .map(|(id, height)| match height {
+                Some(cm) => json!({ "id": id, "cm": cm }),
+                None => json!({ "id": id }),
+            })
+            .collect::<Vec<_>>();
         self.invoke_qa_restore(
             "settings.patch",
             json!({
@@ -4304,7 +4311,14 @@ impl QuackUiDriver {
         };
         self.stage_mood = mood;
         let now = Instant::now();
-        let track_arrivals = settings.character_visible
+        // The cropped greeting is a simulator prototype. Device presence updates
+        // still add and remove stage members through the normal roster.
+        #[cfg(feature = "qa")]
+        let arrival_fixture = self.controller.qa_home_fixture.is_some();
+        #[cfg(not(feature = "qa"))]
+        let arrival_fixture = false;
+        let track_arrivals = arrival_fixture
+            && settings.character_visible
             && settings.presence_auto_sync
             && config.arrival_animations_enabled()
             && matches!(mood, StageMood::Idle | StageMood::Music)
