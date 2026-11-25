@@ -221,6 +221,9 @@ pub struct PromptContextSnapshot {
     pub home_entities: Vec<String>,
     #[serde(default)]
     pub locale: LocaleConfig,
+    /// Optional ISO-639-1 spoken language hint from the triggering wake word (ADR 0018).
+    #[serde(default)]
+    pub wake_language_hint: Option<String>,
 }
 
 /// Loads editable prompt files from disk and assembles the runtime system prompt.
@@ -292,6 +295,17 @@ impl PromptAssembler {
                 "- Always reply in {} (ui_language={}). When calling `sounds_create`, include localized `titles` and `aliases` for [{spoken_codes}].\n",
                 crate::state::language_display_name(&locale.ui_language),
                 locale.ui_language,
+            ));
+        }
+        if let Some(hint) = snapshot
+            .wake_language_hint
+            .as_deref()
+            .map(crate::state::normalize_lang_tag)
+            .filter(|h| !h.is_empty())
+        {
+            let display = crate::state::language_display_name(&hint);
+            out.push_str(&format!(
+                "- wake_language_hint: {display} ({hint}). The user woke you with this language's wake phrase; bias speech recognition toward {display} and open in {display} unless they clearly speak another language.\n"
             ));
         }
         out.push_str("\n# Voice Rules\n");
@@ -404,6 +418,7 @@ mod tests {
             sounds_packs: vec!["duck".into(), "dump-truck".into()],
             home_entities: vec!["light.kitchen (Kitchen Light: off)".into()],
             locale: LocaleConfig::default(),
+            wake_language_hint: None,
         };
         let prompt = assembler.assemble(&snap, &mem, Some("duck"));
         assert!(prompt.contains("Custom Quack Persona."));
@@ -414,15 +429,17 @@ mod tests {
         assert!(!prompt.contains("Hebrew"), "OSS default locale must not hardcode Hebrew");
         assert!(!prompt.contains("Russian"), "OSS default locale must not hardcode Russian");
 
-        // Configured multilingual household locale renders dynamically into the prompt.
+        // Configured multilingual household locale + wake language hint renders dynamically.
         let mut multi = snap.clone();
         multi.locale = LocaleConfig {
             ui_language: "en".into(),
             spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
             follow_spoken_language: true,
         };
+        multi.wake_language_hint = Some("he".into());
         let multi_prompt = assembler.assemble(&multi, &mem, None);
         assert!(multi_prompt.contains("English, Hebrew (עברית), Russian (Русский)"));
+        assert!(multi_prompt.contains("wake_language_hint: Hebrew (עברית) (he)"));
         assert!(multi_prompt.contains("[en, he, ru]"));
     }
 

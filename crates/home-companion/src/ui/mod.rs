@@ -307,6 +307,59 @@ pub struct QuackSettingsView {
     pub can_undo: bool,
 }
 
+/// One wake-word card on Settings → Wake Words (`page == "wake-words"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WakeWordItemView {
+    pub id: String,
+    pub phrase: String,
+    pub subtitle: String,
+    pub active: bool,
+    pub user_recorded: bool,
+    pub can_add_voice: bool,
+    pub read_only: bool,
+}
+
+/// One localized 1-tap preset chip in Step 1 of the Wake Word enrollment overlay.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WakePresetItemView {
+    pub language_code: String,
+    pub language_label: String,
+    pub phrase: String,
+}
+
+/// Full snapshot of Settings → Wake Words (`page == "wake-words"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WakeWordsPageView {
+    pub items: Vec<WakeWordItemView>,
+    pub active_count: i32,
+    pub max_active: i32,
+    pub sensitivity: String,
+    pub toast: String,
+}
+
+/// Full snapshot of the 3-tap guided on-device Wake Word enrollment overlay.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WakeEnrollView {
+    pub open: bool,
+    pub step: i32,
+    pub phase: String,
+    pub phrase: String,
+    pub status_title: String,
+    pub feedback: String,
+    pub feedback_error: bool,
+    pub takes_done: i32,
+    pub takes_total: i32,
+    pub voice_clusters: i32,
+    pub can_add_voice: bool,
+    pub test_hits: i32,
+    pub heard_flash: bool,
+    pub can_save: bool,
+    pub selected_preset: i32,
+    pub custom_selected: bool,
+    pub presets: Vec<WakePresetItemView>,
+    pub wave: Vec<f32>,
+}
+
 /// The setters, getters and callbacks of `CompanionWindow` the body uses, with plain Rust
 /// types.
 pub trait Screen: Sized + 'static + webview::CasaScreen {
@@ -701,6 +754,20 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_brightness_changed(&self, f: impl Fn(i32) + 'static);
     fn on_quack_settings_undo(&self, f: impl Fn() + 'static);
     fn on_quack_wake_word_cycled(&self, f: impl Fn() + 'static);
+    fn set_wake_words_page(&self, v: &WakeWordsPageView);
+    fn set_wake_enroll(&self, v: &WakeEnrollView);
+    fn on_wake_word_toggled(&self, f: impl Fn(String, bool) + 'static);
+    fn on_wake_word_add_voice_clicked(&self, f: impl Fn(String) + 'static);
+    fn on_wake_word_deleted(&self, f: impl Fn(String) + 'static);
+    fn on_wake_sensitivity_selected(&self, f: impl Fn(String) + 'static);
+    fn on_wake_record_new_clicked(&self, f: impl Fn() + 'static);
+    fn on_wake_enroll_preset_selected(&self, f: impl Fn(i32) + 'static);
+    fn on_wake_enroll_custom_clicked(&self, f: impl Fn() + 'static);
+    fn on_wake_enroll_start_clicked(&self, f: impl Fn() + 'static);
+    fn on_wake_enroll_add_voice_clicked(&self, f: impl Fn() + 'static);
+    fn on_wake_enroll_rerecord_clicked(&self, f: impl Fn() + 'static);
+    fn on_wake_enroll_save_clicked(&self, f: impl Fn() + 'static);
+    fn on_wake_enroll_cancel_clicked(&self, f: impl Fn() + 'static);
 }
 
 /// A fact on the "Ricordi" page.
@@ -2450,6 +2517,113 @@ macro_rules! impl_screen {
             }
             fn on_quack_wake_word_cycled(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_wake_word_cycled(self, f)
+            }
+            fn set_wake_words_page(&self, v: &WakeWordsPageView) {
+                let rows: Vec<$m::WakeWordRow> = v
+                    .items
+                    .iter()
+                    .map(|item| $m::WakeWordRow {
+                        id: item.id.as_str().into(),
+                        phrase: bidi::wrap_rtl_isolate(&item.phrase).into(),
+                        subtitle: item.subtitle.as_str().into(),
+                        active: item.active,
+                        user_recorded: item.user_recorded,
+                        can_add_voice: item.can_add_voice,
+                        read_only: item.read_only,
+                    })
+                    .collect();
+                $m::CompanionWindow::set_wake_words_list(self, model!(rows));
+                $m::CompanionWindow::set_wake_words_active_count(self, v.active_count);
+                $m::CompanionWindow::set_wake_words_max_active(self, v.max_active);
+                $m::CompanionWindow::set_wake_words_sensitivity(self, v.sensitivity.as_str().into());
+                $m::CompanionWindow::set_wake_words_toast(self, v.toast.as_str().into());
+            }
+            fn set_wake_enroll(&self, v: &WakeEnrollView) {
+                $m::CompanionWindow::set_wake_enroll_open(self, v.open);
+                if !v.open {
+                    return;
+                }
+                $m::CompanionWindow::set_wake_enroll_step(self, v.step);
+                $m::CompanionWindow::set_wake_enroll_phase(self, v.phase.as_str().into());
+                $m::CompanionWindow::set_wake_enroll_phrase(
+                    self,
+                    bidi::wrap_rtl_isolate(&v.phrase).into(),
+                );
+                $m::CompanionWindow::set_wake_enroll_status(self, v.status_title.as_str().into());
+                $m::CompanionWindow::set_wake_enroll_feedback(self, v.feedback.as_str().into());
+                $m::CompanionWindow::set_wake_enroll_feedback_error(self, v.feedback_error);
+                $m::CompanionWindow::set_wake_enroll_takes_done(self, v.takes_done);
+                $m::CompanionWindow::set_wake_enroll_takes_total(self, v.takes_total);
+                $m::CompanionWindow::set_wake_enroll_voice_clusters(self, v.voice_clusters);
+                $m::CompanionWindow::set_wake_enroll_can_add_voice(self, v.can_add_voice);
+                $m::CompanionWindow::set_wake_enroll_test_hits(self, v.test_hits);
+                $m::CompanionWindow::set_wake_enroll_heard_flash(self, v.heard_flash);
+                $m::CompanionWindow::set_wake_enroll_can_save(self, v.can_save);
+                $m::CompanionWindow::set_wake_enroll_selected_preset(self, v.selected_preset);
+                $m::CompanionWindow::set_wake_enroll_custom_selected(self, v.custom_selected);
+                let presets: Vec<$m::WakePresetRow> = v
+                    .presets
+                    .iter()
+                    .map(|p| $m::WakePresetRow {
+                        language_code: p.language_code.as_str().into(),
+                        language_label: p.language_label.as_str().into(),
+                        phrase: bidi::wrap_rtl_isolate(&p.phrase).into(),
+                    })
+                    .collect();
+                $m::CompanionWindow::set_wake_enroll_presets(self, model!(presets));
+                let safe_wave: Vec<f32> = v
+                    .wave
+                    .iter()
+                    .map(|&val| if val.is_finite() { val.clamp(0.0, 1.0) } else { 0.04 })
+                    .collect();
+                let current_wave = $m::CompanionWindow::get_wake_enroll_wave(self);
+                if let Some(vm) = current_wave.as_any().downcast_ref::<VecModel<f32>>()
+                    && vm.row_count() == safe_wave.len()
+                {
+                    for (i, val) in safe_wave.iter().enumerate() {
+                        if vm.row_data(i) != Some(*val) {
+                            vm.set_row_data(i, *val);
+                        }
+                    }
+                } else {
+                    $m::CompanionWindow::set_wake_enroll_wave(self, model!(safe_wave));
+                }
+            }
+            fn on_wake_word_toggled(&self, f: impl Fn(String, bool) + 'static) {
+                $m::CompanionWindow::on_wake_word_toggled(self, move |id, on| f(id.into(), on))
+            }
+            fn on_wake_word_add_voice_clicked(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_wake_word_add_voice_clicked(self, move |id| f(id.into()))
+            }
+            fn on_wake_word_deleted(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_wake_word_deleted(self, move |id| f(id.into()))
+            }
+            fn on_wake_sensitivity_selected(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_wake_sensitivity_selected(self, move |s| f(s.into()))
+            }
+            fn on_wake_record_new_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_wake_record_new_clicked(self, f)
+            }
+            fn on_wake_enroll_preset_selected(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_wake_enroll_preset_selected(self, f)
+            }
+            fn on_wake_enroll_custom_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_wake_enroll_custom_clicked(self, f)
+            }
+            fn on_wake_enroll_start_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_wake_enroll_start_clicked(self, f)
+            }
+            fn on_wake_enroll_add_voice_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_wake_enroll_add_voice_clicked(self, f)
+            }
+            fn on_wake_enroll_rerecord_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_wake_enroll_rerecord_clicked(self, f)
+            }
+            fn on_wake_enroll_save_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_wake_enroll_save_clicked(self, f)
+            }
+            fn on_wake_enroll_cancel_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_wake_enroll_cancel_clicked(self, f)
             }
         }
     };

@@ -1,0 +1,989 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Pluggable, multi-engine, multi-language wake-word architecture (ADR 0015 & ADR 0018).
+//!
+//! Supports up to [`MAX_ACTIVE_WAKE_WORDS`] (4) simultaneous wake words/languages across
+//! neural `microWakeWord v2` (`.tflite` with a single shared `MwwFrontend`) and on-device
+//! `Rustpotter` (`.rpw` with shared MFCC/VAD and multi-speaker clusters).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::cpu::thread_cpu_seconds;
+use crate::ffi;
+use crate::rustpotter_ref::{
+    RPW_DEFAULT_MFCC_SIZE, RustpotterSpotter, RustpotterSpotterConfig, WakewordRef,
+};
+use crate::window::{Rules, SlidingWindow};
+use crate::{DetectorConfig, Error, FEATURES, Model, SAMPLE_RATE, Stats};
+
+/// Hard cap on simultaneously active wake words / languages (ADR 0018).
+pub const MAX_ACTIVE_WAKE_WORDS: usize = 4;
+
+const MIN_AUTO_ARENA: usize = 32 * 1024;
+
+/// Built-in and extensible wake engine backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeEngineKind {
+    MicroWakeWord,
+    Rustpotter,
+    External,
+}
+
+impl WakeEngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MicroWakeWord => "micro_wake_word",
+            Self::Rustpotter => "rustpotter",
+            Self::External => "external",
+        }
+    }
+}
+
+/// Household-friendly 3-level wake sensitivity mapped consistently across engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeSensitivityLevel {
+    Less,
+    #[default]
+    Normal,
+    More,
+}
+
+impl WakeSensitivityLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Less => "less",
+            Self::Normal => "normal",
+            Self::More => "more",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "less" | "low" => Some(Self::Less),
+            "normal" | "medium" | "default" => Some(Self::Normal),
+            "more" | "high" => Some(Self::More),
+            _ => None,
+        }
+    }
+
+    pub fn mww_cutoff(self, base: f32) -> f32 {
+        match self {
+            Self::Less => (base + 0.02).min(0.99).max(base),
+            Self::Normal => base,
+            Self::More => (base - 0.04).max(0.0),
+        }
+    }
+
+    pub fn rustpotter_delta(self) -> f32 {
+        match self {
+            Self::Less => 0.05,
+            Self::Normal => 0.0,
+            Self::More => -0.05,
+        }
+    }
+}
+
+/// Engine-agnostic wake-word metadata surfaced to Discovery, Settings, Tools, and MCP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeModelMeta {
+    pub id: String,
+    pub phrase: String,
+    pub engine: WakeEngineKind,
+    /// Primary artifact path (`.json` manifest for microWakeWord; `.rpw` or `.quack-wake.json` for Rustpotter).
+    pub path: PathBuf,
+    /// Additional speaker-cluster `.rpw` paths for multi-speaker Rustpotter wake words.
+    #[serde(default)]
+    pub cluster_paths: Vec<PathBuf>,
+    /// Optional ISO-639-1 spoken language hint (e.g. `"en"`, `"he"`, `"ru"`).
+    #[serde(default)]
+    pub language_hint: Option<String>,
+    /// True when created on-device in `<state_dir>/wakewords/` (deletable, supports `+ Voice`).
+    #[serde(default)]
+    pub user_recorded: bool,
+    /// Number of speaker voice clusters (1..=3 for Rustpotter; 0 for speaker-independent neural).
+    #[serde(default)]
+    pub voice_clusters: u8,
+    /// True when stored under read-only `/opt` or character directories.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Runtime slot specification passed into [`WakeManager`].
+#[derive(Debug, Clone)]
+pub struct WakeSlotSpec {
+    pub meta: WakeModelMeta,
+    pub detector_cfg: DetectorConfig,
+    pub sensitivity: WakeSensitivityLevel,
+}
+
+/// Enriched wake-word detection emitted by [`WakeManager`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WakeDetection {
+    pub id: String,
+    pub phrase: String,
+    pub engine: WakeEngineKind,
+    pub language_hint: Option<String>,
+    pub score: f32,
+    pub threshold: f32,
+    pub at_samples: u64,
+    pub at: Duration,
+}
+
+impl WakeDetection {
+    /// Positive margin above threshold used for deterministic tie-breaking across concurrent slots.
+    pub fn margin(&self) -> f32 {
+        self.score - self.threshold
+    }
+}
+
+/// Streaming multi-slot detector group for one engine kind (shares frontend DSP across slots).
+pub trait WakeDetectorGroup: Send {
+    fn kind(&self) -> WakeEngineKind;
+    fn feed(&mut self, samples: &[i16], at_samples: u64) -> Result<Option<WakeDetection>, Error>;
+    fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel);
+    fn reset(&mut self);
+    fn stats(&self) -> Stats;
+    fn slot_count(&self) -> usize;
+    /// Recommended pre-roll frames (20 ms each) so the first word after the wake phrase isn't clipped.
+    fn recommended_pre_roll_frames(&self) -> usize {
+        8
+    }
+}
+
+/// Pluggable wake engine factory (ADR 0015).
+pub trait WakeEngine: Send + Sync {
+    fn kind(&self) -> WakeEngineKind;
+    fn build_group(&self, slots: &[WakeSlotSpec]) -> Result<Box<dyn WakeDetectorGroup>, Error>;
+}
+
+// ---------------------------------------------------------------------------
+// Engine 1: Shared-frontend microWakeWord v2 group
+// ---------------------------------------------------------------------------
+
+struct MwwFrontendHandle(NonNull<ffi::MwwFrontend>);
+// SAFETY: exclusively owned by one thread (`MicroWakeWordGroup`).
+unsafe impl Send for MwwFrontendHandle {}
+
+impl Drop for MwwFrontendHandle {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `mww_frontend_new` and freed once.
+        unsafe { ffi::mww_frontend_free(self.0.as_ptr()) }
+    }
+}
+
+struct MwwModelSlot {
+    h: NonNull<ffi::MwwModel>,
+    meta: WakeModelMeta,
+    rules: Rules,
+    base_cutoff: f32,
+    cutoff: f32,
+    arena_size: usize,
+    arena_used: usize,
+    stride: usize,
+}
+
+// SAFETY: exclusively owned by `MicroWakeWordGroup`.
+unsafe impl Send for MwwModelSlot {}
+
+impl Drop for MwwModelSlot {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `mww_model_new` and freed once.
+        unsafe { ffi::mww_model_free(self.h.as_ptr()) }
+    }
+}
+
+impl MwwModelSlot {
+    fn new(spec: &WakeSlotSpec, model: &Model) -> Result<Self, Error> {
+        let micro = &model.manifest.micro;
+        let cfg = &spec.detector_cfg;
+        let (mut size, grow) = match cfg.arena_bytes {
+            Some(n) => (n, false),
+            None => (
+                micro
+                    .tensor_arena_size
+                    .max(MIN_AUTO_ARENA)
+                    .min(cfg.arena_max.max(1)),
+                true,
+            ),
+        };
+        let h = loop {
+            // SAFETY: valid model slice; shim copies bytes and returns NULL on failure.
+            let p = unsafe { ffi::mww_model_new(model.bytes.as_ptr(), model.bytes.len(), size) };
+            if let Some(h) = NonNull::new(p) {
+                break h;
+            }
+            // SAFETY: thread-local error query on the thread that called `mww_model_new`.
+            let code = unsafe { ffi::mww_last_error() };
+            let detail = ffi::last_message();
+            match code {
+                ffi::MWW_ERR_ARENA => {
+                    let next = (size * 3 / 2).min(cfg.arena_max);
+                    if !grow || next <= size {
+                        return Err(Error::Arena(size));
+                    }
+                    size = next;
+                }
+                ffi::MWW_ERR_OPS => {
+                    return Err(Error::Model(model.path.clone(), format!("ops: {detail}")));
+                }
+                ffi::MWW_ERR_MEMORY => {
+                    return Err(Error::Model(model.path.clone(), "out of memory".into()));
+                }
+                _ => return Err(Error::Model(model.path.clone(), detail)),
+            }
+        };
+        // SAFETY: valid handle.
+        let (arena_used, stride) = unsafe {
+            (
+                ffi::mww_model_arena_used(h.as_ptr()),
+                ffi::mww_model_stride(h.as_ptr()).max(1) as usize,
+            )
+        };
+        let base_cutoff = cfg
+            .cutoff
+            .unwrap_or(micro.probability_cutoff)
+            .clamp(0.0, 1.0);
+        let cutoff = spec.sensitivity.mww_cutoff(base_cutoff);
+        let window = cfg.window.unwrap_or(micro.sliding_window_size).max(1);
+        let cooloff = SlidingWindow::cooloff_invocations(
+            cfg.cooloff.as_secs_f64(),
+            micro.feature_step_size,
+            stride,
+        );
+        let refractory_samples = (cfg.refractory.as_secs_f64() * SAMPLE_RATE as f64).round() as u64;
+        log::info!(
+            "wake slot {} (microWakeWord, shared frontend): arena {size} B ({arena_used} used), stride {stride}, cutoff {cutoff:.2}, lang={:?}",
+            spec.meta.id,
+            spec.meta.language_hint
+        );
+        Ok(Self {
+            h,
+            meta: spec.meta.clone(),
+            rules: Rules::new(SlidingWindow::new(cutoff, window, cooloff), refractory_samples),
+            base_cutoff,
+            cutoff,
+            arena_size: size,
+            arena_used,
+            stride,
+        })
+    }
+
+    fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {
+        let next = sensitivity.mww_cutoff(self.base_cutoff);
+        self.rules.window.set_cutoff(next);
+        self.cutoff = next;
+    }
+
+    fn reset(&mut self) {
+        // SAFETY: valid handle.
+        let rc = unsafe { ffi::mww_model_reset(self.h.as_ptr()) };
+        if rc != 0 {
+            log::warn!("wake slot {}: model reset failed", self.meta.id);
+        }
+        self.rules.reset();
+    }
+}
+
+struct MwwStepBucket {
+    frontend: MwwFrontendHandle,
+    slots: Vec<MwwModelSlot>,
+}
+
+/// Runs 1..=N `microWakeWord v2` models sharing a single `MwwFrontend` per `feature_step_size`.
+pub struct MicroWakeWordGroup {
+    buckets: Vec<MwwStepBucket>,
+    stats: Stats,
+}
+
+impl MicroWakeWordGroup {
+    pub fn new(slots: &[WakeSlotSpec]) -> Result<Self, Error> {
+        let mut by_step: BTreeMap<u32, Vec<MwwModelSlot>> = BTreeMap::new();
+        for spec in slots {
+            match Model::load(&spec.meta.path) {
+                Ok(model) => {
+                    let step_ms = model.manifest.micro.feature_step_size;
+                    match MwwModelSlot::new(spec, &model) {
+                        Ok(slot) => by_step.entry(step_ms).or_default().push(slot),
+                        Err(e) => {
+                            log::warn!(
+                                "wake_slot_load_error: skipping microWakeWord slot {}: {e}",
+                                spec.meta.id
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!(
+                        "wake_slot_load_error: skipping microWakeWord slot {} ({}): {e}",
+                        spec.meta.id,
+                        spec.meta.path.display()
+                    );
+                }
+            }
+        }
+        let mut buckets = Vec::with_capacity(by_step.len());
+        for (step_ms, step_slots) in by_step {
+            let step_i32 = i32::try_from(step_ms).map_err(|_| {
+                Error::Manifest(PathBuf::from("micro_wake_word"), "step_ms out of range".into())
+            })?;
+            // SAFETY: valid step_ms.
+            let fp = unsafe { ffi::mww_frontend_new(step_i32) };
+            let frontend = NonNull::new(fp).map(MwwFrontendHandle).ok_or_else(|| {
+                Error::Model(
+                    PathBuf::from("micro_wake_word"),
+                    format!("frontend init failed: {}", ffi::last_message()),
+                )
+            })?;
+            buckets.push(MwwStepBucket {
+                frontend,
+                slots: step_slots,
+            });
+        }
+        Ok(Self {
+            buckets,
+            stats: Stats::default(),
+        })
+    }
+
+    pub fn slot_arenas(&self) -> Vec<(String, usize, usize, usize)> {
+        self.buckets
+            .iter()
+            .flat_map(|b| b.slots.iter())
+            .map(|s| (s.meta.id.clone(), s.arena_used, s.arena_size, s.stride))
+            .collect()
+    }
+}
+
+impl WakeDetectorGroup for MicroWakeWordGroup {
+    fn kind(&self) -> WakeEngineKind {
+        WakeEngineKind::MicroWakeWord
+    }
+
+    fn feed(&mut self, samples: &[i16], at_samples_start: u64) -> Result<Option<WakeDetection>, Error> {
+        let cpu0 = thread_cpu_seconds();
+        let mut best: Option<WakeDetection> = None;
+        let mut slice = [0i8; FEATURES];
+        let mut invoke_err = false;
+
+        for bucket in &mut self.buckets {
+            let mut off = 0usize;
+            while off < samples.len() {
+                let mut consumed = 0usize;
+                let rest = &samples[off..];
+                // SAFETY: valid handle, live slice & output buffer.
+                let frc = unsafe {
+                    ffi::mww_frontend_process(
+                        bucket.frontend.0.as_ptr(),
+                        rest.as_ptr(),
+                        rest.len(),
+                        &mut consumed,
+                        slice.as_mut_ptr(),
+                    )
+                };
+                off += consumed.min(rest.len());
+                if frc < 0 {
+                    invoke_err = true;
+                    break;
+                }
+                if frc == 0 {
+                    break;
+                }
+                let at_samples = at_samples_start + off as u64;
+                for slot in &mut bucket.slots {
+                    let mut prob = 0u8;
+                    // SAFETY: valid handle and slice of MWW_FEATURES int8 values.
+                    let mrc = unsafe {
+                        ffi::mww_model_push_slice(slot.h.as_ptr(), slice.as_ptr(), &mut prob)
+                    };
+                    if mrc < 0 {
+                        invoke_err = true;
+                        continue;
+                    }
+                    if mrc == 1 {
+                        self.stats.invocations += 1;
+                        let hit = slot.rules.push(prob, at_samples);
+                        if let Some(mean) = slot.rules.window.take_near() {
+                            log::info!("wake word {}: near miss, window mean {mean:.3}", slot.meta.id);
+                        }
+                        if hit {
+                            self.stats.detections += 1;
+                            let candidate = WakeDetection {
+                                id: slot.meta.id.clone(),
+                                phrase: slot.meta.phrase.clone(),
+                                engine: WakeEngineKind::MicroWakeWord,
+                                language_hint: slot.meta.language_hint.clone(),
+                                score: prob as f32 / 255.0,
+                                threshold: slot.cutoff,
+                                at_samples,
+                                at: Duration::from_secs_f64(at_samples as f64 / SAMPLE_RATE as f64),
+                            };
+                            if best
+                                .as_ref()
+                                .is_none_or(|cur| candidate.margin() > cur.margin())
+                            {
+                                best = Some(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.stats.samples += samples.len() as u64;
+        self.stats.cpu_s += thread_cpu_seconds() - cpu0;
+        if invoke_err {
+            Err(Error::Invoke)
+        } else {
+            Ok(best)
+        }
+    }
+
+    fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {
+        for bucket in &mut self.buckets {
+            for slot in &mut bucket.slots {
+                slot.set_sensitivity(sensitivity);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        for bucket in &mut self.buckets {
+            // SAFETY: valid handle.
+            unsafe { ffi::mww_frontend_reset(bucket.frontend.0.as_ptr()) };
+            for slot in &mut bucket.slots {
+                slot.reset();
+            }
+        }
+    }
+
+    fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    fn slot_count(&self) -> usize {
+        self.buckets.iter().map(|b| b.slots.len()).sum()
+    }
+}
+
+pub struct MicroWakeWordEngine;
+
+impl WakeEngine for MicroWakeWordEngine {
+    fn kind(&self) -> WakeEngineKind {
+        WakeEngineKind::MicroWakeWord
+    }
+
+    fn build_group(&self, slots: &[WakeSlotSpec]) -> Result<Box<dyn WakeDetectorGroup>, Error> {
+        Ok(Box::new(MicroWakeWordGroup::new(slots)?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine 2: Lean zero-alloc Rustpotter (.rpw) group with multi-speaker clusters
+// ---------------------------------------------------------------------------
+
+struct RustpotterDimBucket {
+    spotter: RustpotterSpotter,
+    metas: Vec<WakeModelMeta>,
+}
+
+/// Runs 1..=N `Rustpotter` `.rpw` wake words sharing one MFCC/VAD frontend per `mfcc_size`.
+pub struct RustpotterGroup {
+    buckets: Vec<RustpotterDimBucket>,
+    stats: Stats,
+}
+
+impl RustpotterGroup {
+    pub fn new(slots: &[WakeSlotSpec]) -> Result<Self, Error> {
+        let mut by_dim: BTreeMap<u16, Vec<(WakeModelMeta, Vec<WakewordRef>, WakeSensitivityLevel)>> =
+            BTreeMap::new();
+        for spec in slots {
+            let paths = if spec.meta.cluster_paths.is_empty() {
+                vec![spec.meta.path.clone()]
+            } else {
+                spec.meta.cluster_paths.clone()
+            };
+            let mut clusters = Vec::new();
+            for p in &paths {
+                match WakewordRef::load_from_file(p) {
+                    Ok(mut rpw) => {
+                        if let Some(cut) = spec.detector_cfg.cutoff {
+                            rpw.threshold = Some(cut);
+                        }
+                        clusters.push(rpw);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "wake_slot_load_error: skipping rustpotter cluster {} for {}: {e}",
+                            p.display(),
+                            spec.meta.id
+                        );
+                    }
+                }
+            }
+            if clusters.is_empty() {
+                continue;
+            }
+            let dim = clusters[0].mfcc_size;
+            clusters.retain(|c| c.mfcc_size == dim);
+            by_dim
+                .entry(dim)
+                .or_default()
+                .push((spec.meta.clone(), clusters, spec.sensitivity));
+        }
+
+        let mut buckets = Vec::with_capacity(by_dim.len());
+        for (dim, entries) in by_dim {
+            let mut spotter = RustpotterSpotter::new(RustpotterSpotterConfig {
+                mfcc_size: dim,
+                ..Default::default()
+            });
+            let mut metas = Vec::with_capacity(entries.len());
+            let mut sens = WakeSensitivityLevel::Normal;
+            for (meta, clusters, s) in entries {
+                sens = s;
+                let n_clusters = clusters.len();
+                if let Err(e) = spotter.add_slot(clusters) {
+                    log::warn!(
+                        "wake_slot_load_error: skipping rustpotter slot {}: {e}",
+                        meta.id
+                    );
+                    continue;
+                }
+                log::info!(
+                    "wake slot {} (rustpotter, shared MFCC dim={dim}): {n_clusters} voice cluster(s), lang={:?}",
+                    meta.id,
+                    meta.language_hint
+                );
+                metas.push(meta);
+            }
+            spotter.set_sensitivity_delta(sens.rustpotter_delta());
+            if !metas.is_empty() {
+                buckets.push(RustpotterDimBucket { spotter, metas });
+            }
+        }
+        Ok(Self {
+            buckets,
+            stats: Stats::default(),
+        })
+    }
+
+    /// Construct a lightweight live-test group directly from in-memory `WakewordRef` clusters.
+    pub fn from_in_memory(
+        id: String,
+        phrase: String,
+        language_hint: Option<String>,
+        clusters: Vec<WakewordRef>,
+        sensitivity: WakeSensitivityLevel,
+    ) -> Result<Self, Error> {
+        let dim = clusters
+            .first()
+            .map(|c| c.mfcc_size)
+            .unwrap_or(RPW_DEFAULT_MFCC_SIZE);
+        let mut spotter = RustpotterSpotter::new(RustpotterSpotterConfig {
+            mfcc_size: dim,
+            ..Default::default()
+        });
+        spotter
+            .add_slot(clusters)
+            .map_err(|e| Error::Model(PathBuf::from(&id), e))?;
+        spotter.set_sensitivity_delta(sensitivity.rustpotter_delta());
+        let meta = WakeModelMeta {
+            id,
+            phrase,
+            engine: WakeEngineKind::Rustpotter,
+            path: PathBuf::new(),
+            cluster_paths: Vec::new(),
+            language_hint,
+            user_recorded: true,
+            voice_clusters: 1,
+            read_only: false,
+        };
+        Ok(Self {
+            buckets: vec![RustpotterDimBucket {
+                spotter,
+                metas: vec![meta],
+            }],
+            stats: Stats::default(),
+        })
+    }
+}
+
+impl WakeDetectorGroup for RustpotterGroup {
+    fn kind(&self) -> WakeEngineKind {
+        WakeEngineKind::Rustpotter
+    }
+
+    fn feed(&mut self, samples: &[i16], at_samples_start: u64) -> Result<Option<WakeDetection>, Error> {
+        let cpu0 = thread_cpu_seconds();
+        let mut best: Option<WakeDetection> = None;
+        let at_samples = at_samples_start + samples.len() as u64;
+        for bucket in &mut self.buckets {
+            if let Some(hit) = bucket.spotter.feed_i16(samples)
+                && let Some(meta) = bucket.metas.get(hit.slot_index)
+            {
+                self.stats.detections += 1;
+                let candidate = WakeDetection {
+                    id: meta.id.clone(),
+                    phrase: meta.phrase.clone(),
+                    engine: WakeEngineKind::Rustpotter,
+                    language_hint: meta.language_hint.clone(),
+                    score: hit.score,
+                    threshold: hit.threshold,
+                    at_samples,
+                    at: Duration::from_secs_f64(at_samples as f64 / SAMPLE_RATE as f64),
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|cur| candidate.margin() > cur.margin())
+                {
+                    best = Some(candidate);
+                }
+            }
+        }
+        self.stats.invocations = self.buckets.iter().map(|b| b.spotter.invocations).sum();
+        self.stats.samples += samples.len() as u64;
+        self.stats.cpu_s += thread_cpu_seconds() - cpu0;
+        Ok(best)
+    }
+
+    fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {
+        let delta = sensitivity.rustpotter_delta();
+        for bucket in &mut self.buckets {
+            bucket.spotter.set_sensitivity_delta(delta);
+        }
+    }
+
+    fn reset(&mut self) {
+        for bucket in &mut self.buckets {
+            bucket.spotter.reset();
+        }
+    }
+
+    fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    fn slot_count(&self) -> usize {
+        self.buckets.iter().map(|b| b.metas.len()).sum()
+    }
+
+    fn recommended_pre_roll_frames(&self) -> usize {
+        20 // 400 ms pre-roll covers non-eager countdown cleanly
+    }
+}
+
+pub struct RustpotterEngine;
+
+impl WakeEngine for RustpotterEngine {
+    fn kind(&self) -> WakeEngineKind {
+        WakeEngineKind::Rustpotter
+    }
+
+    fn build_group(&self, slots: &[WakeSlotSpec]) -> Result<Box<dyn WakeDetectorGroup>, Error> {
+        Ok(Box::new(RustpotterGroup::new(slots)?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WakeManager: coordinates up to 4 concurrent active wake slots across engines
+// ---------------------------------------------------------------------------
+
+pub struct WakeManager {
+    groups: Vec<Box<dyn WakeDetectorGroup>>,
+    active_metas: Vec<WakeModelMeta>,
+    total_samples: u64,
+    refractory_samples: u64,
+    last_reported: Option<u64>,
+    stats: Stats,
+}
+
+impl WakeManager {
+    /// Builds a multi-engine [`WakeManager`] from up to [`MAX_ACTIVE_WAKE_WORDS`] slot specs.
+    /// Individual corrupt/missing slots are logged and skipped without failing healthy slots.
+    pub fn from_slots(slots: &[WakeSlotSpec], refractory: Duration) -> Result<Self, Error> {
+        let capped = &slots[..slots.len().min(MAX_ACTIVE_WAKE_WORDS)];
+        if slots.len() > MAX_ACTIVE_WAKE_WORDS {
+            log::warn!(
+                "requested {} active wake words; capping to MAX_ACTIVE_WAKE_WORDS={}",
+                slots.len(),
+                MAX_ACTIVE_WAKE_WORDS
+            );
+        }
+        let mww_specs: Vec<WakeSlotSpec> = capped
+            .iter()
+            .filter(|s| s.meta.engine == WakeEngineKind::MicroWakeWord)
+            .cloned()
+            .collect();
+        let rpw_specs: Vec<WakeSlotSpec> = capped
+            .iter()
+            .filter(|s| s.meta.engine == WakeEngineKind::Rustpotter)
+            .cloned()
+            .collect();
+
+        let mut groups: Vec<Box<dyn WakeDetectorGroup>> = Vec::new();
+        if !mww_specs.is_empty() {
+            let g = MicroWakeWordEngine.build_group(&mww_specs)?;
+            if g.slot_count() > 0 {
+                groups.push(g);
+            }
+        }
+        if !rpw_specs.is_empty() {
+            let g = RustpotterEngine.build_group(&rpw_specs)?;
+            if g.slot_count() > 0 {
+                groups.push(g);
+            }
+        }
+        let active_metas = capped.iter().map(|s| s.meta.clone()).collect();
+        Ok(Self {
+            groups,
+            active_metas,
+            total_samples: 0,
+            refractory_samples: (refractory.as_secs_f64() * SAMPLE_RATE as f64).round() as u64,
+            last_reported: None,
+            stats: Stats::default(),
+        })
+    }
+
+    pub fn from_groups(
+        groups: Vec<Box<dyn WakeDetectorGroup>>,
+        active_metas: Vec<WakeModelMeta>,
+        refractory: Duration,
+    ) -> Self {
+        Self {
+            groups,
+            active_metas,
+            total_samples: 0,
+            refractory_samples: (refractory.as_secs_f64() * SAMPLE_RATE as f64).round() as u64,
+            last_reported: None,
+            stats: Stats::default(),
+        }
+    }
+
+    pub fn feed(&mut self, samples: &[i16]) -> Result<Option<WakeDetection>, Error> {
+        let start = self.total_samples;
+        let mut winner: Option<WakeDetection> = None;
+        let mut last_err = None;
+        for g in &mut self.groups {
+            match g.feed(samples, start) {
+                Ok(Some(det)) => {
+                    if winner
+                        .as_ref()
+                        .is_none_or(|cur| det.margin() > cur.margin())
+                    {
+                        winner = Some(det);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        self.total_samples += samples.len() as u64;
+        self.stats.samples = self.total_samples;
+        self.stats.invocations = self.groups.iter().map(|g| g.stats().invocations).sum();
+        self.stats.cpu_s = self.groups.iter().map(|g| g.stats().cpu_s).sum();
+
+        if let Some(det) = winner {
+            if let Some(last) = self.last_reported
+                && det.at_samples.saturating_sub(last) < self.refractory_samples
+            {
+                log::debug!("wake manager: suppressed detection {} inside global refractory", det.id);
+                return Ok(None);
+            }
+            self.last_reported = Some(det.at_samples);
+            self.stats.detections += 1;
+            return Ok(Some(det));
+        }
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+        Ok(None)
+    }
+
+    pub fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {
+        for g in &mut self.groups {
+            g.set_sensitivity(sensitivity);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for g in &mut self.groups {
+            g.reset();
+        }
+        self.last_reported = None;
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.groups.iter().map(|g| g.slot_count()).sum()
+    }
+
+    pub fn active_metas(&self) -> &[WakeModelMeta] {
+        &self.active_metas
+    }
+
+    pub fn recommended_pre_roll_frames(&self) -> usize {
+        self.groups
+            .iter()
+            .map(|g| g.recommended_pre_roll_frames())
+            .max()
+            .unwrap_or(8)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active_count() == 0
+    }
+}
+
+/// Inspect a single microWakeWord v2 `.json` manifest into [`WakeModelMeta`].
+pub fn inspect_mww_manifest(path: &Path, read_only: bool) -> Option<WakeModelMeta> {
+    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if v.get("type").and_then(|t| t.as_str()) != Some("micro") {
+        return None;
+    }
+    let model_file = v.get("model").and_then(|m| m.as_str())?;
+    let tflite_path = path.parent()?.join(model_file);
+    if !tflite_path.is_file() {
+        return None;
+    }
+    let id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    let phrase = v
+        .get("wake_word")
+        .and_then(|w| w.as_str())
+        .unwrap_or(&id)
+        .trim()
+        .to_string();
+    let language_hint = v
+        .get("trained_languages")
+        .and_then(|l| l.as_array())
+        .and_then(|arr| {
+            if arr.len() == 1 {
+                arr[0].as_str().map(|s| s.trim().to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .filter(|s| !s.is_empty());
+    Some(WakeModelMeta {
+        id,
+        phrase,
+        engine: WakeEngineKind::MicroWakeWord,
+        path: path.to_path_buf(),
+        cluster_paths: Vec::new(),
+        language_hint,
+        user_recorded: false,
+        voice_clusters: 0,
+        read_only,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Detector, wav};
+
+    fn fixture_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[test]
+    fn shared_frontend_matches_standalone_detector_bit_for_bit() {
+        let manifest = fixture_root().join("../../characters/alfred/wakeword/okay_alfred.json");
+        let wav_path = fixture_root().join("fixtures/alfred/amy_okay_alfred.wav");
+        if !manifest.is_file() || !wav_path.is_file() {
+            return;
+        }
+        let samples = wav::read_16k(&wav_path, Some(0)).unwrap();
+        let model = Model::load(&manifest).unwrap();
+        let mut standalone = Detector::new(&model, &DetectorConfig::default()).unwrap();
+        let mut det_standalone = None;
+        for c in samples.chunks(320) {
+            if let Some(d) = standalone.feed(c).unwrap() {
+                det_standalone = Some(d);
+                break;
+            }
+        }
+        let det_standalone = det_standalone.expect("standalone detection");
+
+        let meta = inspect_mww_manifest(&manifest, true).unwrap();
+        let spec = WakeSlotSpec {
+            meta,
+            detector_cfg: DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let mut mgr = WakeManager::from_slots(&[spec], Duration::from_secs(2)).unwrap();
+        let mut det_shared = None;
+        for c in samples.chunks(320) {
+            if let Some(d) = mgr.feed(c).unwrap() {
+                det_shared = Some(d);
+                break;
+            }
+        }
+        let det_shared = det_shared.expect("shared frontend detection");
+        assert_eq!(det_shared.at_samples, det_standalone.at_samples);
+        assert!((det_shared.score - det_standalone.probability).abs() < 1e-6);
+        assert_eq!(det_shared.language_hint.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn four_concurrent_slots_and_corrupt_slot_isolation() {
+        let alfred = fixture_root().join("../../characters/alfred/wakeword/okay_alfred.json");
+        let stop = fixture_root().join("../../characters/alfred/stopword/stop.json");
+        let basta = fixture_root().join("../../characters/alfred/stopword/basta.json");
+        let wav_path = fixture_root().join("fixtures/alfred/amy_okay_alfred.wav");
+        if !alfred.is_file() || !stop.is_file() || !basta.is_file() || !wav_path.is_file() {
+            return;
+        }
+        let bad = WakeSlotSpec {
+            meta: WakeModelMeta {
+                id: "broken_slot".into(),
+                phrase: "Broken".into(),
+                engine: WakeEngineKind::MicroWakeWord,
+                path: PathBuf::from("/nonexistent/broken.json"),
+                cluster_paths: Vec::new(),
+                language_hint: None,
+                user_recorded: false,
+                voice_clusters: 0,
+                read_only: false,
+            },
+            detector_cfg: DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let make_spec = |p: &Path| WakeSlotSpec {
+            meta: inspect_mww_manifest(p, true).unwrap(),
+            detector_cfg: DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let mut mgr = WakeManager::from_slots(
+            &[bad, make_spec(&alfred), make_spec(&stop), make_spec(&basta)],
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        // Corrupt slot skipped, 3 valid slots share 1 frontend cleanly.
+        assert_eq!(mgr.active_count(), 3);
+
+        let samples = wav::read_16k(&wav_path, Some(0)).unwrap();
+        let hit = samples
+            .chunks(320)
+            .find_map(|c| mgr.feed(c).unwrap())
+            .expect("expected okay_alfred hit among concurrent slots");
+        assert_eq!(hit.id, "okay_alfred");
+    }
+}

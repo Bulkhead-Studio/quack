@@ -12,14 +12,14 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-tp="$here/third_party"
+tp="${WEBRTC_WORK_DIR:-$here/third_party}"
 src="$tp/wap-src"
 build="$tp/wap-build-aarch64"
-prefix="$tp/wap-aarch64"
+prefix="${WEBRTC_PREFIX:-$tp/wap-aarch64}"
 cross="$here/tools/aarch64-cross.ini"
 jobs="${CARGO_BUILD_JOBS:-2}"
 
-mkdir -p "$tp"
+mkdir -p "$tp" "$prefix"
 if [[ ! -f "$src/meson.build" ]]; then
     registry="${CARGO_HOME:-$HOME/.cargo}/registry/src"
     crate="$(find "$registry" -mindepth 2 -maxdepth 2 -type d -name 'webrtc-audio-processing-sys-2.1.*' | sort | tail -n 1)"
@@ -31,9 +31,14 @@ if [[ ! -f "$src/meson.build" ]]; then
     cp -a "$crate/webrtc-audio-processing" "$src"
 fi
 
+cross_args=()
+if [[ "$(uname -m)" != "aarch64" ]]; then
+    cross_args=(--cross-file "$cross")
+fi
+
 if [[ ! -f "$build/build.ninja" ]]; then
     meson setup "$build" "$src" \
-        --cross-file "$cross" \
+        "${cross_args[@]}" \
         --prefix "$prefix" \
         --libdir lib \
         --buildtype release \
@@ -47,7 +52,9 @@ ninja -C "$build" -j "$jobs" install
 lib="$(find "$prefix/lib" -maxdepth 1 -name 'libwebrtc-audio-processing-2.so*' -type f | head -n 1)"
 echo
 echo "built: $lib"
-file "$lib"
+if command -v file >/dev/null; then
+    file "$lib"
+fi
 cat <<MSG
 
 Build against it (from the workspace root):

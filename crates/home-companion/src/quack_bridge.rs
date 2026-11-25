@@ -48,18 +48,21 @@ use serde_json::{Value, json};
 use slint::{Color, Image};
 
 use crate::camera_ui::CameraPrivacyMonitor;
-use crate::config::{Config, FocusCfg};
-use crate::core::{CoreEvent, UiCommand, UiEvent};
+use crate::config::{Config, FocusCfg, QuackWakeCfg};
+use crate::core::{CoreEvent, MicControl, UiCommand, UiEvent};
 use crate::presence::{self, GatheringSpriteLoader, PresenceConfig, PresenceRoster, StageMode};
+use crate::ui::bidi::wrap_rtl_isolate;
 use crate::ui::character_switch::{
     CharacterSwitcher, discover_character_packs,
 };
 use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{
     CardView, CharacterTileView, HomeSceneView, HomeTileView, JobCardView, MusicView,
-    QuackSettingsView, Screen, SoundPackTileView, TimerLineView,
+    QuackSettingsView, Screen, SoundPackTileView, TimerLineView, WakeEnrollView,
+    WakePresetItemView, WakeWordItemView, WakeWordsPageView,
 };
 use crate::volume::VolumeRequest;
+use crate::wake_enroll::WakeEnrollController;
 
 /// 20 ms of 16 kHz mono 16-bit PCM = 320 samples = 640 bytes.
 const VOICE_PCM16_CHUNK_BYTES: usize = 640;
@@ -117,8 +120,11 @@ pub struct QuackApplianceController {
     state_dir: PathBuf,
     character_dir: PathBuf,
     configured_wake_model: String,
+    wake_cfg: QuackWakeCfg,
     wake_detector_cfg: wakeword::DetectorConfig,
     wake_models: Arc<Mutex<Vec<crate::wake_models::WakeWordModelInfo>>>,
+    wake_enroll: Arc<Mutex<Option<Arc<WakeEnrollController>>>>,
+    wake_toast: Arc<Mutex<Option<(String, Instant)>>>,
     youtube_pairing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg(feature = "qa")]
     qa_tx: tokio::sync::mpsc::Sender<crate::quack_qa::Request>,
@@ -272,12 +278,18 @@ impl QuackApplianceController {
             state_dir: cfg.state_dir(),
             character_dir: PathBuf::from(&cfg.character.dir),
             configured_wake_model: cfg.wake_word.model.clone(),
+            wake_cfg: cfg.quack.wake.clone(),
             wake_detector_cfg: cfg.detector_config(),
-            wake_models: Arc::new(Mutex::new(crate::wake_models::discover_wake_models(
-                &cfg.state_dir(),
-                Path::new(&cfg.character.dir),
-                &cfg.wake_word.model,
-            ))),
+            wake_models: Arc::new(Mutex::new(
+                crate::wake_models::discover_wake_models_with_config(
+                    &cfg.state_dir(),
+                    Path::new(&cfg.character.dir),
+                    &cfg.wake_word.model,
+                    &cfg.quack.wake,
+                ),
+            )),
+            wake_enroll: Arc::new(Mutex::new(None)),
+            wake_toast: Arc::new(Mutex::new(None)),
             voice_speaking: Arc::new(AtomicBool::new(false)),
             live_turns: Arc::new(Mutex::new(0)),
             voice_sound_boundary: Arc::new(AtomicU64::new(0)),
@@ -294,6 +306,16 @@ impl QuackApplianceController {
         });
         controller.start_home_refresh(production.then(|| cfg.clone()));
         controller.start_camera_discovery(cfg, production);
+        controller.runtime.ctx.attach_wake_backend(Arc::new(QuackWakeBackend {
+            state_dir: controller.state_dir.clone(),
+            character_dir: controller.character_dir.clone(),
+            configured_wake_model: controller.configured_wake_model.clone(),
+            wake_cfg: controller.wake_cfg.clone(),
+            wake_models: Arc::clone(&controller.wake_models),
+            wake_enroll: Arc::clone(&controller.wake_enroll),
+            runtime: Arc::clone(&controller.runtime),
+            ui_dirty: Arc::clone(&controller.ui_dirty),
+        }));
         Ok(controller)
     }
 
@@ -467,6 +489,7 @@ impl QuackApplianceController {
         let state_dir = self.state_dir.clone();
         let character_dir = self.character_dir.clone();
         let configured_wake_model = self.configured_wake_model.clone();
+        let wake_cfg = self.wake_cfg.clone();
         let wake_models = Arc::clone(&self.wake_models);
         self.tokio_rt.spawn(async move {
             loop {
@@ -480,6 +503,7 @@ impl QuackApplianceController {
                 let state_dir = state_dir.clone();
                 let character_dir = character_dir.clone();
                 let configured_wake_model = configured_wake_model.clone();
+                let wake_cfg = wake_cfg.clone();
                 let wake_models = Arc::clone(&wake_models);
                 if let Err(err) = tokio::task::spawn_blocking(move || {
                     if !worker_ctx.home_configured()
@@ -537,10 +561,11 @@ impl QuackApplianceController {
                         &presence_config,
                     );
                     *roster.lock().unwrap() = Some(roster_next);
-                    let discovered_wake = crate::wake_models::discover_wake_models(
+                    let discovered_wake = crate::wake_models::discover_wake_models_with_config(
                         &state_dir,
                         &character_dir,
                         &configured_wake_model,
+                        &wake_cfg,
                     );
                     *wake_models.lock().unwrap() = discovered_wake;
                 })
@@ -578,30 +603,172 @@ impl QuackApplianceController {
         &self.language
     }
 
-    /// Cached list of installed post-install + bundled microWakeWord v2 models (zero UI-thread I/O).
+    /// Cached list of installed post-install + bundled wake-word models (mWW v2 + Rustpotter).
     pub fn available_wake_models(&self) -> Vec<crate::wake_models::WakeWordModelInfo> {
         self.wake_models.lock().unwrap().clone()
     }
 
-    /// Re-scan wake word directories off the UI thread so post-install drop-ins appear live.
+    /// Re-scan wake word directories off the UI thread so post-install drop-ins & recordings appear live.
     pub fn refresh_wake_models(&self) {
-        let discovered = crate::wake_models::discover_wake_models(
+        let discovered = crate::wake_models::discover_wake_models_with_config(
             &self.state_dir,
             &self.character_dir,
             &self.configured_wake_model,
+            &self.wake_cfg,
         );
         *self.wake_models.lock().unwrap() = discovered;
     }
 
-    /// Resolve the active wake word model for current settings (in-memory only).
-    pub fn active_wake_model(&self) -> Option<crate::wake_models::WakeWordModelInfo> {
+    /// Attaches the live on-device wake-word enrollment worker consuming frames from `wake_thread`.
+    pub fn attach_wake_enrollment(
+        &self,
+        mic: Arc<MicControl>,
+        frames_rx: std::sync::mpsc::Receiver<audio::CaptureFrame>,
+    ) {
+        let wakewords_dir = self.state_dir.join("wakewords");
+        let state_dir = self.state_dir.clone();
+        let character_dir = self.character_dir.clone();
+        let configured_wake_model = self.configured_wake_model.clone();
+        let wake_cfg = self.wake_cfg.clone();
+        let wake_models = Arc::clone(&self.wake_models);
+        let runtime = Arc::clone(&self.runtime);
+        let touch_tx = self.touch_tx.clone();
+        let wake_toast = Arc::clone(&self.wake_toast);
+        let ui_dirty = Arc::clone(&self.ui_dirty);
+        let on_saved = Arc::new(move |saved_id: String, saved_phrase: String| {
+            let discovered = crate::wake_models::discover_wake_models_with_config(
+                &state_dir,
+                &character_dir,
+                &configured_wake_model,
+                &wake_cfg,
+            );
+            let settings = runtime.ctx.settings.get();
+            let mut active: Vec<String> = crate::wake_models::resolve_active_wake_models(
+                &discovered,
+                &settings.active_wake_words,
+                settings.wake_word.as_deref(),
+                &wake_cfg.active,
+                &configured_wake_model,
+                wake_cfg.max_active,
+            )
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+            *wake_models.lock().unwrap() = discovered;
+            let max_cap = wake_cfg.max_active.clamp(1, wakeword::MAX_ACTIVE_WAKE_WORDS);
+            if active.contains(&saved_id) {
+                let _ = touch_tx.send(("wake.set_active", json!({ "ids": active })));
+                *wake_toast.lock().unwrap() = Some((
+                    format!("Updated \"{saved_phrase}\""),
+                    Instant::now() + Duration::from_secs(4),
+                ));
+            } else if active.len() < max_cap {
+                active.push(saved_id);
+                let _ = touch_tx.send(("wake.set_active", json!({ "ids": active })));
+                *wake_toast.lock().unwrap() = Some((
+                    format!("Saved \"{saved_phrase}\" & turned on"),
+                    Instant::now() + Duration::from_secs(4),
+                ));
+            } else {
+                *wake_toast.lock().unwrap() = Some((
+                    format!("Saved \"{saved_phrase}\" — turn one off to activate ({max_cap}/{max_cap})"),
+                    Instant::now() + Duration::from_secs(5),
+                ));
+            }
+            ui_dirty.store(true, Ordering::Release);
+        });
+        let ctrl = Arc::new(WakeEnrollController::spawn(
+            wakewords_dir,
+            mic,
+            frames_rx,
+            Arc::clone(&self.ui_dirty),
+            on_saved,
+        ));
+        *self.wake_enroll.lock().unwrap() = Some(ctrl);
+    }
+
+    pub fn wake_enroll_controller(&self) -> Option<Arc<WakeEnrollController>> {
+        self.wake_enroll.lock().unwrap().clone()
+    }
+
+    /// Resolve up to `max_active` (1..=4) concurrently active wake words for current settings.
+    pub fn active_wake_models(&self) -> Vec<crate::wake_models::WakeWordModelInfo> {
         let models = self.wake_models.lock().unwrap();
-        let preferred = self.runtime.ctx.settings.get().wake_word;
-        crate::wake_models::resolve_wake_model(
+        let settings = self.runtime.ctx.settings.get();
+        crate::wake_models::resolve_active_wake_models(
             &models,
-            preferred.as_deref(),
+            &settings.active_wake_words,
+            settings.wake_word.as_deref(),
+            &self.wake_cfg.active,
             &self.configured_wake_model,
+            self.wake_cfg.max_active,
         )
+    }
+
+    /// Resolve the primary active wake word model (backward-compatible helper).
+    pub fn active_wake_model(&self) -> Option<crate::wake_models::WakeWordModelInfo> {
+        self.active_wake_models().into_iter().next()
+    }
+
+    pub fn wake_sensitivity_level(&self) -> wakeword::WakeSensitivityLevel {
+        let s = self.runtime.ctx.settings.get().wake_sensitivity;
+        let raw = if s.trim().is_empty() {
+            self.wake_cfg.sensitivity.as_str()
+        } else {
+            s.as_str()
+        };
+        wakeword::WakeSensitivityLevel::parse(raw).unwrap_or_default()
+    }
+
+    fn set_wake_toast(&self, msg: impl Into<String>, secs: u64) {
+        *self.wake_toast.lock().unwrap() =
+            Some((msg.into(), Instant::now() + Duration::from_secs(secs)));
+        self.mark_ui_dirty();
+    }
+
+    fn active_wake_toast(&self) -> String {
+        let mut guard = self.wake_toast.lock().unwrap();
+        if let Some((ref msg, until)) = *guard {
+            if Instant::now() < until {
+                return msg.clone();
+            }
+            *guard = None;
+        }
+        String::new()
+    }
+
+    /// Toggle one wake word on/off (enforcing `1..=max_active` with calm household toasts).
+    pub fn toggle_wake_word(&self, id: &str, enable: bool) {
+        let mut active: Vec<String> = self
+            .active_wake_models()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        let needle = id.trim().to_ascii_lowercase();
+        let max_cap = self
+            .wake_cfg
+            .max_active
+            .clamp(1, wakeword::MAX_ACTIVE_WAKE_WORDS);
+        if enable {
+            if active.iter().any(|x| x == &needle) {
+                return;
+            }
+            if active.len() >= max_cap {
+                self.set_wake_toast(
+                    format!("Up to {max_cap} wake words can be active at once"),
+                    4,
+                );
+                return;
+            }
+            active.push(needle);
+        } else {
+            if active.len() <= 1 && active.iter().any(|x| x == &needle) {
+                self.set_wake_toast("Keep at least 1 wake word active", 3);
+                return;
+            }
+            active.retain(|x| x != &needle);
+        }
+        self.invoke_touch("wake.set_active", json!({ "ids": active }));
     }
 
     /// Cycle to the next installed wake word model and persist it via `settings.patch`.
@@ -615,7 +782,7 @@ impl QuackApplianceController {
             .map(|m| m.id)
             .unwrap_or_default();
         if let Some(next) = crate::wake_models::next_wake_model(&models, &current_id) {
-            self.invoke_touch("settings.patch", json!({ "wake_word": next.id }));
+            self.invoke_touch("wake.set_active", json!({ "ids": [next.id] }));
         }
     }
 
@@ -641,6 +808,7 @@ impl QuackApplianceController {
         player: Player,
         core_tx: std::sync::mpsc::Sender<CoreEvent>,
         ui_tx: std::sync::mpsc::Sender<UiCommand>,
+        wake_language_hint: Option<String>,
     ) -> Result<LiveVoiceTurnHandle, String> {
         #[cfg(feature = "qa")]
         let injected = self.qa_next_voice.lock().unwrap().take();
@@ -682,7 +850,8 @@ impl QuackApplianceController {
         }
         self.tokio_rt.spawn(async move {
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
-            let system_instruction = runtime.prompt_preview(None);
+            let system_instruction =
+                runtime.prompt_preview_with_wake_hint(None, wake_language_hint.as_deref());
             let tools = voice_tool_definitions(&runtime);
             let cfg = VoiceSessionConfig {
                 model: model.clone(),
@@ -833,7 +1002,12 @@ impl QuackApplianceController {
                             | "sounds.create" | "sounds_different" | "sounds.different")
                             && let Some(args) = arguments.as_object_mut()
                         {
-                            args.entry("lang").or_insert_with(|| json!(runtime.ctx.language_for_transcript(&heard)));
+                            args.entry("lang").or_insert_with(|| {
+                                json!(runtime.ctx.language_for_transcript_with_hint(
+                                    &heard,
+                                    wake_language_hint.as_deref()
+                                ))
+                            });
                         }
                         let res = runtime
                             .invoke(CallerPrincipal::FamilyVoice, &name, arguments.clone())
@@ -1288,17 +1462,70 @@ impl QuackApplianceController {
         };
 
         let wake_models = self.available_wake_models();
-        let active_wake = self.active_wake_model();
-        let wake_word_label = active_wake
-            .as_ref()
-            .map(|m| m.phrase.clone())
-            .unwrap_or_else(|| "Okay Quack".into());
-        let wake_word_switchable = wake_models.len() >= 2;
-        let wake_word_subtitle = if wake_word_switchable {
-            format!("{} installed · tap to switch", wake_models.len())
+        let active_wakes = self.active_wake_models();
+        let max_wake = self
+            .wake_cfg
+            .max_active
+            .clamp(1, wakeword::MAX_ACTIVE_WAKE_WORDS);
+        let wake_word_label = crate::wake_models::format_active_wake_summary(&active_wakes);
+        let wake_word_switchable = true;
+        let wake_word_subtitle = format!("{} of {max_wake} active", active_wakes.len());
+
+        let active_ids: std::collections::HashSet<&str> =
+            active_wakes.iter().map(|m| m.id.as_str()).collect();
+        let wake_items: Vec<WakeWordItemView> = wake_models
+            .iter()
+            .map(|m| WakeWordItemView {
+                id: m.id.clone(),
+                phrase: m.phrase.clone(),
+                subtitle: m.household_subtitle(),
+                active: active_ids.contains(m.id.as_str()),
+                user_recorded: m.user_recorded,
+                can_add_voice: m.user_recorded && m.voice_clusters < wakeword::MAX_VOICE_CLUSTERS,
+                read_only: m.read_only,
+            })
+            .collect();
+        screen.set_wake_words_page(&WakeWordsPageView {
+            items: wake_items,
+            active_count: active_wakes.len() as i32,
+            max_active: max_wake as i32,
+            sensitivity: self.wake_sensitivity_level().as_str().to_string(),
+            toast: self.active_wake_toast(),
+        });
+
+        if let Some(enroll) = self.wake_enroll_controller() {
+            let snap = enroll.snapshot();
+            screen.set_wake_enroll(&WakeEnrollView {
+                open: snap.open,
+                step: snap.step,
+                phase: snap.phase,
+                phrase: snap.phrase,
+                status_title: snap.status_title,
+                feedback: snap.feedback,
+                feedback_error: snap.feedback_is_error,
+                takes_done: snap.takes_done,
+                takes_total: snap.takes_total,
+                voice_clusters: snap.voice_clusters,
+                can_add_voice: snap.can_add_voice,
+                test_hits: snap.test_hits,
+                heard_flash: snap.heard_flash,
+                can_save: snap.can_save,
+                selected_preset: snap.selected_preset_index,
+                custom_selected: snap.custom_selected,
+                presets: snap
+                    .presets
+                    .into_iter()
+                    .map(|p| WakePresetItemView {
+                        language_code: p.language_code,
+                        language_label: p.language_label,
+                        phrase: p.phrase,
+                    })
+                    .collect(),
+                wave: snap.wave,
+            });
         } else {
-            "Drop .tflite in wakewords/".into()
-        };
+            screen.set_wake_enroll(&WakeEnrollView::default());
+        }
         let orientation_snap = ctx.orientation_snapshot();
         screen.set_quack_settings(&QuackSettingsView {
             clock_face: ui_clock_face.to_string(),
@@ -1881,6 +2108,108 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
+            screen.on_wake_word_toggled(move |id, enable| {
+                c.toggle_wake_word(&id, enable);
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_sensitivity_selected(move |level| {
+                c.invoke_touch("wake.set_sensitivity", json!({ "level": level }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_word_deleted(move |id| {
+                c.invoke_touch("wake.delete", json!({ "id": id }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_record_new_clicked(move || {
+                if let Some(enroll) = c.wake_enroll_controller() {
+                    let langs = c.runtime.ctx.locale().spoken_languages;
+                    enroll.open(langs, None, None);
+                } else {
+                    c.set_wake_toast("Microphone recorder unavailable in this mode", 3);
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_word_add_voice_clicked(move |id| {
+                if let Some(enroll) = c.wake_enroll_controller() {
+                    let target = c
+                        .available_wake_models()
+                        .into_iter()
+                        .find(|m| m.id.eq_ignore_ascii_case(&id));
+                    if let Some(model) = target {
+                        let langs = c.runtime.ctx.locale().spoken_languages;
+                        enroll.open_add_voice(langs, model.to_wake_meta());
+                    }
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_enroll_preset_selected(move |idx| {
+                if let Some(enroll) = c.wake_enroll_controller()
+                    && idx >= 0
+                {
+                    enroll.select_preset(idx as usize);
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_enroll_custom_clicked(move || {
+                if let Some(enroll) = c.wake_enroll_controller() {
+                    enroll.select_custom(None, None);
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_enroll_start_clicked(move || {
+                if let Some(enroll) = c.wake_enroll_controller() {
+                    enroll.start_recording();
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_enroll_add_voice_clicked(move || {
+                if let Some(enroll) = c.wake_enroll_controller() {
+                    enroll.add_another_voice();
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_enroll_rerecord_clicked(move || {
+                if let Some(enroll) = c.wake_enroll_controller() {
+                    enroll.re_record();
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_enroll_save_clicked(move || {
+                if let Some(enroll) = c.wake_enroll_controller() {
+                    enroll.save();
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_wake_enroll_cancel_clicked(move || {
+                if let Some(enroll) = c.wake_enroll_controller() {
+                    enroll.cancel();
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
             screen.on_voice_tool_undo(move || {
                 c.invoke_touch("settings.undo", json!({}));
             });
@@ -2129,7 +2458,7 @@ pub struct QuackUiDriver {
     ready_events: tokio::sync::broadcast::Receiver<quack_agent::sounds_pipeline::PackReadyEvent>,
     pack_ready_pending: bool,
     projected_focus: Option<FocusMode>,
-    projected_wake_id: Option<String>,
+    projected_wake_key: Option<(Vec<String>, String)>,
     last_volume: Option<u8>,
     last_brightness: Option<u8>,
     last_night: bool,
@@ -2192,7 +2521,7 @@ impl QuackUiDriver {
             ready_events,
             pack_ready_pending: true,
             projected_focus: None,
-            projected_wake_id: None,
+            projected_wake_key: None,
             last_volume: None,
             last_brightness: None,
             last_night: false,
@@ -2382,9 +2711,14 @@ impl QuackUiDriver {
             .gathering_loader
             .as_mut()
             .is_some_and(GatheringSpriteLoader::poll);
+        let enroll_active = self
+            .controller
+            .wake_enroll_controller()
+            .is_some_and(|e| e.snapshot().open);
         let dirty = self.controller.take_ui_dirty();
         if ready
             || dirty
+            || enroll_active
             || self.projected_focus != Some(settings.focus_mode)
             || self.last_sync.elapsed() >= Duration::from_millis(250)
         {
@@ -2575,16 +2909,34 @@ impl QuackUiDriver {
             let _ = self.core_tx.send(CoreEvent::QuackFocus(settings.focus_mode));
             self.projected_focus = Some(settings.focus_mode);
         }
-        if let Some(wake) = self.controller.active_wake_model()
-            && self.projected_wake_id.as_deref() != Some(wake.id.as_str())
-        {
-            let first_sync = self.projected_wake_id.is_none();
-            self.projected_wake_id = Some(wake.id.clone());
-            screen.set_phrase_idle(&format!("Say \"{}\"", wake.phrase));
-            let _ = self.core_tx.send(CoreEvent::QuackWakeWord {
-                manifest_path: (!first_sync).then_some(wake.manifest_path),
-                detector_cfg: self.controller.wake_detector_cfg.clone(),
-                phrase: wake.phrase,
+        let active_wakes = self.controller.active_wake_models();
+        let sensitivity = self.controller.wake_sensitivity_level();
+        let wake_key = (
+            active_wakes.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            sensitivity.as_str().to_string(),
+        );
+        if !active_wakes.is_empty() && self.projected_wake_key.as_ref() != Some(&wake_key) {
+            let first_sync = self.projected_wake_key.is_none();
+            let slots_changed = self
+                .projected_wake_key
+                .as_ref()
+                .is_none_or(|(prev_ids, _)| prev_ids != &wake_key.0);
+            self.projected_wake_key = Some(wake_key);
+            let summary_phrase = crate::wake_models::format_active_wake_summary(&active_wakes);
+            let primary_phrase = active_wakes
+                .first()
+                .map(|m| m.phrase.clone())
+                .unwrap_or_else(|| summary_phrase.clone());
+            screen.set_phrase_idle(&format!("Say \"{}\"", wrap_rtl_isolate(&primary_phrase)));
+            let slots: Vec<wakeword::WakeSlotSpec> = active_wakes
+                .iter()
+                .map(|m| m.to_slot_spec(&self.controller.wake_detector_cfg, sensitivity))
+                .collect();
+            let _ = self.core_tx.send(CoreEvent::QuackWakeSlots {
+                slots,
+                sensitivity,
+                summary_phrase: primary_phrase,
+                apply_engine: !first_sync && slots_changed,
             });
         }
         if self.last_brightness != Some(settings.brightness) {
@@ -3040,7 +3392,141 @@ fn quack_app_to_slint_page(app: &str) -> Option<&'static str> {
         "music" => Some("music"),
         "timers" => Some("timers"),
         "settings" | "quack-settings" => Some("quack-settings"),
+        "wake-words" | "wake_words" | "wakewords" => Some("wake-words"),
         _ => None,
+    }
+}
+
+/// ADR 0015 / ADR 0018 backend connecting `quack-agent` `wake.*` tools to `home-companion`.
+struct QuackWakeBackend {
+    state_dir: PathBuf,
+    character_dir: PathBuf,
+    configured_wake_model: String,
+    wake_cfg: QuackWakeCfg,
+    wake_models: Arc<Mutex<Vec<crate::wake_models::WakeWordModelInfo>>>,
+    wake_enroll: Arc<Mutex<Option<Arc<WakeEnrollController>>>>,
+    runtime: Arc<QuackRuntime>,
+    ui_dirty: Arc<AtomicBool>,
+}
+
+impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
+    fn list_models(&self, active_ids: &[String]) -> Vec<quack_agent::state::WakeModelSummary> {
+        let discovered = crate::wake_models::discover_wake_models_with_config(
+            &self.state_dir,
+            &self.character_dir,
+            &self.configured_wake_model,
+            &self.wake_cfg,
+        );
+        let settings = self.runtime.ctx.settings.get();
+        let resolved = crate::wake_models::resolve_active_wake_models(
+            &discovered,
+            if active_ids.is_empty() {
+                settings.active_wake_words.as_slice()
+            } else {
+                active_ids
+            },
+            settings.wake_word.as_deref(),
+            &self.wake_cfg.active,
+            &self.configured_wake_model,
+            self.wake_cfg.max_active,
+        );
+        let active_set: std::collections::HashSet<&str> =
+            resolved.iter().map(|m| m.id.as_str()).collect();
+        *self.wake_models.lock().unwrap() = discovered.clone();
+        discovered
+            .iter()
+            .map(|m| m.to_agent_summary(active_set.contains(m.id.as_str())))
+            .collect()
+    }
+
+    fn enroll_start(
+        &self,
+        phrase: Option<String>,
+        language_hint: Option<String>,
+        append_to_id: Option<String>,
+    ) -> Result<quack_agent::state::WakeEnrollSnapshot, String> {
+        let Some(enroll) = self.wake_enroll.lock().unwrap().clone() else {
+            return Err("on-device microphone enrollment is not attached in this mode".into());
+        };
+        let langs = self.runtime.ctx.locale().spoken_languages;
+        if let Some(target_id) = append_to_id.filter(|s| !s.trim().is_empty()) {
+            let model = self
+                .wake_models
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(&target_id))
+                .cloned()
+                .ok_or_else(|| format!("wake word '{target_id}' not found"))?;
+            enroll.open_add_voice(langs, model.to_wake_meta());
+        } else {
+            enroll.open(langs, phrase, language_hint);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        self.ui_dirty.store(true, Ordering::Release);
+        Ok(enroll.snapshot().to_agent_snapshot())
+    }
+
+    fn enroll_status(&self) -> quack_agent::state::WakeEnrollSnapshot {
+        self.wake_enroll
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|e| e.snapshot().to_agent_snapshot())
+            .unwrap_or_default()
+    }
+
+    fn enroll_cancel(&self) -> quack_agent::state::WakeEnrollSnapshot {
+        if let Some(enroll) = self.wake_enroll.lock().unwrap().as_ref() {
+            enroll.cancel();
+            std::thread::sleep(Duration::from_millis(30));
+            self.ui_dirty.store(true, Ordering::Release);
+            return enroll.snapshot().to_agent_snapshot();
+        }
+        Default::default()
+    }
+
+    fn delete_model(&self, id: &str) -> Result<bool, String> {
+        let needle = id.trim().to_ascii_lowercase();
+        let existing = self
+            .wake_models
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.id == needle)
+            .cloned();
+        let Some(model) = existing else {
+            return Ok(false);
+        };
+        if model.read_only {
+            return Err(format!(
+                "built-in wake word '{}' cannot be deleted; toggle it off instead",
+                model.phrase
+            ));
+        }
+        let removed = wakeword::delete_user_wakeword(&self.state_dir.join("wakewords"), &model.id)?;
+        let discovered = crate::wake_models::discover_wake_models_with_config(
+            &self.state_dir,
+            &self.character_dir,
+            &self.configured_wake_model,
+            &self.wake_cfg,
+        );
+        *self.wake_models.lock().unwrap() = discovered;
+        // Also prune deleted id from persisted active_wake_words if present.
+        let cur = self.runtime.ctx.settings.get();
+        if cur.active_wake_words.iter().any(|x| x == &needle) {
+            let next: Vec<String> = cur
+                .active_wake_words
+                .into_iter()
+                .filter(|x| x != &needle)
+                .collect();
+            let _ = self.runtime.ctx.settings.patch(SettingsPatch {
+                active_wake_words: Some(next),
+                ..Default::default()
+            });
+        }
+        self.ui_dirty.store(true, Ordering::Release);
+        Ok(removed)
     }
 }
 

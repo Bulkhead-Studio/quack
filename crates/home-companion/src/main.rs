@@ -436,70 +436,166 @@ fn go<S: Screen>(
     let recorder = audio.recorder();
     let frames = audio.subscribe(16);
 
-    // Wake word.
-    let detector = match wakeword::Detector::new(&model, &cfg.detector_config()) {
-        Ok(d) => d,
-        Err(e) => {
-            log::error!("wake word {}: {e}", model.path.display());
-            audio.stop();
-            return ExitCode::from(exit::DATA);
-        }
-    };
-    log::info!(
-        event = "wake_model",
-        name = model.name.as_str(),
-        arena_used = detector.arena_used() as u64,
-        arena = detector.arena_size() as u64;
-        "wake word {} \"{}\": arena {} of {} bytes, one inference every {} slices",
-        model.name,
-        model.phrase(),
-        detector.arena_used(),
-        detector.arena_size(),
-        detector.stride()
-    );
-    // The stop words ("basta", "stop"): optional; without them Stop is a touch only. Each model
-    // keeps its own cutoff and window from its manifest.
-    let mut stop_detectors = Vec::new();
-    if cfg.wake_word.stop_model != "off" {
-        for path in cfg
-            .wake_word
-            .stop_model
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            let loaded = wakeword::Model::load(std::path::Path::new(path))
-                .map_err(|e| e.to_string())
-                .and_then(|m| {
+    // Wake word: Project Quack uses the pluggable multi-slot WakeManager (up to 4 concurrent
+    // microWakeWord v2 + Rustpotter slots + shared-frontend stop words + live enrollment channel);
+    // stock Alfred keeps its single Detector thread 100% unchanged.
+    let wake_stats = Arc::new(Mutex::new(None));
+    let mut enroll_rx_slot: Option<mpsc::Receiver<audio::CaptureFrame>> = None;
+    let wake = if cfg.quack.enabled {
+        let (manager, active_models, sensitivity) =
+            match home_companion::build_quack_wake_manager(cfg) {
+                Ok(built) => built,
+                Err(e) => {
+                    log::error!("quack wake manager: {e}");
+                    audio.stop();
+                    return ExitCode::from(exit::DATA);
+                }
+            };
+        let summary = home_companion::wake_models::format_active_wake_summary(&active_models);
+        let active_ids: Vec<String> = manager
+            .active_metas()
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect();
+        log::info!(
+            event = "wake_manager_started",
+            active_count = manager.active_count() as u64,
+            sensitivity = sensitivity.as_str(),
+            summary = summary.as_str();
+            "Project Quack wake manager active with {} slot(s) [{}] (sensitivity={})",
+            manager.active_count(),
+            active_ids.join(", "),
+            sensitivity.as_str()
+        );
+        // Shared-frontend stop-word group (`stop.json` + `basta.json` share 1 MwwFrontend).
+        let mut stop_specs = Vec::new();
+        if cfg.wake_word.stop_model != "off" {
+            for path in cfg
+                .wake_word
+                .stop_model
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                if let Some(meta) = wakeword::inspect_mww_manifest(std::path::Path::new(path), true)
+                {
                     let mut dc = cfg.detector_config();
                     dc.cutoff = None;
-                    wakeword::Detector::new(&m, &dc)
-                        .map(|d| (m, d))
-                        .map_err(|e| e.to_string())
-                });
-            match loaded {
-                Ok((m, d)) => {
-                    log::info!(event = "stop_model", name = m.name.as_str(), arena_used = d.arena_used() as u64; "stop word {} \"{}\": arena {} of {} bytes, heard while thinking, speaking or ringing", m.name, m.phrase(), d.arena_used(), d.arena_size());
-                    stop_detectors.push(d);
+                    stop_specs.push(wakeword::WakeSlotSpec {
+                        meta,
+                        detector_cfg: dc,
+                        sensitivity: wakeword::WakeSensitivityLevel::Normal,
+                    });
+                } else {
+                    log::warn!(event = "stop_model_error"; "stop word {path}: invalid manifest: skipped");
                 }
-                Err(e) => log::warn!(event = "stop_model_error"; "stop word {path}: {e}: skipped"),
             }
         }
-    }
-    let wake_stats = Arc::new(Mutex::new(None));
-    let wake = match wake_thread::spawn(
-        frames,
-        Some(detector),
-        stop_detectors,
-        mic.clone(),
-        core_tx.clone(),
-        wake_stats.clone(),
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            log::error!("wake word thread: {e}");
-            audio.stop();
-            return ExitCode::from(exit::SUBSYSTEM);
+        let stop_group = if stop_specs.is_empty() {
+            None
+        } else {
+            use wakeword::WakeDetectorGroup as _;
+            match wakeword::MicroWakeWordGroup::new(&stop_specs) {
+                Ok(g) if g.slot_count() > 0 => {
+                    log::info!(
+                        event = "stop_group",
+                        count = g.slot_count() as u64;
+                        "stop word group active ({} shared-frontend model(s))",
+                        g.slot_count()
+                    );
+                    Some(g)
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    log::warn!(event = "stop_model_error"; "stop word group init failed: {e}");
+                    None
+                }
+            }
+        };
+        let (enroll_tx, enroll_rx) = mpsc::sync_channel::<audio::CaptureFrame>(32);
+        enroll_rx_slot = Some(enroll_rx);
+        let refractory = Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
+        match wake_thread::spawn_manager(
+            frames,
+            Some(manager),
+            stop_group,
+            refractory,
+            mic.clone(),
+            core_tx.clone(),
+            Some(enroll_tx),
+            wake_stats.clone(),
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                log::error!("wake word thread: {e}");
+                audio.stop();
+                return ExitCode::from(exit::SUBSYSTEM);
+            }
+        }
+    } else {
+        let detector = match wakeword::Detector::new(&model, &cfg.detector_config()) {
+            Ok(d) => d,
+            Err(e) => {
+                log::error!("wake word {}: {e}", model.path.display());
+                audio.stop();
+                return ExitCode::from(exit::DATA);
+            }
+        };
+        log::info!(
+            event = "wake_model",
+            name = model.name.as_str(),
+            arena_used = detector.arena_used() as u64,
+            arena = detector.arena_size() as u64;
+            "wake word {} \"{}\": arena {} of {} bytes, one inference every {} slices",
+            model.name,
+            model.phrase(),
+            detector.arena_used(),
+            detector.arena_size(),
+            detector.stride()
+        );
+        // The stop words ("basta", "stop"): optional; without them Stop is a touch only. Each model
+        // keeps its own cutoff and window from its manifest.
+        let mut stop_detectors = Vec::new();
+        if cfg.wake_word.stop_model != "off" {
+            for path in cfg
+                .wake_word
+                .stop_model
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                let loaded = wakeword::Model::load(std::path::Path::new(path))
+                    .map_err(|e| e.to_string())
+                    .and_then(|m| {
+                        let mut dc = cfg.detector_config();
+                        dc.cutoff = None;
+                        wakeword::Detector::new(&m, &dc)
+                            .map(|d| (m, d))
+                            .map_err(|e| e.to_string())
+                    });
+                match loaded {
+                    Ok((m, d)) => {
+                        log::info!(event = "stop_model", name = m.name.as_str(), arena_used = d.arena_used() as u64; "stop word {} \"{}\": arena {} of {} bytes, heard while thinking, speaking or ringing", m.name, m.phrase(), d.arena_used(), d.arena_size());
+                        stop_detectors.push(d);
+                    }
+                    Err(e) => log::warn!(event = "stop_model_error"; "stop word {path}: {e}: skipped"),
+                }
+            }
+        }
+        match wake_thread::spawn(
+            frames,
+            Some(detector),
+            stop_detectors,
+            mic.clone(),
+            core_tx.clone(),
+            wake_stats.clone(),
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                log::error!("wake word thread: {e}");
+                audio.stop();
+                return ExitCode::from(exit::SUBSYSTEM);
+            }
         }
     };
 
@@ -569,6 +665,9 @@ fn go<S: Screen>(
     let quack_controller = if cfg.quack.enabled {
         match home_companion::quack_bridge::QuackApplianceController::from_config(cfg) {
             Ok(controller) => {
+                if let Some(enroll_rx) = enroll_rx_slot.take() {
+                    controller.attach_wake_enrollment(Arc::clone(&mic), enroll_rx);
+                }
                 if matches!(prepared.kind, Kind::Gpu | Kind::Software) {
                     controller.start_dial(cfg);
                     controller.start_spotify_connect(cfg, player.clone());

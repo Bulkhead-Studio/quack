@@ -137,3 +137,103 @@ fn the_stop_word_is_heard_only_when_asked() {
     assert!(stops >= 1, "the stop word is heard while asked for");
     assert_eq!(wakes, 0);
 }
+
+/// Pluggable multi-slot WakeManager thread: runs concurrent microWakeWord + Rustpotter slots,
+/// emits CoreEvent::QuackWakeDetected with language_hint, and forwards MicMode::Enroll frames
+/// non-blockingly without triggering wake detection.
+#[test]
+fn manager_thread_runs_concurrent_slots_and_enroll_mode() {
+    let alfred_manifest = character::repo_characters().join("alfred/wakeword/okay_alfred.json");
+    let stop_manifest = character::repo_characters().join("alfred/stopword/stop.json");
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/e2e-okay-alfred-what-time.wav");
+    let mut r = hound::WavReader::open(&wav).unwrap();
+    let samples: Vec<i16> = r.samples::<i16>().map(|s| s.unwrap()).collect();
+
+    let spec1 = wakeword::WakeSlotSpec {
+        meta: wakeword::inspect_mww_manifest(&alfred_manifest, true).unwrap(),
+        detector_cfg: wakeword::DetectorConfig::default(),
+        sensitivity: wakeword::WakeSensitivityLevel::Normal,
+    };
+    let spec2 = wakeword::WakeSlotSpec {
+        meta: wakeword::inspect_mww_manifest(&stop_manifest, true).unwrap(),
+        detector_cfg: wakeword::DetectorConfig::default(),
+        sensitivity: wakeword::WakeSensitivityLevel::Normal,
+    };
+    let mgr = wakeword::WakeManager::from_slots(
+        &[spec1, spec2],
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(mgr.active_count(), 2);
+
+    let (tx, rx) = mpsc::sync_channel(samples.len() / FRAME_SAMPLES + 1);
+    for (i, c) in samples.chunks_exact(FRAME_SAMPLES).enumerate() {
+        tx.send(CaptureFrame {
+            samples: c.to_vec().into(),
+            index: i as u64,
+            level: Level::of(c),
+        })
+        .unwrap();
+    }
+    drop(tx);
+
+    let mic = Arc::new(MicControl::default());
+    mic.set(MicMode::Wake);
+    let (core_tx, core_rx) = mpsc::channel::<CoreEvent>();
+    let (enroll_tx, enroll_rx) = mpsc::sync_channel::<CaptureFrame>(16);
+    let stats = Arc::new(Mutex::new(None));
+    let h = home_companion::wake_thread::spawn_manager(
+        rx,
+        Some(mgr),
+        None,
+        std::time::Duration::from_secs(2),
+        Arc::clone(&mic),
+        core_tx,
+        Some(enroll_tx),
+        stats,
+    )
+    .unwrap();
+    h.join().unwrap();
+
+    let events: Vec<CoreEvent> = core_rx.try_iter().collect();
+    let wake_hit = events.iter().find_map(|e| match e {
+        CoreEvent::QuackWakeDetected(d) => Some(d),
+        _ => None,
+    });
+    let hit = wake_hit.expect("expected QuackWakeDetected from concurrent WakeManager");
+    assert_eq!(hit.id, "okay_alfred");
+    assert_eq!(hit.language_hint.as_deref(), Some("en"));
+    assert!(enroll_rx.try_recv().is_err(), "no frames sent to enroll_rx while in Wake mode");
+
+    // Verify MicMode::Enroll forwards frames cleanly and never triggers wake detections.
+    let (tx2, rx2) = mpsc::sync_channel(32);
+    for i in 0..10u64 {
+        let zeros = vec![0i16; FRAME_SAMPLES];
+        tx2.send(CaptureFrame {
+            samples: zeros.into(),
+            index: i,
+            level: Level::of(&[0; FRAME_SAMPLES]),
+        })
+        .unwrap();
+    }
+    drop(tx2);
+    let mic2 = Arc::new(MicControl::default());
+    mic2.set(MicMode::Enroll);
+    let (core_tx2, core_rx2) = mpsc::channel::<CoreEvent>();
+    let (enroll_tx2, enroll_rx2) = mpsc::sync_channel::<CaptureFrame>(32);
+    let h2 = home_companion::wake_thread::spawn_manager(
+        rx2,
+        None,
+        None,
+        std::time::Duration::from_secs(2),
+        mic2,
+        core_tx2,
+        Some(enroll_tx2),
+        Arc::new(Mutex::new(None)),
+    )
+    .unwrap();
+    h2.join().unwrap();
+    assert_eq!(enroll_rx2.try_iter().count(), 10);
+    assert_eq!(core_rx2.try_iter().count(), 0);
+}

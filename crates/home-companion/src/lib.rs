@@ -34,6 +34,7 @@ pub mod update;
 pub mod usage;
 pub mod voice;
 pub mod volume;
+pub mod wake_enroll;
 pub mod wake_models;
 pub mod wake_thread;
 
@@ -123,17 +124,31 @@ pub mod exit {
 /// when `[quack] enabled = true`) and builds the `Info` Home Assistant gets.
 pub fn wake_model(cfg: &config::Config) -> Result<wakeword::Model, String> {
     if cfg.quack.enabled {
-        let preferred = quack_agent::state::SettingsStore::open(&cfg.state_dir())
+        let persisted = quack_agent::state::SettingsStore::open(&cfg.state_dir())
             .ok()
-            .and_then(|store| store.get().wake_word);
-        let models = wake_models::discover_wake_models(
+            .map(|store| store.get());
+        let models = wake_models::discover_wake_models_with_config(
             &cfg.state_dir(),
             std::path::Path::new(&cfg.character.dir),
             &cfg.wake_word.model,
+            &cfg.quack.wake,
         );
-        if let Some(chosen) =
-            wake_models::resolve_wake_model(&models, preferred.as_deref(), &cfg.wake_word.model)
-        {
+        let mww_only: Vec<_> = models
+            .into_iter()
+            .filter(|m| m.engine == wakeword::WakeEngineKind::MicroWakeWord)
+            .collect();
+        let active = wake_models::resolve_active_wake_models(
+            &mww_only,
+            persisted
+                .as_ref()
+                .map(|s| s.active_wake_words.as_slice())
+                .unwrap_or(&[]),
+            persisted.as_ref().and_then(|s| s.wake_word.as_deref()),
+            &cfg.quack.wake.active,
+            &cfg.wake_word.model,
+            1,
+        );
+        if let Some(chosen) = active.first() {
             return wakeword::Model::load(&chosen.manifest_path).map_err(|e| e.to_string());
         }
     }
@@ -144,6 +159,54 @@ pub fn wake_model(cfg: &config::Config) -> Result<wakeword::Model, String> {
         ));
     }
     wakeword::Model::load(std::path::Path::new(&cfg.wake_word.model)).map_err(|e| e.to_string())
+}
+
+/// Builds the Project Quack multi-slot [`wakeword::WakeManager`] (up to 4 concurrent
+/// `microWakeWord v2` and/or `Rustpotter` wake words) from persisted settings + config.
+pub fn build_quack_wake_manager(
+    cfg: &config::Config,
+) -> Result<
+    (
+        wakeword::WakeManager,
+        Vec<wake_models::WakeWordModelInfo>,
+        wakeword::WakeSensitivityLevel,
+    ),
+    String,
+> {
+    let persisted = quack_agent::state::SettingsStore::open(&cfg.state_dir())
+        .ok()
+        .map(|store| store.get());
+    let all = wake_models::discover_wake_models_with_config(
+        &cfg.state_dir(),
+        std::path::Path::new(&cfg.character.dir),
+        &cfg.wake_word.model,
+        &cfg.quack.wake,
+    );
+    let active = wake_models::resolve_active_wake_models(
+        &all,
+        persisted
+            .as_ref()
+            .map(|s| s.active_wake_words.as_slice())
+            .unwrap_or(&[]),
+        persisted.as_ref().and_then(|s| s.wake_word.as_deref()),
+        &cfg.quack.wake.active,
+        &cfg.wake_word.model,
+        cfg.quack.wake.max_active,
+    );
+    let sens_str = persisted
+        .as_ref()
+        .map(|s| s.wake_sensitivity.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(cfg.quack.wake.sensitivity.as_str());
+    let sensitivity = wakeword::WakeSensitivityLevel::parse(sens_str).unwrap_or_default();
+    let base_cfg = cfg.detector_config();
+    let specs: Vec<wakeword::WakeSlotSpec> = active
+        .iter()
+        .map(|m| m.to_slot_spec(&base_cfg, sensitivity))
+        .collect();
+    let refractory = std::time::Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
+    let manager = wakeword::WakeManager::from_slots(&specs, refractory).map_err(|e| e.to_string())?;
+    Ok((manager, active, sensitivity))
 }
 
 pub fn satellite_info(cfg: &config::Config, model: &wakeword::Model) -> wyoming::Info {

@@ -124,6 +124,52 @@ pub struct QuackCfg {
     pub music: quack_agent::music::MusicConfig,
     /// Declarative board orientation & accelerometer profile (`[quack.orientation]`, ADR 0013/0017).
     pub orientation: crate::ui::orientation::BoardOrientationProfile,
+    /// Declarative pluggable multi-slot wake-word configuration (`[quack.wake]` + `[[quack.wake.models]]`).
+    pub wake: QuackWakeCfg,
+}
+
+/// Declarative pluggable wake-word settings (`[quack.wake]`, ADR 0018).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct QuackWakeCfg {
+    /// Maximum concurrent active wake-word slots (1..=4, default 4).
+    pub max_active: usize,
+    /// Default active wake-word IDs when no runtime preference is persisted yet.
+    pub active: Vec<String>,
+    /// Default wake sensitivity: `"less"` | `"normal"` | `"more"`.
+    pub sensitivity: String,
+    /// Optional per-model declarative sources/overrides (`[[quack.wake.models]]`).
+    pub models: Vec<QuackWakeModelCfg>,
+}
+
+impl Default for QuackWakeCfg {
+    fn default() -> Self {
+        Self {
+            max_active: wakeword::MAX_ACTIVE_WAKE_WORDS,
+            active: Vec::new(),
+            sensitivity: "normal".into(),
+            models: Vec::new(),
+        }
+    }
+}
+
+/// One declarative wake-word source or metadata override (`[[quack.wake.models]]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct QuackWakeModelCfg {
+    pub id: String,
+    /// `"micro_wake_word"` | `"rustpotter"` | `""` (inferred from file extension).
+    pub engine: String,
+    /// Optional path to a `.json` manifest or `.rpw` file (relative to config file if relative).
+    pub path: String,
+    /// Optional display phrase override.
+    pub phrase: String,
+    /// Optional ISO-639-1 spoken language hint (e.g. `"en"`, `"he"`, `"ru"`).
+    pub language: String,
+    /// Optional explicit enable/disable flag.
+    pub enabled: Option<bool>,
+    /// Optional probability/similarity cutoff override (`0.0..=1.0`).
+    pub cutoff: Option<f32>,
 }
 
 impl Default for QuackCfg {
@@ -147,6 +193,7 @@ impl Default for QuackCfg {
             go2rtc: None,
             music: quack_agent::music::MusicConfig::default(),
             orientation: crate::ui::orientation::BoardOrientationProfile::default(),
+            wake: QuackWakeCfg::default(),
         }
     }
 }
@@ -733,6 +780,9 @@ impl Config {
         ] {
             resolve_path(base, p);
         }
+        for model in &mut self.quack.wake.models {
+            resolve_path(base, &mut model.path);
+        }
         if self.character.dir.is_empty() {
             let repo = character::repo_characters().join("alfred");
             self.character.dir = if repo.is_dir() {
@@ -963,6 +1013,28 @@ impl Config {
                 "quack.locale.spoken_languages must contain at least one non-empty language tag"
                     .into(),
             );
+        }
+        if !(1..=wakeword::MAX_ACTIVE_WAKE_WORDS).contains(&self.quack.wake.max_active) {
+            return Err(format!(
+                "quack.wake.max_active = {}: expected 1..={}",
+                self.quack.wake.max_active,
+                wakeword::MAX_ACTIVE_WAKE_WORDS
+            ));
+        }
+        one_of(
+            "quack.wake.sensitivity",
+            &self.quack.wake.sensitivity.to_ascii_lowercase(),
+            &["less", "normal", "more"],
+        )?;
+        for m in &self.quack.wake.models {
+            if let Some(c) = m.cutoff
+                && !(0.0..=1.0).contains(&c)
+            {
+                return Err(format!(
+                    "quack.wake.models[{}].cutoff = {c}: expected 0.0..=1.0",
+                    m.id
+                ));
+            }
         }
         Ok(())
     }

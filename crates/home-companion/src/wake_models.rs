@@ -2,28 +2,152 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Post-install microWakeWord v2 model discovery and runtime hot-swap helpers.
+//! Post-install pluggable wake-word model discovery and multi-slot resolution (ADR 0018).
 //!
 //! Scans user-writable `<state_dir>/wakewords/`, system `/opt/home-companion/wakewords/`
-//! (or `<character_dir>/../../wakewords/`), and `<character_dir>/wakeword/` so households can
-//! drop any microWakeWord v2 `<name>.json` + `<name>.tflite` pair post-install and switch
-//! wake words live on-device in Settings or via voice/MCP without rebuilding.
+//! (or `<character_dir>/../../wakewords/`), and `<character_dir>/wakeword/` for BOTH:
+//! - `microWakeWord v2` (`<name>.json` + `<name>.tflite`)
+//! - On-device enrolled or dropped-in `Rustpotter` (`<name>.quack-wake.json` + `<name>.rpw`,
+//!   multi-cluster `<name>__v2.rpw`, or bare `<name>.rpw`)
+//!
+//! Supports up to [`wakeword::MAX_ACTIVE_WAKE_WORDS`] (4) concurrent active wake words/languages,
+//! with declarative `[quack.wake]` / `[[quack.wake.models]]` overrides.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use quack_agent::state::WakeModelSummary;
+use wakeword::{
+    DetectorConfig, MAX_ACTIVE_WAKE_WORDS, WakeEngineKind, WakeModelMeta, WakeSensitivityLevel,
+    WakeSlotSpec, inspect_mww_manifest, inspect_rustpotter_entry,
+};
+
+use crate::config::QuackWakeCfg;
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct WakeWordModelInfo {
-    /// Stable lowercase identifier (filename stem, e.g. `"okay_nabu"`, `"hey_jarvis"`).
+    /// Stable lowercase identifier (filename stem, e.g. `"okay_nabu"`, `"quack_he"`).
     pub id: String,
-    /// Human-readable display phrase (e.g. `"Okay Nabu"`, `"Hey Jarvis"`, `"Okay Alfred"`).
+    /// Human-readable display phrase (e.g. `"Okay Nabu"`, `"היי קוואק"`, `"Привет Квак"`).
     pub phrase: String,
-    /// Absolute/resolved path to the `.json` microWakeWord manifest on disk.
+    /// Primary model/manifest path (`.json` for microWakeWord v2, `.rpw` for Rustpotter).
     pub manifest_path: PathBuf,
+    /// Pluggable engine kind (`MicroWakeWord` | `Rustpotter`).
+    pub engine: WakeEngineKind,
+    /// All cluster `.rpw` paths for multi-speaker Rustpotter wake words (empty for mWW).
+    pub cluster_paths: Vec<PathBuf>,
+    /// Optional ISO-639-1 spoken language hint (e.g. `"en"`, `"he"`, `"ru"`).
+    pub language_hint: Option<String>,
+    /// True if recorded on-device by the household.
+    pub user_recorded: bool,
+    /// Number of enrolled speaker clusters (`1..=3` for recorded Rustpotter, `0` for mWW).
+    pub voice_clusters: usize,
+    /// True for bundled/system read-only packs (cannot be deleted from touchscreen).
+    pub read_only: bool,
+    /// Optional per-model probability/similarity cutoff override from `[[quack.wake.models]]`.
+    pub cutoff_override: Option<f32>,
+}
+
+impl WakeWordModelInfo {
+    fn from_meta(meta: WakeModelMeta) -> Self {
+        Self {
+            id: meta.id,
+            phrase: format_wake_phrase(&meta.phrase),
+            manifest_path: meta.path,
+            engine: meta.engine,
+            cluster_paths: meta.cluster_paths,
+            language_hint: meta.language_hint,
+            user_recorded: meta.user_recorded,
+            voice_clusters: meta.voice_clusters as usize,
+            read_only: meta.read_only,
+            cutoff_override: None,
+        }
+    }
+
+    pub fn to_wake_meta(&self) -> WakeModelMeta {
+        WakeModelMeta {
+            id: self.id.clone(),
+            phrase: self.phrase.clone(),
+            engine: self.engine,
+            path: self.manifest_path.clone(),
+            cluster_paths: self.cluster_paths.clone(),
+            language_hint: self.language_hint.clone(),
+            user_recorded: self.user_recorded,
+            voice_clusters: self.voice_clusters.min(u8::MAX as usize) as u8,
+            read_only: self.read_only,
+        }
+    }
+
+    pub fn to_slot_spec(
+        &self,
+        base_cfg: &DetectorConfig,
+        sensitivity: WakeSensitivityLevel,
+    ) -> WakeSlotSpec {
+        let mut cfg = base_cfg.clone();
+        if let Some(c) = self.cutoff_override {
+            cfg.cutoff = Some(c);
+        }
+        WakeSlotSpec {
+            meta: self.to_wake_meta(),
+            detector_cfg: cfg,
+            sensitivity,
+        }
+    }
+
+    pub fn to_agent_summary(&self, active: bool) -> WakeModelSummary {
+        WakeModelSummary {
+            id: self.id.clone(),
+            phrase: self.phrase.clone(),
+            engine: self.engine.as_str().to_string(),
+            language_hint: self.language_hint.clone(),
+            active,
+            user_recorded: self.user_recorded,
+            voice_clusters: self.voice_clusters.min(u8::MAX as usize) as u8,
+            read_only: self.read_only,
+        }
+    }
+
+    /// Plain, household-friendly subtitle for Settings → Wake Words (zero protocol/DSP jargon).
+    pub fn household_subtitle(&self) -> String {
+        let lang = self
+            .language_hint
+            .as_deref()
+            .map(language_label)
+            .unwrap_or("Multilingual");
+        if self.user_recorded {
+            let voices = match self.voice_clusters {
+                0 | 1 => "1 voice".to_string(),
+                n => format!("{n} voices"),
+            };
+            format!("{lang} · Recorded · {voices}")
+        } else {
+            format!("{lang} · Built-in")
+        }
+    }
+}
+
+pub fn language_label(code: &str) -> &'static str {
+    let base = code.trim().to_ascii_lowercase();
+    let base = base.split(['-', '_']).next().unwrap_or("");
+    match base {
+        "en" => "English",
+        "he" | "iw" => "Hebrew",
+        "ru" => "Russian",
+        "it" => "Italian",
+        "es" => "Spanish",
+        "fr" => "French",
+        "de" => "German",
+        "pt" => "Portuguese",
+        "ar" => "Arabic",
+        "ja" => "Japanese",
+        "zh" => "Chinese",
+        "ko" => "Korean",
+        _ => "Custom",
+    }
 }
 
 /// Format raw manifest wake phrases nicely (`"okay alfred"` → `"Okay Alfred"`, preserving
-/// already-capitalized phrases like `"Okay Nabu"` or `"Hey Jarvis"`).
+/// already-capitalized phrases or non-Latin scripts like Hebrew/Cyrillic).
 pub fn format_wake_phrase(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -45,91 +169,181 @@ pub fn format_wake_phrase(raw: &str) -> String {
         .join(" ")
 }
 
-fn parse_manifest(path: &Path) -> Option<WakeWordModelInfo> {
-    if path.extension().and_then(|e| e.to_str()) != Some("json") {
-        return None;
-    }
-    let raw = std::fs::read_to_string(path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    if v.get("type").and_then(|t| t.as_str()) != Some("micro") {
-        return None;
-    }
-    let model_file = v.get("model").and_then(|m| m.as_str())?;
-    let tflite_path = path.parent()?.join(model_file);
-    if !tflite_path.is_file() {
-        return None;
-    }
-    let id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())?;
-    let phrase = format_wake_phrase(v.get("wake_word").and_then(|w| w.as_str()).unwrap_or(&id));
-    Some(WakeWordModelInfo {
-        id,
-        phrase,
-        manifest_path: path.to_path_buf(),
-    })
-}
-
-fn scan_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<WakeWordModelInfo>) {
+fn scan_dir(
+    dir: &Path,
+    read_only: bool,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<WakeWordModelInfo>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-        .collect();
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
     paths.sort();
-    for path in paths {
-        if let Some(info) = parse_manifest(&path)
-            && seen.insert(info.id.clone())
+
+    // First pass: microWakeWord v2 manifests (*.json, excluding *.quack-wake.json sidecars).
+    for path in &paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.ends_with(".quack-wake.json") {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("json")
+            && let Some(meta) = inspect_mww_manifest(path, read_only)
+            && seen.insert(meta.id.clone())
         {
-            out.push(info);
+            out.push(WakeWordModelInfo::from_meta(meta));
+        }
+    }
+
+    // Second pass: Rustpotter sidecars (*.quack-wake.json) first so multi-cluster metadata wins,
+    // then bare *.rpw drop-ins (skipping secondary cluster files like `<id>.c1.rpw`).
+    for path in &paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.ends_with(".quack-wake.json")
+            && let Some(meta) = inspect_rustpotter_entry(path, !read_only, read_only)
+            && seen.insert(meta.id.clone())
+        {
+            out.push(WakeWordModelInfo::from_meta(meta));
+        }
+    }
+    for path in &paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let is_secondary_cluster = name
+            .strip_suffix(".rpw")
+            .and_then(|stem| stem.rsplit_once(".c"))
+            .is_some_and(|(_, idx)| !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()));
+        if path.extension().and_then(|e| e.to_str()) == Some("rpw")
+            && !is_secondary_cluster
+            && let Some(meta) = inspect_rustpotter_entry(path, !read_only, read_only)
+            && seen.insert(meta.id.clone())
+        {
+            out.push(WakeWordModelInfo::from_meta(meta));
         }
     }
 }
 
-/// Discover all valid installed microWakeWord v2 models (user drop-ins take priority over
-/// system models, which take priority over the character's default wake word).
+/// Discover all valid installed wake-word models (both `microWakeWord v2` `.tflite` and
+/// `Rustpotter` `.rpw`). User drop-ins/recordings in `<state_dir>/wakewords/` take priority
+/// over system models and character defaults.
 pub fn discover_wake_models(
     state_dir: &Path,
     character_dir: &Path,
     configured_model: &str,
 ) -> Vec<WakeWordModelInfo> {
+    discover_wake_models_with_config(
+        state_dir,
+        character_dir,
+        configured_model,
+        &QuackWakeCfg::default(),
+    )
+}
+
+/// Discover all valid installed wake-word models and apply declarative `[[quack.wake.models]]`
+/// entries and metadata overrides (ADR 0018).
+pub fn discover_wake_models_with_config(
+    state_dir: &Path,
+    character_dir: &Path,
+    configured_model: &str,
+    wake_cfg: &QuackWakeCfg,
+) -> Vec<WakeWordModelInfo> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
 
-    // 1. Post-install user drop-in directory (`<state_dir>/wakewords/`).
-    scan_dir(&state_dir.join("wakewords"), &mut seen, &mut out);
+    // 1. User-writable drop-ins & on-device recordings (`<state_dir>/wakewords/`).
+    scan_dir(&state_dir.join("wakewords"), false, &mut seen, &mut out);
 
     // 2. System/shipped wake word pack directory beside `characters/` (e.g. `/opt/home-companion/wakewords/`).
     if let Some(opt_root) = character_dir.parent().and_then(|p| p.parent()) {
-        scan_dir(&opt_root.join("wakewords"), &mut seen, &mut out);
+        scan_dir(&opt_root.join("wakewords"), true, &mut seen, &mut out);
     }
     let system_dir = Path::new("/opt/home-companion/wakewords");
     if system_dir.is_dir() {
-        scan_dir(system_dir, &mut seen, &mut out);
+        scan_dir(system_dir, true, &mut seen, &mut out);
     }
 
     // 3. Explicit `[wake_word] model` path from `home-companion.toml`.
     if !configured_model.trim().is_empty() {
         let p = Path::new(configured_model.trim());
-        if let Some(info) = parse_manifest(p)
-            && seen.insert(info.id.clone())
+        if let Some(meta) = inspect_mww_manifest(p, true)
+            .or_else(|| inspect_rustpotter_entry(p, false, true))
+            && seen.insert(meta.id.clone())
         {
-            out.push(info);
+            out.push(WakeWordModelInfo::from_meta(meta));
         }
     }
 
     // 4. Character's built-in default wakeword directory.
-    scan_dir(&character_dir.join("wakeword"), &mut seen, &mut out);
+    scan_dir(&character_dir.join("wakeword"), true, &mut seen, &mut out);
 
-    out.sort_by(|a, b| a.phrase.to_ascii_lowercase().cmp(&b.phrase.to_ascii_lowercase()));
+    // 5. Declarative `[[quack.wake.models]]` additions & overrides.
+    let mut by_id: HashMap<String, usize> = out
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.clone(), i))
+        .collect();
+    for entry in &wake_cfg.models {
+        if entry.enabled == Some(false) {
+            if !entry.id.trim().is_empty() {
+                let id = entry.id.trim().to_ascii_lowercase();
+                out.retain(|m| m.id != id);
+                by_id = out
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| (m.id.clone(), i))
+                    .collect();
+            }
+            continue;
+        }
+        let id = entry.id.trim().to_ascii_lowercase();
+        if let Some(&idx) = by_id.get(&id) {
+            let m = &mut out[idx];
+            if !entry.phrase.trim().is_empty() {
+                m.phrase = format_wake_phrase(&entry.phrase);
+            }
+            if !entry.language.trim().is_empty() {
+                m.language_hint = Some(entry.language.trim().to_ascii_lowercase());
+            }
+            if entry.cutoff.is_some() {
+                m.cutoff_override = entry.cutoff;
+            }
+        } else if !entry.path.trim().is_empty() {
+            let p = Path::new(entry.path.trim());
+            let mut meta = match entry.engine.trim().to_ascii_lowercase().as_str() {
+                "rustpotter" => inspect_rustpotter_entry(p, true, false),
+                "micro_wake_word" | "microwakeword" => inspect_mww_manifest(p, true),
+                _ => inspect_mww_manifest(p, true)
+                    .or_else(|| inspect_rustpotter_entry(p, true, false)),
+            };
+            if let Some(ref mut m) = meta {
+                if !id.is_empty() {
+                    m.id = id.clone();
+                }
+                if !entry.phrase.trim().is_empty() {
+                    m.phrase = format_wake_phrase(&entry.phrase);
+                }
+                if !entry.language.trim().is_empty() {
+                    m.language_hint = Some(entry.language.trim().to_ascii_lowercase());
+                }
+                let mut info = WakeWordModelInfo::from_meta(m.clone());
+                info.cutoff_override = entry.cutoff;
+                if seen.insert(info.id.clone()) {
+                    by_id.insert(info.id.clone(), out.len());
+                    out.push(info);
+                }
+            }
+        }
+    }
+
+    // User-recorded models first (alphabetical), then built-in models (alphabetical).
+    out.sort_by(|a, b| {
+        b.user_recorded
+            .cmp(&a.user_recorded)
+            .then_with(|| a.phrase.to_ascii_lowercase().cmp(&b.phrase.to_ascii_lowercase()))
+    });
     out
 }
 
-/// Resolve the active wake word model from persisted preference (ID, phrase, or path),
-/// falling back to `[wake_word] model` and then the first discovered model.
+/// Resolve the single primary active wake word (backward-compatible helper).
 pub fn resolve_wake_model(
     models: &[WakeWordModelInfo],
     preferred: Option<&str>,
@@ -154,6 +368,92 @@ pub fn resolve_wake_model(
     models.first().cloned()
 }
 
+/// Resolve up to `max_active` (capped to 1..=4) concurrently active wake words from:
+/// 1. Persisted `active_wake_words` list in `settings.json`
+/// 2. Legacy single `wake_word` setting in `settings.json`
+/// 3. Configured `[quack.wake] active` defaults in `home-companion.toml`
+/// 4. Configured `[wake_word] model` path
+/// 5. First discovered installed wake model
+pub fn resolve_active_wake_models(
+    models: &[WakeWordModelInfo],
+    persisted_active: &[String],
+    legacy_wake_word: Option<&str>,
+    cfg_active: &[String],
+    configured_model: &str,
+    max_active: usize,
+) -> Vec<WakeWordModelInfo> {
+    let cap = max_active.clamp(1, MAX_ACTIVE_WAKE_WORDS);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    fn push_match(
+        models: &[WakeWordModelInfo],
+        out: &mut Vec<WakeWordModelInfo>,
+        seen: &mut HashSet<String>,
+        cap: usize,
+        query: &str,
+    ) {
+        if out.len() >= cap {
+            return;
+        }
+        let q = query.trim();
+        if q.is_empty() {
+            return;
+        }
+        let needle = q.to_ascii_lowercase();
+        if let Some(found) = models.iter().find(|m| {
+            m.id == needle
+                || m.phrase.to_ascii_lowercase() == needle
+                || m.manifest_path == Path::new(q)
+        }) && seen.insert(found.id.clone())
+        {
+            out.push(found.clone());
+        }
+    }
+
+    if !persisted_active.is_empty() {
+        for id in persisted_active {
+            push_match(models, &mut out, &mut seen, cap, id);
+        }
+    }
+    if out.is_empty()
+        && let Some(legacy) = legacy_wake_word
+    {
+        push_match(models, &mut out, &mut seen, cap, legacy);
+    }
+    if out.is_empty() && !cfg_active.is_empty() {
+        for id in cfg_active {
+            push_match(models, &mut out, &mut seen, cap, id);
+        }
+    }
+    if out.is_empty()
+        && let Some(fallback) = resolve_wake_model(models, None, configured_model)
+    {
+        out.push(fallback);
+    }
+    out
+}
+
+/// Compact summary label for the Settings card (`"Okay Nabu · היי קוואק"` or `"... +1"`).
+pub fn format_active_wake_summary(active: &[WakeWordModelInfo]) -> String {
+    use crate::ui::bidi::wrap_rtl_isolate;
+    match active.len() {
+        0 => "Okay Quack".into(),
+        1 => wrap_rtl_isolate(&active[0].phrase),
+        2 => format!(
+            "{} · {}",
+            wrap_rtl_isolate(&active[0].phrase),
+            wrap_rtl_isolate(&active[1].phrase)
+        ),
+        n => format!(
+            "{} · {} +{}",
+            wrap_rtl_isolate(&active[0].phrase),
+            wrap_rtl_isolate(&active[1].phrase),
+            n - 2
+        ),
+    }
+}
+
 /// Cycle to the next installed wake word model after `current_id` (wrapping around).
 pub fn next_wake_model(
     models: &[WakeWordModelInfo],
@@ -173,9 +473,10 @@ pub fn next_wake_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wakeword::{WakewordRef, save_enrolled_wakeword};
 
     #[test]
-    fn discovers_and_resolves_post_install_wake_models() {
+    fn discovers_both_mww_and_rustpotter_and_resolves_four_slots() {
         let base = std::env::temp_dir().join(format!("quack-wake-models-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let state_dir = base.join("state");
@@ -195,19 +496,54 @@ mod tests {
         };
 
         write_pair(&char_dir.join("wakeword"), "okay_alfred", "okay alfred");
-        write_pair(&state_dir.join("wakewords"), "okay_quack", "okay quack");
+        write_pair(&state_dir.join("wakewords"), "okay_nabu", "Okay Nabu");
+
+        // Save an enrolled Rustpotter .rpw + .quack-wake.json in state_dir/wakewords/
+        let pcm: Vec<i16> = (0..12_800)
+            .map(|i| (8000.0 * (2.0 * std::f32::consts::PI * 350.0 * i as f32 / 16000.0).sin()) as i16)
+            .collect();
+        let rpw =
+            WakewordRef::build_from_pcm_takes("quack_he".into(), &[&pcm], Some(0.68), None, 16)
+                .unwrap();
+        save_enrolled_wakeword(
+            &state_dir.join("wakewords"),
+            "quack_he",
+            "היי קוואק",
+            Some("he".into()),
+            &rpw,
+            false,
+            1_700_000_000,
+        )
+        .unwrap();
 
         let models = discover_wake_models(&state_dir, &char_dir, "");
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].phrase, "Okay Alfred");
-        assert_eq!(models[1].phrase, "Okay Quack");
+        assert_eq!(models.len(), 3);
+        // User-recorded appears first.
+        assert_eq!(models[0].id, "quack_he");
+        assert_eq!(models[0].engine, WakeEngineKind::Rustpotter);
+        assert_eq!(models[0].language_hint.as_deref(), Some("he"));
+        assert!(models[0].user_recorded);
+        assert!(!models[0].read_only);
 
-        let resolved = resolve_wake_model(&models, Some("okay_quack"), "").unwrap();
-        assert_eq!(resolved.id, "okay_quack");
-        assert_eq!(resolved.phrase, "Okay Quack");
+        let active = resolve_active_wake_models(
+            &models,
+            &["okay_nabu".into(), "quack_he".into(), "okay_alfred".into()],
+            None,
+            &[],
+            "",
+            4,
+        );
+        assert_eq!(active.len(), 3);
+        assert_eq!(
+            format_active_wake_summary(&active),
+            format!("Okay Nabu · {} +1", crate::ui::bidi::wrap_rtl_isolate("היי קוואק"))
+        );
 
-        let cycled = next_wake_model(&models, "okay_quack").unwrap();
-        assert_eq!(cycled.id, "okay_alfred");
+        let resolved = resolve_wake_model(&models, Some("okay_nabu"), "").unwrap();
+        assert_eq!(resolved.id, "okay_nabu");
+
+        let cycled = next_wake_model(&models, "okay_nabu").unwrap();
+        assert_eq!(cycled.id, "quack_he");
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -34,9 +34,10 @@ import {
     QuackSoundsLibrary, SoundPackTile, QuackCharacterLibrary, CharacterTile,
     JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet,
     QuackCalendarGlanceCard,
-    YouTubeVideoRow, QuackYouTubeApp, QuackAirPlayApp, QuackSettingsPage
+    YouTubeVideoRow, QuackYouTubeApp, QuackAirPlayApp, QuackSettingsPage,
+    WakeWordRow, WakePresetRow, QuackWakeWordsPage, QuackWakeEnrollOverlay
 } from "design/quack-components.slint";
-export { SoundPackTile, CharacterTile, JobCardRow, HomeTileRow, HomeSceneRow, YouTubeVideoRow } from "design/quack-components.slint";
+export { SoundPackTile, CharacterTile, JobCardRow, HomeTileRow, HomeSceneRow, YouTubeVideoRow, WakeWordRow, WakePresetRow } from "design/quack-components.slint";
 import { ScrollFade, MusicBar, CornerClock,
     Icon, BareButton, PrimaryButton, PillButton, InfoCard, TimerCard, NowPlayingCard, PageHeader,
     Tile, SectionTitle, Row, Group, TimerLine, AlarmLine, ChatUser, ChatCharacter, ChatSeparator,
@@ -737,9 +738,45 @@ export component CompanionWindow inherits Window {
     in property <string> quack-focus-mode: "off";
     in property <string> quack-focus-subtitle: "";
     in property <string> quack-wake-word-label: "Okay Quack";
-    in property <string> quack-wake-word-subtitle: "";
-    in property <bool> quack-wake-word-switchable: false;
+    in property <string> quack-wake-word-subtitle: "1 of 4 active";
+    in property <bool> quack-wake-word-switchable: true;
     callback quack-wake-word-cycled();
+    // Pluggable multilingual Wake Words page & 3-tap guided enrollment overlay (ADR 0018).
+    in property <[WakeWordRow]> wake-words-list: [];
+    in property <int> wake-words-active-count: 1;
+    in property <int> wake-words-max-active: 4;
+    in property <string> wake-words-sensitivity: "normal";
+    in property <string> wake-words-toast: "";
+    callback wake-word-toggled(string, bool);
+    callback wake-word-add-voice-clicked(string);
+    callback wake-word-deleted(string);
+    callback wake-sensitivity-selected(string);
+    callback wake-record-new-clicked();
+    in property <bool> wake-enroll-open: false;
+    in property <int> wake-enroll-step: 1;
+    in property <string> wake-enroll-phase: "idle";
+    in property <string> wake-enroll-phrase: "Hey Quack";
+    in property <string> wake-enroll-status: "";
+    in property <string> wake-enroll-feedback: "";
+    in property <bool> wake-enroll-feedback-error: false;
+    in property <int> wake-enroll-takes-done: 0;
+    in property <int> wake-enroll-takes-total: 4;
+    in property <int> wake-enroll-voice-clusters: 0;
+    in property <bool> wake-enroll-can-add-voice: false;
+    in property <int> wake-enroll-test-hits: 0;
+    in property <bool> wake-enroll-heard-flash: false;
+    in property <bool> wake-enroll-can-save: false;
+    in property <int> wake-enroll-selected-preset: 0;
+    in property <bool> wake-enroll-custom-selected: false;
+    in property <[WakePresetRow]> wake-enroll-presets: [];
+    in property <[float]> wake-enroll-wave: [];
+    callback wake-enroll-preset-selected(int);
+    callback wake-enroll-custom-clicked();
+    callback wake-enroll-start-clicked();
+    callback wake-enroll-add-voice-clicked();
+    callback wake-enroll-rerecord-clicked();
+    callback wake-enroll-save-clicked();
+    callback wake-enroll-cancel-clicked();
     in property <string> quack-ha-status: "Connected";
     in property <string> quack-youtube-status: "TV code";
     in property <string> quack-calendar-status: "Linked";
@@ -1347,9 +1384,9 @@ export component CompanionWindow inherits Window {
     property <bool> is-quack-subscreen: root.desk && (root.norm-page == "apps"
         || root.norm-page == "sounds-library" || root.norm-page == "character-library"
         || root.norm-page == "home-app" || root.norm-page == "youtube" || root.norm-page == "cameras"
-        || root.norm-page == "airplay" || root.norm-page == "quack-settings");
+        || root.norm-page == "airplay" || root.norm-page == "quack-settings" || root.norm-page == "wake-words");
     property <bool> can-swipe-back: !CasaBridge.visible && !root.control-open && !root.clock-editor-open
-        && root.page != "mirror" && !root.starting && !root.ringing
+        && !root.wake-enroll-open && root.page != "mirror" && !root.starting && !root.ringing
         && (root.sounds-title != "" || (root.desk && root.norm-page != "home"));
 
     // Global 4-direction gesture live tracking state.
@@ -1409,6 +1446,8 @@ export component CompanionWindow inherits Window {
             root.youtube-link-overlay-open = false;
             root.youtube-back();
             root.page = "home";
+        } else if (root.norm-page == "wake-words") {
+            root.page = "quack-settings";
         } else {
             root.page = "home";
         }
@@ -1427,7 +1466,7 @@ export component CompanionWindow inherits Window {
     property <bool> stage-allowed: !root.chat-page-shown && root.norm-page != "apps"
         && root.norm-page != "sounds-library" && root.norm-page != "character-library"
         && root.norm-page != "home-app" && root.norm-page != "youtube" && root.norm-page != "cameras"
-        && root.norm-page != "airplay" && root.norm-page != "quack-settings";
+        && root.norm-page != "airplay" && root.norm-page != "quack-settings" && root.norm-page != "wake-words";
     property <bool> gathering-active: root.character-visible && root.norm-page == "home"
         && root.state == "home" && !root.conversation && root.family-sprites.length > 0;
     property <bool> stage-active: root.character-visible && root.stage-allowed;
@@ -2587,6 +2626,7 @@ export component CompanionWindow inherits Window {
             wake-word-subtitle: root.quack-wake-word-subtitle;
             wake-word-switchable: root.quack-wake-word-switchable;
             wake-word-cycled => { root.quack-wake-word-cycled(); }
+            open-wake-words => { root.page = "wake-words"; }
             ha-status: root.quack-ha-status;
             youtube-status: root.quack-youtube-status;
             calendar-status: root.quack-calendar-status;
@@ -2638,6 +2678,41 @@ export component CompanionWindow inherits Window {
             apps-clicked => {
                 root.page = "apps";
             }
+        }
+    }
+
+    // ---- Pluggable Multilingual Wake Words Page (up to 4 active concurrently + Record New).
+    Rectangle {
+        property <bool> active: root.desk && root.norm-page == "wake-words";
+        x: self.active ? root.back-drag-x : 0px;
+        y: self.active ? 0px : 18px;
+        width: root.width;
+        height: root.height;
+        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.97;
+        visible: self.opacity > 0.01;
+        animate y { duration: (root.is-night || root.still) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        QuackWakeWordsPage {
+            width: parent.width;
+            height: parent.height;
+            items: root.wake-words-list;
+            active-count: root.wake-words-active-count;
+            max-active: root.wake-words-max-active;
+            sensitivity: root.wake-words-sensitivity;
+            toast: root.wake-words-toast;
+            still: root.is-night || root.still;
+            talk-label: root.t.talk;
+            wake-toggled(id, on) => { root.wake-word-toggled(id, on); }
+            add-voice-clicked(id) => { root.wake-word-add-voice-clicked(id); }
+            delete-clicked(id) => { root.wake-word-deleted(id); }
+            sensitivity-changed(level) => { root.wake-sensitivity-selected(level); }
+            record-new-clicked => { root.wake-record-new-clicked(); }
+            back => { root.page = "quack-settings"; }
+            talk-clicked => { root.talk-clicked(); }
+            apps-clicked => { root.page = "apps"; }
         }
     }
 
@@ -6234,6 +6309,37 @@ export component CompanionWindow inherits Window {
             border-radius: 2.5px;
             background: #3a3732;
         }
+    }
+
+    // ---- Guided 3-tap On-Device Wake Word Enrollment Overlay (ADR 0018).
+    if root.wake-enroll-open: QuackWakeEnrollOverlay {
+        width: root.width;
+        height: root.height;
+        step: root.wake-enroll-step;
+        phase: root.wake-enroll-phase;
+        phrase: root.wake-enroll-phrase;
+        status-title: root.wake-enroll-status;
+        feedback: root.wake-enroll-feedback;
+        feedback-error: root.wake-enroll-feedback-error;
+        takes-done: root.wake-enroll-takes-done;
+        takes-total: root.wake-enroll-takes-total;
+        voice-clusters: root.wake-enroll-voice-clusters;
+        can-add-voice: root.wake-enroll-can-add-voice;
+        test-hits: root.wake-enroll-test-hits;
+        heard-flash: root.wake-enroll-heard-flash;
+        can-save: root.wake-enroll-can-save;
+        selected-preset: root.wake-enroll-selected-preset;
+        custom-selected: root.wake-enroll-custom-selected;
+        presets: root.wake-enroll-presets;
+        wave: root.wake-enroll-wave;
+        still: root.is-night || root.still;
+        preset-selected(i) => { root.wake-enroll-preset-selected(i); }
+        custom-selected-clicked => { root.wake-enroll-custom-clicked(); }
+        start-recording => { root.wake-enroll-start-clicked(); }
+        add-another-voice => { root.wake-enroll-add-voice-clicked(); }
+        re-record => { root.wake-enroll-rerecord-clicked(); }
+        save-clicked => { root.wake-enroll-save-clicked(); }
+        cancel-clicked => { root.wake-enroll-cancel-clicked(); }
     }
 
     // ---- Visual Clock Face Gallery & Editor overlay (long-press Clock or Settings -> Clock Face).
