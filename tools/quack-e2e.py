@@ -508,6 +508,24 @@ def encode_motion_proof_mp4(
     }
 
 
+def build_stage_motion_proof(output: Path, filmstrips: list[tuple[Path, int]]):
+    """Encode the 640×400 thumbs from qa.record without a speaker audio track."""
+    frames = []
+    for path, count in filmstrips:
+        if count < 2:
+            raise RuntimeError(f"{path.name}: fewer than two recorded frames")
+        with Image.open(path).convert("RGB") as sheet:
+            columns = min(4, count)
+            if sheet.width != 10 + columns * 650 or sheet.height != 10 + ((count + columns - 1) // columns) * 418:
+                raise RuntimeError(f"{path.name}: unexpected stage filmstrip dimensions {sheet.size}")
+            for index in range(count):
+                x, y = 10 + (index % columns) * 650, 18 + (index // columns) * 418
+                frames.append(sheet.crop((x, y, x + 640, y + 400)))
+    _encode_png_frames_to_mp4(frames, output, os.environ.get("QUACK_QA_FFMPEG", "/usr/bin/ffmpeg"), framerate=8)
+    if not output.is_file() or not output.stat().st_size:
+        raise RuntimeError(f"stage encoder did not produce {output.name}")
+
+
 def _start_camera_fixture_server():
     """Start an in-process HTTP server serving dynamic /front.png and /garden.png frames."""
     counter = {"front": 0, "garden": 0}
@@ -648,8 +666,13 @@ def run_workflows(
     unit01: bool = False,
     ipc_dir: Path | None = None,
     ssh_ctx: tuple[list[str], str] | None = None,
+    stage_fixtures: bool = False,
+    stage_pins: list[str] | None = None,
+    stage_heights: dict[str, int] | None = None,
 ) -> dict:
     """Run all 12 Quack app workflows and Gates 1-5 at 0 dB default silence."""
+    if stage_fixtures and (unit01 or audible):
+        raise ValueError("Stage fixtures require the silent simulator")
     if unit01 and dispatch != "evdev":
         raise ValueError("Unit 01 E2E requires kernel evdev touch dispatch")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -658,6 +681,7 @@ def run_workflows(
     workflow_results = []
     failures = []
     recorded_clips = []
+    stage_motion = {}
     timings = {"max_ui_tick_ms": 0.0}
 
     pre_hw = None
@@ -1536,6 +1560,146 @@ def run_workflows(
 
             client.call("display.orientation_set", mode="landscape")
             client.call("qa.wait_for", portrait=False, timeout_ms=4000)
+
+        if stage_fixtures:
+            with collect_workflow("stage-fixtures"):
+                def wait_for_stage(predicate, detail, timeout=8):
+                    until = time.monotonic() + timeout
+                    while True:
+                        stage = client.call("qa.snapshot")
+                        if predicate(stage):
+                            return stage
+                        if time.monotonic() > until:
+                            raise RuntimeError(f"{detail}: {stage.get('stage_order')}, {stage.get('stage_mood')}")
+                        time.sleep(0.08)
+
+                def capture_arrival(id):
+                    client.call("qa.record", action="start", fps=8, max_frames=38)
+                    client.call("qa.stage_fixture", id=id, home=True)
+                    stage = wait_for_stage(
+                        lambda stage: (stage.get("stage_arrival") or {}).get("id") == id
+                        and stage["stage_arrival"]["progress"] >= 0.42,
+                        f"{id} corner greeting did not advance",
+                    )
+                    arrival = stage["stage_arrival"]
+                    slot = next(sprite["bounds"] for sprite in stage["stage_sprites"] if sprite["id"] == id)
+                    check(f"11-peek-scale-{id}", abs(arrival["height"] - 0.44 * slot[3]) < 0.01
+                          and abs(arrival["width"] - slot[2]) < 0.01, f"peek scales with {slot[2]}×{slot[3]} figure")
+                    grab(f"stage-14-corner-peek-{id}", annotate=False)
+                    wait_for_stage(lambda stage: stage["stage_arrival"] is None, f"{id} greeting did not settle")
+                    film = client.call("qa.record", action="stop", include_base64=True, thumb_width=640, timeout=30)
+                    path = out_dir / f"stage-peek-{id}-filmstrip.png"
+                    path.write_bytes(base64.b64decode(film["filmstrip_png_base64"]))
+                    check(f"11-peek-{id}", film["black_frames"] == 0, f"{film['frame_count']} frames")
+                    return path, film["frame_count"]
+
+                client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
+                reset_clock()
+                client.call("display.orientation_set", mode="landscape")
+                client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
+                kits = client.call("character.list")["characters"]
+                enabled_ids = {kit["id"] for kit in kits if kit["enabled"]}
+                arrivals = ("atlas", "nova")
+                pinned = stage_pins or ["alfred", "pip", "bark", "ember"]
+                if set(pinned) & set(arrivals) or not (set(pinned) | set(arrivals)) <= enabled_ids:
+                    raise RuntimeError("Stage pins must name enabled kits distinct from the two arrival fixtures")
+                if stage_heights and not stage_heights.keys() <= set(pinned) | set(arrivals):
+                    raise RuntimeError("Stage heights must name cast members or arrival fixtures")
+                for member_id in arrivals:
+                    client.call("qa.stage_fixture", id=member_id, home=False)
+                client.call("focus.set", mode="off")
+                client.call("settings.patch", character_visible=True, presence_auto_sync=True,
+                            custom_family_group=pinned, character_order=[], character_heights_cm=stage_heights or {})
+                client.call("qa.wait_for", stage_mood="idle", timeout_ms=4000)
+                wait_for_stage(lambda stage: set(stage["stage_order"]) == set(pinned) and stage["stage_pose"] == "Idle",
+                               "initial cast did not load")
+                check("11-initial-presence", client.call("qa.snapshot")["stage_arrival"] is None,
+                      "startup presence did not greet")
+                arrival_films = [capture_arrival(member_id) for member_id in arrivals]
+                build_stage_motion_proof(out_dir / "corner-peek.mp4", arrival_films)
+                stage_motion["corner-peek.mp4"] = str(out_dir / "corner-peek.mp4")
+                expected_cast = set(pinned) | set(arrivals)
+                cast = wait_for_stage(lambda stage: set(stage["stage_order"]) == expected_cast, "cast did not fill")
+                if stage_heights and len(stage_heights) >= 2:
+                    first, *others = stage_heights
+                    shown = {sprite["id"]: sprite["bounds"][3] for sprite in cast["stage_sprites"]}
+                    for second in others:
+                        ratio = shown[first] / shown[second]
+                        expected_ratio = stage_heights[first] / stage_heights[second]
+                        check(f"11-measured-height-ratio-{first}-{second}", abs(ratio - expected_ratio) < 0.012,
+                              f"rendered ratio={ratio:.3f}, measured ratio={expected_ratio:.3f}")
+                grab("stage-15-cast-landscape", annotate=False)
+                expected = list(reversed(client.call("qa.snapshot")["stage_order"]))
+                client.call("settings.patch", character_order=expected)
+                reordered = client.call("qa.wait_for", stage_order=expected, timeout_ms=4000)["snapshot"]
+                check("11-cast-depth", reordered["stage_order"] == expected, f"reordered {len(expected)} cast members")
+                solo = wait_for_stage(lambda stage: stage["stage_solo"] is not None, "idle heartbeat did not start")
+                check("11-idle-heartbeat", solo["stage_solo"]["id"] in expected, f"solo: {solo['stage_solo']}")
+                if stage_pins:
+                    client.call("settings.patch", custom_family_group=pinned, presence_auto_sync=False, character_order=[])
+                    wait_for_stage(lambda stage: set(stage["stage_order"]) == set(pinned), "family cast did not settle")
+                    grab("stage-15-family-idle", annotate=False)
+                client.call("qa.stage_fixture", music=True)
+                music = client.call("qa.wait_for", stage_mood="music", stage_pose="Music", timeout_ms=5000)["snapshot"]
+                grab("stage-16-cast-music", annotate=False)
+                check("11-music-solo", music["stage_solo"] is not None, f"solo: {music['stage_solo']}")
+                still_music = wait_for_stage(lambda stage: stage["stage_solo"] is None,
+                                             "music solo did not settle before the tap")
+                target = still_music["stage_sprites"][-1]
+                x, y, width, height = target["bounds"]
+                client.call("qa.record", action="start", fps=8, max_frames=30)
+                client.call("qa.act", action="tap", dispatch=dispatch, x=x + width * 0.52, y=y + height * 0.38,
+                            settle_ms=160)
+                tapped = wait_for_stage(lambda stage: (stage.get("stage_solo") or {}).get("id") == target["id"],
+                                        "tapped member did not take the solo", timeout=2)
+                grab("stage-16-character-tap", annotate=False)
+                settled = wait_for_stage(lambda stage: stage["stage_solo"] is None,
+                                         "tapped member did not return to their music pose")
+                check("11-tap-solo-resume", tapped["stage_pose"] == settled["stage_pose"] == "Music",
+                      f"{target['id']} took a turn and returned to Music")
+                tap_film = client.call("qa.record", action="stop", include_base64=True, thumb_width=640, timeout=30)
+                tap_path = out_dir / "stage-tap-filmstrip.png"
+                tap_path.write_bytes(base64.b64decode(tap_film["filmstrip_png_base64"]))
+                build_stage_motion_proof(out_dir / "character-tap.mp4", [(tap_path, tap_film["frame_count"])])
+                stage_motion["character-tap.mp4"] = str(out_dir / "character-tap.mp4")
+                check("11-character-tap-recording", tap_film["black_frames"] == 0, f"{tap_film['frame_count']} frames")
+                for mode, mood, pose in (("do_not_disturb", "dnd", "Muted"), ("sleep", "sleep", "Sleeping")):
+                    client.call("focus.set", mode=mode)
+                    stage = client.call("qa.wait_for", stage_mood=mood, stage_pose=pose, timeout_ms=5000)["snapshot"]
+                    grab(f"stage-17-cast-{mood}", annotate=False)
+                    check(f"11-{mood}-still", stage["stage_solo"] is None and stage["stage_arrival"] is None,
+                          f"{pose} pose with no active choreography")
+                client.call("qa.stage_fixture", music=False)
+                client.call("focus.set", mode="off")
+                client.call("display.orientation_set", mode="portrait")
+                client.call("qa.wait_for", portrait=True, stage_pose="Idle", settled=True, timeout_ms=5000)
+                grab("stage-18-cast-portrait", annotate=False, expected_size=(800, 1280))
+                client.call("qa.act", action="swipe", dispatch=dispatch, points=[[400, 1262], [400, 880]],
+                            duration_ms=260, settle_ms=320)
+                client.call("qa.wait_for", page="apps", timeout_ms=4000)
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Settings", settle_ms=400)
+                client.call("qa.wait_for", page="quack-settings", timeout_ms=4000)
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Library & Group", settle_ms=380)
+                client.call("qa.wait_for", page="character-library", timeout_ms=4000)
+                wait_for_stage(lambda stage: stage.get("character_thumbnails", 0) >= len(enabled_ids),
+                               "character thumbnails did not load")
+                client.call("settings.patch", character_heights_cm={"alfred": 180})
+                client.call("qa.act", action="tap", dispatch=dispatch, x=249, y=467, settle_ms=340)
+                height_settings = client.call("settings.get")["settings"]["character_heights_cm"]
+                check("11-character-height-control", height_settings.get("alfred") == 185,
+                      f"Alfred's height stepper saved {height_settings.get('alfred')} cm (expected 185)")
+                grab("stage-19-characters-before-scroll", annotate=False, expected_size=(800, 1280))
+                client.call("qa.act", action="swipe", dispatch=dispatch, points=[[380, 922], [380, 355]],
+                            duration_ms=320, settle_ms=420)
+                grab("stage-20-characters-after-scroll", annotate=False, expected_size=(800, 1280))
+                with Image.open(out_dir / "stage-19-characters-before-scroll.png") as before, \
+                     Image.open(out_dir / "stage-20-characters-after-scroll.png") as after:
+                    delta = ImageChops.difference(before.convert("RGB"), after.convert("RGB"))
+                    grid_changed = delta.crop((74, 114, 726, 1080)).getbbox() is not None
+                    footer_changed = delta.crop((0, 1080, 800, 1280)).getbbox() is not None
+                check("11-library-scroll", grid_changed and not footer_changed,
+                      f"{len(kits)} kits, grid moved={grid_changed}, footer changed={footer_changed}")
+                client.call("display.orientation_set", mode="landscape")
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
         failures.append(f"[workflow-aborted] {message}")
@@ -1592,6 +1756,8 @@ def run_workflows(
                         "launcher", "active_character_id", "character_visible", "presence_auto_sync",
                         "custom_family_group", "muted", "active_app", "orientation_mode",
                     )
+                    if stage_fixtures:
+                        keys += ("character_order", "character_heights_cm")
                     mismatched = [key for key in keys if restored.get(key) != settings_before.get(key)]
                     check("00-qa-lease-settings-restored", not mismatched,
                           f"restored={len(keys) - len(mismatched)}/{len(keys)} settings" +
@@ -1646,6 +1812,7 @@ def run_workflows(
         "clips": motion_info["clips"],
         "timings": timings,
         "hw_audit": hw_audit,
+        "stage_motion": stage_motion,
         "workflows": workflow_results,
         "captures": captures,
         "failures": failures,
@@ -1750,6 +1917,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mcp", default="http://127.0.0.1:18765/mcp", help="Target MCP URL (Simulator)")
     parser.add_argument("--unit01", action="store_true", help="Tunnel to Live Unit 01 over SSH and use kernel evdev touch")
+    parser.add_argument("--stage-pins", help="Comma-separated list of up to four installed stage demo kits")
+    parser.add_argument("--stage-height", action="append", default=[], metavar="ID=CM",
+                        help="Set a private height measurement for a stage demo kit")
+    parser.add_argument("--stage-fixtures", action="store_true", help="Exercise demo presence and Music fixtures")
     parser.add_argument("--dispatch", choices=["auto", "slint", "evdev"], default=None)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument(
@@ -1768,6 +1939,21 @@ def main() -> int:
 
     if args.self_test:
         return run_self_test()
+
+    if args.stage_fixtures and (args.unit01 or args.allow_speaker_audio):
+        parser.error("--stage-fixtures requires the silent simulator")
+    if (args.stage_pins or args.stage_height) and not args.stage_fixtures:
+        parser.error("--stage-pins and --stage-height require --stage-fixtures")
+    stage_pins = [member.strip() for member in args.stage_pins.split(",")] if args.stage_pins else None
+    if stage_pins and (len(stage_pins) > 4 or len(set(stage_pins)) != len(stage_pins) or "" in stage_pins):
+        parser.error("--stage-pins requires up to four distinct character IDs")
+
+    try:
+        stage_heights = {id: int(cm) for id, cm in (item.split("=", 1) for item in args.stage_height)}
+        if any(not id or not 1 <= cm <= 999 for id, cm in stage_heights.items()):
+            raise ValueError
+    except ValueError:
+        parser.error("--stage-height expects ID=CM with a whole-centimeter measurement")
 
     if args.unit01:
         default_unit = Path(
@@ -1796,6 +1982,9 @@ def main() -> int:
             audible=args.allow_speaker_audio,
             unit01=False,
             ipc_dir=args.ipc_dir,
+            stage_fixtures=args.stage_fixtures,
+            stage_pins=stage_pins,
+            stage_heights=stage_heights,
         )
 
     print(f"Contact sheet: {report['contact_sheet']}")

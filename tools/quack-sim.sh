@@ -10,6 +10,7 @@ PORT=${QUACK_SIM_PORT:-18765}
 CARGO_CACHE=${QUACK_CARGO_CACHE:-"$HOME/.cache/quack-cargo"}
 TARGET_CACHE=${QUACK_SIM_TARGET_CACHE:-${QUACK_TARGET_CACHE:-/tmp/quack-target-sim}}
 IPC_DIR=${QUACK_SIM_IPC_DIR:-/tmp/quack-sim-ipc}
+SIM_CHARACTERS=${QUACK_SIM_CHARACTERS:-}
 
 usage() {
     cat <<'EOF'
@@ -19,6 +20,7 @@ Usage:
   ./tools/quack-sim.sh stop
   ./tools/quack-sim.sh status
   ./tools/quack-sim.sh e2e [--out DIR] [--port PORT] [--ipc-dir DIR] [--skip-build] [--keep-alive]
+                          [--stage-pins ID,ID,ID,ID] [--stage-height ID=CM ...]
 EOF
 }
 
@@ -28,6 +30,7 @@ shift || true
 out_dir=/tmp/quack-sim-e2e
 keep_alive=false
 skip_build=false
+stage_args=()
 while (( $# > 0 )); do
     case "$1" in
         --port) PORT=$2; shift 2 ;;
@@ -35,6 +38,7 @@ while (( $# > 0 )); do
         --ipc-dir) IPC_DIR=$2; shift 2 ;;
         --skip-build) skip_build=true; shift ;;
         --keep-alive) keep_alive=true; shift ;;
+        --stage-pins|--stage-height) stage_args+=("$1" "$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'Unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
@@ -66,11 +70,8 @@ start_sim() {
         build_sim
     fi
     if [[ ! -x "$TARGET_CACHE/release/home-companion" ]]; then
-        if "$skip_build"; then
-            printf 'Missing simulator binary at %s/release/home-companion with --skip-build\n' "$TARGET_CACHE" >&2
-            exit 1
-        fi
-        build_sim
+        printf 'Missing simulator binary at %s/release/home-companion\n' "$TARGET_CACHE" >&2
+        exit 1
     fi
     stop_sim
 
@@ -85,6 +86,15 @@ start_sim() {
     chmod 0777 "$IPC_DIR" "$IPC_DIR/airplay"
     rm -f "$IPC_DIR/airplay/video.sock"
 
+    local character_mount=()
+    if [[ -n "$SIM_CHARACTERS" ]]; then
+        if [[ ! -d "$SIM_CHARACTERS" ]]; then
+            printf 'Missing character fixtures directory: %s\n' "$SIM_CHARACTERS" >&2
+            exit 2
+        fi
+        character_mount=(-v "$(realpath "$SIM_CHARACTERS"):/sim-character-fixtures:ro")
+    fi
+
     # Headless simulator inside Docker: NO /dev/snd and NO X11/Wayland sockets mounted -> physically 0 dB.
     local sim_script
     sim_script=$(cat <<'SIM'
@@ -93,10 +103,23 @@ mkdir -p /tmp/sim-state/packs /tmp/sim-state/screenshots /tmp/sim-chars /tmp/sim
 echo 650 > /tmp/sim-backlight/brightness
 echo 4095 > /tmp/sim-backlight/max_brightness
 cp -r /work/characters/alfred /tmp/sim-chars/alfred
-# Seed 4 generic OSS storybook characters (adult, adult, child, pet) for multi-member & height calibration gates.
-for extra in atlas nova pip bark; do
-    cp -r /work/characters/alfred "/tmp/sim-chars/$extra"
-    sed -i "s/Alfred/${extra^}/g; s/alfred/$extra/g" "/tmp/sim-chars/$extra/character.toml" 2>/dev/null || true
+# Synthetic cast covers calibrated heights, the four pinned members plus two arrivals,
+# and portrait library overflow. Share the read-only reference art among the cloned kits.
+for extra in atlas nova pip bark ember wren; do
+    mkdir "/tmp/sim-chars/$extra"
+    for asset in /work/characters/alfred/*; do
+        [[ "${asset##*/}" == character.toml ]] || ln -s "$asset" "/tmp/sim-chars/$extra/"
+    done
+    sed "s/Alfred/${extra^}/g; s/alfred/$extra/g" /work/characters/alfred/character.toml > "/tmp/sim-chars/$extra/character.toml"
+done
+for pack in /sim-character-fixtures/*; do
+    if [[ -f "$pack/character.toml" ]]; then
+        if [[ -e "/tmp/sim-chars/${pack##*/}" ]]; then
+            printf 'Character fixture uses a reserved directory name: %s\n' "${pack##*/}" >&2
+            exit 2
+        fi
+        cp -r "$pack" /tmp/sim-chars/
+    fi
 done
 
 cat > /tmp/sim.toml <<TOML
@@ -150,6 +173,12 @@ ui_language = "en"
 spoken_languages = ["en", "he", "ru"]
 follow_spoken_language = true
 
+[quack.presence]
+max_members = 6
+heartbeat_min_secs = 4
+heartbeat_max_secs = 4
+arrival_animations = true
+
 [quack.presence.roles]
 atlas = "adult"
 nova = "adult"
@@ -168,7 +197,8 @@ SIM
 )
     docker run -d --name "$CONTAINER" --platform linux/arm64 \
         --network host \
-        -v "$PWD:/work:ro" -v "$TARGET_CACHE:/target:ro" -v "$IPC_DIR:$IPC_DIR" -w /work \
+        -v "$PWD:/work:ro" -v "$TARGET_CACHE:/target:ro" -v "$IPC_DIR:$IPC_DIR" \
+        "${character_mount[@]}" -w /work \
         -e HOME_COMPANION_QA_FIXTURES=1 \
         -e QUACK_REPO_ROOT=/work \
         -e QUACK_SIM_PORT="$PORT" \
@@ -211,11 +241,6 @@ case "$cmd" in
         docker ps --filter "name=^/${CONTAINER}$"
         ;;
     e2e)
-        if ! "$skip_build"; then
-            build_sim
-            # start_sim builds by default; the just-built artifact is the explicit input here.
-            skip_build=true
-        fi
         start_sim
         if ! "$keep_alive"; then
             cleanup_sim() {
@@ -229,7 +254,8 @@ case "$cmd" in
             }
             trap cleanup_sim EXIT
         fi
-        ./tools/quack-e2e.py --mcp "http://127.0.0.1:${PORT}/mcp" --out "$out_dir" --ipc-dir "$IPC_DIR"
+        ./tools/quack-e2e.py --mcp "http://127.0.0.1:${PORT}/mcp" --out "$out_dir" --ipc-dir "$IPC_DIR" \
+            --stage-fixtures "${stage_args[@]}"
         ;;
     *)
         usage >&2
