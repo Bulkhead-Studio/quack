@@ -16,18 +16,47 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::sanitize_text;
+use crate::state::LocaleConfig;
 
 pub const DEFAULT_PERSONA_MD: &str = "\
 You are Quack, a calm, helpful household voice companion on a kitchen smart display.\n\
 Keep spoken answers concise, warm, and natural. Never invent device states—use your tools.\n";
 
 pub const DEFAULT_VOICE_RULES_MD: &str = "\
+- Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared tool names (`sounds_play`, `sounds_create`, `sounds_replay`, `sounds_different`, `sounds_close`, `home_set`, `home_scene`, `home_list`, `timer_set`, `clock_now`, `conversation_end`).\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
+- When asked what sound an animal, vehicle, or object makes, call `sounds_play` immediately with the English subject (e.g. `subject: \"duck\"`).\n\
+- When calling `sounds_play`, say only a brief 2–4 word lead-in (e.g., 'Here's a duck!') and NEVER imitate the sound yourself — the device will play the real sound right after you finish speaking.\n\
+- On `sounds_play` `cache_miss`, immediately call `sounds_create` with localized `titles` and `aliases` for the configured spoken languages, and keep chatting warmly about the subject while it generates in the background.\n\
+- For \"again\" call `sounds_replay`; for \"a different one\" call `sounds_different`; to dismiss the sound screen call `sounds_close`.\n\
+- Call `conversation_end` ONLY when the user says goodbye, \"that's all\", or clearly finishes the conversation — otherwise stay ready for natural follow-up turns.\n\
+- When asked for a timer, call `timer_set` with `duration_secs`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if Home tools are available), call `home_set` with the exact `entity_id` from the Home Integration list; for scenes call `home_scene`. Call `home_list` if unsure which entity is meant.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n";
+
+/// Earlier shipped defaults of `voice_rules.md`. A file still byte-identical to one of these was
+/// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
+const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+    "\
 - Speak naturally in English, Hebrew (עברית), or Russian (Русский), matching the user's language.\n\
 - When asked what sound an animal, vehicle, or object makes, call `sounds.play` immediately.\n\
 - When asked for a timer, call `timer.set`.\n\
 - When asked to control an allowlisted home light or scene (if Home tools are available), call `home.set` or `home.scene`.\n\
 - Never claim to unlock doors or disarm alarms; those actions are blocked by hardware policy.\n\
-- Keep replies brief (1-2 sentences) so audio feels snappy.\n";
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n",
+    "\
+- Speak naturally in English, Hebrew (עברית), or Russian (Русский), matching the user's language.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared tool names (`sounds_play`, `home_set`, `home_scene`, `home_list`, `timer_set`).\n\
+- When asked what sound an animal, vehicle, or object makes, call `sounds_play` immediately with the English subject (e.g. `subject: \"duck\"`).\n\
+- When calling `sounds_play`, say only a brief 2–4 word lead-in (e.g., 'Here's a duck!') and NEVER imitate the sound yourself — the device will play the real sound right after you finish speaking.\n\
+- For \"again\" call `sounds_replay`; for \"a different one\" call `sounds_different`.\n\
+- When asked for a timer, call `timer_set` with `duration_secs`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if Home tools are available), call `home_set` with the exact `entity_id` from the Home Integration list; for scenes call `home_scene`. Call `home_list` if unsure which entity is meant.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n",
+];
 
 /// A stored household memory fact.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -175,6 +204,8 @@ pub struct PromptContextSnapshot {
     pub calendar_next: Option<String>,
     pub sounds_packs: Vec<String>,
     pub home_entities: Vec<String>,
+    #[serde(default)]
+    pub locale: LocaleConfig,
 }
 
 /// Loads editable prompt files from disk and assembles the runtime system prompt.
@@ -190,6 +221,7 @@ impl PromptAssembler {
     }
 
     /// Ensure default editable prompt files exist on disk without overwriting user edits.
+    /// A `voice_rules.md` still identical to an earlier shipped default is upgraded in place.
     pub fn ensure_default_files(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.prompts_dir)?;
         let persona_path = self.prompts_dir.join("persona.md");
@@ -197,7 +229,9 @@ impl PromptAssembler {
             std::fs::write(&persona_path, DEFAULT_PERSONA_MD)?;
         }
         let rules_path = self.prompts_dir.join("voice_rules.md");
-        if !rules_path.exists() {
+        let stale_default = std::fs::read_to_string(&rules_path)
+            .is_ok_and(|cur| LEGACY_DEFAULT_VOICE_RULES_MD.contains(&cur.as_str()));
+        if !rules_path.exists() || stale_default {
             std::fs::write(&rules_path, DEFAULT_VOICE_RULES_MD)?;
         }
         Ok(())
@@ -219,14 +253,37 @@ impl PromptAssembler {
             _ => memory.top_facts(6).unwrap_or_default(),
         };
 
+        let locale = snapshot.locale.normalized();
+        let spoken_names = locale.spoken_language_display_names().join(", ");
+        let spoken_codes = locale.spoken_languages.join(", ");
+
         let mut out = String::new();
         out.push_str("# Persona\n");
         out.push_str(persona.trim());
-        out.push_str("\n\n# Voice Rules\n");
+        out.push_str("\n\n# Language & Locale\n");
+        out.push_str(&format!(
+            "- ui_language: {}\n- spoken_languages: {} ({})\n- follow_spoken_language: {}\n",
+            sanitize_text(&locale.ui_language, 16),
+            sanitize_text(&spoken_names, 160),
+            sanitize_text(&spoken_codes, 64),
+            locale.follow_spoken_language,
+        ));
+        if locale.follow_spoken_language {
+            out.push_str(&format!(
+                "- Reply in whichever configured spoken language ({spoken_names}) the user uses. When calling `sounds_create`, include localized `titles` and `aliases` for [{spoken_codes}].\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "- Always reply in {} (ui_language={}). When calling `sounds_create`, include localized `titles` and `aliases` for [{spoken_codes}].\n",
+                crate::state::language_display_name(&locale.ui_language),
+                locale.ui_language,
+            ));
+        }
+        out.push_str("\n# Voice Rules\n");
         out.push_str(rules.trim());
         out.push_str("\n\n# Live Device State\n");
         out.push_str(&format!(
-            "- time: {}\n- active_app: {}\n- clock_face: {}\n- active_character: {} (visible={})\n- night_mode: {}\n- muted: {}\n",
+            "- session_started_at: {} (call `clock_now` for exact current local date/time)\n- active_app: {}\n- clock_face: {}\n- active_character: {} (visible={})\n- night_mode: {}\n- muted: {}\n",
             sanitize_text(&snapshot.local_time, 64),
             sanitize_text(&snapshot.active_app, 64),
             sanitize_text(&snapshot.clock_face, 64),
@@ -274,7 +331,7 @@ impl PromptAssembler {
         }
 
         if !snapshot.home_entities.is_empty() {
-            out.push_str("\n# Allowlisted Home Integration\n");
+            out.push_str("\n# Home Integration (voice-controllable entities)\n");
             for entity in &snapshot.home_entities {
                 out.push_str(&format!("- {}\n", sanitize_text(entity, 128)));
             }
@@ -329,11 +386,74 @@ mod tests {
             calendar_next: None,
             sounds_packs: vec!["duck".into(), "dump-truck".into()],
             home_entities: vec!["light.kitchen (Kitchen Light: off)".into()],
+            locale: LocaleConfig::default(),
         };
         let prompt = assembler.assemble(&snap, &mem, Some("duck"));
         assert!(prompt.contains("Custom Quack Persona."));
         assert!(prompt.contains("light.kitchen"));
         assert!(prompt.contains("duck, dump-truck"));
         assert!(prompt.contains("The kids love duck"));
+        assert!(prompt.contains("spoken_languages: English (en)"));
+        assert!(!prompt.contains("Hebrew"), "OSS default locale must not hardcode Hebrew");
+        assert!(!prompt.contains("Russian"), "OSS default locale must not hardcode Russian");
+
+        // Configured multilingual household locale renders dynamically into the prompt.
+        let mut multi = snap.clone();
+        multi.locale = LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+        let multi_prompt = assembler.assemble(&multi, &mem, None);
+        assert!(multi_prompt.contains("English, Hebrew (עברית), Russian (Русский)"));
+        assert!(multi_prompt.contains("[en, he, ru]"));
+    }
+
+    #[test]
+    fn default_voice_rules_use_wire_names_and_forbid_imitating_sounds() {
+        for wire in [
+            "`sounds_play`",
+            "`sounds_create`",
+            "`sounds_replay`",
+            "`sounds_different`",
+            "`sounds_close`",
+            "`home_set`",
+            "`home_scene`",
+            "`home_list`",
+            "`timer_set`",
+            "`clock_now`",
+            "`conversation_end`",
+        ] {
+            assert!(DEFAULT_VOICE_RULES_MD.contains(wire), "rules missing {wire}");
+        }
+        for dotted in ["`sounds.play`", "`home.set`", "`home.scene`", "`timer.set`"] {
+            assert!(!DEFAULT_VOICE_RULES_MD.contains(dotted), "rules still use {dotted}");
+        }
+        assert!(
+            !DEFAULT_VOICE_RULES_MD.contains("Hebrew") && !DEFAULT_VOICE_RULES_MD.contains("Russian"),
+            "DEFAULT_VOICE_RULES_MD must be OSS-clean with no hardcoded spoken languages"
+        );
+        assert!(DEFAULT_VOICE_RULES_MD.contains("2–4 word lead-in"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("NEVER imitate the sound yourself"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("cache_miss"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("conversation_end"));
+
+        // Untouched legacy defaults on disk are upgraded; a household edit is kept.
+        let dir = tempdir().unwrap();
+        let assembler = PromptAssembler::new(dir.path());
+        for legacy in LEGACY_DEFAULT_VOICE_RULES_MD {
+            std::fs::write(dir.path().join("voice_rules.md"), legacy).unwrap();
+            assembler.ensure_default_files().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("voice_rules.md")).unwrap(),
+                DEFAULT_VOICE_RULES_MD
+            );
+        }
+        std::fs::write(dir.path().join("voice_rules.md"), "- Our own rule.\n").unwrap();
+        assembler.ensure_default_files().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("voice_rules.md")).unwrap(),
+            "- Our own rule.\n"
+        );
     }
 }

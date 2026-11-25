@@ -13,14 +13,15 @@
 //! Optional `home.*` tools are registered ONLY when a Home Integration adapter is enabled.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use adk_core::{AdkError, CallbackContext, ErrorCategory, ErrorComponent, Result as AdkResult, Tool, ToolContext, async_trait};
 use adk_plugin::{AfterToolCallResult, BeforeToolCallResult, EnhancedPluginManager};
 use adk_tool::FunctionTool;
-use chrono::Utc;
+use chrono::{Local, Utc};
 use serde_json::{Value, json};
 
 use crate::calendar_ical::CalendarService;
@@ -29,20 +30,26 @@ use crate::character_pipeline::{
     CharacterKitProvider, CharacterPipeline, FixtureCharacterKitProvider,
 };
 use crate::jobs::{JobRegistry, JobStatus};
-use crate::pack_index::PackIndex;
+use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
 use crate::youtube::YouTubeService;
-use crate::policy::{CallerPrincipal, QuackToolContext, SafetyConfig, build_policy_manager};
+use crate::policy::{CallerPrincipal, Gate, QuackToolContext, SafetyConfig, build_policy_manager};
 use crate::prompt::{HouseholdMemory, PromptAssembler, PromptContextSnapshot};
 use crate::session::SessionManager;
 use crate::sounds_pipeline::{
-    AudioProvider, FixtureAudioProvider, FixtureVisualProvider, PackBudget, SoundsPipeline,
-    VisualProvider, validate_wav_bytes,
+    AudioProvider, CreatePackMetadata, FixtureAudioProvider, FixtureVisualProvider, PackBudget,
+    SoundsPipeline, VisualProvider, validate_wav_bytes,
 };
 use crate::state::{
-    ClockFace, HomeAdapter, LauncherMode, LayoutProposal, SettingsPatch, SettingsStore,
-    SoundPackEntry, SoundsCatalog, TimerStore, available_apps,
+    ClockFace, HomeAdapter, HomeEntity, LauncherMode, LayoutProposal, LocaleConfig, SettingsPatch,
+    SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore, available_apps, normalize_lang_tag,
 };
 use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
+
+/// Max age of the cached Home entity listing reused by [`QuackRuntime::prompt_preview`].
+pub const HOME_PROMPT_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Cap on Home entities injected into the voice system prompt (keeps setup small and fast).
+pub const MAX_PROMPT_HOME_ENTITIES: usize = 60;
 
 /// Shared runtime services backing every Quack tool.
 pub struct RuntimeContext {
@@ -57,23 +64,354 @@ pub struct RuntimeContext {
     pub jobs: Arc<JobRegistry>,
     pub youtube: Arc<YouTubeService>,
     pub calendar: Arc<CalendarService>,
-    pub home: Option<Arc<dyn HomeAdapter>>,
+    pub cameras: Arc<Mutex<crate::cameras::CamerasState>>,
+    home: std::sync::RwLock<Option<Arc<dyn HomeAdapter>>>,
+    pub home_refresh: tokio::sync::Notify,
+    home_refresh_failed: std::sync::atomic::AtomicBool,
     pub safety: Arc<Mutex<SafetyConfig>>,
     pub sessions: Arc<SessionManager>,
     pub traces: Arc<TraceStore>,
     pub memory: Arc<HouseholdMemory>,
     pub prompts: Arc<PromptAssembler>,
+    /// Runtime locale configuration (`[quack.locale]`).
+    locale: std::sync::RwLock<LocaleConfig>,
+    /// When true, `sounds.play` requires real media files on disk (never plays synthetic stubs).
+    strict_disk_packs: AtomicBool,
+    /// `turn_id` on which `conversation.end` was most recently invoked.
+    conversation_ended_turn_id: AtomicU64,
+    /// Last successful Home entity listing (fetched at, entities).
+    home_cache: Mutex<Option<(Instant, Vec<HomeEntity>)>>,
+    home_action_version: AtomicU64,
+    home_recent: Mutex<std::collections::VecDeque<String>>,
+}
+
+impl RuntimeContext {
+    pub fn locale(&self) -> LocaleConfig {
+        self.locale.read().unwrap().clone()
+    }
+
+    pub fn set_locale(&self, locale: LocaleConfig) {
+        *self.locale.write().unwrap() = locale.normalized();
+    }
+
+    pub fn language_for_transcript(&self, transcript: &str) -> String {
+        let locale = self.locale();
+        if locale.follow_spoken_language && !transcript.trim().is_empty() {
+            let lang = detect_language(transcript);
+            if locale.spoken_languages.contains(&lang) {
+                return lang;
+            }
+        }
+        locale.ui_language
+    }
+
+    pub fn strict_disk_packs(&self) -> bool {
+        self.strict_disk_packs.load(Ordering::Acquire)
+    }
+
+    pub fn set_strict_disk_packs(&self, strict: bool) {
+        self.strict_disk_packs.store(strict, Ordering::Release);
+    }
+
+    /// Clear any saved Gemini Live session-resumption token so the next wake/Talk session
+    /// starts completely fresh with zero stale context bleed.
+    pub fn clear_resume_token(&self) {
+        self.sessions.clear_resume_token();
+    }
+
+    /// Retrieve the active non-empty session resumption token, if any.
+    pub fn effective_resume_token(&self) -> Option<String> {
+        self.sessions
+            .resume_token()
+            .filter(|tok| !tok.trim().is_empty())
+    }
+
+    /// Record that `conversation.end` closed the current conversation turn.
+    pub fn mark_conversation_ended(&self) -> u64 {
+        let tid = self.sessions.current_turn_id();
+        self.conversation_ended_turn_id
+            .store(tid.max(1), Ordering::Release);
+        tid
+    }
+
+    /// True if `conversation.end` was called for `turn_id` (or a newer turn).
+    pub fn is_conversation_ended(&self, turn_id: u64) -> bool {
+        let ended = self.conversation_ended_turn_id.load(Ordering::Acquire);
+        ended != 0 && ended >= turn_id
+    }
+
+    /// Reconcile SQLite `pack_index` and in-memory `sounds` catalog against real files in
+    /// `packs_dir`, purging phantom/stale DB rows and enabling strict on-disk playback checks.
+    pub fn reconcile_sound_packs(&self, packs_dir: &Path) -> Result<Vec<String>, String> {
+        let purged = self.pack_index.reconcile_disk(packs_dir)?;
+        for existing in self.sounds.list_packs() {
+            if !existing.has_media_on_disk() {
+                self.sounds.remove_pack(&existing.id);
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(packs_dir) {
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| !n.starts_with('.') && n != "staging" && n != "archive")
+                })
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                if let Ok(mut entry) = SoundPackEntry::from_pack_dir(&dir) {
+                    let (def_en, def_he, def_ru) = multilingual_aliases_for(&entry.subject);
+                    let mut aliases_en = def_en;
+                    let mut aliases_he = def_he;
+                    let mut aliases_ru = def_ru;
+                    if let Ok(raw) = std::fs::read_to_string(dir.join("pack.toml"))
+                        && let Ok(manifest) = toml::from_str::<crate::state::SoundPackTomlManifest>(&raw)
+                    {
+                        if let Some(list) = manifest.aliases.get("en")
+                            && !list.is_empty()
+                        {
+                            aliases_en = list.join(", ");
+                        }
+                        if let Some(list) = manifest.aliases.get("he")
+                            && !list.is_empty()
+                        {
+                            aliases_he = list.join(", ");
+                        }
+                        if let Some(list) = manifest.aliases.get("ru")
+                            && !list.is_empty()
+                        {
+                            aliases_ru = list.join(", ");
+                        }
+                    }
+                    let existing_row = self.pack_index.get(&entry.id)?;
+                    if let Some(row) = &existing_row {
+                        entry.pinned = row.pinned;
+                    }
+                    self.pack_index.upsert(&PackRecord {
+                        canonical_id: entry.id.clone(),
+                        subject: entry.subject.clone(),
+                        title: entry.title.clone(),
+                        aliases_en,
+                        aliases_he,
+                        aliases_ru,
+                        qualifier: entry.qualifier.clone().unwrap_or_default(),
+                        tags: existing_row
+                            .as_ref()
+                            .map(|r| r.tags.clone())
+                            .unwrap_or_default(),
+                        generated: entry.generated,
+                        pinned: entry.pinned,
+                        size_bytes: existing_row.as_ref().map(|r| r.size_bytes).unwrap_or(0),
+                        last_played_at: existing_row.as_ref().map(|r| r.last_played_at).unwrap_or(1),
+                        local_path: Some(dir.display().to_string()),
+                        thumb_path: entry
+                            .images
+                            .first()
+                            .and_then(|i| i.thumb_path.clone()),
+                        archive_uri: existing_row.and_then(|r| r.archive_uri),
+                        sha256: String::new(),
+                        visual_format: Path::new(&entry.visual_path)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("jpeg")
+                            .to_string(),
+                        audio_format: entry
+                            .takes
+                            .first()
+                            .and_then(|t| Path::new(&t.path).extension().and_then(|e| e.to_str()))
+                            .unwrap_or("wav")
+                            .to_string(),
+                    })?;
+                    self.sounds.register_pack(entry);
+                }
+            }
+        }
+        self.set_strict_disk_packs(true);
+        Ok(purged)
+    }
+
+    pub fn home_adapter(&self) -> Option<Arc<dyn HomeAdapter>> {
+        self.home.read().unwrap().clone()
+    }
+
+    pub fn attach_home(&self, home: Arc<dyn HomeAdapter>) {
+        *self.home.write().unwrap() = Some(home);
+        self.home_refresh.notify_one();
+    }
+
+    pub fn home_configured(&self) -> bool {
+        self.home.read().unwrap().is_some()
+    }
+
+    pub fn home_refresh_failed(&self) -> bool {
+        self.home_refresh_failed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn available_apps(&self) -> Vec<&'static str> {
+        let mut apps = available_apps(self.home_configured());
+        if self.cameras.lock().unwrap().has_cameras() {
+            apps.push("cameras");
+        }
+        apps
+    }
+
+    pub fn home_projection_version(&self) -> (Option<Instant>, u64) {
+        (self.home_cache.lock().unwrap().as_ref().map(|(at, _)| *at),
+         self.home_action_version.load(Ordering::Acquire))
+    }
+
+    pub fn recently_controlled_home_entities(&self) -> Vec<String> {
+        self.home_recent.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn has_home_snapshot(&self) -> bool {
+        self.home_cache.lock().unwrap().is_some()
+    }
+
+    /// Record a fresh Home entity listing: refreshes the prompt cache and fills
+    /// `SafetyConfig::ha_entity_metadata` (device class + name) used by the never/confirm gates.
+    /// Operator-provided metadata is never overwritten. Failed requests never update the cache.
+    pub fn record_home_entities(&self, entities: &[HomeEntity]) {
+        self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
+        {
+            let mut safety = self.safety.lock().unwrap();
+            for ent in entities {
+                safety
+                    .ha_entity_metadata
+                    .entry(ent.entity_id.clone())
+                    .or_insert_with(|| (ent.device_class.clone(), ent.friendly_name.clone()));
+            }
+        }
+        *self.home_cache.lock().unwrap() = Some((Instant::now(), entities.to_vec()));
+    }
+
+    /// Replace one entity in the cached listing with its observed state (after `home.set`).
+    fn update_cached_home_entity(&self, observed: &HomeEntity) {
+        if let Some((_, ents)) = self.home_cache.lock().unwrap().as_mut()
+            && let Some(slot) = ents.iter_mut().find(|e| e.entity_id == observed.entity_id)
+        {
+            *slot = observed.clone();
+        }
+        let mut recent = self.home_recent.lock().unwrap();
+        recent.retain(|id| id != &observed.entity_id);
+        recent.push_front(observed.entity_id.clone());
+        recent.truncate(12);
+        self.home_action_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Home entities, reusing the cached listing when younger than `max_age`; otherwise a
+    /// blocking fetch bounded by the adapter timeout, falling back to the stale cache when the
+    /// fetch fails. Empty when Home Integration is not configured.
+    pub fn home_entities_cached(&self, max_age: Duration) -> Vec<HomeEntity> {
+        let Some(home) = self.home_adapter() else {
+            return Vec::new();
+        };
+        if let Some((at, ents)) = self.home_cache.lock().unwrap().as_ref()
+            && at.elapsed() < max_age
+        {
+            return ents.clone();
+        }
+        match home.try_list_entities() {
+            Ok(mut fresh) => {
+                home.enrich_areas_in_place(&mut fresh);
+                self.record_home_entities(&fresh);
+                fresh
+            }
+            Err(error) => {
+                self.home_refresh_failed.store(true, std::sync::atomic::Ordering::Release);
+                tracing::warn!(%error, "Home Assistant entity refresh failed");
+                self.cached_home_entities()
+            }
+        }
+    }
+
+    pub fn cached_home_entities(&self) -> Vec<HomeEntity> {
+        self.home_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, entities)| entities.clone())
+            .unwrap_or_default()
+    }
+
+    /// Keep only entities voice may see: the explicit allowlist, or (when it is empty) the safe
+    /// household default domains minus anything never-by-voice.
+    pub fn voice_visible_home_entities(&self, entities: Vec<HomeEntity>) -> Vec<HomeEntity> {
+        let safety = self.safety.lock().unwrap();
+        entities
+            .into_iter()
+            .filter(|e| safety.entity_voice_visible(&e.entity_id, &e.device_class, &e.friendly_name))
+            .collect()
+    }
+
+    /// Gate for mutating `entity_id`, using cached metadata or (on a miss) one blocking
+    /// `get_entity` so device class / friendly name are always considered (e.g. a relay switch
+    /// named "Garage Door" is never-by-voice even before the first listing arrived).
+    pub fn resolve_home_gate(&self, entity_id: &str) -> Result<Gate, String> {
+        let entity_id = entity_id.trim();
+        {
+            let safety = self.safety.lock().unwrap();
+            if let Some((class, name)) = safety.ha_entity_metadata.get(entity_id) {
+                return Ok(safety.entity_gate(entity_id, class, name));
+            }
+        }
+        let home = self.home_adapter().ok_or("Home Integration not configured")?;
+        let entity = home
+            .try_get_entity(entity_id)?
+            .ok_or_else(|| format!("entity '{entity_id}' not found"))?;
+        let safety = self.safety.lock().unwrap();
+        Ok(safety.entity_gate(entity_id, &entity.device_class, &entity.friendly_name))
+    }
+}
+
+/// Defense-in-depth gate inside `home.set` / `home.scene` (the policy plugin gates first, but
+/// may not have device metadata yet). `Ok(Some(_))` short-circuits with a confirmation request.
+fn enforce_home_gate(
+    ctx: &RuntimeContext,
+    gate: Gate,
+    principal: CallerPrincipal,
+    confirmed: bool,
+    entity_id: &str,
+) -> AdkResult<Option<Value>> {
+    match gate {
+        Gate::Never => {
+            ctx.traces.record_policy_denial();
+            Err(AdkError::new(
+                ErrorComponent::Guardrail,
+                ErrorCategory::Forbidden,
+                "quack.policy.never_domain",
+                format!(
+                    "entity '{entity_id}' is in a never-by-voice security domain and cannot be mutated"
+                ),
+            ))
+        }
+        Gate::Confirm if !confirmed && principal == CallerPrincipal::FamilyVoice => {
+            Ok(Some(json!({
+                "status": "confirmation_required",
+                "entity_id": entity_id,
+                "reason": "Sensitive domain requires explicit confirmation (confirmed: true)",
+            })))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Configuration for bootstrapping a `QuackRuntime`.
 pub struct QuackRuntimeConfig {
     pub data_dir: PathBuf,
+    pub packs_dir: Option<PathBuf>,
     pub characters_dir: Option<PathBuf>,
     pub archive_dir: Option<PathBuf>,
     pub home_adapter: Option<Arc<dyn HomeAdapter>>,
     pub youtube_service: Option<Arc<YouTubeService>>,
     pub calendar_service: Option<Arc<CalendarService>>,
     pub safety: SafetyConfig,
+    pub locale: LocaleConfig,
+    pub strict_disk_packs: bool,
+    pub cameras: Vec<crate::cameras::CameraDescriptor>,
     pub pack_budget: PackBudget,
     pub visual_provider: Option<Arc<dyn VisualProvider>>,
     pub audio_provider: Option<Arc<dyn AudioProvider>>,
@@ -84,12 +422,16 @@ impl QuackRuntimeConfig {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
+            packs_dir: None,
             characters_dir: None,
             archive_dir: None,
             home_adapter: None,
             youtube_service: None,
             calendar_service: None,
             safety: SafetyConfig::default(),
+            locale: LocaleConfig::default(),
+            strict_disk_packs: false,
+            cameras: Vec::new(),
             pack_budget: PackBudget::default(),
             visual_provider: None,
             audio_provider: None,
@@ -115,11 +457,19 @@ pub struct QuackRuntime {
 }
 
 impl QuackRuntime {
-    pub fn new(mut cfg: QuackRuntimeConfig) -> Result<Arc<Self>, String> {
+    pub fn new(cfg: QuackRuntimeConfig) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("create data dir: {e}"))?;
         let settings = Arc::new(SettingsStore::open(&cfg.data_dir)?);
         let timers = Arc::new(TimerStore::default());
-        let sounds = Arc::new(SoundsCatalog::with_default_packs());
+        let packs_root = cfg
+            .packs_dir
+            .clone()
+            .unwrap_or_else(|| cfg.data_dir.join("packs"));
+        let sounds = if cfg.strict_disk_packs {
+            Arc::new(SoundsCatalog::empty())
+        } else {
+            Arc::new(SoundsCatalog::with_default_packs())
+        };
         let pack_index = Arc::new(PackIndex::open(&cfg.data_dir.join("packs.db"))?);
         let characters_dir = cfg
             .characters_dir
@@ -136,16 +486,9 @@ impl QuackRuntime {
             .ensure_default_files()
             .map_err(|e| format!("init prompt files: {e}"))?;
 
-        // Populate entity metadata in SafetyConfig when a Home adapter is attached.
-        if let Some(ref home) = cfg.home_adapter {
-            for ent in home.list_entities() {
-                cfg.safety
-                    .ha_entity_metadata
-                    .entry(ent.entity_id.clone())
-                    .or_insert_with(|| (ent.device_class.clone(), ent.friendly_name.clone()));
-            }
-        }
-
+        // Home entity metadata (device class + friendly name for the safety gates) is warmed in
+        // the background after construction: startup never blocks on Home Assistant (offline HA
+        // would otherwise stall boot for the full 5 s HTTP timeout).
         let safety = Arc::new(Mutex::new(cfg.safety));
         let jobs = Arc::new(JobRegistry::new());
         let visual_provider = cfg
@@ -155,7 +498,7 @@ impl QuackRuntime {
             .audio_provider
             .unwrap_or_else(|| Arc::new(FixtureAudioProvider::default()));
         let sounds_pipeline = Arc::new(SoundsPipeline::new(
-            cfg.data_dir.join("packs"),
+            packs_root.clone(),
             cfg.archive_dir,
             cfg.pack_budget,
             visual_provider,
@@ -197,18 +540,32 @@ impl QuackRuntime {
             jobs,
             youtube,
             calendar,
-            home: cfg.home_adapter,
+            cameras: Arc::new(Mutex::new(crate::cameras::CamerasState::new(cfg.cameras)
+                .map_err(|err| err.to_string())?)),
+            home: std::sync::RwLock::new(cfg.home_adapter),
+            home_refresh: tokio::sync::Notify::new(),
+            home_refresh_failed: std::sync::atomic::AtomicBool::new(false),
             safety,
             sessions,
             traces,
             memory,
             prompts,
+            locale: std::sync::RwLock::new(cfg.locale.normalized()),
+            strict_disk_packs: AtomicBool::new(cfg.strict_disk_packs),
+            conversation_ended_turn_id: AtomicU64::new(0),
+            home_cache: Mutex::new(None),
+            home_action_version: AtomicU64::new(0),
+            home_recent: Mutex::new(std::collections::VecDeque::new()),
         });
+        if cfg.strict_disk_packs {
+            runtime_ctx.reconcile_sound_packs(&packs_root)?;
+        }
 
         let mut tools = BTreeMap::<String, Arc<dyn Tool>>::new();
         register_core_tools(&mut tools, &runtime_ctx);
-        if runtime_ctx.home.is_some() {
-            register_home_tools(&mut tools, &runtime_ctx);
+        register_home_tools(&mut tools, &runtime_ctx);
+        for tool in crate::cameras::camera_tools(Arc::clone(&runtime_ctx.cameras)) {
+            tools.insert(tool.name().to_owned(), tool);
         }
 
         let mut rt = Self {
@@ -230,7 +587,7 @@ impl QuackRuntime {
     }
 
     pub fn home_configured(&self) -> bool {
-        self.ctx.home.is_some()
+        self.ctx.home_configured()
     }
 
     /// List all registered `adk_core::Tool` definitions (optionally filtered for a principal).
@@ -238,6 +595,9 @@ impl QuackRuntime {
         self.tools
             .values()
             .filter(|t| {
+                if t.name().starts_with("home.") && !self.home_configured() {
+                    return false;
+                }
                 if !principal.is_maintainer()
                     && matches!(t.name(), "agent.turn" | "device.diagnostics" | "device.snapshot")
                 {
@@ -251,13 +611,10 @@ impl QuackRuntime {
 
     /// Resolve a tool by canonical dotted name (or Gemini wire alias like `sounds_play`, `character_set_enabled`).
     pub fn resolve_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        if let Some(t) = self.tools.get(name) {
-            return Some(Arc::clone(t));
-        }
-        self.tools
-            .values()
-            .find(|t| t.name().replace('.', "_") == name)
-            .cloned()
+        let tool = self.tools.get(name).or_else(|| {
+            self.tools.values().find(|t| t.name().replace('.', "_") == name)
+        })?;
+        (!tool.name().starts_with("home.") || self.home_configured()).then(|| Arc::clone(tool))
     }
 
     /// Invoke any tool through the single `adk-plugin` policy pipeline (`before_tool_call` ->
@@ -334,6 +691,13 @@ impl QuackRuntime {
             Err(_) => raw_result,
         };
 
+        if matches!(canonical_name.as_str(), "home.set" | "home.scene")
+            || (ok && (canonical_name == "settings.undo"
+                || (canonical_name == "settings.patch" && final_args.get("presence_auto_sync").is_some())))
+        {
+            self.ctx.home_refresh.notify_one();
+        }
+
         ToolInvocationResult {
             tool: canonical_name,
             ok,
@@ -342,8 +706,19 @@ impl QuackRuntime {
         }
     }
 
-    /// Assemble the live system prompt (inspectable via `quackctl prompt preview`).
+    /// Assemble the system prompt, refreshing the Home listing on a stale or cold cache.
     pub fn prompt_preview(&self, query_hint: Option<&str>) -> String {
+        let entities = self.ctx.home_entities_cached(HOME_PROMPT_CACHE_TTL);
+        self.assemble_prompt(query_hint, entities)
+    }
+
+    /// Assemble a live voice prompt without waiting for Home Assistant. On a cold cache, the
+    /// registered `home_list` tool can discover entity IDs during the turn.
+    pub fn prompt_preview_cached(&self, query_hint: Option<&str>) -> String {
+        self.assemble_prompt(query_hint, self.ctx.cached_home_entities())
+    }
+
+    fn assemble_prompt(&self, query_hint: Option<&str>, entities: Vec<HomeEntity>) -> String {
         let settings = self.ctx.settings.get();
         let active_sound = self
             .ctx
@@ -364,16 +739,13 @@ impl QuackRuntime {
             .into_iter()
             .map(|p| p.id)
             .collect();
-        let home_entities = if let Some(ref home) = self.ctx.home {
-            let allow = self.ctx.safety.lock().unwrap().allowed_ha_entities.clone();
-            home.list_entities()
-                .into_iter()
-                .filter(|e| allow.contains(&e.entity_id))
-                .map(|e| format!("{} ({}: {})", e.entity_id, e.friendly_name, e.state))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let home_entities = self
+            .ctx
+            .voice_visible_home_entities(entities)
+            .into_iter()
+            .take(MAX_PROMPT_HOME_ENTITIES)
+            .map(|e| format!("{} ({}: {})", e.entity_id, e.friendly_name, e.state))
+            .collect();
 
         let calendar_next = self
             .ctx
@@ -382,7 +754,7 @@ impl QuackRuntime {
             .map(|e| format!("{} ({})", e.title, e.when_label));
 
         let snap = PromptContextSnapshot {
-            local_time: Utc::now().to_rfc3339(),
+            local_time: Local::now().to_rfc3339(),
             active_app: settings.active_app,
             clock_face: settings.clock_face.as_str().to_string(),
             active_character: settings.active_character_id,
@@ -395,6 +767,7 @@ impl QuackRuntime {
             background_jobs: self.ctx.jobs.prompt_summaries(5),
             calendar_next,
             home_entities,
+            locale: self.ctx.locale(),
         };
         self.ctx
             .prompts
@@ -420,7 +793,7 @@ impl QuackRuntime {
                 &settings.disabled_characters,
             ),
             "undo_depth": self.ctx.settings.undo_depth(),
-            "apps": available_apps(home_configured),
+            "apps": self.ctx.available_apps(),
             "home_configured": home_configured,
             "timers": self.ctx.timers.list(),
             "active_sound": self.ctx.sounds.active(),
@@ -523,7 +896,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "preloaded_packs_count": c.sounds.preloaded_packs_count(),
                         "active_jobs_count": jobs.active_count,
                         "ready_jobs_count": jobs.ready_count,
-                        "home_configured": c.home.is_some(),
+                        "home_configured": c.home_configured(),
                     });
                     if let Some(ev) = c.calendar.cached_next(Utc::now()) {
                         out["calendar_next"] = serde_json::to_value(ev).unwrap();
@@ -550,7 +923,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let s = c.settings.get();
-                    let home_cfg = c.home.is_some();
+                    let home_cfg = c.home_configured();
                     let bg = c
                         .characters
                         .effective_stage_background(&s.active_character_id, s.character_visible);
@@ -565,7 +938,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             &s.disabled_characters,
                         ),
                         "undo_depth": c.settings.undo_depth(),
-                        "apps": available_apps(home_cfg),
+                        "apps": c.available_apps(),
                         "home_configured": home_cfg,
                         "timers": c.timers.list(),
                         "active_sound": c.sounds.active(),
@@ -658,6 +1031,21 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
+                    let custom_family_group = args
+                        .get("custom_family_group")
+                        .map(|group| serde_json::from_value::<Vec<String>>(group.clone()))
+                        .transpose()
+                        .map_err(|_| tool_err("custom_family_group must be an array of character IDs"))?;
+                    let family_group_member = args
+                        .get("family_group_member")
+                        .map(|member| -> AdkResult<(String, bool)> {
+                            let id = member.get("id").and_then(Value::as_str)
+                                .ok_or_else(|| tool_err("family_group_member requires an id"))?;
+                            let included = member.get("included").and_then(Value::as_bool)
+                                .ok_or_else(|| tool_err("family_group_member requires boolean included"))?;
+                            Ok((id.to_string(), included))
+                        })
+                        .transpose()?;
                     let patch = SettingsPatch {
                         expected_revision: args.get("expected_revision").and_then(Value::as_u64),
                         volume: args
@@ -692,6 +1080,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .and_then(Value::as_str)
                             .map(String::from),
                         disabled_characters: None,
+                        presence_auto_sync: args.get("presence_auto_sync").and_then(Value::as_bool),
+                        custom_family_group,
+                        family_group_member,
                         character_visible: args.get("character_visible").and_then(Value::as_bool),
                         muted: args.get("muted").and_then(Value::as_bool),
                         rtl_enabled: args.get("rtl_enabled").and_then(Value::as_bool),
@@ -699,8 +1090,16 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .get("clock_scale")
                             .and_then(Value::as_f64)
                             .map(|v| v as f32),
+                        locale: args
+                            .get("locale")
+                            .map(|v| serde_json::from_value::<LocaleConfig>(v.clone()))
+                            .transpose()
+                            .map_err(|_| tool_err("invalid locale object"))?,
                     };
                     let updated = c.settings.patch(patch).map_err(tool_err)?;
+                    if args.get("locale").is_some() {
+                        c.set_locale(updated.locale.clone());
+                    }
                     Ok(json!({
                         "settings": updated,
                         "undo_depth": c.settings.undo_depth(),
@@ -716,9 +1115,17 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "brightness": { "type": "integer", "description": "Display brightness 0..100." },
                 "night_mode": { "type": "boolean", "description": "Enable low-motion obsidian night mode." },
                 "speech_pace": { "type": "number", "description": "Speech rate 0.5..2.0." },
-                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "night"] },
+                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                 "character_visible": { "type": "boolean", "description": "Toggle stage-left character visibility." },
+                "presence_auto_sync": { "type": "boolean", "description": "Use Home Assistant presence for Family Gathering." },
+                "custom_family_group": { "type": "array", "items": { "type": "string" }, "description": "Replace the pinned character IDs for Family Gathering." },
+                "family_group_member": {
+                    "type": "object",
+                    "properties": { "id": { "type": "string" }, "included": { "type": "boolean" } },
+                    "required": ["id", "included"],
+                    "description": "Add or remove one pinned character."
+                },
                 "muted": { "type": "boolean", "description": "Software mute state." },
                 "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." }
             }
@@ -762,7 +1169,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, _args| async move {
                 Ok(json!({
                     "display": { "width": 1280, "height": 800 },
-                    "clock_faces": ["flip", "mint_light", "night"],
+                    "clock_faces": ["flip", "mint_light", "analog", "night"],
                     "launchers": ["carousel", "watch", "grid"],
                     "character_visible_default": false,
                     "backgrounds": {
@@ -806,7 +1213,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "night"] },
+                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                 "character_visible": { "type": "boolean" },
                 "clock_scale": { "type": "number" },
@@ -856,7 +1263,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "properties": {
                 "preview_id": { "type": "string", "description": "ID returned by layout.preview." },
                 "expected_revision": { "type": "integer" },
-                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "night"] },
+                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                 "character_visible": { "type": "boolean" },
                 "clock_scale": { "type": "number" },
@@ -874,9 +1281,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, _args| {
                 let c = c.clone();
                 async move {
-                    let home_cfg = c.home.is_some();
+                    let home_cfg = c.home_configured();
                     Ok(json!({
-                        "apps": available_apps(home_cfg),
+                        "apps": c.available_apps(),
                         "active_app": c.settings.get().active_app,
                         "home_configured": home_cfg,
                     }))
@@ -896,7 +1303,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "app.open",
-            "Open a Quack App screen (clock, sounds, home, youtube, airplay, settings, timers).",
+            "Open a Quack App screen (clock, sounds, home, youtube, airplay, settings, timers, characters, apps).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -906,12 +1313,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .unwrap_or("")
                         .trim()
                         .to_ascii_lowercase();
-                    let allowed = available_apps(c.home.is_some());
+                    let allowed = c.available_apps();
                     if !allowed.contains(&app.as_str()) {
                         return Err(tool_err(format!(
                             "app '{app}' is not available (available: {})",
                             allowed.join(", ")
                         )));
+                    }
+                    if app == "cameras" {
+                        c.cameras.lock().unwrap().open(None, None, None).map_err(|err| tool_err(err.to_string()))?;
                     }
                     let settings = c.settings.set_active_app(&app).map_err(tool_err)?;
                     Ok(json!({
@@ -926,7 +1336,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "properties": {
                 "app": {
                     "type": "string",
-                    "enum": ["clock", "sounds", "home", "youtube", "airplay", "settings", "timers"],
+                    "enum": ["clock", "sounds", "home", "youtube", "airplay", "settings", "timers", "characters", "apps", "cameras"],
                     "description": "App identifier to open."
                 }
             },
@@ -1051,12 +1461,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         })));
     }
 
-    // 16. sounds.play (resolves through SQLite FTS5 Pack index first; re-hydrates archived evicted Packs)
+    // 16. sounds.play (resolves through SQLite FTS5 Pack index with strict exact matching;
+    //     re-hydrates archived evicted Packs; NEVER fabricates phantom entries for missing files)
     {
         let c = ctx.clone();
         add(FunctionTool::new(
             "sounds.play",
-            "Play a sound and full-bleed picture for a subject via SQLite FTS5 Pack index (local cache first, archive re-hydration if evicted, frame-before-audio).",
+            "Play a sound and full-bleed picture for a subject via strict exact Pack lookup (local cache first, archive re-hydration if evicted, frame-before-audio; auto-queues background creation on clean cache miss).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -1065,90 +1476,127 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .and_then(Value::as_str)
                         .ok_or_else(|| tool_err("sounds.play requires subject"))?;
                     let qualifier = args.get("qualifier").and_then(Value::as_str);
+                    let lang = args
+                        .get("lang")
+                        .and_then(Value::as_str)
+                        .map(normalize_lang_tag)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| c.locale().ui_language);
+                    let auto_create = args
+                        .get("auto_create")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let cur_app = c.settings.get().active_app;
+                    let parent_surface = args
+                        .get("parent_surface")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            if cur_app == "sounds" {
+                                "sounds".to_string()
+                            } else {
+                                "clock".to_string()
+                            }
+                        });
+                    let strict_disk = c.strict_disk_packs();
                     let presentation_id = c.sessions.begin_presentation();
                     let now_ts = Utc::now().timestamp().max(0) as u64;
 
-                    // 1. Resolve via SQLite FTS5 Pack index first (supports EN/HE/RU aliases & qualifiers).
+                    // 1. Strict exact lookup via PackIndex (NEVER matches broad tags like "big cat" -> "lion").
                     if let Some(hit) = c
                         .pack_index
-                        .resolve_for_play(subject, qualifier)
+                        .resolve_for_play_for_lang(subject, qualifier, Some(&lang))
                         .map_err(tool_err)?
                     {
                         if hit.local_cached {
-                            let _ = c.pack_index.mark_played(&hit.canonical_id, now_ts);
-                            let entry = c.sounds.get_pack(&hit.canonical_id).unwrap_or_else(|| {
-                                let visual_path = hit
-                                    .local_path
+                            // Prefer registered catalog entry, else load ONLY if real files exist on disk!
+                            let entry = c.sounds.get_pack(&hit.canonical_id).or_else(|| {
+                                hit.local_path
                                     .as_deref()
-                                    .map(|p| {
-                                        let ext = if hit.visual_format == "webp" {
-                                            "webp"
-                                        } else if hit.visual_format == "png" {
-                                            "png"
-                                        } else {
-                                            "jpg"
-                                        };
-                                        format!("{p}/visual.{ext}")
+                                    .and_then(|p| SoundPackEntry::from_pack_dir(Path::new(p)).ok())
+                                    .or_else(|| {
+                                        SoundPackEntry::from_pack_dir(
+                                            &c.sounds_pipeline.installed_dir().join(&hit.canonical_id),
+                                        )
+                                        .ok()
                                     })
-                                    .unwrap_or_else(|| format!("packs/{}/visual.jpg", hit.canonical_id));
-                                SoundPackEntry {
-                                    id: hit.canonical_id.clone(),
-                                    subject: hit.subject.clone(),
-                                    title: hit.title.clone(),
-                                    qualifier: hit.qualifier.clone(),
-                                    generated: hit.generated,
-                                    pinned: hit.pinned,
-                                    visual_path,
-                                    takes: vec![format!("{}-take-1", hit.canonical_id)],
-                                }
                             });
-                            let _ = c.youtube.stop();
-                            let pres = c.sounds.play_pack_entry(presentation_id, entry);
-                            let _ = c.settings.set_active_app("sounds");
-                            return Ok(json!({
-                                "status": "playing",
-                                "cache_hit": true,
-                                "rehydrated": false,
-                                "regenerated": false,
-                                "presentation": pres,
-                            }));
-                        }
 
-                        // Evicted from local 112 MiB hot cache (`local_path IS NULL`).
-                        if hit.archived {
+                            if let Some(entry) = entry {
+                                match c.sounds.play_pack_entry_with_options(
+                                    presentation_id,
+                                    entry,
+                                    &lang,
+                                    &parent_surface,
+                                    strict_disk,
+                                ) {
+                                    Ok(pres) => {
+                                        let _ = c.pack_index.mark_played(&hit.canonical_id, now_ts);
+                                        let _ = c.youtube.stop();
+                                        let _ = c.settings.set_active_app("sounds");
+                                        return Ok(json!({
+                                            "status": "playing",
+                                            "cache_hit": true,
+                                            "rehydrated": false,
+                                            "regenerated": false,
+                                            "presentation": pres,
+                                        }));
+                                    }
+                                    Err(_) => {
+                                        // Stale/phantom entry missing media on disk — purge and fall through to cache_miss!
+                                        c.sounds.remove_pack(&hit.canonical_id);
+                                        let _ = c.pack_index.delete(&hit.canonical_id);
+                                    }
+                                }
+                            } else {
+                                // Phantom DB row not backed by real disk files — purge instead of fabricating bytes!
+                                let _ = c.pack_index.delete(&hit.canonical_id);
+                            }
+                        } else if hit.archived {
+                            // Evicted from local 112 MiB hot cache (`local_path IS NULL`).
                             match c
                                 .sounds_pipeline
                                 .rehydrate_from_archive(&hit.canonical_id)
                                 .await
                             {
                                 Ok(manifest) => {
-                                    let entry = c.sounds.get_pack(&manifest.id).unwrap_or_else(|| {
-                                        SoundPackEntry {
-                                            id: manifest.id.clone(),
-                                            subject: manifest.subject.clone(),
-                                            title: manifest.title.clone(),
-                                            qualifier: manifest.qualifier.clone(),
-                                            generated: manifest.generated,
-                                            pinned: manifest.pinned,
-                                            visual_path: c
-                                                .sounds_pipeline
-                                                .installed_dir()
-                                                .join(&manifest.id)
-                                                .join(&manifest.visual_file)
-                                                .display()
-                                                .to_string(),
-                                            takes: vec![format!("{}-take-1", manifest.id)],
-                                        }
-                                    });
-                                    let _ = c.youtube.stop();
-                                    let pres = c.sounds.play_pack_entry(presentation_id, entry);
-                                    let _ = c.settings.set_active_app("sounds");
+                                    let dest = c.sounds_pipeline.installed_dir().join(&manifest.id);
+                                    let entry = c
+                                        .sounds
+                                        .get_pack(&manifest.id)
+                                        .or_else(|| SoundPackEntry::from_pack_dir(&dest).ok());
+                                    if let Some(entry) = entry
+                                        && let Ok(pres) = c.sounds.play_pack_entry_with_options(
+                                            presentation_id,
+                                            entry,
+                                            &lang,
+                                            &parent_surface,
+                                            strict_disk,
+                                        )
+                                    {
+                                        let _ = c.youtube.stop();
+                                        let _ = c.settings.set_active_app("sounds");
+                                        return Ok(json!({
+                                            "status": "playing",
+                                            "cache_hit": false,
+                                            "rehydrated": true,
+                                            "regenerated": false,
+                                            "presentation": pres,
+                                        }));
+                                    }
                                     return Ok(json!({
-                                        "status": "playing",
+                                        "status": "cache_miss",
                                         "cache_hit": false,
-                                        "rehydrated": true,
-                                        "regenerated": false,
-                                        "presentation": pres,
+                                        "rehydrated": false,
+                                        "rehydrate_unavailable": true,
+                                        "evicted_from_local_cache": true,
+                                        "canonical_id": hit.canonical_id,
+                                        "subject": subject,
+                                        "qualifier": qualifier,
+                                        "presentation_id": presentation_id,
+                                        "hint": "Call sounds.create to regenerate this Pack asynchronously."
                                     }));
                                 }
                                 Err(err) => {
@@ -1167,54 +1615,86 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                     }));
                                 }
                             }
+                        } else {
+                            // Evicted AND unarchived/offline -> fall back cleanly without regenerating automatically.
+                            return Ok(json!({
+                                "status": "cache_miss",
+                                "cache_hit": false,
+                                "rehydrated": false,
+                                "rehydrate_unavailable": true,
+                                "evicted_from_local_cache": true,
+                                "canonical_id": hit.canonical_id,
+                                "subject": subject,
+                                "qualifier": qualifier,
+                                "presentation_id": presentation_id,
+                                "hint": "Pack was evicted from hot cache with no archive available; call sounds.create to regenerate."
+                            }));
                         }
-
-                        // Evicted AND unarchived/offline -> fall back cleanly.
-                        return Ok(json!({
-                            "status": "cache_miss",
-                            "cache_hit": false,
-                            "rehydrated": false,
-                            "rehydrate_unavailable": true,
-                            "evicted_from_local_cache": true,
-                            "canonical_id": hit.canonical_id,
-                            "subject": subject,
-                            "qualifier": qualifier,
-                            "presentation_id": presentation_id,
-                            "hint": "Pack was evicted from hot cache with no archive available; call sounds.create to regenerate."
-                        }));
                     }
 
-                    // 2. Fallback to direct in-memory catalog lookup.
-                    if let Some(pres) = c.sounds.play(presentation_id, subject, qualifier) {
-                        let _ = c.youtube.stop();
-                        let _ = c.settings.set_active_app("sounds");
-                        Ok(json!({
-                            "status": "playing",
-                            "cache_hit": true,
-                            "rehydrated": false,
-                            "regenerated": false,
-                            "presentation": pres,
-                        }))
+                    // 2. Fallback to direct in-memory catalog exact lookup (strict disk check enforced when active).
+                    if let Some(pack) = c.sounds.find_pack(subject, qualifier) {
+                        if let Ok(pres) = c.sounds.play_pack_entry_with_options(
+                            presentation_id,
+                            pack.clone(),
+                            &lang,
+                            &parent_surface,
+                            strict_disk,
+                        ) {
+                            let _ = c.youtube.stop();
+                            let _ = c.settings.set_active_app("sounds");
+                            return Ok(json!({
+                                "status": "playing",
+                                "cache_hit": true,
+                                "rehydrated": false,
+                                "regenerated": false,
+                                "presentation": pres,
+                            }));
+                        } else {
+                            c.sounds.remove_pack(&pack.id);
+                        }
+                    }
+
+                    // 3. Clean cache miss: auto-enqueue background `sounds.create` (coalesced if already pending).
+                    let create_job = if auto_create {
+                        c.sounds_pipeline
+                            .enqueue_create_with_metadata(
+                                subject,
+                                qualifier,
+                                false,
+                                CreatePackMetadata {
+                                    lang: Some(lang),
+                                    ..Default::default()
+                                },
+                            )
+                            .ok()
+                            .map(|(rec, coalesced)| json!({ "job": rec, "coalesced": coalesced }))
                     } else {
-                        Ok(json!({
-                            "status": "cache_miss",
-                            "cache_hit": false,
-                            "rehydrated": false,
-                            "rehydrate_unavailable": false,
-                            "subject": subject,
-                            "qualifier": qualifier,
-                            "presentation_id": presentation_id,
-                            "hint": "Call sounds.create to build this Pack asynchronously."
-                        }))
-                    }
+                        None
+                    };
+
+                    Ok(json!({
+                        "status": "cache_miss",
+                        "cache_hit": false,
+                        "rehydrated": false,
+                        "rehydrate_unavailable": false,
+                        "subject": subject,
+                        "qualifier": qualifier,
+                        "presentation_id": presentation_id,
+                        "create_job": create_job,
+                        "hint": "Call sounds.create with localized titles and aliases while chatting warmly with the user."
+                    }))
                 }
             },
         )
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "subject": { "type": "string", "description": "Animal, vehicle, or object in EN/HE/RU (e.g. duck, ברווז, утка)." },
-                "qualifier": { "type": "string", "description": "Optional variation (e.g. in a cave, underwater)." }
+                "subject": { "type": "string", "description": "Animal, vehicle, or object (e.g. duck, cat, dump truck)." },
+                "qualifier": { "type": "string", "description": "Optional variation (e.g. in a cave, underwater)." },
+                "lang": { "type": "string", "description": "Optional language tag for localized display title (e.g. en, he, ru)." },
+                "parent_surface": { "type": "string", "description": "Origin surface to restore on sounds.close (e.g. sounds, clock)." },
+                "auto_create": { "type": "boolean", "description": "Auto-enqueue background sounds.create on cache miss (default true)." }
             },
             "required": ["subject"]
         })));
@@ -1386,7 +1866,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "id": { "type": "string", "description": "Character Pack id (e.g. alfred, guy, character_a, character_c, character_b)." },
+                "id": { "type": "string", "description": "Character Pack id (e.g. alfred)." },
                 "visible": { "type": "boolean", "description": "Optional visibility toggle (characters default off on #000000)." },
                 "expected_revision": { "type": "integer", "description": "Optional optimistic revision check." }
             },
@@ -1469,7 +1949,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "id": { "type": "string", "description": "Character Pack id (e.g. alfred, guy, character_a, character_c, character_b)." },
+                "id": { "type": "string", "description": "Character Pack id (e.g. alfred)." },
                 "enabled": { "type": "boolean", "description": "True to include in rotation, false to disable." },
                 "expected_revision": { "type": "integer", "description": "Optional optimistic revision check." }
             },
@@ -1533,7 +2013,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, _args| {
                 let c = c.clone();
                 async move {
-                    let pres = c.sounds.replay().map_err(tool_err)?;
+                    let presentation_id = c.sessions.begin_presentation();
+                    let pres = c.sounds.replay(presentation_id).map_err(tool_err)?;
                     Ok(json!({
                         "status": "replaying",
                         "presentation": pres,
@@ -1552,14 +2033,41 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "sounds.different",
-            "Play an alternate take of the current Sound subject, or signal creation if none exist.",
-            move |_tctx, _args| {
+            "Play a genuinely different (take, image) pair of the current Sound subject, or automatically enqueue a background sounds.create new-take job when only one take exists or force_new is true.",
+            move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    let (pres, needs_create) = c.sounds.different().map_err(tool_err)?;
+                    let force_new = args
+                        .get("force_new")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let lang = args
+                        .get("lang")
+                        .and_then(Value::as_str)
+                        .map(normalize_lang_tag)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| c.locale().ui_language);
+                    let presentation_id = c.sessions.begin_presentation();
+                    let (pres, needs_create) = c
+                        .sounds
+                        .different_with_options(presentation_id, force_new, &lang)
+                        .map_err(tool_err)?;
+                    let create_job = if needs_create {
+                        let pack_meta = c.sounds.get_pack(&pres.pack_id);
+                        let qualifier = pack_meta.as_ref().and_then(|p| p.qualifier.as_deref());
+                        let pinned = pack_meta.as_ref().is_some_and(|p| p.pinned);
+                        c.sounds_pipeline
+                            .enqueue_create_new_take(&pres.subject, qualifier, pinned, Some(lang))
+                            .ok()
+                            .map(|(rec, coalesced)| json!({ "job": rec, "coalesced": coalesced }))
+                    } else {
+                        None
+                    };
                     Ok(json!({
                         "status": if needs_create { "needs_create" } else { "playing_alternate" },
                         "needs_create": needs_create,
+                        "creating_new_take": create_job.is_some(),
+                        "create_job": create_job,
                         "presentation": pres,
                     }))
                 }
@@ -1567,7 +2075,44 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         )
         .with_parameters_schema_value(json!({
             "type": "object",
-            "properties": {}
+            "properties": {
+                "force_new": { "type": "boolean", "description": "Force generating a brand-new take in the background even if alternate takes exist." },
+                "lang": { "type": "string", "description": "Optional language tag for localized title/subtitle." }
+            }
+        })));
+    }
+
+    // 18b. sounds.close
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "sounds.close",
+            "Close the active Sound overlay and return cleanly to the parent surface (e.g. Sounds library if opened from Grid, never kicking out to Clock).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let (stopped_sound, parent_surface) = c.sounds.close();
+                    let target_app = if parent_surface == "sounds" || args["return_to_library"] == true {
+                        "sounds"
+                    } else {
+                        "clock"
+                    };
+                    let settings = c.settings.set_active_app(target_app).map_err(tool_err)?;
+                    Ok(json!({
+                        "closed": true,
+                        "stopped_sound": stopped_sound,
+                        "return_surface": target_app,
+                        "active_app": settings.active_app,
+                        "active_sound_decoded_bytes": c.sounds.active_decoded_bytes(),
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "return_to_library": { "type": "boolean", "description": "Return to the Sounds library." }
+            }
         })));
     }
 
@@ -1576,7 +2121,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "sounds.create",
-            "Asynchronously create, validate, and atomically install a new Sounds Pack.",
+            "Asynchronously create, validate, and atomically install a new Sounds Pack with localized titles and aliases.",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -1587,17 +2132,102 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let qualifier = args.get("qualifier").and_then(Value::as_str);
                     let pinned = args.get("pinned").and_then(Value::as_bool).unwrap_or(false);
                     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+                    let add_take = args
+                        .get("add_take")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let lang = args
+                        .get("lang")
+                        .and_then(Value::as_str)
+                        .map(normalize_lang_tag)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some(c.locale().ui_language));
+
+                    let mut titles = BTreeMap::new();
+                    if let Some(obj) = args.get("titles").and_then(Value::as_object) {
+                        for (k, v) in obj {
+                            if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                                titles.insert(normalize_lang_tag(k), s.trim().to_string());
+                            }
+                        }
+                    } else if let Some(arr) = args.get("titles").and_then(Value::as_array) {
+                        for item in arr {
+                            if let (Some(k), Some(v)) = (
+                                item.get("lang").and_then(Value::as_str),
+                                item.get("title")
+                                    .or_else(|| item.get("value"))
+                                    .and_then(Value::as_str),
+                            ) && !v.trim().is_empty()
+                            {
+                                titles.insert(normalize_lang_tag(k), v.trim().to_string());
+                            }
+                        }
+                    }
+                    let mut aliases = BTreeMap::new();
+                    if let Some(obj) = args.get("aliases").and_then(Value::as_object) {
+                        for (k, v) in obj {
+                            let tag = normalize_lang_tag(k);
+                            if let Some(arr) = v.as_array() {
+                                let items: Vec<String> = arr
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                if !items.is_empty() {
+                                    aliases.insert(tag, items);
+                                }
+                            } else if let Some(s) = v.as_str() {
+                                let items: Vec<String> = s
+                                    .split([',', ';'])
+                                    .map(|p| p.trim().to_string())
+                                    .filter(|p| !p.is_empty())
+                                    .collect();
+                                if !items.is_empty() {
+                                    aliases.insert(tag, items);
+                                }
+                            }
+                        }
+                    } else if let Some(arr) = args.get("aliases").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(k) = item.get("lang").and_then(Value::as_str) {
+                                let tag = normalize_lang_tag(k);
+                                if let Some(terms) = item
+                                    .get("terms")
+                                    .or_else(|| item.get("aliases"))
+                                    .and_then(Value::as_array)
+                                {
+                                    let items: Vec<String> = terms
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                    if !items.is_empty() {
+                                        aliases.insert(tag, items);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let metadata = CreatePackMetadata {
+                        titles,
+                        aliases,
+                        lang,
+                        add_take,
+                    };
+
                     if wait {
                         let rec = c
                             .sounds_pipeline
-                            .create_and_wait(subject, qualifier, pinned)
+                            .create_and_wait_with_metadata(subject, qualifier, pinned, metadata)
                             .await
                             .map_err(tool_err)?;
                         Ok(json!({ "job": rec, "coalesced": false }))
                     } else {
                         let (rec, coalesced) = c
                             .sounds_pipeline
-                            .enqueue_create(subject, qualifier, pinned)
+                            .enqueue_create_with_metadata(subject, qualifier, pinned, metadata)
                             .map_err(tool_err)?;
                         Ok(json!({ "job": rec, "coalesced": coalesced }))
                     }
@@ -1607,12 +2237,101 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "subject": { "type": "string", "description": "Subject to create (e.g. duck, alien)." },
+                "subject": { "type": "string", "description": "Subject to create (e.g. duck, cat, alien)." },
                 "qualifier": { "type": "string", "description": "Optional scene or variation (e.g. in a cave)." },
+                "titles": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "lang": { "type": "string", "description": "ISO-639-1 language code." },
+                            "title": { "type": "string", "description": "Localized display title." }
+                        },
+                        "required": ["lang", "title"]
+                    },
+                    "description": "Optional localized display titles for configured spoken languages."
+                },
+                "aliases": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "lang": { "type": "string", "description": "ISO-639-1 language code." },
+                            "terms": { "type": "array", "items": { "type": "string" }, "description": "Exact subject aliases in that language." }
+                        },
+                        "required": ["lang", "terms"]
+                    },
+                    "description": "Optional localized exact alias lists for configured spoken languages."
+                },
+                "lang": { "type": "string", "description": "Language of the requesting user for ready announcements." },
+                "add_take": { "type": "boolean", "description": "Append a new take & photo to an existing Pack." },
                 "pinned": { "type": "boolean", "description": "Pin the created Pack into the 32 MiB pinned reserve." },
                 "wait": { "type": "boolean", "description": "Wait for async install completion before returning." }
             },
             "required": ["subject"]
+        })));
+    }
+
+    // 31. conversation.end (Gemini wire name `conversation_end`, FamilyVoice)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "conversation.end",
+            "End the active multi-turn voice conversation cleanly when the user says goodbye or is clearly done, clearing any saved session resumption token so the next wake starts fresh.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let reason = args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("user_finished")
+                        .to_string();
+                    c.clear_resume_token();
+                    let turn_id = c.mark_conversation_ended();
+                    Ok(json!({
+                        "status": "ended",
+                        "conversation_ended": true,
+                        "resume_token_cleared": true,
+                        "turn_id": turn_id,
+                        "reason": reason,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "reason": { "type": "string", "description": "Optional brief reason (e.g. goodbye, user_done)." }
+            }
+        })));
+    }
+
+    // 32. clock.now (Gemini wire name `clock_now`, FamilyVoice, read-only)
+    {
+        add(FunctionTool::new(
+            "clock.now",
+            "Return the real current local date, time, weekday, and timezone offset on this device.",
+            move |_tctx, _args| async move {
+                let now = Local::now();
+                Ok(json!({
+                    "local_iso": now.to_rfc3339(),
+                    "date": now.format("%Y-%m-%d").to_string(),
+                    "time_24h": now.format("%H:%M").to_string(),
+                    "time_12h": now.format("%-I:%M %p").to_string(),
+                    "seconds": now.format("%S").to_string(),
+                    "weekday": now.format("%A").to_string(),
+                    "utc_offset": now.format("%:z").to_string(),
+                    "unix_timestamp": now.timestamp(),
+                }))
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
         })));
     }
 
@@ -1869,22 +2588,22 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "home.list",
-            "List allowlisted Home Integration entities and their observed states.",
+            "List voice-controllable Home Integration entities (allowlisted, or safe household domains when no allowlist is set) and their observed states.",
             move |_tctx, _args| {
                 let c = c.clone();
                 async move {
                     let home = c
-                        .home
-                        .clone()
+                        .home_adapter()
                         .ok_or_else(|| tool_err("Home Integration not configured"))?;
-                    let allow = c.safety.lock().unwrap().allowed_ha_entities.clone();
-                    let all_entities = tokio::task::spawn_blocking(move || home.list_entities())
-                        .await
-                        .map_err(|e| tool_err(format!("home.list join error: {e}")))?;
-                    let entities: Vec<_> = all_entities
-                        .into_iter()
-                        .filter(|e| allow.contains(&e.entity_id))
-                        .collect();
+                    let ctx = c.clone();
+                    let entities = tokio::task::spawn_blocking(move || {
+                        let all = home.try_list_entities()?;
+                        ctx.record_home_entities(&all);
+                        Ok::<_, String>(ctx.voice_visible_home_entities(all))
+                    })
+                    .await
+                    .map_err(|e| tool_err(format!("home.list join error: {e}")))?
+                    .map_err(tool_err)?;
                     Ok(json!({ "entities": entities }))
                 }
             },
@@ -1907,8 +2626,7 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let home = c
-                        .home
-                        .clone()
+                        .home_adapter()
                         .ok_or_else(|| tool_err("Home Integration not configured"))?;
                     let entity_id = args
                         .get("entity_id")
@@ -1916,9 +2634,10 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .ok_or_else(|| tool_err("home.get requires entity_id"))?
                         .to_string();
                     let eid_lookup = entity_id.clone();
-                    let ent = tokio::task::spawn_blocking(move || home.get_entity(&eid_lookup))
+                    let ent = tokio::task::spawn_blocking(move || home.try_get_entity(&eid_lookup))
                         .await
                         .map_err(|e| tool_err(format!("home.get join error: {e}")))?
+                        .map_err(tool_err)?
                         .ok_or_else(|| tool_err(format!("entity '{entity_id}' not found")))?;
                     Ok(json!({ "entity": ent }))
                 }
@@ -1941,12 +2660,11 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "home.set",
             "Control an allowlisted Home Integration entity (e.g. turn light on/off) and return observed state.",
-            move |_tctx, args| {
+            move |tctx, args| {
                 let c = c.clone();
                 async move {
                     let home = c
-                        .home
-                        .clone()
+                        .home_adapter()
                         .ok_or_else(|| tool_err("Home Integration not configured"))?;
                     let entity_id = args
                         .get("entity_id")
@@ -1958,6 +2676,17 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .and_then(Value::as_str)
                         .ok_or_else(|| tool_err("home.set requires action"))?
                         .to_string();
+                    let principal = CallerPrincipal::from_user_id(tctx.user_id());
+                    let confirmed = args.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
+                    let gate_ctx = c.clone();
+                    let gate_id = entity_id.clone();
+                    let gate = tokio::task::spawn_blocking(move || gate_ctx.resolve_home_gate(&gate_id))
+                        .await
+                        .map_err(|e| tool_err(format!("home.set join error: {e}")))?
+                        .map_err(tool_err)?;
+                    if let Some(ask) = enforce_home_gate(&c, gate, principal, confirmed, &entity_id)? {
+                        return Ok(ask);
+                    }
                     let params = args.clone();
                     let observed = tokio::task::spawn_blocking(move || {
                         home.set_entity(&entity_id, &action, &params)
@@ -1965,6 +2694,7 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     .await
                     .map_err(|e| tool_err(format!("home.set join error: {e}")))?
                     .map_err(tool_err)?;
+                    c.update_cached_home_entity(&observed);
                     Ok(json!({
                         "status": "applied",
                         "observed": observed,
@@ -1990,12 +2720,11 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "home.scene",
             "Activate an allowlisted Home Integration scene.",
-            move |_tctx, args| {
+            move |tctx, args| {
                 let c = c.clone();
                 async move {
                     let home = c
-                        .home
-                        .clone()
+                        .home_adapter()
                         .ok_or_else(|| tool_err("Home Integration not configured"))?;
                     let scene_id = args
                         .get("scene_id")
@@ -2003,11 +2732,23 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .and_then(Value::as_str)
                         .ok_or_else(|| tool_err("home.scene requires scene_id"))?
                         .to_string();
+                    let principal = CallerPrincipal::from_user_id(tctx.user_id());
+                    let confirmed = args.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
+                    let gate_ctx = c.clone();
+                    let gate_id = scene_id.clone();
+                    let gate = tokio::task::spawn_blocking(move || gate_ctx.resolve_home_gate(&gate_id))
+                        .await
+                        .map_err(|e| tool_err(format!("home.scene join error: {e}")))?
+                        .map_err(tool_err)?;
+                    if let Some(ask) = enforce_home_gate(&c, gate, principal, confirmed, &scene_id)? {
+                        return Ok(ask);
+                    }
                     let observed =
                         tokio::task::spawn_blocking(move || home.activate_scene(&scene_id))
                             .await
                             .map_err(|e| tool_err(format!("home.scene join error: {e}")))?
                             .map_err(tool_err)?;
+                    c.update_cached_home_entity(&observed);
                     Ok(json!({
                         "status": "activated",
                         "observed": observed,
@@ -2215,6 +2956,28 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
     // Stop / barge-in
     if matches!(lower.trim(), "stop" | "עצור" | "תפסיק" | "стоп" | "хватит") {
         return Some(("media.stop".into(), json!({})));
+    }
+
+    // Conversation end
+    if matches!(
+        lower.trim(),
+        "goodbye" | "bye" | "that's all" | "thats all" | "להתראות" | "ביי" | "пока" | "до свидания"
+    ) {
+        return Some(("conversation.end".into(), json!({ "reason": "goodbye" })));
+    }
+
+    // Current local time
+    if lower.contains("what time")
+        || lower.contains("current time")
+        || lower.contains("מה השעה")
+        || lower.contains("который час")
+    {
+        return Some(("clock.now".into(), json!({})));
+    }
+
+    // Close sound overlay
+    if lower.contains("close sound") || lower.contains("סגור צליל") || lower.contains("закрой звук") {
+        return Some(("sounds.close".into(), json!({})));
     }
 
     // Unified background jobs progress / cancel
@@ -2607,5 +3370,249 @@ mod tests {
             .await;
         assert!(!denied.ok);
         assert_eq!(denied.output["code"], "quack.policy.principal_denied");
+    }
+
+    #[tokio::test]
+    async fn empty_allowlist_exposes_safe_home_entities_and_tools_but_blocks_locks() {
+        use crate::voice::voice_tool_definitions;
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
+        assert!(cfg.safety.allowed_ha_entities.is_empty());
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        // Voice tool declarations include home_* even with no allowlist.
+        let names: Vec<String> = voice_tool_definitions(&rt)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        for required in ["home_set", "home_scene", "home_list", "home_get"] {
+            assert!(names.contains(&required.to_string()), "missing {required}: {names:?}");
+        }
+
+        // Prompt lists the safe household entities, never locks/alarms/covers/valves.
+        let prompt = rt.prompt_preview(None);
+        for shown in ["light.kitchen", "light.living_room", "scene.movie_night"] {
+            assert!(prompt.contains(shown), "prompt missing {shown}:\n{prompt}");
+        }
+        for hidden in [
+            "lock.front_door",
+            "alarm_control_panel.home",
+            "cover.garage",
+            "cover.living_room_shutter",
+            "valve.garden_water",
+        ] {
+            assert!(!prompt.contains(hidden), "prompt must not offer {hidden}:\n{prompt}");
+        }
+
+        // home_list (wire name) mirrors the prompt.
+        let list = rt
+            .invoke(CallerPrincipal::FamilyVoice, "home_list", json!({}))
+            .await;
+        assert!(list.ok, "{:?}", list.output);
+        let ids: Vec<&str> = list.output["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["entity_id"].as_str())
+            .collect();
+        assert!(ids.contains(&"light.kitchen") && ids.contains(&"scene.movie_night"));
+        assert!(!ids.iter().any(|id| id.starts_with("lock.") || id.starts_with("cover.")));
+
+        // Voice can control a light and a scene with no allowlist configured.
+        let set = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home_set",
+                json!({ "entity_id": "light.living_room", "action": "on" }),
+            )
+            .await;
+        assert!(set.ok, "{:?}", set.output);
+        assert_eq!(set.output["observed"]["state"], "on");
+        // The cached prompt reflects the observed state right away.
+        assert!(rt.prompt_preview(None).contains("light.living_room (Living Room Light: on)"));
+        assert!(rt.prompt_preview_cached(None).contains("light.living_room (Living Room Light: on)"));
+
+        let scene = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home_scene",
+                json!({ "scene_id": "scene.movie_night" }),
+            )
+            .await;
+        assert!(scene.ok, "{:?}", scene.output);
+
+        // Locks, alarms and garage covers stay never-by-voice, even "confirmed".
+        for entity in ["lock.front_door", "alarm_control_panel.home", "cover.garage"] {
+            let r = rt
+                .invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "home_set",
+                    json!({ "entity_id": entity, "action": "open", "confirmed": true }),
+                )
+                .await;
+            assert!(!r.ok, "expected denial for {entity}");
+            assert_eq!(r.output["code"], "quack.policy.never_domain", "{entity}");
+        }
+        // Shutters/valves need an explicit allowlist (then confirm-gated).
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home_set",
+                json!({ "entity_id": "cover.living_room_shutter", "action": "close", "confirmed": true }),
+            )
+            .await;
+        assert!(!r.ok);
+        assert_eq!(r.output["code"], "quack.policy.entity_not_allowlisted");
+    }
+
+    /// Home adapter with a relay switch whose only hint is its friendly name, and an optional
+    /// slow listing (simulates Home Assistant being offline / timing out).
+    struct RelayHomeAdapter {
+        list_delay: std::time::Duration,
+    }
+
+    impl HomeAdapter for RelayHomeAdapter {
+        fn list_entities(&self) -> Vec<HomeEntity> {
+            std::thread::sleep(self.list_delay);
+            self.get_entity("switch.relay_1").into_iter().collect()
+        }
+        fn get_entity(&self, entity_id: &str) -> Option<HomeEntity> {
+            (entity_id == "switch.relay_1").then(|| HomeEntity {
+                entity_id: "switch.relay_1".into(),
+                domain: "switch".into(),
+                friendly_name: "Garage Door Opener".into(),
+                device_class: String::new(),
+                state: "off".into(),
+                attributes: json!({}),
+            })
+        }
+        fn set_entity(&self, _: &str, _: &str, _: &Value) -> Result<HomeEntity, String> {
+            panic!("a never-by-voice relay must not be mutated");
+        }
+        fn activate_scene(&self, _: &str) -> Result<HomeEntity, String> {
+            Err("no scenes".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_startup_never_blocks_on_home_assistant_and_gates_use_live_metadata() {
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.home_adapter = Some(Arc::new(RelayHomeAdapter {
+            list_delay: std::time::Duration::from_secs(3),
+        }));
+        let started = Instant::now();
+        let rt = QuackRuntime::new(cfg).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "QuackRuntime::new blocked on Home Assistant for {:?}",
+            started.elapsed()
+        );
+
+        // The relay's metadata is not warmed yet (listing still sleeping), but the tool fetches
+        // it on demand: "Garage Door Opener" is never-by-voice.
+        let r = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "home_set",
+                json!({ "entity_id": "switch.relay_1", "action": "on", "confirmed": true }),
+            )
+            .await;
+        assert!(!r.ok, "{:?}", r.output);
+        assert_eq!(r.output["code"], "quack.policy.never_domain");
+    }
+
+    #[tokio::test]
+    async fn conversation_end_clears_resume_token_clock_now_and_sounds_v2_tools() {
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.locale = LocaleConfig {
+            ui_language: "he".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        // 1. Prompt dynamically renders configured locale.
+        let prompt = rt.prompt_preview_cached(None);
+        assert!(prompt.contains("Hebrew (עברית)"));
+        assert!(prompt.contains("Russian (Русский)"));
+
+        // 2. clock_now works under FamilyVoice and returns local time fields.
+        let now = rt
+            .invoke(CallerPrincipal::FamilyVoice, "clock_now", json!({}))
+            .await;
+        assert!(now.ok, "{:?}", now.output);
+        assert!(now.output["local_iso"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(now.output["time_24h"].as_str().is_some_and(|s| s.contains(':')));
+
+        // 3. conversation_end works under FamilyVoice and clears saved ResumeToken!
+        rt.ctx.sessions.set_resume_token("stale-duck-handle");
+        assert_eq!(
+            rt.ctx.effective_resume_token().as_deref(),
+            Some("stale-duck-handle")
+        );
+        let end = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "conversation_end",
+                json!({ "reason": "goodbye" }),
+            )
+            .await;
+        assert!(end.ok, "{:?}", end.output);
+        assert_eq!(end.output["conversation_ended"], true);
+        assert_eq!(end.output["resume_token_cleared"], true);
+        assert!(rt.ctx.effective_resume_token().is_none());
+
+        // 4. sounds.play("cat") NEVER substitutes "lion" and auto-enqueues cat creation!
+        let cat = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds_play",
+                json!({ "subject": "cat" }),
+            )
+            .await;
+        assert!(cat.ok, "{:?}", cat.output);
+        assert_eq!(cat.output["status"], "cache_miss");
+        assert!(cat.output["create_job"]["job"]["job_id"].is_string());
+
+        // 5. sounds.play from Sounds Grid + sounds.close returns cleanly to "sounds", NOT "clock"!
+        let _ = rt.ctx.settings.set_active_app("sounds");
+        let duck = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "sounds.play",
+                json!({ "subject": "duck" }),
+            )
+            .await;
+        assert!(duck.ok, "{:?}", duck.output);
+        assert_eq!(duck.output["presentation"]["title"], "ברווז");
+        assert_eq!(duck.output["presentation"]["subtitle"], "");
+        assert_eq!(duck.output["presentation"]["parent_surface"], "sounds");
+
+        let closed = rt
+            .invoke(CallerPrincipal::TouchUi, "sounds.close", json!({}))
+            .await;
+        assert!(closed.ok, "{:?}", closed.output);
+        assert_eq!(closed.output["return_surface"], "sounds");
+        assert_eq!(closed.output["active_app"], "sounds");
+        assert_eq!(rt.ctx.settings.get().active_app, "sounds");
+
+        // 6. sounds.different on a single-take pack ("jet") auto-enqueues a new-take creation job!
+        let _ = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "sounds.play",
+                json!({ "subject": "jet" }),
+            )
+            .await;
+        let diff = rt
+            .invoke(CallerPrincipal::TouchUi, "sounds.different", json!({}))
+            .await;
+        assert!(diff.ok, "{:?}", diff.output);
+        assert_eq!(diff.output["needs_create"], true);
+        assert_eq!(diff.output["creating_new_take"], true);
+        assert!(diff.output["create_job"]["job"]["job_id"].is_string());
     }
 }

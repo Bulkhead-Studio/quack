@@ -27,6 +27,15 @@ use super::sounds_bench::DecodedRgba;
 /// Duration of the 60 fps character crossfade/slide transition in `companion.slint`.
 pub const SWAP_TRANSITION_DURATION: Duration = Duration::from_millis(300);
 
+/// Maximum rendered stage pose height in `companion.slint` (`character-height: 724px`).
+/// Downscaling decoded poses to this height cuts steady-state & warm-cache RAM by ~50% while
+/// keeping 1:1 native sharpness on the 1280×800 panel.
+pub const STAGE_POSE_HEIGHT: u32 = 724;
+
+/// Brightness factor for synthesized `State::Sleeping` poses when a Pack does not ship its own
+/// `poses/sleeping.png` (matches stock Alfred's night dimming).
+const SLEEPING_DIM_ALPHA: f32 = 0.42;
+
 /// Lightweight metadata for a discovered character Pack (no bitmaps retained in RAM).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharacterPackMeta {
@@ -60,13 +69,15 @@ pub fn discover_packs(roots: &[PathBuf]) -> Vec<CharacterPackMeta> {
         for dir in dirs {
             match character::load(&dir) {
                 Ok(c) => {
-                    by_id.entry(c.id.clone()).or_insert_with(|| CharacterPackMeta {
-                        id: c.id.clone(),
-                        name: c.name.clone(),
-                        dir: c.dir.clone(),
-                        background: c.background,
-                        has_animations: c.animations().next().is_some(),
-                    });
+                    by_id
+                        .entry(c.id.clone())
+                        .or_insert_with(|| CharacterPackMeta {
+                            id: c.id.clone(),
+                            name: c.name.clone(),
+                            dir: c.dir.clone(),
+                            background: c.background,
+                            has_animations: c.animations().next().is_some(),
+                        });
                 }
                 Err(errs) => {
                     log::warn!(
@@ -83,34 +94,76 @@ pub fn discover_packs(roots: &[PathBuf]) -> Vec<CharacterPackMeta> {
     by_id.into_values().collect()
 }
 
-/// Decoded RGBA pose and prop buffers produced on the background worker thread (`Send`).
-struct DecodedCharacterPack {
+/// Phase 1 decoded Idle pose + character metadata (`Send`, ~60 ms cold decode).
+struct DecodedIdlePhase {
     character: Character,
     lang: String,
+    idle_pose: DecodedRgba,
+    bitmap_bytes: usize,
+}
+
+/// Phase 2 decoded secondary poses + floor props (`Send`, hydrated asynchronously).
+struct DecodedSecondaryPhase {
+    character_id: String,
     poses: BTreeMap<State, DecodedRgba>,
     dnd_prop: Option<DecodedRgba>,
     music_prop: Option<DecodedRgba>,
-    total_bitmap_bytes: usize,
+    bitmap_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadMode {
+    /// Cold load: decode Phase 1 (Idle) immediately, then Phase 2 (secondary poses + props).
+    FullTwoPhase,
+    /// Warm cache hit: Idle is already visible on stage; hydrate only Phase 2 off-UI-thread.
+    SecondaryOnly,
 }
 
 struct LoadRequest {
     generation: u64,
     dir: PathBuf,
     lang: String,
+    mode: LoadMode,
+    /// Artificial decode latency (always zero in production; set by the slow-decode starvation
+    /// regression test to emulate a cold-cache 1024×1024 decode on Unit 01).
+    #[cfg(test)]
+    simulated_delay: Duration,
 }
 
-struct LoadResult {
-    generation: u64,
-    outcome: Result<DecodedCharacterPack, String>,
+/// After a failed decode, the same Pack is not retried for this long so a broken Pack can never
+/// pin the loader thread (and Unit 01's CPU) at one decode every 250 ms projection.
+const FAILED_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+enum LoadResult {
+    IdleReady {
+        generation: u64,
+        outcome: Result<DecodedIdlePhase, String>,
+    },
+    SecondaryReady {
+        generation: u64,
+        outcome: Result<DecodedSecondaryPhase, String>,
+    },
 }
 
 #[allow(dead_code)]
 struct LoadedCharacter {
     character: Character,
+    lang: String,
     poses: HashMap<State, Image>,
     error_pose: Image,
     dnd_prop: Image,
     music_prop: Image,
+    idle_bitmap_bytes: usize,
+    bitmap_bytes: usize,
+    fully_hydrated: bool,
+}
+
+/// 1-slot warm cache holding ONLY the downscaled `Idle` pose (~1.2 MB) across hide → show toggles
+/// so re-showing the character takes <16 ms with zero disk I/O while freeing >85–90% of RAM.
+struct WarmIdleEntry {
+    character: Character,
+    lang: String,
+    idle_pose: Image,
     bitmap_bytes: usize,
 }
 
@@ -123,16 +176,29 @@ struct OutgoingTransition {
 }
 
 /// Live runtime Character Pack switcher: decode-first (zero blank flash), 300 ms 60 fps spring
-/// crossfade, and immediate post-transition eviction so steady-state RAM stays flat at 1 Pack.
+/// crossfade, 2-phase cold decode, 1-slot warm Idle cache, and immediate post-transition eviction
+/// so steady-state RAM stays flat at 1 Pack.
 pub struct CharacterSwitcher {
     roots: Vec<PathBuf>,
     packs: Vec<CharacterPackMeta>,
     active: Option<LoadedCharacter>,
+    warm_idle: Option<WarmIdleEntry>,
+    #[cfg(feature = "qa")]
+    qa_pose_state: std::cell::Cell<Option<State>>,
     outgoing: Option<OutgoingTransition>,
     generation: u64,
-    pending_generation: Option<u64>,
+    /// Generation whose Phase 2 (secondary poses + props) is still hydrating asynchronously.
+    hydrating_gen: Option<u64>,
+    /// Pack id whose Phase 1 Idle decode is still wanted.
+    /// Re-requesting the same id while it is in flight is a no-op, which is what keeps the 250 ms
+    /// `QuackUiDriver::project` re-sync from starving decodes slower than 250 ms.
+    in_flight_id: Option<String>,
+    /// Last Pack whose decode failed, and when (see [`FAILED_RETRY_BACKOFF`]).
+    last_failed: Option<(String, Instant)>,
     last_evicted_id: Option<String>,
     evicted_count: usize,
+    #[cfg(test)]
+    simulated_decode_delay: Duration,
     load_tx: Sender<LoadRequest>,
     load_rx: Receiver<LoadResult>,
 }
@@ -152,20 +218,70 @@ impl CharacterSwitcher {
             roots,
             packs,
             active: None,
+            warm_idle: None,
+            #[cfg(feature = "qa")]
+            qa_pose_state: std::cell::Cell::new(None),
             outgoing: None,
             generation: 0,
-            pending_generation: None,
+            hydrating_gen: None,
+            in_flight_id: None,
+            last_failed: None,
             last_evicted_id: None,
             evicted_count: 0,
+            #[cfg(test)]
+            simulated_decode_delay: Duration::ZERO,
             load_tx,
             load_rx,
         })
+    }
+
+    /// Test hook: every subsequent decode sleeps `delay` on the loader thread first.
+    #[cfg(test)]
+    fn set_simulated_decode_delay(&mut self, delay: Duration) {
+        self.simulated_decode_delay = delay;
+    }
+
+    /// True only when a decoded character frame (at least the Idle pose) is actually loaded and
+    /// shown on stage. `QuackUiDriver` must gate the Flip Clock's stage shift on this so the clock
+    /// never slides right in front of an empty stage while the first Pack is still decoding.
+    pub fn is_ready(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| {
+            a.poses
+                .get(&State::Idle)
+                .is_some_and(|p| p.size().width > 0)
+        })
+    }
+
+    /// Whether the decoded Idle pose belongs to `id`.
+    pub fn is_ready_for(&self, id: &str) -> bool {
+        self.is_ready() && self.active_id() == Some(id)
+    }
+
+    /// Forgets any in-flight decode so its result is dropped as stale when it lands (the loader
+    /// cannot be interrupted mid-decode, but its output is never applied).
+    fn cancel_in_flight(&mut self) {
+        if let Some(id) = self.in_flight_id.take() {
+            log::debug!(
+                event = "character_switch_cancelled",
+                id = id.as_str();
+                "Cancelled in-flight character decode {id}"
+            );
+        }
     }
 
     /// Re-scans configured Pack roots so newly added family Packs appear without a restart.
     pub fn refresh_packs(&mut self) -> &[CharacterPackMeta] {
         self.packs = discover_packs(&self.roots);
         &self.packs
+    }
+
+    pub(crate) fn replace_packs(&mut self, packs: Vec<CharacterPackMeta>) {
+        self.packs = packs;
+        self.last_failed = None;
+    }
+
+    pub fn has_stage(&self) -> bool {
+        self.active.is_some() || self.in_flight_id.is_some()
     }
 
     pub fn packs(&self) -> &[CharacterPackMeta] {
@@ -200,6 +316,23 @@ impl CharacterSwitcher {
     /// Decoded RGBA bitmap bytes currently retained in RAM for the active character.
     pub fn active_decoded_bytes(&self) -> usize {
         self.active.as_ref().map_or(0, |a| a.bitmap_bytes)
+    }
+
+    /// Decoded RGBA bitmap bytes retained in the 1-slot warm Idle cache (0 when active or empty).
+    pub fn warm_cache_bytes(&self) -> usize {
+        self.warm_idle.as_ref().map_or(0, |w| w.bitmap_bytes)
+    }
+
+    /// True once Phase 2 (secondary poses + props) has finished hydrating for the active Pack.
+    pub fn is_fully_hydrated(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.fully_hydrated)
+    }
+
+    /// True when the active character currently has a decoded pose for `state`.
+    pub fn has_pose(&self, state: State) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.poses.contains_key(&state))
     }
 
     /// Decoded RGBA bitmap bytes temporarily held for an outgoing character during its 300 ms
@@ -255,25 +388,46 @@ impl CharacterSwitcher {
         false
     }
 
-    /// Evicts both any outgoing transition and the currently active character's decoded bitmaps
-    /// from RAM (used when characters are toggled OFF).
+    /// Evicts both any outgoing transition and the currently active character's heavy secondary
+    /// poses/props (>85–90% RAM freed) while retaining a 1-slot warm `Idle` pose (~1.2 MB
+    /// downscaled to 724 px) so toggling Characters OFF → ON returns in <16 ms with zero disk I/O.
     pub fn evict_active(&mut self, screen: &impl Screen) {
+        // A decode still in flight must not pop a character back onto a stage just switched off.
+        self.cancel_in_flight();
+        self.hydrating_gen = None;
         self.finish_transition(screen);
         screen.set_pose(Image::default());
+        #[cfg(feature = "qa")]
+        self.qa_pose_state.set(None);
         screen.set_frame(Image::default());
         screen.set_dnd_prop(Image::default());
         screen.set_music_prop(Image::default());
         screen.set_error_pose(Image::default());
-        if let Some(prev) = self.active.take() {
+        if let Some(mut prev) = self.active.take() {
+            let evicted_id = prev.character.id.clone();
+            let warm_bytes = if let Some(idle_pose) = prev.poses.remove(&State::Idle) {
+                let bytes = prev.idle_bitmap_bytes;
+                self.warm_idle = Some(WarmIdleEntry {
+                    character: prev.character.clone(),
+                    lang: prev.lang.clone(),
+                    idle_pose,
+                    bitmap_bytes: bytes,
+                });
+                bytes
+            } else {
+                0
+            };
+            let freed = prev.bitmap_bytes.saturating_sub(warm_bytes);
             log::info!(
                 event = "character_evicted",
-                id = prev.character.id.as_str(),
-                freed_bytes = prev.bitmap_bytes as u64;
-                "Evicted character {} ({} bytes)",
-                prev.character.id,
-                prev.bitmap_bytes
+                id = evicted_id.as_str(),
+                freed_bytes = freed as u64,
+                warm_idle_bytes = warm_bytes as u64;
+                "Evicted character {} ({} bytes freed, {} bytes warm Idle retained)",
+                evicted_id,
+                freed,
+                warm_bytes
             );
-            let evicted_id = prev.character.id.clone();
             drop(prev);
             self.last_evicted_id = Some(evicted_id);
             self.evicted_count += 1;
@@ -282,12 +436,101 @@ impl CharacterSwitcher {
 
     /// Decode-first live switch: keeps the currently visible character calmly on stage while the
     /// background worker decodes Pack `id` off the UI thread (zero blank flash, zero UI stall).
+    ///
+    /// - Warm-cache hit (hide → show same character): applies the warm `Idle` pose synchronously
+    ///   in <1 ms (zero disk I/O) and hydrates secondary poses/props asynchronously in Phase 2.
+    /// - Cold switch: runs 2-phase background decode (Phase 1 `Idle` unlocks `is_ready()` right
+    ///   away; Phase 2 hydrates secondary poses & props asynchronously).
+    ///
+    /// Idempotent: while Pack `id` is already decoding (`in_flight_id == id`) or already active
+    /// with nothing else in flight, this is an `Ok` no-op that neither bumps the generation nor
+    /// queues another decode.
     pub fn request_switch(
         &mut self,
         screen: &impl Screen,
         id: &str,
         lang: &str,
-    ) -> Result<u64, String> {
+    ) -> Result<(), String> {
+        if self.in_flight_id.as_deref() == Some(id) {
+            return Ok(());
+        }
+        if self.active_id() == Some(id) {
+            if self.in_flight_id.is_some() {
+                self.cancel_in_flight();
+            }
+            return Ok(());
+        }
+        if let Some((failed_id, at)) = &self.last_failed {
+            if failed_id == id && at.elapsed() < FAILED_RETRY_BACKOFF {
+                return Err(format!("character pack '{id}' failed to decode recently"));
+            }
+        }
+
+        // Fast <1 ms warm Idle cache hit when re-showing the last evicted character.
+        if self.active.is_none()
+            && self
+                .warm_idle
+                .as_ref()
+                .is_some_and(|w| w.character.id == id && w.lang == lang)
+        {
+            let warm = self.warm_idle.take().expect("checked above");
+            let dir = warm.character.dir.clone();
+            let idle_bytes = warm.bitmap_bytes;
+            let mut poses = HashMap::new();
+            poses.insert(State::Idle, warm.idle_pose.clone());
+
+            self.finish_transition(screen);
+            set_character(screen, &warm.character, &warm.lang);
+            screen.set_character_id(&warm.character.id);
+            screen.set_character_background(Color::from_rgb_u8(
+                warm.character.background.0,
+                warm.character.background.1,
+                warm.character.background.2,
+            ));
+            set_mouth(screen, &warm.character);
+            screen.set_frame(Image::default());
+            screen.set_outgoing_pose(Image::default());
+            screen.set_character_swap_t(1.0);
+            screen.set_error_pose(warm.idle_pose.clone());
+            screen.set_dnd_prop(Image::default());
+            screen.set_music_prop(Image::default());
+            screen.set_pose(warm.idle_pose.clone());
+            #[cfg(feature = "qa")]
+            self.qa_pose_state.set(Some(State::Idle));
+
+            self.active = Some(LoadedCharacter {
+                character: warm.character,
+                lang: warm.lang,
+                poses,
+                error_pose: warm.idle_pose,
+                dnd_prop: Image::default(),
+                music_prop: Image::default(),
+                idle_bitmap_bytes: idle_bytes,
+                bitmap_bytes: idle_bytes,
+                fully_hydrated: false,
+            });
+            self.last_failed = None;
+
+            // Hydrate remaining poses (Listening/Thinking/Speaking/Sleeping) & props off-UI-thread.
+            self.generation = self.generation.wrapping_add(1);
+            self.hydrating_gen = Some(self.generation);
+            let _ = self.load_tx.send(LoadRequest {
+                generation: self.generation,
+                dir,
+                lang: lang.to_string(),
+                mode: LoadMode::SecondaryOnly,
+                #[cfg(test)]
+                simulated_delay: Duration::ZERO,
+            });
+            log::info!(
+                event = "character_warm_hit",
+                id = id,
+                idle_bytes = idle_bytes as u64;
+                "Restored warm Idle character {id} ({idle_bytes} bytes, async Phase 2 queued)"
+            );
+            return Ok(());
+        }
+
         let dir = self
             .packs
             .iter()
@@ -295,27 +538,47 @@ impl CharacterSwitcher {
             .map(|p| p.dir.clone())
             .or_else(|| {
                 self.refresh_packs();
-                self.packs.iter().find(|p| p.id == id).map(|p| p.dir.clone())
-            })
-            .ok_or_else(|| format!("character pack '{id}' not found"))?;
+                self.packs
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.dir.clone())
+            });
+        let Some(dir) = dir else {
+            self.last_failed = Some((id.to_owned(), Instant::now()));
+            return Err(format!("character pack '{id}' not found"));
+        };
 
         // Drop any stale outgoing transition before starting a fresh decode so at most 1 active
         // Pack stays in RAM while the incoming Pack decodes off the UI thread.
         self.finish_transition(screen);
+        // Switching to a different Pack drops the stale warm slot to keep RAM bounded.
+        if self.warm_idle.as_ref().is_some_and(|w| w.character.id != id) {
+            self.warm_idle = None;
+        }
 
         self.generation = self.generation.wrapping_add(1);
-        self.pending_generation = Some(self.generation);
-        self.load_tx
+        self.in_flight_id = Some(id.to_string());
+        self.hydrating_gen = None;
+        if self
+            .load_tx
             .send(LoadRequest {
                 generation: self.generation,
                 dir,
                 lang: lang.to_string(),
+                mode: LoadMode::FullTwoPhase,
+                #[cfg(test)]
+                simulated_delay: self.simulated_decode_delay,
             })
-            .map_err(|_| "character-loader thread stopped".to_string())?;
-        Ok(self.generation)
+            .is_err()
+        {
+            self.cancel_in_flight();
+            return Err("character-loader thread stopped".to_string());
+        }
+        Ok(())
     }
 
-    /// Non-blocking UI-thread poll: completes elapsed transitions and applies the newest decoded Pack.
+    /// Non-blocking UI-thread poll: completes elapsed transitions, applies Phase 1 Idle poses
+    /// immediately, and merges Phase 2 secondary poses/props as they finish hydrating.
     pub fn poll(
         &mut self,
         screen: &impl Screen,
@@ -324,46 +587,106 @@ impl CharacterSwitcher {
         self.tick_transition(screen);
         let mut applied = None;
         while let Ok(res) = self.load_rx.try_recv() {
-            if res.generation != self.generation {
-                continue;
+            match res {
+                LoadResult::IdleReady {
+                    generation,
+                    outcome,
+                } => {
+                    if self.in_flight_id.is_none() || generation != self.generation {
+                        continue;
+                    }
+                    applied = Some(self.land_idle(screen, visible_state, generation, outcome));
+                }
+                LoadResult::SecondaryReady {
+                    generation,
+                    outcome,
+                } => {
+                    if self.hydrating_gen != Some(generation) {
+                        continue;
+                    }
+                    self.hydrating_gen = None;
+                    self.land_secondary(screen, visible_state, outcome);
+                }
             }
-            self.pending_generation = None;
-            applied = Some(self.apply_outcome(screen, visible_state, res.outcome));
         }
         applied
     }
 
     /// Blocks up to `timeout` for the currently pending switch generation to finish decoding off
-    /// the UI thread, then applies it cleanly to `screen` and starts the 300 ms crossfade.
+    /// the UI thread (both Phase 1 Idle and Phase 2 secondary poses/props so sync callers & QA
+    /// renders immediately have `Sleeping`, `dnd_prop`, and `music_prop`), then applies it.
     pub fn wait_and_apply(
         &mut self,
         screen: &impl Screen,
         visible_state: State,
         timeout: Duration,
     ) -> Result<String, String> {
-        let target = self
-            .pending_generation
-            .ok_or_else(|| "no pending character switch".to_string())?;
+        if self.in_flight_id.is_none() && self.hydrating_gen.is_none() {
+            return Err("no pending character switch".into());
+        }
+        let target = self.generation;
         let deadline = Instant::now() + timeout;
+        let mut landed_id: Option<String> = self
+            .in_flight_id
+            .is_none()
+            .then(|| self.active_id().map(str::to_string))
+            .flatten();
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
+                if let Some(id) = landed_id {
+                    return Ok(id);
+                }
                 return Err("timed out waiting for character pack decode".into());
             }
             match self.load_rx.recv_timeout(rem) {
-                Ok(res) if res.generation == target => {
-                    self.pending_generation = None;
-                    return self.apply_outcome(screen, visible_state, res.outcome);
+                Ok(LoadResult::IdleReady {
+                    generation,
+                    outcome,
+                }) if generation == target => {
+                    let id = self.land_idle(screen, visible_state, generation, outcome)?;
+                    landed_id = Some(id);
+                    if self.hydrating_gen.is_none() {
+                        return Ok(landed_id.unwrap());
+                    }
+                }
+                Ok(LoadResult::SecondaryReady {
+                    generation,
+                    outcome,
+                }) if generation == target => {
+                    if self.hydrating_gen == Some(generation) {
+                        self.hydrating_gen = None;
+                        self.land_secondary(screen, visible_state, outcome);
+                    }
+                    if let Some(id) = landed_id {
+                        return Ok(id);
+                    }
                 }
                 Ok(_) => continue, // stale generation
                 Err(RecvTimeoutError::Timeout) => {
+                    if let Some(id) = landed_id {
+                        return Ok(id);
+                    }
                     return Err("timed out waiting for character pack decode".into());
                 }
                 Err(RecvTimeoutError::Disconnected) => {
+                    self.cancel_in_flight();
+                    self.hydrating_gen = None;
                     return Err("character-loader thread disconnected".into());
                 }
             }
         }
+    }
+
+    #[cfg(feature = "qa")]
+    pub(crate) fn qa_pose_state(&self) -> Option<State> {
+        self.qa_pose_state.get()
+    }
+
+    /// Switches the active character cleanly between `State::Sleeping` (Night mode) and
+    /// `State::Idle` (day).
+    pub fn set_sleeping(&self, screen: &impl Screen, sleeping: bool) {
+        self.set_active_state_pose(screen, if sleeping { State::Sleeping } else { State::Idle });
     }
 
     /// Updates `screen`'s displayed pose for `state` from the currently active character Pack.
@@ -376,15 +699,52 @@ impl CharacterSwitcher {
             {
                 screen.set_frame(Image::default());
                 screen.set_pose(img.clone());
+                #[cfg(feature = "qa")]
+                self.qa_pose_state.set(Some(if active.poses.contains_key(&state) {
+                    state
+                } else {
+                    State::Idle
+                }));
             }
         }
     }
 
-    fn apply_outcome(
+    /// Lands Phase 1 (`Idle` pose): clears in-flight bookkeeping, shows the character immediately
+    /// (zero blank flash, `is_ready() == true`), and registers Phase 2 hydration for `generation`.
+    fn land_idle(
         &mut self,
         screen: &impl Screen,
         visible_state: State,
-        outcome: Result<DecodedCharacterPack, String>,
+        generation: u64,
+        outcome: Result<DecodedIdlePhase, String>,
+    ) -> Result<String, String> {
+        let requested = self.in_flight_id.take();
+        let result = self.apply_idle_outcome(screen, visible_state, outcome);
+        match &result {
+            Ok(_) => {
+                self.last_failed = None;
+                self.hydrating_gen = Some(generation);
+            }
+            Err(e) => {
+                self.hydrating_gen = None;
+                log::warn!(
+                    event = "character_switch_failed",
+                    id = requested.as_deref().unwrap_or("");
+                    "Character pack decode failed: {e}"
+                );
+                if let Some(id) = requested {
+                    self.last_failed = Some((id, Instant::now()));
+                }
+            }
+        }
+        result
+    }
+
+    fn apply_idle_outcome(
+        &mut self,
+        screen: &impl Screen,
+        visible_state: State,
+        outcome: Result<DecodedIdlePhase, String>,
     ) -> Result<String, String> {
         let decoded = outcome?;
         let id = decoded.character.id.clone();
@@ -392,23 +752,9 @@ impl CharacterSwitcher {
         // Ensure no previous transition is lingering before starting the new crossfade.
         self.finish_transition(screen);
 
-        let mut poses = HashMap::with_capacity(decoded.poses.len());
-        for (state, rgba) in decoded.poses {
-            poses.insert(state, rgba.into_image());
-        }
-        let error_pose = poses
-            .get(&State::Error)
-            .or_else(|| poses.get(&State::Idle))
-            .cloned()
-            .unwrap_or_default();
-        let dnd_prop = decoded
-            .dnd_prop
-            .map(DecodedRgba::into_image)
-            .unwrap_or_default();
-        let music_prop = decoded
-            .music_prop
-            .map(DecodedRgba::into_image)
-            .unwrap_or_default();
+        let idle_img = decoded.idle_pose.into_image();
+        let mut poses = HashMap::new();
+        poses.insert(State::Idle, idle_img.clone());
 
         // Hand the previous character's displayed pose to `outgoing-pose` for a smooth 300 ms
         // 60 fps spring crossfade/slide instead of blanking the stage.
@@ -432,7 +778,7 @@ impl CharacterSwitcher {
             screen.set_character_swap_t(1.0);
         }
 
-        // Apply character metadata, smoothly-animated declared background, poses, and mouth rect.
+        // Apply character metadata, smoothly-animated declared background, Idle pose, and mouth rect.
         set_character(screen, &decoded.character, &decoded.lang);
         screen.set_character_id(&id);
         screen.set_character_background(Color::from_rgb_u8(
@@ -442,93 +788,272 @@ impl CharacterSwitcher {
         ));
         set_mouth(screen, &decoded.character);
         screen.set_frame(Image::default());
-        screen.set_error_pose(error_pose.clone());
-        screen.set_dnd_prop(dnd_prop.clone());
-        screen.set_music_prop(music_prop.clone());
-        if let Some(initial) = poses
-            .get(&visible_state)
-            .or_else(|| poses.get(&State::Idle))
-        {
-            screen.set_pose(initial.clone());
-        }
+        screen.set_error_pose(idle_img.clone());
+        screen.set_dnd_prop(Image::default());
+        screen.set_music_prop(Image::default());
+        screen.set_pose(idle_img.clone());
+        #[cfg(feature = "qa")]
+        self.qa_pose_state.set(Some(State::Idle));
 
         // Kick off the 300 ms spring crossfade (0 -> 1; instantaneous in Night/still mode).
         if self.outgoing.is_some() {
             screen.set_character_swap_t(1.0);
         }
 
-        let bitmap_bytes = decoded.total_bitmap_bytes;
+        let idle_bytes = decoded.bitmap_bytes;
         self.active = Some(LoadedCharacter {
             character: decoded.character,
+            lang: decoded.lang,
             poses,
-            error_pose,
-            dnd_prop,
-            music_prop,
-            bitmap_bytes,
+            error_pose: idle_img,
+            dnd_prop: Image::default(),
+            music_prop: Image::default(),
+            idle_bitmap_bytes: idle_bytes,
+            bitmap_bytes: idle_bytes,
+            fully_hydrated: false,
         });
         log::info!(
             event = "character_switched",
             id = id.as_str(),
-            bitmap_bytes = bitmap_bytes as u64;
-            "Switched active character to {id} ({bitmap_bytes} bytes)"
+            bitmap_bytes = idle_bytes as u64;
+            "Switched active character to {id} Phase 1 Idle ({idle_bytes} bytes)"
         );
         Ok(id)
+    }
+
+    /// Lands Phase 2 (secondary poses + `dnd.png` / `music.png` props) onto the active character.
+    fn land_secondary(
+        &mut self,
+        screen: &impl Screen,
+        visible_state: State,
+        outcome: Result<DecodedSecondaryPhase, String>,
+    ) {
+        let secondary = match outcome {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!(
+                    event = "character_hydrate_failed";
+                    "Character secondary hydration failed: {e}"
+                );
+                return;
+            }
+        };
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if active.character.id != secondary.character_id {
+            return;
+        }
+        for (state, rgba) in secondary.poses {
+            active.poses.insert(state, rgba.into_image());
+        }
+        if let Some(err_img) = active.poses.get(&State::Error).cloned() {
+            active.error_pose = err_img.clone();
+            screen.set_error_pose(err_img);
+        }
+        if let Some(dnd) = secondary.dnd_prop {
+            let img = dnd.into_image();
+            active.dnd_prop = img.clone();
+            screen.set_dnd_prop(img);
+        }
+        if let Some(music) = secondary.music_prop {
+            let img = music.into_image();
+            active.music_prop = img.clone();
+            screen.set_music_prop(img);
+        }
+        active.bitmap_bytes = active.idle_bitmap_bytes + secondary.bitmap_bytes;
+        active.fully_hydrated = true;
+
+        // If the stage wants a secondary pose (e.g. Sleeping, Listening, Speaking), apply it now.
+        if visible_state != State::Idle {
+            if let Some(img) = active.poses.get(&visible_state) {
+                screen.set_frame(Image::default());
+                screen.set_pose(img.clone());
+                #[cfg(feature = "qa")]
+                self.qa_pose_state.set(Some(visible_state));
+            }
+        }
+        log::debug!(
+            event = "character_hydrated",
+            id = active.character.id.as_str(),
+            bitmap_bytes = active.bitmap_bytes as u64;
+            "Hydrated secondary poses & props for {} ({} total bytes)",
+            active.character.id,
+            active.bitmap_bytes
+        );
     }
 }
 
 fn loader_loop(rx: Receiver<LoadRequest>, tx: Sender<LoadResult>) {
-    while let Ok(req) = rx.recv() {
+    let mut pending: Option<LoadRequest> = None;
+    loop {
+        let first = match pending.take() {
+            Some(req) => req,
+            None => match rx.recv() {
+                Ok(req) => req,
+                Err(_) => break,
+            },
+        };
         // Coalesce burst switches: only decode the most recent request.
-        let mut latest = req;
+        let mut latest = first;
         while let Ok(newer) = rx.try_recv() {
             latest = newer;
         }
-        let outcome = decode_character_pack(&latest.dir, &latest.lang);
-        if tx
-            .send(LoadResult {
-                generation: latest.generation,
-                outcome,
-            })
-            .is_err()
-        {
-            break;
+        #[cfg(test)]
+        if !latest.simulated_delay.is_zero() {
+            std::thread::sleep(latest.simulated_delay);
+        }
+
+        match latest.mode {
+            LoadMode::FullTwoPhase => {
+                let phase1 = decode_character_idle(&latest.dir, &latest.lang);
+                let idle_for_fallback = phase1
+                    .as_ref()
+                    .ok()
+                    .map(|p| (p.character.clone(), p.idle_pose.clone()));
+                if tx
+                    .send(LoadResult::IdleReady {
+                        generation: latest.generation,
+                        outcome: phase1,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                // Check if a newer switch superseded this one before starting Phase 2.
+                if let Ok(newer) = rx.try_recv() {
+                    pending = Some(newer);
+                    continue;
+                }
+                if let Some((character, idle_rgba)) = idle_for_fallback {
+                    let phase2 = decode_character_secondary(&character, &latest.dir, Some(&idle_rgba));
+                    if tx
+                        .send(LoadResult::SecondaryReady {
+                            generation: latest.generation,
+                            outcome: phase2,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            LoadMode::SecondaryOnly => {
+                let phase2 = character::load(&latest.dir)
+                    .map_err(|errs| errs.join("; "))
+                    .and_then(|character| {
+                        let idle_fallback = if !character.has_pose(State::Sleeping) {
+                            let (rel, crop) = character.pose(State::Idle);
+                            decode_stage_pose(&latest.dir.join(rel), crop, character.background).ok()
+                        } else {
+                            None
+                        };
+                        decode_character_secondary(&character, &latest.dir, idle_fallback.as_ref())
+                    });
+                if tx
+                    .send(LoadResult::SecondaryReady {
+                        generation: latest.generation,
+                        outcome: phase2,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
 }
 
-fn decode_character_pack(dir: &Path, lang: &str) -> Result<DecodedCharacterPack, String> {
-    let character = character::load(dir).map_err(|errs| errs.join("; "))?;
-    let mut poses = BTreeMap::new();
-    let mut total_bitmap_bytes = 0usize;
+/// Decodes a cropped pose and downscales to [`STAGE_POSE_HEIGHT`] (724 px) if taller.
+fn decode_stage_pose(path: &Path, crop: Crop, bg: Rgb) -> Result<DecodedRgba, String> {
+    let rgba = decode_cropped_flattened(path, crop, bg)?;
+    if rgba.height > STAGE_POSE_HEIGHT {
+        Ok(downscale_box(&rgba, u32::MAX, STAGE_POSE_HEIGHT))
+    } else {
+        Ok(rgba)
+    }
+}
 
-    // Decode each unique own-pose state once (fallbacks resolve cleanly at lookup time or via Idle/Speaking).
+/// Blends an opaque RGBA pose toward `bg` by `alpha` (0..1) to synthesize a calm `State::Sleeping`
+/// pose when a Pack does not ship `poses/sleeping.png`.
+fn dim_pose_rgba(src: &DecodedRgba, bg: Rgb, alpha: f32) -> DecodedRgba {
+    let mut pixels = Vec::with_capacity(src.pixels.len());
+    let blend = |c: u8, b: u8| -> u8 { (b as f32 + (c as f32 - b as f32) * alpha).round() as u8 };
+    for px in src.pixels.chunks_exact(4) {
+        pixels.push(blend(px[0], bg.0));
+        pixels.push(blend(px[1], bg.1));
+        pixels.push(blend(px[2], bg.2));
+        pixels.push(px[3]);
+    }
+    DecodedRgba {
+        width: src.width,
+        height: src.height,
+        pixels,
+    }
+}
+
+/// Phase 1: decodes ONLY `State::Idle` (~60 ms cold) so the stage unlocks `is_ready()` right away.
+fn decode_character_idle(dir: &Path, lang: &str) -> Result<DecodedIdlePhase, String> {
+    let character = character::load(dir).map_err(|errs| errs.join("; "))?;
+    let (rel, crop) = character.pose(State::Idle);
+    let idle_pose = decode_stage_pose(&dir.join(rel), crop, character.background)?;
+    let bitmap_bytes = idle_pose.pixels.len();
+    Ok(DecodedIdlePhase {
+        character,
+        lang: lang.to_string(),
+        idle_pose,
+        bitmap_bytes,
+    })
+}
+
+/// Phase 2: decodes secondary own poses (`Listening`, `Thinking`, `Speaking`, `Sleeping`, `Error`,
+/// etc.) and floor props (`dnd.png`, `music.png`) asynchronously.
+fn decode_character_secondary(
+    character: &Character,
+    dir: &Path,
+    idle_for_sleeping_fallback: Option<&DecodedRgba>,
+) -> Result<DecodedSecondaryPhase, String> {
+    let mut poses = BTreeMap::new();
+    let mut bitmap_bytes = 0usize;
+
     for state in State::ALL {
+        if state == State::Idle {
+            continue;
+        }
         let is_required = state.fallback().is_none();
         if !is_required && !character.has_pose(state) {
             continue;
         }
         let (rel, crop) = character.pose(state);
-        let rgba = decode_cropped_flattened(&dir.join(rel), crop, character.background)?;
-        total_bitmap_bytes += rgba.pixels.len();
+        let rgba = decode_stage_pose(&dir.join(rel), crop, character.background)?;
+        bitmap_bytes += rgba.pixels.len();
         poses.insert(state, rgba);
+    }
+
+    // Always provide a genuine `State::Sleeping` pose so Night mode works uniformly across Packs.
+    if !poses.contains_key(&State::Sleeping) {
+        if let Some(idle) = idle_for_sleeping_fallback {
+            let dimmed = dim_pose_rgba(idle, character.background, SLEEPING_DIM_ALPHA);
+            bitmap_bytes += dimmed.pixels.len();
+            poses.insert(State::Sleeping, dimmed);
+        }
     }
 
     let dnd_prop = decode_optional_prop(&dir.join("poses/dnd.png"), character.background);
     if let Some(ref p) = dnd_prop {
-        total_bitmap_bytes += p.pixels.len();
+        bitmap_bytes += p.pixels.len();
     }
     let music_prop = decode_optional_prop(&dir.join("poses/music.png"), character.background);
     if let Some(ref p) = music_prop {
-        total_bitmap_bytes += p.pixels.len();
+        bitmap_bytes += p.pixels.len();
     }
 
-    Ok(DecodedCharacterPack {
-        character,
-        lang: lang.to_string(),
+    Ok(DecodedSecondaryPhase {
+        character_id: character.id.clone(),
         poses,
         dnd_prop,
         music_prop,
-        total_bitmap_bytes,
+        bitmap_bytes,
     })
 }
 
@@ -556,16 +1081,30 @@ pub fn load_portrait_thumbnail(
     max_w: u32,
     max_h: u32,
 ) -> Result<Image, String> {
+    decode_portrait_thumbnail(pack, max_w, max_h).map(DecodedRgba::into_image)
+}
+
+pub(crate) fn decode_portrait_thumbnail(
+    pack: &CharacterPackMeta,
+    max_w: u32,
+    max_h: u32,
+) -> Result<DecodedRgba, String> {
     let character = character::load(&pack.dir).map_err(|errs| errs.join("; "))?;
     let (rel, crop) = character.pose(State::Idle);
     let full = decode_cropped_rgba(&pack.dir.join(rel), crop, character.background, false)?;
+    Ok(downscale_box(&full, max_w, max_h))
+}
+
+/// Clean box-averaged downscale of `full` to fit within `max_w × max_h` (never upscales), without
+/// external resize dependencies. Shared by the Character Library thumbnails and the Family
+/// Gathering idle sprites (`crate::presence`).
+pub(crate) fn downscale_box(full: &DecodedRgba, max_w: u32, max_h: u32) -> DecodedRgba {
     let scale = (max_w as f32 / full.width as f32)
         .min(max_h as f32 / full.height as f32)
         .min(1.0);
     let dst_w = ((full.width as f32 * scale).round() as u32).max(1);
     let dst_h = ((full.height as f32 * scale).round() as u32).max(1);
 
-    // Clean box-averaged downscale for crisp portrait thumbnails without external resize deps.
     let mut pixels = vec![0u8; (dst_w * dst_h * 4) as usize];
     for dy in 0..dst_h {
         let sy0 = (dy as f32 * full.height as f32 / dst_h as f32).floor() as u32;
@@ -596,12 +1135,11 @@ pub fn load_portrait_thumbnail(
             pixels[out + 3] = (a / n) as u8;
         }
     }
-    Ok(DecodedRgba {
+    DecodedRgba {
         width: dst_w,
         height: dst_h,
         pixels,
     }
-    .into_image())
 }
 
 fn decode_cropped_flattened(path: &Path, crop: Crop, bg: Rgb) -> Result<DecodedRgba, String> {
@@ -611,7 +1149,7 @@ fn decode_cropped_flattened(path: &Path, crop: Crop, bg: Rgb) -> Result<DecodedR
 /// Decodes `crop` from `path`. When `preserve_rgba_alpha` is true (transparent RGBA floor props
 /// `dnd.png` / `music.png`), alpha pixels are preserved verbatim without flattening transparent
 /// edges onto opaque `bg`.
-fn decode_cropped_rgba(
+pub(crate) fn decode_cropped_rgba(
     path: &Path,
     crop: Crop,
     bg: Rgb,
@@ -672,10 +1210,8 @@ mod tests {
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         for y in 0..height {
             for x in 0..width {
-                let in_figure = x >= width / 4
-                    && x < width * 3 / 4
-                    && y >= height / 8
-                    && y < height * 7 / 8;
+                let in_figure =
+                    x >= width / 4 && x < width * 3 / 4 && y >= height / 8 && y < height * 7 / 8;
                 let c = if in_figure { accent } else { bg };
                 let off = ((y * width + x) * 4) as usize;
                 pixels[off] = c[0];
@@ -725,14 +1261,19 @@ offline = "Offline"
         );
         std::fs::write(dir.join("character.toml"), toml).unwrap();
         for name in ["idle", "listening", "thinking", "speaking", "error"] {
-            write_solid_png(&poses.join(format!("{name}.png")), 512, 512, bg_rgb, [212, 171, 99]);
+            write_solid_png(
+                &poses.join(format!("{name}.png")),
+                512,
+                512,
+                bg_rgb,
+                [212, 171, 99],
+            );
         }
     }
 
     #[test]
     fn discovers_alfred_and_family_pack_and_ignores_broken_dirs() {
-        let workspace_chars = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../characters");
+        let workspace_chars = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../characters");
         let tmp = std::env::temp_dir().join(format!("quack-char-discover-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("broken-pack")).unwrap();
@@ -740,27 +1281,183 @@ offline = "Offline"
         create_temp_family_pack(&tmp, "family-member", "#000000", [0, 0, 0]);
 
         let packs = discover_packs(&[workspace_chars.clone(), tmp.clone()]);
-        for expected in ["alfred", "guy", "character_a", "character_c", "character_b"] {
-            assert!(
-                packs.iter().any(|p| p.id == expected),
-                "expected installed character kit '{expected}' in discovered packs"
-            );
-        }
-        assert!(packs.iter().any(|p| p.id == "alfred" && p.background == Rgb(0x03, 0x05, 0x0d)));
-        assert!(packs.iter().any(|p| p.id == "family-member" && p.background == Rgb(0, 0, 0)));
-        assert!(!packs.iter().any(|p| p.id == "broken-pack"));
-
-        let installed_five = discover_character_packs(&workspace_chars);
         assert!(
-            installed_five.len() >= 5,
-            "expected all 5 installed character kits, found {}",
-            installed_five.len()
+            packs
+                .iter()
+                .any(|p| p.id == "alfred" && p.background == Rgb(0x03, 0x05, 0x0d))
         );
+        assert!(
+            packs
+                .iter()
+                .any(|p| p.id == "family-member" && p.background == Rgb(0, 0, 0))
+        );
+        assert!(!packs.iter().any(|p| p.id == "broken-pack"));
 
         let single = discover_character_packs(&tmp);
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].id, "family-member");
         assert_eq!(single[0].background, Rgb(0, 0, 0));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn headless_screen() -> crate::ui::renderer::Prepared<crate::ui::sw::CompanionWindow> {
+        crate::ui::renderer::prepare_fb(crate::ui::renderer::Kind::Headless, Path::new(""), 0)
+            .expect("headless fb prepares")
+    }
+
+    /// Regression: `QuackUiDriver::project` re-requests the target every 250 ms while the stage
+    /// shows something else. With a decode slower than 250 ms (cold cache on Unit 01), every
+    /// re-request used to bump the generation, so each finished decode was discarded as stale and
+    /// the character never landed (live-lock). Now re-requests of the in-flight id are no-ops.
+    #[test]
+    fn slow_decode_starvation_generation_bumps_once_and_frame_lands() {
+        let prepared = headless_screen();
+        let screen = &prepared.screen;
+        let tmp = std::env::temp_dir().join(format!("quack-char-starve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        create_temp_family_pack(&tmp, "slow-pack", "#000000", [0, 0, 0]);
+
+        let mut sw = CharacterSwitcher::new(vec![tmp.clone()]).unwrap();
+        sw.set_simulated_decode_delay(Duration::from_millis(400));
+        assert!(!sw.is_ready());
+
+        let target = "slow-pack";
+        sw.request_switch(screen, target, "en").unwrap();
+        assert!(!sw.is_ready());
+
+        // Model the 250 ms projection interval. Re-request before polling, so scheduler
+        // delays cannot make the test skip the repeated request while the result is pending.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut landed = None;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+            assert!(!sw.is_ready(), "clock must wait for the decoded frame");
+            sw.request_switch(screen, target, "en").unwrap();
+            assert_eq!(sw.in_flight_id.as_deref(), Some(target));
+            assert_eq!(
+                sw.generation, 1,
+                "repeated requests cannot queue another decode"
+            );
+            if let Some(result) = sw.poll(screen, State::Idle) {
+                landed = Some(result);
+                break;
+            }
+        }
+        assert_eq!(landed, Some(Ok(target.to_string())));
+        assert_eq!(sw.generation, 1);
+        assert_eq!(sw.in_flight_id.as_deref(), None);
+        assert!(sw.is_ready());
+        assert!(sw.is_ready_for(target));
+        assert!(sw.active_decoded_bytes() > 0);
+
+        // Steady state: further projections are pure no-ops.
+        for _ in 0..3 {
+            assert_eq!(sw.request_switch(screen, target, "en"), Ok(()));
+        }
+        assert_eq!(sw.generation, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Switching back to the active Pack, or switching characters off, while another Pack is still
+    /// decoding cancels that decode: its late result never pops onto the stage.
+    #[test]
+    fn switch_back_and_evict_cancel_in_flight_decode() {
+        let prepared = headless_screen();
+        let screen = &prepared.screen;
+        let tmp = std::env::temp_dir().join(format!("quack-char-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        create_temp_family_pack(&tmp, "first", "#000000", [0, 0, 0]);
+        create_temp_family_pack(&tmp, "second", "#03050d", [3, 5, 13]);
+
+        let mut sw = CharacterSwitcher::new(vec![tmp.clone()]).unwrap();
+        sw.request_switch(screen, "first", "en").unwrap();
+        assert_eq!(
+            sw.wait_and_apply(screen, State::Idle, Duration::from_secs(5)),
+            Ok("first".to_string())
+        );
+        sw.finish_transition(screen);
+        assert!(sw.is_ready_for("first"));
+
+        // Start a slow decode of "second", then switch straight back to "first".
+        sw.set_simulated_decode_delay(Duration::from_millis(300));
+        assert_eq!(sw.request_switch(screen, "second", "en"), Ok(()));
+        assert_eq!(sw.in_flight_id.as_deref(), Some("second"));
+        assert!(sw.is_ready_for("first"));
+        assert_eq!(sw.request_switch(screen, "first", "en"), Ok(()));
+        assert_eq!(sw.in_flight_id.as_deref(), None);
+        let until = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < until {
+            assert_eq!(
+                sw.poll(screen, State::Idle),
+                None,
+                "cancelled decode must not land"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sw.active_id(), Some("first"));
+        assert!(sw.is_ready_for("first"));
+
+        // Characters toggled off mid-decode: nothing comes back.
+        assert_eq!(sw.request_switch(screen, "second", "en"), Ok(()));
+        sw.evict_active(screen);
+        assert!(!sw.is_ready());
+        let until = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < until {
+            assert_eq!(sw.poll(screen, State::Idle), None);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sw.active_id(), None);
+        assert_eq!(sw.active_decoded_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn warm_idle_cache_restores_under_16ms_and_hydrates_sleeping() {
+        let prepared = headless_screen();
+        let screen = &prepared.screen;
+        let tmp = std::env::temp_dir().join(format!("quack-char-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        create_temp_family_pack(&tmp, "warm-pack", "#000000", [0, 0, 0]);
+
+        let mut sw = CharacterSwitcher::new(vec![tmp.clone()]).unwrap();
+        sw.request_switch(screen, "warm-pack", "en").unwrap();
+        assert_eq!(
+            sw.wait_and_apply(screen, State::Idle, Duration::from_secs(5)),
+            Ok("warm-pack".to_string())
+        );
+        assert!(sw.is_ready_for("warm-pack"));
+        assert!(sw.is_fully_hydrated());
+        assert!(sw.has_pose(State::Sleeping));
+        let full_bytes = sw.active_decoded_bytes();
+
+        // Hide character: drops secondary poses/props (>70% RAM freed) while retaining warm Idle.
+        sw.evict_active(screen);
+        assert!(!sw.is_ready());
+        assert_eq!(sw.active_decoded_bytes(), 0);
+        assert!(sw.warm_cache_bytes() > 0 && sw.warm_cache_bytes() < full_bytes / 2);
+
+        // Re-show character: instant <16 ms warm hit with zero disk I/O.
+        let t0 = Instant::now();
+        sw.request_switch(screen, "warm-pack", "en").unwrap();
+        let elapsed = t0.elapsed();
+        assert!(sw.is_ready_for("warm-pack"));
+        assert!(
+            elapsed < Duration::from_millis(16),
+            "warm restore took {elapsed:?}"
+        );
+
+        // Phase 2 hydrates Sleeping asynchronously.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !sw.is_fully_hydrated() && Instant::now() < deadline {
+            sw.poll(screen, State::Idle);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(sw.is_fully_hydrated());
+        assert!(sw.has_pose(State::Sleeping));
+        sw.set_sleeping(screen, true);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

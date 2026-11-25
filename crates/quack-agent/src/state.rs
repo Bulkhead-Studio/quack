@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 pub enum ClockFace {
     Flip,
     MintLight,
+    Analog,
     Night,
 }
 
@@ -29,6 +30,7 @@ impl ClockFace {
         match self {
             Self::Flip => "flip",
             Self::MintLight => "mint_light",
+            Self::Analog => "analog",
             Self::Night => "night",
         }
     }
@@ -37,6 +39,7 @@ impl ClockFace {
         match s.trim().to_ascii_lowercase().as_str() {
             "flip" => Some(Self::Flip),
             "mint_light" | "mint" | "minimal" => Some(Self::MintLight),
+            "analog" => Some(Self::Analog),
             "night" => Some(Self::Night),
             _ => None,
         }
@@ -71,6 +74,94 @@ impl LauncherMode {
     }
 }
 
+/// Runtime language and locale configuration (`[quack.locale]`).
+///
+/// Public OSS default is English-only; households configure additional spoken languages
+/// (e.g. `["en", "he", "ru"]`) at runtime in `home-companion.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocaleConfig {
+    /// Primary UI language tag (e.g. `"en"`, `"he"`, `"ru"`).
+    pub ui_language: String,
+    /// Spoken languages the voice companion should understand and reply in.
+    pub spoken_languages: Vec<String>,
+    /// When true, follow the user's detected spoken language across turns and Sound Pack titles.
+    pub follow_spoken_language: bool,
+}
+
+impl Default for LocaleConfig {
+    fn default() -> Self {
+        Self {
+            ui_language: "en".to_string(),
+            spoken_languages: vec!["en".to_string()],
+            follow_spoken_language: true,
+        }
+    }
+}
+
+impl LocaleConfig {
+    /// Normalize language tags (trimmed, lowercase, deduplicated, non-empty fallbacks).
+    pub fn normalized(&self) -> Self {
+        let ui = normalize_lang_tag(&self.ui_language);
+        let ui_language = if ui.is_empty() { "en".to_string() } else { ui };
+        let mut spoken_languages = Vec::new();
+        for raw in &self.spoken_languages {
+            let tag = normalize_lang_tag(raw);
+            if !tag.is_empty() && !spoken_languages.contains(&tag) {
+                spoken_languages.push(tag);
+            }
+        }
+        if spoken_languages.is_empty() {
+            spoken_languages.push(ui_language.clone());
+        }
+        Self {
+            ui_language,
+            spoken_languages,
+            follow_spoken_language: self.follow_spoken_language,
+        }
+    }
+
+    /// Human-readable display names for configured spoken languages (for dynamic prompt assembly).
+    pub fn spoken_language_display_names(&self) -> Vec<String> {
+        self.normalized()
+            .spoken_languages
+            .into_iter()
+            .map(|code| language_display_name(&code))
+            .collect()
+    }
+}
+
+/// Normalize a BCP-47 / ISO-639 language tag to lowercase base form (e.g. `"he-IL"` -> `"he"`).
+pub fn normalize_lang_tag(lang: &str) -> String {
+    let trimmed = lang.trim().to_ascii_lowercase();
+    trimmed
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Human-readable language label for standard ISO-639-1 codes.
+pub fn language_display_name(code: &str) -> String {
+    match normalize_lang_tag(code).as_str() {
+        "en" => "English".to_string(),
+        "he" | "iw" => "Hebrew (עברית)".to_string(),
+        "ru" => "Russian (Русский)".to_string(),
+        "es" => "Spanish (Español)".to_string(),
+        "fr" => "French (Français)".to_string(),
+        "de" => "German (Deutsch)".to_string(),
+        "it" => "Italian (Italiano)".to_string(),
+        "pt" => "Portuguese (Português)".to_string(),
+        "ar" => "Arabic (العربية)".to_string(),
+        "ja" => "Japanese (日本語)".to_string(),
+        "zh" => "Chinese (中文)".to_string(),
+        "ko" => "Korean (한국어)".to_string(),
+        other if !other.is_empty() => other.to_string(),
+        _ => "English".to_string(),
+    }
+}
+
 /// Persisted device settings with monotonic revision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceSettings {
@@ -86,10 +177,16 @@ pub struct DeviceSettings {
     #[serde(default)]
     pub disabled_characters: BTreeSet<String>,
     pub character_visible: bool,
+    #[serde(default = "default_true")]
+    pub presence_auto_sync: bool,
+    #[serde(default)]
+    pub custom_family_group: Vec<String>,
     pub muted: bool,
     pub active_app: String,
     pub rtl_enabled: bool,
     pub clock_scale: f32,
+    #[serde(default)]
+    pub locale: LocaleConfig,
 }
 
 fn default_character_id() -> String {
@@ -109,10 +206,13 @@ impl Default for DeviceSettings {
             active_character_id: default_character_id(),
             disabled_characters: BTreeSet::new(),
             character_visible: false, // Alfred off by default on pure #000000 black
+            presence_auto_sync: true,
+            custom_family_group: Vec::new(),
             muted: false,
             active_app: "clock".to_string(),
             rtl_enabled: true,
             clock_scale: 1.0,
+            locale: LocaleConfig::default(),
         }
     }
 }
@@ -130,9 +230,13 @@ pub struct SettingsPatch {
     pub active_character_id: Option<String>,
     pub disabled_characters: Option<BTreeSet<String>>,
     pub character_visible: Option<bool>,
+    pub presence_auto_sync: Option<bool>,
+    pub custom_family_group: Option<Vec<String>>,
+    pub family_group_member: Option<(String, bool)>,
     pub muted: Option<bool>,
     pub rtl_enabled: Option<bool>,
     pub clock_scale: Option<f32>,
+    pub locale: Option<LocaleConfig>,
 }
 
 /// Declarative layout proposal validated by `layout.preview` and committed by `layout.apply`.
@@ -288,6 +392,21 @@ impl SettingsStore {
             if let Some(v) = patch.character_visible {
                 cur.character_visible = v;
             }
+            if let Some(v) = patch.presence_auto_sync {
+                cur.presence_auto_sync = v;
+            }
+            if let Some(v) = patch.custom_family_group {
+                cur.custom_family_group = v;
+            }
+            if let Some((id, included)) = patch.family_group_member {
+                if included {
+                    if !cur.custom_family_group.contains(&id) {
+                        cur.custom_family_group.push(id);
+                    }
+                } else {
+                    cur.custom_family_group.retain(|member| member != &id);
+                }
+            }
             if let Some(v) = patch.muted {
                 cur.muted = v;
             }
@@ -296,6 +415,9 @@ impl SettingsStore {
             }
             if let Some(v) = patch.clock_scale {
                 cur.clock_scale = v;
+            }
+            if let Some(v) = patch.locale {
+                cur.locale = v.normalized();
             }
             cur.revision += 1;
         }
@@ -510,17 +632,519 @@ impl TimerStore {
     }
 }
 
+/// One visual image asset belonging to a Sound Pack (multi-photo support).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoundImage {
+    pub id: String,
+    pub path: String,
+    #[serde(default)]
+    pub thumb_path: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub generated: bool,
+    #[serde(default)]
+    pub provenance: Option<String>,
+}
+
+impl SoundImage {
+    pub fn new(id: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            path: path.into(),
+            thumb_path: None,
+            caption: None,
+            generated: false,
+            provenance: None,
+        }
+    }
+}
+
+/// One audio take belonging to a Sound Pack (multi-take support).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoundTake {
+    pub id: String,
+    pub path: String,
+    /// Optional localized human-readable variation labels (e.g. `en -> "Mallard call"`).
+    /// NEVER falls back to internal IDs like `"duck-take-1"` or `"lion-take-1"`.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub image_id: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub generated: bool,
+    #[serde(default)]
+    pub provenance: Option<String>,
+}
+
+impl SoundTake {
+    pub fn new(id: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            path: path.into(),
+            labels: BTreeMap::new(),
+            image_id: None,
+            duration_ms: 0,
+            generated: false,
+            provenance: None,
+        }
+    }
+
+    /// Return a localized human-readable subtitle for this take, or `""` if none exists.
+    /// Deliberately NEVER returns raw `self.id` (e.g. `"duck-take-1"`).
+    pub fn label_for_lang(&self, lang: &str) -> String {
+        let base = normalize_lang_tag(lang);
+        if let Some(lbl) = self.labels.get(&base).filter(|s| !s.trim().is_empty()) {
+            return lbl.trim().to_string();
+        }
+        if let Some(lbl) = self.labels.get("en").filter(|s| !s.trim().is_empty()) {
+            return lbl.trim().to_string();
+        }
+        String::new()
+    }
+}
+
+/// Unified Sound Pack v2 TOML manifest (`<packs_dir>/<id>/pack.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoundPackTomlManifest {
+    #[serde(default = "default_pack_schema_v2")]
+    pub schema_version: u32,
+    pub id: String,
+    pub subject: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub aliases: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub qualifier: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub generated: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub images: Vec<SoundImage>,
+    #[serde(default)]
+    pub takes: Vec<SoundTake>,
+}
+
+fn default_pack_schema_v2() -> u32 {
+    2
+}
+
 /// An installed Sound Pack entry in the local catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SoundPackEntry {
     pub id: String,
     pub subject: String,
     pub title: String,
+    /// Localized display titles keyed by ISO-639-1 tag (e.g. `"en"`, `"he"`, `"ru"`).
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
     pub qualifier: Option<String>,
     pub generated: bool,
     pub pinned: bool,
     pub visual_path: String,
-    pub takes: Vec<String>,
+    /// Multi-photo gallery for this Pack (index 0 mirrors `visual_path`).
+    #[serde(default)]
+    pub images: Vec<SoundImage>,
+    /// Multi-take audio recordings for this Pack.
+    #[serde(default)]
+    pub takes: Vec<SoundTake>,
+}
+
+impl SoundPackEntry {
+    /// Resolve the best display title for `lang` (e.g. `"Duck"` / `"ברווז"` / `"Утка"`),
+    /// with graceful fallback to `"en"`, legacy `self.title`, and `self.subject`.
+    pub fn title_for_lang(&self, lang: &str) -> String {
+        let base = normalize_lang_tag(lang);
+        if let Some(t) = self.titles.get(&base).filter(|s| !s.trim().is_empty()) {
+            return t.trim().to_string();
+        }
+        if let Some(t) = self.titles.get("en").filter(|s| !s.trim().is_empty()) {
+            return t.trim().to_string();
+        }
+        if !self.title.trim().is_empty() {
+            return self.title.trim().to_string();
+        }
+        self.subject.trim().to_string()
+    }
+
+    /// Return a clean localized subtitle for the given take, or `""` if no meaningful
+    /// variation label exists. NEVER exposes raw `take_id` like `"lion-take-1"` or `"duck-take-1"`.
+    pub fn subtitle_for_take(&self, take_index: usize, lang: &str) -> String {
+        if let Some(take) = self.takes.get(take_index) {
+            let lbl = take.label_for_lang(lang);
+            if !lbl.is_empty() {
+                return lbl;
+            }
+        }
+        self.qualifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// Resolve the visual path for `image_index`, falling back to `self.visual_path`.
+    pub fn visual_path_for_index(&self, image_index: usize) -> &str {
+        self.images
+            .get(image_index)
+            .map(|img| img.path.as_str())
+            .filter(|p| !p.is_empty())
+            .unwrap_or(&self.visual_path)
+    }
+
+    /// Resolve the audio file path for `take_index`, if configured.
+    pub fn take_audio_path(&self, take_index: usize) -> Option<&str> {
+        self.takes
+            .get(take_index)
+            .map(|t| t.path.as_str())
+            .filter(|p| !p.is_empty())
+    }
+
+    /// Return true iff this Pack's primary visual file and at least one playable audio file
+    /// actually exist on disk (no phantom entries).
+    pub fn has_media_on_disk(&self) -> bool {
+        let visual_ok = Path::new(&self.visual_path).is_file()
+            || self.images.iter().any(|img| Path::new(&img.path).is_file());
+        if !visual_ok {
+            return false;
+        }
+        if self.takes.iter().any(|t| !t.path.is_empty() && Path::new(&t.path).is_file()) {
+            return true;
+        }
+        let Some(dir) = Path::new(&self.visual_path).parent() else {
+            return false;
+        };
+        has_any_audio_file_in_dir(dir)
+    }
+
+    /// Parse a Sound Pack directory from disk (`pack.toml` v2 preferred, with fallback to
+    /// `manifest.json` / `pack.json` and on-disk media discovery). Returns `Err` if real
+    /// visual or audio files are missing on disk.
+    pub fn from_pack_dir(dir: &Path) -> Result<Self, String> {
+        if !dir.is_dir() {
+            return Err(format!("pack directory '{}' does not exist", dir.display()));
+        }
+        let dir_id = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(String::from)
+            .ok_or_else(|| format!("invalid pack directory name '{}'", dir.display()))?;
+
+        let resolve_rel = |p: &str| -> String {
+            let path = Path::new(p);
+            if path.is_absolute() {
+                p.to_string()
+            } else {
+                dir.join(path).display().to_string()
+            }
+        };
+
+        // 1. Prefer Sound Pack v2 `pack.toml`.
+        let toml_path = dir.join("pack.toml");
+        if toml_path.is_file() {
+            let raw = std::fs::read_to_string(&toml_path)
+                .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
+            let parsed: SoundPackTomlManifest = toml::from_str(&raw)
+                .map_err(|e| format!("parse {}: {e}", toml_path.display()))?;
+            let id = if parsed.id.trim().is_empty() {
+                dir_id.clone()
+            } else {
+                parsed.id.clone()
+            };
+            let subject = if parsed.subject.trim().is_empty() {
+                id.replace('-', " ")
+            } else {
+                parsed.subject.clone()
+            };
+            let mut titles = parsed.titles;
+            let title = if !parsed.title.trim().is_empty() {
+                parsed.title.clone()
+            } else if let Some(en) = titles.get("en").filter(|s| !s.trim().is_empty()) {
+                en.clone()
+            } else {
+                subject.clone()
+            };
+            titles.entry("en".into()).or_insert_with(|| title.clone());
+
+            let mut images: Vec<SoundImage> = parsed
+                .images
+                .into_iter()
+                .map(|mut img| {
+                    img.path = resolve_rel(&img.path);
+                    img.thumb_path = img.thumb_path.map(|tp| resolve_rel(&tp));
+                    img
+                })
+                .filter(|img| Path::new(&img.path).is_file())
+                .collect();
+            if images.is_empty() {
+                images = discover_disk_images(dir, &id, parsed.generated);
+            }
+            let visual_path = images
+                .first()
+                .map(|img| img.path.clone())
+                .ok_or_else(|| format!("pack '{}' missing visual asset on disk", id))?;
+
+            let mut takes: Vec<SoundTake> = parsed
+                .takes
+                .into_iter()
+                .map(|mut take| {
+                    take.path = resolve_rel(&take.path);
+                    take
+                })
+                .filter(|take| Path::new(&take.path).is_file())
+                .collect();
+            if takes.is_empty() {
+                takes = discover_disk_takes(dir, &id, parsed.generated);
+            }
+            if takes.is_empty() {
+                return Err(format!("pack '{}' missing audio asset on disk", id));
+            }
+            return Ok(Self {
+                id,
+                subject,
+                title,
+                titles,
+                qualifier: parsed.qualifier.filter(|q| !q.trim().is_empty()),
+                generated: parsed.generated,
+                pinned: parsed.pinned,
+                visual_path,
+                images,
+                takes,
+            });
+        }
+
+        // 2. Fallback to `manifest.json` or legacy `pack.json`.
+        let meta: Option<Value> = [dir.join("manifest.json"), dir.join("pack.json")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+        let id = meta
+            .as_ref()
+            .and_then(|m| m.get("id").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or(dir_id);
+        let subject = meta
+            .as_ref()
+            .and_then(|m| m.get("subject").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| id.replace('-', " "));
+        let title = meta
+            .as_ref()
+            .and_then(|m| m.get("title").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| subject.clone());
+        let mut titles = BTreeMap::new();
+        if let Some(obj) = meta
+            .as_ref()
+            .and_then(|m| m.get("titles").and_then(Value::as_object))
+        {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                    titles.insert(normalize_lang_tag(k), s.trim().to_string());
+                }
+            }
+        }
+        titles.entry("en".into()).or_insert_with(|| title.clone());
+        let qualifier = meta
+            .as_ref()
+            .and_then(|m| m.get("qualifier").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from);
+        let generated = meta
+            .as_ref()
+            .and_then(|m| m.get("generated").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let pinned = meta
+            .as_ref()
+            .and_then(|m| m.get("pinned").and_then(Value::as_bool))
+            .unwrap_or(false);
+
+        let mut images = Vec::new();
+        if let Some(vf) = meta
+            .as_ref()
+            .and_then(|m| m.get("visual_file").and_then(Value::as_str))
+        {
+            let vp = resolve_rel(vf);
+            if Path::new(&vp).is_file() {
+                let mut img = SoundImage::new(format!("{id}-img-1"), vp);
+                img.generated = generated;
+                img.thumb_path = meta
+                    .as_ref()
+                    .and_then(|m| m.get("thumb_file").and_then(Value::as_str))
+                    .map(&resolve_rel)
+                    .filter(|p| Path::new(p).is_file());
+                images.push(img);
+            }
+        }
+        for disk_img in discover_disk_images(dir, &id, generated) {
+            if !images.iter().any(|i| i.path == disk_img.path) {
+                images.push(disk_img);
+            }
+        }
+        let visual_path = images
+            .first()
+            .map(|i| i.path.clone())
+            .ok_or_else(|| format!("pack '{}' missing visual asset on disk", id))?;
+
+        let mut takes = Vec::new();
+        if let Some(af) = meta
+            .as_ref()
+            .and_then(|m| m.get("audio_file").and_then(Value::as_str))
+        {
+            let ap = resolve_rel(af);
+            if Path::new(&ap).is_file() {
+                let mut t = SoundTake::new(format!("{id}-take-1"), ap);
+                t.generated = generated;
+                takes.push(t);
+            }
+        }
+        for disk_take in discover_disk_takes(dir, &id, generated) {
+            if !takes.iter().any(|t| t.path == disk_take.path) {
+                takes.push(disk_take);
+            }
+        }
+        if takes.is_empty() {
+            return Err(format!("pack '{}' missing audio asset on disk", id));
+        }
+
+        Ok(Self {
+            id,
+            subject,
+            title,
+            titles,
+            qualifier,
+            generated,
+            pinned,
+            visual_path,
+            images,
+            takes,
+        })
+    }
+}
+
+fn has_any_audio_file_in_dir(dir: &Path) -> bool {
+    let check_dir = |d: &Path| -> bool {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            return false;
+        };
+        rd.flatten().any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("wav")
+                            || ext.eq_ignore_ascii_case("ogg")
+                            || ext.eq_ignore_ascii_case("opus")
+                    })
+        })
+    };
+    check_dir(dir) || check_dir(&dir.join("takes"))
+}
+
+fn discover_disk_images(dir: &Path, id: &str, generated: bool) -> Vec<SoundImage> {
+    let mut paths = Vec::new();
+    for name in ["visual.webp", "visual.jpg", "visual.jpeg", "visual.png"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            paths.push(p);
+        }
+    }
+    for sub in [dir.to_path_buf(), dir.join("images")] {
+        if let Ok(rd) = std::fs::read_dir(&sub) {
+            let mut extra: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| !n.starts_with("thumb.") && !n.starts_with('.'))
+                        && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("jpg")
+                                || ext.eq_ignore_ascii_case("jpeg")
+                                || ext.eq_ignore_ascii_case("webp")
+                                || ext.eq_ignore_ascii_case("png")
+                        })
+                })
+                .collect();
+            extra.sort();
+            for p in extra {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    let thumb = ["thumb.jpg", "thumb.webp", "thumb.png"]
+        .into_iter()
+        .map(|n| dir.join(n))
+        .find(|p| p.is_file())
+        .map(|p| p.display().to_string());
+    paths
+        .into_iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let mut img = SoundImage::new(format!("{id}-img-{}", idx + 1), p.display().to_string());
+            img.thumb_path = thumb.clone();
+            img.generated = generated;
+            img
+        })
+        .collect()
+}
+
+fn discover_disk_takes(dir: &Path, id: &str, generated: bool) -> Vec<SoundTake> {
+    let mut paths = Vec::new();
+    for sub in [dir.to_path_buf(), dir.join("takes")] {
+        if let Ok(rd) = std::fs::read_dir(&sub) {
+            let mut found: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("wav")
+                                || ext.eq_ignore_ascii_case("ogg")
+                                || ext.eq_ignore_ascii_case("opus")
+                        })
+                })
+                .collect();
+            found.sort();
+            for p in found {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    paths
+        .into_iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(String::from)
+                .unwrap_or_else(|| format!("{id}-take-{}", idx + 1));
+            let mut t = SoundTake::new(stem, p.display().to_string());
+            t.generated = generated;
+            t
+        })
+        .collect()
 }
 
 /// Active Sounds stage presentation state (tracks frame-before-audio readiness and RAM hygiene).
@@ -530,9 +1154,28 @@ pub struct ActiveSoundPresentation {
     pub pack_id: String,
     pub subject: String,
     pub title: String,
+    /// Localized display titles for the active Pack (`en`, `he`, `ru`, ...).
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
+    /// Clean localized variation subtitle (empty unless a meaningful variation exists;
+    /// NEVER raw `take_id` like `"duck-take-1"` or `"lion-take-1"`).
+    #[serde(default)]
+    pub subtitle: String,
     pub take_id: String,
     pub take_index: usize,
+    #[serde(default)]
+    pub take_count: usize,
+    #[serde(default)]
+    pub audio_path: String,
     pub visual_path: String,
+    #[serde(default)]
+    pub image_index: usize,
+    #[serde(default)]
+    pub image_count: usize,
+    /// Surface to restore on `sounds.close` (`"sounds"` when opened from Grid Library,
+    /// `"clock"` when opened from Clock/Voice).
+    #[serde(default = "default_parent_surface")]
+    pub parent_surface: String,
     pub first_frame_ready: bool,
     pub audio_started_after_frame: bool,
     pub playing: bool,
@@ -540,6 +1183,23 @@ pub struct ActiveSoundPresentation {
     pub active_decoded_bytes: usize,
     pub previous_dropped: bool,
     pub preloaded_packs_count: usize,
+}
+
+fn default_parent_surface() -> String {
+    "clock".to_string()
+}
+
+impl ActiveSoundPresentation {
+    pub fn title_for_lang(&self, lang: &str) -> String {
+        let base = normalize_lang_tag(lang);
+        if let Some(t) = self.titles.get(&base).filter(|s| !s.trim().is_empty()) {
+            return t.trim().to_string();
+        }
+        if let Some(t) = self.titles.get("en").filter(|s| !s.trim().is_empty()) {
+            return t.trim().to_string();
+        }
+        self.title.clone()
+    }
 }
 
 /// Single-active-Pack decoded RAM slot (never preloads inactive Packs; dropped on switch/stop).
@@ -556,7 +1216,8 @@ impl ActiveDecodedBuffer {
     }
 
     fn clear(&mut self) -> bool {
-        let had_data = self.pack_id.is_some() || !self.visual_bytes.is_empty() || !self.audio_bytes.is_empty();
+        let had_data =
+            self.pack_id.is_some() || !self.visual_bytes.is_empty() || !self.audio_bytes.is_empty();
         self.pack_id = None;
         self.visual_bytes.clear();
         self.visual_bytes.shrink_to_fit();
@@ -574,26 +1235,83 @@ pub struct SoundsCatalog {
 }
 
 impl SoundsCatalog {
+    /// Create an empty catalog (used when populating strictly from real on-disk packs).
+    pub fn empty() -> Self {
+        Self {
+            packs: Mutex::new(BTreeMap::new()),
+            active: Mutex::new(None),
+            decoded_ram: Mutex::new(ActiveDecodedBuffer::default()),
+        }
+    }
+
     pub fn with_default_packs() -> Self {
         let mut packs = BTreeMap::new();
-        for (id, subject, title, takes) in [
-            ("duck", "duck", "Duck", vec!["duck-take-1", "duck-mallard-call"]),
-            ("dump-truck", "dump truck", "Dump truck", vec!["dump-truck-take-1"]),
-            ("jet", "jet", "Jet plane", vec!["jet-take-1"]),
-            ("hammer", "hammer", "Hammer on a nail", vec!["hammer-take-1"]),
-            ("lion", "lion", "Lion", vec!["lion-roar-1", "lion-roar-2"]),
+        for (id, subject, title, titles_kv, takes) in [
+            (
+                "duck",
+                "duck",
+                "Duck",
+                [("en", "Duck"), ("he", "ברווז"), ("ru", "Утка")],
+                vec![("duck-take-1", None), ("duck-mallard-call", Some("Mallard call"))],
+            ),
+            (
+                "dump-truck",
+                "dump truck",
+                "Dump truck",
+                [("en", "Dump truck"), ("he", "משאית עפר"), ("ru", "Самосвал")],
+                vec![("dump-truck-take-1", None)],
+            ),
+            (
+                "jet",
+                "jet",
+                "Jet plane",
+                [("en", "Jet plane"), ("he", "מטוס סילון"), ("ru", "Самолёт")],
+                vec![("jet-take-1", None)],
+            ),
+            (
+                "hammer",
+                "hammer",
+                "Hammer on a nail",
+                [("en", "Hammer on a nail"), ("he", "פטיש ומסמר"), ("ru", "Молоток")],
+                vec![("hammer-take-1", None)],
+            ),
+            (
+                "lion",
+                "lion",
+                "Lion",
+                [("en", "Lion"), ("he", "אריה"), ("ru", "Лев")],
+                vec![("lion-roar-1", None), ("lion-roar-2", None)],
+            ),
         ] {
+            let titles: BTreeMap<String, String> = titles_kv
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let visual_path = format!("packs/{id}/visual.jpg");
+            let images = vec![SoundImage::new(format!("{id}-img-1"), visual_path.clone())];
+            let takes: Vec<SoundTake> = takes
+                .into_iter()
+                .map(|(tid, en_lbl)| {
+                    let mut t = SoundTake::new(tid, format!("packs/{id}/{tid}.wav"));
+                    if let Some(lbl) = en_lbl {
+                        t.labels.insert("en".into(), lbl.into());
+                    }
+                    t
+                })
+                .collect();
             packs.insert(
                 id.to_string(),
                 SoundPackEntry {
                     id: id.to_string(),
                     subject: subject.to_string(),
                     title: title.to_string(),
+                    titles,
                     qualifier: None,
                     generated: false,
                     pinned: id == "duck" || id == "dump-truck",
-                    visual_path: format!("packs/{id}/visual.jpg"),
-                    takes: takes.into_iter().map(String::from).collect(),
+                    visual_path,
+                    images,
+                    takes,
                 },
             );
         }
@@ -651,32 +1369,80 @@ impl SoundsCatalog {
                 p.id == norm_sub
                     || normalize_subject(&p.subject) == norm_sub
                     || normalize_subject(&p.title) == norm_sub
+                    || p.titles
+                        .values()
+                        .any(|t| normalize_subject(t) == norm_sub)
             })
             .cloned()
     }
 
     /// Play a specific local pack by canonical ID with frame-before-audio readiness and
     /// strict single-active-Pack RAM residency (drops any previous Pack's decoded buffers).
-    pub fn play_pack_entry(
+    ///
+    /// When `strict_disk` is true, refuses to fabricate dummy bytes if visual or audio files
+    /// are missing on disk and returns `Err("pack media files missing on disk")`.
+    pub fn play_pack_entry_with_options(
         &self,
         presentation_id: u64,
         pack: SoundPackEntry,
-    ) -> ActiveSoundPresentation {
+        lang: &str,
+        parent_surface: &str,
+        strict_disk: bool,
+    ) -> Result<ActiveSoundPresentation, String> {
+        let visual_path_str = pack.visual_path_for_index(0).to_string();
+        let visual_path_obj = Path::new(&visual_path_str);
+        let visual_disk = std::fs::read(visual_path_obj).ok();
+
+        let take_audio_disk = pack
+            .take_audio_path(0)
+            .and_then(|p| std::fs::read(p).ok().map(|b| (p.to_string(), b)))
+            .or_else(|| {
+                visual_path_obj.parent().and_then(|dir| {
+                    ["audio.ogg", "audio.opus", "audio.wav", "sound.wav"]
+                        .iter()
+                        .find_map(|f| {
+                            let p = dir.join(f);
+                            std::fs::read(&p)
+                                .ok()
+                                .map(|b| (p.display().to_string(), b))
+                        })
+                        .or_else(|| {
+                            discover_disk_takes(dir, &pack.id, pack.generated)
+                                .into_iter()
+                                .find_map(|t| {
+                                    std::fs::read(&t.path)
+                                        .ok()
+                                        .map(|b| (t.path, b))
+                                })
+                        })
+                })
+            });
+
+        // Never fabricate phantom bytes when strict disk verification is enabled OR when
+        // the pack points to an absolute filesystem path whose files are missing!
+        let must_exist_on_disk = strict_disk || visual_path_obj.is_absolute();
+        let (visual_bytes, audio_path, audio_bytes) = match (visual_disk, take_audio_disk) {
+            (Some(vb), Some((ap, ab))) => (vb, ap, ab),
+            _ if must_exist_on_disk => {
+                return Err(format!(
+                    "pack '{}' media files missing on disk ({})",
+                    pack.id, visual_path_str
+                ));
+            }
+            (vb, ab) => {
+                // In-memory unit-test stub (relative `packs/...` path when `strict_disk == false`).
+                let (ap, abytes) = ab.unwrap_or_else(|| {
+                    (
+                        pack.take_audio_path(0).unwrap_or("").to_string(),
+                        vec![0u8; 2048],
+                    )
+                });
+                (vb.unwrap_or_else(|| vec![1u8; 4096]), ap, abytes)
+            }
+        };
+
         let mut ram = self.decoded_ram.lock().unwrap();
         let previous_dropped = ram.clear();
-
-        // Load ONLY this active Pack's bytes (or compact placeholder frame/PCM for built-in stubs).
-        let visual_path_obj = Path::new(&pack.visual_path);
-        let visual_bytes = std::fs::read(visual_path_obj).unwrap_or_else(|_| vec![1u8; 4096]);
-        let audio_bytes = visual_path_obj
-            .parent()
-            .and_then(|dir| {
-                ["audio.ogg", "audio.opus", "audio.wav"]
-                    .iter()
-                    .find_map(|f| std::fs::read(dir.join(f)).ok())
-            })
-            .unwrap_or_else(| | vec![0u8; 2048]);
-
         ram.pack_id = Some(pack.id.clone());
         ram.visual_bytes = visual_bytes;
         ram.audio_bytes = audio_bytes;
@@ -686,16 +1452,33 @@ impl SoundsCatalog {
         let take_id = pack
             .takes
             .first()
-            .cloned()
+            .map(|t| t.id.clone())
             .unwrap_or_else(|| format!("{}-take-1", pack.id));
+        let title = pack.title_for_lang(lang);
+        let subtitle = pack.subtitle_for_take(0, lang);
+        let image_count = pack.images.len().max(1);
+        let take_count = pack.takes.len().max(1);
+        let parent = if parent_surface.trim().is_empty() {
+            "clock".to_string()
+        } else {
+            parent_surface.trim().to_string()
+        };
+
         let pres = ActiveSoundPresentation {
             presentation_id,
             pack_id: pack.id,
             subject: pack.subject,
-            title: pack.title,
+            title,
+            titles: pack.titles,
+            subtitle,
             take_id,
             take_index: 0,
-            visual_path: pack.visual_path,
+            take_count,
+            audio_path,
+            visual_path: visual_path_str,
+            image_index: 0,
+            image_count,
+            parent_surface: parent,
             first_frame_ready: true,
             audio_started_after_frame: true,
             playing: true,
@@ -705,7 +1488,17 @@ impl SoundsCatalog {
             preloaded_packs_count: 0,
         };
         *self.active.lock().unwrap() = Some(pres.clone());
-        pres
+        Ok(pres)
+    }
+
+    /// Play a specific local pack by canonical ID (backward-compatible helper for tests).
+    pub fn play_pack_entry(
+        &self,
+        presentation_id: u64,
+        pack: SoundPackEntry,
+    ) -> ActiveSoundPresentation {
+        self.play_pack_entry_with_options(presentation_id, pack, "en", "clock", false)
+            .expect("in-memory play_pack_entry")
     }
 
     /// Play a cached pack with explicit frame-before-audio readiness invariant.
@@ -716,23 +1509,36 @@ impl SoundsCatalog {
         qualifier: Option<&str>,
     ) -> Option<ActiveSoundPresentation> {
         let pack = self.find_pack(subject, qualifier)?;
-        Some(self.play_pack_entry(presentation_id, pack))
+        self.play_pack_entry_with_options(presentation_id, pack, "en", "clock", false)
+            .ok()
     }
 
     /// Replay the exact same take and visual.
-    pub fn replay(&self) -> Result<ActiveSoundPresentation, String> {
+    ///
+    /// Always advances `presentation_id` (to `max(presentation_id, previous + 1)`) so the
+    /// UI/audio driver — which re-triggers WAV playback whenever the active presentation id
+    /// changes — plays the take again on every "Again". Callers pass a fresh id from
+    /// `SessionManager::begin_presentation()` to keep the fencing counter monotonic.
+    pub fn replay(&self, presentation_id: u64) -> Result<ActiveSoundPresentation, String> {
         let mut active = self.active.lock().unwrap();
         let Some(pres) = active.as_mut() else {
             return Err("no active sound presentation to replay".into());
         };
+        pres.presentation_id = next_presentation_id(pres.presentation_id, presentation_id);
         pres.first_frame_ready = true;
         pres.audio_started_after_frame = true;
         pres.playing = true;
         Ok(pres.clone())
     }
 
-    /// Keep the subject on screen and advance to an alternate take (or indicate creation needed).
-    pub fn different(&self) -> Result<(ActiveSoundPresentation, bool), String> {
+    /// Keep the subject on screen and advance to a genuinely different `(take, image)` pair
+    /// (or indicate creation needed when `takes.len() <= 1` or `force_new == true`).
+    pub fn different_with_options(
+        &self,
+        presentation_id: u64,
+        force_new: bool,
+        lang: &str,
+    ) -> Result<(ActiveSoundPresentation, bool), String> {
         let mut active = self.active.lock().unwrap();
         let Some(pres) = active.as_mut() else {
             return Err("no active sound presentation for alternate take".into());
@@ -741,16 +1547,49 @@ impl SoundsCatalog {
         let Some(pack) = packs.get(&pres.pack_id) else {
             return Err("active pack no longer exists".into());
         };
-        if pack.takes.len() > 1 {
+        let needs_create = force_new || pack.takes.len() <= 1;
+        if pack.takes.len() > 1 && !force_new {
             pres.take_index = (pres.take_index + 1) % pack.takes.len();
-            pres.take_id = pack.takes[pres.take_index].clone();
-            pres.first_frame_ready = true;
-            pres.audio_started_after_frame = true;
-            pres.playing = true;
-            Ok((pres.clone(), false))
-        } else {
-            Ok((pres.clone(), true))
+            let take = &pack.takes[pres.take_index];
+            pres.take_id = take.id.clone();
+            pres.audio_path = take.path.clone();
+            pres.subtitle = pack.subtitle_for_take(pres.take_index, lang);
+            // Pair with the take's explicit image_id if set, else rotate to the next distinct image.
+            if let Some(ref img_id) = take.image_id
+                && let Some(idx) = pack.images.iter().position(|img| &img.id == img_id)
+            {
+                pres.image_index = idx;
+                pres.visual_path = pack.images[idx].path.clone();
+            } else if pack.images.len() > 1 {
+                pres.image_index = (pres.image_index + 1) % pack.images.len();
+                pres.visual_path = pack.images[pres.image_index].path.clone();
+            }
+        } else if pack.images.len() > 1 && !force_new {
+            // Even with a single take, rotate image if another exists while still signaling needs_create.
+            pres.image_index = (pres.image_index + 1) % pack.images.len();
+            pres.visual_path = pack.images[pres.image_index].path.clone();
         }
+        pres.take_count = pack.takes.len().max(1);
+        pres.image_count = pack.images.len().max(1);
+        pres.title = pack.title_for_lang(lang);
+        pres.titles = pack.titles.clone();
+        pres.presentation_id = next_presentation_id(pres.presentation_id, presentation_id);
+        pres.first_frame_ready = true;
+        pres.audio_started_after_frame = true;
+        pres.playing = true;
+        Ok((pres.clone(), needs_create))
+    }
+
+    /// Keep the subject on screen and advance to an alternate take (or indicate creation needed).
+    ///
+    /// Always advances `presentation_id` (see [`Self::replay`]) so "Different" re-triggers
+    /// playback: the next take when the pack has several, otherwise the current take again
+    /// while the returned `needs_create = true` tells the caller a new take must be created.
+    pub fn different(
+        &self,
+        presentation_id: u64,
+    ) -> Result<(ActiveSoundPresentation, bool), String> {
+        self.different_with_options(presentation_id, false, "en")
     }
 
     /// Stop playback and immediately drop active decoded visual/PCM buffers from RAM.
@@ -767,9 +1606,26 @@ impl SoundsCatalog {
         false
     }
 
+    /// Close the active Sound overlay cleanly, dropping decoded RAM buffers and returning
+    /// `(was_playing, parent_surface)` so the caller returns to `"sounds"` when opened from
+    /// the Sounds Grid Library (never kicking out to Clock).
+    pub fn close(&self) -> (bool, String) {
+        let _ = self.decoded_ram.lock().unwrap().clear();
+        let mut active = self.active.lock().unwrap();
+        match active.take() {
+            Some(pres) => (pres.playing, pres.parent_surface),
+            None => (false, "sounds".to_string()),
+        }
+    }
+
     pub fn active(&self) -> Option<ActiveSoundPresentation> {
         self.active.lock().unwrap().clone()
     }
+}
+
+/// Strictly increasing presentation id: the caller's fresh id, never `<= previous`.
+fn next_presentation_id(previous: u64, requested: u64) -> u64 {
+    requested.max(previous.saturating_add(1))
 }
 
 pub fn normalize_subject(s: &str) -> String {
@@ -802,6 +1658,15 @@ pub struct HomeEntity {
 pub trait HomeAdapter: Send + Sync {
     fn list_entities(&self) -> Vec<HomeEntity>;
     fn get_entity(&self, entity_id: &str) -> Option<HomeEntity>;
+    fn try_list_entities(&self) -> Result<Vec<HomeEntity>, String> {
+        Ok(self.list_entities())
+    }
+    fn try_get_entity(&self, entity_id: &str) -> Result<Option<HomeEntity>, String> {
+        Ok(self.get_entity(entity_id))
+    }
+    /// Optional background area/room enrichment hook (fills `attributes["area_name"]` in place).
+    /// Implementations should cache room mappings and degrade gracefully when unavailable.
+    fn enrich_areas_in_place(&self, _entities: &mut [HomeEntity]) {}
     fn set_entity(&self, entity_id: &str, action: &str, params: &Value) -> Result<HomeEntity, String>;
     fn activate_scene(&self, scene_id: &str) -> Result<HomeEntity, String>;
 }
@@ -902,7 +1767,7 @@ pub fn available_apps(home_configured: bool) -> Vec<&'static str> {
     if home_configured {
         apps.push("home");
     }
-    apps.extend(["youtube", "airplay", "settings", "timers"]);
+    apps.extend(["youtube", "airplay", "settings", "timers", "characters", "apps"]);
     apps
 }
 
@@ -910,6 +1775,44 @@ pub fn available_apps(home_configured: bool) -> Vec<&'static str> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn presence_settings_default_for_old_state_and_persist_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = serde_json::to_value(DeviceSettings::default()).unwrap();
+        let old_settings = old.as_object_mut().unwrap();
+        old_settings.remove("presence_auto_sync");
+        old_settings.remove("custom_family_group");
+        std::fs::write(
+            dir.path().join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({"current": old, "undo_stack": []})).unwrap(),
+        )
+        .unwrap();
+
+        let store = SettingsStore::open(dir.path()).unwrap();
+        assert!(store.get().presence_auto_sync);
+        assert!(store.get().custom_family_group.is_empty());
+        store.patch(SettingsPatch {
+            presence_auto_sync: Some(false),
+            family_group_member: Some(("alex".into(), true)),
+            ..Default::default()
+        }).unwrap();
+        store.patch(SettingsPatch {
+            family_group_member: Some(("kid".into(), true)),
+            ..Default::default()
+        }).unwrap();
+        drop(store);
+
+        let store = SettingsStore::open(dir.path()).unwrap();
+        assert!(!store.get().presence_auto_sync);
+        assert_eq!(store.get().custom_family_group, ["alex", "kid"]);
+        store.patch(SettingsPatch {
+            family_group_member: Some(("alex".into(), false)),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(store.get().custom_family_group, ["kid"]);
+        assert_eq!(store.undo().unwrap().custom_family_group, ["alex", "kid"]);
+    }
 
     #[test]
     fn settings_revision_conflict_and_persistent_undo() {
@@ -948,6 +1851,54 @@ mod tests {
     }
 
     #[test]
+    fn sounds_play_replay_and_different_always_advance_presentation_id() {
+        let sounds = SoundsCatalog::with_default_packs();
+        assert!(sounds.replay(1).is_err(), "replay without active presentation");
+        assert!(sounds.different(1).is_err(), "different without active presentation");
+
+        // play: takes the caller's presentation id.
+        let p1 = sounds.play(1, "duck", None).unwrap();
+        assert_eq!(p1.presentation_id, 1);
+        assert_eq!(p1.take_id, "duck-take-1");
+        assert!(p1.playing);
+
+        // replay: same take, new presentation id (driver re-triggers WAV playback).
+        let p2 = sounds.replay(2).unwrap();
+        assert_eq!(p2.presentation_id, 2);
+        assert_eq!(p2.take_id, p1.take_id);
+        assert!(p2.playing);
+
+        // replay after stop: playing again with a fresh id.
+        assert!(sounds.stop());
+        let p3 = sounds.replay(3).unwrap();
+        assert_eq!(p3.presentation_id, 3);
+        assert!(p3.playing);
+
+        // A stale/duplicate caller id still strictly advances.
+        let p4 = sounds.replay(3).unwrap();
+        assert_eq!(p4.presentation_id, 4);
+
+        // different: alternate take + new presentation id.
+        let (p5, needs_create) = sounds.different(5).unwrap();
+        assert!(!needs_create);
+        assert_eq!(p5.presentation_id, 5);
+        assert_eq!(p5.take_id, "duck-mallard-call");
+        let (p6, _) = sounds.different(6).unwrap();
+        assert_eq!(p6.presentation_id, 6);
+        assert_eq!(p6.take_id, "duck-take-1");
+
+        // Single-take pack: needs_create, but playback still re-triggers with a new id.
+        let p7 = sounds.play(7, "jet", None).unwrap();
+        assert_eq!(p7.presentation_id, 7);
+        let (p8, needs_create) = sounds.different(8).unwrap();
+        assert!(needs_create);
+        assert_eq!(p8.presentation_id, 8);
+        assert_eq!(p8.take_id, "jet-take-1");
+        assert!(p8.playing);
+        assert_eq!(sounds.active().unwrap().presentation_id, 8);
+    }
+
+    #[test]
     fn layout_validation_checks_overflow_rtl_night_and_controls() {
         let dir = tempdir().unwrap();
         let store = SettingsStore::open(dir.path()).unwrap();
@@ -982,5 +1933,98 @@ mod tests {
         let (applied, _) = store.apply_layout(Some(&pid), None, Some(1)).unwrap();
         assert_eq!(applied.launcher, LauncherMode::Watch);
         assert!(applied.character_visible);
+    }
+
+    #[test]
+    fn sound_pack_v2_titles_strict_disk_multi_photo_take_and_close() {
+        let dir = tempdir().unwrap();
+        let pack_dir = dir.path().join("duck");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("visual.jpg"), b"img-1-bytes").unwrap();
+        std::fs::write(pack_dir.join("visual-2.jpg"), b"img-2-bytes").unwrap();
+        std::fs::write(pack_dir.join("take-1.wav"), b"wav-1-bytes").unwrap();
+        std::fs::write(pack_dir.join("take-2.wav"), b"wav-2-bytes").unwrap();
+        std::fs::write(
+            pack_dir.join("pack.toml"),
+            r#"
+schema_version = 2
+id = "duck"
+subject = "duck"
+title = "Duck"
+pinned = true
+
+[titles]
+en = "Duck"
+he = "ברווז"
+ru = "Утка"
+
+[[images]]
+id = "duck-img-1"
+path = "visual.jpg"
+
+[[images]]
+id = "duck-img-2"
+path = "visual-2.jpg"
+
+[[takes]]
+id = "duck-take-1"
+path = "take-1.wav"
+image_id = "duck-img-1"
+
+[[takes]]
+id = "duck-take-2"
+path = "take-2.wav"
+image_id = "duck-img-2"
+"#,
+        )
+        .unwrap();
+
+        let entry = SoundPackEntry::from_pack_dir(&pack_dir).unwrap();
+        assert_eq!(entry.title_for_lang("en"), "Duck");
+        assert_eq!(entry.title_for_lang("he"), "ברווז");
+        assert_eq!(entry.title_for_lang("ru"), "Утка");
+        assert_eq!(entry.subtitle_for_take(0, "en"), "");
+        assert_eq!(entry.images.len(), 2);
+        assert_eq!(entry.takes.len(), 2);
+
+        let cat = SoundsCatalog::empty();
+        cat.register_pack(entry.clone());
+        let p1 = cat
+            .play_pack_entry_with_options(1, entry, "he", "sounds", true)
+            .unwrap();
+        assert_eq!(p1.title, "ברווז");
+        assert_eq!(p1.subtitle, "", "must NEVER expose raw take_id as subtitle");
+        assert_eq!(p1.parent_surface, "sounds");
+        assert_eq!(p1.image_index, 0);
+
+        let (p2, needs_create) = cat.different_with_options(2, false, "he").unwrap();
+        assert!(!needs_create);
+        assert_eq!(p2.take_id, "duck-take-2");
+        assert_eq!(p2.image_index, 1);
+        assert_ne!(p2.visual_path, p1.visual_path);
+
+        let (was_playing, parent) = cat.close();
+        assert!(was_playing);
+        assert_eq!(parent, "sounds");
+        assert!(cat.active().is_none());
+        assert_eq!(cat.active_decoded_bytes(), 0);
+
+        // Missing media on disk MUST error under strict_disk (never fabricate phantom bytes!).
+        let missing = SoundPackEntry {
+            id: "ghost".into(),
+            subject: "ghost".into(),
+            title: "Ghost".into(),
+            titles: BTreeMap::new(),
+            qualifier: None,
+            generated: false,
+            pinned: false,
+            visual_path: dir.path().join("ghost/visual.jpg").display().to_string(),
+            images: vec![],
+            takes: vec![],
+        };
+        assert!(
+            cat.play_pack_entry_with_options(3, missing, "en", "clock", true)
+                .is_err()
+        );
     }
 }

@@ -29,12 +29,21 @@ use async_trait::async_trait;
 use base64::Engine;
 use serde_json::{Value, json};
 
-use crate::sounds_pipeline::{AudioAsset, AudioProvider, VisualAsset, VisualProvider};
+use crate::sounds_pipeline::{
+    AudioAsset, AudioProvider, VisualAsset, VisualProvider, encode_pcm16_wav, validate_audio_bytes,
+    validate_visual_bytes,
+};
 use crate::voice::ensure_rustls_crypto_provider;
 
 pub const DEFAULT_CLOUD_MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_VISUAL_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 pub const MAX_AUDIO_BODY_BYTES: usize = 6 * 1024 * 1024; // 6 MiB
+pub const DEFAULT_WIKIMEDIA_API_ENDPOINT: &str = "https://commons.wikimedia.org/w/api.php";
+pub const DEFAULT_INATURALIST_TAXA_ENDPOINT: &str = "https://api.inaturalist.org/v1/taxa";
+pub const DEFAULT_FREESOUND_SEARCH_ENDPOINT: &str = "https://freesound.org/apiv2/search/text/";
+pub const DEFAULT_ELEVENLABS_SFX_ENDPOINT: &str = "https://api.elevenlabs.io/v1/sound-generation";
+pub const DEFAULT_GEMINI_IMAGEN_MODEL: &str = "imagen-3.0-generate-002";
+const QUACK_MEDIA_USER_AGENT: &str = "ProjectQuack/1.0 (https://github.com/quack-ops/quack)";
 
 /// Visual backend configuration for `HttpVisualProvider`.
 #[derive(Clone)]
@@ -45,6 +54,10 @@ pub enum VisualBackend {
         api_key: Option<String>,
         generated: bool,
     },
+    /// Wikimedia Commons real licensed landscape photo search (`action=query&generator=search`).
+    WikimediaSearch { endpoint: String },
+    /// iNaturalist real wildlife/nature photo lookup (`/v1/taxa`).
+    INaturalistSearch { endpoint: String },
     /// POST Gemini Imagen `:predict` endpoint with `x-goog-api-key`.
     GeminiImagen {
         endpoint: String,
@@ -70,6 +83,14 @@ impl fmt::Debug for VisualBackend {
                 .debug_struct("DirectUrl")
                 .field("endpoint", endpoint)
                 .field("generated", generated)
+                .finish(),
+            Self::WikimediaSearch { endpoint } => f
+                .debug_struct("WikimediaSearch")
+                .field("endpoint", endpoint)
+                .finish(),
+            Self::INaturalistSearch { endpoint } => f
+                .debug_struct("INaturalistSearch")
+                .field("endpoint", endpoint)
                 .finish(),
             Self::GeminiImagen {
                 endpoint, model, ..
@@ -110,6 +131,7 @@ impl HttpVisualProvider {
         ensure_rustls_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(timeout.unwrap_or(DEFAULT_CLOUD_MEDIA_TIMEOUT))
+            .user_agent(QUACK_MEDIA_USER_AGENT)
             .build()
             .map_err(|e| format!("init HttpVisualProvider client: {e}"))?;
         Ok(Self {
@@ -128,6 +150,49 @@ impl HttpVisualProvider {
                 endpoint: endpoint.into(),
                 api_key: None,
                 generated: false,
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub fn wikimedia_default() -> Result<Self, String> {
+        Self::new(
+            VisualBackend::WikimediaSearch {
+                endpoint: DEFAULT_WIKIMEDIA_API_ENDPOINT.to_string(),
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub fn inaturalist_default() -> Result<Self, String> {
+        Self::new(
+            VisualBackend::INaturalistSearch {
+                endpoint: DEFAULT_INATURALIST_TAXA_ENDPOINT.to_string(),
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub fn gemini_imagen(api_key: impl Into<String>, model: Option<&str>) -> Result<Self, String> {
+        let m = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_GEMINI_IMAGEN_MODEL)
+            .to_string();
+        let endpoint = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{m}:predict"
+        );
+        Self::new(
+            VisualBackend::GeminiImagen {
+                endpoint,
+                api_key: api_key.into(),
+                model: m,
             },
             None,
             None,
@@ -209,6 +274,92 @@ impl VisualProvider for HttpVisualProvider {
                     bytes: body,
                     generated: *generated,
                     provenance: format!("http-direct:{endpoint}"),
+                })
+            }
+            VisualBackend::WikimediaSearch { endpoint } => {
+                let query = match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
+                    Some(q) => format!("{subject} {q} filetype:bitmap"),
+                    None => format!("{subject} filetype:bitmap"),
+                };
+                let resp = self
+                    .client
+                    .get(endpoint)
+                    .query(&[
+                        ("action", "query"),
+                        ("generator", "search"),
+                        ("gsrnamespace", "6"),
+                        ("gsrsearch", query.as_str()),
+                        ("gsrlimit", "8"),
+                        ("prop", "imageinfo"),
+                        ("iiprop", "url|size|mime"),
+                        ("format", "json"),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|e| format!("Wikimedia visual search HTTP error: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("Wikimedia visual search HTTP {}", resp.status()));
+                }
+                let body =
+                    read_bounded_body(resp, 2 * 1024 * 1024, self.cancel_flag.as_deref()).await?;
+                let v: Value = serde_json::from_slice(&body)
+                    .map_err(|e| format!("Wikimedia visual JSON decode: {e}"))?;
+                let url = pick_wikimedia_landscape_image_url(&v)
+                    .ok_or_else(|| format!("Wikimedia Commons found no >=1280x800 landscape photo for '{subject}'"))?;
+                let img_resp = self
+                    .client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Wikimedia image download error: {e}"))?;
+                if !img_resp.status().is_success() {
+                    return Err(format!("Wikimedia image download HTTP {}", img_resp.status()));
+                }
+                let bytes =
+                    read_bounded_body(img_resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
+                Ok(VisualAsset {
+                    extension: detect_image_extension(&bytes).to_string(),
+                    bytes,
+                    generated: false,
+                    provenance: format!("wikimedia-commons:{url}"),
+                })
+            }
+            VisualBackend::INaturalistSearch { endpoint } => {
+                if qualifier.map(str::trim).is_some_and(|q| !q.is_empty()) {
+                    return Err("iNaturalist lookup skipped for qualified scene".into());
+                }
+                let resp = self
+                    .client
+                    .get(endpoint)
+                    .query(&[("q", subject), ("per_page", "5"), ("is_active", "true")])
+                    .send()
+                    .await
+                    .map_err(|e| format!("iNaturalist HTTP error: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("iNaturalist HTTP {}", resp.status()));
+                }
+                let body =
+                    read_bounded_body(resp, 2 * 1024 * 1024, self.cancel_flag.as_deref()).await?;
+                let v: Value = serde_json::from_slice(&body)
+                    .map_err(|e| format!("iNaturalist JSON decode: {e}"))?;
+                let url = pick_inaturalist_photo_url(&v)
+                    .ok_or_else(|| format!("iNaturalist found no photo for '{subject}'"))?;
+                let img_resp = self
+                    .client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("iNaturalist image download error: {e}"))?;
+                if !img_resp.status().is_success() {
+                    return Err(format!("iNaturalist image download HTTP {}", img_resp.status()));
+                }
+                let bytes =
+                    read_bounded_body(img_resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
+                Ok(VisualAsset {
+                    extension: detect_image_extension(&bytes).to_string(),
+                    bytes,
+                    generated: false,
+                    provenance: format!("inaturalist:{url}"),
                 })
             }
             VisualBackend::GeminiImagen {
@@ -312,7 +463,12 @@ pub enum AudioBackend {
         api_key: Option<String>,
         generated: bool,
     },
+    /// Freesound.org API v2 real field-recording lookup (`Authorization: Token <api_key>`).
+    FreesoundSearch { endpoint: String, api_key: String },
+    /// Wikimedia Commons real Ogg/WAV field-recording search (`action=query&generator=search`).
+    WikimediaAudioSearch { endpoint: String },
     /// POST ElevenLabs Sound Effects `/v1/sound-generation` with `xi-api-key`.
+    /// Requests PCM16 (`output_format=pcm_24000`) and wraps raw PCM bytes in a RIFF/WAVE header.
     ElevenLabsSfx {
         endpoint: String,
         api_key: String,
@@ -337,6 +493,15 @@ impl fmt::Debug for AudioBackend {
                 .debug_struct("DirectUrl")
                 .field("endpoint", endpoint)
                 .field("generated", generated)
+                .finish(),
+            Self::FreesoundSearch { endpoint, .. } => f
+                .debug_struct("FreesoundSearch")
+                .field("endpoint", endpoint)
+                .field("api_key", &"<redacted>")
+                .finish(),
+            Self::WikimediaAudioSearch { endpoint } => f
+                .debug_struct("WikimediaAudioSearch")
+                .field("endpoint", endpoint)
                 .finish(),
             Self::ElevenLabsSfx {
                 endpoint,
@@ -381,6 +546,7 @@ impl HttpAudioProvider {
         ensure_rustls_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(timeout.unwrap_or(DEFAULT_CLOUD_MEDIA_TIMEOUT))
+            .user_agent(QUACK_MEDIA_USER_AGENT)
             .build()
             .map_err(|e| format!("init HttpAudioProvider client: {e}"))?;
         Ok(Self {
@@ -399,6 +565,42 @@ impl HttpAudioProvider {
                 endpoint: endpoint.into(),
                 api_key: None,
                 generated: false,
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub fn freesound(api_key: impl Into<String>) -> Result<Self, String> {
+        Self::new(
+            AudioBackend::FreesoundSearch {
+                endpoint: DEFAULT_FREESOUND_SEARCH_ENDPOINT.to_string(),
+                api_key: api_key.into(),
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub fn wikimedia_audio_default() -> Result<Self, String> {
+        Self::new(
+            AudioBackend::WikimediaAudioSearch {
+                endpoint: DEFAULT_WIKIMEDIA_API_ENDPOINT.to_string(),
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub fn elevenlabs_sfx(api_key: impl Into<String>, duration_seconds: f32) -> Result<Self, String> {
+        Self::new(
+            AudioBackend::ElevenLabsSfx {
+                endpoint: format!("{DEFAULT_ELEVENLABS_SFX_ENDPOINT}?output_format=pcm_24000"),
+                api_key: api_key.into(),
+                duration_seconds,
             },
             None,
             None,
@@ -480,6 +682,99 @@ impl AudioProvider for HttpAudioProvider {
                     provenance: format!("http-direct:{endpoint}"),
                 })
             }
+            AudioBackend::FreesoundSearch { endpoint, api_key } => {
+                let query = match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
+                    Some(q) => format!("{subject} {q}"),
+                    None => subject.to_string(),
+                };
+                let resp = self
+                    .client
+                    .get(endpoint)
+                    .header(reqwest::header::AUTHORIZATION, format!("Token {api_key}"))
+                    .query(&[
+                        ("query", query.as_str()),
+                        ("fields", "id,name,duration,previews"),
+                        ("filter", "duration:[0.4 TO 8.0]"),
+                        ("page_size", "5"),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|e| format!("Freesound HTTP error: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("Freesound HTTP status {}", resp.status()));
+                }
+                let body =
+                    read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await?;
+                let v: Value = serde_json::from_slice(&body)
+                    .map_err(|e| format!("Freesound JSON decode: {e}"))?;
+                let preview_url = pick_freesound_ogg_url(&v)
+                    .ok_or_else(|| format!("Freesound found no Ogg preview for '{subject}'"))?;
+                let audio_resp = self
+                    .client
+                    .get(&preview_url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Freesound preview download error: {e}"))?;
+                if !audio_resp.status().is_success() {
+                    return Err(format!("Freesound preview HTTP {}", audio_resp.status()));
+                }
+                let bytes =
+                    read_bounded_body(audio_resp, self.max_bytes, self.cancel_flag.as_deref())
+                        .await?;
+                Ok(AudioAsset {
+                    bytes,
+                    generated: false,
+                    provenance: format!("freesound:{preview_url}"),
+                })
+            }
+            AudioBackend::WikimediaAudioSearch { endpoint } => {
+                let query = match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
+                    Some(q) => format!("{subject} {q} filetype:audio"),
+                    None => format!("{subject} sound OR call filetype:audio"),
+                };
+                let resp = self
+                    .client
+                    .get(endpoint)
+                    .query(&[
+                        ("action", "query"),
+                        ("generator", "search"),
+                        ("gsrnamespace", "6"),
+                        ("gsrsearch", query.as_str()),
+                        ("gsrlimit", "8"),
+                        ("prop", "imageinfo"),
+                        ("iiprop", "url|mime|size"),
+                        ("format", "json"),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|e| format!("Wikimedia audio search HTTP error: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("Wikimedia audio search HTTP {}", resp.status()));
+                }
+                let body =
+                    read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await?;
+                let v: Value = serde_json::from_slice(&body)
+                    .map_err(|e| format!("Wikimedia audio JSON decode: {e}"))?;
+                let url = pick_wikimedia_audio_url(&v, self.max_bytes as u64)
+                    .ok_or_else(|| format!("Wikimedia Commons found no Ogg/WAV audio for '{subject}'"))?;
+                let audio_resp = self
+                    .client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Wikimedia audio download error: {e}"))?;
+                if !audio_resp.status().is_success() {
+                    return Err(format!("Wikimedia audio download HTTP {}", audio_resp.status()));
+                }
+                let bytes =
+                    read_bounded_body(audio_resp, self.max_bytes, self.cancel_flag.as_deref())
+                        .await?;
+                Ok(AudioAsset {
+                    bytes,
+                    generated: false,
+                    provenance: format!("wikimedia-commons-audio:{url}"),
+                })
+            }
             AudioBackend::ElevenLabsSfx {
                 endpoint,
                 api_key,
@@ -489,9 +784,17 @@ impl AudioProvider for HttpAudioProvider {
                     "text": prompt,
                     "duration_seconds": duration_seconds.clamp(0.5, 10.0)
                 });
+                let request_url = if endpoint.contains("output_format=") {
+                    endpoint.clone()
+                } else if endpoint.contains('?') {
+                    format!("{endpoint}&output_format=pcm_24000")
+                } else {
+                    format!("{endpoint}?output_format=pcm_24000")
+                };
+                let sample_rate = parse_elevenlabs_pcm_rate(&request_url).unwrap_or(24_000);
                 let resp = self
                     .client
-                    .post(endpoint)
+                    .post(&request_url)
                     .header("xi-api-key", api_key)
                     .json(&payload)
                     .send()
@@ -500,8 +803,9 @@ impl AudioProvider for HttpAudioProvider {
                 if !resp.status().is_success() {
                     return Err(format!("ElevenLabs SFX HTTP status {}", resp.status()));
                 }
-                let bytes =
+                let raw =
                     read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
+                let bytes = wrap_pcm16_as_wav_if_needed(raw, sample_rate)?;
                 Ok(AudioAsset {
                     bytes,
                     generated: true,
@@ -693,6 +997,344 @@ fn detect_image_extension(bytes: &[u8]) -> &'static str {
     }
 }
 
+fn parse_elevenlabs_pcm_rate(url: &str) -> Option<u32> {
+    if url.contains("pcm_16000") {
+        Some(16_000)
+    } else if url.contains("pcm_22050") {
+        Some(22_050)
+    } else if url.contains("pcm_24000") {
+        Some(24_000)
+    } else if url.contains("pcm_44100") {
+        Some(44_100)
+    } else {
+        None
+    }
+}
+
+/// If `raw` is already a valid RIFF/WAVE or OggS container, return it unchanged;
+/// otherwise wrap raw little-endian mono PCM16 bytes in a standard RIFF/WAVE header.
+pub fn wrap_pcm16_as_wav_if_needed(raw: Vec<u8>, sample_rate: u32) -> Result<Vec<u8>, String> {
+    if raw.len() >= 4 && (&raw[0..4] == b"RIFF" || &raw[0..4] == b"OggS") {
+        return Ok(raw);
+    }
+    if raw.len() < 4 {
+        return Err("raw PCM16 audio payload is empty".into());
+    }
+    // Reject MP3/ID3 headers instead of corrupting them as noise.
+    if raw.starts_with(b"ID3") || (raw[0] == 0xFF && (raw[1] & 0xE0) == 0xE0) {
+        return Err("received MP3 audio instead of PCM16/WAV/Ogg".into());
+    }
+    let sample_count = raw.len() / 2;
+    let mut samples = Vec::with_capacity(sample_count);
+    for chunk in raw.chunks_exact(2) {
+        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    Ok(encode_pcm16_wav(&samples, sample_rate.max(8_000), 1))
+}
+
+fn pick_wikimedia_landscape_image_url(v: &Value) -> Option<String> {
+    let pages = v.pointer("/query/pages")?.as_object()?;
+    for page in pages.values() {
+        let Some(info) = page
+            .get("imageinfo")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        else {
+            continue;
+        };
+        let mime = info
+            .get("mime")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
+            continue;
+        }
+        let w = info.get("width").and_then(Value::as_u64).unwrap_or(0);
+        let h = info.get("height").and_then(Value::as_u64).unwrap_or(0);
+        if w < 1280 || h < 800 {
+            continue;
+        }
+        let ratio = w as f64 / h as f64;
+        if !(1.45..=1.85).contains(&ratio) {
+            continue;
+        }
+        if let Some(url) = info.get("url").and_then(Value::as_str)
+            && !url.trim().is_empty()
+        {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+fn pick_inaturalist_photo_url(v: &Value) -> Option<String> {
+    let results = v.get("results")?.as_array()?;
+    for item in results {
+        let Some(photo) = item.get("default_photo") else {
+            continue;
+        };
+        if let Some(orig) = photo.get("original_url").and_then(Value::as_str)
+            && !orig.trim().is_empty()
+        {
+            return Some(orig.to_string());
+        }
+        if let Some(med) = photo.get("medium_url").and_then(Value::as_str)
+            && !med.trim().is_empty()
+        {
+            return Some(med.replace("/medium.", "/original."));
+        }
+    }
+    None
+}
+
+fn pick_freesound_ogg_url(v: &Value) -> Option<String> {
+    let results = v.get("results")?.as_array()?;
+    for item in results {
+        let Some(previews) = item.get("previews") else {
+            continue;
+        };
+        if let Some(url) = previews
+            .get("preview-hq-ogg")
+            .or_else(|| previews.get("preview-lq-ogg"))
+            .and_then(Value::as_str)
+            && !url.trim().is_empty()
+        {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64) -> Option<String> {
+    let pages = v.pointer("/query/pages")?.as_object()?;
+    for page in pages.values() {
+        let Some(info) = page
+            .get("imageinfo")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        else {
+            continue;
+        };
+        let mime = info
+            .get("mime")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ok_mime = mime.contains("ogg") || mime.contains("wav");
+        let size = info.get("size").and_then(Value::as_u64).unwrap_or(0);
+        if !ok_mime || size > max_bytes {
+            continue;
+        }
+        if let Some(url) = info.get("url").and_then(Value::as_str)
+            && !url.trim().is_empty()
+        {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+/// Ordered fallback chain of real `VisualProvider`s (e.g. Wikimedia Commons / iNaturalist
+/// real photo lookup -> Gemini Imagen fallback). Never silently emits a black JPEG fixture.
+pub struct ChainedVisualProvider {
+    providers: Vec<(String, Arc<dyn VisualProvider>)>,
+}
+
+impl ChainedVisualProvider {
+    pub fn new(providers: Vec<(String, Arc<dyn VisualProvider>)>) -> Self {
+        Self { providers }
+    }
+
+    /// Build the default production visual chain from environment credentials:
+    /// 1. Wikimedia Commons real landscape photo search
+    /// 2. iNaturalist wildlife/nature photo lookup
+    /// 3. Gemini Imagen fallback (when `GEMINI_API_KEY` or `QUACK_IMAGEN_API_KEY` is set)
+    /// 4. OpenAI Images fallback (when `OPENAI_API_KEY` is set)
+    /// 5. Optional direct endpoint (`QUACK_VISUAL_ENDPOINT`)
+    pub fn from_env() -> Result<Self, String> {
+        let mut chain: Vec<(String, Arc<dyn VisualProvider>)> = Vec::new();
+        chain.push((
+            "wikimedia".to_string(),
+            Arc::new(HttpVisualProvider::wikimedia_default()?),
+        ));
+        chain.push((
+            "inaturalist".to_string(),
+            Arc::new(HttpVisualProvider::inaturalist_default()?),
+        ));
+        if let Some(key) = env_non_empty("QUACK_IMAGEN_API_KEY").or_else(|| env_non_empty("GEMINI_API_KEY")) {
+            let model = env_non_empty("QUACK_IMAGEN_MODEL");
+            chain.push((
+                "gemini-imagen".to_string(),
+                Arc::new(HttpVisualProvider::gemini_imagen(key, model.as_deref())?),
+            ));
+        }
+        if let Some(key) = env_non_empty("OPENAI_API_KEY") {
+            let model = env_non_empty("QUACK_OPENAI_IMAGE_MODEL")
+                .unwrap_or_else(|| "gpt-image-1".to_string());
+            chain.push((
+                "openai-images".to_string(),
+                Arc::new(HttpVisualProvider::new(
+                    VisualBackend::OpenAiImages {
+                        endpoint: "https://api.openai.com/v1/images/generations".to_string(),
+                        api_key: key,
+                        model,
+                    },
+                    None,
+                    None,
+                    None,
+                )?),
+            ));
+        }
+        if let Some(url) = env_non_empty("QUACK_VISUAL_ENDPOINT") {
+            chain.push((
+                "direct-url".to_string(),
+                Arc::new(HttpVisualProvider::direct_url(url)?),
+            ));
+        }
+        Ok(Self { providers: chain })
+    }
+
+    pub fn provider_names(&self) -> Vec<&str> {
+        self.providers.iter().map(|(n, _)| n.as_str()).collect()
+    }
+}
+
+#[async_trait]
+impl VisualProvider for ChainedVisualProvider {
+    async fn fetch_visual(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<VisualAsset, String> {
+        let mut errors = Vec::new();
+        for (name, provider) in &self.providers {
+            match provider.fetch_visual(subject, qualifier).await {
+                Ok(asset) => match validate_visual_bytes(&asset.bytes) {
+                    Ok(_) => return Ok(asset),
+                    Err(v_err) => {
+                        tracing::debug!(provider = %name, subject, error = %v_err, "visual provider asset failed validation; trying next");
+                        errors.push(format!("{name}: {v_err}"));
+                    }
+                },
+                Err(err) if err == "cancelled" => return Err(err),
+                Err(err) => {
+                    tracing::debug!(provider = %name, subject, error = %err, "visual provider failed; trying next");
+                    errors.push(format!("{name}: {err}"));
+                }
+            }
+        }
+        Err(format!(
+            "all visual providers failed for '{subject}': {}",
+            errors.join("; ")
+        ))
+    }
+}
+
+/// Ordered fallback chain of real `AudioProvider`s (e.g. Freesound / Wikimedia Commons
+/// lookup -> ElevenLabs SFX PCM-wrapped-in-WAV fallback). Never emits a 440 Hz tone fixture.
+pub struct ChainedAudioProvider {
+    providers: Vec<(String, Arc<dyn AudioProvider>)>,
+}
+
+impl ChainedAudioProvider {
+    pub fn new(providers: Vec<(String, Arc<dyn AudioProvider>)>) -> Self {
+        Self { providers }
+    }
+
+    /// Build the default production audio chain from environment credentials:
+    /// 1. Freesound.org API v2 real recordings (when `FREESOUND_API_KEY` is set)
+    /// 2. Wikimedia Commons real Ogg/WAV field recordings
+    /// 3. ElevenLabs SFX PCM16-wrapped-in-WAV fallback (when `ELEVENLABS_API_KEY` is set)
+    /// 4. fal.ai SFX fallback (when `FAL_KEY` is set)
+    /// 5. Optional direct endpoint (`QUACK_AUDIO_ENDPOINT`)
+    pub fn from_env() -> Result<Self, String> {
+        let mut chain: Vec<(String, Arc<dyn AudioProvider>)> = Vec::new();
+        if let Some(key) = env_non_empty("FREESOUND_API_KEY") {
+            chain.push((
+                "freesound".to_string(),
+                Arc::new(HttpAudioProvider::freesound(key)?),
+            ));
+        }
+        chain.push((
+            "wikimedia-audio".to_string(),
+            Arc::new(HttpAudioProvider::wikimedia_audio_default()?),
+        ));
+        if let Some(key) = env_non_empty("ELEVENLABS_API_KEY") {
+            chain.push((
+                "elevenlabs-sfx".to_string(),
+                Arc::new(HttpAudioProvider::elevenlabs_sfx(key, 3.0)?),
+            ));
+        }
+        if let Some(key) = env_non_empty("FAL_KEY") {
+            let endpoint = env_non_empty("QUACK_FAL_SFX_ENDPOINT")
+                .unwrap_or_else(|| "https://fal.run/fal-ai/stable-audio".to_string());
+            chain.push((
+                "fal-ai-sfx".to_string(),
+                Arc::new(HttpAudioProvider::new(
+                    AudioBackend::FalAiSfx {
+                        endpoint,
+                        api_key: key,
+                        duration_seconds: 3.0,
+                    },
+                    None,
+                    None,
+                    None,
+                )?),
+            ));
+        }
+        if let Some(url) = env_non_empty("QUACK_AUDIO_ENDPOINT") {
+            chain.push((
+                "direct-url".to_string(),
+                Arc::new(HttpAudioProvider::direct_url(url)?),
+            ));
+        }
+        Ok(Self { providers: chain })
+    }
+
+    pub fn provider_names(&self) -> Vec<&str> {
+        self.providers.iter().map(|(n, _)| n.as_str()).collect()
+    }
+}
+
+#[async_trait]
+impl AudioProvider for ChainedAudioProvider {
+    async fn fetch_audio(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<AudioAsset, String> {
+        let mut errors = Vec::new();
+        for (name, provider) in &self.providers {
+            match provider.fetch_audio(subject, qualifier).await {
+                Ok(asset) => match validate_audio_bytes(&asset.bytes) {
+                    Ok(_) => return Ok(asset),
+                    Err(v_err) => {
+                        tracing::debug!(provider = %name, subject, error = %v_err, "audio provider asset failed validation; trying next");
+                        errors.push(format!("{name}: {v_err}"));
+                    }
+                },
+                Err(err) if err == "cancelled" => return Err(err),
+                Err(err) => {
+                    tracing::debug!(provider = %name, subject, error = %err, "audio provider failed; trying next");
+                    errors.push(format!("{name}: {err}"));
+                }
+            }
+        }
+        Err(format!(
+            "all audio providers failed for '{subject}': {}",
+            errors.join("; ")
+        ))
+    }
+}
+
+fn env_non_empty(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,5 +1371,84 @@ mod tests {
         let dbg_a = format!("{ap:?}");
         assert!(!dbg_a.contains("secret-audio-key"));
         assert_eq!(ap.fetch_audio("duck", None).await.unwrap_err(), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn chained_providers_fall_back_and_wrap_elevenlabs_pcm_as_wav() {
+        use crate::sounds_pipeline::{encode_solid_jpeg, validate_wav_bytes};
+
+        // 1. Raw PCM16 bytes from ElevenLabs SFX wrap cleanly into a valid RIFF/WAVE header.
+        let raw_pcm: Vec<u8> = (0..4800i16)
+            .flat_map(|i| ((i % 64) * 120).to_le_bytes())
+            .collect();
+        let wrapped = wrap_pcm16_as_wav_if_needed(raw_pcm, 24_000).unwrap();
+        let info = validate_wav_bytes(&wrapped).unwrap();
+        assert_eq!(info.sample_rate, 24_000);
+        assert_eq!(info.channels, 1);
+        assert_eq!(info.duration_ms, 200);
+
+        // MP3 bytes are rejected instead of mis-wrapped as PCM.
+        assert!(wrap_pcm16_as_wav_if_needed(b"ID3\x03\x00\x00\x00\x00".to_vec(), 24_000).is_err());
+
+        // 2. ChainedVisualProvider skips invalid/failing primary and succeeds on fallback.
+        struct BadVisual;
+        #[async_trait]
+        impl VisualProvider for BadVisual {
+            async fn fetch_visual(&self, _: &str, _: Option<&str>) -> Result<VisualAsset, String> {
+                // Portrait image fails validation -> chain falls back!
+                Ok(VisualAsset {
+                    bytes: encode_solid_jpeg(400, 800, [10, 10, 10], 80)?,
+                    extension: "jpg".into(),
+                    generated: false,
+                    provenance: "bad".into(),
+                })
+            }
+        }
+        struct GoodVisual;
+        #[async_trait]
+        impl VisualProvider for GoodVisual {
+            async fn fetch_visual(&self, _: &str, _: Option<&str>) -> Result<VisualAsset, String> {
+                Ok(VisualAsset {
+                    bytes: encode_solid_jpeg(1280, 800, [40, 120, 80], 82)?,
+                    extension: "jpg".into(),
+                    generated: true,
+                    provenance: "fallback-imagen".into(),
+                })
+            }
+        }
+
+        let vchain = ChainedVisualProvider::new(vec![
+            ("wikimedia".into(), Arc::new(BadVisual)),
+            ("gemini-imagen".into(), Arc::new(GoodVisual)),
+        ]);
+        let v_asset = vchain.fetch_visual("cat", None).await.unwrap();
+        assert_eq!(v_asset.provenance, "fallback-imagen");
+
+        // 3. ChainedAudioProvider skips failing primary and succeeds on fallback.
+        struct FailAudio;
+        #[async_trait]
+        impl AudioProvider for FailAudio {
+            async fn fetch_audio(&self, _: &str, _: Option<&str>) -> Result<AudioAsset, String> {
+                Err("404 not found".into())
+            }
+        }
+        struct GoodAudio(Vec<u8>);
+        #[async_trait]
+        impl AudioProvider for GoodAudio {
+            async fn fetch_audio(&self, _: &str, _: Option<&str>) -> Result<AudioAsset, String> {
+                Ok(AudioAsset {
+                    bytes: self.0.clone(),
+                    generated: true,
+                    provenance: "elevenlabs-sfx".into(),
+                })
+            }
+        }
+
+        let achain = ChainedAudioProvider::new(vec![
+            ("freesound".into(), Arc::new(FailAudio)),
+            ("elevenlabs-sfx".into(), Arc::new(GoodAudio(wrapped))),
+        ]);
+        let a_asset = achain.fetch_audio("cat", None).await.unwrap();
+        assert_eq!(a_asset.provenance, "elevenlabs-sfx");
     }
 }

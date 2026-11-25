@@ -9,8 +9,8 @@
 //! Design guarantees:
 //! - **Zero Wyoming / Zero Vosk Reflex dependency:** Direct voice turns stream PCM16 / prompts
 //!   straight to `VoiceSession` and execute tool calls against `QuackRuntime` (`FamilyVoice`).
-//! - **Clean No-HA Boot:** `HttpHomeAssistantAdapter` is attached ONLY when `home_assistant.url`
-//!   is configured; otherwise `home.*` tools and Home UI tiles stay hidden cleanly.
+//! - **Optional Home Assistant:** Home tools appear when a REST adapter is attached through
+//!   a configured URL/token or QR OAuth.
 //! - **Single Source of Truth:** Voice, Slint touchscreen callbacks (`TouchUi`), `quackctl`, and
 //!   inbound MCP (`ExternalMcp`) all route through the exact same `QuackRuntime` Tool Registry.
 //! - **100% Silent in Tests:** `run_direct_voice_turn` never opens ALSA/speakers; audio deltas
@@ -19,33 +19,40 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audio::{Clip, Player, SourceId, Stream, StreamFormat};
 use quack_agent::calendar_ical::CalendarService;
+use quack_agent::cloud_media::{ChainedAudioProvider, ChainedVisualProvider};
 use quack_agent::home_ha::HttpHomeAssistantAdapter;
 use quack_agent::jobs::JobStatus;
 use quack_agent::lyrics::{SyncedLyrics, active_lyric_window};
 use quack_agent::mcp_server;
 use quack_agent::policy::CallerPrincipal;
-use quack_agent::state::{ClockFace, LauncherMode, SoundPackEntry};
+use quack_agent::state::{ClockFace, HomeAdapter, LauncherMode, SoundPackEntry};
 use quack_agent::tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
 use quack_agent::trace::{ActiveTurnTimer, ToolTraceEntry};
 use quack_agent::voice::{
-    AdkRealtimeVoiceSession, TungsteniteGeminiLiveSession, VoiceEvent, VoiceSession,
-    VoiceSessionConfig, voice_tool_definitions,
+    VoiceConnectOptions, VoiceEvent, VoiceSession, VoiceSessionConfig, connect_voice_session,
+    voice_tool_definitions,
 };
 use quack_agent::youtube::{
-    FixtureYouTubeProvider, YouTubeLinkState, YouTubeService, YouTubeStatus, YouTubeViewerBackend,
+    FixtureYouTubeProvider, YouTubeDeviceFlowConfig, YouTubeLinkState, YouTubeService,
+    YouTubeStatus, YouTubeViewerBackend,
 };
 use serde_json::{Value, json};
-use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
+use slint::{Color, Image};
 
+use crate::camera_ui::CameraPrivacyMonitor;
 use crate::config::Config;
 use crate::core::{CoreEvent, UiCommand, UiEvent};
-use crate::ui::character_switch::{CharacterSwitcher, load_portrait_thumbnail};
+use crate::presence::{self, GatheringSpriteLoader, PresenceConfig, PresenceRoster, StageMode};
+use crate::ui::character_switch::{
+    CharacterSwitcher, decode_portrait_thumbnail, discover_character_packs,
+};
+use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{
     CardView, CharacterTileView, HomeSceneView, HomeTileView, JobCardView, QuackSettingsView,
     Screen, SoundPackTileView, TimerLineView,
@@ -57,6 +64,9 @@ const VOICE_PCM16_CHUNK_BYTES: usize = 640;
 
 /// Default timeout while awaiting the next `VoiceEvent` during a direct voice turn.
 const DIRECT_VOICE_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Keep the default Home grid to two 16-device pages. Room and activity filters see all devices.
+const HOME_FAVORITES_LIMIT: usize = 32;
 
 /// Structured outcome of one direct voice turn (bypassing Wyoming and Vosk reflexes).
 #[derive(Debug, Clone)]
@@ -92,6 +102,35 @@ pub struct QuackApplianceController {
     ui_dirty: Arc<AtomicBool>,
     mcp_server: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
     active_lyrics: Mutex<Option<ActiveLyricsState>>,
+    voice_speaking: Arc<AtomicBool>,
+    live_turns: Arc<Mutex<usize>>,
+    camera: Option<CameraPrivacyMonitor>,
+    voice_sound_boundary: Arc<AtomicU64>,
+    dial: Arc<Mutex<Option<crate::dial::DialServer>>>,
+    camera_touch: Mutex<HashMap<String, bool>>,
+    roster: Arc<Mutex<Option<PresenceRoster>>>,
+    presence_config: PresenceConfig,
+    youtube_pairing: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(feature = "qa")]
+    qa_tx: tokio::sync::mpsc::Sender<crate::quack_qa::Request>,
+    #[cfg(feature = "qa")]
+    qa_rx: Mutex<tokio::sync::mpsc::Receiver<crate::quack_qa::Request>>,
+    #[cfg(feature = "qa")]
+    qa_next_voice: Mutex<Option<Arc<dyn VoiceSession>>>,
+    touch_tx: tokio::sync::mpsc::UnboundedSender<(&'static str, Value)>,
+}
+
+struct VoiceActivity {
+    speaking: Arc<AtomicBool>,
+    turns: Arc<Mutex<usize>>,
+}
+
+impl Drop for VoiceActivity {
+    fn drop(&mut self) {
+        let mut turns = self.turns.lock().unwrap();
+        *turns -= 1;
+        self.speaking.store(*turns > 0, Ordering::Release);
+    }
 }
 
 /// Active live direct-voice turn handle held by `Core` for streaming 16 kHz mic PCM16
@@ -99,6 +138,7 @@ pub struct QuackApplianceController {
 pub struct LiveVoiceTurnHandle {
     pcm_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     cancel: Arc<AtomicBool>,
+    cancel_wake: Arc<tokio::sync::Notify>,
     voice_stream: Arc<Mutex<Option<Stream>>>,
     turn_id: u64,
 }
@@ -119,7 +159,10 @@ impl LiveVoiceTurnHandle {
     /// Immediately cancels the turn, bumps `turn_id` fencing, and flushes/aborts speaker audio.
     pub fn cancel(&self, controller: &QuackApplianceController) {
         self.cancel.store(true, Ordering::Release);
+        self.cancel_wake.notify_one();
+        controller.voice_sound_boundary.store(0, Ordering::Release);
         controller.runtime().ctx.sessions.barge_in();
+        controller.runtime().ctx.clear_resume_token();
         if let Some(stream) = self.voice_stream.lock().unwrap().take() {
             let _ = stream.flush();
             stream.abort();
@@ -155,12 +198,15 @@ impl QuackApplianceController {
 
         let characters_dir = resolve_characters_dir(cfg);
         let packs_dir = resolve_packs_dir(cfg);
+        let production = override_rt_cfg.is_none();
         let rt_cfg = match override_rt_cfg {
             Some(c) => c,
             None => build_runtime_config(cfg, &characters_dir)?,
         };
         let runtime = QuackRuntime::new(rt_cfg)?;
-        discover_local_sound_packs(&packs_dir, &runtime);
+        if !production {
+            discover_local_sound_packs(&packs_dir, &runtime);
+        }
 
         let language = if cfg.character.language.trim().is_empty() {
             "en".to_string()
@@ -168,7 +214,31 @@ impl QuackApplianceController {
             cfg.character.language.clone()
         };
 
-        Ok(Arc::new(Self {
+        let (touch_tx, mut touch_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(&'static str, Value)>();
+        let touch_runtime = Arc::clone(&runtime);
+        let ui_dirty = Arc::new(AtomicBool::new(true));
+        let touch_dirty = Arc::clone(&ui_dirty);
+        tokio_rt.spawn(async move {
+            while let Some((tool, args)) = touch_rx.recv().await {
+                let result = touch_runtime
+                    .invoke(CallerPrincipal::TouchUi, tool, args)
+                    .await;
+                if !result.ok {
+                    eprintln!("quack: {tool}: {}", result.output);
+                }
+                touch_dirty.store(true, Ordering::Release);
+            }
+        });
+        #[cfg(feature = "qa")]
+        let (qa_tx, qa_rx) = tokio::sync::mpsc::channel(4);
+        let controller = Arc::new(Self {
+            #[cfg(feature = "qa")]
+            qa_tx,
+            #[cfg(feature = "qa")]
+            qa_rx: Mutex::new(qa_rx),
+            #[cfg(feature = "qa")]
+            qa_next_voice: Mutex::new(None),
             tokio_rt,
             runtime,
             model: cfg.quack.model.clone(),
@@ -177,11 +247,167 @@ impl QuackApplianceController {
             characters_dir,
             packs_dir,
             airplay_device_name: cfg.satellite.name.clone(),
-            airplay_hls_enabled: cfg.airplay.enabled,
-            ui_dirty: Arc::new(AtomicBool::new(true)),
+            airplay_hls_enabled: cfg.airplay.enabled
+                && cfg.airplay.hls != crate::airplay::HlsMode::Off,
+            ui_dirty,
+            touch_tx,
+            youtube_pairing: Mutex::new(None),
             mcp_server: Mutex::new(None),
             active_lyrics: Mutex::new(None),
-        }))
+            roster: Arc::new(Mutex::new(None)),
+            presence_config: cfg.quack.presence.clone(),
+            voice_speaking: Arc::new(AtomicBool::new(false)),
+            live_turns: Arc::new(Mutex::new(0)),
+            voice_sound_boundary: Arc::new(AtomicU64::new(0)),
+            dial: Arc::new(Mutex::new(None)),
+            camera_touch: Mutex::new(HashMap::new()),
+            camera: if production && cfg.quack.enabled {
+                CameraPrivacyMonitor::start()
+                    .map_err(|err| log::warn!("camera monitor: {err}"))
+                    .ok()
+            } else {
+                None
+            },
+        });
+        controller.start_home_refresh(production.then(|| cfg.clone()));
+        if let Some(config) = cfg.quack.go2rtc.clone() {
+            use quack_agent::cameras::{CameraSourceAdapter, Go2RtcAdapter};
+            let ctx = Arc::clone(&controller.runtime.ctx);
+            let dirty = Arc::clone(&controller.ui_dirty);
+            controller.tokio_rt.spawn(async move {
+                let discovery = Go2RtcAdapter::from_config(config);
+                match discovery.discover().await {
+                    Ok(cameras) => {
+                        ctx.cameras.lock().unwrap().replace_discovered(cameras);
+                        dirty.store(true, Ordering::Release);
+                    }
+                    Err(e) => log::warn!("camera discovery: {e}"),
+                }
+            });
+        }
+        Ok(controller)
+    }
+
+    pub fn start_dial(&self, cfg: &Config) {
+        let port = cfg.quack.dial_port;
+        if port == 0 || !cfg.web.enabled || self.runtime.ctx.youtube.viewer_backend() != YouTubeViewerBackend::WpeTv {
+            return;
+        }
+        let name = self.airplay_device_name.clone();
+        let state_dir = cfg.state_dir();
+        let ctx = Arc::clone(&self.runtime.ctx);
+        let dirty = Arc::clone(&self.ui_dirty);
+        let dial = Arc::downgrade(&self.dial);
+        self.tokio_rt.spawn(async move {
+            let config = match tokio::task::spawn_blocking(move || crate::dial::device_config(name, port, &state_dir)).await {
+                Ok(Ok(config)) => config,
+                Ok(Err(err)) => {
+                    log::warn!("DIAL unavailable: {err}");
+                    return;
+                }
+                Err(err) => {
+                    log::warn!("DIAL startup worker: {err}");
+                    return;
+                }
+            };
+            let (server, mut events) = match crate::dial::DialServer::start(config).await {
+                Ok(started) => started,
+                Err(err) => {
+                    log::warn!("DIAL unavailable: {err}");
+                    return;
+                }
+            };
+            if let Some(owner) = dial.upgrade() {
+                *owner.lock().unwrap() = Some(server);
+            } else {
+                return;
+            }
+            while let Some(event) = events.recv().await {
+                match event {
+                    crate::dial::DialEvent::LaunchYouTube { url } => {
+                        if let Err(err) = ctx.settings.set_active_app("youtube") {
+                            log::warn!("DIAL could not open YouTube: {err}");
+                            if let Some(owner) = dial.upgrade() && let Some(server) = owner.lock().unwrap().as_ref() {
+                                server.mark_youtube_stopped();
+                            }
+                            continue;
+                        }
+                        ctx.youtube.open_dial(url);
+                    }
+                    crate::dial::DialEvent::StopYouTube => {
+                        ctx.youtube.stop();
+                        crate::ui::webview::request_close_youtube();
+                    }
+                }
+                dirty.store(true, Ordering::Release);
+            }
+        });
+    }
+
+    fn start_home_refresh(&self, config: Option<Config>) {
+        let ctx = Arc::clone(&self.runtime.ctx);
+        let dirty = Arc::clone(&self.ui_dirty);
+        let roster = Arc::clone(&self.roster);
+        let presence_config = Arc::new(self.presence_config.clone());
+        let characters_dir = self.characters_dir.clone();
+        self.tokio_rt.spawn(async move {
+            loop {
+                let worker_ctx = Arc::clone(&ctx);
+                let config = config.clone();
+                let roster = Arc::clone(&roster);
+                let presence_config = Arc::clone(&presence_config);
+                let characters_dir = characters_dir.clone();
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    if !worker_ctx.home_configured()
+                        && let Some(config) = config
+                    {
+                        match discover_home_adapter(&config) {
+                            Ok(Some(home)) => worker_ctx.attach_home(home),
+                            Ok(None) => {}
+                            Err(err) => log::warn!("quack: Home Assistant setup: {err}"),
+                        }
+                    }
+                    let entities = if worker_ctx.home_configured() {
+                        worker_ctx.home_entities_cached(Duration::ZERO)
+                    } else {
+                        Vec::new()
+                    };
+                    let auto_sync = worker_ctx.settings.get().presence_auto_sync;
+                    let kits = discover_character_packs(&characters_dir);
+                    let roster_next = PresenceRoster::from_entities(
+                        entities
+                            .iter()
+                            .filter(|entity| {
+                                auto_sync
+                                    || presence_config.guest_entity.as_deref()
+                                        == Some(entity.entity_id.as_str())
+                            })
+                            .map(|entity| presence::HaEntity {
+                                entity_id: &entity.entity_id,
+                                state: &entity.state,
+                                friendly_name: Some(&entity.friendly_name),
+                            }),
+                        &kits,
+                        &presence_config,
+                    );
+                    *roster.lock().unwrap() = Some(roster_next);
+                })
+                .await
+                {
+                    log::warn!("quack: Home Assistant refresh worker: {err}");
+                }
+                dirty.store(true, Ordering::Release);
+                let interval = if ctx.home_configured() { 30 } else { 2 };
+                tokio::select! {
+                    _ = ctx.home_refresh.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
+                }
+            }
+        });
+    }
+
+    pub fn is_voice_speaking(&self) -> bool {
+        self.voice_speaking.load(Ordering::Acquire)
     }
 
     pub fn runtime(&self) -> &Arc<QuackRuntime> {
@@ -208,6 +434,12 @@ impl QuackApplianceController {
         self.ui_dirty.swap(false, Ordering::AcqRel)
     }
 
+    /// Substitutes the transport for the next real Core-triggered voice turn.
+    #[cfg(feature = "qa")]
+    pub fn inject_qa_voice(&self, session: Arc<dyn VoiceSession>) {
+        *self.qa_next_voice.lock().unwrap() = Some(session);
+    }
+
     /// Starts a live direct-voice turn on the shared Tokio runtime, streaming 16 kHz mic PCM16
     /// straight into `adk-realtime` (`GeminiRealtimeModel` -> `TungsteniteGeminiLiveSession`
     /// fallback) and playing returned 24 kHz audio through `audio::Player::open_voice_stream`.
@@ -217,14 +449,24 @@ impl QuackApplianceController {
         core_tx: std::sync::mpsc::Sender<CoreEvent>,
         ui_tx: std::sync::mpsc::Sender<UiCommand>,
     ) -> Result<LiveVoiceTurnHandle, String> {
-        let api_key = std::env::var(&self.api_key_env)
+        #[cfg(feature = "qa")]
+        let injected = self.qa_next_voice.lock().unwrap().take();
+        #[cfg(not(feature = "qa"))]
+        let injected: Option<Arc<dyn VoiceSession>> = None;
+        let api_key = if injected.is_some() {
+            String::new()
+        } else {
+            std::env::var(&self.api_key_env)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("missing voice API key in env {}", self.api_key_env))?;
+            .ok_or_else(|| format!("missing voice API key in env {}", self.api_key_env))?
+        };
 
         let (pcm_tx, mut pcm_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_wake = Arc::new(tokio::sync::Notify::new());
+        let wake_bg = Arc::clone(&cancel_wake);
         let voice_stream: Arc<Mutex<Option<Stream>>> = Arc::new(Mutex::new(None));
 
         let runtime = Arc::clone(&self.runtime);
@@ -232,9 +474,19 @@ impl QuackApplianceController {
         let presentation_id = runtime.ctx.sessions.current_presentation_id();
         let model = self.model.clone();
         let ui_dirty = Arc::clone(&self.ui_dirty);
+        let sound_boundary = Arc::clone(&self.voice_sound_boundary);
         let cancel_bg = Arc::clone(&cancel);
         let stream_bg = Arc::clone(&voice_stream);
 
+        let activity = VoiceActivity {
+            speaking: Arc::clone(&self.voice_speaking),
+            turns: Arc::clone(&self.live_turns),
+        };
+        {
+            let mut turns = activity.turns.lock().unwrap();
+            *turns += 1;
+            activity.speaking.store(true, Ordering::Release);
+        }
         self.tokio_rt.spawn(async move {
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
             let system_instruction = runtime.prompt_preview(None);
@@ -247,28 +499,30 @@ impl QuackApplianceController {
                 manual_vad: false,
             };
 
-            let session: Arc<dyn VoiceSession> =
-                match AdkRealtimeVoiceSession::connect(&api_key, cfg.clone()).await {
-                    Ok(s) => Arc::new(s),
-                    Err(adk_err) => {
-                        log::warn!(
-                            "adk-realtime connect failed ({adk_err}); falling back to direct Gemini Live WebSocket"
-                        );
-                        match TungsteniteGeminiLiveSession::connect(&api_key, cfg).await {
-                            Ok(s) => Arc::new(s),
-                            Err(ws_err) => {
-                                let err = format!("voice connect failed: {adk_err} / {ws_err}");
-                                timer.trace.reply_summary = Some(err.clone());
-                                runtime.ctx.traces.push(timer.finish("error"));
-                                let _ = core_tx.send(CoreEvent::QuackVoiceDone {
-                                    ok: false,
-                                    error: Some(err),
-                                });
-                                return;
-                            }
-                        }
+            let opts = VoiceConnectOptions::default();
+            let connection = if let Some(session) = injected {
+                Ok(session)
+            } else {
+                tokio::select! {
+                    result = connect_voice_session(&api_key, cfg, opts) => result.map(|c| c.session),
+                    _ = wake_bg.notified() => return,
+                }
+            };
+            let session = match connection {
+                Ok(session) => session,
+                Err(err) => {
+                    timer.trace.reply_summary = Some(err.clone());
+                    runtime.ctx.traces.push(timer.finish("error"));
+                    drop(activity);
+                    if runtime.ctx.sessions.is_turn_current(turn_id) {
+                        let _ = core_tx.send(CoreEvent::QuackVoiceDone {
+                            ok: false,
+                            error: Some(err),
+                        });
                     }
-                };
+                    return;
+                }
+            };
             timer.mark_ws_ready();
 
             let uplink_session = Arc::clone(&session);
@@ -287,14 +541,25 @@ impl QuackApplianceController {
             let mut heard = String::new();
             let mut answer = String::new();
             let mut speaking_notified = false;
+            let mut thinking_notified = false;
+            let mut pending_sound = None;
             let mut outcome_ok = true;
             let mut outcome_err: Option<String> = None;
 
             loop {
+                if cancel_bg.load(Ordering::Acquire)
+                    || !runtime.ctx.sessions.is_turn_current(turn_id)
+                {
+                    break;
+                }
+                let event = tokio::select! {
+                    event = session.next_event(Duration::from_secs(25)) => event,
+                    _ = wake_bg.notified() => break,
+                };
                 if cancel_bg.load(Ordering::Acquire) || !runtime.ctx.sessions.is_turn_current(turn_id) {
                     break;
                 }
-                match session.next_event(Duration::from_secs(25)).await {
+                match event {
                     Ok(Some(VoiceEvent::SessionReady)) => {
                         timer.mark_ws_ready();
                     }
@@ -306,12 +571,28 @@ impl QuackApplianceController {
                         timer.trace.utterance_summary = Some(heard.clone());
                         let _ = ui_tx.send(UiCommand::Heard(heard.clone()));
                     }
-                    Ok(Some(VoiceEvent::OutputTranscript(delta)))
-                    | Ok(Some(VoiceEvent::TextDelta(delta))) => {
+                    Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
+                        if let Some(transcript) = transcript {
+                            heard = transcript;
+                            timer.trace.utterance_summary = Some(heard.clone());
+                            let _ = ui_tx.send(UiCommand::Heard(heard.clone()));
+                        }
+                        if !thinking_notified && !speaking_notified {
+                            thinking_notified = true;
+                            timer.mark_end_of_speech();
+                            let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                        }
+                    }
+                    Ok(Some(event)) if event.spoken_caption_delta().is_some() => {
                         if !runtime.ctx.sessions.is_turn_current(turn_id) {
                             continue;
                         }
-                        answer.push_str(&delta);
+                        if !thinking_notified && !speaking_notified {
+                            thinking_notified = true;
+                            timer.mark_end_of_speech();
+                            let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                        }
+                        answer.push_str(event.spoken_caption_delta().unwrap());
                         let _ = ui_tx.send(UiCommand::Answer(answer.clone()));
                     }
                     Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
@@ -341,21 +622,34 @@ impl QuackApplianceController {
                     Ok(Some(VoiceEvent::ToolCall {
                         call_id,
                         name,
-                        arguments,
+                        mut arguments,
                     })) => {
                         if cancel_bg.load(Ordering::Acquire)
                             || !runtime.ctx.sessions.is_turn_current(turn_id)
                         {
                             continue;
                         }
+                        if !thinking_notified && !speaking_notified {
+                            thinking_notified = true;
+                            timer.mark_end_of_speech();
+                            let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                        }
                         timer.mark_tool_call();
                         let started_ms = timer.elapsed_ms();
+                        if matches!(name.as_str(), "sounds_play" | "sounds.play" | "sounds_create"
+                            | "sounds.create" | "sounds_different" | "sounds.different")
+                            && let Some(args) = arguments.as_object_mut()
+                        {
+                            args.entry("lang").or_insert_with(|| json!(runtime.ctx.language_for_transcript(&heard)));
+                        }
                         let res = runtime
                             .invoke(CallerPrincipal::FamilyVoice, &name, arguments.clone())
                             .await;
                         timer.mark_tool_done();
                         ui_dirty.store(true, Ordering::Release);
-                        if res.tool == "sounds.play" && res.ok {
+                        if res.ok && matches!(res.tool.as_str(), "sounds.play" | "sounds.replay" | "sounds.different") {
+                            pending_sound = runtime.ctx.sounds.active().filter(|s| s.playing)
+                                .map(|s| s.presentation_id);
                             timer.mark_first_frame();
                         }
                         timer.trace.tools.push(ToolTraceEntry {
@@ -374,9 +668,11 @@ impl QuackApplianceController {
                                 .send_tool_response(&call_id, &name, res.output)
                                 .await;
                         }
+                        if runtime.ctx.is_conversation_ended(turn_id) {
+                            break;
+                        }
                     }
                     Ok(Some(VoiceEvent::Interrupted)) => {
-                        runtime.ctx.sessions.barge_in();
                         timer.mark_barge_in();
                         if let Some(st) = stream_bg.lock().unwrap().take() {
                             let _ = st.flush();
@@ -384,14 +680,35 @@ impl QuackApplianceController {
                         }
                         break;
                     }
-                    Ok(Some(VoiceEvent::TurnComplete)) | Ok(None) => {
-                        break;
+                    Ok(Some(VoiceEvent::TurnComplete)) => {
+                        drain_voice_audio(&stream_bg, &player, &cancel_bg).await;
+                        if cancel_bg.load(Ordering::Acquire) || !runtime.ctx.sessions.is_turn_current(turn_id) {
+                            break;
+                        }
+                        timer.trace.reply_summary = (!answer.is_empty()).then(|| answer.clone());
+                        runtime.ctx.traces.push(timer.finish("ok"));
+                        timer = ActiveTurnTimer::start(turn_id, runtime.ctx.sessions.current_presentation_id());
+                        timer.mark_ws_ready();
+                        heard.clear();
+                        answer.clear();
+                        thinking_notified = false;
+                        speaking_notified = false;
+                        if let Some(id) = pending_sound.take().filter(|id| {
+                            runtime.ctx.sounds.active().is_some_and(|sound| sound.playing && sound.presentation_id == *id)
+                        }) {
+                            let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                            sound_boundary.store(id, Ordering::Release);
+                        } else {
+                            let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                        }
                     }
+                    Ok(None) => break,
                     Ok(Some(VoiceEvent::Error(e))) => {
                         outcome_ok = false;
                         outcome_err = Some(e);
                         break;
                     }
+                    Ok(Some(_)) => {}
                     Err(e) => {
                         if !cancel_bg.load(Ordering::Acquire) {
                             outcome_ok = false;
@@ -403,26 +720,13 @@ impl QuackApplianceController {
             }
 
             uplink_task.abort();
+            if runtime.ctx.sessions.is_turn_current(turn_id) {
+                runtime.ctx.clear_resume_token();
+                sound_boundary.store(0, Ordering::Release);
+            }
             let _ = session.close().await;
 
-            // Finish voice stream and let remaining queued audio drain cleanly unless cancelled.
-            let taken_stream = stream_bg.lock().unwrap().take();
-            if let Some(st) = taken_stream {
-                if cancel_bg.load(Ordering::Acquire) {
-                    let _ = st.flush();
-                    st.abort();
-                } else {
-                    st.finish();
-                    let drain = st.queued().min(Duration::from_secs(12));
-                    let start = Instant::now();
-                    while start.elapsed() < drain && !cancel_bg.load(Ordering::Acquire) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    if cancel_bg.load(Ordering::Acquire) {
-                        st.abort();
-                    }
-                }
-            }
+            drain_voice_audio(&stream_bg, &player, &cancel_bg).await;
 
             timer.trace.reply_summary = outcome_err
                 .clone()
@@ -436,15 +740,19 @@ impl QuackApplianceController {
             };
             runtime.ctx.traces.push(timer.finish(status));
             ui_dirty.store(true, Ordering::Release);
-            let _ = core_tx.send(CoreEvent::QuackVoiceDone {
-                ok: outcome_ok,
-                error: outcome_err,
-            });
+            drop(activity);
+            if !cancel_bg.load(Ordering::Acquire) && runtime.ctx.sessions.is_turn_current(turn_id) {
+                let _ = core_tx.send(CoreEvent::QuackVoiceDone {
+                    ok: outcome_ok,
+                    error: outcome_err,
+                });
+            }
         });
 
         Ok(LiveVoiceTurnHandle {
             pcm_tx,
             cancel,
+            cancel_wake,
             voice_stream,
             turn_id,
         })
@@ -472,6 +780,20 @@ impl QuackApplianceController {
         res
     }
 
+    fn invoke_touch(&self, tool: &'static str, args: Value) {
+        if let Err(err) = self.touch_tx.send((tool, args)) {
+            eprintln!("quack: queue {tool}: {err}");
+        }
+    }
+
+    fn cancel_youtube_pairing(&self) {
+        if let Some(task) = self.youtube_pairing.lock().unwrap().take() {
+            task.abort();
+        }
+        self.runtime.ctx.youtube.cancel_pairing();
+        self.mark_ui_dirty();
+    }
+
     /// Update the active synced lyrics state projected onto the Music Lyrics 4-line window.
     pub fn set_active_lyrics(&self, lyrics: Option<SyncedLyrics>, position_ms: u64) {
         let mut guard = self.active_lyrics.lock().unwrap();
@@ -490,10 +812,27 @@ impl QuackApplianceController {
             .map_err(|e| format!("bind quack MCP HTTP on {bind_addr}: {e}"))?;
 
         let runtime = Arc::clone(&self.runtime);
+        #[cfg(feature = "qa")]
+        let tool: Option<mcp_server::LoopbackTool> = {
+            let tx = self.qa_tx.clone();
+            Some(Arc::new(move |name, args| {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    let (reply, answer) = tokio::sync::oneshot::channel();
+                    tx.try_send(crate::quack_qa::Request { name, args, reply })
+                        .map_err(|err| format!("queue QA request: {err}"))?;
+                    tokio::time::timeout(Duration::from_secs(2), answer).await
+                        .map_err(|_| "UI did not answer QA request".to_string())?
+                        .map_err(|_| "UI dropped QA request".to_string())?
+                })
+            }))
+        };
+        #[cfg(not(feature = "qa"))]
+        let tool = None;
         let handle = self.tokio_rt.spawn(async move {
-            if let Err(e) =
-                mcp_server::serve_http(runtime, CallerPrincipal::ExternalMcp, listener, Vec::new())
-                    .await
+            if let Err(e) = mcp_server::serve_http_with_loopback_tool(
+                runtime, CallerPrincipal::ExternalMcp, listener, Vec::new(), tool
+            ).await
             {
                 log::warn!(event = "quack_mcp_stopped", error = e.to_string().as_str(); "quack MCP HTTP stopped: {e}");
             }
@@ -576,6 +915,12 @@ impl QuackApplianceController {
                     VoiceEvent::InputTranscript(s) => {
                         input_transcript.push_str(&s);
                         if timer.trace.utterance_summary.is_none() && !input_transcript.is_empty() {
+                            timer.trace.utterance_summary = Some(input_transcript.clone());
+                        }
+                    }
+                    VoiceEvent::InputTranscriptComplete(transcript) => {
+                        if let Some(transcript) = transcript {
+                            input_transcript = transcript;
                             timer.trace.utterance_summary = Some(input_transcript.clone());
                         }
                     }
@@ -690,17 +1035,18 @@ impl QuackApplianceController {
         char_switcher: Option<&mut CharacterSwitcher>,
     ) {
         let empty = HashMap::new();
-        self.sync_runtime_to_screen_with_thumbs(screen, char_switcher, &empty, &empty, false);
+        self.sync_runtime_to_screen_with_thumbs(screen, char_switcher, &empty, &empty, None, false);
     }
 
     /// Project the current `QuackRuntime` state onto `screen` using cached portrait and pack
     /// thumbnails (and non-blocking `CharacterSwitcher` switches when `async_switch` is true).
-    pub fn sync_runtime_to_screen_with_thumbs(
+    fn sync_runtime_to_screen_with_thumbs(
         &self,
         screen: &impl Screen,
         char_switcher: Option<&mut CharacterSwitcher>,
         char_thumbs: &HashMap<String, Image>,
         sound_thumbs: &HashMap<String, Image>,
+        sound_image: Option<(&str, &Image)>,
         async_switch: bool,
     ) {
         let ctx = &self.runtime.ctx;
@@ -716,8 +1062,10 @@ impl QuackApplianceController {
         screen.set_ha_configured(ha_configured);
         screen.set_clock_face(ui_clock_face);
         screen.set_apps_layout(ui_launcher);
-        screen.set_night(is_night, "", false);
-        screen.set_volume(settings.volume, false);
+        if !async_switch {
+            screen.set_night(is_night, "", false);
+        }
+        screen.set_volume_level(settings.volume);
 
         let yt_link_state = ctx.youtube.link_state();
         let yt_status = match &yt_link_state {
@@ -730,10 +1078,14 @@ impl QuackApplianceController {
         } else {
             "Not linked"
         };
-        let ha_status = if ha_configured {
+        let ha_status = if !ha_configured {
+            "Not configured"
+        } else if ctx.home_refresh_failed() {
+            "Offline"
+        } else if ctx.has_home_snapshot() {
             "Connected"
         } else {
-            "Not configured"
+            "Connecting"
         };
         let airplay_status = if self.airplay_hls_enabled {
             "HLS ready"
@@ -749,44 +1101,53 @@ impl QuackApplianceController {
             brightness: settings.brightness as i32,
             night_schedule: "23:00 – 07:00".to_string(),
             ha_status: ha_status.to_string(),
-            youtube_status: yt_status,
+            youtube_status: yt_status.clone(),
             calendar_status: cal_status.to_string(),
             airplay_status: airplay_status.to_string(),
             revision: settings.revision as i32,
             can_undo: undo_depth > 0,
+            presence_auto_sync: settings.presence_auto_sync,
         });
         screen.set_airplay_meta(&self.airplay_device_name, self.airplay_hls_enabled);
+        screen.set_dial_name(&self.airplay_device_name);
 
         // 2. Active Character & Character Library (off-by-default on pure #000000).
-        ctx.characters.refresh();
-        screen.set_character_id(&settings.active_character_id);
+        let single_member = self.roster.lock().unwrap().as_ref().and_then(|roster|
+            roster.single_member_with_selection(
+                settings.presence_auto_sync,
+                &settings.custom_family_group,
+                &settings.disabled_characters,
+            )
+        );
+        let character_id = single_member.as_ref().map_or(settings.active_character_id.as_str(), |member| member.slug.as_str());
+        screen.set_character_id(character_id);
         if settings.character_visible {
             if let Some(switcher) = char_switcher {
-                if switcher.active_id() != Some(settings.active_character_id.as_str()) {
-                    if switcher
-                        .request_switch(screen, &settings.active_character_id, &self.language)
-                        .is_ok()
-                        && !async_switch
-                    {
-                        let _ = switcher.wait_and_apply(
-                            screen,
-                            character::State::Idle,
-                            Duration::from_secs(3),
-                        );
-                        switcher.finish_transition(screen);
-                    }
+                if let Err(err) =
+                    switcher.request_switch(screen, character_id, &self.language)
+                {
+                    log::debug!("character switch: {err}");
+                } else if !async_switch && !switcher.is_ready_for(character_id) {
+                    let _ = switcher.wait_and_apply(
+                        screen,
+                        character::State::Idle,
+                        Duration::from_secs(3),
+                    );
+                    switcher.finish_transition(screen);
                 }
-            } else if let Some(pack) = ctx.characters.get(&settings.active_character_id) {
+                screen.set_character_visible(switcher.is_ready());
+            } else if let Some(pack) = ctx.characters.get(character_id) {
                 screen.set_character_name(&pack.name);
                 if let Some((r, g, b)) = parse_hex_rgb(&pack.background) {
                     screen.set_character_background(Color::from_rgb_u8(r, g, b));
                 }
+                screen.set_character_visible(!async_switch);
             }
-            screen.set_character_visible(true);
         } else {
+            let was_visible = screen.get_character_visible();
             screen.set_character_visible(false);
             if let Some(switcher) = char_switcher
-                && switcher.active_id().is_some()
+                && (was_visible || switcher.has_stage())
             {
                 switcher.evict_active(screen);
             }
@@ -804,6 +1165,7 @@ impl QuackApplianceController {
                 let (r, g, b) = parse_hex_rgb(&c.background).unwrap_or((0x03, 0x05, 0x0d));
                 let thumb = char_thumbs.get(&c.id).cloned().unwrap_or_default();
                 CharacterTileView {
+                    family_group_included: settings.custom_family_group.contains(&c.id),
                     id: c.id,
                     name: c.name,
                     bg: Color::from_rgb_u8(r, g, b),
@@ -889,47 +1251,9 @@ impl QuackApplianceController {
             screen.set_calendar_glance(false, "", "");
         }
 
-        // 6. Optional HomeAdapter -> Home App tiles & scenes (empty/hidden when HA unconfigured).
-        if let Some(home) = &ctx.home {
-            let allow = ctx.safety.lock().unwrap().allowed_ha_entities.clone();
-            let entities = home.list_entities();
-            let mut tiles = Vec::new();
-            let mut scenes = Vec::new();
-            for ent in entities {
-                if !allow.is_empty() && !allow.contains(&ent.entity_id) {
-                    continue;
-                }
-                if ent.domain == "scene" {
-                    scenes.push(HomeSceneView {
-                        id: ent.entity_id,
-                        name: ent.friendly_name,
-                    });
-                } else {
-                    let is_on = matches!(
-                        ent.state.to_ascii_lowercase().as_str(),
-                        "on" | "open" | "playing" | "heat" | "cool"
-                    );
-                    let detail = ent
-                        .attributes
-                        .get("brightness_pct")
-                        .and_then(Value::as_u64)
-                        .map(|pct| format!("{pct}%"))
-                        .unwrap_or_else(|| ent.state.clone());
-                    tiles.push(HomeTileView {
-                        id: ent.entity_id,
-                        name: ent.friendly_name,
-                        room: ent.device_class,
-                        kind: ent.domain,
-                        on: is_on,
-                        detail,
-                    });
-                }
-            }
-            screen.set_home_tiles(&tiles);
-            screen.set_home_scenes(&scenes);
-        } else {
-            screen.set_home_tiles(&[]);
-            screen.set_home_scenes(&[]);
+        // Home models are only needed while the app is open.
+        if !async_switch {
+            self.project_home(screen);
         }
 
         // 7. YouTubeService playback state.
@@ -941,6 +1265,8 @@ impl QuackApplianceController {
         } else {
             0.0
         };
+        let linked = matches!(yt_link_state, YouTubeLinkState::Linked { .. });
+        screen.set_youtube_link_status(&yt_status, linked);
         screen.set_youtube_playback(
             yt_playing,
             Image::default(),
@@ -953,16 +1279,18 @@ impl QuackApplianceController {
         );
 
         // 8. Sounds active stage + Grid Library metadata.
+        let lang = ctx.locale().ui_language;
         let sound_tiles: Vec<SoundPackTileView> = ctx
             .sounds
             .list_packs()
             .into_iter()
             .map(|p| {
                 let thumb = sound_thumbs.get(&p.id).cloned().unwrap_or_default();
+                let title = p.title_for_lang(&lang);
                 SoundPackTileView {
                     id: p.id,
-                    title: p.title,
-                    subtitle: p.subject,
+                    title,
+                    subtitle: p.qualifier.unwrap_or_default(),
                     thumb,
                     pinned: p.pinned,
                     generated: p.generated,
@@ -977,14 +1305,29 @@ impl QuackApplianceController {
 
         if let Some(active_sound) = ctx.sounds.active() {
             if active_sound.playing {
-                let img = load_image_if_exists(Path::new(&active_sound.visual_path));
-                screen.set_sounds_fullbleed(
-                    &active_sound.title,
-                    &active_sound.take_id,
-                    img,
-                    active_sound.generated,
-                    "",
-                );
+                let image = if async_switch {
+                    sound_image
+                        .filter(|(path, _)| *path == active_sound.visual_path)
+                        .map(|(_, image)| image.clone())
+                } else {
+                    Some(
+                        decode_pack_image(Path::new(&active_sound.visual_path), None)
+                            .map(DecodedRgba::into_image)
+                            .unwrap_or_default(),
+                    )
+                };
+                if let Some(image) = image {
+                    screen.set_sounds_pinned(ctx.sounds.get_pack(&active_sound.pack_id).is_some_and(|p| p.pinned));
+                    screen.set_sounds_fullbleed(
+                        &active_sound.title,
+                        &active_sound.subtitle,
+                        image,
+                        active_sound.generated,
+                        "",
+                    );
+                } else {
+                    screen.clear_sounds_fullbleed();
+                }
             } else {
                 screen.clear_sounds_fullbleed();
             }
@@ -1006,34 +1349,146 @@ impl QuackApplianceController {
         }
     }
 
+    fn project_home(&self, screen: &impl Screen) {
+        let ctx = &self.runtime.ctx;
+        let ha_configured = self.runtime.home_configured();
+        if ha_configured {
+            let allow = ctx.safety.lock().unwrap().allowed_ha_entities.clone();
+            let entities = ctx.cached_home_entities();
+            let mut tiles = Vec::new();
+            let mut scenes = Vec::new();
+            let mut rooms = std::collections::BTreeSet::new();
+            let selected_room = screen.home_room();
+            let recent = (selected_room == "__recent__").then(|| ctx.recently_controlled_home_entities());
+            let guest_available = self.presence_config.guest_entity.as_ref().is_some_and(|guest| {
+                (allow.is_empty() || allow.contains(guest))
+                    && entities.iter().any(|entity| entity.entity_id == *guest)
+            });
+            screen.set_home_guest_available(guest_available);
+            for ent in entities {
+                if !allow.is_empty() && !allow.contains(&ent.entity_id) {
+                    continue;
+                }
+                if ent.domain == "scene" {
+                    scenes.push(HomeSceneView {
+                        id: ent.entity_id,
+                        name: ent.friendly_name,
+                    });
+                } else if matches!(
+                    ent.domain.as_str(),
+                    "light" | "switch" | "climate" | "cover" | "lock" | "fan" | "media_player"
+                ) {
+                    let room = ent
+                        .attributes
+                        .get("area_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| ent.attributes.get("room").and_then(Value::as_str))
+                        .unwrap_or("")
+                        .to_owned();
+                    if !room.is_empty() {
+                        rooms.insert(room.clone());
+                    }
+                    let is_on = matches!(
+                        ent.state.to_ascii_lowercase().as_str(),
+                        "on" | "open" | "playing" | "heat" | "cool" | "locked"
+                    );
+                    let show = match selected_room.as_str() {
+                        "" => true,
+                        "__active__" => is_on,
+                        "__recent__" => recent.as_ref().is_some_and(|ids| ids.contains(&ent.entity_id)),
+                        room_filter => room_filter == room,
+                    };
+                    if !show {
+                        continue;
+                    }
+                    let level = ent
+                        .attributes
+                        .get("brightness_pct")
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            ent.attributes
+                                .get("brightness")
+                                .and_then(Value::as_u64)
+                                .map(|brightness| (brightness.min(255) * 100 + 127) / 255)
+                        });
+                    let detail = level
+                        .map(|pct| format!("{pct}%"))
+                        .unwrap_or_else(|| ent.state.clone());
+                    tiles.push(HomeTileView {
+                        id: ent.entity_id,
+                        name: ent.friendly_name,
+                        room,
+                        available: !matches!(ent.state.as_str(), "unavailable" | "unknown"),
+                        level: level.map(|level| level.min(100) as i32).unwrap_or(-1),
+                        kind: ent.domain,
+                        on: is_on,
+                        detail,
+                    });
+                }
+            }
+            if let Some(ids) = recent {
+                tiles.sort_by_key(|tile| ids.iter().position(|id| id == &tile.id));
+            } else if selected_room.is_empty() {
+                tiles.sort_by(|a, b| {
+                    (!a.available, &a.name, &a.id).cmp(&(!b.available, &b.name, &b.id))
+                });
+                tiles.truncate(HOME_FAVORITES_LIMIT);
+            }
+            screen.set_home_rooms(&rooms.into_iter().collect::<Vec<_>>());
+            screen.set_home_tiles(&tiles);
+            screen.set_home_scenes(&scenes);
+        } else {
+            screen.set_home_tiles(&[]);
+            screen.set_home_scenes(&[]);
+        }
+
+        let roster = self.roster.lock().unwrap().clone();
+        let connection = if !ha_configured {
+            "reauth"
+        } else if ctx.home_refresh_failed() {
+            "offline"
+        } else if ctx.has_home_snapshot() {
+            "ready"
+        } else {
+            "connecting"
+        };
+        screen.set_home_presence(roster.as_ref(), connection);
+    }
+
     /// Bind Slint touchscreen callbacks straight into `QuackRuntime` (`CallerPrincipal::TouchUi`)
     /// so touch, voice, `quackctl`, and MCP share ONE single governed Rust Tool Registry.
     pub fn wire_screen_callbacks(screen: &impl Screen, controller: Arc<QuackApplianceController>) {
         {
             let c = Arc::clone(&controller);
             screen.on_character_visible_changed(move |visible| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
+                c.invoke_touch("settings.patch", json!({ "character_visible": visible }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_presence_auto_sync_changed(move |enabled| {
+                c.invoke_touch("settings.patch", json!({ "presence_auto_sync": enabled }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_family_group_toggled(move |id, included| {
+                c.invoke_touch(
                     "settings.patch",
-                    json!({ "character_visible": visible }),
+                    json!({ "family_group_member": { "id": id, "included": included } }),
                 );
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_character_switch_requested(move |id| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "character.set",
-                    json!({ "id": id }),
-                );
+                c.invoke_touch("character.set", json!({ "id": id }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_character_enabled_toggled(move |id, enabled| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
+                c.invoke_touch(
                     "character.set_enabled",
                     json!({ "id": id, "enabled": enabled }),
                 );
@@ -1042,21 +1497,13 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_apps_layout_changed(move |layout| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "settings.patch",
-                    json!({ "launcher": layout }),
-                );
+                c.invoke_touch("settings.patch", json!({ "launcher": layout }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_app_opened(move |app| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "app.open",
-                    json!({ "app": app }),
-                );
+                c.invoke_touch("app.open", json!({ "app": app }));
             });
         }
         {
@@ -1068,8 +1515,7 @@ impl QuackApplianceController {
                     .sounds
                     .get_pack(&pack_id)
                     .is_some_and(|p| p.pinned);
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
+                c.invoke_touch(
                     "sounds.pin",
                     json!({ "canonical_id": pack_id, "pinned": !currently_pinned }),
                 );
@@ -1077,79 +1523,76 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
+            screen.on_sounds_active_pin_toggled(move || {
+                if let Some(sound) = c.runtime.ctx.sounds.active()
+                    && let Some(pack) = c.runtime.ctx.sounds.get_pack(&sound.pack_id)
+                {
+                    c.invoke_touch("sounds.pin", json!({
+                        "canonical_id": pack.id, "pinned": !pack.pinned
+                    }));
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_night_toggled(move |on| c.invoke_touch("settings.patch", json!({"night_mode": on})));
+        }
+        {
+            let c = Arc::clone(&controller);
             screen.on_sounds_again(move || {
-                let _ = c.invoke_sync(CallerPrincipal::TouchUi, "sounds.replay", json!({}));
+                c.invoke_touch("sounds.replay", json!({}));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_sounds_different(move || {
-                let _ = c.invoke_sync(CallerPrincipal::TouchUi, "sounds.different", json!({}));
+                c.invoke_touch("sounds.different", json!({}));
             });
         }
         {
             let c = Arc::clone(&controller);
-            screen.on_sounds_stop(move || {
-                let _ = c.invoke_sync(CallerPrincipal::TouchUi, "media.stop", json!({}));
-            });
+            screen.on_sounds_stop(move || c.invoke_touch("sounds.close", json!({"return_to_library": true})));
         }
         {
             let c = Arc::clone(&controller);
             screen.on_job_cancel_clicked(move |job_id| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "jobs.cancel",
-                    json!({ "job_id": job_id }),
-                );
+                c.invoke_touch("jobs.cancel", json!({ "job_id": job_id }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_quack_settings_undo(move || {
-                let _ = c.invoke_sync(CallerPrincipal::TouchUi, "settings.undo", json!({}));
+                c.invoke_touch("settings.undo", json!({}));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_voice_tool_undo(move || {
-                let _ = c.invoke_sync(CallerPrincipal::TouchUi, "settings.undo", json!({}));
+                c.invoke_touch("settings.undo", json!({}));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_quack_clock_face_changed(move |face| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "settings.patch",
-                    json!({ "clock_face": face }),
-                );
+                c.invoke_touch("settings.patch", json!({ "clock_face": face }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_quack_volume_changed(move |vol| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "settings.patch",
-                    json!({ "volume": vol.clamp(0, 100) }),
-                );
+                c.invoke_touch("settings.patch", json!({ "volume": vol.clamp(0, 100) }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_quack_brightness_changed(move |b| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "settings.patch",
-                    json!({ "brightness": b.clamp(0, 100) }),
-                );
+                c.invoke_touch("settings.patch", json!({ "brightness": b.clamp(0, 100) }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_home_tile_toggled(move |entity_id| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
+                c.invoke_touch(
                     "home.set",
                     json!({ "entity_id": entity_id, "action": "toggle" }),
                 );
@@ -1158,78 +1601,175 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_home_scene_clicked(move |scene_id| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "home.scene",
-                    json!({ "scene_id": scene_id }),
-                );
+                c.invoke_touch("home.scene", json!({ "scene_id": scene_id }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_youtube_stop(move || {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "youtube.control",
-                    json!({ "action": "stop" }),
-                );
+                c.invoke_touch("youtube.control", json!({ "action": "stop" }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_sounds_pack_opened(move |pack_id| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "sounds.play",
-                    json!({ "query": pack_id }),
-                );
+                c.invoke_touch("sounds.play", json!({ "subject": pack_id }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_sounds_clicked(move || {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "app.open",
-                    json!({ "app": "sounds" }),
-                );
+                c.invoke_touch("app.open", json!({ "app": "sounds" }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_sounds_back(move || {
-                let _ = c.invoke_sync(CallerPrincipal::TouchUi, "media.stop", json!({}));
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "app.open",
-                    json!({ "app": "clock" }),
-                );
+                c.invoke_touch("sounds.close", json!({"return_to_library": true}));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_youtube_video_clicked(move |video_id| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "youtube.play",
-                    json!({ "video_id": video_id }),
-                );
+                c.invoke_touch("youtube.play", json!({ "video_id": video_id }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_job_dismiss_clicked(move |job_id| {
-                let _ = c.invoke_sync(
-                    CallerPrincipal::TouchUi,
-                    "jobs.cancel",
-                    json!({ "job_id": job_id }),
-                );
+                c.invoke_touch("jobs.cancel", json!({ "job_id": job_id }));
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_stop_clicked(move || {
-                let _ = c.invoke_sync(CallerPrincipal::TouchUi, "media.stop", json!({}));
+                c.invoke_touch("media.stop", json!({}));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_home_room_selected(move || c.mark_ui_dirty());
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_home_retry(move || c.runtime.ctx.home_refresh.notify_one());
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_home_level_changed(move |entity_id, level| {
+                if entity_id.starts_with("light.") {
+                    c.invoke_touch(
+                        "home.set",
+                        json!({
+                            "entity_id": entity_id, "action": "on",
+                            "brightness_pct": level.clamp(0, 100)
+                        }),
+                    );
+                }
+            });
+        }
+        if let Some(entity_id) = controller.presence_config.guest_entity.clone() {
+            let c = Arc::clone(&controller);
+            screen.on_home_guest_changed(move |guest| {
+                c.invoke_touch("home.set", json!({
+                    "entity_id": entity_id, "action": if guest { "on" } else { "off" }
+                }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_camera_allow_changed(move |allow| {
+                if let Some(camera) = &c.camera
+                    && !camera.set_allow_camera(allow)
+                {
+                    eprintln!("quack: camera privacy worker stopped");
+                }
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_link_clicked(move || {
+                c.cancel_youtube_pairing();
+                let yt = Arc::clone(&c.runtime.ctx.youtube);
+                let dirty = Arc::clone(&c.ui_dirty);
+                let task = c.tokio_rt.spawn(async move {
+                    let mut state = yt.start_pairing().await;
+                    loop {
+                        dirty.store(true, Ordering::Release);
+                        match state {
+                            Ok(YouTubeLinkState::PendingCode { .. }) => {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                if !matches!(yt.link_state(), YouTubeLinkState::PendingCode { .. })
+                                {
+                                    break;
+                                }
+                                state = yt.poll_device_link().await;
+                            }
+                            Ok(_) => break,
+                            Err(err) => {
+                                eprintln!("quack: YouTube pairing: {err}");
+                                break;
+                            }
+                        }
+                    }
+                });
+                *c.youtube_pairing.lock().unwrap() = Some(task);
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_viewer_clicked(move || {
+                c.cancel_youtube_pairing();
+                if c.runtime.ctx.youtube.viewer_backend() == YouTubeViewerBackend::WpeTv {
+                    crate::ui::webview::request_youtube(
+                        quack_agent::youtube::YOUTUBE_TV_URL.into(),
+                    );
+                }
+                c.invoke_touch("youtube.open", json!({}));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_link_cancelled(move || {
+                c.cancel_youtube_pairing();
+                c.mark_ui_dirty();
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_back(move || {
+                c.cancel_youtube_pairing();
+                c.invoke_touch("youtube.control", json!({ "action": "stop" }));
+                c.invoke_touch("app.open", json!({ "app": "clock" }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_toggle_play(move || {
+                let action = match c.runtime.ctx.youtube.playback_state().status {
+                    YouTubeStatus::Paused => "resume",
+                    _ => "pause",
+                };
+                c.invoke_touch("youtube.control", json!({ "action": action }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_seek(move |delta| {
+                let pos = c.runtime.ctx.youtube.playback_state().position_secs as i64;
+                c.invoke_touch(
+                    "youtube.control",
+                    json!({
+                        "action": "seek", "position_secs": (pos + i64::from(delta)).max(0)
+                    }),
+                );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_category_changed(move |category| {
+                let query = if category == "All" { "" } else { &category };
+                c.invoke_touch("youtube.open", json!({ "query": query }));
             });
         }
     }
@@ -1250,11 +1790,35 @@ pub struct QuackUiDriver {
     sound_thumbs: HashMap<String, Image>,
     last_sync: Instant,
     last_sound_presentation_id: Option<u64>,
+    sound_image: Option<(String, Image)>,
+    sound_image_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
+    sound_clip_rx: Option<tokio::sync::oneshot::Receiver<Option<Arc<Clip>>>>,
+    pending_sound: Option<Arc<Clip>>,
+    sound_quiet_at: Option<Instant>,
+    asset_rx: Option<tokio::sync::oneshot::Receiver<LibraryAssets>>,
+    last_library_page: String,
+    home_projection: Option<HomeProjection>,
+    camera_wall_open: bool,
+    #[cfg(target_os = "linux")]
+    camera_wall: Option<crate::cameras::CameraWallFeed>,
+    youtube_qr: Option<(String, Image)>,
+    last_youtube_viewer_url: Option<String>,
+    gathering_loader: Option<GatheringSpriteLoader>,
+    family_sprites: Vec<crate::ui::FamilySpriteView>,
+    gathering_exit: Option<Instant>,
     active_sound_source: Option<SourceId>,
+    active_sound_in_voice: bool,
+    ready_events: tokio::sync::broadcast::Receiver<quack_agent::sounds_pipeline::PackReadyEvent>,
+    pack_ready_pending: bool,
+    projected_night: Option<bool>,
     last_volume: Option<u8>,
+    last_brightness: Option<u8>,
+    last_night: bool,
     last_active_app: String,
     last_state: character::State,
     initialized: bool,
+    #[cfg(feature = "qa")]
+    qa_voice: Option<Arc<crate::quack_qa::ScriptedVoice>>,
 }
 
 impl QuackUiDriver {
@@ -1267,6 +1831,7 @@ impl QuackUiDriver {
             .map_err(|e| log::warn!("CharacterSwitcher init failed: {e}"))
             .ok();
         let initial_app = controller.runtime().ctx.settings.get().active_app;
+        let ready_events = controller.runtime.ctx.sounds_pipeline.subscribe_ready();
         Self {
             controller,
             switcher,
@@ -1276,94 +1841,331 @@ impl QuackUiDriver {
             sound_thumbs: HashMap::new(),
             last_sync: Instant::now() - Duration::from_secs(10),
             last_sound_presentation_id: None,
+            sound_image: None,
+            sound_image_rx: None,
+            sound_clip_rx: None,
+            pending_sound: None,
+            sound_quiet_at: None,
+            asset_rx: None,
+            last_library_page: String::new(),
+            home_projection: None,
+            camera_wall_open: false,
+            #[cfg(target_os = "linux")]
+            camera_wall: None,
+            youtube_qr: None,
+            last_youtube_viewer_url: None,
+            gathering_loader: GatheringSpriteLoader::new(presence::SPRITE_CACHE_BUDGET_BYTES)
+                .map_err(|err| log::warn!("gathering sprites: {err}"))
+                .ok(),
+            family_sprites: Vec::new(),
+            gathering_exit: None,
             active_sound_source: None,
+            active_sound_in_voice: false,
+            ready_events,
+            pack_ready_pending: true,
+            projected_night: None,
             last_volume: None,
+            last_brightness: None,
+            last_night: false,
             last_active_app: initial_app,
             last_state: character::State::Idle,
             initialized: false,
+            #[cfg(feature = "qa")]
+            qa_voice: None,
         }
     }
 
     /// Binds all Project Quack Slint callbacks AFTER `Ui::new` (`ui.wire`), chaining
     /// `on_stop_clicked` so tapping Stop halts both active direct voice and active Sounds audio.
     pub fn wire_callbacks(&self, screen: &impl Screen) {
+        screen.set_quack_character_managed(true);
         QuackApplianceController::wire_screen_callbacks(screen, Arc::clone(&self.controller));
+        let c = Arc::clone(&self.controller);
+        screen.on_camera_action(move |action, slot, name| {
+            use quack_agent::cameras::{CameraAudioMode, CameraError, CameraLayout};
+            let mut state = c.runtime.ctx.cameras.lock().unwrap();
+            let id = state.active_slots().nth(slot.max(0) as usize).map(|cam| cam.id.clone());
+            let result = match action.as_str() {
+                "back" => { state.back(); Ok(()) }
+                "layout" => CameraLayout::try_from(slot as u8).and_then(|layout| state.set_layout(layout)),
+                "select" => state.select_slot(slot as usize, &name),
+                "focus" => id.ok_or(CameraError::NotVisible).and_then(|id| state.show(&id, None)),
+                "solo" => id.ok_or(CameraError::NotVisible).and_then(|id| {
+                    let mode = if state.is_unmuted(&id) { CameraAudioMode::Mute } else { CameraAudioMode::Solo };
+                    state.set_audio(Some(&id), mode)
+                }),
+                "mix" => id.ok_or(CameraError::NotVisible).and_then(|id| state.toggle_mix(&id)),
+                "retry" | "touch" => {
+                    if let Some(id) = id {
+                        c.camera_touch.lock().unwrap().insert(id, action == "retry");
+                    }
+                    Ok(())
+                }
+                "monitor" => { state.set_constant_monitor(slot != 0); Ok(()) }
+                _ => return,
+            };
+            if let Err(err) = result {
+                log::debug!("camera wall action: {err}");
+            }
+        });
         let c = Arc::clone(&self.controller);
         let tx = self.core_tx.clone();
         screen.on_stop_clicked(move || {
             let _ = tx.send(CoreEvent::Ui(UiEvent::Stop));
-            let _ = c.invoke_sync(CallerPrincipal::TouchUi, "media.stop", json!({}));
+            c.invoke_touch("media.stop", json!({}));
         });
     }
 
-    /// Immediate initial projection (loads compact thumbnails once and syncs state).
+    /// Apply manual brightness to the backlight in the same callback as the drag.
+    pub fn wire_brightness<S: Screen + 'static>(&self, ui: &std::rc::Rc<crate::ui::screen::Ui<S>>) {
+        let weak = std::rc::Rc::downgrade(ui);
+        let controller = Arc::clone(&self.controller);
+        ui.screen.on_quack_brightness_changed(move |percent| {
+            let percent = percent.clamp(5, 100) as u8;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_brightness_immediate(percent);
+            }
+            controller.invoke_touch("settings.patch", json!({"brightness": percent}));
+        });
+    }
+
+    /// Paint the initial state while image and audio workers load assets.
     pub fn sync_now(&mut self, screen: &impl Screen) {
-        self.refresh_thumbnails();
-        self.project(screen, false);
+        self.project(screen);
         self.initialized = true;
         self.last_sync = Instant::now();
     }
 
     /// Called every 20 ms from `renderer::run`'s Slint drain timer.
     pub fn poll(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
-        let state = phase_to_character_state(phase);
+        let settings = self.controller.runtime.ctx.settings.get();
+        let night = settings.night_mode || settings.clock_face == ClockFace::Night;
+        let state = if night && !phase.in_conversation() {
+            character::State::Sleeping
+        } else {
+            phase_to_character_state(phase)
+        };
+        let mut ready = false;
         if let Some(ref mut switcher) = self.switcher {
-            let _ = switcher.poll(screen, state);
-            if state != self.last_state && switcher.active_id().is_some() {
-                switcher.set_active_state_pose(screen, state);
+            ready = switcher.poll(screen, state).is_some();
+            if (state != self.last_state || ready) && switcher.active_id().is_some() {
+                if night != self.last_night && matches!(state, character::State::Idle | character::State::Sleeping) {
+                    switcher.set_sleeping(screen, night);
+                } else {
+                    switcher.set_active_state_pose(screen, state);
+                }
             }
         }
+        self.last_night = night;
         self.last_state = state;
+        self.project_cameras(screen, phase);
+        let page = screen.get_page();
+        if page != self.last_library_page {
+            if matches!(page.as_str(), "character-library" | "sounds-library") {
+                self.load_library_assets(&page);
+            }
+            self.last_library_page = page;
+        }
+        if let Some(rx) = &mut self.asset_rx
+            && let Ok(assets) = rx.try_recv()
+        {
+            self.asset_rx = None;
+            ready = true;
+            if let Some(packs) = assets.character_packs
+                && let Some(switcher) = &mut self.switcher
+            {
+                switcher.replace_packs(packs);
+                self.controller.runtime.ctx.home_refresh.notify_one();
+            }
+            for (id, image) in assets.thumbnails {
+                if assets.characters {
+                    self.char_thumbs.insert(id, image.into_image());
+                } else {
+                    self.sound_thumbs.insert(id, image.into_image());
+                }
+            }
+        }
+        if let Some(rx) = &mut self.sound_image_rx
+            && let Ok(image) = rx.try_recv()
+        {
+            self.sound_image_rx = None;
+            if let Some((_, slot)) = self.sound_image.as_mut() {
+                *slot = image.map(DecodedRgba::into_image).unwrap_or_default();
+            }
+            ready = true;
+        }
+        if let Some(rx) = &mut self.sound_clip_rx
+            && let Ok(clip) = rx.try_recv()
+        {
+            self.sound_clip_rx = None;
+            self.pending_sound = clip;
+        }
+        ready |= self
+            .gathering_loader
+            .as_mut()
+            .is_some_and(GatheringSpriteLoader::poll);
         let dirty = self.controller.take_ui_dirty();
-        if dirty || self.last_sync.elapsed() >= Duration::from_millis(250) {
-            self.refresh_thumbnails();
-            self.project(screen, true);
+        if ready || dirty || self.last_sync.elapsed() >= Duration::from_millis(250) {
+            self.project(screen);
             self.last_sync = Instant::now();
         }
+        self.play_sound_when_quiet();
+        // The queue also holds notifications emitted before the driver subscribed.
+        while !matches!(self.ready_events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty | tokio::sync::broadcast::error::TryRecvError::Closed))
+        {
+            self.pack_ready_pending = true;
+        }
+        if self.pack_ready_pending && !self.controller.is_voice_speaking() && !phase.in_conversation()
+            && self.active_sound_source.is_none_or(|source| !self.player.is_active(source))
+        {
+            while let Some(ready) = self.controller.runtime.ctx.sounds_pipeline.pop_ready_event() {
+                let announcement = ready.announcement(&ready.lang);
+                let _ = self.core_tx.send(CoreEvent::QuackPackReady {
+                    subject: ready.subject, title: announcement,
+                });
+            }
+            self.pack_ready_pending = false;
+        }
+        #[cfg(feature = "qa")]
+        self.poll_qa(screen);
     }
 
-    fn refresh_thumbnails(&mut self) {
-        if let Some(ref switcher) = self.switcher {
-            for pack in switcher.packs() {
-                if !self.char_thumbs.contains_key(&pack.id) {
-                    if let Ok(img) = load_portrait_thumbnail(pack, 220, 260) {
-                        self.char_thumbs.insert(pack.id.clone(), img);
-                    }
+    #[cfg(feature = "qa")]
+    pub fn qa_snapshot(&self, screen: &impl Screen) -> Value {
+        let mut value = screen.qa_snapshot();
+        value["character_state"] = json!(self.switcher.as_ref()
+            .and_then(CharacterSwitcher::qa_pose_state)
+            .map(|state| format!("{state:?}")));
+        value["sound_playing"] = json!(self.active_sound_source.is_some_and(|id| self.player.is_active(id)));
+        value
+    }
+
+    #[cfg(feature = "qa")]
+    fn poll_qa(&mut self, screen: &impl Screen) {
+        let request = self.controller.qa_rx.lock().unwrap().try_recv();
+        if let Ok(request) = request {
+            if request.reply.is_closed() {
+                return;
+            }
+            let response = match request.name.as_str() {
+                "qa.snapshot" => Ok(self.qa_snapshot(screen)),
+                "qa.open_control" => {
+                    screen.qa_open_control();
+                    Ok(json!({}))
                 }
-            }
-        }
-        let packs_dir = self.controller.packs_dir().to_path_buf();
-        for p in self.controller.runtime().ctx.sounds.list_packs() {
-            if self.sound_thumbs.contains_key(&p.id) {
-                continue;
-            }
-            let thumb_candidates = [
-                packs_dir.join(&p.id).join("thumb.png"),
-                packs_dir.join(&p.id).join("thumb.jpg"),
-                PathBuf::from(&p.visual_path),
-                packs_dir.join(&p.id).join("visual.png"),
-                packs_dir.join(&p.id).join("visual.jpg"),
-            ];
-            for cand in &thumb_candidates {
-                if cand.is_file() {
-                    let img = load_image_if_exists(cand);
-                    if img.size().width > 0 {
-                        self.sound_thumbs.insert(p.id.clone(), img);
-                        break;
-                    }
-                }
-            }
+                "qa.touch" => serde_json::from_value::<Vec<[f32; 2]>>(request.args["points"].clone())
+                    .map_err(|err| err.to_string())
+                    .and_then(|points| crate::quack_qa::touch(screen.window(), &points))
+                    .map(|()| json!({})),
+                "qa.voice" => self.qa_voice_step(request.args["step"].as_str()),
+                _ => Err("unknown QA tool".to_string()),
+            };
+            let _ = request.reply.send(response);
         }
     }
 
-    fn project(&mut self, screen: &impl Screen, async_switch: bool) {
+    #[cfg(feature = "qa")]
+    fn qa_voice_step(&mut self, step: Option<&str>) -> Result<Value, String> {
+        if step == Some("start") {
+            if self.controller.is_voice_speaking() {
+                return Err("voice session already active".into());
+            }
+            let session = Arc::new(crate::quack_qa::ScriptedVoice::default());
+            session.push(VoiceEvent::SessionReady);
+            self.controller.inject_qa_voice(session.clone());
+            self.qa_voice = Some(session);
+            self.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).map_err(|err| err.to_string())?;
+            return Ok(json!({}));
+        }
+        let voice = self.qa_voice.as_ref().ok_or("start the scripted session first")?;
+        if voice.closed() {
+            return Err("scripted voice session already closed".into());
+        }
+        match step {
+            Some("thinking") => voice.push(VoiceEvent::InputTranscriptComplete(Some("What is the time?".into()))),
+            Some("speaking") => {
+                voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
+                voice.push(VoiceEvent::AudioPcm24k(vec![0; 4800]));
+            }
+            Some("finish") => voice.push(VoiceEvent::TurnComplete),
+            _ => return Err("unknown QA voice step".into()),
+        }
+        Ok(json!({}))
+    }
+
+    fn load_library_assets(&mut self, page: &str) {
+        let characters = page == "character-library";
+        let catalog = Arc::clone(&self.controller.runtime().ctx.characters);
+        let root = self.controller.characters_dir().to_owned();
+        let packs_dir = self.controller.packs_dir().to_owned();
+        let sounds = self.controller.runtime().ctx.sounds.list_packs();
+        let cached: std::collections::HashSet<_> = if characters {
+            self.char_thumbs.keys().cloned().collect()
+        } else {
+            self.sound_thumbs.keys().cloned().collect()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.asset_rx = Some(rx);
+        self.controller.tokio_handle().spawn_blocking(move || {
+            let (character_packs, thumbnails) = if characters {
+                catalog.refresh();
+                let packs = discover_character_packs(&root);
+                let images = packs
+                    .iter()
+                    .filter(|pack| !cached.contains(&pack.id))
+                    .filter_map(|pack| {
+                        decode_portrait_thumbnail(pack, 220, 260)
+                            .ok()
+                            .map(|image| (pack.id.clone(), image))
+                    })
+                    .collect();
+                (Some(packs), images)
+            } else {
+                let images = sounds
+                    .into_iter()
+                    .filter(|pack| !cached.contains(&pack.id))
+                    .filter_map(|pack| {
+                        let dir = packs_dir.join(&pack.id);
+                        let image = [
+                            dir.join("thumb.png"),
+                            dir.join("thumb.jpg"),
+                            PathBuf::from(pack.visual_path),
+                        ]
+                        .iter()
+                        .find_map(|path| decode_pack_image(path, Some((300, 188))))?;
+                        Some((pack.id, image))
+                    })
+                    .collect();
+                (None, images)
+            };
+            let _ = tx.send(LibraryAssets {
+                characters,
+                character_packs,
+                thumbnails,
+            });
+        });
+    }
+
+    fn project(&mut self, screen: &impl Screen) {
+        self.prepare_sound();
         self.controller.sync_runtime_to_screen_with_thumbs(
             screen,
             self.switcher.as_mut(),
             &self.char_thumbs,
             &self.sound_thumbs,
-            async_switch,
+            self.sound_image
+                .as_ref()
+                .filter(|_| self.sound_image_rx.is_none())
+                .map(|(path, image)| (path.as_str(), image)),
+            true,
         );
+        self.project_gathering(screen);
+        self.project_youtube(screen);
+        self.project_home_if_changed(screen);
+        if let Some(camera) = &self.controller.camera {
+            screen.set_camera_privacy(&camera.snapshot());
+        }
 
         let settings = self.controller.runtime().ctx.settings.get();
         if settings.active_app != self.last_active_app {
@@ -1379,49 +2181,321 @@ impl QuackUiDriver {
                 .send(CoreEvent::Volume(VolumeRequest::Set(settings.volume)));
         }
         self.last_volume = Some(settings.volume);
+        let night = settings.night_mode || settings.clock_face == ClockFace::Night;
+        if self.projected_night != Some(night) {
+            let _ = self.core_tx.send(CoreEvent::QuackNight(night));
+            self.projected_night = Some(night);
+        }
+        if self.last_brightness != Some(settings.brightness) {
+            let _ = self.core_tx.send(CoreEvent::QuackBrightness(settings.brightness));
+            self.last_brightness = Some(settings.brightness);
+        }
+    }
 
-        // Drive real WAV audio playback for active Sounds Packs through `audio::Player`.
-        match self.controller.runtime().ctx.sounds.active() {
-            Some(active) if active.playing => {
-                if self.last_sound_presentation_id != Some(active.presentation_id) {
-                    if let Some(prev) = self.active_sound_source.take() {
-                        self.player.stop(prev);
+    fn project_cameras(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
+        let ctx = &self.controller.runtime.ctx;
+        let mut state = ctx.cameras.lock().unwrap();
+        screen.set_cameras_available(state.has_cameras());
+        if self.camera_wall_open && screen.get_page() != "cameras" && state.is_open() {
+            state.close();
+        }
+        let open = state.is_open();
+        if open != self.camera_wall_open {
+            self.camera_wall_open = open;
+            if open {
+                #[cfg(target_os = "linux")]
+                screen.set_camera_wall(&crate::cameras::CameraWallView {
+                    tiles: Vec::new(), choices: Vec::new(), layout: state.layout().slots(),
+                    constant_monitor: state.constant_monitor(),
+                });
+                screen.set_page("cameras");
+            } else if screen.get_page() == "cameras" {
+                screen.set_page("apps");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if !open {
+                self.camera_wall = None;
+                return;
+            }
+            let local_allowed = self.controller.camera.as_ref().is_some_and(|camera| camera.snapshot().capture_allowed());
+            let feed = self.camera_wall.get_or_insert_with(|| crate::cameras::CameraWallFeed::start(
+                self.player.clone(), self.controller.tokio_handle(),
+            ));
+            feed.sync(&state, local_allowed, phase);
+            for (id, retry) in self.controller.camera_touch.lock().unwrap().drain() {
+                feed.touch(id, retry);
+            }
+            if let Some(mut view) = feed.take_view() {
+                for tile in &mut view.tiles {
+                    if !local_allowed && state.cameras().any(|cam| {
+                        cam.id == tile.id && cam.source == quack_agent::cameras::CameraSourceKind::LocalDevice
+                    }) {
+                        tile.frame = None;
+                        tile.status = quack_agent::cameras::CameraStatus::ShutterClosed;
                     }
-                    if let Some(wav_path) = resolve_sound_wav_path(
-                        self.controller.packs_dir(),
-                        &active.pack_id,
-                        &active.take_id,
-                    ) {
-                        match Clip::from_wav(&wav_path) {
-                            Ok(clip) => {
-                                let src = self.player.play(&clip);
-                                self.active_sound_source = Some(src);
-                                log::info!(
-                                    event = "quack_sound_play",
-                                    pack = active.pack_id.as_str(),
-                                    take = active.take_id.as_str(),
-                                    wav = wav_path.to_string_lossy().as_ref();
-                                    "Playing sound pack {} ({})",
-                                    active.pack_id,
-                                    wav_path.display()
-                                );
-                            }
-                            Err(e) => {
-                                log::warn!("sound wav {}: {e}", wav_path.display());
-                            }
-                        }
+                    state.set_status(&tile.id, tile.status);
+                }
+                screen.set_camera_wall(&view);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = phase;
+    }
+
+    fn project_home_if_changed(&mut self, screen: &impl Screen) {
+        if screen.get_page() != "home-app" {
+            self.home_projection = None;
+            return;
+        }
+        let ctx = &self.controller.runtime.ctx;
+        let projection = HomeProjection {
+            version: ctx.home_projection_version(),
+            failure: ctx.home_refresh_failed(),
+            configured: ctx.home_configured(),
+            filter: screen.home_room(),
+            roster: self.controller.roster.lock().unwrap().clone(),
+        };
+        if self.home_projection.as_ref() != Some(&projection) {
+            self.controller.project_home(screen);
+            self.home_projection = Some(projection);
+        }
+    }
+
+    fn project_gathering(&mut self, screen: &impl Screen) {
+        let settings = self.controller.runtime.ctx.settings.get();
+        let roster = self.controller.roster.lock().unwrap().clone();
+        let Some(loader) = self.gathering_loader.as_mut() else {
+            return;
+        };
+        let mut members = roster
+            .as_ref()
+            .map(|roster| {
+                roster.gathering_with_selection(
+                    settings.presence_auto_sync,
+                    &settings.custom_family_group,
+                    &settings.disabled_characters,
+                )
+            })
+            .unwrap_or_default();
+        if StageMode::resolve(settings.character_visible, true, &members) != StageMode::FamilyGathering
+        {
+            members.clear();
+        }
+        loader.request(&members);
+        if settings.character_visible && !members.is_empty() && !loader.all_ready(&members) {
+            return;
+        }
+        let slots = presence::layout_members(&members, |member| {
+            loader.peek(member).map(|sprite| sprite.aspect())
+        });
+        let mut next = members
+            .iter()
+            .zip(slots)
+            .filter_map(|(member, slot)| {
+                let sprite = loader.peek(member)?;
+                Some(crate::ui::FamilySpriteView {
+                    id: member.slug.clone(),
+                    name: member.name.clone(),
+                    image: sprite.image.clone(),
+                    slot,
+                    leaving: false,
+                })
+            })
+            .collect::<Vec<_>>();
+
+        if settings.character_visible
+            && !settings.night_mode
+            && settings.clock_face != ClockFace::Night
+        {
+            let exiting_now = self
+                .family_sprites
+                .iter()
+                .any(|prior| !prior.leaving && !next.iter().any(|sprite| sprite.id == prior.id));
+            if exiting_now {
+                self.gathering_exit = Some(Instant::now() + Duration::from_millis(320));
+            }
+            if self
+                .gathering_exit
+                .is_some_and(|until| Instant::now() < until)
+            {
+                for prior in &self.family_sprites {
+                    if !next.iter().any(|sprite| sprite.id == prior.id) {
+                        next.push(crate::ui::FamilySpriteView {
+                            leaving: true,
+                            ..prior.clone()
+                        });
                     }
-                    self.last_sound_presentation_id = Some(active.presentation_id);
                 }
             }
-            _ => {
-                if let Some(prev) = self.active_sound_source.take() {
-                    self.player.stop(prev);
+        }
+        if self
+            .family_sprites
+            .iter()
+            .map(|sprite| (&sprite.id, sprite.slot, sprite.leaving))
+            .ne(next
+                .iter()
+                .map(|sprite| (&sprite.id, sprite.slot, sprite.leaving)))
+        {
+            screen.set_family_stage(&next);
+            self.family_sprites = next;
+        }
+    }
+
+    fn project_youtube(&mut self, screen: &impl Screen) {
+        let yt = &self.controller.runtime.ctx.youtube;
+        let qr_url = screen
+            .youtube_link_open()
+            .then(|| yt.pairing_qr_url())
+            .flatten();
+        if self.youtube_qr.as_ref().map(|(url, _)| url) != qr_url.as_ref() {
+            self.youtube_qr = qr_url.map(|url| {
+                let image = crate::ui::screen::qr_image(&url).unwrap_or_default();
+                (url, image)
+            });
+            match &self.youtube_qr {
+                Some((url, image)) => screen.set_youtube_link(url, image.clone()),
+                None => screen.set_youtube_link("", Image::default()),
+            }
+        }
+        let playback = yt.playback_state();
+        if playback.viewer_url != self.last_youtube_viewer_url {
+            self.last_youtube_viewer_url = playback.viewer_url.clone();
+            if playback.viewer_url.is_none() && let Some(server) = self.controller.dial.lock().unwrap().as_ref() {
+                server.mark_youtube_stopped();
+            }
+            if playback.viewer_backend == YouTubeViewerBackend::WpeTv {
+                if let Some(url) = playback.viewer_url {
+                    crate::ui::webview::request_youtube(url);
+                } else {
+                    crate::ui::webview::request_close_youtube();
                 }
-                self.last_sound_presentation_id = None;
+            } else if playback.viewer_url.is_none() {
+                crate::ui::webview::request_close_youtube();
             }
         }
     }
+
+    fn prepare_sound(&mut self) {
+        let active = self
+            .controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .filter(|sound| sound.playing);
+        let presentation_id = active.as_ref().map(|sound| sound.presentation_id);
+        if presentation_id == self.last_sound_presentation_id {
+            return;
+        }
+        self.last_sound_presentation_id = presentation_id;
+        if let Some(prev) = self.active_sound_source.take() {
+            self.player.stop(prev);
+        }
+        self.pending_sound = None;
+        self.sound_clip_rx = None;
+        self.sound_quiet_at = None;
+
+        let Some(active) = active else { return };
+        let (clip_tx, clip_rx) = tokio::sync::oneshot::channel();
+        self.sound_clip_rx = Some(clip_rx);
+        if self
+            .sound_image
+            .as_ref()
+            .is_none_or(|(path, _)| path != &active.visual_path)
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.sound_image_rx = Some(rx);
+            self.sound_image = Some((active.visual_path.clone(), Image::default()));
+            let path = active.visual_path.clone();
+            self.controller.tokio_handle().spawn_blocking(move || {
+                let _ = tx.send(decode_pack_image(Path::new(&path), None));
+            });
+        }
+        self.controller.tokio_handle().spawn_blocking(move || {
+            let clip = Clip::from_file(Path::new(&active.audio_path))
+                .map_err(|err| log::warn!("Sound Pack audio could not be loaded: {err}"))
+                .ok();
+            let _ = clip_tx.send(clip);
+        });
+    }
+
+    fn play_sound_when_quiet(&mut self) {
+        // A newer Stop or presentation can arrive between projected frames.
+        let active = self
+            .controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .filter(|sound| sound.playing)
+            .map(|sound| sound.presentation_id);
+        if active != self.last_sound_presentation_id {
+            return;
+        }
+        let boundary = self.controller.voice_sound_boundary.load(Ordering::Acquire);
+        let voice_sound = boundary != 0 && Some(boundary) == active;
+        if self.controller.is_voice_speaking() && !voice_sound {
+            self.sound_quiet_at = None;
+            if !self.active_sound_in_voice && let Some(source) = self.active_sound_source.take() {
+                self.player.stop(source);
+            }
+            if boundary != 0 && self.controller.voice_sound_boundary.compare_exchange(
+                boundary, 0, Ordering::AcqRel, Ordering::Acquire,
+            ).is_ok() {
+                let _ = self.core_tx.send(CoreEvent::QuackVoiceResumeListening);
+            }
+            return;
+        }
+        if self.sound_image_rx.is_some() || self.sound_clip_rx.is_some() {
+            return;
+        }
+        if self.pending_sound.is_none() {
+            if boundary != 0 && self.controller.voice_sound_boundary.compare_exchange(
+                boundary, 0, Ordering::AcqRel, Ordering::Acquire,
+            ).is_ok() {
+                let _ = self.core_tx.send(CoreEvent::QuackVoiceResumeListening);
+            }
+            return;
+        }
+        let quiet_at = self.sound_quiet_at.get_or_insert_with(Instant::now);
+        if quiet_at.elapsed() >= Duration::from_millis(150)
+            && let Some(clip) = self.pending_sound.take()
+        {
+            if voice_sound && self.controller.voice_sound_boundary.compare_exchange(
+                boundary, 0, Ordering::AcqRel, Ordering::Acquire,
+            ).is_err() {
+                return;
+            }
+            let source = self.player.play(&clip);
+            self.active_sound_source = Some(source);
+            self.active_sound_in_voice = voice_sound;
+            let _ = self.core_tx.send(CoreEvent::QuackSoundStarted(source));
+        }
+    }
+}
+
+impl Drop for QuackUiDriver {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        drop(self.camera_wall.take());
+    }
+}
+
+#[derive(PartialEq)]
+struct HomeProjection {
+    version: (Option<Instant>, u64),
+    failure: bool,
+    configured: bool,
+    filter: String,
+    roster: Option<PresenceRoster>,
+}
+
+struct LibraryAssets {
+    characters: bool,
+    character_packs: Option<Vec<crate::ui::character_switch::CharacterPackMeta>>,
+    thumbnails: Vec<(String, DecodedRgba)>,
 }
 
 fn phase_to_character_state(phase: crate::core::Phase) -> character::State {
@@ -1459,120 +2533,31 @@ fn resolve_packs_dir(cfg: &Config) -> PathBuf {
     cfg.state_dir().join("packs")
 }
 
-fn resolve_sound_wav_path(packs_dir: &Path, pack_id: &str, take_id: &str) -> Option<PathBuf> {
-    let dir = packs_dir.join(pack_id);
-    if !dir.is_dir() {
-        return None;
-    }
-    let candidates = [
-        dir.join(format!("{take_id}.wav")),
-        dir.join("takes").join(format!("{take_id}.wav")),
-        dir.join("sound.wav"),
-        dir.join("audio.wav"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
+async fn drain_voice_audio(
+    stream: &Mutex<Option<Stream>>,
+    player: &Player,
+    cancel: &AtomicBool,
+) {
+    let taken = stream.lock().unwrap().take();
+    if let Some(stream) = taken {
+        stream.finish();
+        let deadline = Instant::now() + stream.queued() + Duration::from_secs(2);
+        while player.is_active(stream.id()) {
+            if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                stream.abort();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return None;
-    };
-    let mut wavs: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-        })
-        .collect();
-    wavs.sort();
-    wavs.into_iter().next()
 }
 
 fn discover_local_sound_packs(packs_dir: &Path, runtime: &QuackRuntime) {
-    let Ok(rd) = std::fs::read_dir(packs_dir) else {
-        return;
-    };
-    let mut dirs: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    let mut discovered = Vec::new();
-    for dir in dirs {
-        let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(String::from) else {
-            continue;
-        };
-        let visual = [dir.join("visual.png"), dir.join("visual.jpg")]
-            .into_iter()
-            .find(|p| p.is_file());
-        let Some(visual_path) = visual else {
-            continue;
-        };
-        let meta_path = dir.join("pack.json");
-        let meta: Option<Value> = std::fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok());
-        let title = meta
-            .as_ref()
-            .and_then(|m| m.get("title").and_then(Value::as_str))
-            .map(String::from)
-            .unwrap_or_else(|| id.replace('-', " "));
-        let subject = meta
-            .as_ref()
-            .and_then(|m| m.get("subject").and_then(Value::as_str))
-            .map(String::from)
-            .unwrap_or_else(|| id.replace('-', " "));
-        let pinned = meta
-            .as_ref()
-            .and_then(|m| m.get("pinned").and_then(Value::as_bool))
-            .unwrap_or(true);
-        let generated = meta
-            .as_ref()
-            .and_then(|m| m.get("generated").and_then(Value::as_bool))
-            .unwrap_or(false);
-        let mut takes: Vec<String> = std::fs::read_dir(&dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-            })
-            .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
-            .collect();
-        takes.sort();
-        if takes.is_empty() {
-            takes.push(format!("{id}-take-1"));
-        }
-        discovered.push(SoundPackEntry {
-            id,
-            subject,
-            title,
-            qualifier: None,
-            generated,
-            pinned,
-            visual_path: visual_path.to_string_lossy().into_owned(),
-            takes,
-        });
-    }
-    if !discovered.is_empty() {
-        // Remove unbacked default stubs (e.g. 'lion') so every Sounds Library tile has real art.
-        for existing in runtime.ctx.sounds.list_packs() {
-            if !Path::new(&existing.visual_path).is_file() {
-                runtime.ctx.sounds.remove_pack(&existing.id);
+    if let Ok(dirs) = std::fs::read_dir(packs_dir) {
+        for dir in dirs.flatten().map(|entry| entry.path()) {
+            if let Ok(entry) = SoundPackEntry::from_pack_dir(&dir) {
+                runtime.ctx.sounds.register_pack(entry);
             }
-        }
-        for entry in discovered {
-            runtime.ctx.sounds.register_pack(entry);
         }
     }
 }
@@ -1596,37 +2581,58 @@ fn resolve_characters_dir(cfg: &Config) -> PathBuf {
     character::repo_characters()
 }
 
+fn discover_home_adapter(cfg: &Config) -> Result<Option<Arc<dyn HomeAdapter>>, String> {
+    let auth = Arc::new(cfg.ha_auth());
+    let linked = crate::ha::auth::load(auth.auth_file()).map_err(|err| err.to_string())?;
+    let url = if cfg.home_assistant.url.trim().is_empty() {
+        linked
+            .as_ref()
+            .map(|tokens| tokens.hass_url.as_str())
+            .unwrap_or("")
+    } else {
+        cfg.home_assistant.url.trim()
+    };
+    if url.is_empty() {
+        return Ok(None);
+    }
+    let env_token = std::env::var("QUACK_HA_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty());
+    if !auth.has_token() && env_token.is_none() {
+        return Ok(None);
+    }
+    let provider_auth = Arc::clone(&auth);
+    let adapter = HttpHomeAssistantAdapter::with_token_provider_and_refresher(
+        url,
+        Arc::new(move || {
+            if !provider_auth.is_linked()
+                && let Some(token) = &env_token
+            {
+                return Ok(token.clone());
+            }
+            provider_auth.access_token().map_err(|err| err.to_string())
+        }),
+        Some(Arc::new(move || {
+            auth.force_refresh().map_err(|err| err.to_string())
+        })),
+        None,
+    )?;
+    Ok(Some(Arc::new(adapter)))
+}
+
 fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRuntimeConfig, String> {
     let data_dir = cfg.state_dir();
     let mut rt_cfg = QuackRuntimeConfig::new(data_dir);
     rt_cfg.characters_dir = Some(characters_dir.to_path_buf());
-    rt_cfg.archive_dir = (!cfg.quack.archive_dir.trim().is_empty())
-        .then(|| PathBuf::from(&cfg.quack.archive_dir));
+    rt_cfg.locale = cfg.quack.locale.to_agent_locale();
+    rt_cfg.packs_dir = Some(resolve_packs_dir(cfg));
+    rt_cfg.strict_disk_packs = true;
+    rt_cfg.cameras = cfg.quack.cameras.clone();
+    rt_cfg.visual_provider = Some(Arc::new(ChainedVisualProvider::from_env()?));
+    rt_cfg.audio_provider = Some(Arc::new(ChainedAudioProvider::from_env()?));
+    rt_cfg.archive_dir =
+        (!cfg.quack.archive_dir.trim().is_empty()).then(|| PathBuf::from(&cfg.quack.archive_dir));
 
-    // Home Assistant adapter: ONLY wired when `home_assistant.url` is configured.
-    // Clean no-HA boot when empty (zero HA credentials or server required).
-    if !cfg.home_assistant.url.trim().is_empty() {
-        let token = std::env::var("QUACK_HA_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                let p = Path::new(&cfg.home_assistant.token_file);
-                std::fs::read_to_string(p)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| cfg.ha_auth().access_token().ok());
-        if let Some(tok) = token {
-            let adapter = HttpHomeAssistantAdapter::new(&cfg.home_assistant.url, tok, None)?;
-            rt_cfg.home_adapter = Some(Arc::new(adapter));
-        } else {
-            log::warn!(
-                "home_assistant.url is set but no token found in QUACK_HA_TOKEN, {}, or ha-auth.json: starting without Home tools",
-                cfg.home_assistant.token_file
-            );
-        }
-    }
     if !cfg.quack.ha_allowed_entities.is_empty() {
         rt_cfg.safety.allowed_ha_entities = cfg.quack.ha_allowed_entities.iter().cloned().collect();
     }
@@ -1638,15 +2644,30 @@ fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRunt
     }
 
     // YouTube TV viewer backend (`wpe_tv` | `cattube` | `mpv_ytdlp`).
-    let viewer_backend = match cfg.quack.youtube_viewer.trim().to_ascii_lowercase().as_str() {
+    let viewer_backend = match cfg
+        .quack
+        .youtube_viewer
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "cattube" => YouTubeViewerBackend::CatTube,
         "mpv_ytdlp" => YouTubeViewerBackend::MpvYtDlp,
         _ => YouTubeViewerBackend::WpeTv,
     };
+    let device_flow = std::env::var("QUACK_YOUTUBE_CLIENT_ID")
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| {
+            YouTubeDeviceFlowConfig::google_default(
+                id,
+                std::env::var("QUACK_YOUTUBE_CLIENT_SECRET").ok(),
+            )
+        });
     let yt = YouTubeService::with_backend(
         Arc::new(FixtureYouTubeProvider::default()),
         viewer_backend,
-        None,
+        device_flow,
     )?;
     rt_cfg.youtube_service = Some(Arc::new(yt));
 
@@ -1657,6 +2678,7 @@ fn clock_face_to_ui(face: ClockFace) -> &'static str {
     match face {
         ClockFace::Flip => "flip",
         ClockFace::MintLight => "minimal",
+        ClockFace::Analog => "analog",
         ClockFace::Night => "night",
     }
 }
@@ -1706,24 +2728,161 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     Some((r, g, b))
 }
 
-fn load_image_if_exists(path: &Path) -> Image {
-    if !path.is_file() {
-        return Image::default();
-    }
-    let Ok(dyn_img) = image::open(path) else {
-        return Image::default();
+fn decode_pack_image(path: &Path, bounds: Option<(u32, u32)>) -> Option<DecodedRgba> {
+    let image = image::open(path).ok()?;
+    let rgba = match bounds {
+        Some((width, height)) => image.thumbnail(width, height).to_rgba8(),
+        None => image.into_rgba8(),
     };
-    let rgba = dyn_img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-    let out = buf.make_mut_slice();
-    for (dst, px) in out.iter_mut().zip(rgba.pixels()) {
-        *dst = Rgba8Pixel {
-            r: px[0],
-            g: px[1],
-            b: px[2],
-            a: px[3],
-        };
+    let (width, height) = rgba.dimensions();
+    Some(DecodedRgba {
+        width,
+        height,
+        pixels: rgba.into_raw(),
+    })
+}
+
+#[cfg(all(test, feature = "fbdev"))]
+mod tests {
+    use super::*;
+    use crate::ui::renderer::{Kind, prepare_fb};
+    use quack_agent::state::HomeEntity;
+
+    struct SlowHome(std::sync::mpsc::SyncSender<()>);
+
+    impl HomeAdapter for SlowHome {
+        fn list_entities(&self) -> Vec<HomeEntity> {
+            let _ = self.0.try_send(());
+            std::thread::sleep(Duration::from_secs(2));
+            Vec::new()
+        }
+
+        fn get_entity(&self, _: &str) -> Option<HomeEntity> {
+            None
+        }
+
+        fn set_entity(&self, _: &str, _: &str, _: &Value) -> Result<HomeEntity, String> {
+            Err("read-only fixture".into())
+        }
+
+        fn activate_scene(&self, _: &str) -> Result<HomeEntity, String> {
+            Err("read-only fixture".into())
+        }
     }
-    Image::from_rgba8(buf)
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(tag: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("quack-wave2-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn config(directory: &Path) -> Config {
+        let mut config = Config::default();
+        config.paths.state_dir = directory.display().to_string();
+        config.audio.backend = "null".into();
+        config
+    }
+
+    #[test]
+    fn ui_tick_stays_under_16_ms_while_home_adapter_is_blocked() {
+        let temp = TestDirectory::new("home");
+        let config = config(&temp.0);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let mut runtime = QuackRuntimeConfig::new(temp.0.clone());
+        runtime.home_adapter = Some(Arc::new(SlowHome(started_tx)));
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(controller, audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        driver.controller.mark_ui_dirty();
+        let start = Instant::now();
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(16),
+            "UI tick took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn duck_visual_precedes_playback_until_voice_drains() {
+        let temp = TestDirectory::new("sound");
+        let config = config(&temp.0);
+        let pack = temp.0.join("packs/duck");
+        std::fs::create_dir_all(&pack).unwrap();
+        image::RgbaImage::from_pixel(32, 20, image::Rgba([255, 221, 55, 255]))
+            .save(pack.join("visual.png"))
+            .unwrap();
+        let speech = crate::voice::Speech {
+            format: StreamFormat {
+                rate: 24_000,
+                width: 2,
+                channels: 1,
+            },
+            pcm: vec![0; 24_000],
+        };
+        std::fs::write(
+            pack.join("duck-take-1.wav"),
+            crate::voice::wav_bytes(&speech),
+        )
+        .unwrap();
+
+        let runtime = QuackRuntimeConfig::new(temp.0.clone());
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        controller.voice_speaking.store(true, Ordering::Release);
+        driver.sync_now(&prepared.screen);
+        let result = controller.invoke_sync(
+            CallerPrincipal::FamilyVoice,
+            "sounds.play",
+            json!({ "subject": "duck" }),
+        );
+        assert!(result.ok, "{}", result.output);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (driver.pending_sound.is_none() || !prepared.screen.get_sounds_fullbleed())
+            && Instant::now() < deadline
+        {
+            driver.poll(&prepared.screen, crate::core::Phase::Speaking);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            prepared.screen.get_sounds_fullbleed(),
+            "duck visual is shown during voice"
+        );
+        assert!(driver.pending_sound.is_some());
+        assert!(driver.active_sound_source.is_none());
+
+        controller.voice_speaking.store(false, Ordering::Release);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(
+            driver.active_sound_source.is_none(),
+            "breath gap starts after drain"
+        );
+        driver.sound_quiet_at = Some(Instant::now() - Duration::from_millis(150));
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        let source = driver
+            .active_sound_source
+            .expect("WAV started after the gap");
+        assert!(driver.player.is_active(source));
+    }
 }

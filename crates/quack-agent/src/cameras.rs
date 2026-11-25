@@ -1,0 +1,1112 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+//! Camera configuration, wall selection, and the shared voice/MCP tool interface.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use adk_core::{AdkError, ErrorCategory, ErrorComponent, Result as AdkResult, Tool, ToolContext};
+use async_trait::async_trait;
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use thiserror::Error;
+
+pub const MAX_CAMERA_SLOTS: usize = 4;
+pub const TOOL_NAMES: [&str; 6] = [
+    "cameras.list",
+    "cameras.open",
+    "cameras.show",
+    "cameras.set_layout",
+    "cameras.set_audio",
+    "cameras.close",
+];
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RtspTransport {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraSourceKind {
+    #[default]
+    Manual,
+    HomeAssistant,
+    #[serde(rename = "go2rtc")]
+    Go2Rtc,
+    LocalDevice,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CameraDescriptor {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub main_url: String,
+    pub sub_url: Option<String>,
+    pub snapshot_url: Option<String>,
+    #[serde(default)]
+    pub rtsp_transport: RtspTransport,
+    #[serde(default = "enabled")]
+    pub has_audio: bool,
+    #[serde(default = "enabled")]
+    pub always_on: bool,
+    #[serde(default)]
+    pub source: CameraSourceKind,
+}
+
+impl fmt::Debug for CameraDescriptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CameraDescriptor")
+            .field("id", &self.id)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+const fn enabled() -> bool {
+    true
+}
+
+impl CameraDescriptor {
+    pub fn stream_url(&self, layout: CameraLayout) -> Option<&str> {
+        let main = Some(self.main_url.as_str()).filter(|url| !url.is_empty());
+        let sub = self.sub_url.as_deref().filter(|url| !url.is_empty());
+        if layout == CameraLayout::OneUp {
+            main.or(sub)
+        } else {
+            sub.or(main)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "u8", into = "u8")]
+#[repr(u8)]
+pub enum CameraLayout {
+    #[default]
+    OneUp = 1,
+    TwoUp = 2,
+    ThreeUp = 3,
+    FourUp = 4,
+}
+
+impl CameraLayout {
+    pub const fn slots(self) -> usize {
+        self as usize
+    }
+}
+
+impl TryFrom<u8> for CameraLayout {
+    type Error = CameraError;
+
+    fn try_from(count: u8) -> Result<Self, Self::Error> {
+        match count {
+            1 => Ok(Self::OneUp),
+            2 => Ok(Self::TwoUp),
+            3 => Ok(Self::ThreeUp),
+            4 => Ok(Self::FourUp),
+            _ => Err(CameraError::InvalidLayout),
+        }
+    }
+}
+
+impl From<CameraLayout> for u8 {
+    fn from(layout: CameraLayout) -> Self {
+        layout as u8
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraAudioMode {
+    Solo,
+    Unmute,
+    Mute,
+    MuteAll,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraStatus {
+    #[default]
+    Inactive,
+    Connecting,
+    Live,
+    Offline,
+    Snapshot,
+    ShutterClosed,
+    Asleep,
+}
+
+impl CameraStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Connecting => "connecting",
+            Self::Live => "live",
+            Self::Offline => "offline",
+            Self::Snapshot => "snapshot",
+            Self::ShutterClosed => "shutter_closed",
+            Self::Asleep => "asleep",
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CameraError {
+    #[error("no cameras configured")]
+    NoCameras,
+    #[error("camera not found")]
+    NotFound,
+    #[error("camera name matches more than one camera")]
+    Ambiguous,
+    #[error("camera is outside the active wall")]
+    NotVisible,
+    #[error("camera has no audio")]
+    NoAudio,
+    #[error("choose a layout from 1 through 4")]
+    InvalidLayout,
+    #[error("choose a slot in the active layout")]
+    InvalidSlot,
+    #[error("choose distinct cameras that fit the layout")]
+    InvalidSelection,
+    #[error("camera IDs must be nonempty and unique")]
+    InvalidId,
+    #[error("invalid camera URL")]
+    InvalidUrl,
+    #[error("invalid camera URL environment placeholder")]
+    InvalidPlaceholder,
+    #[error("a camera URL environment variable is missing")]
+    MissingVariable,
+    #[error("could not discover go2rtc streams")]
+    Discovery,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Selection {
+    layout: CameraLayout,
+    slots: Vec<String>,
+}
+
+/// Shared application state. Hold the caller's mutex only for a state transition or a read.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CamerasState {
+    configured: Vec<CameraDescriptor>,
+    discovered: Vec<CameraDescriptor>,
+    selection: Selection,
+    previous_grid: Option<Selection>,
+    unmuted: BTreeSet<String>,
+    statuses: BTreeMap<String, CameraStatus>,
+    open: bool,
+    constant_monitor: bool,
+}
+
+impl Default for CamerasState {
+    fn default() -> Self {
+        Self {
+            configured: Vec::new(),
+            discovered: Vec::new(),
+            selection: Selection::default(),
+            previous_grid: None,
+            unmuted: BTreeSet::new(),
+            statuses: BTreeMap::new(),
+            open: false,
+            constant_monitor: true,
+        }
+    }
+}
+
+impl CamerasState {
+    pub fn new(configured: Vec<CameraDescriptor>) -> Result<Self, CameraError> {
+        let mut ids = BTreeSet::new();
+        if !configured
+            .iter()
+            .all(|cam| !cam.id.trim().is_empty() && ids.insert(&cam.id))
+        {
+            return Err(CameraError::InvalidId);
+        }
+        Ok(Self {
+            configured,
+            ..Self::default()
+        })
+    }
+
+    /// Refresh discovered entries after a successful discovery. Manual IDs take precedence.
+    pub fn replace_discovered(&mut self, descriptors: Vec<CameraDescriptor>) {
+        let mut ids: BTreeSet<_> = self.configured.iter().map(|cam| cam.id.clone()).collect();
+        self.discovered = descriptors
+            .into_iter()
+            .filter(|cam| !cam.id.trim().is_empty() && ids.insert(cam.id.clone()))
+            .collect();
+        self.selection.slots.retain(|id| ids.contains(id));
+        if let Some(grid) = &mut self.previous_grid {
+            grid.slots.retain(|id| ids.contains(id));
+        }
+        self.unmuted.retain(|id| ids.contains(id));
+        self.statuses.retain(|id, _| ids.contains(id));
+        if self.has_cameras() {
+            if self.open {
+                let mut selection = self.selection.clone();
+                self.fill(&mut selection);
+                self.selection = selection;
+                self.retain_visible_audio();
+            }
+        } else {
+            self.close();
+        }
+    }
+
+    pub fn has_same_wall_selection(&self, other: &Self) -> bool {
+        self.configured == other.configured && self.discovered == other.discovered
+            && self.selection == other.selection && self.unmuted == other.unmuted
+            && self.open == other.open && self.constant_monitor == other.constant_monitor
+    }
+
+    pub fn cameras(&self) -> impl Iterator<Item = &CameraDescriptor> {
+        self.configured.iter().chain(&self.discovered)
+    }
+
+    pub fn has_cameras(&self) -> bool {
+        self.cameras().next().is_some()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn layout(&self) -> CameraLayout {
+        self.selection.layout
+    }
+
+    pub fn constant_monitor(&self) -> bool {
+        self.constant_monitor
+    }
+
+    pub fn set_constant_monitor(&mut self, enabled: bool) {
+        self.constant_monitor = enabled;
+    }
+
+    pub fn active_slots(&self) -> impl Iterator<Item = &CameraDescriptor> {
+        self.selection
+            .slots
+            .iter()
+            .filter(|_| self.open)
+            .filter_map(|id| self.camera(id))
+    }
+
+    pub fn is_unmuted(&self, id: &str) -> bool {
+        self.open && self.unmuted.contains(id)
+    }
+
+    pub fn set_status(&mut self, id: &str, status: CameraStatus) {
+        if self.open && self.selection.slots.iter().any(|slot| slot == id) {
+            self.statuses.insert(id.into(), status);
+        }
+    }
+
+    pub fn status(&self, id: &str) -> CameraStatus {
+        self.statuses.get(id).copied().unwrap_or_default()
+    }
+
+    fn camera(&self, id: &str) -> Option<&CameraDescriptor> {
+        self.cameras().find(|camera| camera.id == id)
+    }
+
+    pub fn resolve(&self, query: &str) -> Result<&CameraDescriptor, CameraError> {
+        if let Some(camera) = self.camera(query.trim()) {
+            return Ok(camera);
+        }
+        let query = normalize(query);
+        if query.is_empty() {
+            return Err(CameraError::NotFound);
+        }
+        let mut best = (0, None, false);
+        for camera in self.cameras() {
+            let score = [&camera.id, &camera.name]
+                .into_iter()
+                .chain(&camera.aliases)
+                .map(|label| match_score(&query, &normalize(label)))
+                .max()
+                .unwrap_or(0);
+            if score > best.0 {
+                best = (score, Some(camera), false);
+            } else if score > 0 && score == best.0 {
+                best.2 = true;
+            }
+        }
+        if best.2 {
+            return Err(CameraError::Ambiguous);
+        }
+        best.1.ok_or(CameraError::NotFound)
+    }
+
+    pub fn open(
+        &mut self,
+        cameras: Option<&[String]>,
+        layout: Option<CameraLayout>,
+        audio: Option<&[String]>,
+    ) -> Result<(), CameraError> {
+        if !self.has_cameras() {
+            return Err(CameraError::NoCameras);
+        }
+        let mut selection = self.selection.clone();
+        if let Some(cameras) = cameras {
+            if cameras.is_empty() || cameras.len() > MAX_CAMERA_SLOTS {
+                return Err(CameraError::InvalidSelection);
+            }
+            selection.slots = cameras
+                .iter()
+                .map(|name| self.resolve(name).map(|cam| cam.id.clone()))
+                .collect::<Result<_, _>>()?;
+            let distinct: BTreeSet<_> = selection.slots.iter().collect();
+            if distinct.len() != cameras.len() {
+                return Err(CameraError::InvalidSelection);
+            }
+            selection.layout = layout.unwrap_or(CameraLayout::try_from(cameras.len() as u8)?);
+            if selection.slots.len() > selection.layout.slots() {
+                return Err(CameraError::InvalidSelection);
+            }
+        } else if let Some(layout) = layout {
+            selection.layout = layout;
+        }
+        self.fill(&mut selection);
+
+        let unmuted = audio
+            .map(|names| {
+                names
+                    .iter()
+                    .map(|name| {
+                        let cam = self.resolve(name)?;
+                        self.check_audio(cam, &selection)?;
+                        Ok(cam.id.clone())
+                    })
+                    .collect::<Result<BTreeSet<_>, _>>()
+            })
+            .transpose()?;
+        if let Some(unmuted) = unmuted {
+            self.unmuted = unmuted;
+        }
+        if cameras.is_some() || layout.is_some() {
+            self.previous_grid = None;
+        }
+        self.open = true;
+        self.apply(selection);
+        Ok(())
+    }
+
+    pub fn show(&mut self, name: &str, audio: Option<bool>) -> Result<(), CameraError> {
+        let camera = self.resolve(name)?;
+        let id = camera.id.clone();
+        if audio == Some(true) && !camera.has_audio {
+            return Err(CameraError::NoAudio);
+        }
+        if self.open && self.layout() != CameraLayout::OneUp {
+            self.previous_grid = Some(self.selection.clone());
+        }
+        self.open = true;
+        self.apply(Selection {
+            layout: CameraLayout::OneUp,
+            slots: vec![id.clone()],
+        });
+        match audio {
+            Some(true) => {
+                self.unmuted.insert(id);
+            }
+            Some(false) => {
+                self.unmuted.remove(&id);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    pub fn set_layout(&mut self, layout: CameraLayout) -> Result<(), CameraError> {
+        if !self.open {
+            return Err(CameraError::NotVisible);
+        }
+        let mut selection = self
+            .previous_grid
+            .take()
+            .filter(|grid| grid.layout == layout)
+            .unwrap_or_else(|| self.selection.clone());
+        selection.layout = layout;
+        self.fill(&mut selection);
+        self.apply(selection);
+        Ok(())
+    }
+
+    pub fn select_slot(&mut self, slot: usize, name: &str) -> Result<(), CameraError> {
+        if !self.open || slot >= self.layout().slots() || slot > self.selection.slots.len() {
+            return Err(CameraError::InvalidSlot);
+        }
+        let id = self.resolve(name)?.id.clone();
+        let mut selection = self.selection.clone();
+        if let Some(existing) = selection.slots.iter().position(|camera| *camera == id) {
+            if slot == selection.slots.len() {
+                return Err(CameraError::InvalidSelection);
+            }
+            selection.slots.swap(existing, slot);
+        } else if slot == selection.slots.len() {
+            selection.slots.push(id);
+        } else {
+            selection.slots[slot] = id;
+        }
+        self.apply(selection);
+        Ok(())
+    }
+
+    pub fn set_audio(
+        &mut self,
+        name: Option<&str>,
+        mode: CameraAudioMode,
+    ) -> Result<(), CameraError> {
+        if mode == CameraAudioMode::MuteAll {
+            self.unmuted.clear();
+            return Ok(());
+        }
+        let camera = self.resolve(name.ok_or(CameraError::NotFound)?)?;
+        if !self.open {
+            return Err(CameraError::NotVisible);
+        }
+        self.check_audio(camera, &self.selection)?;
+        let id = camera.id.clone();
+        match mode {
+            CameraAudioMode::Solo => self.unmuted = BTreeSet::from([id]),
+            CameraAudioMode::Unmute => {
+                self.unmuted.insert(id);
+            }
+            CameraAudioMode::Mute => {
+                self.unmuted.remove(&id);
+            }
+            CameraAudioMode::MuteAll => unreachable!(),
+        }
+        Ok(())
+    }
+
+    pub fn toggle_mix(&mut self, name: &str) -> Result<(), CameraError> {
+        let mode = if self.is_unmuted(&self.resolve(name)?.id) {
+            CameraAudioMode::Mute
+        } else {
+            CameraAudioMode::Unmute
+        };
+        self.set_audio(Some(name), mode)
+    }
+
+    /// Returns true when a focus view went back to its grid. Otherwise closes the wall.
+    pub fn back(&mut self) -> bool {
+        if let Some(mut grid) = self.previous_grid.take() {
+            self.fill(&mut grid);
+            self.apply(grid);
+            true
+        } else {
+            self.close();
+            false
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.previous_grid = None;
+        self.unmuted.clear();
+        self.statuses.clear();
+    }
+
+    fn fill(&self, selection: &mut Selection) {
+        selection.slots.truncate(selection.layout.slots());
+        for camera in self.cameras() {
+            if selection.slots.len() >= selection.layout.slots() {
+                break;
+            }
+            if !selection.slots.contains(&camera.id) {
+                selection.slots.push(camera.id.clone());
+            }
+        }
+    }
+
+    fn apply(&mut self, selection: Selection) {
+        self.selection = selection;
+        self.retain_visible_audio();
+        self.statuses
+            .retain(|id, _| self.selection.slots.contains(id));
+    }
+
+    fn retain_visible_audio(&mut self) {
+        self.unmuted.retain(|id| self.selection.slots.contains(id));
+    }
+
+    fn check_audio(
+        &self,
+        camera: &CameraDescriptor,
+        selection: &Selection,
+    ) -> Result<(), CameraError> {
+        if !selection.slots.contains(&camera.id) {
+            return Err(CameraError::NotVisible);
+        }
+        if !camera.has_audio {
+            return Err(CameraError::NoAudio);
+        }
+        Ok(())
+    }
+
+    /// Public status for voice and MCP. Stream URLs and aliases stay in the local registry.
+    pub fn status_json(&self) -> Value {
+        let cameras: Vec<_> = self
+            .cameras()
+            .map(|camera| {
+                json!({
+                    "id": camera.id,
+                    "name": camera.name,
+                    "status": self.status(&camera.id),
+                    "has_audio": camera.has_audio,
+                    "always_on": camera.always_on,
+                    "source": camera.source,
+                    "unmuted": self.is_unmuted(&camera.id),
+                })
+            })
+            .collect();
+        let slots: Vec<_> = self.active_slots().map(|camera| &camera.id).collect();
+        json!({
+            "open": self.open,
+            "layout": self.layout(),
+            "slots": slots,
+            "constant_monitor": self.constant_monitor,
+            "cameras": cameras,
+        })
+    }
+}
+
+fn normalize(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn match_score(query: &str, label: &str) -> usize {
+    if label.is_empty() {
+        return 0;
+    }
+    if query == label {
+        return usize::MAX;
+    }
+    let words = format!(" {query} ");
+    if words.contains(&format!(" {label} ")) {
+        return 100 + label.chars().count();
+    }
+    let words = format!(" {label} ");
+    if words.contains(&format!(" {query} ")) {
+        return 2;
+    }
+    // One dropped, added or mistyped character in a complete name or alias.
+    if query.chars().count() >= 4 && at_most_one_edit(query, label) {
+        return 1;
+    }
+    0
+}
+
+fn at_most_one_edit(a: &str, b: &str) -> bool {
+    let mut a = a.chars().peekable();
+    let mut b = b.chars().peekable();
+    while a.peek() == b.peek() {
+        if a.next().is_none() {
+            return true;
+        }
+        b.next();
+    }
+    a.clone().eq(b.clone().skip(1)) || a.clone().skip(1).eq(b.clone()) || a.skip(1).eq(b.skip(1))
+}
+
+/// Substitute each variable as one URL component, escaping delimiters in raw secrets.
+/// Errors omit the template, the variable name, and the expanded value.
+pub fn expand_url_secrets(template: &str) -> Result<String, CameraError> {
+    expand_with(template, |name| std::env::var(name).ok())
+}
+
+fn expand_with(
+    mut template: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String, CameraError> {
+    use fmt::Write;
+
+    let mut url = String::new();
+    while let Some((prefix, tail)) = template.split_once("${") {
+        url.push_str(prefix);
+        let (name, rest) = tail
+            .split_once('}')
+            .ok_or(CameraError::InvalidPlaceholder)?;
+        let mut chars = name.bytes();
+        if !chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err(CameraError::InvalidPlaceholder);
+        }
+        for byte in lookup(name).ok_or(CameraError::MissingVariable)?.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                url.push(char::from(byte));
+            } else {
+                write!(url, "%{byte:02X}").expect("writing a String cannot fail");
+            }
+        }
+        template = rest;
+    }
+    url.push_str(template);
+    Ok(url)
+}
+
+pub fn resolve_rtsp_url(template: &str) -> Result<Url, CameraError> {
+    let url = Url::parse(&expand_url_secrets(template)?).map_err(|_| CameraError::InvalidUrl)?;
+    if !matches!(url.scheme(), "rtsp" | "rtsps") || url.host().is_none() || url.fragment().is_some()
+    {
+        return Err(CameraError::InvalidUrl);
+    }
+    Ok(url)
+}
+
+fn http_url(template: &str) -> Result<Url, CameraError> {
+    let url = Url::parse(&expand_url_secrets(template)?).map_err(|_| CameraError::InvalidUrl)?;
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return Err(CameraError::InvalidUrl);
+    }
+    Ok(url)
+}
+
+#[async_trait]
+pub trait CameraSourceAdapter: Send + Sync {
+    async fn discover(&self) -> Result<Vec<CameraDescriptor>, CameraError>;
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Go2RtcConfig {
+    pub base_url: String,
+    #[serde(default = "default_rtsp_port")]
+    pub rtsp_port: u16,
+}
+
+impl fmt::Debug for Go2RtcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Go2RtcConfig")
+            .field("rtsp_port", &self.rtsp_port)
+            .finish_non_exhaustive()
+    }
+}
+
+const fn default_rtsp_port() -> u16 {
+    8554
+}
+
+pub struct Go2RtcAdapter {
+    client: Client,
+    config: Go2RtcConfig,
+}
+
+impl Go2RtcAdapter {
+    pub fn from_config(config: Go2RtcConfig) -> Self {
+        Self::new(Client::new(), config)
+    }
+
+    pub fn new(client: Client, config: Go2RtcConfig) -> Self {
+        Self { client, config }
+    }
+}
+
+#[async_trait]
+impl CameraSourceAdapter for Go2RtcAdapter {
+    async fn discover(&self) -> Result<Vec<CameraDescriptor>, CameraError> {
+        let base = http_url(&self.config.base_url)?;
+        let endpoint = base
+            .join("/api/streams")
+            .map_err(|_| CameraError::InvalidUrl)?;
+        let response = get_limited(&self.client, endpoint, 2 * 1024 * 1024)
+            .await
+            .map_err(|_| CameraError::Discovery)?;
+        let streams = serde_json::from_slice(&response).map_err(|_| CameraError::Discovery)?;
+        parse_go2rtc_streams(&base, self.config.rtsp_port, &streams)
+    }
+}
+
+/// go2rtc exposes a map of names to stream objects. Producer URLs remain private.
+pub fn parse_go2rtc_streams(
+    base: &Url,
+    rtsp_port: u16,
+    streams: &Value,
+) -> Result<Vec<CameraDescriptor>, CameraError> {
+    let host = base.host().ok_or(CameraError::InvalidUrl)?;
+    let rtsp =
+        Url::parse(&format!("rtsp://{host}:{rtsp_port}/")).map_err(|_| CameraError::InvalidUrl)?;
+    let stream_url = |name: &str| {
+        let mut url = rtsp.clone();
+        url.path_segments_mut()
+            .expect("RTSP URL has a host")
+            .push(name);
+        url.to_string()
+    };
+    let streams = streams.as_object().ok_or(CameraError::Discovery)?;
+    let mut result = Vec::new();
+    for name in streams.keys() {
+        if name.is_empty()
+            || name
+                .strip_suffix("_sub")
+                .is_some_and(|main| streams.contains_key(main))
+        {
+            continue;
+        }
+        let sub = format!("{name}_sub");
+        let mut snapshot = base
+            .join("/api/frame.jpeg")
+            .map_err(|_| CameraError::InvalidUrl)?;
+        snapshot.query_pairs_mut().append_pair("src", name);
+        result.push(CameraDescriptor {
+            id: name.clone(),
+            name: name.replace(['_', '-'], " "),
+            aliases: Vec::new(),
+            main_url: stream_url(name),
+            sub_url: streams.contains_key(&sub).then(|| stream_url(&sub)),
+            snapshot_url: Some(snapshot.to_string()),
+            rtsp_transport: RtspTransport::Tcp,
+            has_audio: true,
+            always_on: true,
+            source: CameraSourceKind::Go2Rtc,
+        });
+    }
+    result.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(result)
+}
+
+/// Fetch a configured snapshot for an off-UI-thread consumer.
+pub async fn fetch_snapshot(template: &str) -> Result<Vec<u8>, CameraError> {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    let url = http_url(template)?;
+    if CLIENT.get().is_none() {
+        let client = Client::builder()
+            .build()
+            .map_err(|_| CameraError::Discovery)?;
+        let _ = CLIENT.set(client);
+    }
+    get_limited(
+        CLIENT.get().expect("snapshot client initialized"),
+        url,
+        8 * 1024 * 1024,
+    )
+    .await
+}
+
+async fn get_limited(client: &Client, url: Url, limit: usize) -> Result<Vec<u8>, CameraError> {
+    let mut response = client
+        .get(url)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| CameraError::Discovery)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| CameraError::Discovery)? {
+        if chunk.len() > limit - bytes.len() {
+            return Err(CameraError::Discovery);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[derive(Deserialize)]
+struct OpenArgs {
+    cameras: Option<Vec<String>>,
+    layout: Option<CameraLayout>,
+    audio: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct ShowArgs {
+    camera: String,
+    audio: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct LayoutArgs {
+    layout: CameraLayout,
+}
+
+#[derive(Deserialize)]
+struct AudioArgs {
+    camera: Option<String>,
+    mode: CameraAudioMode,
+}
+
+fn decode<T: DeserializeOwned>(args: Value) -> Result<T, String> {
+    serde_json::from_value(args).map_err(|_| "invalid cameras tool arguments".into())
+}
+
+/// Executes the state transition shared by voice, MCP and CLI entry points.
+pub fn handle_tool(state: &mut CamerasState, name: &str, args: Value) -> Result<Value, String> {
+    let result = match name {
+        "cameras.list" => Ok(()),
+        "cameras.open" => {
+            let args: OpenArgs = decode(args)?;
+            state.open(args.cameras.as_deref(), args.layout, args.audio.as_deref())
+        }
+        "cameras.show" => {
+            let args: ShowArgs = decode(args)?;
+            state.show(&args.camera, args.audio)
+        }
+        "cameras.set_layout" => state.set_layout(decode::<LayoutArgs>(args)?.layout),
+        "cameras.set_audio" => {
+            let args: AudioArgs = decode(args)?;
+            state.set_audio(args.camera.as_deref(), args.mode)
+        }
+        "cameras.close" => {
+            state.close();
+            Ok(())
+        }
+        _ => return Err("unknown cameras tool".into()),
+    };
+    result.map_err(|error| error.to_string())?;
+    Ok(state.status_json())
+}
+
+/// Insert into the regular tool registry so the same policy applies to every caller.
+pub fn camera_tools(state: Arc<Mutex<CamerasState>>) -> impl Iterator<Item = Arc<dyn Tool>> {
+    TOOL_NAMES.into_iter().map(move |name| {
+        Arc::new(CameraTool {
+            name,
+            state: Arc::clone(&state),
+        }) as Arc<dyn Tool>
+    })
+}
+
+struct CameraTool {
+    name: &'static str,
+    state: Arc<Mutex<CamerasState>>,
+}
+
+#[async_trait]
+impl Tool for CameraTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        match self.name {
+            "cameras.list" => {
+                "List configured cameras and the current monitor layout, status and audio."
+            }
+            "cameras.open" => {
+                "Open Cameras with optional camera names, 1–4 tiles and audio selection."
+            }
+            "cameras.show" => "Focus a named camera in one tile, with optional audio.",
+            "cameras.set_layout" => "Change the camera wall to 1, 2, 3 or 4 tiles.",
+            "cameras.set_audio" => "Solo, unmute or mute a camera, or mute all camera audio.",
+            "cameras.close" => "Close the camera wall and stop its streams.",
+            _ => unreachable!(),
+        }
+    }
+
+    fn parameters_schema(&self) -> Option<Value> {
+        let camera = json!({"type":"string"});
+        let cameras = json!({"type":"array","items":camera});
+        let layout = json!({"type":"integer","enum":[1,2,3,4]});
+        let (properties, required) = match self.name {
+            "cameras.open" => (
+                json!({"cameras":cameras,"layout":layout,"audio":cameras}),
+                json!([]),
+            ),
+            "cameras.show" => (
+                json!({"camera":camera,"audio":{"type":"boolean"}}),
+                json!(["camera"]),
+            ),
+            "cameras.set_layout" => (json!({"layout":layout}), json!(["layout"])),
+            "cameras.set_audio" => (
+                json!({
+                    "camera":camera,"mode":{"type":"string","enum":["solo","unmute","mute","mute_all"]}
+                }),
+                json!(["mode"]),
+            ),
+            _ => (json!({}), json!([])),
+        };
+        Some(json!({"type":"object","properties":properties,"required":required}))
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.name == "cameras.list"
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        self.is_read_only()
+    }
+
+    async fn execute(&self, _: Arc<dyn ToolContext>, args: Value) -> AdkResult<Value> {
+        let tool_error = |message: String| {
+            AdkError::new(
+                ErrorComponent::Tool,
+                ErrorCategory::InvalidInput,
+                "quack.cameras",
+                message,
+            )
+        };
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| tool_error("camera state unavailable".into()))?;
+        handle_tool(&mut state, self.name, args).map_err(tool_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> CamerasState {
+        CamerasState::new(
+            ["east", "west", "north", "south", "hall"]
+                .into_iter()
+                .map(|id| {
+                    serde_json::from_value(json!({
+                        "id": id, "name": format!("{id} camera"),
+                        "aliases": if id == "east" { vec!["מזרח", "восток"] } else { vec![] },
+                        "main_url": "rtsp://camera.example/main",
+                        "sub_url": "rtsp://camera.example/sub",
+                        "has_audio": id != "hall",
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn layout_fills_unique_slots_and_focus_returns_to_grid() {
+        let mut state = state();
+        for count in 1..=4 {
+            let layout = CameraLayout::try_from(count).unwrap();
+            state.open(None, Some(layout), None).unwrap();
+            assert_eq!(state.active_slots().count(), usize::from(count));
+            let stream = state
+                .active_slots()
+                .next()
+                .unwrap()
+                .stream_url(layout)
+                .unwrap();
+            assert!(stream.ends_with(if count == 1 { "main" } else { "sub" }));
+        }
+        let ids = |state: &CamerasState| {
+            state
+                .active_slots()
+                .map(|cam| cam.id.clone())
+                .collect::<Vec<_>>()
+        };
+        state.select_slot(0, "south").unwrap();
+        let grid = ids(&state);
+        state.show("покажи восток", None).unwrap();
+        assert_eq!(ids(&state), ["east"]);
+        assert!(state.back());
+        assert_eq!(ids(&state), grid);
+        state.close();
+        assert!(state.active_slots().next().is_none());
+        state.open(None, None, None).unwrap();
+        assert_eq!(ids(&state), grid);
+    }
+
+    #[test]
+    fn mixed_audio_and_solo_change_only_the_intended_tiles() {
+        let mut state = state();
+        state.open(None, Some(CameraLayout::ThreeUp), None).unwrap();
+        state
+            .set_audio(Some("תראה מזרח"), CameraAudioMode::Solo)
+            .unwrap();
+        state.toggle_mix("west").unwrap();
+        assert!(state.is_unmuted("east") && state.is_unmuted("west"));
+        state
+            .set_audio(Some("north"), CameraAudioMode::Solo)
+            .unwrap();
+        assert!(
+            state.is_unmuted("north") && !state.is_unmuted("east") && !state.is_unmuted("west")
+        );
+        state.set_audio(None, CameraAudioMode::MuteAll).unwrap();
+        assert!(!state.is_unmuted("north"));
+        assert_eq!(
+            state.set_audio(Some("south"), CameraAudioMode::Unmute),
+            Err(CameraError::NotVisible)
+        );
+    }
+
+    #[test]
+    fn invalid_open_is_atomic_and_tool_result_omits_urls() {
+        let mut state = state();
+        assert!(CamerasState::default().open(None, None, None).is_err());
+        let list = handle_tool(
+            &mut state,
+            "cameras.open",
+            json!({"layout":2,"audio":["west"]}),
+        )
+        .unwrap();
+        assert_eq!(list["layout"], 2);
+        assert!(!list.to_string().contains("rtsp"));
+        assert_eq!(
+            state.open(Some(&["hall".into()]), None, Some(&["hall".into()])),
+            Err(CameraError::NoAudio)
+        );
+        assert!(state.is_unmuted("west"));
+        assert_eq!(state.layout(), CameraLayout::TwoUp);
+        assert!(state.resolve("camera").is_err());
+        assert!(matches!(
+            state.resolve("eest camera"),
+            Err(CameraError::Ambiguous)
+        ));
+        assert_eq!(state.resolve("eaxst camera").unwrap().id, "east");
+    }
+
+    #[test]
+    fn go2rtc_streams_pair_substreams_and_escape_names() {
+        let base = Url::parse("http://hub.example:1984").unwrap();
+        let payload = json!({
+            "north door": {"producers":[{"url":"private"}]},
+            "north door_sub": {},
+            "side": {},
+            "solo_sub": {},
+        });
+        let cameras = parse_go2rtc_streams(&base, 8554, &payload).unwrap();
+        assert_eq!(cameras.len(), 3);
+        assert_eq!(cameras[0].main_url, "rtsp://hub.example:8554/north%20door");
+        assert_eq!(
+            cameras[0].sub_url.as_deref(),
+            Some("rtsp://hub.example:8554/north%20door_sub")
+        );
+        assert_eq!(
+            cameras[0].snapshot_url.as_deref(),
+            Some("http://hub.example:1984/api/frame.jpeg?src=north+door")
+        );
+        assert!(!format!("{cameras:?}").contains("rtsp"));
+        assert!(parse_go2rtc_streams(&base, 8554, &json!([])).is_err());
+    }
+
+    #[test]
+    fn expands_url_secret_without_changing_url_boundaries() {
+        let template = "rtsp://viewer:${CAM_PASS}@camera.example/main";
+        let url = expand_with(template, |key| {
+            (key == "CAM_PASS").then(|| "p@ss /%".into())
+        })
+        .unwrap();
+        assert_eq!(url, "rtsp://viewer:p%40ss%20%2F%25@camera.example/main");
+        assert_eq!(
+            expand_with(template, |_| None),
+            Err(CameraError::MissingVariable)
+        );
+        assert_eq!(
+            expand_with("rtsp://${BAD-NAME}", |_| Some("value".into())),
+            Err(CameraError::InvalidPlaceholder)
+        );
+    }
+}

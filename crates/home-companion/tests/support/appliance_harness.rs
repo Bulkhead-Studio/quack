@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+#![allow(dead_code)] // Each integration binary uses a different subset of the harness.
+
+mod character_fixtures;
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+
+use home_companion::config::Config;
+use home_companion::core::{Core, CoreConfig, CoreEvent, Deps, MicControl, UiCommand, UiEvent};
+use home_companion::quack_bridge::{QuackApplianceController, QuackUiDriver};
+use home_companion::quack_qa::{ScriptedVoice, touch};
+use home_companion::settings::FirstStart;
+use home_companion::ui::Screen;
+use home_companion::ui::renderer::{Kind, prepare_fb};
+use home_companion::ui::screen::{ScreenOptions, Ui, UiOptions, save_png};
+use home_companion::ui::sw::CompanionWindow;
+use home_companion::volume::{Curve, Output, Volume};
+use quack_agent::policy::CallerPrincipal;
+use quack_agent::state::{HomeAdapter, HomeEntity, SoundPackEntry};
+use quack_agent::tools::QuackRuntimeConfig;
+use serde_json::{Value, json};
+
+pub fn repo() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let time = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "quack-appliance-{}-{}",
+            std::process::id(),
+            time.as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct FixtureHome(Vec<HomeEntity>);
+
+impl HomeAdapter for FixtureHome {
+    fn list_entities(&self) -> Vec<HomeEntity> {
+        self.0.clone()
+    }
+    fn get_entity(&self, id: &str) -> Option<HomeEntity> {
+        self.0.iter().find(|entry| entry.entity_id == id).cloned()
+    }
+    fn set_entity(&self, _: &str, _: &str, _: &Value) -> Result<HomeEntity, String> {
+        Err("read-only fixture".into())
+    }
+    fn activate_scene(&self, _: &str) -> Result<HomeEntity, String> {
+        Err("read-only fixture".into())
+    }
+}
+
+fn entity(id: &str, name: &str, state: &str, device_class: &str, attributes: Value) -> HomeEntity {
+    HomeEntity {
+        entity_id: id.into(),
+        domain: id.split_once('.').unwrap().0.into(),
+        friendly_name: name.into(),
+        device_class: device_class.into(),
+        state: state.into(),
+        attributes,
+    }
+}
+
+fn home_fixture() -> FixtureHome {
+    let mut rows = vec![
+        entity("person.alex", "Alex", "home", "", json!({})),
+        entity("person.sam", "Sam", "home", "", json!({})),
+        entity("input_boolean.alex_home", "Alex Home", "on", "", json!({})),
+        entity("input_boolean.pup_home", "Pup Home", "on", "", json!({})),
+    ];
+    for i in 0..124 {
+        let room = ["Kitchen", "Studio", "Hall", "Porch"][i % 4];
+        let area = room.to_ascii_lowercase();
+        let (domain, label, state, class, attrs) = match i % 8 {
+            0 => ("light", "Lamp", "on", "", json!({"brightness": 128})),
+            1 => ("switch", "Outlet", "off", "outlet", json!({})),
+            2 => (
+                "cover",
+                "Shade",
+                "open",
+                "shade",
+                json!({"current_position": 75}),
+            ),
+            3 => (
+                "climate",
+                "Thermostat",
+                "heat",
+                "",
+                json!({"current_temperature": 21.5}),
+            ),
+            4 => (
+                "sensor",
+                "Temperature",
+                "21.5",
+                "temperature",
+                json!({"unit_of_measurement": "°C"}),
+            ),
+            5 => (
+                "sensor",
+                "Battery",
+                "88",
+                "battery",
+                json!({"unit_of_measurement": "%"}),
+            ),
+            6 => (
+                "sensor",
+                "Signal",
+                "-50",
+                "signal_strength",
+                json!({"unit_of_measurement": "dBm"}),
+            ),
+            _ => (
+                "sensor",
+                "Energy",
+                "3.5",
+                "energy",
+                json!({"unit_of_measurement": "kWh"}),
+            ),
+        };
+        let mut attrs = attrs;
+        attrs["area_id"] = json!(area);
+        attrs["area_name"] = json!(room);
+        rows.push(entity(
+            &format!("{domain}.{area}_{i}"),
+            &format!("{room} {label} {i}"),
+            state,
+            class,
+            attrs,
+        ));
+    }
+    FixtureHome(rows)
+}
+
+pub struct Appliance {
+    pub ui: Rc<Ui<CompanionWindow>>,
+    pub controller: Arc<QuackApplianceController>,
+    pub player: audio::Player,
+    pub core_tx: mpsc::Sender<CoreEvent>,
+    driver: QuackUiDriver,
+    core: Core,
+    core_rx: mpsc::Receiver<CoreEvent>,
+    ui_rx: mpsc::Receiver<UiCommand>,
+    pub backlight: PathBuf,
+    pub pcm: Vec<i16>,
+    _scratch: Scratch,
+}
+
+impl Appliance {
+    pub fn new(with_home: bool) -> Self {
+        let scratch = Scratch::new();
+        let chars = scratch.0.join("characters");
+        character_fixtures::install(&chars, &repo().join("characters"));
+        let mut cfg = Config::default();
+        cfg.quack.enabled = true;
+        cfg.quack.packs_dir = scratch.0.join("packs").display().to_string();
+        cfg.quack.characters_dir = chars.display().to_string();
+        let mut runtime = QuackRuntimeConfig::new(scratch.0.join("runtime"));
+        runtime.characters_dir = Some(chars);
+        if with_home {
+            runtime.home_adapter = Some(Arc::new(home_fixture()));
+        }
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let alfred = Rc::new(character::load(&repo().join("characters/alfred")).unwrap());
+        let (core_tx, core_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let backlight = scratch.0.join("brightness");
+        std::fs::write(&backlight, "600").unwrap();
+        std::fs::write(scratch.0.join("max_brightness"), "4095").unwrap();
+        home_companion::settings::Settings::in_dir(&scratch.0).save_night(false, 23, 7);
+        let ui = Ui::new(
+            prepared.screen,
+            alfred,
+            UiOptions {
+                locales: locale::repo_locales(),
+                language: "en".into(),
+                sample_weather: false,
+                demo: None,
+                screen: ScreenOptions {
+                    backlight: scratch.0.display().to_string(),
+                    animations: true,
+                    ..Default::default()
+                },
+                state_dir: Some(scratch.0.clone()),
+                ha_linked: with_home,
+                ha_host: None,
+                setup_at_start: false,
+                first_start: FirstStart {
+                    language: false,
+                    home_assistant: false,
+                },
+                link: None,
+                update: None,
+                quack_managed_character: true,
+            },
+            core_tx.clone(),
+        )
+        .unwrap();
+        ui.apply(UiCommand::Heard(String::new()));
+        ui.apply(UiCommand::Answer(String::new()));
+        ui.show(home_companion::core::Phase::Home);
+        ui.tick_clock();
+
+        let player = audio::Player::headless(48_000);
+        let server = wyoming::Server::start(
+            wyoming::ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        let volume = Volume::with_output(
+            Curve {
+                min_amp: 47,
+                max_amp: 85,
+                step: 5,
+            },
+            Output::Memory(61),
+            None,
+        );
+        let core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                sender: server.sender(),
+                player: player.clone(),
+                recorder: None,
+                ui: ui_tx,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                server: Some(server),
+                timers: home_companion::timers::Timers::in_memory(),
+                alarms: home_companion::alarms::Alarms::in_memory(),
+                settings: None,
+                volume: Some(volume),
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                reflexes: None,
+                music: None,
+                voice: None,
+                brain: None,
+            },
+        )
+        .with_quack(controller.clone(), core_tx.clone());
+        let mut driver = QuackUiDriver::new(controller.clone(), player.clone(), core_tx.clone());
+        driver.wire_callbacks(&ui.screen);
+        driver.wire_brightness(&ui);
+        driver.sync_now(&ui.screen);
+
+        let mut harness = Self {
+            ui,
+            controller,
+            player,
+            core_tx,
+            driver,
+            core,
+            core_rx,
+            ui_rx,
+            backlight,
+            pcm: Vec::new(),
+            _scratch: scratch,
+        };
+        if with_home {
+            assert!(
+                harness.wait(Duration::from_secs(3), |h| h
+                    .controller
+                    .runtime()
+                    .ctx
+                    .has_home_snapshot()),
+                "Home fixture never refreshed"
+            );
+        }
+        harness
+    }
+
+    pub fn tick(&mut self) -> Duration {
+        while let Ok(event) = self.core_rx.try_recv() {
+            self.core.handle(event);
+        }
+        while let Ok(command) = self.ui_rx.try_recv() {
+            self.ui.apply(command);
+        }
+        slint::platform::update_timers_and_animations();
+        let start = Instant::now();
+        self.ui.poll();
+        self.driver.poll(&self.ui.screen, self.ui.phase());
+        let elapsed = start.elapsed();
+        self.ui.step();
+        let (samples, events) = self.player.render_frames_with_events(480, 1);
+        self.pcm.extend(samples);
+        for event in events {
+            self.core.handle(CoreEvent::Audio(event));
+        }
+        elapsed
+    }
+
+    pub fn wait(&mut self, timeout: Duration, mut ready: impl FnMut(&Self) -> bool) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            self.tick();
+            if ready(self) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn settle(&mut self, duration: Duration) {
+        self.wait(duration, |_| false);
+    }
+
+    pub fn call(&self, name: &str, args: Value) -> Value {
+        let result = self
+            .controller
+            .invoke_sync(CallerPrincipal::ExternalMcp, name, args);
+        assert!(result.ok, "{name}: {}", result.output);
+        result.output
+    }
+
+    pub fn app(&mut self, app: &str) {
+        self.call("app.open", json!({"app": app}));
+        self.tick();
+    }
+
+    pub fn snap(&self) -> Value {
+        self.driver.qa_snapshot(&self.ui.screen)
+    }
+
+    pub fn gesture(&self, points: &[[f32; 2]]) {
+        touch(self.ui.screen.window(), points).unwrap();
+    }
+
+    pub fn save(&self, path: &Path) {
+        save_png(&self.ui.screen, path).unwrap();
+    }
+
+    pub fn start_voice(&self) -> Arc<ScriptedVoice> {
+        let session = Arc::new(ScriptedVoice::default());
+        self.controller.inject_qa_voice(session.clone());
+        self.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+        session
+    }
+
+    pub fn sound_fixture(&self, id: &str) {
+        let dir = self.controller.packs_dir().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let visual = dir.join("visual.png");
+        std::fs::copy(
+            repo()
+                .join("crates/spike-ui/fixtures/sounds")
+                .join(if id == "dump-truck" {
+                    "dump-truck.png"
+                } else {
+                    "mallard-duck.png"
+                }),
+            &visual,
+        )
+        .unwrap();
+        let first_take = format!("{id}-take-1");
+        for (take, period) in [(first_take.as_str(), 71), ("pond", 131)] {
+            let mut wave = hound::WavWriter::create(
+                dir.join(format!("{take}.wav")),
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 48_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for i in 0..24_000 {
+                let sample = if i % period < period / 2 {
+                    20_084i16
+                } else {
+                    -20_084
+                };
+                wave.write_sample(sample).unwrap();
+            }
+            wave.finalize().unwrap();
+        }
+        self.controller
+            .runtime()
+            .ctx
+            .sounds
+            .register_pack(SoundPackEntry::from_pack_dir(&dir).unwrap());
+        self.controller.mark_ui_dirty();
+    }
+}

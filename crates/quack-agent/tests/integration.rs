@@ -4,6 +4,9 @@
 //! End-to-end integration tests for `quack-agent`, MCP (stdio + Streamable HTTP),
 //! `quackctl` CLI, `adk-plugin` safety gates, and the `sounds.create` pipeline.
 
+#[path = "../../home-companion/tests/support/character_fixtures.rs"]
+mod character_fixtures;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -42,19 +45,21 @@ async fn end_to_end_sounds_timers_layout_and_undo() {
     assert_eq!(play.output["presentation"]["first_frame_ready"], true);
     assert_eq!(play.output["presentation"]["audio_started_after_frame"], true);
     let pres_id = play.output["presentation"]["presentation_id"].as_u64().unwrap();
+    assert_eq!(pres_id, 1);
     let take1 = play.output["presentation"]["take_id"].as_str().unwrap().to_string();
 
     let replay = rt
         .invoke(CallerPrincipal::TouchUi, "sounds.replay", json!({}))
         .await;
     assert!(replay.ok);
-    assert_eq!(replay.output["presentation"]["presentation_id"], pres_id);
+    assert_eq!(replay.output["presentation"]["presentation_id"], 2);
     assert_eq!(replay.output["presentation"]["take_id"], take1);
 
     let diff = rt
         .invoke(CallerPrincipal::TouchUi, "sounds.different", json!({}))
         .await;
     assert!(diff.ok);
+    assert_eq!(diff.output["presentation"]["presentation_id"], 3);
     assert_ne!(diff.output["presentation"]["take_id"].as_str().unwrap(), take1);
 
     // 2. Local timers work with zero HA/internet.
@@ -764,19 +769,24 @@ async fn pack_install_generates_320x200_thumb_orders_pinned_first_and_pin_protec
 }
 
 #[tokio::test]
-async fn discovers_all_five_real_character_kits_with_props() {
+async fn discovers_five_character_kits_with_props() {
     let dir = tempdir().unwrap();
-    let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+    let chars = dir.path().join("characters");
+    let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters");
+    character_fixtures::install(&chars, &reference);
+    let mut config = QuackRuntimeConfig::new(dir.path());
+    config.characters_dir = Some(chars);
+    let rt = QuackRuntime::new(config).unwrap();
     let list = rt
         .invoke(CallerPrincipal::TouchUi, "character.list", json!({}))
         .await;
     assert!(list.ok, "{:?}", list.output);
     let chars = list.output["characters"].as_array().unwrap();
     let ids: Vec<&str> = chars.iter().map(|c| c["id"].as_str().unwrap()).collect();
-    for expected in ["alfred", "guy", "character_b", "character_c", "character_a"] {
+    for expected in ["alfred", "alex", "kid", "pup", "sam"] {
         assert!(
             ids.contains(&expected),
-            "expected real character kit '{expected}' in {ids:?}"
+            "expected character kit '{expected}' in {ids:?}"
         );
         let item = chars
             .iter()
@@ -792,58 +802,63 @@ async fn discovers_all_five_real_character_kits_with_props() {
 #[tokio::test]
 async fn character_set_enabled_rotation_undo_voice_and_mcp() {
     let dir = tempdir().unwrap();
-    let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+    let chars = dir.path().join("characters");
+    let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters");
+    character_fixtures::install(&chars, &reference);
+    let mut config = QuackRuntimeConfig::new(dir.path());
+    config.characters_dir = Some(chars);
+    let rt = QuackRuntime::new(config).unwrap();
 
     // 1. Disable an inactive character via voice wire alias `character_set_enabled`!
-    let dis_lulu = rt
+    let dis_kid = rt
         .invoke(
             CallerPrincipal::FamilyVoice,
             "character_set_enabled",
-            json!({ "id": "character_b", "enabled": false }),
+            json!({ "id": "kid", "enabled": false }),
         )
         .await;
-    assert!(dis_lulu.ok, "{:?}", dis_lulu.output);
-    assert_eq!(dis_lulu.tool, "character.set_enabled");
-    assert_eq!(dis_lulu.output["enabled"], false);
-    let enabled_list: Vec<&str> = dis_lulu.output["enabled_characters"]
+    assert!(dis_kid.ok, "{:?}", dis_kid.output);
+    assert_eq!(dis_kid.tool, "character.set_enabled");
+    assert_eq!(dis_kid.output["enabled"], false);
+    let enabled_list: Vec<&str> = dis_kid.output["enabled_characters"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(!enabled_list.contains(&"character_b"));
+    assert!(!enabled_list.contains(&"kid"));
     assert!(enabled_list.contains(&"alfred"));
-    assert!(enabled_list.contains(&"guy"));
+    assert!(enabled_list.contains(&"alex"));
 
-    // 2. settings.undo restores `character_b` to enabled cleanly.
+    // 2. settings.undo restores `kid` to enabled cleanly.
     let undo = rt
         .invoke(CallerPrincipal::TouchUi, "settings.undo", json!({}))
         .await;
     assert!(undo.ok);
-    assert!(!rt.ctx.settings.get().disabled_characters.contains("character_b"));
+    assert!(!rt.ctx.settings.get().disabled_characters.contains("kid"));
 
-    // 3. Activate `guy` visible, then disable `guy` -> automatically switches to next enabled character!
-    let act_guy = rt
+    // 3. Activate `alex` visible, then disable `alex` -> automatically switches to next enabled character!
+    let act_alex = rt
         .invoke(
             CallerPrincipal::FamilyVoice,
             "character.set",
-            json!({ "id": "guy", "visible": true }),
+            json!({ "id": "alex", "visible": true }),
         )
         .await;
-    assert!(act_guy.ok);
-    let dis_guy = rt
+    assert!(act_alex.ok);
+    let dis_alex = rt
         .invoke(
             CallerPrincipal::TouchUi,
             "character.set_enabled",
-            json!({ "id": "guy", "enabled": false }),
+            json!({ "id": "alex", "enabled": false }),
         )
         .await;
-    assert!(dis_guy.ok, "{:?}", dis_guy.output);
-    assert_ne!(dis_guy.output["active_character_id"], "guy");
-    assert_eq!(dis_guy.output["visible"], true);
+    assert!(dis_alex.ok, "{:?}", dis_alex.output);
+    assert_ne!(dis_alex.output["active_character_id"], "alex");
+    assert_eq!(dis_alex.output["visible"], true);
 
     // 4. Disable all remaining characters -> cleanly hides character and evicts RAM.
-    for id in ["alfred", "character_b", "character_c", "character_a"] {
+    for id in ["alfred", "kid", "pup", "sam"] {
         let r = rt
             .invoke(
                 CallerPrincipal::TouchUi,
@@ -882,7 +897,7 @@ async fn character_set_enabled_rotation_undo_voice_and_mcp() {
             "method": "tools/call",
             "params": {
                 "name": "character.set_enabled",
-                "arguments": { "id": "character_a", "enabled": true }
+                "arguments": { "id": "sam", "enabled": true }
             }
         }),
     )

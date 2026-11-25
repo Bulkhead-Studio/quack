@@ -1,5 +1,7 @@
 .private-patterns
 target/
+__pycache__/
+*.pyc
 # produced locally by each spike's scripts; never committed
 crates/*/fixtures/generated/
 crates/*/third_party/

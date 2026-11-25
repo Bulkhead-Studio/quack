@@ -8,10 +8,17 @@
 //! (`Kind::Headless`, zero audio playback) and verifies layout invariants across Clock, Voice Mode,
 //! Full-Bleed Quack Voices (Sounds), and Apps Launcher modes.
 
+#[path = "support/character_fixtures.rs"]
+mod character_fixtures;
+
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use character::{Rgb, State};
+use home_companion::presence::{
+    GatheringSpriteLoader, MemberRole, PresenceConfig, PresenceRoster, SPRITE_CACHE_BUDGET_BYTES,
+    layout_members,
+};
 use home_companion::ui::bidi::wrap_rtl_isolate;
 use home_companion::ui::character_switch::{
     CharacterSwitcher, discover_character_packs, load_portrait_thumbnail,
@@ -20,7 +27,7 @@ use home_companion::ui::renderer::{Kind, prepare_fb};
 use home_companion::ui::screen::{load_pose, save_png};
 use home_companion::ui::sounds_bench::validate_pack_visual;
 use home_companion::ui::{
-    CardView, CharacterTileView, HomeSceneView, HomeTileView, JobCardView, MusicView,
+    CardView, CharacterTileView, FamilySpriteView, HomeSceneView, HomeTileView, JobCardView, MusicView,
     QuackSettingsView, Screen, SoundPackTileView, YouTubeVideoView,
 };
 use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
@@ -138,6 +145,12 @@ fn find_gold_ring_center_x_in(
     (min_x + max_x) / 2
 }
 
+fn qa_output_dir(root: &Path) -> PathBuf {
+    std::env::var_os("QUACK_UI_QA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("out/ui-qa"))
+}
+
 fn render_and_save<S: Screen>(
     w: &S,
     out_dir: &Path,
@@ -160,7 +173,7 @@ fn render_and_save<S: Screen>(
 
 fn render_all<S: Screen>(w: &S) {
     let root = repo_root();
-    let out_dir = root.join("out/ui-qa");
+    let out_dir = qa_output_dir(&root);
     std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
 
     // Load Alfred character & flattened poses for stage-left screens.
@@ -387,9 +400,165 @@ fn render_all_13_quack_ui_screens() {
     render_all(&prepared.screen);
     verify_dynamic_family_character_switching(&prepared.screen);
     render_sounds_library_grid(&prepared.screen);
-    render_real_family_props_and_character_library(&prepared.screen);
+    render_family_props_and_character_library(&prepared.screen);
     render_jobs_progress_and_reactive_generating_tiles(&prepared.screen);
     render_v0_apps_and_calendar_glance(&prepared.screen);
+}
+
+// Optional local visual QA with installed kits in adult, adult, child, pet order.
+#[test]
+fn render_gathering_screenshot() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    render_gathering(&prepared.screen);
+}
+
+fn render_gathering(w: &impl Screen) {
+    let root = repo_root();
+    let out = qa_output_dir(&root);
+    let (packs, ids) = match std::env::var("QUACK_GATHERING_IDS") {
+        Ok(ids) => (
+            std::env::var_os("QUACK_GATHERING_CHARACTERS_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| root.join("characters")),
+            ids,
+        ),
+        Err(_) => {
+            let packs = out.join("gathering-fixtures");
+            character_fixtures::install(&packs, &root.join("characters"));
+            (packs, "alex,sam,kid,pup".to_string())
+        }
+    };
+    let ids: Vec<String> = ids.split(',').map(String::from).collect();
+    assert_eq!(ids.len(), 4);
+    let cfg = PresenceConfig {
+        roles: ids.iter().cloned().zip([
+            MemberRole::Adult, MemberRole::Adult, MemberRole::Child, MemberRole::Pet,
+        ]).collect(),
+        ..PresenceConfig::default()
+    };
+    let kits = discover_character_packs(&packs);
+    let roster = PresenceRoster::from_entities([], &kits, &cfg);
+    let members = roster.gathering_with_selection(false, &ids, &Default::default());
+    assert_eq!(members.len(), 4);
+
+    let mut loader = GatheringSpriteLoader::new(SPRITE_CACHE_BUDGET_BYTES).unwrap();
+    loader.request(&members);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !loader.all_ready(&members) && Instant::now() < deadline {
+        loader.poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let slots = layout_members(&members, |member| loader.peek(member).map(|sprite| sprite.aspect()));
+    assert_eq!(slots.iter().map(|slot| slot.height).collect::<Vec<_>>(), [552, 536, 285, 310]);
+    assert!(slots.iter().all(|slot| slot.right() < 714));
+    for (member, slot) in members.iter().zip(&slots) {
+        let sprite = loader.peek(member).expect("decoded idle sprite");
+        println!(
+            "{} sprite {}×{} px, drawn {}×{} px",
+            member.role.as_str(), sprite.width, sprite.height, slot.width, slot.height,
+        );
+    }
+    println!("Total sprite cache: {} bytes", loader.cached_bytes());
+    let sprites = members.iter().zip(slots).map(|(member, slot)| FamilySpriteView {
+        id: member.slug.clone(),
+        name: member.name.clone(),
+        image: loader.peek(member).expect("decoded idle sprite").image.clone(),
+        slot,
+        leaving: false,
+    }).collect::<Vec<_>>();
+
+    w.clear_sounds_fullbleed();
+    w.set_still(true);
+    w.set_night(false, "", false);
+    w.set_clock_face("flip");
+    w.set_clock("07:24");
+    w.set_state("home");
+    w.set_page("home");
+    w.set_cards(&[]);
+    w.set_weather(None);
+    w.set_music(None);
+    w.set_character_background(Color::from_rgb_u8(3, 5, 13));
+    w.set_character_visible(true);
+    w.set_family_stage(&sprites);
+    let daylight = render_and_save(w, &out, "group-4.png");
+    assert_eq!(sprites.iter().map(|sprite| sprite.slot.bottom()).max(), Some(708));
+
+    w.set_still(false);
+    slint::platform::update_timers_and_animations();
+    std::thread::sleep(Duration::from_millis(440));
+    slint::platform::update_timers_and_animations();
+    let mut previous = w.window().take_snapshot().expect("gathering frame");
+    let mut moving = [false; 4];
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(180));
+        slint::platform::update_timers_and_animations();
+        let frame = w.window().take_snapshot().expect("gathering frame");
+        for (sprite, moved) in sprites.iter().zip(&mut moving) {
+            let slot = sprite.slot;
+            let x = (slot.x + slot.width / 4) as usize;
+            let right = (slot.right() - slot.width / 4) as usize;
+            let y = slot.y as usize;
+            *moved |= (y..y + 60).any(|y| {
+                (x..right).any(|x| pixel_at(&frame, x, y) != pixel_at(&previous, x, y))
+            });
+        }
+        previous = frame;
+    }
+
+    w.set_still(true);
+    w.set_dnd(true, "Do not disturb until 07:00");
+    let dnd = render_and_save(w, &out, "group-4-dnd.png");
+    assert!(count_bright_pixels(&dnd, 714, 20, 1166, 56, 100) > 100);
+    assert!((0..800).all(|y| (0..624).all(|x| pixel_at(&dnd, x, y) == pixel_at(&daylight, x, y))));
+    w.set_dnd(false, "");
+
+    w.set_music(Some(&MusicView {
+        title: "Clair de lune".into(),
+        artist: "Debussy".into(),
+        album: String::new(),
+        source: "AirPlay".into(),
+    }));
+    let cover = load_rgba_png(&root.join("crates/spike-ui/fixtures/youtube/airplay-cover.png"));
+    w.set_music_cover(Some(cover), false);
+    w.set_page("airplay");
+    render_and_save(w, &out, "group-4-music.png");
+    w.set_music(None);
+    w.set_music_cover(None, false);
+    w.set_page("home");
+
+    w.set_still(false);
+    w.set_night(true, "07:00", true);
+    w.set_clock_face("night");
+    let night = render_and_save(w, &out, "group-4-night.png");
+    assert_eq!(count_bright_pixels(&night, 0, 0, 624, 800, 140), 0);
+    let bg = pixel_at(&daylight, 0, 0);
+    for y in 0..800 {
+        for x in 0..624 {
+            let day = pixel_at(&daylight, x, y);
+            let dim = pixel_at(&night, x, y);
+            for (day, dim, bg) in [(day.r, dim.r, bg.r), (day.g, dim.g, bg.g), (day.b, dim.b, bg.b)] {
+                let expected = (f32::from(day) * 0.42 + f32::from(bg) * 0.58).round() as u8;
+                assert!(dim.abs_diff(expected) <= 3, "Night overlap at ({x}, {y})");
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_millis(220));
+    slint::platform::update_timers_and_animations();
+    let later = w.window().take_snapshot().expect("night frame");
+    assert!(night.as_slice() == later.as_slice(), "Night must remain still");
+
+    w.set_still(true);
+    w.set_night(false, "", false);
+    w.set_clock_face("flip");
+    w.set_pose(sprites[0].image.clone());
+    w.set_color_listening(Color::from_rgb_u8(0x28, 0xc8, 0xe6));
+    w.set_wave(&tapered_wave(55, 0.78));
+    w.set_state("listening");
+    let voice = render_and_save(w, &out, "group-4-listening.png");
+    w.set_family_stage(&[]);
+    let single = w.window().take_snapshot().expect("single listening character");
+    assert!(voice.as_slice() == single.as_slice(), "Voice must use the selected companion");
+    assert_eq!(moving, [true; 4], "every group member must move at idle");
 }
 
 fn write_family_pose_png(path: &Path, width: u32, height: u32) {
@@ -441,7 +610,7 @@ fn create_temp_family_character_pack(root: &Path) {
         dir.join("character.toml"),
         r##"format = 1
 id = "family-member"
-name = "Noa"
+name = "Riley"
 license = "CC0-1.0"
 authors = ["Project Quack"]
 languages = ["en"]
@@ -474,7 +643,7 @@ offline = "Offline"
 
 fn verify_dynamic_family_character_switching<S: Screen>(w: &S) {
     let root = repo_root();
-    let out_dir = root.join("out/ui-qa");
+    let out_dir = qa_output_dir(&root);
     let tmp_chars = std::env::temp_dir().join(format!("quack-family-switch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_chars);
     create_temp_family_character_pack(&tmp_chars);
@@ -640,7 +809,7 @@ fn load_thumb_320x200(path: &Path) -> Image {
 
 fn render_sounds_library_grid<S: Screen>(w: &S) {
     let root = repo_root();
-    let out_dir = root.join("out/ui-qa");
+    let out_dir = qa_output_dir(&root);
     let thumbs_dir = root.join("crates/spike-ui/fixtures/sounds/thumbs");
 
     let packs = vec![
@@ -730,14 +899,15 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
     );
 }
 
-fn render_real_family_props_and_character_library<S: Screen>(w: &S) {
+fn render_family_props_and_character_library<S: Screen>(w: &S) {
     let root = repo_root();
-    let chars_root = root.join("characters");
-    let out_dir = root.join("out/ui-qa");
+    let chars_root = qa_output_dir(&root).join("character-fixtures");
+    character_fixtures::install(&chars_root, &root.join("characters"));
+    let out_dir = qa_output_dir(&root);
 
-    // 1. Discover all 5 real installed character kits: alfred, guy, character_a, character_c, character_b.
+    // 1. Discover all 5 fixture character kits: alfred, alex, sam, pup, kid.
     let discovered = discover_character_packs(&chars_root);
-    for expected in ["alfred", "guy", "character_a", "character_c", "character_b"] {
+    for expected in ["alfred", "alex", "sam", "pup", "kid"] {
         assert!(
             discovered.iter().any(|p| p.id == expected),
             "expected installed kit '{expected}' in {}",
@@ -745,30 +915,30 @@ fn render_real_family_props_and_character_library<S: Screen>(w: &S) {
         );
     }
 
-    // Verify per-state crop_override is respected (e.g., character_b offline/sleeping vs idle).
-    let character_b = character::load(&chars_root.join("character_b")).expect("load character_b");
-    let (_, lulu_idle_crop) = character_b.pose(State::Idle);
-    let (_, lulu_offline_crop) = character_b.pose(State::Offline);
+    // Verify per-state crop_override is respected (e.g., kid offline/sleeping vs idle).
+    let kid = character::load(&chars_root.join("kid")).expect("load kid");
+    let (_, kid_idle_crop) = kid.pose(State::Idle);
+    let (_, kid_offline_crop) = kid.pose(State::Offline);
     assert_ne!(
-        lulu_idle_crop, lulu_offline_crop,
-        "character_b crop_override must yield distinct offline crop"
+        kid_idle_crop, kid_offline_crop,
+        "kid crop_override must yield distinct offline crop"
     );
 
-    // 2. Live switch to real family kit `guy` and render with custom transparent RGBA music prop
+    // 2. Live switch to fixture kit `alex` and render with custom transparent RGBA music prop
     // + unified x=840 Flip Clock right column -> 16-character-family-props.png.
     let mut switcher = CharacterSwitcher::new(vec![chars_root.clone()]).expect("switcher");
     switcher
-        .request_switch(w, "guy", "en")
-        .expect("switch to guy");
+        .request_switch(w, "alex", "en")
+        .expect("switch to alex");
     let loaded = switcher
         .wait_and_apply(w, State::Idle, Duration::from_secs(10))
-        .expect("apply guy");
-    assert_eq!(loaded, "guy");
+        .expect("apply alex");
+    assert_eq!(loaded, "alex");
     assert_eq!(switcher.active_accent(), Some(Rgb(0x6b, 0x8e, 0x7b)));
-    assert!(switcher.active_has_dnd_prop(), "guy must load custom dnd.png prop");
+    assert!(switcher.active_has_dnd_prop(), "alex must load custom dnd.png prop");
     assert!(
         switcher.active_has_music_prop(),
-        "guy must load custom music.png prop"
+        "alex must load custom music.png prop"
     );
     switcher.finish_transition(w);
 
@@ -805,28 +975,28 @@ fn render_real_family_props_and_character_library<S: Screen>(w: &S) {
     assert!(find_gold_ring_center_x_in(&s16, 520, 1280).abs_diff(840) <= 3);
     assert!(
         count_bright_pixels(&s16, 330, 400, 490, 760, 45) > 600,
-        "guy custom SG guitar music.png floor prop should sit cleanly at real-world hip scale on the open right side"
+        "alex custom music.png floor prop should sit cleanly at real-world hip scale on the open right side"
     );
 
-    // Switch live to `character_a`, finish transition, and verify old `guy` + props evicted cleanly.
+    // Switch live to `sam`, finish transition, and verify old `alex` + props evicted cleanly.
     switcher
-        .request_switch(w, "character_a", "en")
-        .expect("switch to character_a");
+        .request_switch(w, "sam", "en")
+        .expect("switch to sam");
     switcher
         .wait_and_apply(w, State::Idle, Duration::from_secs(10))
-        .expect("apply character_a");
+        .expect("apply sam");
     assert_eq!(switcher.active_accent(), Some(Rgb(0x8b, 0x7a, 0xa8)));
     assert!(switcher.active_has_dnd_prop() && switcher.active_has_music_prop());
     switcher.finish_transition(w);
     assert_eq!(switcher.outgoing_decoded_bytes(), 0);
-    assert_eq!(switcher.last_evicted_id(), Some("guy"));
+    assert_eq!(switcher.last_evicted_id(), Some("alex"));
 
     // Clean up music prop before rendering Character Library.
     w.set_music(None);
 
-    // 3. Render Character Library (pure #000000, character stage OFF) showing all 5 real kits
+    // 3. Render Character Library (pure #000000, character stage OFF) showing all 5 fixture kits
     // with compact downscaled portrait thumbnails (NOT 1024x1024), active gold ring, and toggles.
-    let order = ["alfred", "guy", "character_a", "character_c", "character_b"];
+    let order = ["alfred", "alex", "sam", "pup", "kid"];
     let mut tiles = Vec::with_capacity(order.len());
     for id in order {
         let pack = discovered
@@ -846,14 +1016,14 @@ fn render_real_family_props_and_character_library<S: Screen>(w: &S) {
             name: pack.name.clone(),
             bg: Color::from_rgb_u8(pack.background.0, pack.background.1, pack.background.2),
             thumb,
-            active: pack.id == "guy",
-            enabled: pack.id != "character_b",
+            active: pack.id == "alex",
+            enabled: pack.id != "kid",
             ..Default::default()
         });
     }
 
     w.set_character_library_tiles(&tiles);
-    w.set_character_ready_text("New kit ready · character_b");
+    w.set_character_ready_text("New kit ready · Kid");
     w.set_character_visible(true); // Prove Character Library NEVER shows stage-left character!
     w.set_state("home");
     w.set_page("character-library");
@@ -882,8 +1052,9 @@ fn render_real_family_props_and_character_library<S: Screen>(w: &S) {
 
 fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
     let root = repo_root();
-    let out_dir = root.join("out/ui-qa");
-    let chars_root = root.join("characters");
+    let out_dir = qa_output_dir(&root);
+    let chars_root = qa_output_dir(&root).join("character-fixtures");
+    character_fixtures::install(&chars_root, &root.join("characters"));
     let thumbs_dir = root.join("crates/spike-ui/fixtures/sounds/thumbs");
 
     let running_grandma = JobCardView {
@@ -972,7 +1143,7 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
     // 21. 21-character-library-generating.png + reactive in-place VecModel upsert verification
     let discovered = discover_character_packs(&chars_root);
     let mut char_tiles = Vec::new();
-    for id in ["alfred", "guy", "character_a", "character_c"] {
+    for id in ["alfred", "alex", "sam", "pup"] {
         let pack = discovered
             .iter()
             .find(|p| p.id == id)
@@ -983,7 +1154,7 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
             name: pack.name.clone(),
             bg: Color::from_rgb_u8(pack.background.0, pack.background.1, pack.background.2),
             thumb,
-            active: pack.id == "guy",
+            active: pack.id == "alex",
             enabled: true,
             ..Default::default()
         });
@@ -1000,6 +1171,7 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
         thumb: Image::default(),
         active: false,
         enabled: true,
+        family_group_included: false,
         generating: true,
         stage: "Pose 4/8".into(),
         progress: 0.50,
@@ -1018,8 +1190,8 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
     );
 
     // Simulate off-UI-thread thumbnail decode completing -> in-place VecModel::set_row_data morph!
-    let lulu_pack = discovered.iter().find(|p| p.id == "character_b").unwrap();
-    let settled_thumb = load_portrait_thumbnail(lulu_pack, 204, 280).expect("decode thumb");
+    let kid_pack = discovered.iter().find(|p| p.id == "kid").unwrap();
+    let settled_thumb = load_portrait_thumbnail(kid_pack, 204, 280).expect("decode thumb");
     let settled_idx = w.upsert_character_tile(CharacterTileView {
         id: "grandma".into(),
         name: "Grandma".into(),
@@ -1027,6 +1199,7 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
         thumb: settled_thumb,
         active: false,
         enabled: true,
+        family_group_included: true,
         generating: false,
         stage: String::new(),
         progress: 1.0,
@@ -1102,7 +1275,7 @@ fn load_rgba_png(path: &Path) -> Image {
 
 fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     let root = repo_root();
-    let out_dir = root.join("out/ui-qa");
+    let out_dir = qa_output_dir(&root);
     let yt_dir = root.join("crates/spike-ui/fixtures/youtube");
     let sounds_dir = root.join("crates/spike-ui/fixtures/sounds");
 
@@ -1130,6 +1303,8 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             kind: "light".into(),
             on: true,
             detail: "80%".into(),
+            available: true,
+            level: -1,
         },
         HomeTileView {
             id: "light.living".into(),
@@ -1138,6 +1313,8 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             kind: "light".into(),
             on: true,
             detail: "Warm".into(),
+            available: true,
+            level: -1,
         },
         HomeTileView {
             id: "cover.shades".into(),
@@ -1146,6 +1323,8 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             kind: "blinds".into(),
             on: false,
             detail: "Closed".into(),
+            available: true,
+            level: -1,
         },
         HomeTileView {
             id: "climate.living".into(),
@@ -1154,6 +1333,8 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             kind: "climate".into(),
             on: true,
             detail: "22°".into(),
+            available: true,
+            level: -1,
         },
         HomeTileView {
             id: "switch.espresso".into(),
@@ -1162,6 +1343,8 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             kind: "plug".into(),
             on: false,
             detail: "Off".into(),
+            available: true,
+            level: -1,
         },
         HomeTileView {
             id: "light.nursery".into(),
@@ -1170,16 +1353,20 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             kind: "light".into(),
             on: false,
             detail: "Off".into(),
+            available: true,
+            level: -1,
         },
     ];
     w.set_ha_configured(true);
+    w.set_home_presence(None, "ready");
     w.set_home_scenes(&home_scenes);
     w.set_home_tiles(&home_tiles);
     w.set_page("home-app");
     let s22 = render_and_save(w, &out_dir, "22-home-app-tiles.png");
     let bg22 = pixel_at(&s22, 16, 200);
     assert_eq!((bg22.r, bg22.g, bg22.b), (0, 0, 0), "Home app bg must be #000000");
-    assert!(find_gold_ring_center_x(&s22).abs_diff(640) <= 3);
+    assert!(count_bright_pixels(&s22, 82, 104, 1198, 176, 120) > 250, "scene strip is visible");
+    assert!(count_bright_pixels(&s22, 82, 664, 1198, 760, 85) > 250, "presence strip is visible");
     assert_eq!(count_bright_pixels(&s22, 300, 772, 980, 798, 40), 0);
 
     // 23. 23-youtube-browse.png (3x2 16:9 YouTube browse grid + TV-code link pill + category chips)
@@ -1269,7 +1456,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     // 25. 25-airplay-app.png (Large 360x360 centered hero cover art + controls)
     //     & 25b-music-lyrics.png (Smooth 60 fps split 280x280 left cover + synced lyrics right)
     let airplay_cover = load_rgba_png(&yt_dir.join("airplay-cover.png"));
-    w.set_airplay_meta("quack-ops Kitchen", true);
+    w.set_airplay_meta("Quack Display", true);
     w.set_music(Some(&MusicView {
         title: "Midnight in the Greenhouse".into(),
         artist: "Nils Frahm".into(),
@@ -1317,6 +1504,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     // 26. 26-quack-settings.png (Two-column Mint obsidian Settings + LevelBar + Atomic Undo)
     w.set_character_name("Alfred");
     w.set_quack_settings(&QuackSettingsView {
+        presence_auto_sync: true,
         clock_face: "flip".into(),
         apps_layout: "carousel".into(),
         speech_pace: "normal".into(),

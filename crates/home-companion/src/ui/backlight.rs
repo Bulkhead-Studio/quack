@@ -113,6 +113,12 @@ impl Awake {
         self.asleep = None;
     }
 
+    /// Ends the awake period immediately (used when Night mode is manually toggled on from the
+    /// Control Tray so dim night brightness and sleeping layout take effect at once).
+    pub fn clear_awake(&mut self) {
+        self.until = None;
+    }
+
     pub fn is_asleep(&self) -> bool {
         self.asleep.is_some()
     }
@@ -230,6 +236,11 @@ impl Backlight {
         self.current
     }
 
+    /// The device's maximum hardware brightness value.
+    pub fn max(&self) -> u32 {
+        self.max
+    }
+
     pub fn set(&mut self, level: u32) {
         self.write(level, true);
     }
@@ -320,6 +331,11 @@ mod tests {
         a.end_sleep();
         assert!(!a.is_asleep());
         assert!(!a.is_awake(s(3000)));
+        a.wake(s(3500));
+        assert!(a.is_awake(s(3600)));
+        a.clear_awake();
+        assert!(!a.is_awake(s(3600)));
+        assert!(!a.is_asleep());
     }
 
     #[test]

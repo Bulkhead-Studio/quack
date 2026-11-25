@@ -11,8 +11,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use character::{Animation, Character, Crop, Rgb, State};
@@ -119,7 +120,7 @@ fn load_prop(path: &Path, bg: Rgb) -> Image {
 /// The link's QR code as a picture of the page's 264 px square: dark modules on ivory, each
 /// module a whole number of pixels (centred; the quiet zone takes the rest), so no module is
 /// drawn wider than another.
-fn qr_image(text: &str) -> Option<Image> {
+pub(crate) fn qr_image(text: &str) -> Option<Image> {
     const SIZE: usize = 264;
     let (side, modules) = crate::ha::link::qr_modules(text)?;
     let k = (SIZE / side).max(1);
@@ -1093,6 +1094,19 @@ pub struct Ui<S: Screen> {
     /// Hides the volume HUD.
     volume_timer: Timer,
     wifi_timer: Timer,
+    /// Polls background Wi-Fi cache updates back onto the UI thread without stalling it.
+    wifi_sync_timer: Timer,
+    /// Lock-free / mutex-cached Wi-Fi SSID and signal bars populated on a background thread
+    /// so opening the Control Tray has 0 ms UI-thread stall.
+    wifi_cache: Arc<WifiCache>,
+    wifi_seen_rev: Cell<u64>,
+    /// Background-refreshed cache for Bluetooth (`btproxy.service` / BlueZ) and camera shutter
+    /// state so the UI thread never spawns `systemctl` or calls blocking `evdev` ioctls.
+    bt_cache: Arc<BtProxyCache>,
+    bt_seen_rev: Cell<u64>,
+    /// Optional listener notified when Night mode is manually toggled from the Control Tray
+    /// so `QuackRuntime` stays single source of truth.
+    night_override_cb: RefCell<Option<Box<dyn Fn(bool)>>>,
     mic_timer: Timer,
     /// Hides the controls over a mirrored screen that fills the panel.
     mirror_timer: Timer,
@@ -1444,6 +1458,12 @@ impl<S: Screen> Ui<S> {
             frame_timer: Timer::default(),
             volume_timer: Timer::default(),
             wifi_timer: Timer::default(),
+            wifi_sync_timer: Timer::default(),
+            wifi_cache: Arc::new(WifiCache::new()),
+            wifi_seen_rev: Cell::new(0),
+            bt_cache: Arc::new(BtProxyCache::new()),
+            bt_seen_rev: Cell::new(0),
+            night_override_cb: RefCell::new(None),
             mic_timer: Timer::default(),
             mirror_timer: Timer::default(),
             undo_timer: Timer::default(),
@@ -1736,7 +1756,10 @@ impl<S: Screen> Ui<S> {
         let (ui, tx) = (Rc::downgrade(self), self.core.clone());
         self.screen.on_control_tile(move |key| {
             let Some(ui) = ui.upgrade() else { return };
-            ui.wake(WakeSource::Touch);
+            // Do not call wake(Touch) on Night toggle: manual Night must dim immediately, not wait 60s.
+            if key != "night" {
+                ui.wake(WakeSource::Touch);
+            }
             match key.as_str() {
                 "airplay" | "mic" => {
                     let _ = tx.send(CoreEvent::Ui(UiEvent::ControlTile(key)));
@@ -1850,6 +1873,12 @@ impl<S: Screen> Ui<S> {
                 ui.open_control();
             }
         });
+        let ui = Rc::downgrade(self);
+        self.screen.on_control_refresh(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.refresh_control_preview();
+            }
+        });
         let tx = self.core.clone();
         self.screen.on_control_volume(move |v| {
             let r = crate::volume::VolumeRequest::Set(v.clamp(0, 100) as u8);
@@ -1858,9 +1887,7 @@ impl<S: Screen> Ui<S> {
         let ui = Rc::downgrade(self);
         self.screen.on_control_brightness(move |v| {
             if let Some(ui) = ui.upgrade() {
-                ui.desk.borrow_mut().brightness_manual = Some(v.clamp(5, 100) as u8);
-                ui.refresh_control();
-                ui.step();
+                ui.set_brightness_immediate(v.clamp(5, 100) as u8);
             }
         });
         let ui = Rc::downgrade(self);
@@ -1908,9 +1935,11 @@ impl<S: Screen> Ui<S> {
         self.screen.on_music_previous(move || {
             let _ = tx.send(CoreEvent::Ui(UiEvent::MusicPrevious));
         });
-        let tx = self.core.clone();
+        let ui = Rc::downgrade(self);
         self.screen.on_suspend_confirmed(move || {
-            let _ = tx.send(CoreEvent::Ui(UiEvent::Suspend));
+            if let Some(ui) = ui.upgrade() && !ui.video_keeps_awake() {
+                ui.send(UiEvent::Suspend);
+            }
         });
         let tx = self.core.clone();
         self.screen.on_tap(move || {
@@ -2363,7 +2392,7 @@ impl<S: Screen> Ui<S> {
     /// Vol+ and Vol− together outside "Casa": the screen to sleep now (backlight 0), until
     /// the next wake. home-companion keeps listening.
     pub fn sleep(&self) {
-        if self.opts.demo.is_some() || super::webview::visible() {
+        if self.opts.demo.is_some() || super::webview::visible() || self.video_keeps_awake() {
             return;
         }
         log::info!(event = "screen_sleep"; "screen: to sleep (Vol+ and Vol- together)");
@@ -2434,13 +2463,19 @@ impl<S: Screen> Ui<S> {
             let mut m = self.motion.borrow_mut();
             // "Casa" or a mirrored screen covers the home: the character stays still, the
             // backlight bright.
-            let casa = super::webview::visible() || self.mirror_shown();
+            let video = self.video_keeps_awake();
+            if video {
+                m.awake.wake(now);
+            }
+            let casa = super::webview::visible() || video;
             let awake = m.awake.is_awake(now) && !casa;
             let show = m.seq.show(now, awake);
             let dim_home = !casa
                 && m.loading_until.is_none()
                 && matches!(self.view.get(), Phase::Home | Phase::Offline);
-            // The light sensor's levels (or the configured ones); night mode caps them.
+            // The light sensor's levels (or the configured ones). An explicit manual brightness
+            // drag is never clamped by `night_levels`; only automatic brightness respects the
+            // night/DND ceiling.
             let mut levels = self
                 .auto
                 .borrow()
@@ -2449,9 +2484,7 @@ impl<S: Screen> Ui<S> {
                 .unwrap_or(self.opts.screen.levels);
             if let Some(p) = self.desk.borrow().brightness_manual {
                 levels = manual_levels(self.opts.screen.levels, p);
-            }
-            // Night, or do not disturb: the night's ceiling (the view excepted).
-            if (night || self.dnd_on()) && !casa {
+            } else if (night || self.dnd_on()) && !casa {
                 levels = levels.min(self.opts.screen.night_levels);
             }
             let level = if m.awake.is_asleep() && !casa {
@@ -2488,6 +2521,31 @@ impl<S: Screen> Ui<S> {
         } else if !moving && self.frame_timer.running() {
             self.frame_timer.stop();
         }
+    }
+
+    /// Immediately sets manual hardware brightness (0 ms fade), eliminating the 1500 ms
+    /// fade-reset storm during slider drags and bypassing `night_levels` clamping.
+    pub fn set_brightness_immediate(&self, percent: u8) {
+        let pct = percent.clamp(5, 100);
+        self.desk.borrow_mut().brightness_manual = Some(pct);
+        self.fade.set(None);
+        self.fade_timer.stop();
+        let levels = manual_levels(self.opts.screen.levels, pct);
+        if self.opts.demo.is_none() {
+            super::backlight::set_screen_off(false);
+            self.motion.borrow_mut().backlight.set(levels.active);
+        }
+        self.refresh_control();
+    }
+
+    /// Registers a listener invoked whenever Night mode is manually toggled from the Control Tray.
+    pub fn on_night_override_changed(&self, f: impl Fn(bool) + 'static) {
+        *self.night_override_cb.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// True when Night mode is currently active (scheduled or manually overridden).
+    pub fn is_night_active(&self) -> bool {
+        self.desk.borrow().night_now
     }
 
     /// The backlight towards `level`: a fade (backlight.rs, [`FADE`]), at once to and from 0.
@@ -3325,21 +3383,95 @@ impl<S: Screen> Ui<S> {
             });
     }
 
-    /// The Wi-Fi bars now and every 15 s (page headers, control center); a fixed 3 in demo mode.
+    /// The Wi-Fi bars & SSID now and every 15 s (page headers, control center); a fixed 3 in
+    /// demo mode. All `iw` subprocess probes run on a background thread so the Slint UI thread
+    /// never blocks.
     pub fn start_wifi(&self) {
         if self.opts.demo.is_some() {
             self.screen.set_wifi_level(3);
             return;
         }
+        self.trigger_wifi_refresh();
         let ui = self.this.borrow().clone();
-        let read = move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.screen.set_wifi_level(wifi_level("wlan0").unwrap_or(-1));
-            }
-        };
-        read();
         self.wifi_timer
-            .start(TimerMode::Repeated, Duration::from_secs(15), read);
+            .start(TimerMode::Repeated, Duration::from_secs(15), move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.sync_wifi_from_cache();
+                    ui.trigger_wifi_refresh();
+                }
+            });
+    }
+
+    /// Spawn a background probe for `wlan0` SSID + signal bars, `btproxy.service` / BlueZ, and
+    /// camera lens shutter (coalesced via `AtomicBool`), then schedule a lightweight UI-thread
+    /// cache sync without ever blocking the UI thread.
+    fn trigger_wifi_refresh(&self) {
+        if self.opts.demo.is_some() {
+            return;
+        }
+        if self.wifi_cache.try_start_refresh() {
+            let cache = Arc::clone(&self.wifi_cache);
+            let spawn_res = std::thread::Builder::new()
+                .name("quack-wifi-probe".into())
+                .spawn(move || {
+                    let ssid = wifi_ssid("wlan0");
+                    let level = wifi_level("wlan0").unwrap_or(-1);
+                    cache.finish_refresh(ssid, level);
+                });
+            if spawn_res.is_err() {
+                self.wifi_cache.abort_refresh();
+            }
+        }
+        if self.bt_cache.try_start_refresh() {
+            let bt_cache = Arc::clone(&self.bt_cache);
+            let probe_camera = self.camera;
+            let spawn_res = std::thread::Builder::new()
+                .name("quack-hw-probe".into())
+                .spawn(move || {
+                    let bt = probe_bt_status();
+                    let covered = if probe_camera {
+                        probe_lens_covered()
+                    } else {
+                        None
+                    };
+                    bt_cache.finish_refresh(bt, covered);
+                });
+            if spawn_res.is_err() {
+                self.bt_cache.abort_refresh();
+            }
+        }
+        let ui = self.this.borrow().clone();
+        self.wifi_sync_timer
+            .start(TimerMode::SingleShot, Duration::from_millis(180), move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.sync_wifi_from_cache();
+                }
+            });
+    }
+
+    /// Apply any newer background Wi-Fi, Bluetooth proxy, or camera shutter results onto the UI thread.
+    fn sync_wifi_from_cache(&self) {
+        let wifi_rev = self.wifi_cache.revision();
+        let bt_rev = self.bt_cache.revision();
+        let wifi_changed = wifi_rev != self.wifi_seen_rev.get();
+        let bt_changed = bt_rev != self.bt_seen_rev.get();
+        if !wifi_changed && !bt_changed {
+            return;
+        }
+        if wifi_changed {
+            self.wifi_seen_rev.set(wifi_rev);
+            *self.wifi_name.borrow_mut() = self.wifi_cache.ssid();
+            self.screen.set_wifi_level(self.wifi_cache.level());
+        }
+        if bt_changed {
+            self.bt_seen_rev.set(bt_rev);
+        }
+        if self.screen.get_control_open() {
+            self.refresh_control();
+        }
+        if wifi_changed && self.screen.get_page() == "setup" {
+            self.refresh_desk();
+        }
     }
 
     /// The cloud services' use: the core's estimate came in (it changes after each
@@ -3472,8 +3604,23 @@ impl<S: Screen> Ui<S> {
             UiCommand::Volume(p) => self.show_volume(p),
             UiCommand::VolumeNow(p) => {
                 self.volume.set(p);
-                self.screen.set_volume(p, false);
+                if self.opts.quack_managed_character {
+                    self.screen.set_volume_level(p);
+                } else {
+                    self.screen.set_volume(p, false);
+                }
             }
+            UiCommand::Brightness(percent) => self.set_brightness_immediate(percent),
+            UiCommand::QuackNight(on) => {
+                self.desk.borrow_mut().night_override = Some(on);
+                if on {
+                    self.motion.borrow_mut().awake.clear_awake();
+                }
+                self.update_night(Instant::now());
+                self.refresh_control();
+                self.step();
+            }
+            UiCommand::PackReady(announcement) => self.screen.show_pack_ready(&announcement),
             UiCommand::ScreenOff => self.screen_off(),
             UiCommand::TakePhoto => {
                 if let Some(me) = self.this.borrow().upgrade() {
@@ -3495,9 +3642,11 @@ impl<S: Screen> Ui<S> {
                 }
             }
             UiCommand::Suspending => {
-                self.screen.set_settings_open(false);
-                self.motion.borrow_mut().awake.sleep(Instant::now());
-                self.step();
+                if !self.video_keeps_awake() {
+                    self.screen.set_settings_open(false);
+                    self.motion.borrow_mut().awake.sleep(Instant::now());
+                    self.step();
+                }
             }
             UiCommand::Resumed => {
                 self.wake(WakeSource::Resume);
@@ -3639,6 +3788,12 @@ impl<S: Screen> Ui<S> {
             .set_music(d.music.as_ref().filter(|_| d.mirror.is_none()));
     }
 
+    fn video_keeps_awake(&self) -> bool {
+        matches!(self.screen.get_page().as_str(), "cameras" | "youtube" | "quack-youtube")
+            || super::webview::youtube_visible()
+            || self.mirror_shown()
+    }
+
     /// The mirrored screen is the page on screen (it keeps the backlight up, like "Casa").
     fn mirror_shown(&self) -> bool {
         self.desk.borrow().mirror.is_some() && self.screen.get_page() == super::mirror::PAGE
@@ -3713,6 +3868,7 @@ impl<S: Screen> Ui<S> {
         let touched = self.desk.borrow().touched;
         let music_on = self.desk.borrow().music.is_some();
         if page != "home"
+            && !self.video_keeps_awake()
             && !(page == "music" && music_on)
             && page != "setup"
             && page != "welcome"
@@ -3829,11 +3985,11 @@ impl<S: Screen> Ui<S> {
     /// The camera tile: a photo in a thread (about 2 s), then shown over everything for
     /// [`SHOT_SHOWN`] in the camera's frame and kept in `<state>/photos` (Andrea, 2026-11-15).
     fn take_photo(self: &Rc<Self>) {
-        if !self.camera || self.photo_rx.borrow().is_some() {
+        if !self.camera || !self.camera_allowed() || self.photo_rx.borrow().is_some() {
             return;
         }
-        // The cover may have closed since the tiles were drawn: no black photo.
-        if super::camera::lens_covered() == Some(true) {
+        // Use background-cached shutter state (never block the UI thread with evdev ioctls).
+        if self.bt_cache.lens_covered() == Some(true) {
             self.refresh_control();
             return;
         }
@@ -4183,13 +4339,32 @@ impl<S: Screen> Ui<S> {
         self.refresh_update();
     }
 
+    fn camera_allowed(&self) -> bool {
+        !self.opts.quack_managed_character || self.screen.camera_allow()
+    }
+
     /// The camera page (the control center's tile, "fammi una foto" with `countdown`).
+    /// Never a silent no-op in Quack mode: if the camera is disabled or shutter is closed,
+    /// closes the Control Tray and opens Settings so the user sees `Allow Camera` / shutter status.
     pub fn open_camera(self: &Rc<Self>, countdown: bool) {
         if !self.camera {
+            if self.opts.quack_managed_character {
+                self.wake(WakeSource::Touch);
+                self.screen.set_control_open(false);
+                self.screen.set_page("quack-settings");
+                self.on_page("quack-settings");
+            }
             return;
         }
         self.wake(WakeSource::Touch);
         self.screen.set_control_open(false);
+        if !self.camera_allowed() {
+            if self.opts.quack_managed_character {
+                self.screen.set_page("quack-settings");
+                self.on_page("quack-settings");
+            }
+            return;
+        }
         if self.screen.get_page() != "camera" {
             self.screen.set_page("camera");
             self.on_page("camera");
@@ -4202,8 +4377,9 @@ impl<S: Screen> Ui<S> {
     /// The live picture on (or the cover's notice), with the page's timer.
     fn camera_start(self: &Rc<Self>) {
         self.cam_used.set(Instant::now());
+        self.trigger_wifi_refresh();
         if self.cam_live.borrow().is_none() {
-            if super::camera::lens_covered() == Some(true) {
+            if !self.camera_allowed() || self.bt_cache.lens_covered() == Some(true) {
                 self.screen.set_camera(None, "covered", "");
             } else {
                 match super::camera::Live::start() {
@@ -4254,7 +4430,7 @@ impl<S: Screen> Ui<S> {
 
     /// 15 times a second while the page is there: the newest frame, the countdown, the cover.
     fn camera_tick(self: &Rc<Self>) {
-        if self.screen.get_page() != "camera" {
+        if self.screen.get_page() != "camera" || !self.camera_allowed() {
             self.camera_stop();
             return;
         }
@@ -4284,9 +4460,11 @@ impl<S: Screen> Ui<S> {
             }
             count = n.to_string();
         }
-        // The cover, once a second: closed, the live picture stops; opened, it starts.
+        // The cover, once a second (polled off-UI-thread via `bt_cache`): closed, the live picture
+        // stops; opened, it starts.
         if self.cam_seq.get() % 15 == 0 || self.cam_live.borrow().is_none() {
-            let covered = super::camera::lens_covered() == Some(true);
+            self.trigger_wifi_refresh();
+            let covered = self.bt_cache.lens_covered() == Some(true);
             if covered && self.cam_live.borrow().is_some() {
                 self.cam_live.borrow_mut().take();
                 self.cam_count.set(None);
@@ -4429,24 +4607,41 @@ impl<S: Screen> Ui<S> {
         self.on_page("photos");
     }
 
+    /// Refreshes Control Tray tiles during a live top-edge pull WITHOUT setting `control_open = true`
+    /// mid-drag (so the pull `TouchArea` stays mounted until release).
+    pub fn refresh_control_preview(&self) {
+        *self.wifi_name.borrow_mut() = self.wifi_cache.ssid();
+        self.refresh_control();
+        self.trigger_wifi_refresh();
+    }
+
     /// The control center comes down (the pull from the top, here or over "Casa").
+    /// Uses the background-cached Wi-Fi SSID, Bluetooth proxy state, and camera shutter state
+    /// immediately (0 ms UI-thread stall) and kicks off an async refresh in the background.
     pub fn open_control(&self) {
-        *self.wifi_name.borrow_mut() = wifi_ssid("wlan0");
+        *self.wifi_name.borrow_mut() = self.wifi_cache.ssid();
         self.wake(WakeSource::Touch);
         self.screen.set_control_open(true);
         self.refresh_control();
+        self.trigger_wifi_refresh();
     }
 
-    /// The control center's tiles from what is true now.
+    /// The control center's tiles from what is true now (0 ms UI-thread I/O).
     fn refresh_control(&self) {
         if self.opts.demo.is_some() {
             return;
         }
+        let bt_status = self.bt_cache.status();
+        let lens_covered = self.bt_cache.lens_covered();
+        let bluetooth = match bt_status {
+            BtStatus::Absent => None,
+            BtStatus::BtProxy { active } | BtStatus::BlueZ { active } => Some(active),
+        };
         let st = {
             let d = self.desk.borrow();
             super::control::ControlState {
                 wifi: self.wifi_name.borrow().clone(),
-                bluetooth: None,
+                bluetooth,
                 airplay: d.control_airplay.clone().map(|s| s.unwrap_or_default()),
                 mic_on: d.mic_on,
                 mic_switch_off: d.mic_switch_off,
@@ -4458,7 +4653,7 @@ impl<S: Screen> Ui<S> {
                     use super::control::Camera;
                     if self.photo_rx.borrow().is_some() {
                         Camera::Busy
-                    } else if super::camera::lens_covered() == Some(true) {
+                    } else if lens_covered == Some(true) {
                         Camera::Covered
                     } else {
                         Camera::Ready
@@ -4473,7 +4668,65 @@ impl<S: Screen> Ui<S> {
         let pct = pct.unwrap_or_else(|| self.brightness_percent());
         let l = self.locale.borrow();
         let w = |k: &str| l.text(k).to_string();
-        let tiles = super::control::tiles(&st, &w);
+        let mut tiles = super::control::tiles(&st, &w);
+
+        // Adapt the Bluetooth tile to live `btproxy.service` / BlueZ status, or hide it cleanly
+        // when neither exists (shifting HA into slot 1 so Night/DND stay fixed at slots 4 & 5).
+        match bt_status {
+            BtStatus::BtProxy { active } => {
+                if let Some(t) = tiles.iter_mut().find(|t| t.key == "bluetooth") {
+                    t.label = "Bluetooth Proxy".to_string();
+                    t.status = if active { "Active" } else { "Off" }.to_string();
+                    t.on = active;
+                    t.enabled = true;
+                    t.tappable = false;
+                }
+            }
+            BtStatus::BlueZ { active } => {
+                if let Some(t) = tiles.iter_mut().find(|t| t.key == "bluetooth") {
+                    t.status = if active { "Active" } else { "Off" }.to_string();
+                    t.on = active;
+                    t.enabled = true;
+                    t.tappable = false;
+                }
+            }
+            BtStatus::Absent => {
+                if let Some(bt_idx) = tiles.iter().position(|t| t.key == "bluetooth") {
+                    if let Some(ha_idx) = tiles.iter().position(|t| t.key == "ha") {
+                        let ha_tile = tiles.remove(ha_idx);
+                        tiles[bt_idx] = ha_tile;
+                    } else {
+                        tiles.remove(bt_idx);
+                    }
+                }
+            }
+        }
+
+        // In Quack mode, keep the Camera tile clear and tappable (never a silent no-op):
+        // show "Shutter closed" / "Off" / "Ready" from the non-blocking cache.
+        if self.opts.quack_managed_character {
+            if let Some(t) = tiles.iter_mut().find(|t| t.key == "camera") {
+                if self.photo_rx.borrow().is_some() {
+                    t.on = true;
+                } else if lens_covered == Some(true) {
+                    t.status = "Shutter closed".to_string();
+                    t.on = false;
+                    t.enabled = true;
+                    t.tappable = true;
+                } else if !self.camera_allowed() {
+                    t.status = "Off".to_string();
+                    t.on = false;
+                    t.enabled = true;
+                    t.tappable = true;
+                } else {
+                    t.status = "Ready".to_string();
+                    t.on = true;
+                    t.enabled = true;
+                    t.tappable = true;
+                }
+            }
+        }
+
         self.screen.set_control(
             self.screen.get_control_open(),
             &tiles,
@@ -4490,37 +4743,47 @@ impl<S: Screen> Ui<S> {
         ((now as u64 * 100 / full as u64).clamp(5, 100)) as u8
     }
 
-    /// The control center's Notte: the other one now, until the schedule agrees.
+    /// The control center's Night toggle: switches Night mode immediately (closes the tray and
+    /// clears the 60 s awake timer when turning Night ON so dim layout + sleeping pose land at once).
     fn toggle_night(&self) {
-        {
+        let next_night = {
             let mut d = self.desk.borrow_mut();
-            let now = d.night_now;
-            d.night_override = Some(!now);
-            log::info!(event = "night", on = !now, by = "control"; "night mode {} (control center)", if now { "off" } else { "on" });
+            let next = !d.night_now;
+            d.night_override = Some(next);
+            log::info!(event = "night", on = next, by = "control"; "night mode {} (control center)", if next { "on" } else { "off" });
+            next
+        };
+        if next_night {
+            self.motion.borrow_mut().awake.clear_awake();
+            self.screen.set_control_open(false);
         }
         self.update_night(Instant::now());
         self.refresh_control();
         self.step();
+        if let Some(cb) = self.night_override_cb.borrow().as_ref() {
+            cb(next_night);
+        }
     }
 
     fn update_night(&self, now: Instant) -> bool {
         let (on, start, end) = self.desk.borrow().night;
         let hour = local_now().3 as u32;
         let scheduled = self.opts.demo.is_none() && is_night(hour, on, start, end);
-        let night = {
+        let (night, forced_on) = {
             let mut d = self.desk.borrow_mut();
             // The control center's choice lasts until the schedule says the same.
-            if d.night_override == Some(scheduled) {
+            if !self.opts.quack_managed_character && d.night_override == Some(scheduled) {
                 d.night_override = None;
             }
-            d.night_override.unwrap_or(scheduled)
+            let effective = d.night_override.unwrap_or(scheduled);
+            (effective, d.night_override == Some(true))
         };
         let awake = {
             let m = self.motion.borrow();
             m.awake.is_awake(now) || m.loading_until.is_some()
         };
         let shown = night
-            && !awake
+            && (!awake || forced_on)
             && matches!(self.view.get(), Phase::Home | Phase::Offline)
             && self.screen.get_page() == "home";
         let mut d = self.desk.borrow_mut();
@@ -4585,7 +4848,8 @@ impl<S: Screen> Ui<S> {
         if self.link.borrow().is_some() || self.opts.demo.is_some() {
             return;
         }
-        *self.wifi_name.borrow_mut() = wifi_ssid("wlan0");
+        *self.wifi_name.borrow_mut() = self.wifi_cache.ssid();
+        self.trigger_wifi_refresh();
         self.refresh_desk();
         let name = self.character.name.clone();
         let (setup, no_url) = {
@@ -4798,6 +5062,9 @@ impl<S: Screen> Ui<S> {
     }
 
     fn on_page(self: &Rc<Self>, page: &str) {
+        if self.video_keeps_awake() {
+            self.step();
+        }
         if self
             .back_pending
             .take()
@@ -6138,7 +6405,7 @@ impl<S: Screen> Ui<S> {
     }
 
     fn screen_off_by(&self, by: &str) {
-        if self.opts.demo.is_some() {
+        if self.opts.demo.is_some() || self.video_keeps_awake() {
             return;
         }
         if super::webview::visible() {
@@ -6289,8 +6556,198 @@ pub fn parse_wifi_level(text: &str) -> i32 {
     }
 }
 
+/// Background-refreshed cache for Wi-Fi SSID and signal strength so the Slint UI thread
+/// never calls `std::process::Command::output()` synchronously (e.g. during live top-edge pull).
+struct WifiCache {
+    ssid: Mutex<Option<String>>,
+    level: AtomicI32,
+    refreshing: AtomicBool,
+    revision: AtomicU64,
+}
+
+impl WifiCache {
+    fn new() -> Self {
+        Self {
+            ssid: Mutex::new(None),
+            level: AtomicI32::new(-1),
+            refreshing: AtomicBool::new(false),
+            revision: AtomicU64::new(0),
+        }
+    }
+
+    fn try_start_refresh(&self) -> bool {
+        self.refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn finish_refresh(&self, ssid: Option<String>, level: i32) {
+        if let Ok(mut guard) = self.ssid.lock() {
+            *guard = ssid;
+        }
+        self.level.store(level, Ordering::Release);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        self.refreshing.store(false, Ordering::Release);
+    }
+
+    fn abort_refresh(&self) {
+        self.refreshing.store(false, Ordering::Release);
+    }
+
+    fn ssid(&self) -> Option<String> {
+        self.ssid.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn level(&self) -> i32 {
+        self.level.load(Ordering::Acquire)
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+}
+
+/// Live Bluetooth backend status probed off the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BtStatus {
+    /// Neither `btproxy.service` nor BlueZ is installed/present on this host.
+    Absent,
+    /// `yuzi-co/btproxy` (`btproxy.service`) is installed on this device.
+    BtProxy { active: bool },
+    /// Standard BlueZ Bluetooth adapter is present.
+    BlueZ { active: bool },
+}
+
+impl BtStatus {
+    fn to_u8(self) -> u8 {
+        match self {
+            BtStatus::Absent => 0,
+            BtStatus::BtProxy { active: false } => 1,
+            BtStatus::BtProxy { active: true } => 2,
+            BtStatus::BlueZ { active: false } => 3,
+            BtStatus::BlueZ { active: true } => 4,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => BtStatus::BtProxy { active: false },
+            2 => BtStatus::BtProxy { active: true },
+            3 => BtStatus::BlueZ { active: false },
+            4 => BtStatus::BlueZ { active: true },
+            _ => BtStatus::Absent,
+        }
+    }
+}
+
+/// Lock-free background-refreshed cache for Bluetooth proxy (`btproxy.service`) / BlueZ status
+/// and camera lens shutter state so opening or dragging the Control Tray has 0 ms UI-thread I/O.
+struct BtProxyCache {
+    status: AtomicU8,
+    /// 0 = unknown (`None`), 1 = open (`Some(false)`), 2 = covered (`Some(true)`).
+    lens: AtomicU8,
+    refreshing: AtomicBool,
+    revision: AtomicU64,
+}
+
+impl BtProxyCache {
+    fn new() -> Self {
+        Self {
+            status: AtomicU8::new(BtStatus::Absent.to_u8()),
+            lens: AtomicU8::new(0),
+            refreshing: AtomicBool::new(false),
+            revision: AtomicU64::new(0),
+        }
+    }
+
+    fn try_start_refresh(&self) -> bool {
+        self.refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn finish_refresh(&self, status: BtStatus, lens_covered: Option<bool>) {
+        self.status.store(status.to_u8(), Ordering::Release);
+        let lens_val = match lens_covered {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        self.lens.store(lens_val, Ordering::Release);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        self.refreshing.store(false, Ordering::Release);
+    }
+
+    fn abort_refresh(&self) {
+        self.refreshing.store(false, Ordering::Release);
+    }
+
+    fn status(&self) -> BtStatus {
+        BtStatus::from_u8(self.status.load(Ordering::Acquire))
+    }
+
+    fn lens_covered(&self) -> Option<bool> {
+        match self.lens.load(Ordering::Acquire) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+}
+
+fn systemd_service_active(unit: &str) -> bool {
+    std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Probes `btproxy.service` (Unit 01 kernel-HCI proxy) or BlueZ off the UI thread.
+fn probe_bt_status() -> BtStatus {
+    let btproxy_installed = Path::new("/etc/systemd/system/btproxy.service").exists()
+        || Path::new("/usr/lib/systemd/system/btproxy.service").exists()
+        || Path::new("/lib/systemd/system/btproxy.service").exists()
+        || Path::new("/etc/btproxy/config.json").exists();
+    if btproxy_installed {
+        return BtStatus::BtProxy {
+            active: systemd_service_active("btproxy.service"),
+        };
+    }
+    let has_hci = std::fs::read_dir("/sys/class/bluetooth")
+        .ok()
+        .is_some_and(|mut rd| rd.next().is_some());
+    let bluez_installed = Path::new("/usr/lib/systemd/system/bluetooth.service").exists()
+        || Path::new("/lib/systemd/system/bluetooth.service").exists();
+    if has_hci && bluez_installed {
+        return BtStatus::BlueZ {
+            active: systemd_service_active("bluetooth.service"),
+        };
+    }
+    BtStatus::Absent
+}
+
+/// Reads the camera shutter state off the UI thread: prefers the `quack-camera-gate` tmpfs file
+/// (`/run/quack-camera/shutter`), falling back to the evdev `SW_CAMERA_LENS_COVER` ioctl.
+fn probe_lens_covered() -> Option<bool> {
+    if let Ok(raw) = std::fs::read_to_string("/run/quack-camera/shutter") {
+        match raw.trim() {
+            "closed" => return Some(true),
+            "open" => return Some(false),
+            _ => {}
+        }
+    }
+    super::camera::lens_covered()
+}
+
 /// The network a Wi-Fi interface is on (`iw dev <if> info`: nl80211 GET_INTERFACE, no privilege
-/// needed); None without `iw` or a network.
+/// needed); None without `iw` or a network. Called only from background threads.
 fn wifi_ssid(interface: &str) -> Option<String> {
     let out = std::process::Command::new("/usr/sbin/iw")
         .args(["dev", interface, "info"])
@@ -6724,6 +7181,150 @@ mod tests {
             assert_eq!(p("\tsignal: -70 dBm"), 2);
             assert_eq!(p("\tsignal: -82 dBm"), 1);
         }
+
+        #[test]
+        fn wifi_cache_coalesces_and_updates_without_blocking() {
+            let cache = super::WifiCache::new();
+            assert_eq!(cache.ssid(), None);
+            assert_eq!(cache.level(), -1);
+            assert_eq!(cache.revision(), 0);
+            assert!(cache.try_start_refresh());
+            assert!(!cache.try_start_refresh(), "concurrent probe must coalesce");
+            cache.finish_refresh(Some("QuackNet".into()), 4);
+            assert_eq!(cache.ssid().as_deref(), Some("QuackNet"));
+            assert_eq!(cache.level(), 4);
+            assert_eq!(cache.revision(), 1);
+            assert!(cache.try_start_refresh(), "refreshable again after finish");
+            cache.abort_refresh();
+            assert!(cache.try_start_refresh(), "refreshable again after abort");
+        }
+
+        #[test]
+        fn bt_proxy_cache_coalesces_and_tracks_shutter_without_blocking() {
+            let cache = super::BtProxyCache::new();
+            assert_eq!(cache.status(), super::BtStatus::Absent);
+            assert_eq!(cache.lens_covered(), None);
+            assert_eq!(cache.revision(), 0);
+            assert!(cache.try_start_refresh());
+            assert!(!cache.try_start_refresh(), "concurrent probe must coalesce");
+            cache.finish_refresh(super::BtStatus::BtProxy { active: true }, Some(false));
+            assert_eq!(cache.status(), super::BtStatus::BtProxy { active: true });
+            assert_eq!(cache.lens_covered(), Some(false));
+            assert_eq!(cache.revision(), 1);
+            assert!(cache.try_start_refresh());
+            cache.finish_refresh(super::BtStatus::BlueZ { active: false }, Some(true));
+            assert_eq!(cache.status(), super::BtStatus::BlueZ { active: false });
+            assert_eq!(cache.lens_covered(), Some(true));
+            assert_eq!(cache.revision(), 2);
+        }
+    }
+
+    #[test]
+    fn immediate_brightness_writes_hardware_and_bypasses_night_clamp_and_night_toggles_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "home-companion-bright-night-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bl_path = dir.join("brightness");
+        std::fs::write(&bl_path, "600").unwrap();
+        std::fs::write(dir.join("max_brightness"), "4095").unwrap();
+
+        let prepared = super::super::renderer::prepare_fb(
+            super::super::renderer::Kind::Headless,
+            Path::new(""),
+            0,
+        )
+        .unwrap();
+        let character =
+            Rc::new(character::load(&character::repo_characters().join("alfred")).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opts = UiOptions {
+            locales: locale::repo_locales(),
+            language: "en".into(),
+            sample_weather: false,
+            demo: None,
+            screen: ScreenOptions {
+                backlight: dir.display().to_string(),
+                animations: false,
+                ..Default::default()
+            },
+            state_dir: Some(dir.clone()),
+            ha_linked: false,
+            ha_host: None,
+            setup_at_start: false,
+            first_start: crate::settings::FirstStart {
+                language: false,
+                home_assistant: false,
+            },
+            link: None,
+            update: None,
+            quack_managed_character: true,
+        };
+        let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+        ui.show(Phase::Home);
+        let seen_night = Rc::new(Cell::new(None));
+        let seen_clone = Rc::clone(&seen_night);
+        ui.on_night_override_changed(move |on| seen_clone.set(Some(on)));
+
+        // Open control tray, then toggle Night ON: tray closes & Night applies immediately.
+        ui.open_control();
+        assert!(ui.screen.get_control_open());
+        if ui.is_night_active() {
+            ui.toggle_night();
+            ui.open_control();
+        }
+        ui.toggle_night();
+        assert!(ui.is_night_active());
+        assert!(ui.desk.borrow().night_shown);
+        assert!(!ui.screen.get_control_open());
+        assert_eq!(seen_night.get(), Some(true));
+
+        // Explicit manual brightness drag writes hardware immediately (0 ms fade) and is NOT
+        // clamped by night_levels!
+        ui.set_brightness_immediate(90);
+        let written: u32 = std::fs::read_to_string(&bl_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            written > 3000,
+            "manual 90% brightness must write immediately without night clamp, got {written}"
+        );
+        ui.step();
+        let after_step: u32 = std::fs::read_to_string(&bl_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            after_step > 3000,
+            "step() must not clamp explicit manual brightness to night_levels, got {after_step}"
+        );
+
+        // Each video surface remains open and at its active level after the page idle
+        // deadline, including if the display was asleep when the surface appeared.
+        for page in ["cameras", "youtube", super::super::mirror::PAGE] {
+            if page == super::super::mirror::PAGE {
+                ui.set_mirror(Some(MirrorInfo { source: "Test sender".into(), width: 640, height: 480 }));
+            }
+            Screen::set_page(&ui.screen, page);
+            ui.desk.borrow_mut().touched = Some(Instant::now() - PAGE_IDLE - Duration::from_secs(1));
+            ui.motion.borrow_mut().awake.sleep(Instant::now());
+            ui.tick_clock();
+            assert_eq!(ui.screen.get_page(), page);
+            ui.sleep();
+            ui.screen_off();
+            ui.screen.invoke_suspend_confirmed();
+            assert!(!ui.motion.borrow().awake.is_asleep(), "{page}");
+            assert_eq!(ui.motion.borrow().backlight.current(), Some(after_step), "{page}");
+            assert!(!rx.try_iter().any(|event| matches!(event, CoreEvent::Ui(UiEvent::Suspend))), "{page}");
+        }
+
+        drop(ui);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

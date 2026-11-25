@@ -19,7 +19,7 @@
 //!   (`local_path = NULL`, metadata + `archive_uri` preserved), and archive re-hydration.
 //! - Safe ready prompt fenced by `turn_id` and `presentation_id`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,11 +31,15 @@ use image::imageops::FilterType;
 use image::{ImageFormat, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
 
 use crate::jobs::{JobRegistry, JobStatus};
 use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
 use crate::session::SessionManager;
-use crate::state::{SoundPackEntry, SoundsCatalog, normalize_subject};
+use crate::state::{
+    SoundImage, SoundPackEntry, SoundPackTomlManifest, SoundTake, SoundsCatalog,
+    normalize_lang_tag, normalize_subject,
+};
 
 pub const TOTAL_BUDGET_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const STAGING_CAP_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
@@ -375,6 +379,53 @@ pub struct AudioInfo {
     pub duration_ms: u64,
 }
 
+/// Typed notification emitted when a background `sounds.create` job installs a Pack.
+/// Bridge Integration consumes this at a safe audio boundary to announce readiness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackReadyEvent {
+    pub pack_id: String,
+    pub subject: String,
+    pub title: String,
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
+    pub lang: String,
+    #[serde(default)]
+    pub is_new_take: bool,
+}
+
+impl PackReadyEvent {
+    pub fn title_for_lang(&self, lang: &str) -> String {
+        let base = normalize_lang_tag(lang);
+        if let Some(t) = self.titles.get(&base).filter(|s| !s.trim().is_empty()) {
+            return t.trim().to_string();
+        }
+        if let Some(t) = self.titles.get("en").filter(|s| !s.trim().is_empty()) {
+            return t.trim().to_string();
+        }
+        self.title.clone()
+    }
+
+    /// Natural localized ready announcement (`"Hey, the [X] sound is ready!"`).
+    pub fn announcement(&self, lang: &str) -> String {
+        let base = normalize_lang_tag(lang);
+        let name = self.title_for_lang(&base);
+        match base.as_str() {
+            "he" => format!("היי, הצליל של {name} מוכן!"),
+            "ru" => format!("Эй, звук «{name}» готов!"),
+            _ => format!("Hey, the {} sound is ready!", name.to_lowercase()),
+        }
+    }
+}
+
+/// Optional localized metadata and take-append options for `sounds.create`.
+#[derive(Debug, Clone, Default)]
+pub struct CreatePackMetadata {
+    pub titles: BTreeMap<String, String>,
+    pub aliases: BTreeMap<String, Vec<String>>,
+    pub lang: Option<String>,
+    pub add_take: bool,
+}
+
 /// Pure-Rust async Pack creation, LRU cache, and archive re-hydration manager.
 pub struct SoundsPipeline {
     root_dir: PathBuf,
@@ -389,6 +440,8 @@ pub struct SoundsPipeline {
     jobs: Arc<Mutex<HashMap<String, CreateJobRecord>>>,
     pending_by_key: Arc<Mutex<HashMap<String, String>>>,
     cancelled_jobs: Arc<Mutex<HashMap<String, bool>>>,
+    ready_tx: broadcast::Sender<PackReadyEvent>,
+    pending_ready: Arc<Mutex<VecDeque<PackReadyEvent>>>,
 }
 
 impl SoundsPipeline {
@@ -405,13 +458,14 @@ impl SoundsPipeline {
         job_registry: Arc<JobRegistry>,
     ) -> Result<Self, String> {
         let root_dir = root_dir.into();
-        std::fs::create_dir_all(root_dir.join("staging"))
+        std::fs::create_dir_all(&root_dir)
+            .map_err(|e| format!("create packs root dir: {e}"))?;
+        std::fs::create_dir_all(root_dir.join(".staging"))
             .map_err(|e| format!("create staging dir: {e}"))?;
-        std::fs::create_dir_all(root_dir.join("installed"))
-            .map_err(|e| format!("create installed dir: {e}"))?;
         if let Some(ref adir) = archive_dir {
             std::fs::create_dir_all(adir).map_err(|e| format!("create archive dir: {e}"))?;
         }
+        let (ready_tx, _) = broadcast::channel(32);
         let pipeline = Self {
             root_dir,
             archive_dir,
@@ -425,18 +479,32 @@ impl SoundsPipeline {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             pending_by_key: Arc::new(Mutex::new(HashMap::new())),
             cancelled_jobs: Arc::new(Mutex::new(HashMap::new())),
+            ready_tx,
+            pending_ready: Arc::new(Mutex::new(VecDeque::new())),
         };
         // Crash recovery: discard any orphaned staging directories left from prior crashes.
         let _ = pipeline.recover_staging();
         Ok(pipeline)
     }
 
-    pub fn staging_dir(&self) -> PathBuf {
-        self.root_dir.join("staging")
+    /// Subscribe to live `PackReadyEvent` notifications emitted as background packs finish.
+    pub fn subscribe_ready(&self) -> broadcast::Receiver<PackReadyEvent> {
+        self.ready_tx.subscribe()
     }
 
+    /// Pop the next unread `PackReadyEvent` (non-blocking, safe for UI/Core polling).
+    pub fn pop_ready_event(&self) -> Option<PackReadyEvent> {
+        self.pending_ready.lock().unwrap().pop_front()
+    }
+
+    pub fn staging_dir(&self) -> PathBuf {
+        self.root_dir.join(".staging")
+    }
+
+    /// Unified Pack install directory (`<packs_dir>/<id>/`) so newly created packs are
+    /// immediately discoverable and playable with zero path mismatch.
     pub fn installed_dir(&self) -> PathBuf {
-        self.root_dir.join("installed")
+        self.root_dir.clone()
     }
 
     pub fn archive_dir(&self) -> Option<&Path> {
@@ -445,17 +513,18 @@ impl SoundsPipeline {
 
     /// Crash-recovery cleanup: remove all leftover staging directories without touching installed Packs.
     pub fn recover_staging(&self) -> Result<usize, String> {
-        let staging = self.staging_dir();
         let mut removed = 0usize;
-        if let Ok(entries) = std::fs::read_dir(&staging) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(&p);
-                } else {
-                    let _ = std::fs::remove_file(&p);
+        for staging in [self.staging_dir(), self.root_dir.join("staging")] {
+            if let Ok(entries) = std::fs::read_dir(&staging) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                    removed += 1;
                 }
-                removed += 1;
             }
         }
         Ok(removed)
@@ -468,14 +537,55 @@ impl SoundsPipeline {
         qualifier: Option<&str>,
         pinned: bool,
     ) -> Result<(CreateJobRecord, bool), String> {
+        self.enqueue_create_with_metadata(
+            subject,
+            qualifier,
+            pinned,
+            CreatePackMetadata::default(),
+        )
+    }
+
+    /// Enqueue a `sounds.create` job to append a brand-new `(visual, audio)` take onto an existing Pack.
+    pub fn enqueue_create_new_take(
+        self: &Arc<Self>,
+        subject: &str,
+        qualifier: Option<&str>,
+        pinned: bool,
+        lang: Option<String>,
+    ) -> Result<(CreateJobRecord, bool), String> {
+        self.enqueue_create_with_metadata(
+            subject,
+            qualifier,
+            pinned,
+            CreatePackMetadata {
+                lang,
+                add_take: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Enqueue a `sounds.create` job with optional localized `titles`, `aliases`, and `add_take`.
+    pub fn enqueue_create_with_metadata(
+        self: &Arc<Self>,
+        subject: &str,
+        qualifier: Option<&str>,
+        pinned: bool,
+        metadata: CreatePackMetadata,
+    ) -> Result<(CreateJobRecord, bool), String> {
         let norm_subject = normalize_subject(subject);
         if norm_subject.is_empty() {
             return Err("subject must not be empty".into());
         }
         let norm_qual = qualifier.map(normalize_subject).filter(|q| !q.is_empty());
-        let dedupe_key = match &norm_qual {
+        let base_key = match &norm_qual {
             Some(q) => format!("{norm_subject}::{q}"),
             None => norm_subject.clone(),
+        };
+        let dedupe_key = if metadata.add_take {
+            format!("{base_key}::new_take")
+        } else {
+            base_key
         };
 
         // Deduplicate / coalesce identical pending requests.
@@ -510,6 +620,7 @@ impl SoundsPipeline {
 
         let display_label = match record.qualifier.as_deref() {
             Some(q) => format!("Creating \"{} {}\"", title_case(&record.subject), q),
+            None if metadata.add_take => format!("Adding new take for \"{}\"", title_case(&record.subject)),
             None => format!("Creating \"{}\"", title_case(&record.subject)),
         };
         let _ = self.job_registry.register(
@@ -535,7 +646,8 @@ impl SoundsPipeline {
         let qual = record.qualifier.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
-            this.run_job(&jid, &subj, qual.as_deref(), pinned).await;
+            this.run_job(&jid, &subj, qual.as_deref(), pinned, metadata)
+                .await;
         });
 
         Ok((record, false))
@@ -548,7 +660,24 @@ impl SoundsPipeline {
         qualifier: Option<&str>,
         pinned: bool,
     ) -> Result<CreateJobRecord, String> {
-        let (rec, _) = self.enqueue_create(subject, qualifier, pinned)?;
+        self.create_and_wait_with_metadata(
+            subject,
+            qualifier,
+            pinned,
+            CreatePackMetadata::default(),
+        )
+        .await
+    }
+
+    /// Execute a `sounds.create` job with metadata directly and wait for completion.
+    pub async fn create_and_wait_with_metadata(
+        self: &Arc<Self>,
+        subject: &str,
+        qualifier: Option<&str>,
+        pinned: bool,
+        metadata: CreatePackMetadata,
+    ) -> Result<CreateJobRecord, String> {
+        let (rec, _) = self.enqueue_create_with_metadata(subject, qualifier, pinned, metadata)?;
         for _ in 0..500 {
             if let Some(cur) = self.job_status(&rec.job_id)
                 && !matches!(cur.state, CreateJobState::Pending)
@@ -658,16 +787,25 @@ impl SoundsPipeline {
             manifest.total_bytes,
             manifest.last_used_unix,
         )?;
-        self.catalog.register_pack(SoundPackEntry {
-            id: manifest.id.clone(),
-            subject: manifest.subject.clone(),
-            title: manifest.title.clone(),
-            qualifier: manifest.qualifier.clone(),
-            generated: manifest.generated,
-            pinned: manifest.pinned,
-            visual_path: dest.join(&manifest.visual_file).display().to_string(),
-            takes: vec![format!("{}-take-1", manifest.id)],
+        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
+            let vp = dest.join(&manifest.visual_file).display().to_string();
+            let ap = dest.join(&manifest.audio_file).display().to_string();
+            let mut titles = BTreeMap::new();
+            titles.insert("en".into(), manifest.title.clone());
+            SoundPackEntry {
+                id: manifest.id.clone(),
+                subject: manifest.subject.clone(),
+                title: manifest.title.clone(),
+                titles,
+                qualifier: manifest.qualifier.clone(),
+                generated: manifest.generated,
+                pinned: manifest.pinned,
+                visual_path: vp.clone(),
+                images: vec![SoundImage::new(format!("{}-img-1", manifest.id), vp)],
+                takes: vec![SoundTake::new(format!("{}-take-1", manifest.id), ap)],
+            }
         });
+        self.catalog.register_pack(entry);
 
         Ok(manifest)
     }
@@ -707,10 +845,24 @@ impl SoundsPipeline {
         self.jobs.lock().unwrap().get(job_id).cloned()
     }
 
-    async fn run_job(&self, job_id: &str, subject: &str, qualifier: Option<&str>, pinned: bool) {
+    async fn run_job(
+        &self,
+        job_id: &str,
+        subject: &str,
+        qualifier: Option<&str>,
+        pinned: bool,
+        metadata: CreatePackMetadata,
+    ) {
         let stage_path = self.staging_dir().join(job_id);
+        let is_new_take = metadata.add_take;
+        let lang = metadata
+            .lang
+            .as_deref()
+            .map(normalize_lang_tag)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "en".to_string());
         let result = self
-            .execute_pipeline(job_id, &stage_path, subject, qualifier, pinned)
+            .execute_pipeline(job_id, &stage_path, subject, qualifier, pinned, &metadata)
             .await;
 
         // Always clean up staging path if still present (failure, cancellation, or leftover).
@@ -718,28 +870,53 @@ impl SoundsPipeline {
             let _ = tokio::fs::remove_dir_all(&stage_path).await;
         }
 
-        let mut jobs = self.jobs.lock().unwrap();
-        if let Some(rec) = jobs.get_mut(job_id) {
-            self.pending_by_key.lock().unwrap().remove(&rec.dedupe_key);
-            match result {
-                Ok((manifest, ready_decision)) => {
-                    self.job_registry.mark_ready(job_id, &manifest.id);
-                    rec.state = CreateJobState::Installed;
-                    rec.pack_id = Some(manifest.id);
-                    rec.ready_decision = Some(ready_decision);
-                    rec.error = None;
-                }
-                Err(err) if err == "cancelled" => {
-                    let _ = self.job_registry.cancel(job_id);
-                    rec.state = CreateJobState::Cancelled;
-                    rec.error = Some(err);
-                }
-                Err(err) => {
-                    self.job_registry.mark_failed(job_id, &err);
-                    rec.state = CreateJobState::Failed;
-                    rec.error = Some(err);
+        let mut ready_event: Option<PackReadyEvent> = None;
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(rec) = jobs.get_mut(job_id) {
+                self.pending_by_key.lock().unwrap().remove(&rec.dedupe_key);
+                match result {
+                    Ok((manifest, titles, ready_decision)) => {
+                        self.job_registry.mark_ready(job_id, &manifest.id);
+                        rec.state = CreateJobState::Installed;
+                        rec.pack_id = Some(manifest.id.clone());
+                        rec.ready_decision = Some(ready_decision);
+                        rec.error = None;
+                        let title = titles
+                            .get(&lang)
+                            .or_else(|| titles.get("en"))
+                            .cloned()
+                            .unwrap_or_else(|| manifest.title.clone());
+                        ready_event = Some(PackReadyEvent {
+                            pack_id: manifest.id,
+                            subject: manifest.subject,
+                            title,
+                            titles,
+                            lang,
+                            is_new_take,
+                        });
+                    }
+                    Err(err) if err == "cancelled" => {
+                        let _ = self.job_registry.cancel(job_id);
+                        rec.state = CreateJobState::Cancelled;
+                        rec.error = Some(err);
+                    }
+                    Err(err) => {
+                        self.job_registry.mark_failed(job_id, &err);
+                        rec.state = CreateJobState::Failed;
+                        rec.error = Some(err);
+                    }
                 }
             }
+        }
+        if let Some(evt) = ready_event {
+            let mut q = self.pending_ready.lock().unwrap();
+            if q.len() >= 16 {
+                q.pop_front();
+            }
+            q.push_back(evt.clone());
+            drop(q);
+            let _ = self.ready_tx.send(evt);
         }
     }
 
@@ -760,7 +937,8 @@ impl SoundsPipeline {
         subject: &str,
         qualifier: Option<&str>,
         pinned: bool,
-    ) -> Result<(PackManifest, ReadyPromptDecision), String> {
+        metadata: &CreatePackMetadata,
+    ) -> Result<(PackManifest, BTreeMap<String, String>, ReadyPromptDecision), String> {
         if self.is_cancelled(job_id) {
             return Err("cancelled".into());
         }
@@ -825,15 +1003,173 @@ impl SoundsPipeline {
             None => title_case(subject),
         };
 
-        tokio::fs::write(stage_path.join(&visual_file), &compact_visual_bytes)
+        let existing_dest = self.installed_dir().join(&pack_id);
+        let mut toml_images: Vec<SoundImage> = Vec::new();
+        let mut toml_takes: Vec<SoundTake> = Vec::new();
+        let mut titles: BTreeMap<String, String> = BTreeMap::new();
+        let mut aliases_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+        // When adding a new take to an existing pack on disk, carry over existing files & manifest lists.
+        if metadata.add_take && existing_dest.is_dir() {
+            let _ = copy_dir_files(&existing_dest, stage_path);
+            if let Ok(prev_toml_raw) = std::fs::read_to_string(existing_dest.join("pack.toml"))
+                && let Ok(prev) = toml::from_str::<SoundPackTomlManifest>(&prev_toml_raw)
+            {
+                titles = prev.titles;
+                aliases_map = prev.aliases;
+                toml_images = prev.images;
+                toml_takes = prev.takes;
+            } else if let Ok(prev_entry) = SoundPackEntry::from_pack_dir(&existing_dest) {
+                titles = prev_entry.titles;
+                for img in prev_entry.images {
+                    let rel = Path::new(&img.path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&visual_file)
+                        .to_string();
+                    toml_images.push(SoundImage {
+                        path: rel,
+                        thumb_path: img.thumb_path.and_then(|p| {
+                            Path::new(&p)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(String::from)
+                        }),
+                        ..img
+                    });
+                }
+                for take in prev_entry.takes {
+                    let rel = Path::new(&take.path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&audio_file)
+                        .to_string();
+                    toml_takes.push(SoundTake { path: rel, ..take });
+                }
+            }
+        }
+
+        for (k, v) in &metadata.titles {
+            let tag = normalize_lang_tag(k);
+            if !tag.is_empty() && !v.trim().is_empty() {
+                titles.insert(tag, v.trim().to_string());
+            }
+        }
+        titles.entry("en".into()).or_insert_with(|| title.clone());
+        let (default_en, default_he, default_ru) = multilingual_aliases_for(subject);
+        for (lang_key, default_str) in [
+            ("en", default_en.as_str()),
+            ("he", default_he.as_str()),
+            ("ru", default_ru.as_str()),
+        ] {
+            let entry = aliases_map.entry(lang_key.into()).or_default();
+            if entry.is_empty() && !default_str.is_empty() {
+                for tok in default_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    entry.push(tok.to_string());
+                }
+            }
+        }
+        for (k, list) in &metadata.aliases {
+            let tag = normalize_lang_tag(k);
+            if !tag.is_empty() {
+                let entry = aliases_map.entry(tag).or_default();
+                for item in list {
+                    let clean = item.trim().to_string();
+                    if !clean.is_empty() && !entry.contains(&clean) {
+                        entry.push(clean);
+                    }
+                }
+            }
+        }
+
+        let new_img_idx = toml_images.len() + 1;
+        let new_take_idx = toml_takes.len() + 1;
+        let staged_visual_name = if metadata.add_take && !toml_images.is_empty() {
+            format!("visual-{new_img_idx}.{visual_ext}")
+        } else {
+            visual_file.clone()
+        };
+        let staged_audio_name = if metadata.add_take && !toml_takes.is_empty() {
+            format!("take-{new_take_idx}.{}", audio_info.extension)
+        } else {
+            audio_file.clone()
+        };
+
+        tokio::fs::write(stage_path.join(&staged_visual_name), &compact_visual_bytes)
             .await
             .map_err(|e| format!("write staged visual: {e}"))?;
+        if !stage_path.join(&visual_file).exists() {
+            tokio::fs::write(stage_path.join(&visual_file), &compact_visual_bytes)
+                .await
+                .map_err(|e| format!("write staged primary visual: {e}"))?;
+        }
         tokio::fs::write(stage_path.join(&thumb_file), &thumb_bytes_vec)
             .await
             .map_err(|e| format!("write staged thumb: {e}"))?;
-        tokio::fs::write(stage_path.join(&audio_file), &audio.bytes)
+        tokio::fs::write(stage_path.join(&staged_audio_name), &audio.bytes)
             .await
             .map_err(|e| format!("write staged audio: {e}"))?;
+        if !stage_path.join(&audio_file).exists() {
+            tokio::fs::write(stage_path.join(&audio_file), &audio.bytes)
+                .await
+                .map_err(|e| format!("write staged primary audio: {e}"))?;
+        }
+
+        let new_img_id = format!("{pack_id}-img-{new_img_idx}");
+        toml_images.push(SoundImage {
+            id: new_img_id.clone(),
+            path: staged_visual_name.clone(),
+            thumb_path: Some(thumb_file.clone()),
+            caption: None,
+            generated: visual.generated,
+            provenance: Some(visual.provenance.clone()),
+        });
+        toml_takes.push(SoundTake {
+            id: format!("{pack_id}-take-{new_take_idx}"),
+            path: staged_audio_name.clone(),
+            labels: BTreeMap::new(),
+            image_id: Some(new_img_id),
+            duration_ms: audio_info.duration_ms,
+            generated: audio.generated,
+            provenance: Some(audio.provenance.clone()),
+        });
+
+        let toml_manifest = SoundPackTomlManifest {
+            schema_version: 2,
+            id: pack_id.clone(),
+            subject: subject.trim().to_string(),
+            title: title.clone(),
+            titles: titles.clone(),
+            aliases: aliases_map.clone(),
+            qualifier: qualifier
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            tags: match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(q) => vec![
+                    q.to_string(),
+                    if visual.generated || audio.generated {
+                        "generated".into()
+                    } else {
+                        "curated".into()
+                    },
+                ],
+                None => vec![if visual.generated || audio.generated {
+                    "generated".into()
+                } else {
+                    "curated".into()
+                }],
+            },
+            generated: visual.generated || audio.generated,
+            pinned,
+            images: toml_images,
+            takes: toml_takes,
+        };
+        let toml_text =
+            toml::to_string_pretty(&toml_manifest).map_err(|e| format!("serialize pack.toml: {e}"))?;
+        tokio::fs::write(stage_path.join("pack.toml"), toml_text.as_bytes())
+            .await
+            .map_err(|e| format!("write staged pack.toml: {e}"))?;
 
         let mut manifest = PackManifest {
             schema_version: 1,
@@ -851,10 +1187,18 @@ impl SoundsPipeline {
             audio_file: audio_file.clone(),
             visual_format: visual_format.clone(),
             audio_format: audio_info.format.clone(),
-            visual_sha256: visual_sha256.clone(),
+            visual_sha256: if metadata.add_take && stage_path.join(&visual_file).is_file() {
+                sha256_hex(&std::fs::read(stage_path.join(&visual_file)).unwrap_or_else(|_| compact_visual_bytes.clone()))
+            } else {
+                visual_sha256.clone()
+            },
             thumb_sha256: Some(thumb_sha256),
             thumb_bytes,
-            audio_sha256: audio_sha256.clone(),
+            audio_sha256: if metadata.add_take && stage_path.join(&audio_file).is_file() {
+                sha256_hex(&std::fs::read(stage_path.join(&audio_file)).unwrap_or_else(|_| audio.bytes.clone()))
+            } else {
+                audio_sha256.clone()
+            },
             width,
             height,
             sample_rate: audio_info.sample_rate,
@@ -903,7 +1247,7 @@ impl SoundsPipeline {
         // of unpinned packs ONLY — preserving SQLite FTS5 rows with `local_path = NULL`!
         self.evict_for_install(manifest.total_bytes, manifest.pinned, &pack_id)?;
 
-        // 8. Atomic install into `installed/<pack_id>` preserving working packs on error.
+        // 8. Atomic install directly into `<packs_dir>/<pack_id>` preserving working packs on error.
         let dest = self.installed_dir().join(&pack_id);
         let backup = self.installed_dir().join(format!(".{pack_id}.prev"));
         if backup.exists() {
@@ -926,7 +1270,21 @@ impl SoundsPipeline {
         }
 
         // 9. Update SQLite FTS5 Pack index + live hot Sounds catalog.
-        let (aliases_en, aliases_he, aliases_ru) = multilingual_aliases_for(&manifest.subject);
+        let aliases_en = aliases_map
+            .get("en")
+            .map(|v| v.join(", "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_en);
+        let aliases_he = aliases_map
+            .get("he")
+            .map(|v| v.join(", "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_he);
+        let aliases_ru = aliases_map
+            .get("ru")
+            .map(|v| v.join(", "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_ru);
         let tags = match &manifest.qualifier {
             Some(q) => format!("{q} {}", if manifest.generated { "generated" } else { "curated" }),
             None => if manifest.generated { "generated" } else { "curated" }.to_string(),
@@ -955,16 +1313,23 @@ impl SoundsPipeline {
             audio_format: manifest.audio_format.clone(),
         })?;
 
-        self.catalog.register_pack(SoundPackEntry {
-            id: manifest.id.clone(),
-            subject: manifest.subject.clone(),
-            title: manifest.title.clone(),
-            qualifier: manifest.qualifier.clone(),
-            generated: manifest.generated,
-            pinned: manifest.pinned,
-            visual_path: dest.join(&manifest.visual_file).display().to_string(),
-            takes: vec![format!("{}-take-1", manifest.id)],
+        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
+            let vp = dest.join(&manifest.visual_file).display().to_string();
+            let ap = dest.join(&manifest.audio_file).display().to_string();
+            SoundPackEntry {
+                id: manifest.id.clone(),
+                subject: manifest.subject.clone(),
+                title: manifest.title.clone(),
+                titles: titles.clone(),
+                qualifier: manifest.qualifier.clone(),
+                generated: manifest.generated,
+                pinned: manifest.pinned,
+                visual_path: vp.clone(),
+                images: vec![SoundImage::new(format!("{}-img-1", manifest.id), vp)],
+                takes: vec![SoundTake::new(format!("{}-take-1", manifest.id), ap)],
+            }
         });
+        self.catalog.register_pack(entry);
 
         // 10. Turn-ID & Presentation-ID fencing for Ready prompt.
         let (orig_turn, orig_pres) = {
@@ -978,7 +1343,7 @@ impl SoundsPipeline {
             ReadyPromptDecision::BackgroundInstalledFenced
         };
 
-        Ok((manifest, decision))
+        Ok((manifest, titles, decision))
     }
 
     /// Enforce installed cap & pinned reserve by LRU-evicting unpinned local media files only.
@@ -1069,6 +1434,11 @@ impl SoundsPipeline {
         for entry in entries.flatten() {
             let p = entry.path();
             if !p.is_dir() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && (name.starts_with('.') || name == "staging" || name == "archive")
+            {
                 continue;
             }
             let manifest_path = p.join("manifest.json");
@@ -1704,5 +2074,81 @@ mod tests {
         let frog_after = pack_index.get("frog").unwrap().unwrap();
         assert!(frog_after.local_path.is_some(), "local_path restored after rehydration");
         assert!(catalog.get_pack("frog").is_some());
+    }
+
+    #[tokio::test]
+    async fn unified_pack_dir_writes_pack_toml_emits_ready_event_and_appends_new_take() {
+        let dir = tempdir().unwrap();
+        let catalog = Arc::new(SoundsCatalog::empty());
+        let pack_index = Arc::new(PackIndex::open(&dir.path().join("packs.db")).unwrap());
+        let sessions = Arc::new(SessionManager::default());
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                dir.path().join("packs"),
+                None,
+                PackBudget::default(),
+                Arc::new(FixtureVisualProvider::default()),
+                Arc::new(FixtureAudioProvider::default()),
+                catalog.clone(),
+                pack_index.clone(),
+                sessions,
+                Arc::new(JobRegistry::new()),
+            )
+            .unwrap(),
+        );
+
+        let mut rx = pipeline.subscribe_ready();
+        let mut titles = BTreeMap::new();
+        titles.insert("en".into(), "Cat".into());
+        titles.insert("he".into(), "חתול".into());
+        titles.insert("ru".into(), "Кот".into());
+        let rec = pipeline
+            .create_and_wait_with_metadata(
+                "cat",
+                None,
+                false,
+                CreatePackMetadata {
+                    titles,
+                    aliases: BTreeMap::new(),
+                    lang: Some("he".into()),
+                    add_take: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(rec.state, CreateJobState::Installed), "{rec:?}");
+
+        // Unified install directory is `<packs_dir>/<id>/` with `pack.toml` + real WAV + JPEG.
+        let pack_dir = dir.path().join("packs/cat");
+        assert!(pack_dir.join("pack.toml").is_file());
+        assert!(pack_dir.join("visual.jpg").is_file());
+        assert!(pack_dir.join("audio.wav").is_file());
+
+        let evt = rx.try_recv().expect("PackReadyEvent broadcast");
+        assert_eq!(evt.pack_id, "cat");
+        assert_eq!(evt.title_for_lang("he"), "חתול");
+        assert!(evt.announcement("en").contains("cat"));
+        assert!(evt.announcement("he").contains("חתול"));
+        assert!(pipeline.pop_ready_event().is_some());
+
+        // Appending a new take preserves take 1 and adds take 2 + image 2.
+        let rec2 = pipeline
+            .create_and_wait_with_metadata(
+                "cat",
+                None,
+                false,
+                CreatePackMetadata {
+                    lang: Some("en".into()),
+                    add_take: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(rec2.state, CreateJobState::Installed), "{rec2:?}");
+        let entry = catalog.get_pack("cat").unwrap();
+        assert_eq!(entry.takes.len(), 2);
+        assert_eq!(entry.images.len(), 2);
+        assert_eq!(entry.title_for_lang("ru"), "Кот");
     }
 }

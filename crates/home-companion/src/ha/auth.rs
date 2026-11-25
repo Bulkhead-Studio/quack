@@ -408,6 +408,16 @@ impl Auth {
 
     /// The linked tokens, refreshed if they expire within a minute; `Ok(None)` when not linked.
     pub fn linked_tokens(&self) -> Result<Option<Tokens>, TokenError> {
+        self.linked_tokens_inner(false)
+    }
+
+    pub fn force_refresh(&self) -> Result<String, TokenError> {
+        self.linked_tokens_inner(true)?
+            .map(|tokens| tokens.access_token)
+            .ok_or_else(|| TokenError::Missing("Home Assistant OAuth is not linked".into()))
+    }
+
+    fn linked_tokens_inner(&self, force: bool) -> Result<Option<Tokens>, TokenError> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let t = match load(&self.auth_file) {
             Ok(Some(t)) => t,
@@ -419,10 +429,10 @@ impl Auth {
                 )));
             }
         };
-        if t.expires_at > now_secs() + MARGIN {
+        if !force && t.expires_at > now_secs() + MARGIN {
             return Ok(Some(t));
         }
-        match refresh(&self.url, &t) {
+        match refresh(self.token_origin(&t), &t) {
             Ok(n) => {
                 if let Err(e) = save(&self.auth_file, &n) {
                     log::warn!(event = "ha_auth"; "{}: {e}", self.auth_file.display());
@@ -458,11 +468,19 @@ impl Auth {
         }
     }
 
+    fn token_origin<'a>(&'a self, tokens: &'a Tokens) -> &'a str {
+        if self.url.trim().is_empty() {
+            &tokens.hass_url
+        } else {
+            &self.url
+        }
+    }
+
     /// Settings → Home Assistant → unlink: revoked in Home Assistant (best effort), file removed.
     pub fn unlink(&self) {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(Some(t)) = load(&self.auth_file)
-            && let Err(e) = revoke(&self.url, &t)
+            && let Err(e) = revoke(self.token_origin(&t), &t)
         {
             log::warn!(event = "ha_auth"; "Home Assistant: revoke: {e}");
         }

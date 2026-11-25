@@ -270,6 +270,11 @@ struct Raw {
     wake_word: String,
     crop: [u32; 4],
     mouth: [u32; 4],
+    // Optional stage metadata consumed by Quack's family roster.
+    #[serde(rename = "role")]
+    _role: Option<toml::Value>,
+    #[serde(rename = "presence")]
+    _presence: Option<toml::Table>,
     #[serde(default)]
     crop_override: BTreeMap<String, [u32; 4]>,
     colors: BTreeMap<String, String>,

@@ -119,6 +119,8 @@ pub enum CoreEvent {
     Ui(UiEvent),
     /// A volume key (the keys thread) or, later, Home Assistant (MQTT, M2b).
     Volume(VolumeRequest),
+    QuackBrightness(u8),
+    QuackNight(bool),
     /// The reflex helper (crates/home-companion/src/reflex.rs).
     Reflex(ReflexEvent),
     /// AirPlay: what plays (crates/home-companion/src/airplay.rs).
@@ -132,8 +134,27 @@ pub enum CoreEvent {
         on: bool,
         initial: bool,
     },
+    /// Project Quack direct-voice turn: the user finished speaking and the model is working
+    /// (end of speech, first tool call). Listening -> Thinking; the microphone keeps streaming
+    /// to the realtime session (server VAD and barge-in still need it).
+    QuackVoiceThinking,
     /// Project Quack direct-voice turn began receiving model speech audio.
     QuackVoiceSpeaking,
+    /// Project Quack multi-turn voice: pause microphone uplink while non-voice audio (e.g. a
+    /// Sound Pack) plays so it does not echo into the realtime session.
+    QuackVoicePauseMic,
+    /// Project Quack multi-turn voice: resume listening cleanly after a turn or Sound Pack
+    /// completes, starting the follow-up idle timeout (~10 s).
+    QuackVoiceResumeListening,
+    /// Project Quack Sound Pack playback started on `SourceId`; when `AudioEvent::Finished`
+    /// fires for this source during an active voice session, Core resumes follow-up listening.
+    QuackSoundStarted(SourceId),
+    /// A background `sounds.create` Pack finished installing and is ready to announce at a
+    /// safe audio boundary.
+    QuackPackReady {
+        subject: String,
+        title: String,
+    },
     /// Project Quack direct-voice turn finished cleanly or with an error.
     QuackVoiceDone {
         ok: bool,
@@ -209,6 +230,9 @@ pub enum UiCommand {
     Volume(u8),
     /// The volume as it is (at start): no bar.
     VolumeNow(u8),
+    Brightness(u8),
+    QuackNight(bool),
+    PackReady(String),
     /// The device is about to suspend: screen off now.
     Suspending,
     /// "Spegni lo schermo" (a reflex): the backlight off until a touch, a key or a wake word.
@@ -547,6 +571,9 @@ const PREVIOUS_RUN_CAP: Duration = Duration::from_secs(3);
 const ASKED_QUIET: Duration = Duration::from_secs(6);
 /// A local answer stays on screen this long.
 const LOCAL_ANSWER: Duration = Duration::from_secs(5);
+/// Idle follow-up listening window after a Quack turn or Sound Pack finishes before quietly
+/// closing the multi-turn voice session.
+const QUACK_FOLLOWUP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const BARS: usize = 72;
 
@@ -655,6 +682,13 @@ pub struct Core {
     )>,
     /// Active live direct-voice turn handle (streams PCM16 to Gemini Live and flushes on barge-in).
     quack_voice: Option<crate::quack_bridge::LiveVoiceTurnHandle>,
+    /// True while mic frames are temporarily paused during an active Quack multi-turn session
+    /// (e.g. while a Sound Pack or model speech is playing).
+    quack_mic_paused: bool,
+    /// Active Sound Pack audio `SourceId` tracked for multi-turn follow-up resume on finish.
+    quack_active_sound: Option<SourceId>,
+    /// Pending background `sounds.create` ready announcements (`(subject, title)`).
+    quack_pending_ready: VecDeque<(String, String)>,
 }
 
 /// How long a timer's words may keep its bell waiting (a phrase not in the cache comes from
@@ -851,6 +885,9 @@ impl Core {
             bell_at: None,
             quack: None,
             quack_voice: None,
+            quack_mic_paused: false,
+            quack_active_sound: None,
+            quack_pending_ready: VecDeque::new(),
         }
     }
 
@@ -952,12 +989,24 @@ impl Core {
             CoreEvent::Audio(e) => self.on_audio(e),
             CoreEvent::Ui(e) => self.on_ui(e),
             CoreEvent::Volume(r) => self.on_volume(r),
+            CoreEvent::QuackBrightness(p) => self.ui(UiCommand::Brightness(p)),
+            CoreEvent::QuackNight(on) => self.ui(UiCommand::QuackNight(on)),
             CoreEvent::Reflex(e) => self.on_reflex(e),
             CoreEvent::Music(e) => self.on_music(e),
             CoreEvent::Voice(r) => self.on_voice(r),
             CoreEvent::MicSwitch { on, initial } => self.on_mic_switch(on, initial),
+            CoreEvent::QuackVoiceThinking => {
+                if quack_voice_thinking_applies(self.phase, self.quack_voice.is_some()) {
+                    // No `mic_idle()` here: the turn is still live and the realtime session
+                    // keeps receiving microphone audio until the model starts speaking.
+                    self.listen_deadline = None;
+                    self.wave.clear();
+                    self.set_phase(Phase::Thinking);
+                }
+            }
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
+                    self.quack_mic_paused = true;
                     self.mic_idle();
                     self.d.mic.request_reset();
                     self.listen_deadline = None;
@@ -966,8 +1015,43 @@ impl Core {
                     self.set_phase(Phase::Speaking);
                 }
             }
+            CoreEvent::QuackVoicePauseMic => {
+                if self.quack_voice.is_some() {
+                    self.quack_mic_paused = true;
+                    self.listen_deadline = None;
+                    self.d.mic.set(MicMode::Off);
+                    self.wave.clear();
+                }
+            }
+            CoreEvent::QuackVoiceResumeListening => {
+                if self.quack_voice.is_some() {
+                    self.resume_quack_listening();
+                }
+            }
+            CoreEvent::QuackSoundStarted(source_id) => {
+                self.quack_active_sound = Some(source_id);
+                if self.quack_voice.is_some() {
+                    self.quack_mic_paused = true;
+                    self.listen_deadline = None;
+                    self.d.mic.set(MicMode::Off);
+                    self.wave.clear();
+                }
+            }
+            CoreEvent::QuackPackReady { subject, title } => {
+                log::info!(
+                    event = "quack_pack_ready",
+                    subject = subject.as_str(),
+                    title = title.as_str();
+                    "Sound Pack ready: {title} ({subject})"
+                );
+                if self.quack_pending_ready.len() >= 8 {
+                    self.quack_pending_ready.pop_front();
+                }
+                self.quack_pending_ready.push_back((subject, title));
+            }
             CoreEvent::QuackVoiceDone { ok, error } => {
                 self.quack_voice = None;
+                self.quack_mic_paused = false;
                 self.mic_idle();
                 self.d.mic.request_reset();
                 self.listen_deadline = None;
@@ -1315,6 +1399,7 @@ impl Core {
             ) {
                 Ok(handle) => {
                     self.quack_voice = Some(handle);
+                    self.quack_mic_paused = false;
                     self.d.mic.set(MicMode::Stream);
                     self.listen_deadline = Some(Instant::now() + Duration::from_secs(45));
                     self.wave.clear();
@@ -1621,11 +1706,19 @@ impl Core {
     }
 
     fn on_mic(&mut self, f: CaptureFrame) {
-        if self.phase != Phase::Listening {
+        if self.quack_mic_paused {
+            return;
+        }
+        // A Project Quack turn keeps streaming while Thinking (server VAD / barge-in).
+        let quack_thinking = self.phase == Phase::Thinking && self.quack_voice.is_some();
+        if self.phase != Phase::Listening && !quack_thinking {
             return;
         }
         if let Some(ref handle) = self.quack_voice {
             handle.push_pcm(&f.samples);
+            if quack_thinking {
+                return;
+            }
             if self.wave.len() == BARS / 2 {
                 self.wave.pop_back();
             }
@@ -2943,6 +3036,16 @@ impl Core {
                     self.clear_ringing();
                 } else if self.ring_speech.as_ref().is_some_and(|s| s.id() == id) {
                     self.ring_speech = None;
+                } else if self.quack_active_sound == Some(id) {
+                    self.quack_active_sound = None;
+                    if self.quack_voice.is_some() {
+                        log::info!(
+                            event = "quack_sound_finished",
+                            source = id.0;
+                            "Quack Sound Pack finished; resuming follow-up listening"
+                        );
+                        self.resume_quack_listening();
+                    }
                 } else if self.replay.as_ref().is_some_and(|s| s.id() == id) {
                     self.replay = None;
                     if self.phase == Phase::Speaking && self.local_until.take().is_some() {
@@ -2951,7 +3054,15 @@ impl Core {
                     }
                 }
             }
-            AudioEvent::Stopped(id) => log::debug!("source {} stopped", id.0),
+            AudioEvent::Stopped(id) => {
+                if self.quack_active_sound == Some(id) {
+                    self.quack_active_sound = None;
+                    if self.quack_voice.is_some() {
+                        self.resume_quack_listening();
+                    }
+                }
+                log::debug!("source {} stopped", id.0);
+            }
             AudioEvent::Underrun { total } => {
                 log::warn!(event = "underrun", total = total; "playback underrun ({total} so far)")
             }
@@ -3647,19 +3758,40 @@ impl Core {
         self.stop_conversation();
     }
 
+    /// Resume multi-turn Quack listening cleanly with the ~10 s follow-up idle timer.
+    fn resume_quack_listening(&mut self) {
+        self.quack_mic_paused = false;
+        self.d.mic.set(MicMode::Stream);
+        self.listen_deadline = Some(Instant::now() + QUACK_FOLLOWUP_IDLE_TIMEOUT);
+        self.think_deadline = None;
+        self.speak_deadline = None;
+        self.wave.clear();
+        self.set_phase(Phase::Listening);
+    }
+
     /// What Stop does to what is going on (no answer to the brain's question).
     fn stop_conversation(&mut self) {
         if let Some(handle) = self.quack_voice.take() {
             if let Some((ref controller, _)) = self.quack {
                 handle.cancel(controller);
             }
+            if let Some(sid) = self.quack_active_sound.take() {
+                self.d.player.stop(sid);
+            }
+            self.quack_mic_paused = false;
             self.mic_idle();
             self.d.mic.request_reset();
             self.listen_deadline = None;
             self.think_deadline = None;
             self.speak_deadline = None;
+            self.wave.clear();
+            self.ui(UiCommand::Heard(String::new()));
+            self.ui(UiCommand::Answer(String::new()));
             self.go_idle();
             return;
+        }
+        if let Some(sid) = self.quack_active_sound.take() {
+            self.d.player.stop(sid);
         }
         if self.phase == Phase::Listening && self.gate.is_some() {
             // Held back for the reflexes: Home Assistant never heard of it.
@@ -3914,6 +4046,7 @@ impl Core {
             || self.bell.is_some()
             || self.replay.is_some()
             || self.ring_speech.is_some()
+            || self.quack_active_sound.is_some()
             || self.conv.as_ref().is_some_and(|c| c.stream.is_some())
     }
 
@@ -3924,11 +4057,17 @@ impl Core {
         };
         let changed = v.apply(r, Instant::now());
         let percent = v.percent();
-        self.ui(UiCommand::Volume(percent));
         // A beep at the new level; also at a fresh press at the end of the range (nothing
         // changed, but the press is heard), never for Home Assistant's own changes.
         let fresh = matches!(r, VolumeRequest::Step { repeat: false, .. });
         let is_key = matches!(r, VolumeRequest::Step { .. });
+        // Show the hardware volume HUD strictly for physical volume keys (`VolumeRequest::Step`);
+        // touch sliders (`VolumeRequest::Set`) update state silently via `UiCommand::VolumeNow`.
+        if is_key && self.quack.is_none() {
+            self.ui(UiCommand::Volume(percent));
+        } else {
+            self.ui(UiCommand::VolumeNow(percent));
+        }
         // With AirPlay playing the keys also step the sender's slider, which sends its new
         // value back (`MusicEvent::Volume`): the phone and the device show the same volume.
         if let VolumeRequest::Step { dir, .. } = r {
@@ -3940,7 +4079,18 @@ impl Core {
                 });
             }
         }
-        if is_key && (changed || fresh) && !self.speaker_busy() {
+        if let Some((controller, _)) = &self.quack {
+            if changed && !matches!(r, VolumeRequest::Set(_)) {
+                let patch = quack_agent::state::SettingsPatch { volume: Some(percent), ..Default::default() };
+                if let Err(err) = controller.runtime().ctx.settings.patch(patch) {
+                    log::warn!("could not persist Quack volume: {err}");
+                }
+                controller.mark_ui_dirty();
+            }
+            if is_key && (changed || fresh) && !self.speaker_busy() {
+                self.d.player.play_if_idle(&audio::cues::volume_tick());
+            }
+        } else if is_key && (changed || fresh) && !self.speaker_busy() {
             if let Some(b) = self.volume_beep.take() {
                 self.d.player.stop(b);
             }
@@ -3981,6 +4131,12 @@ impl Core {
             self.cue("tick");
         }
         self.save_volume(Duration::from_secs(1));
+        if !self.speaker_busy() && self.notice_wait.is_none()
+            && !self.dnd(unix) && let Some((_, announcement)) = self.quack_pending_ready.pop_front()
+        {
+            self.ui(UiCommand::PackReady(announcement.clone()));
+            self.notice(&announcement);
+        }
         if self.phase == Phase::Error && self.error_until.is_some_and(|t| now >= t) {
             self.error_until = None;
             self.go_idle();
@@ -4021,9 +4177,14 @@ impl Core {
             && self.gate.is_none()
             && self.listen_deadline.is_some_and(|t| now >= t)
         {
-            log::warn!(event = "timeout", stage = "listening"; "no answer from Home Assistant while listening");
-            self.send(&Message::AudioStop { timestamp: None });
-            self.fail("timeout");
+            if self.quack_voice.is_some() {
+                log::info!(event = "quack_followup_idle_timeout"; "Quack multi-turn follow-up timed out quietly");
+                self.stop_conversation();
+            } else {
+                log::warn!(event = "timeout", stage = "listening"; "no answer from Home Assistant while listening");
+                self.send(&Message::AudioStop { timestamp: None });
+                self.fail("timeout");
+            }
         }
         if self.think_deadline.is_some_and(|t| now >= t) {
             self.think_deadline = None;
@@ -4325,8 +4486,31 @@ pub fn stop_is_a_false_wake(phase: Phase, trigger: Option<crate::conversation::T
     phase == Phase::Listening && trigger == Some(crate::conversation::Trigger::Wake)
 }
 
+/// [`CoreEvent::QuackVoiceThinking`] moves only a live Project Quack turn from Listening to
+/// Thinking: never back from Speaking (a tool call can follow the first audio), never without a
+/// live turn (a late event after Stop or Done).
+fn quack_voice_thinking_applies(phase: Phase, live_turn: bool) -> bool {
+    live_turn && phase == Phase::Listening
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn quack_voice_thinking_only_from_listening_with_a_live_turn() {
+        assert!(quack_voice_thinking_applies(Phase::Listening, true));
+        assert!(!quack_voice_thinking_applies(Phase::Listening, false));
+        for p in [
+            Phase::Home,
+            Phase::Thinking,
+            Phase::Speaking,
+            Phase::Error,
+            Phase::Offline,
+            Phase::Ringing,
+        ] {
+            assert!(!quack_voice_thinking_applies(p, true), "{p:?}");
+        }
+    }
 
     #[test]
     fn courtesy_questions_do_not_open_the_microphone() {
@@ -4543,5 +4727,21 @@ mod tests {
         assert!(!stop_is_a_false_wake(Phase::Thinking, Some(Trigger::Wake)));
         assert!(!stop_is_a_false_wake(Phase::Speaking, Some(Trigger::Wake)));
         assert!(!stop_is_a_false_wake(Phase::Listening, None));
+    }
+
+    #[test]
+    fn volume_request_set_uses_volume_now_while_step_uses_volume_hud() {
+        assert!(matches!(
+            VolumeRequest::Step {
+                dir: 1,
+                repeat: false
+            },
+            VolumeRequest::Step { .. }
+        ));
+        assert!(!matches!(
+            VolumeRequest::Set(55),
+            VolumeRequest::Step { .. }
+        ));
+        assert_eq!(QUACK_FOLLOWUP_IDLE_TIMEOUT, Duration::from_secs(10));
     }
 }

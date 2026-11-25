@@ -89,7 +89,7 @@ fn main() -> ExitCode {
         }
         Command::CheckConfig => subcommands::check_config(&cfg, &source),
         Command::WebLogin => home_companion::ui::webview::login_line(&cfg).map(|l| println!("{l}")),
-        Command::WebUrl => home_companion::ui::webview::url_line(&cfg.home_assistant, &cfg.web)
+        Command::WebUrl => home_companion::ui::webview::configured_page(&cfg)
             .map(|l| println!("{l}")),
         Command::HaSetup {
             ref action,
@@ -547,6 +547,9 @@ fn go<S: Screen>(
     let quack_controller = if cfg.quack.enabled {
         match home_companion::quack_bridge::QuackApplianceController::from_config(cfg) {
             Ok(controller) => {
+                if matches!(prepared.kind, Kind::Gpu | Kind::Software) {
+                    controller.start_dial(cfg);
+                }
                 if !cfg.quack.mcp_bind.is_empty() {
                     match controller.start_mcp_http(&cfg.quack.mcp_bind) {
                         Ok(addr) => {
@@ -678,9 +681,11 @@ fn go<S: Screen>(
         voice,
         // The turns and the answers to the brain's questions, in order (dropped while the brain
         // is away).
-        brain: Some(Box::new(home_companion::brain_link::Ordered::start(
-            home_companion::brain_link::socket_path(),
-        ))),
+        brain: (!cfg.quack.enabled).then(|| {
+            Box::new(home_companion::brain_link::Ordered::start(
+                home_companion::brain_link::socket_path(),
+            )) as Box<dyn home_companion::brain_link::BrainPort>
+        }),
     };
     let mut core = Core::new(core_cfg, deps);
     if let Some(ref q) = quack_controller {
@@ -719,7 +724,11 @@ fn go<S: Screen>(
     });
 
     // The brain (home-companion-brain) talks to Home Assistant with the body's tokens.
-    if a.state.is_none() && opts.demo.is_none() && !cfg.home_assistant.url.is_empty() {
+    if !cfg.quack.enabled
+        && a.state.is_none()
+        && opts.demo.is_none()
+        && !cfg.home_assistant.url.is_empty()
+    {
         home_companion::brain_link::feed_ha_token(
             home_companion::brain_link::socket_path(),
             std::sync::Arc::new(cfg.ha_auth()),
@@ -780,19 +789,20 @@ fn go<S: Screen>(
         .flatten();
 
     // The screen, until quit.
-    // Without Home Assistant's address (the first start has not found it yet) the view waits.
-    let web =
-        (cfg.web.enabled && !cfg.home_assistant.url.is_empty() && opts.demo.is_none()).then(|| {
+    let web = if opts.demo.is_none() {
+        home_companion::ui::webview::configured_page(cfg).ok().map(|page| {
             home_companion::ui::webview::WebOptions {
                 cfg: cfg.web.clone(),
                 locales: opts.locales.clone(),
                 language: opts.language.clone(),
                 state_dir: cfg.state_dir(),
                 gpu: false,
-                page: home_companion::ui::webview::page_url(&cfg.home_assistant.url, &cfg.web.path)
-                    .unwrap_or_default(),
+                page,
             }
-        });
+        })
+    } else {
+        None
+    };
     let ctx = UiContext {
         character,
         opts,

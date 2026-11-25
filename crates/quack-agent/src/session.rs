@@ -181,6 +181,12 @@ impl SessionManager {
         g.resume_token = Some(token.into());
     }
 
+    pub fn clear_resume_token(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.resume_token = None;
+        state.connected = false;
+    }
+
     /// Retrieve current resumption token, if any.
     pub fn resume_token(&self) -> Option<String> {
         self.inner.lock().unwrap().resume_token.clone()

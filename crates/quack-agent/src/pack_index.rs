@@ -123,27 +123,36 @@ pub struct PackIndex {
     db: Mutex<Connection>,
 }
 
+const SEARCH_PACKS_FTS_SQL: &str = "SELECT p.canonical_id, p.subject, p.title, p.aliases_en, p.aliases_he, p.aliases_ru,
+       p.qualifier, p.tags, p.generated, p.pinned, p.size_bytes, p.last_played_at,
+       p.local_path, p.thumb_path, p.archive_uri, p.sha256, p.visual_format, p.audio_format
+FROM packs_fts
+JOIN packs p ON p.rowid = packs_fts.rowid
+WHERE packs_fts MATCH ?1
+ORDER BY bm25(packs_fts) - (CASE WHEN p.local_path IS NOT NULL THEN 0.5 ELSE 0.0 END)
+LIMIT ?2";
+
 impl PackIndex {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path).map_err(|e| format!("open packs index: {e}"))?;
-        conn.execute_batch(PACK_INDEX_SCHEMA)
-            .map_err(|e| format!("init packs schema: {e}"))?;
-        ensure_thumb_path_column(&conn)?;
-        let idx = Self {
-            db: Mutex::new(conn),
-        };
-        idx.seed_default_packs()?;
-        Ok(idx)
+        Self::from_connection(conn)
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| format!("open in-mem index: {e}"))?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self, String> {
         conn.execute_batch(PACK_INDEX_SCHEMA)
             .map_err(|e| format!("init packs schema: {e}"))?;
         ensure_thumb_path_column(&conn)?;
+        // Prepare the multilingual search when opening the index, before the first UI lookup.
+        conn.prepare_cached(SEARCH_PACKS_FTS_SQL)
+            .map_err(|e| format!("prepare packs_fts search: {e}"))?;
         let idx = Self {
             db: Mutex::new(conn),
         };
@@ -157,11 +166,11 @@ impl PackIndex {
                 canonical_id: "duck".into(),
                 subject: "duck".into(),
                 title: "Duck".into(),
-                aliases_en: "duck mallard quack bird".into(),
-                aliases_he: "ברווז געגוע".into(),
-                aliases_ru: "утка кряква кря".into(),
+                aliases_en: "duck, mallard, duckling".into(),
+                aliases_he: "ברווז, ברווזון".into(),
+                aliases_ru: "утка, кряква, утёнок".into(),
                 qualifier: String::new(),
-                tags: "animal bird water farm".into(),
+                tags: "animal bird water farm quack".into(),
                 generated: false,
                 pinned: true,
                 size_bytes: 210_000,
@@ -177,11 +186,11 @@ impl PackIndex {
                 canonical_id: "dump-truck".into(),
                 subject: "dump truck".into(),
                 title: "Dump truck".into(),
-                aliases_en: "dump truck lorry construction vehicle".into(),
-                aliases_he: "משאית משאית עפר".into(),
-                aliases_ru: "самосвал грузовик".into(),
+                aliases_en: "dump truck, dumper, tipper truck".into(),
+                aliases_he: "משאית, משאית עפר".into(),
+                aliases_ru: "самосвал, грузовик".into(),
                 qualifier: String::new(),
-                tags: "vehicle construction engine".into(),
+                tags: "vehicle construction engine lorry".into(),
                 generated: false,
                 pinned: true,
                 size_bytes: 245_000,
@@ -197,11 +206,11 @@ impl PackIndex {
                 canonical_id: "jet".into(),
                 subject: "jet".into(),
                 title: "Jet plane".into(),
-                aliases_en: "jet plane airplane aircraft".into(),
-                aliases_he: "מטוס סילון".into(),
-                aliases_ru: "самолёт самолет реактивный".into(),
+                aliases_en: "jet, jet plane, airplane, aeroplane".into(),
+                aliases_he: "מטוס, מטוס סילון".into(),
+                aliases_ru: "самолёт, самолет, реактивный самолёт".into(),
                 qualifier: String::new(),
-                tags: "vehicle sky aviation".into(),
+                tags: "vehicle sky aviation aircraft".into(),
                 generated: false,
                 pinned: false,
                 size_bytes: 195_000,
@@ -217,11 +226,11 @@ impl PackIndex {
                 canonical_id: "hammer".into(),
                 subject: "hammer".into(),
                 title: "Hammer on a nail".into(),
-                aliases_en: "hammer nail tool bang".into(),
-                aliases_he: "פטיש מסמר".into(),
-                aliases_ru: "молоток гвоздь".into(),
+                aliases_en: "hammer, hammer on a nail".into(),
+                aliases_he: "פטיש, פטיש ומסמר".into(),
+                aliases_ru: "молоток, молоток и гвоздь".into(),
                 qualifier: String::new(),
-                tags: "tool workshop".into(),
+                tags: "tool workshop nail bang".into(),
                 generated: false,
                 pinned: false,
                 size_bytes: 165_000,
@@ -237,11 +246,11 @@ impl PackIndex {
                 canonical_id: "lion".into(),
                 subject: "lion".into(),
                 title: "Lion".into(),
-                aliases_en: "lion roar big cat safari".into(),
-                aliases_he: "אריה שאגה".into(),
-                aliases_ru: "лев рык".into(),
+                aliases_en: "lion, lioness".into(),
+                aliases_he: "אריה, לביאה".into(),
+                aliases_ru: "лев, львица".into(),
                 qualifier: String::new(),
-                tags: "animal wild cat".into(),
+                tags: "animal wild big cat safari roar".into(),
                 generated: false,
                 pinned: false,
                 size_bytes: 185_000,
@@ -256,8 +265,24 @@ impl PackIndex {
         ];
 
         for rec in defaults {
-            if self.get(&rec.canonical_id)?.is_none() {
-                self.upsert(&rec)?;
+            match self.get(&rec.canonical_id)? {
+                None => self.upsert(&rec)?,
+                Some(existing) if existing.sha256.starts_with("builtin-") => {
+                    // Upgrade legacy built-in alias strings (e.g. removing "big cat" from lion aliases)
+                    // while preserving local_path, pinned, and last_played_at.
+                    if existing.aliases_en != rec.aliases_en
+                        || existing.aliases_he != rec.aliases_he
+                        || existing.aliases_ru != rec.aliases_ru
+                    {
+                        let mut upgraded = existing;
+                        upgraded.aliases_en = rec.aliases_en;
+                        upgraded.aliases_he = rec.aliases_he;
+                        upgraded.aliases_ru = rec.aliases_ru;
+                        upgraded.tags = rec.tags;
+                        self.upsert(&upgraded)?;
+                    }
+                }
+                Some(_) => {}
             }
         }
         Ok(())
@@ -434,16 +459,7 @@ impl PackIndex {
 
         let records: Vec<PackRecord> = if let Some(fts) = build_pack_fts_query(trimmed) {
             let mut stmt = db
-                .prepare(
-                    "SELECT p.canonical_id, p.subject, p.title, p.aliases_en, p.aliases_he, p.aliases_ru,
-                            p.qualifier, p.tags, p.generated, p.pinned, p.size_bytes, p.last_played_at,
-                            p.local_path, p.thumb_path, p.archive_uri, p.sha256, p.visual_format, p.audio_format
-                     FROM packs_fts
-                     JOIN packs p ON p.rowid = packs_fts.rowid
-                     WHERE packs_fts MATCH ?1
-                     ORDER BY bm25(packs_fts) - (CASE WHEN p.local_path IS NOT NULL THEN 0.5 ELSE 0.0 END)
-                     LIMIT ?2",
-                )
+                .prepare_cached(SEARCH_PACKS_FTS_SQL)
                 .map_err(|e| format!("prepare packs_fts search: {e}"))?;
 
             let strict_rows = stmt
@@ -487,35 +503,381 @@ impl PackIndex {
         })
     }
 
-    /// Resolve a `sounds.play(subject, qualifier?)` lookup through the FTS5 index.
+    /// Delete one Pack row from SQLite (`packs` + `packs_fts` via trigger).
+    pub fn delete(&self, canonical_id: &str) -> Result<bool, String> {
+        let db = self.db.lock().unwrap();
+        let rows = db
+            .execute("DELETE FROM packs WHERE canonical_id = ?1", params![canonical_id])
+            .map_err(|e| format!("delete pack '{canonical_id}': {e}"))?;
+        Ok(rows > 0)
+    }
+
+    /// List all Pack records currently in the index.
+    pub fn list_all_records(&self) -> Result<Vec<PackRecord>, String> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT canonical_id, subject, title, aliases_en, aliases_he, aliases_ru,
+                        qualifier, tags, generated, pinned, size_bytes, last_played_at,
+                        local_path, thumb_path, archive_uri, sha256, visual_format, audio_format
+                 FROM packs
+                 ORDER BY canonical_id ASC",
+            )
+            .map_err(|e| format!("list_all_records prepare: {e}"))?;
+        let records = stmt
+            .query_map([], row_to_record)
+            .map_err(|e| format!("list_all_records query: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("list_all_records collect: {e}"))?;
+        Ok(records)
+    }
+
+    /// Reconcile the SQLite Pack index against `packs_dir` on disk, purging stale/phantom
+    /// rows whose media files do NOT exist on disk (keeping archived rows evicted if their
+    /// archive directory actually exists). Returns the list of purged `canonical_id`s.
+    pub fn reconcile_disk(&self, packs_dir: &Path) -> Result<Vec<String>, String> {
+        let records = self.list_all_records()?;
+        let mut purged = Vec::new();
+        for rec in records {
+            let local_exists = pack_dir_has_real_media(packs_dir, &rec);
+            if local_exists {
+                continue;
+            }
+            let archive_exists = rec.archive_uri.as_deref().is_some_and(|uri| {
+                let p = uri.strip_prefix("file://").unwrap_or(uri);
+                let ap = Path::new(p);
+                ap.is_dir() && (ap.join("pack.toml").is_file() || ap.join("manifest.json").is_file())
+            });
+            if archive_exists {
+                if rec.local_path.is_some() {
+                    self.mark_evicted(&rec.canonical_id)?;
+                }
+            } else {
+                self.delete(&rec.canonical_id)?;
+                purged.push(rec.canonical_id);
+            }
+        }
+        Ok(purged)
+    }
+
+    /// Strict exact subject resolution for `sounds.play(subject, qualifier?)`.
+    ///
+    /// Matches ONLY exact `canonical_id`, normalized exact `subject`, normalized exact `title`,
+    /// or exact whole-token/whole-phrase alias in `aliases_en`/`aliases_he`/`aliases_ru`
+    /// (with Hebrew ktiv male/haser & optional `ה-` prefix normalization and Russian `ё↔е`
+    /// normalization). NEVER matches broad descriptive `tags` (e.g. `"big cat"` on `"lion"`)
+    /// and disables fuzzy edit distance on short words (≤ 4 chars) so `"cat"` NEVER substitutes
+    /// `"lion"`.
     pub fn resolve_for_play(
         &self,
         subject: &str,
         qualifier: Option<&str>,
     ) -> Result<Option<PackSearchHit>, String> {
-        let qual = qualifier.map(str::trim).filter(|q| !q.is_empty());
-        let combined = match qual {
-            Some(q) => format!("{} {}", subject.trim(), q),
-            None => subject.trim().to_string(),
-        };
-        let resp = self.search(&combined, 10)?;
-        if let Some(q) = qual {
-            let q_lower = q.to_lowercase();
-            // When caller explicitly requested a qualifier, require a matching qualifier hit so
-            // `"duck" + "in a cave"` doesn't silently play plain `"duck"`.
-            let found = resp.matches.into_iter().find(|m| {
-                m.qualifier
-                    .as_deref()
-                    .is_some_and(|mq| mq.to_lowercase().contains(&q_lower) || q_lower.contains(&mq.to_lowercase()))
-            });
-            return Ok(found);
-        }
-        // Prefer unqualified match when no qualifier requested, else top FTS5 match.
-        if let Some(exact) = resp.matches.iter().find(|m| m.qualifier.is_none()).cloned() {
-            return Ok(Some(exact));
-        }
-        Ok(resp.matches.into_iter().next())
+        self.resolve_for_play_for_lang(subject, qualifier, None)
     }
+
+    /// Strict exact subject resolution with optional preferred language hint (`"en"`, `"he"`, `"ru"`).
+    pub fn resolve_for_play_for_lang(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        lang: Option<&str>,
+    ) -> Result<Option<PackSearchHit>, String> {
+        let subj_trimmed = subject.trim();
+        if subj_trimmed.is_empty() {
+            return Ok(None);
+        }
+        let qual = qualifier
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(normalize_exact_phrase);
+
+        let query_norm = normalize_exact_phrase(subj_trimmed);
+        let query_slug = crate::state::normalize_subject(subj_trimmed);
+        if query_norm.is_empty() && query_slug.is_empty() {
+            return Ok(None);
+        }
+
+        let records = self.list_all_records()?;
+        let preferred_lang = lang.map(crate::state::normalize_lang_tag);
+
+        let mut best: Option<(u8, bool, u64, PackRecord)> = None;
+        for rec in records {
+            let rec_qual_norm = if rec.qualifier.trim().is_empty() {
+                None
+            } else {
+                Some(normalize_exact_phrase(&rec.qualifier))
+            };
+
+            // Qualifier matching rules:
+            // - If caller requested a qualifier, require matching qualifier (never silently play plain pack).
+            // - If caller did NOT request a qualifier, allow unqualified packs, or a qualified pack
+            //   only when `query_norm` itself equals the pack's full canonical_id / subject+qualifier.
+            let full_subj_qual = rec_qual_norm
+                .as_deref()
+                .map(|rq| format!("{} {rq}", normalize_exact_phrase(&rec.subject)));
+            let matched_full_with_qual = full_subj_qual
+                .as_deref()
+                .is_some_and(|f| exact_phrase_eq(&query_norm, f))
+                || (!query_slug.is_empty() && rec.canonical_id == query_slug);
+
+            if let Some(ref want_q) = qual {
+                let Some(ref rq) = rec_qual_norm else {
+                    continue;
+                };
+                if !qualifier_matches(want_q, rq) {
+                    continue;
+                }
+            } else if rec_qual_norm.is_some() && !matched_full_with_qual {
+                continue;
+            }
+
+            // Rank: 0 = canonical_id/subject exact, 1 = preferred-lang alias exact, 2 = any-lang alias/title exact
+            let mut rank: Option<u8> = None;
+            if (!query_slug.is_empty() && rec.canonical_id == query_slug)
+                || exact_phrase_eq(&query_norm, &normalize_exact_phrase(&rec.subject))
+                || matched_full_with_qual
+            {
+                rank = Some(0);
+            } else {
+                // Check preferred language aliases first, then other language aliases, then title.
+                // NEVER inspect `rec.tags`!
+                let lang_buckets: [(&str, &str); 3] = [
+                    ("en", &rec.aliases_en),
+                    ("he", &rec.aliases_he),
+                    ("ru", &rec.aliases_ru),
+                ];
+                let multiword_subject = rec.subject.split_whitespace().count() > 1;
+                for (bucket_lang, raw_aliases) in lang_buckets {
+                    if alias_field_exact_match(raw_aliases, &query_norm, multiword_subject) {
+                        let r = if preferred_lang.as_deref() == Some(bucket_lang) {
+                            1
+                        } else {
+                            2
+                        };
+                        rank = Some(rank.map_or(r, |prev| prev.min(r)));
+                    }
+                }
+                if rank.is_none() && exact_phrase_eq(&query_norm, &normalize_exact_phrase(&rec.title)) {
+                    rank = Some(2);
+                }
+            }
+
+            if let Some(r) = rank {
+                let local_cached = rec.local_path.is_some();
+                let played = rec.last_played_at;
+                let better = match &best {
+                    None => true,
+                    Some((br, blocal, bplayed, _)) => {
+                        (r, !local_cached, std::cmp::Reverse(played))
+                            < (*br, !*blocal, std::cmp::Reverse(*bplayed))
+                    }
+                };
+                if better {
+                    best = Some((r, local_cached, played, rec));
+                }
+            }
+        }
+
+        Ok(best.map(|(_, _, _, rec)| record_to_hit(rec)))
+    }
+}
+
+fn pack_dir_has_real_media(packs_dir: &Path, rec: &PackRecord) -> bool {
+    let mut candidates = vec![
+        packs_dir.join(&rec.canonical_id),
+        packs_dir.join("installed").join(&rec.canonical_id),
+    ];
+    if let Some(ref lp) = rec.local_path {
+        let lp_path = Path::new(lp);
+        if lp_path.is_absolute() {
+            candidates.insert(0, lp_path.to_path_buf());
+        } else {
+            candidates.push(packs_dir.join(lp_path));
+            if let Some(parent) = packs_dir.parent() {
+                candidates.push(parent.join(lp_path));
+            }
+        }
+    }
+    candidates.into_iter().any(|dir| {
+        if !dir.is_dir() {
+            return false;
+        }
+        let has_visual = ["visual.webp", "visual.jpg", "visual.jpeg", "visual.png"]
+            .iter()
+            .any(|f| dir.join(f).is_file())
+            || dir.join("images").is_dir()
+                && std::fs::read_dir(dir.join("images"))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| e.path().is_file());
+        if !has_visual {
+            return false;
+        }
+        let has_audio_in = |d: &Path| {
+            std::fs::read_dir(d)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    let p = e.path();
+                    p.is_file()
+                        && p.extension().and_then(|x| x.to_str()).is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("wav")
+                                || ext.eq_ignore_ascii_case("ogg")
+                                || ext.eq_ignore_ascii_case("opus")
+                        })
+                })
+        };
+        has_audio_in(&dir) || has_audio_in(&dir.join("takes"))
+    })
+}
+
+/// Normalize a phrase for strict multilingual matching:
+/// - Strips Hebrew niqqud/cantillation marks (`\u{0591}..=\u{05C7}`)
+/// - Normalizes Russian `ё` -> `е`
+/// - Normalizes Hebrew ktiv male/haser doubled matres lectionis (`וו` -> `ו`, `יי` -> `י`)
+/// - Strips optional Hebrew definite prefix `ה-` on words with >= 3 remaining chars
+/// - Strips leading English articles (`a`, `an`, `the`)
+pub fn normalize_exact_phrase(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.trim().to_lowercase().chars() {
+        // Strip Hebrew diacritics / niqqud.
+        if ('\u{0591}'..='\u{05C7}').contains(&ch) {
+            continue;
+        }
+        let mapped = match ch {
+            'ё' => 'е',
+            '-' | '_' => ' ',
+            other if other.is_alphanumeric() || other.is_whitespace() => other,
+            _ => ' ',
+        };
+        cleaned.push(mapped);
+    }
+
+    let mut words: Vec<String> = cleaned
+        .split_whitespace()
+        .map(normalize_single_token)
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    if words.len() > 1 && matches!(words[0].as_str(), "a" | "an" | "the") {
+        words.remove(0);
+    }
+    words.join(" ")
+}
+
+fn normalize_single_token(token: &str) -> String {
+    let mut t = token.to_string();
+    let is_hebrew = t.chars().any(|c| ('\u{05D0}'..='\u{05EA}').contains(&c));
+    if is_hebrew {
+        // Collapse doubled vav / yod (ktiv male vs haser: ברווז <-> ברוז, חייזר <-> חיזר, לווייתן <-> לוייתן).
+        while t.contains("וו") {
+            t = t.replace("וו", "ו");
+        }
+        while t.contains("יי") {
+            t = t.replace("יי", "י");
+        }
+        // Strip optional Hebrew definite article `ה-` when at least 3 Hebrew chars remain.
+        if let Some(rest) = t.strip_prefix('ה')
+            && rest.chars().count() >= 3
+        {
+            t = rest.to_string();
+        }
+    }
+    t
+}
+
+fn singularize_en_word(w: &str) -> &str {
+    if w.is_ascii() && w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
+        &w[..w.len() - 1]
+    } else {
+        w
+    }
+}
+
+fn exact_phrase_eq(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    // Allow exact singular/plural equivalence for English single-word subjects (e.g. "ducks" <-> "duck").
+    if !a.contains(' ') && !b.contains(' ') {
+        if singularize_en_word(a) == singularize_en_word(b) {
+            return true;
+        }
+        // Allow Hebrew ktiv haser/male single-vowel difference ONLY on longer Hebrew words (>= 5 chars)
+        // where consonant skeletons match (never on short words <= 4 chars!).
+        let a_chars = a.chars().count();
+        let b_chars = b.chars().count();
+        if a_chars >= 5
+            && b_chars >= 5
+            && a.chars().all(|c| ('\u{05D0}'..='\u{05EA}').contains(&c))
+            && b.chars().all(|c| ('\u{05D0}'..='\u{05EA}').contains(&c))
+            && hebrew_consonant_skeleton(a) == hebrew_consonant_skeleton(b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn hebrew_consonant_skeleton(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    out.push(first);
+    for ch in chars {
+        if ch != 'ו' && ch != 'י' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn qualifier_matches(want: &str, have: &str) -> bool {
+    if want == have || have.contains(want) || want.contains(have) {
+        return true;
+    }
+    false
+}
+
+/// Match `query_norm` against an alias field (`aliases_en`, `aliases_he`, `aliases_ru`).
+///
+/// Supports comma/semicolon-separated exact phrases (`"dump truck, dumper, tipper truck"` ->
+/// matches `"dump truck"`, `"dumper"`, `"tipper truck"`, NEVER a partial word of a phrase) AND
+/// legacy space-separated single-word alias lists (e.g. `"ברווז געגוע"` -> matches `"ברווז"`).
+fn alias_field_exact_match(raw_aliases: &str, query_norm: &str, multiword_subject: bool) -> bool {
+    let trimmed = raw_aliases.trim();
+    if trimmed.is_empty() || query_norm.is_empty() {
+        return false;
+    }
+    if trimmed.contains(',') || trimmed.contains(';') {
+        return trimmed
+            .split([',', ';'])
+            .map(normalize_exact_phrase)
+            .filter(|a| !a.is_empty())
+            .any(|alias| exact_phrase_eq(query_norm, &alias));
+    }
+    let full = normalize_exact_phrase(trimmed);
+    if exact_phrase_eq(query_norm, &full) {
+        return true;
+    }
+    // Legacy space-separated aliases: match exact whole token only for single-word subjects
+    // (or exact whole-token non-ASCII aliases like `"משאית"`).
+    if !query_norm.contains(' ') && (!multiword_subject || !query_norm.is_ascii()) {
+        return full
+            .split_whitespace()
+            .any(|tok| exact_phrase_eq(query_norm, tok));
+    }
+    false
 }
 
 fn ensure_thumb_path_column(conn: &Connection) -> Result<(), String> {
@@ -604,19 +966,29 @@ pub fn multilingual_aliases_for(subject: &str) -> (String, String, String) {
     let lower = subject.trim().to_lowercase();
     match lower.as_str() {
         "duck" => (
-            "duck mallard quack".into(),
-            "ברווז געגוע".into(),
-            "утка кряква".into(),
+            "duck, mallard, duckling".into(),
+            "ברווז, ברווזון".into(),
+            "утка, кряква, утёнок".into(),
+        ),
+        "cat" => (
+            "cat, kitten, kitty".into(),
+            "חתול, חתולה, חתלתול".into(),
+            "кот, кошка, котёнок".into(),
+        ),
+        "dog" => (
+            "dog, puppy".into(),
+            "כלב, כלבלב".into(),
+            "собака, щенок, пёс".into(),
         ),
         "alien" => (
-            "alien extraterrestrial ufo".into(),
+            "alien, extraterrestrial".into(),
             "חייזר".into(),
-            "пришелец инопланетянин".into(),
+            "пришелец, инопланетянин".into(),
         ),
-        "owl" => ("owl hoot bird".into(), "ינשוף".into(), "сова".into()),
-        "frog" => ("frog ribbit".into(), "צפרדע".into(), "лягушка".into()),
-        "whale" => ("whale ocean".into(), "לווייתן".into(), "кит".into()),
-        "wolf" => ("wolf howl".into(), "זאב".into(), "волк".into()),
+        "owl" => ("owl".into(), "ינשוף".into(), "сова".into()),
+        "frog" => ("frog".into(), "צפרדע".into(), "лягушка".into()),
+        "whale" => ("whale".into(), "לווייתן".into(), "кит".into()),
+        "wolf" => ("wolf".into(), "זאב".into(), "волк".into()),
         _ => (lower, String::new(), String::new()),
     }
 }
@@ -695,5 +1067,79 @@ mod tests {
         let hit = idx.search("underwater", 5).unwrap().matches.remove(0);
         assert!(!hit.local_cached);
         assert!(hit.archived);
+    }
+
+    #[test]
+    fn resolve_for_play_never_substitutes_lion_for_cat_and_normalizes_he_ru() {
+        let idx = PackIndex::open_in_memory().unwrap();
+        // "lion" has tags "animal wild big cat safari roar" — "cat" MUST return None!
+        assert!(
+            idx.resolve_for_play("cat", None).unwrap().is_none(),
+            "cat must NEVER substitute lion"
+        );
+        assert!(
+            idx.resolve_for_play("bird", None).unwrap().is_none(),
+            "broad tag 'bird' must not substitute duck"
+        );
+        assert!(
+            idx.resolve_for_play("bat", None).unwrap().is_none(),
+            "short word <=4 chars must never fuzzy-match"
+        );
+        // Exact matches work across EN / HE (ktiv male/haser + ה-) / RU (ё<->е).
+        assert_eq!(
+            idx.resolve_for_play("lion", None).unwrap().unwrap().canonical_id,
+            "lion"
+        );
+        assert_eq!(
+            idx.resolve_for_play("ברוז", None).unwrap().unwrap().canonical_id,
+            "duck"
+        );
+        assert_eq!(
+            idx.resolve_for_play("הברווז", None).unwrap().unwrap().canonical_id,
+            "duck"
+        );
+        assert_eq!(
+            idx.resolve_for_play("האריה", None).unwrap().unwrap().canonical_id,
+            "lion"
+        );
+        assert_eq!(
+            idx.resolve_for_play("самолет", None).unwrap().unwrap().canonical_id,
+            "jet"
+        );
+        assert_eq!(
+            idx.resolve_for_play("самолёт", None).unwrap().unwrap().canonical_id,
+            "jet"
+        );
+        assert_eq!(
+            idx.resolve_for_play("утёнок", None).unwrap().unwrap().canonical_id,
+            "duck"
+        );
+        assert_eq!(
+            idx.resolve_for_play("утенок", None).unwrap().unwrap().canonical_id,
+            "duck"
+        );
+    }
+
+    #[test]
+    fn reconcile_disk_purges_phantom_rows_missing_media_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs_dir = dir.path().join("packs");
+        let duck_dir = packs_dir.join("duck");
+        std::fs::create_dir_all(&duck_dir).unwrap();
+        std::fs::write(duck_dir.join("visual.jpg"), b"fake-jpg").unwrap();
+        std::fs::write(duck_dir.join("audio.wav"), b"fake-wav").unwrap();
+
+        let idx = PackIndex::open(&dir.path().join("packs.db")).unwrap();
+        // Default seeds 5 packs (duck, dump-truck, jet, hammer, lion), but only duck exists on disk.
+        let purged = idx.reconcile_disk(&packs_dir).unwrap();
+        assert!(purged.contains(&"lion".to_string()));
+        assert!(purged.contains(&"jet".to_string()));
+        assert!(purged.contains(&"hammer".to_string()));
+        assert!(purged.contains(&"dump-truck".to_string()));
+        assert!(!purged.contains(&"duck".to_string()));
+
+        assert!(idx.get("duck").unwrap().is_some());
+        assert!(idx.get("lion").unwrap().is_none());
+        assert!(idx.resolve_for_play("lion", None).unwrap().is_none());
     }
 }

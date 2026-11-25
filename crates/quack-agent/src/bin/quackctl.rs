@@ -218,7 +218,7 @@ async fn run_cli() -> Result<(), String> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
-                    "GEMINI_API_KEY not set in environment (pass --env-file /home/user/.config/quack/secrets.env)"
+                    "GEMINI_API_KEY not set in environment (pass --env-file /etc/home-companion/quack-secrets.env)"
                         .to_string()
                 })?;
             let model = parse_flag(&args, "--model")

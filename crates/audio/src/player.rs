@@ -18,6 +18,16 @@ use std::time::{Duration, Instant};
 /// 3–7× real-time; separate from AirPlay's 300 ms live-sync drop rule).
 pub const VOICE_STREAM_MAX_QUEUED: Duration = Duration::from_secs(5);
 
+/// Target startup buffer for a [`Stream`], in milliseconds. The mixer currently controls
+/// playback startup and will use this value once its threshold is wired to the player.
+const STREAM_PREBUFFER_MS: u32 = 50;
+
+/// [`STREAM_PREBUFFER_MS`] in frames at `rate` (at least one frame).
+#[allow(dead_code)] // See `STREAM_PREBUFFER_MS`.
+pub(crate) fn stream_prebuffer_frames(rate: u32) -> usize {
+    ((rate as u64 * STREAM_PREBUFFER_MS as u64) / 1000).max(1) as usize
+}
+
 /// A sound held in memory: mono at [`OUTPUT_RATE`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clip {
@@ -26,12 +36,58 @@ pub struct Clip {
 
 impl Clip {
     /// Loads a 16-bit PCM WAV of any rate and channel count (channels averaged), resampled
-    /// once to [`OUTPUT_RATE`].
+    /// once to [`OUTPUT_RATE`] and enveloped.
     pub fn from_wav(path: &Path) -> Result<Arc<Clip>, Error> {
         let (mono, rate) = crate::wav::read_mono(path, crate::ChannelPick::Average)?;
-        Ok(Arc::new(Clip {
-            samples: resample_clip(&mono, rate, OUTPUT_RATE),
-        }))
+        Self::from_pcm(&mono, rate)
+    }
+
+    /// Loads 16-bit PCM WAV or Ogg Opus/Vorbis from a file. WAV uses the `.wav` extension
+    /// (case-insensitive). Ogg is identified by its container header.
+    pub fn from_file(path: &Path) -> Result<Arc<Clip>, Error> {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        {
+            return Self::from_wav(path);
+        }
+        let file = std::fs::File::open(path)?;
+        crate::ogg::decode(Box::new(file)).map_err(|err| match err {
+            Error::Unsupported(message) => {
+                Error::Unsupported(format!("{}: {message}", path.display()))
+            }
+            other => other,
+        })
+    }
+
+    /// Decodes an Ogg container with Opus or Vorbis audio.
+    pub fn from_opus_or_ogg(bytes: &[u8]) -> Result<Arc<Clip>, Error> {
+        crate::ogg::decode(Box::new(std::io::Cursor::new(bytes)))
+    }
+
+    /// Builds a clip from mono signed 16-bit PCM with a click-free attack and release.
+    pub fn from_pcm(mono: &[i16], rate: u32) -> Result<Arc<Clip>, Error> {
+        if rate == 0 {
+            return Err(Error::Unsupported("PCM sample rate is zero".into()));
+        }
+        let mut samples = resample_clip(mono, rate, OUTPUT_RATE);
+        let edge = samples.len().saturating_sub(1);
+        let attack = (OUTPUT_RATE as usize / 100).min(edge / 3);
+        let release = (OUTPUT_RATE as usize / 50).min(edge - attack);
+
+        // Squaring the half-Hann on attack keeps a full-scale step below 500 counts
+        // in the first 2 ms, with unity gain at 10 ms for a full-length attack.
+        for (i, sample) in samples.iter_mut().take(attack).enumerate() {
+            *sample = (*sample as f32 * half_hann(i, attack).powi(2)).round() as i16;
+        }
+        for (i, sample) in samples.iter_mut().rev().take(release).enumerate() {
+            *sample = (*sample as f32 * half_hann(i, release)).round() as i16;
+        }
+        // Clips too short to have a rising edge still start at zero.
+        if let Some(first) = samples.first_mut() {
+            *first = 0;
+        }
+        Ok(Arc::new(Clip { samples }))
     }
 
     /// Sine notes one after the other (`gap_ms` of silence between them), each with 10 ms
@@ -67,6 +123,11 @@ impl Clip {
     }
 }
 
+fn half_hann(frame: usize, fade_frames: usize) -> f32 {
+    let phase = std::f32::consts::FRAC_PI_2 * frame as f32 / fade_frames as f32;
+    phase.sin().powi(2)
+}
+
 /// Format of an answer or announcement stream as received (Wyoming `audio-start`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamFormat {
@@ -85,6 +146,30 @@ impl Player {
         Self(m)
     }
 
+    /// Creates a mixer with no playback thread or audio device. The caller owns its clock.
+    #[cfg(feature = "qa")]
+    pub fn headless(rate: u32) -> Self {
+        Self::new(Arc::new(MixBus::new(rate, 1.0)))
+    }
+
+    /// Drives the production mixer and captures exactly the samples sent to the output.
+    #[cfg(feature = "qa")]
+    pub fn render_frames(&self, frames: usize, channels: usize) -> Vec<i16> {
+        self.render_frames_with_events(frames, channels).0
+    }
+
+    /// Render through a zero-latency sink and report the same lifecycle events as playback.
+    #[cfg(feature = "qa")]
+    pub fn render_frames_with_events(&self, frames: usize, channels: usize) -> (Vec<i16>, Vec<AudioEvent>) {
+        assert!(matches!(channels, 1 | 2));
+        let mut samples = vec![0; frames * channels];
+        let rendered = self.0.render(&mut samples, channels);
+        let events = rendered.stopped.into_iter().map(AudioEvent::Stopped)
+            .chain(self.0.retire(self.0.position()).into_iter().map(AudioEvent::Finished))
+            .collect();
+        (samples, events)
+    }
+
     fn at_mixer_rate(&self, clip: &Arc<Clip>) -> Arc<Clip> {
         if self.0.rate() == OUTPUT_RATE {
             clip.clone()
@@ -99,6 +184,11 @@ impl Player {
     /// Starts at once (the next period), mixed over anything else.
     pub fn play(&self, clip: &Arc<Clip>) -> SourceId {
         self.play_repeated(clip, 1, Duration::ZERO)
+    }
+
+    /// Queues a feedback cue only if no source is scheduled, active, or draining to the speaker.
+    pub fn play_if_idle(&self, clip: &Arc<Clip>) -> Option<SourceId> {
+        self.0.add_idle_clip(self.at_mixer_rate(clip))
     }
 
     /// Plays the clip `times` times with `gap` of silence between (the timer bell).
@@ -222,7 +312,8 @@ impl Stream {
     }
 
     /// Interleaved bytes as received: converted, downmixed to mono and resampled into the
-    /// source's buffer. Playback starts once 100 ms are buffered or on `finish`.
+    /// source's buffer. The mixer starts playback when its prebuffer threshold is met or on
+    /// `finish`.
     ///
     /// For streams opened with [`Player::open_stream`], this never blocks. For bounded voice
     /// streams ([`Player::open_voice_stream`]), pushes never drop audio: once the ~5 s queue is
@@ -566,6 +657,52 @@ mod tests {
         let peak = c.samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
         assert!((9700..=9831).contains(&peak), "{peak}");
         assert!(c.samples[9600..12000].iter().all(|&s| s == 0), "gap");
+    }
+
+    #[test]
+    fn stream_prebuffer_is_50_ms() {
+        assert_eq!(STREAM_PREBUFFER_MS, 50);
+        assert_eq!(stream_prebuffer_frames(48_000), 2_400);
+        assert_eq!(stream_prebuffer_frames(24_000), 1_200);
+        assert_eq!(stream_prebuffer_frames(1), 1);
+    }
+
+    #[test]
+    fn pcm_envelope_preserves_duration_and_the_middle() {
+        let clip = Clip::from_pcm(&[20_084; 2_400], 24_000).unwrap();
+        let s = &clip.samples;
+        assert_eq!(s.len(), 4_800);
+        assert_eq!(s[0], 0);
+        assert_eq!(s[4_799], 0);
+        assert!(s[..96].iter().all(|x| x.unsigned_abs() < 500));
+        assert_eq!(s[480], 20_084);
+        assert_eq!(s[3_839], 20_084);
+        assert!(s[4_319].abs_diff(10_042) <= 1);
+        assert_eq!(Clip::from_pcm(&[30_000], 48_000).unwrap().samples, [0]);
+        assert!(Clip::from_pcm(&[], 48_000).unwrap().samples.is_empty());
+    }
+
+    #[test]
+    fn idle_feedback_waits_for_clips_and_streams() {
+        let mixer = Arc::new(MixBus::new(48_000, 1.0));
+        let player = Player::new(mixer.clone());
+        let tick = crate::cues::volume_tick();
+        player.play(&tick);
+        assert!(player.play_if_idle(&tick).is_none());
+        mixer.render(&mut [0; 1_056], 1);
+        assert!(player.play_if_idle(&tick).is_none(), "still in the PCM");
+        mixer.retire(1_056);
+        let stream = player.open_stream(StreamFormat {
+            rate: 48_000,
+            width: 2,
+            channels: 1,
+        });
+        stream.push(&[0; 4_800]).unwrap();
+        mixer.render(&mut [0; 480], 1);
+        assert!(player.play_if_idle(&tick).is_none());
+        stream.abort();
+        mixer.render(&mut [0; 480], 1);
+        assert!(player.play_if_idle(&tick).is_some());
     }
 
     #[test]

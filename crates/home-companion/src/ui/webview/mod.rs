@@ -250,6 +250,7 @@ fn take_view_request() -> Option<crate::brain_link::View> {
     VIEW_REQUESTED.lock().ok().and_then(|mut v| v.take())
 }
 
+static YOUTUBE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static HOME_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LOGIN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -277,6 +278,23 @@ pub fn visible() -> bool {
     VISIBLE.load(Ordering::Relaxed)
 }
 
+fn idle_return_due(youtube: bool, timeout_seconds: f32, untouched: Duration) -> bool {
+    !youtube && timeout_seconds > 0.0 && untouched.as_secs_f32() >= timeout_seconds
+}
+
+#[cfg(test)]
+#[test]
+fn youtube_stays_open_past_the_webview_idle_timeout() {
+    let untouched = Duration::from_secs(24 * 60 * 60);
+    assert!(!idle_return_due(true, 60.0, untouched));
+    assert!(idle_return_due(false, 60.0, untouched));
+    assert!(!idle_return_due(false, 0.0, untouched));
+}
+
+pub fn youtube_visible() -> bool {
+    YOUTUBE_VISIBLE.load(Ordering::Relaxed)
+}
+
 /// Back home from "Casa" (from any thread: Vol+ and Vol− together, keycombo.rs). Works even
 /// when the helper hangs: nothing here waits for it.
 pub fn request_home() {
@@ -293,6 +311,20 @@ pub fn request_login() {
 /// waits to be drawn). 12 s at most without one: then the view's own "offline".
 pub fn request_open() {
     OPEN_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+static YOUTUBE_REQUESTED: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+pub fn request_youtube(url: String) {
+    if url == quack_agent::youtube::YOUTUBE_TV_URL
+        || url.starts_with("https://www.youtube.com/tv#/")
+    {
+        *YOUTUBE_REQUESTED.lock().unwrap() = Some(Some(url));
+    }
+}
+
+pub fn request_close_youtube() {
+    *YOUTUBE_REQUESTED.lock().unwrap() = Some(None);
 }
 
 /// The words of "Casa" in the user's language.
@@ -638,6 +670,8 @@ struct Inner {
     view_wanted: Option<String>,
     /// The page is not the dashboard (a view asked by the brain): back to it when hidden.
     navigated: bool,
+    youtube: bool,
+    youtube_wanted: Option<String>,
 }
 
 /// During "Okay Alfred" over the view, frames are imported at most this often (the CPU is for
@@ -771,6 +805,8 @@ impl<S: Screen> Casa<S> {
                 reopen: false,
                 view_wanted: None,
                 navigated: false,
+                youtube: false,
+                youtube_wanted: None,
             }),
             cfg: opts.cfg,
             page: opts.page,
@@ -974,6 +1010,7 @@ impl<S: Screen> Casa<S> {
             (hidden_for, was_paused)
         };
         VISIBLE.store(true, Ordering::Relaxed);
+        YOUTUBE_VISIBLE.store(self.inner.borrow().youtube, Ordering::Relaxed);
         log::info!(
             event = "casa_show", hidden_s = hidden_for.as_secs_f64();
             "casa: shown (hidden for {:.0} s)", hidden_for.as_secs_f64()
@@ -1047,9 +1084,19 @@ impl<S: Screen> Casa<S> {
         };
         self.ui.screen.casa_set_sync("", "", 0.0);
         VISIBLE.store(false, Ordering::Relaxed);
+        YOUTUBE_VISIBLE.store(false, Ordering::Relaxed);
         log::info!(event = "casa_hide", reason = why; "casa: hidden ({why})");
+        let youtube = std::mem::take(&mut self.inner.borrow_mut().youtube);
+        if youtube {
+            if self.page == quack_agent::youtube::YOUTUBE_TV_URL {
+                self.send(Message::Load { url: "about:blank".into() });
+                self.inner.borrow_mut().page_loaded = false;
+            } else {
+                self.send(Message::Load { url: self.page.clone() });
+            }
+        }
         // A view asked by the brain: the dashboard again for the next opening.
-        if std::mem::take(&mut self.inner.borrow_mut().navigated) {
+        if std::mem::take(&mut self.inner.borrow_mut().navigated) && !youtube {
             self.send(Message::Load {
                 url: navigate_url(&self.cfg.path),
             });
@@ -2052,6 +2099,25 @@ impl<S: Screen> Casa<S> {
         if LOGIN_REQUESTED.swap(false, Ordering::Relaxed) {
             self.login_again();
         }
+        match YOUTUBE_REQUESTED.lock().unwrap().take() {
+            Some(Some(url)) => {
+                let mut inner = self.inner.borrow_mut();
+                inner.youtube_wanted = Some(url);
+                inner.open_wanted = Some(Instant::now());
+            }
+            Some(None) => {
+                let mut inner = self.inner.borrow_mut();
+                if inner.youtube_wanted.take().is_some() {
+                    inner.open_wanted = None;
+                }
+                let youtube = inner.youtube;
+                drop(inner);
+                if youtube {
+                    self.close("YouTube stopped");
+                }
+            }
+            None => {}
+        }
         if OPEN_REQUESTED.swap(false, Ordering::Relaxed) {
             self.inner.borrow_mut().open_wanted = Some(Instant::now());
         }
@@ -2076,8 +2142,21 @@ impl<S: Screen> Casa<S> {
             if self.ui.screen.get_page() == "setup" {
                 self.ui.screen.set_page("home");
             }
+            let youtube = self.inner.borrow_mut().youtube_wanted.take();
             let view = self.inner.borrow_mut().view_wanted.take();
-            if let Some(path) = view {
+            if let Some(url) = youtube {
+                let mut inner = self.inner.borrow_mut();
+                inner.youtube = true;
+                if inner.visible {
+                    YOUTUBE_VISIBLE.store(true, Ordering::Relaxed);
+                }
+                inner.page_loaded = inner.conn.is_some();
+                inner.status = Status::Loading;
+                inner.progress = 0.0;
+                drop(inner);
+                self.send(Message::Load { url });
+                self.show_status();
+            } else if let Some(path) = view {
                 self.go_to(&path);
             }
             self.open();
@@ -2092,9 +2171,9 @@ impl<S: Screen> Casa<S> {
             self.end_warm("not ready in time");
         }
         let now = Instant::now();
-        let (visible, last_touch, hidden_since) = {
+        let (visible, youtube, last_touch, hidden_since) = {
             let i = self.inner.borrow();
-            (i.visible, i.last_touch, i.hidden_since)
+            (i.visible, i.youtube, i.last_touch, i.hidden_since)
         };
         let note_over = self.inner.borrow().note_until.is_some_and(|t| now >= t);
         if note_over {
@@ -2128,18 +2207,16 @@ impl<S: Screen> Casa<S> {
             }
             // "Okay Alfred" over the view: the bar (companion.slint); a long answer or a ringing
             // timer takes Alfred's layout, and the view comes back afterwards.
-            let takeover = phase == Phase::Ringing
+            let takeover = !youtube && (phase == Phase::Ringing
                 || (phase == Phase::Speaking && self.ui.long_answer())
-                || (matches!(phase, Phase::Home | Phase::Offline) && self.ui.noticing());
+                || (matches!(phase, Phase::Home | Phase::Offline) && self.ui.noticing()));
             if takeover {
                 self.close("a long answer, a timer or a reminder");
                 self.inner.borrow_mut().reopen = true;
             } else if phase.in_conversation() || phase == Phase::Error {
                 // Nobody touches the page while talking: not "left alone".
                 self.inner.borrow_mut().last_touch = now;
-            } else if self.cfg.idle_return_seconds > 0.0
-                && now.duration_since(last_touch).as_secs_f32() >= self.cfg.idle_return_seconds
-            {
+            } else if idle_return_due(youtube, self.cfg.idle_return_seconds, now.duration_since(last_touch)) {
                 self.close("nobody touched it");
             }
             return;
@@ -2207,6 +2284,9 @@ fn queue(out: &mut VecDeque<Message>, m: Message) {
 /// itself; else the long-lived token of `[home_assistant] token_file`. Printed to standard
 /// output only (a pipe to the helper), never logged.
 pub fn login_line(cfg: &crate::config::Config) -> Result<String, String> {
+    if quack_youtube_only(cfg) {
+        return Ok("null".into());
+    }
     let ha = &cfg.home_assistant;
     match cfg.ha_auth().linked_tokens() {
         Ok(Some(t)) => return linked_hass_tokens(&ha.url, &t),
@@ -2216,6 +2296,18 @@ pub fn login_line(cfg: &crate::config::Config) -> Result<String, String> {
     let token = std::fs::read_to_string(Path::new(&ha.token_file))
         .map_err(|e| format!("{}: {e}", ha.token_file))?;
     hass_tokens(&ha.url, &token)
+}
+
+pub fn configured_page(cfg: &crate::config::Config) -> Result<String, String> {
+    if cfg.web.enabled && quack_youtube_only(cfg) {
+        return Ok(quack_agent::youtube::YOUTUBE_TV_URL.into());
+    }
+    url_line(&cfg.home_assistant, &cfg.web)
+}
+
+fn quack_youtube_only(cfg: &crate::config::Config) -> bool {
+    cfg.quack.enabled && cfg.home_assistant.url.trim().is_empty()
+        && matches!(cfg.quack.youtube_viewer.trim().to_ascii_lowercase().as_str(), "" | "wpe_tv")
 }
 
 /// hassTokens of linked tokens (Home Assistant's frontend: `expires` in milliseconds).

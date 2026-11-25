@@ -35,14 +35,117 @@ use crate::tools::{QuackRuntime, QuackRuntimeConfig};
 /// Default Gemini Live model tested in the spike.
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-2.5-flash-native-audio-latest";
 
+/// 16 kHz mono PCM16 bytes per millisecond of audio.
+pub const PCM16_16K_BYTES_PER_MS: usize = 32;
+
+/// Default uplink batch: two 20 ms capture frames per WebSocket message (halves per-message
+/// base64/JSON framing overhead) while adding at most ~20 ms before Gemini hears the audio.
+pub const DEFAULT_UPLINK_BATCH_MS: u32 = 40;
+
+/// Accumulates small 16 kHz PCM16 capture frames (typically 20 ms) into larger uplink frames
+/// (40–60 ms) before they are sent to the realtime session.
+#[derive(Debug, Clone)]
+pub struct PcmUplinkBatcher {
+    buf: Vec<u8>,
+    target_bytes: usize,
+}
+
+impl PcmUplinkBatcher {
+    /// `batch_ms` is clamped to 10..=200 ms (0 disables batching: every push is forwarded).
+    pub fn new(batch_ms: u32) -> Self {
+        let ms = if batch_ms == 0 { 0 } else { batch_ms.clamp(10, 200) };
+        let target_bytes = ms as usize * PCM16_16K_BYTES_PER_MS;
+        Self {
+            buf: Vec::with_capacity(target_bytes.max(2) * 2),
+            target_bytes,
+        }
+    }
+
+    /// Append PCM bytes; returns a whole number of samples once at least one batch is buffered.
+    pub fn push(&mut self, pcm: &[u8]) -> Option<Vec<u8>> {
+        self.buf.extend_from_slice(pcm);
+        if self.buf.len() < self.target_bytes.max(2) {
+            return None;
+        }
+        self.take_whole_samples()
+    }
+
+    /// Return everything buffered (whole samples), e.g. before `commit_audio` / end of turn.
+    pub fn flush(&mut self) -> Option<Vec<u8>> {
+        self.take_whole_samples()
+    }
+
+    /// Milliseconds of audio currently waiting in the batcher.
+    pub fn pending_ms(&self) -> u32 {
+        (self.buf.len() / PCM16_16K_BYTES_PER_MS) as u32
+    }
+
+    /// Drop anything buffered (e.g. on barge-in / cancel).
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    fn take_whole_samples(&mut self) -> Option<Vec<u8>> {
+        let whole = self.buf.len() & !1;
+        if whole == 0 {
+            return None;
+        }
+        let rest = self.buf.split_off(whole);
+        Some(std::mem::replace(&mut self.buf, rest))
+    }
+}
+
+impl Default for PcmUplinkBatcher {
+    fn default() -> Self {
+        Self::new(DEFAULT_UPLINK_BATCH_MS)
+    }
+}
+
+/// Connection options beyond [`VoiceSessionConfig`] (kept separate so existing struct-literal
+/// call sites keep compiling).
+#[derive(Debug, Clone)]
+pub struct VoiceConnectOptions {
+    /// Gemini Live session-resumption handle from a previous [`VoiceEvent::ResumeToken`]
+    /// (e.g. `SessionManager::resume_token()`). `None` starts a fresh session; resumption
+    /// updates are requested either way so the next turn can resume.
+    pub resume_handle: Option<String>,
+    /// Uplink batch size in ms for [`VoiceSession::send_pcm16_16k`] (0 = no batching).
+    pub uplink_batch_ms: u32,
+}
+
+impl Default for VoiceConnectOptions {
+    fn default() -> Self {
+        Self {
+            resume_handle: None,
+            uplink_batch_ms: DEFAULT_UPLINK_BATCH_MS,
+        }
+    }
+}
+
+impl VoiceConnectOptions {
+    /// Resume from `handle` when present and non-empty.
+    pub fn with_resume_handle(mut self, handle: Option<String>) -> Self {
+        self.resume_handle = handle.filter(|h| !h.trim().is_empty());
+        self
+    }
+
+    pub fn with_uplink_batch_ms(mut self, ms: u32) -> Self {
+        self.uplink_batch_ms = ms;
+        self
+    }
+}
+
 /// Clean internal event enum emitted by any `VoiceSession` implementation.
 #[derive(Debug, Clone)]
 pub enum VoiceEvent {
     SessionReady,
     AudioPcm24k(Vec<u8>),
+    /// Internal model text (`modelTurn.parts[].text` / thoughts) — NEVER spoken captions!
     TextDelta(String),
+    /// Actual spoken words (`outputTranscription.text` / `TranscriptDelta`).
     OutputTranscript(String),
     InputTranscript(String),
+    InputTranscriptComplete(Option<String>),
     ToolCall {
         call_id: String,
         name: String,
@@ -52,6 +155,23 @@ pub enum VoiceEvent {
     TurnComplete,
     ResumeToken(String),
     Error(String),
+}
+
+impl VoiceEvent {
+    /// Returns the spoken caption delta ONLY for `OutputTranscript` (actual spoken words).
+    /// Internal `TextDelta` (`modelTurn.parts[].text` / model thoughts) is strictly excluded.
+    pub fn spoken_caption_delta(&self) -> Option<&str> {
+        match self {
+            Self::OutputTranscript(s) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns true for internal model text/thoughts (`TextDelta`) that must never be displayed
+    /// as spoken captions.
+    pub fn is_internal_text(&self) -> bool {
+        matches!(self, Self::TextDelta(_))
+    }
 }
 
 /// Configuration for connecting a `VoiceSession`.
@@ -87,6 +207,7 @@ pub trait VoiceSession: Send + Sync {
 
 pub struct AdkRealtimeVoiceSession {
     session: BoxedSession,
+    uplink: std::sync::Mutex<PcmUplinkBatcher>,
 }
 
 pub(crate) fn ensure_rustls_crypto_provider() {
@@ -95,6 +216,16 @@ pub(crate) fn ensure_rustls_crypto_provider() {
 
 impl AdkRealtimeVoiceSession {
     pub async fn connect(api_key: &str, cfg: VoiceSessionConfig) -> Result<Self, String> {
+        Self::connect_with_options(api_key, cfg, VoiceConnectOptions::default()).await
+    }
+
+    /// Connect with uplink batching and optional session resumption (`setup.sessionResumption
+    /// .handle`, passed to `adk-realtime` as `extra.resumeToken`).
+    pub async fn connect_with_options(
+        api_key: &str,
+        cfg: VoiceSessionConfig,
+        opts: VoiceConnectOptions,
+    ) -> Result<Self, String> {
         ensure_rustls_crypto_provider();
         let backend = GeminiLiveBackend::studio(api_key);
         let model = GeminiRealtimeModel::new(backend, &cfg.model);
@@ -107,11 +238,30 @@ impl AdkRealtimeVoiceSession {
         if cfg.manual_vad {
             rt_cfg = rt_cfg.without_vad();
         }
+        if let Some(handle) = opts.resume_handle.as_deref() {
+            let mut extra = match rt_cfg.extra.take() {
+                Some(Value::Object(m)) => m,
+                _ => serde_json::Map::new(),
+            };
+            extra.insert("resumeToken".to_string(), json!(handle));
+            rt_cfg.extra = Some(Value::Object(extra));
+        }
         let session = model
             .connect(rt_cfg)
             .await
             .map_err(|e| format!("adk-realtime connect error: {e}"))?;
-        Ok(Self { session })
+        Ok(Self {
+            session,
+            uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
+        })
+    }
+
+    async fn send_audio_now(&self, pcm_bytes: Vec<u8>) -> Result<(), String> {
+        let chunk = AudioChunk::new(pcm_bytes, AudioFormat::pcm16_16khz());
+        self.session
+            .send_audio(&chunk)
+            .await
+            .map_err(|e| format!("adk-realtime send_audio: {e}"))
     }
 }
 
@@ -122,14 +272,18 @@ impl VoiceSession for AdkRealtimeVoiceSession {
     }
 
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
-        let chunk = AudioChunk::new(pcm_bytes.to_vec(), AudioFormat::pcm16_16khz());
-        self.session
-            .send_audio(&chunk)
-            .await
-            .map_err(|e| format!("adk-realtime send_audio: {e}"))
+        let batch = self.uplink.lock().unwrap().push(pcm_bytes);
+        match batch {
+            Some(b) => self.send_audio_now(b).await,
+            None => Ok(()),
+        }
     }
 
     async fn commit_audio(&self) -> Result<(), String> {
+        let rest = self.uplink.lock().unwrap().flush();
+        if let Some(b) = rest {
+            self.send_audio_now(b).await?;
+        }
         self.session
             .commit_audio()
             .await
@@ -194,6 +348,9 @@ impl VoiceSession for AdkRealtimeVoiceSession {
                 ServerEvent::InputTranscriptDelta { delta, .. } => {
                     return Ok(Some(VoiceEvent::InputTranscript(delta)));
                 }
+                ServerEvent::InputTranscriptCompleted { transcript, .. } => {
+                    return Ok(Some(VoiceEvent::InputTranscriptComplete(Some(transcript))));
+                }
                 ServerEvent::FunctionCallDone {
                     call_id,
                     name,
@@ -219,8 +376,8 @@ impl VoiceSession for AdkRealtimeVoiceSession {
                     return Ok(Some(VoiceEvent::TurnComplete));
                 }
                 ServerEvent::SessionUpdated { session, .. } => {
-                    if let Some(tok) = session.get("resumeToken").and_then(Value::as_str) {
-                        return Ok(Some(VoiceEvent::ResumeToken(tok.to_string())));
+                    if let Some(event) = resume_event(session.get("resumeToken")) {
+                        return Ok(Some(event));
                     }
                 }
                 ServerEvent::Error { error, .. } => {
@@ -256,10 +413,67 @@ pub struct TungsteniteGeminiLiveSession {
     queue: Mutex<VecDeque<VoiceEvent>>,
     manual_vad: bool,
     connected: AtomicBool,
+    uplink: std::sync::Mutex<PcmUplinkBatcher>,
+}
+
+/// Gemini Live `BidiGenerateContent` `setup` payload for the raw WebSocket backend.
+/// Always requests session-resumption updates; resumes from `opts.resume_handle` when set.
+pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOptions) -> Value {
+    let func_decls: Vec<Value> = cfg
+        .tools
+        .iter()
+        .map(|t| {
+            let mut d = json!({ "name": t.name });
+            if let Some(ref desc) = t.description {
+                d["description"] = json!(desc);
+            }
+            if let Some(ref params) = t.parameters {
+                d["parameters"] = params.clone();
+            }
+            d
+        })
+        .collect();
+
+    let mut setup = json!({
+        "model": cfg.model,
+        "systemInstruction": {
+            "parts": [{ "text": cfg.system_instruction }]
+        },
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": { "voiceName": cfg.voice }
+                }
+            }
+        },
+        "tools": [{ "functionDeclarations": func_decls }],
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        "sessionResumption": match opts.resume_handle.as_deref() {
+            Some(h) => json!({ "handle": h }),
+            None => json!({}),
+        }
+    });
+    if cfg.manual_vad {
+        setup["realtimeInputConfig"] = json!({
+            "automaticActivityDetection": { "disabled": true }
+        });
+    }
+    setup
 }
 
 impl TungsteniteGeminiLiveSession {
     pub async fn connect(api_key: &str, cfg: VoiceSessionConfig) -> Result<Self, String> {
+        Self::connect_with_options(api_key, cfg, VoiceConnectOptions::default()).await
+    }
+
+    /// Connect with uplink batching and optional session resumption.
+    pub async fn connect_with_options(
+        api_key: &str,
+        cfg: VoiceSessionConfig,
+        opts: VoiceConnectOptions,
+    ) -> Result<Self, String> {
         ensure_rustls_crypto_provider();
         let url = format!(
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
@@ -269,44 +483,7 @@ impl TungsteniteGeminiLiveSession {
             .map_err(|e| format!("tungstenite connect error: {e}"))?;
         let (mut sink, source) = ws.split();
 
-        let func_decls: Vec<Value> = cfg
-            .tools
-            .iter()
-            .map(|t| {
-                let mut d = json!({ "name": t.name });
-                if let Some(ref desc) = t.description {
-                    d["description"] = json!(desc);
-                }
-                if let Some(ref params) = t.parameters {
-                    d["parameters"] = params.clone();
-                }
-                d
-            })
-            .collect();
-
-        let mut setup = json!({
-            "model": cfg.model,
-            "systemInstruction": {
-                "parts": [{ "text": cfg.system_instruction }]
-            },
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": { "voiceName": cfg.voice }
-                    }
-                }
-            },
-            "tools": [{ "functionDeclarations": func_decls }],
-            "inputAudioTranscription": {},
-            "outputAudioTranscription": {}
-        });
-        if cfg.manual_vad {
-            setup["realtimeInputConfig"] = json!({
-                "automaticActivityDetection": { "disabled": true }
-            });
-        }
-
+        let setup = build_gemini_live_setup(&cfg, &opts);
         let setup_msg = json!({ "setup": setup }).to_string();
         sink.send(Message::Text(setup_msg.into()))
             .await
@@ -318,7 +495,21 @@ impl TungsteniteGeminiLiveSession {
             queue: Mutex::new(VecDeque::new()),
             manual_vad: cfg.manual_vad,
             connected: AtomicBool::new(true),
+            uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
         })
+    }
+
+    async fn send_audio_now(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pcm_bytes);
+        self.send_json(&json!({
+            "realtimeInput": {
+                "audio": {
+                    "mimeType": "audio/pcm;rate=16000",
+                    "data": b64
+                }
+            }
+        }))
+        .await
     }
 
     async fn send_json(&self, val: &Value) -> Result<(), String> {
@@ -328,12 +519,19 @@ impl TungsteniteGeminiLiveSession {
             .map_err(|e| format!("tungstenite send: {e}"))
     }
 
-    fn parse_frame(&self, text: &str) -> Result<Vec<VoiceEvent>, String> {
+    fn parse_frame(text: &str) -> Result<Vec<VoiceEvent>, String> {
         let v: Value =
             serde_json::from_str(text).map_err(|e| format!("gemini json parse: {e}"))?;
         let mut events = Vec::new();
         if v.get("setupComplete").is_some() {
             events.push(VoiceEvent::SessionReady);
+        }
+        if let Some(update) = v.get("sessionResumptionUpdate")
+            && update.get("resumable").and_then(Value::as_bool) != Some(false)
+            && let Some(event) =
+                resume_event(update.get("newHandle").or_else(|| update.get("resumptionToken")))
+        {
+            events.push(event);
         }
         if let Some(sc) = v.get("serverContent") {
             if let Some(parts) = sc
@@ -371,6 +569,9 @@ impl TungsteniteGeminiLiveSession {
             {
                 events.push(VoiceEvent::InputTranscript(t.to_string()));
             }
+            if sc.pointer("/inputTranscription/finished").and_then(Value::as_bool) == Some(true) {
+                events.push(VoiceEvent::InputTranscriptComplete(None));
+            }
             if sc
                 .get("interrupted")
                 .and_then(Value::as_bool)
@@ -407,13 +608,6 @@ impl TungsteniteGeminiLiveSession {
                 });
             }
         }
-        if let Some(tok) = v
-            .get("sessionResumptionUpdate")
-            .and_then(|u| u.get("newHandle").or_else(|| u.get("resumptionToken")))
-            .and_then(Value::as_str)
-        {
-            events.push(VoiceEvent::ResumeToken(tok.to_string()));
-        }
         Ok(events)
     }
 }
@@ -425,19 +619,18 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
     }
 
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(pcm_bytes);
-        self.send_json(&json!({
-            "realtimeInput": {
-                "audio": {
-                    "mimeType": "audio/pcm;rate=16000",
-                    "data": b64
-                }
-            }
-        }))
-        .await
+        let batch = self.uplink.lock().unwrap().push(pcm_bytes);
+        match batch {
+            Some(b) => self.send_audio_now(&b).await,
+            None => Ok(()),
+        }
     }
 
     async fn commit_audio(&self) -> Result<(), String> {
+        let rest = self.uplink.lock().unwrap().flush();
+        if let Some(b) = rest {
+            self.send_audio_now(&b).await?;
+        }
         if self.manual_vad {
             self.send_json(&json!({ "realtimeInput": { "activityEnd": {} } }))
                 .await
@@ -504,7 +697,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 .map_err(|_| "tungstenite next_event timed out".to_string())?;
             match frame {
                 Some(Ok(Message::Text(t))) => {
-                    let parsed = self.parse_frame(&t)?;
+                    let parsed = Self::parse_frame(&t)?;
                     let mut q = self.queue.lock().await;
                     for e in parsed {
                         q.push_back(e);
@@ -513,7 +706,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 Some(Ok(Message::Binary(b))) => {
                     let t = String::from_utf8(b.to_vec())
                         .map_err(|e| format!("invalid utf8 binary ws frame: {e}"))?;
-                    let parsed = self.parse_frame(&t)?;
+                    let parsed = Self::parse_frame(&t)?;
                     let mut q = self.queue.lock().await;
                     for e in parsed {
                         q.push_back(e);
@@ -544,6 +737,102 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
         let mut sink = self.sink.lock().await;
         let _ = sink.send(Message::Close(None)).await;
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connect helper: primary `adk-realtime`, raw WebSocket fallback, optional resumption
+// ---------------------------------------------------------------------------
+
+/// A connected voice session plus how it was obtained.
+pub struct ConnectedVoiceSession {
+    pub session: Arc<dyn VoiceSession>,
+    /// [`VoiceSession::backend_name`] of the session in use.
+    pub backend: &'static str,
+    /// Whether a resumption handle was offered in `setup` (the server may still start fresh).
+    pub resumed: bool,
+    /// Why the primary `adk-realtime` backend was skipped, when the fallback is in use.
+    pub primary_error: Option<String>,
+}
+
+fn resume_event(value: Option<&Value>) -> Option<VoiceEvent> {
+    let handle = value?.as_str()?;
+    (!handle.trim().is_empty()).then(|| VoiceEvent::ResumeToken(handle.to_owned()))
+}
+
+/// Connect a Gemini Live session: `adk-realtime` first, then the raw `tokio-tungstenite`
+/// fallback, both with `opts` (uplink batching + optional resume handle).
+///
+/// Warm/resumed turns: pass `VoiceConnectOptions::default().with_resume_handle(
+/// runtime.ctx.sessions.resume_token())` and store every [`VoiceEvent::ResumeToken`] with
+/// `SessionManager::set_resume_token`. Each backend retries once without the handle if the
+/// resumed connection fails.
+pub async fn connect_voice_session(
+    api_key: &str,
+    cfg: VoiceSessionConfig,
+    opts: VoiceConnectOptions,
+) -> Result<ConnectedVoiceSession, String> {
+    let resume_requested = opts.resume_handle.is_some();
+    let mut resumed = resume_requested;
+    let primary = match AdkRealtimeVoiceSession::connect_with_options(
+        api_key,
+        cfg.clone(),
+        opts.clone(),
+    )
+    .await
+    {
+        Ok(s) => Ok(s),
+        Err(e) if resume_requested => {
+            tracing::warn!(error = %e, "voice connect with resume handle failed; retrying fresh");
+            resumed = false;
+            AdkRealtimeVoiceSession::connect_with_options(
+                api_key,
+                cfg.clone(),
+                opts.clone().with_resume_handle(None),
+            )
+            .await
+            .map_err(|e2| format!("{e} / fresh: {e2}"))
+        }
+        Err(e) => Err(e),
+    };
+    match primary {
+        Ok(s) => Ok(ConnectedVoiceSession {
+            backend: s.backend_name(),
+            session: Arc::new(s),
+            resumed,
+            primary_error: None,
+        }),
+        Err(adk_err) => {
+            tracing::warn!(error = %adk_err, "adk-realtime connect failed; falling back to direct Gemini Live WebSocket");
+            resumed = resume_requested;
+            let fallback = match TungsteniteGeminiLiveSession::connect_with_options(
+                api_key,
+                cfg.clone(),
+                opts.clone(),
+            )
+            .await
+            {
+                Err(e) if resume_requested => {
+                    tracing::warn!(error = %e, "direct voice connect with resume handle failed; retrying fresh");
+                    resumed = false;
+                    TungsteniteGeminiLiveSession::connect_with_options(
+                        api_key,
+                        cfg,
+                        opts.with_resume_handle(None),
+                    )
+                    .await
+                    .map_err(|fresh| format!("{e} / fresh: {fresh}"))
+                }
+                result => result,
+            };
+            let s = fallback.map_err(|ws_err| format!("voice connect failed: {adk_err} / {ws_err}"))?;
+            Ok(ConnectedVoiceSession {
+                backend: s.backend_name(),
+                session: Arc::new(s),
+                resumed,
+                primary_error: Some(adk_err),
+            })
+        }
     }
 }
 
@@ -1038,8 +1327,11 @@ async fn run_single_live_turn(
                 *total_out_bytes += chunk.len();
                 pcm_out.extend_from_slice(&chunk);
             }
-            Ok(Some(VoiceEvent::OutputTranscript(t))) | Ok(Some(VoiceEvent::TextDelta(t))) => {
+            Ok(Some(VoiceEvent::OutputTranscript(t))) => {
                 transcript.push_str(&t);
+            }
+            Ok(Some(VoiceEvent::TextDelta(_))) => {
+                // Internal modelTurn.parts[].text / thoughts — strictly separate from spoken captions.
             }
             Ok(Some(VoiceEvent::ToolCall {
                 call_id,
@@ -1136,6 +1428,98 @@ mod tests {
         assert_eq!(stats.duration_ms, 250);
         assert!(stats.rms > 0.01);
         assert!(path.exists());
+    }
+
+    #[test]
+    fn uplink_batcher_groups_20ms_frames_into_40ms_and_flushes_tail() {
+        let frame_20ms = vec![1u8; 20 * PCM16_16K_BYTES_PER_MS]; // 640 bytes
+        let mut b = PcmUplinkBatcher::default();
+        assert!(b.push(&frame_20ms).is_none());
+        assert_eq!(b.pending_ms(), 20);
+        let batch = b.push(&frame_20ms).expect("40 ms batch");
+        assert_eq!(batch.len(), 40 * PCM16_16K_BYTES_PER_MS);
+        assert_eq!(b.pending_ms(), 0);
+
+        // 3 frames at 60 ms → one message per 3 capture frames.
+        let mut b60 = PcmUplinkBatcher::new(60);
+        assert!(b60.push(&frame_20ms).is_none());
+        assert!(b60.push(&frame_20ms).is_none());
+        assert_eq!(b60.push(&frame_20ms).unwrap().len(), 1920);
+
+        // Odd byte counts never split a sample; flush returns the whole-sample tail.
+        let mut odd = PcmUplinkBatcher::new(40);
+        assert!(odd.push(&[0u8; 301]).is_none());
+        assert_eq!(odd.flush().unwrap().len(), 300);
+        assert!(odd.flush().is_none());
+        assert!(odd.push(&[0u8; 1]).is_none());
+        assert_eq!(odd.push(&[0u8; 1279]).unwrap().len(), 1280);
+
+        // 0 disables batching.
+        let mut passthrough = PcmUplinkBatcher::new(0);
+        assert_eq!(passthrough.push(&[0u8; 64]).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn gemini_live_setup_requests_resumption_and_resumes_from_handle() {
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            system_instruction: "be brief".into(),
+            voice: "Puck".into(),
+            tools: spike_tool_definitions(),
+            manual_vad: false,
+        };
+        let fresh = build_gemini_live_setup(&cfg, &VoiceConnectOptions::default());
+        assert_eq!(fresh["sessionResumption"], json!({}));
+        assert!(fresh.get("realtimeInputConfig").is_none());
+        assert_eq!(fresh["tools"][0]["functionDeclarations"][0]["name"], "sounds_play");
+
+        let opts = VoiceConnectOptions::default().with_resume_handle(Some("handle-123".into()));
+        let resumed = build_gemini_live_setup(&cfg, &opts);
+        assert_eq!(resumed["sessionResumption"]["handle"], "handle-123");
+
+        let blank = VoiceConnectOptions::default().with_resume_handle(Some("  ".into()));
+        assert!(blank.resume_handle.is_none());
+    }
+
+    #[test]
+    fn direct_gemini_emits_usable_resume_handle_before_turn_completion() {
+        let events = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"sessionResumptionUpdate":{"resumable":true,"newHandle":"test-handle"},
+                "serverContent":{"turnComplete":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [VoiceEvent::ResumeToken(handle), VoiceEvent::TurnComplete] if handle == "test-handle"
+        ));
+        let invalid = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"sessionResumptionUpdate":{"resumable":false,"newHandle":""}}"#,
+        )
+        .unwrap();
+        assert!(invalid.is_empty());
+    }
+
+    #[test]
+    fn text_delta_thoughts_never_misclassified_as_output_transcript() {
+        let frame = r#"{
+            "serverContent": {
+                "modelTurn": {
+                    "parts": [
+                        { "text": "**Thinking:** calling sounds_play", "thought": true },
+                        { "text": "internal model note" }
+                    ]
+                },
+                "outputTranscription": { "text": "Here is a duck!" }
+            }
+        }"#;
+        let events = TungsteniteGeminiLiveSession::parse_frame(frame).unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events[0].is_internal_text());
+        assert_eq!(events[0].spoken_caption_delta(), None);
+        assert!(events[1].is_internal_text());
+        assert_eq!(events[1].spoken_caption_delta(), None);
+        assert!(!events[2].is_internal_text());
+        assert_eq!(events[2].spoken_caption_delta(), Some("Here is a duck!"));
     }
 
     #[tokio::test]

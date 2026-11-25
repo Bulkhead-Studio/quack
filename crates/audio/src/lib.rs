@@ -24,6 +24,7 @@ mod capture;
 pub mod cues;
 pub mod meter;
 mod mixer;
+mod ogg;
 mod player;
 pub mod probe;
 mod recorder;

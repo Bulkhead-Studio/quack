@@ -7,6 +7,7 @@
 //! no copy. Here, on the UI thread, a frame is imported into Slint's GL context (NV12 as an
 //! external texture), drawn once into an RGBA texture (the colour conversion is the GPU's) and
 //! shown as a `slint::Image`; the frame goes back to the decoder at once.
+//! Software-decoded HLS frames use shared memory and upload two NV12 planes for GPU conversion.
 //!
 //! The socket protocol (gst-plugins-bad 1.26, gst/unixfd): every message is a header
 //! `{type: u32, size: u32}` (little endian) and `size` bytes; NEW_BUFFER carries the fds as
@@ -183,6 +184,40 @@ fn receive(sock: &mut UnixStream) -> std::io::Result<Option<Message>> {
     Ok(Some(Message { kind, payload, fds }))
 }
 
+/// Sample range of the negotiated YUV stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum YuvRange {
+    Full,
+    Narrow,
+}
+
+fn caps_range(caps: &str) -> Option<YuvRange> {
+    let value = caps
+        .split(',')
+        .find_map(|field| field.trim().strip_prefix("colorimetry=(string)"))?
+        .trim_end_matches('\0')
+        .trim_matches('"');
+    match value.split(':').next()? {
+        "1" | "sRGB" => Some(YuvRange::Full),
+        "2" | "bt601" | "bt709" | "bt2020" | "bt2020-10" | "bt2100-pq" | "bt2100-hlg" => {
+            Some(YuvRange::Narrow)
+        }
+        _ => None,
+    }
+}
+
+/// Locate a GstVideoMeta offset in the concatenated GstBuffer memories.
+#[cfg(any(feature = "gpu", test))]
+fn locate_plane(memories: &[(u64, u64)], mut offset: u64) -> Option<(usize, u64)> {
+    for (index, &(_, len)) in memories.iter().enumerate() {
+        if offset < len {
+            return Some((index, offset));
+        }
+        offset -= len;
+    }
+    None
+}
+
 /// The client side of UxPlay's video socket, polled on the UI thread.
 pub struct Mirror {
     path: PathBuf,
@@ -194,6 +229,8 @@ pub struct Mirror {
     started: Option<Instant>,
     /// The sender's picture's aspect ratio (None: the frame as it is).
     aspect: Option<f32>,
+    range_override: Option<YuvRange>,
+    caps_range: Option<YuvRange>,
 }
 
 /// The part of a `w` x `h` frame that is picture, for the sender's aspect ratio: the decoder
@@ -225,6 +262,8 @@ impl Mirror {
             frames: 0,
             started: None,
             aspect: None,
+            range_override: None,
+            caps_range: None,
         }
     }
 
@@ -233,6 +272,11 @@ impl Mirror {
             log::info!(event = "mirror", aspect = a; "mirroring: picture aspect {a:.4}");
             self.aspect = Some(a);
         }
+    }
+
+    /// Override the negotiated range for sources whose caps omit or misreport it.
+    pub fn set_yuv_range(&mut self, range: Option<YuvRange>) {
+        self.range_override = range;
     }
 
     pub fn connected(&self) -> bool {
@@ -291,7 +335,9 @@ impl Mirror {
                         }
                     },
                     CMD_CAPS => {
-                        log::info!(event = "mirror", caps = String::from_utf8_lossy(&m.payload).trim_end_matches('\0'); "mirroring: caps")
+                        let caps = String::from_utf8_lossy(&m.payload);
+                        self.caps_range = caps_range(&caps);
+                        log::info!(event = "mirror", caps = caps.trim_end_matches('\0'); "mirroring: caps");
                     }
                     CMD_EOS => log::info!("mirroring: end of stream"),
                     _ => {}
@@ -312,17 +358,19 @@ impl Mirror {
 
     #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
     fn draw(&mut self, l: &Layout, fds: &[OwnedFd], vw: u32, vh: u32) -> Option<slint::Image> {
-        if !l.dmabuf || l.format != GST_FORMAT_NV12 || fds.is_empty() {
+        if l.format != GST_FORMAT_NV12
+            || l.planes.len() != 2
+            || l.memories.len() != fds.len()
+            || fds.is_empty()
+            || !(1..=8192).contains(&l.width)
+            || !(1..=8192).contains(&l.height)
+        {
             log::warn!(
                 "mirroring: frame not drawn (dma-buf {}, format {})",
                 l.dmabuf,
                 l.format
             );
             return None;
-        }
-        self.frames += 1;
-        if self.frames == 1 {
-            log::info!(event = "mirror", width = l.width, height = l.height; "mirroring: first frame {}x{}", l.width, l.height);
         }
         #[cfg(feature = "gpu")]
         {
@@ -335,8 +383,22 @@ impl Mirror {
                     }
                 }
             }
-            match self.gpu.as_mut()?.convert(l, fds, vw, vh) {
-                Ok(img) => Some(img),
+            let range = self
+                .range_override
+                .or(self.caps_range)
+                .unwrap_or(if l.dmabuf {
+                    YuvRange::Full
+                } else {
+                    YuvRange::Narrow
+                });
+            match self.gpu.as_mut()?.convert(l, fds, vw, vh, range) {
+                Ok(img) => {
+                    self.frames += 1;
+                    if self.frames == 1 {
+                        log::info!(event = "mirror", width = l.width, height = l.height; "mirroring: first frame {}x{}", l.width, l.height);
+                    }
+                    Some(img)
+                }
                 Err(e) => {
                     log::warn!("mirroring: {e}");
                     None
@@ -344,7 +406,10 @@ impl Mirror {
             }
         }
         #[cfg(not(feature = "gpu"))]
-        None
+        {
+            self.frames += 1;
+            None
+        }
     }
 
     fn release(&mut self, id: u64) {
@@ -358,6 +423,7 @@ impl Mirror {
 
     /// Mirroring is over (or the socket broke).
     pub fn disconnect(&mut self, why: &str) {
+        self.caps_range = None;
         if self.sock.take().is_some() {
             let secs = self.started.map_or(0.0, |t| t.elapsed().as_secs_f32());
             log::info!(event = "mirror", state = "closed", frames = self.frames; "mirroring: video socket closed ({why}), {} frames in {secs:.0} s", self.frames);
@@ -367,7 +433,7 @@ impl Mirror {
 
 #[cfg(feature = "gpu")]
 mod gpu {
-    use super::Layout;
+    use super::{Layout, YuvRange, locate_plane};
     use crate::ui::webview::gl::egl::{self, Api, EGLDisplay, GLuint};
     use std::ffi::c_void;
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -375,16 +441,44 @@ mod gpu {
     const VS: &str = "attribute vec2 pos;\nuniform vec2 scale;\nvarying vec2 uv;\nvoid main() {\n  uv = (pos * 0.5 + 0.5) * scale;\n  gl_Position = vec4(pos, 0.0, 1.0);\n}\n";
     const FS: &str = "#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nuniform samplerExternalOES tex;\nvarying vec2 uv;\nvoid main() {\n  gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0);\n}\n";
 
+    const SHM_FS: &str = r#"
+precision mediump float;
+uniform sampler2D tex_y;
+uniform sampler2D tex_uv;
+uniform vec2 pitches;
+uniform float narrow;
+varying vec2 uv;
+void main() {
+    float y = texture2D(tex_y, vec2(uv.x * pitches.x, uv.y)).r;
+    vec2 c = texture2D(tex_uv, vec2(uv.x * pitches.y, uv.y)).ra - vec2(128.0 / 255.0);
+    y = mix(y, (y - 16.0 / 255.0) * (255.0 / 219.0), narrow);
+    c *= mix(1.0, 255.0 / 224.0, narrow);
+    gl_FragColor = vec4(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y,
+                       y + 1.8556 * c.x, 1.0);
+}
+"#;
+    const GL_LUMINANCE: u32 = 0x1909;
+    const GL_LUMINANCE_ALPHA: u32 = 0x190a;
+    const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
+    type PixelStore = unsafe extern "C" fn(u32, i32);
+
     /// NV12 dma-buf → RGBA texture, in Slint's own context (current on the UI thread).
     pub struct Converter {
         api: Api,
         dpy: EGLDisplay,
-        program: GLuint,
+        program: Option<GLuint>,
+        shm: Option<Shm>,
         fbo: GLuint,
         /// Two targets in turn: the image changes every frame, so Slint draws it again.
         targets: [GLuint; 2],
         next: usize,
         size: (u32, u32),
+    }
+
+    struct Shm {
+        program: GLuint,
+        textures: [GLuint; 2],
+        pixel_store: PixelStore,
     }
 
     type GetCurrent = unsafe extern "C" fn() -> *mut c_void;
@@ -410,7 +504,6 @@ mod gpu {
                     "no current EGL display on the UI thread (not the GPU renderer?)".into(),
                 );
             }
-            let program = egl::program(&api, VS, FS, &["pos"])?;
             let gl = &api.gl;
             let (mut fbo, mut targets) = (0, [0; 2]);
             // SAFETY: GL calls on the current context.
@@ -449,7 +542,8 @@ mod gpu {
             Ok(Converter {
                 api,
                 dpy,
-                program,
+                program: None,
+                shm: None,
                 fbo,
                 targets,
                 next: 0,
@@ -464,79 +558,48 @@ mod gpu {
             fds: &[OwnedFd],
             vw: u32,
             vh: u32,
+            range: YuvRange,
         ) -> Result<slint::Image, String> {
-            let (w, h) = (l.width, l.height);
             let gl = &self.api.gl;
-            // The image: both planes in the first memory (venus), or one memory per plane.
-            let mut a = vec![
-                egl::EGL_WIDTH,
-                w as i32,
-                egl::EGL_HEIGHT,
-                h as i32,
-                egl::EGL_LINUX_DRM_FOURCC_EXT,
-                super::FOURCC_NV12 as i32,
-            ];
-            const PLANES: [[i32; 3]; 2] = [[0x3272, 0x3273, 0x3274], [0x3275, 0x3276, 0x3277]];
-            for (i, (off, stride)) in l.planes.iter().take(2).enumerate() {
-                let fd = fds.get(i).or(fds.first()).ok_or("no fd")?;
-                let base = l.memories.get(i).or(l.memories.first()).map_or(0, |m| m.0);
-                a.extend_from_slice(&[
-                    PLANES[i][0],
-                    fd.as_raw_fd(),
-                    PLANES[i][1],
-                    (base + off) as i32,
-                    PLANES[i][2],
-                    *stride,
-                ]);
-            }
-            // The iPhone's stream: BT.709, full range (its caps say colorimetry 1:3:5:1).
-            a.extend_from_slice(&[
-                egl::EGL_YUV_COLOR_SPACE_HINT_EXT,
-                egl::EGL_ITU_REC709_EXT,
-                egl::EGL_SAMPLE_RANGE_HINT_EXT,
-                egl::EGL_YUV_FULL_RANGE_EXT,
-                egl::EGL_NONE,
-            ]);
-            // SAFETY: attribute list terminated by EGL_NONE; EGL dups the fds.
-            let image = unsafe {
-                (self.api.ext.eglCreateImageKHR)(
-                    self.dpy,
-                    std::ptr::null_mut(),
-                    egl::EGL_LINUX_DMA_BUF_EXT,
-                    std::ptr::null_mut(),
-                    a.as_ptr(),
-                )
+            let (program, image, external) = if l.dmabuf {
+                let program = match self.program {
+                    Some(program) => program,
+                    None => *self
+                        .program
+                        .insert(egl::program(&self.api, VS, FS, &["pos"])?),
+                };
+                let image = self.import_dma(l, fds, range)?;
+                let mut texture = 0;
+                // SAFETY: the EGL image and Slint's current GL context are live.
+                unsafe {
+                    (gl.glGenTextures)(1, &mut texture);
+                    (gl.glActiveTexture)(egl::GL_TEXTURE0);
+                    (gl.glBindTexture)(egl::GL_TEXTURE_EXTERNAL_OES, texture);
+                    texture_parameters(gl, egl::GL_TEXTURE_EXTERNAL_OES);
+                    (gl.glGetError)();
+                    (gl.glEGLImageTargetTexture2DOES)(egl::GL_TEXTURE_EXTERNAL_OES, image);
+                }
+                (program, image, Some(texture))
+            } else {
+                let shm = match &mut self.shm {
+                    Some(shm) => shm,
+                    None => self.shm.insert(Shm::new(&self.api)?),
+                };
+                shm.upload(gl, l, fds, range)?;
+                (shm.program, std::ptr::null_mut(), None)
             };
-            if image.is_null() {
-                return Err(format!("eglCreateImageKHR(NV12): {}", self.api.error()));
-            }
+
             let target = self.targets[self.next];
             self.next = 1 - self.next;
             let quad: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
-            // SAFETY: GL calls on the current context; Slint/femtovg sets up its own state at
-            // every render, the framebuffer and viewport are put back as they were.
-            let res = unsafe {
-                let (mut old_fbo, mut vp) = (0, [0i32; 4]);
-                (gl.glGetIntegerv)(egl::GL_FRAMEBUFFER_BINDING, &mut old_fbo);
-                (gl.glGetIntegerv)(egl::GL_VIEWPORT, vp.as_mut_ptr());
-                let mut ext = 0;
-                (gl.glGenTextures)(1, &mut ext);
-                (gl.glActiveTexture)(egl::GL_TEXTURE0);
-                (gl.glBindTexture)(egl::GL_TEXTURE_EXTERNAL_OES, ext);
-                (gl.glTexParameteri)(
-                    egl::GL_TEXTURE_EXTERNAL_OES,
-                    egl::GL_TEXTURE_MIN_FILTER,
-                    egl::GL_LINEAR,
-                );
-                (gl.glTexParameteri)(
-                    egl::GL_TEXTURE_EXTERNAL_OES,
-                    egl::GL_TEXTURE_MAG_FILTER,
-                    egl::GL_LINEAR,
-                );
-                (gl.glGetError)();
-                (gl.glEGLImageTargetTexture2DOES)(egl::GL_TEXTURE_EXTERNAL_OES, image);
+            // SAFETY: GL calls on the current context. Restore the viewport and framebuffer.
+            let result = unsafe {
                 let mut err = (gl.glGetError)();
                 if err == 0 {
+                    let (mut old_fbo, mut vp) = (0, [0i32; 4]);
+                    (gl.glGetIntegerv)(egl::GL_FRAMEBUFFER_BINDING, &mut old_fbo);
+                    (gl.glGetIntegerv)(egl::GL_VIEWPORT, vp.as_mut_ptr());
+                    (gl.glActiveTexture)(egl::GL_TEXTURE0);
                     if self.size != (vw, vh) {
                         for t in self.targets {
                             (gl.glBindTexture)(egl::GL_TEXTURE_2D, t);
@@ -555,6 +618,10 @@ mod gpu {
                         (gl.glBindTexture)(egl::GL_TEXTURE_2D, 0);
                         self.size = (vw, vh);
                     }
+                    if external.is_none() {
+                        let shm = self.shm.as_ref().unwrap();
+                        (gl.glBindTexture)(egl::GL_TEXTURE_2D, shm.textures[0]);
+                    }
                     (gl.glBindFramebuffer)(egl::GL_FRAMEBUFFER, self.fbo);
                     (gl.glFramebufferTexture2D)(
                         egl::GL_FRAMEBUFFER,
@@ -571,11 +638,18 @@ mod gpu {
                         (gl.glDisable)(egl::GL_SCISSOR_TEST);
                         (gl.glDisable)(egl::GL_STENCIL_TEST);
                         (gl.glDisable)(egl::GL_CULL_FACE);
-                        (gl.glUseProgram)(self.program);
-                        let loc = (gl.glGetUniformLocation)(self.program, c"tex".as_ptr());
-                        (gl.glUniform1i)(loc, 0);
-                        let sc = (gl.glGetUniformLocation)(self.program, c"scale".as_ptr());
-                        (gl.glUniform2f)(sc, vw as f32 / w as f32, vh as f32 / h as f32);
+                        (gl.glUseProgram)(program);
+                        if external.is_some() {
+                            (gl.glUniform1i)(
+                                (gl.glGetUniformLocation)(program, c"tex".as_ptr()),
+                                0,
+                            );
+                        }
+                        (gl.glUniform2f)(
+                            (gl.glGetUniformLocation)(program, c"scale".as_ptr()),
+                            vw as f32 / l.width as f32,
+                            vh as f32 / l.height as f32,
+                        );
                         (gl.glBindBuffer)(egl::GL_ARRAY_BUFFER, 0);
                         (gl.glVertexAttribPointer)(0, 2, egl::GL_FLOAT, 0, 8, quad.as_ptr().cast());
                         (gl.glEnableVertexAttribArray)(0);
@@ -583,21 +657,28 @@ mod gpu {
                         (gl.glDisableVertexAttribArray)(0);
                         (gl.glUseProgram)(0);
                         (gl.glEnable)(egl::GL_BLEND);
+                        err = (gl.glGetError)();
                     } else {
                         err = 1;
                     }
                     (gl.glBindFramebuffer)(egl::GL_FRAMEBUFFER, old_fbo as GLuint);
                     (gl.glViewport)(vp[0], vp[1], vp[2], vp[3]);
                 }
-                (gl.glBindTexture)(egl::GL_TEXTURE_EXTERNAL_OES, 0);
-                (gl.glDeleteTextures)(1, &ext);
-                // The draw must have read the frame before it goes back to the decoder.
-                (gl.glFlush)();
-                (self.api.ext.eglDestroyImageKHR)(self.dpy, image);
+                if let Some(texture) = external {
+                    (gl.glBindTexture)(egl::GL_TEXTURE_EXTERNAL_OES, 0);
+                    (gl.glDeleteTextures)(1, &texture);
+                    (gl.glFlush)();
+                    (self.api.ext.eglDestroyImageKHR)(self.dpy, image);
+                } else {
+                    (gl.glActiveTexture)(egl::GL_TEXTURE0 + 1);
+                    (gl.glBindTexture)(egl::GL_TEXTURE_2D, 0);
+                    (gl.glActiveTexture)(egl::GL_TEXTURE0);
+                    (gl.glBindTexture)(egl::GL_TEXTURE_2D, 0);
+                }
                 err
             };
-            if res != 0 {
-                return Err(format!("NV12 → RGBA failed (GL 0x{res:x})"));
+            if result != 0 {
+                return Err(format!("NV12 → RGBA failed (GL 0x{result:x})"));
             }
             let id = std::num::NonZeroU32::new(target).ok_or("no texture")?;
             // SAFETY: a GL_TEXTURE_2D of the context Slint renders with, alive with the converter.
@@ -607,6 +688,244 @@ mod gpu {
             .origin(slint::BorrowedOpenGLTextureOrigin::TopLeft)
             .build())
         }
+
+        fn import_dma(
+            &self,
+            l: &Layout,
+            fds: &[OwnedFd],
+            range: YuvRange,
+        ) -> Result<egl::EGLImage, String> {
+            let mut attributes = vec![
+                egl::EGL_WIDTH,
+                l.width as i32,
+                egl::EGL_HEIGHT,
+                l.height as i32,
+                egl::EGL_LINUX_DRM_FOURCC_EXT,
+                super::FOURCC_NV12 as i32,
+            ];
+            const PLANES: [[i32; 3]; 2] = [[0x3272, 0x3273, 0x3274], [0x3275, 0x3276, 0x3277]];
+            for (&(offset, stride), keys) in l.planes.iter().zip(PLANES) {
+                let (i, offset) =
+                    locate_plane(&l.memories, offset).ok_or("bad NV12 plane offset")?;
+                let offset = l.memories[i]
+                    .0
+                    .checked_add(offset)
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or("bad NV12 fd offset")?;
+                attributes.extend_from_slice(&[
+                    keys[0],
+                    fds[i].as_raw_fd(),
+                    keys[1],
+                    offset,
+                    keys[2],
+                    stride,
+                ]);
+            }
+            attributes.extend_from_slice(&[
+                egl::EGL_YUV_COLOR_SPACE_HINT_EXT,
+                egl::EGL_ITU_REC709_EXT,
+                egl::EGL_SAMPLE_RANGE_HINT_EXT,
+                match range {
+                    YuvRange::Full => egl::EGL_YUV_FULL_RANGE_EXT,
+                    YuvRange::Narrow => egl::EGL_YUV_NARROW_RANGE_EXT,
+                },
+                egl::EGL_NONE,
+            ]);
+            // SAFETY: attribute list terminated by EGL_NONE; EGL dups the fds.
+            let image = unsafe {
+                (self.api.ext.eglCreateImageKHR)(
+                    self.dpy,
+                    std::ptr::null_mut(),
+                    egl::EGL_LINUX_DMA_BUF_EXT,
+                    std::ptr::null_mut(),
+                    attributes.as_ptr(),
+                )
+            };
+            if image.is_null() {
+                return Err(format!("eglCreateImageKHR(NV12): {}", self.api.error()));
+            }
+            Ok(image)
+        }
+    }
+
+    // SAFETY: the caller has a current GL context and the appropriate texture bound.
+    unsafe fn texture_parameters(gl: &egl::Gl, target: u32) {
+        unsafe {
+            (gl.glTexParameteri)(target, egl::GL_TEXTURE_MIN_FILTER, egl::GL_LINEAR);
+            (gl.glTexParameteri)(target, egl::GL_TEXTURE_MAG_FILTER, egl::GL_LINEAR);
+            (gl.glTexParameteri)(target, egl::GL_TEXTURE_WRAP_S, egl::GL_CLAMP_TO_EDGE);
+            (gl.glTexParameteri)(target, egl::GL_TEXTURE_WRAP_T, egl::GL_CLAMP_TO_EDGE);
+        }
+    }
+
+    impl Shm {
+        fn new(api: &Api) -> Result<Self, String> {
+            let mut textures = [0; 2];
+            // SAFETY: resolve a GLES 2 core function with its specified signature.
+            let pixel_store = unsafe {
+                let p = (api.egl.eglGetProcAddress)(c"glPixelStorei".as_ptr());
+                if p.is_null() {
+                    return Err("glPixelStorei missing".into());
+                }
+                std::mem::transmute::<*mut c_void, PixelStore>(p)
+            };
+            let program = egl::program(api, VS, SHM_FS, &["pos"])?;
+            // SAFETY: current GL context.
+            unsafe { (api.gl.glGenTextures)(2, textures.as_mut_ptr()) };
+            Ok(Self {
+                program,
+                textures,
+                pixel_store,
+            })
+        }
+
+        fn upload(
+            &self,
+            gl: &egl::Gl,
+            l: &Layout,
+            fds: &[OwnedFd],
+            range: YuvRange,
+        ) -> Result<(), String> {
+            let planes = [
+                PlaneUpload::map(l, fds, 0, l.width, l.height, 1)?,
+                PlaneUpload::map(l, fds, 1, l.width.div_ceil(2), l.height.div_ceil(2), 2)?,
+            ];
+            // SAFETY: planes cover all uploaded rows and stay mapped until GL copies the data.
+            unsafe {
+                let mut alignment = 0;
+                (gl.glGetIntegerv)(GL_UNPACK_ALIGNMENT, &mut alignment);
+                (self.pixel_store)(GL_UNPACK_ALIGNMENT, 1);
+                (gl.glGetError)();
+                for (i, (plane, format)) in planes
+                    .iter()
+                    .zip([GL_LUMINANCE, GL_LUMINANCE_ALPHA])
+                    .enumerate()
+                {
+                    (gl.glActiveTexture)(egl::GL_TEXTURE0 + i as u32);
+                    (gl.glBindTexture)(egl::GL_TEXTURE_2D, self.textures[i]);
+                    texture_parameters(gl, egl::GL_TEXTURE_2D);
+                    (gl.glTexImage2D)(
+                        egl::GL_TEXTURE_2D,
+                        0,
+                        format as i32,
+                        plane.pitch,
+                        plane.rows,
+                        0,
+                        format,
+                        egl::GL_UNSIGNED_BYTE,
+                        plane.map.as_ptr().cast(),
+                    );
+                }
+                (self.pixel_store)(GL_UNPACK_ALIGNMENT, alignment);
+                (gl.glUseProgram)(self.program);
+                (gl.glUniform1i)(
+                    (gl.glGetUniformLocation)(self.program, c"tex_y".as_ptr()),
+                    0,
+                );
+                (gl.glUniform1i)(
+                    (gl.glGetUniformLocation)(self.program, c"tex_uv".as_ptr()),
+                    1,
+                );
+                (gl.glUniform2f)(
+                    (gl.glGetUniformLocation)(self.program, c"pitches".as_ptr()),
+                    l.width as f32 / planes[0].pitch as f32,
+                    l.width.div_ceil(2) as f32 / planes[1].pitch as f32,
+                );
+                let narrow = if range == YuvRange::Narrow { 1.0 } else { 0.0 };
+                (gl.glUniform1f)(
+                    (gl.glGetUniformLocation)(self.program, c"narrow".as_ptr()),
+                    narrow,
+                );
+                (gl.glUseProgram)(0);
+            }
+            Ok(())
+        }
+    }
+
+    struct PlaneUpload {
+        map: memmap2::Mmap,
+        pitch: i32,
+        rows: i32,
+    }
+
+    impl PlaneUpload {
+        fn map(
+            l: &Layout,
+            fds: &[OwnedFd],
+            i: usize,
+            width: u32,
+            rows: u32,
+            bytes_per_texel: u32,
+        ) -> Result<Self, String> {
+            let (offset, stride) = l.planes[i];
+            let stride = u32::try_from(stride).map_err(|_| "negative NV12 stride")?;
+            let pitch = stride / bytes_per_texel;
+            if pitch < width || !stride.is_multiple_of(bytes_per_texel) || pitch > 8192 {
+                return Err("invalid NV12 stride".into());
+            }
+            let (fd_index, offset) =
+                locate_plane(&l.memories, offset).ok_or("bad NV12 plane offset")?;
+            let (base, len) = l.memories[fd_index];
+            let size = u64::from(stride) * u64::from(rows);
+            if size > len - offset {
+                return Err("short NV12 plane".into());
+            }
+            let offset = base.checked_add(offset).ok_or("invalid NV12 fd offset")?;
+            let fd = &fds[fd_index];
+            // SAFETY: fstat writes to a valid stat structure; fd stays open with this frame.
+            let file_size = unsafe {
+                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+                if libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+                stat.assume_init().st_size.max(0) as u64
+            };
+            if size > file_size.saturating_sub(offset) {
+                return Err("short NV12 shared memory fd".into());
+            }
+            // SAFETY: unixfdsink holds the memfd and its contents until RELEASE_BUFFER.
+            let map = unsafe {
+                memmap2::MmapOptions::new()
+                    .offset(offset)
+                    .len(size as usize)
+                    .map(fd)
+            }
+            .map_err(|e| format!("mapping NV12 shared memory: {e}"))?;
+            Ok(Self {
+                map,
+                pitch: pitch as i32,
+                rows: rows as i32,
+            })
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn maps_padded_shm_planes_and_rejects_truncation() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: on success the returned fd belongs to this test.
+        let fd = unsafe { libc::memfd_create(c"nv12-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let bytes: Vec<u8> = (0..20).collect();
+        file.write_all(&bytes).unwrap();
+        let l = Layout {
+            id: 1,
+            dmabuf: false,
+            memories: vec![(4, 16)],
+            format: super::GST_FORMAT_NV12,
+            width: 2,
+            height: 2,
+            planes: vec![(0, 4), (12, 4)],
+        };
+        let fds = [file.into()];
+        let y = PlaneUpload::map(&l, &fds, 0, 2, 2, 1).unwrap();
+        let uv = PlaneUpload::map(&l, &fds, 1, 1, 1, 2).unwrap();
+        assert_eq!(&y.map[..], &bytes[4..12]);
+        assert_eq!(&uv.map[..], &bytes[16..20]);
+        assert_eq!((y.pitch, uv.pitch), (4, 2));
+        assert!(PlaneUpload::map(&l, &fds, 1, 1, 2, 2).is_err());
     }
 }
 
@@ -673,6 +992,30 @@ mod tests {
         assert_eq!(visible(368, 800, None), (368, 800));
         // A ratio from before a rotation: left alone.
         assert_eq!(visible(1280, 592, Some(368.0 / 800.0)), (1280, 592));
+    }
+
+    #[test]
+    fn shm_plane_offsets_and_stream_range() {
+        let mut payload = sample();
+        payload[52] = 0; // MEMORY_TYPE_DEFAULT
+        assert!(!parse_new_buffer(&payload).unwrap().dmabuf);
+        let memories = [(16, 32), (8, 24)];
+        assert_eq!(locate_plane(&memories, 4), Some((0, 4)));
+        assert_eq!(locate_plane(&memories, 36), Some((1, 4)));
+        assert_eq!(locate_plane(&memories, 56), None);
+        assert_eq!(
+            caps_range("video/x-raw, colorimetry=(string)1:3:5:1"),
+            Some(YuvRange::Full)
+        );
+        assert_eq!(
+            caps_range("video/x-raw, colorimetry=(string)bt709\0"),
+            Some(YuvRange::Narrow)
+        );
+        assert_eq!(
+            caps_range("video/x-raw, colorimetry=(string)2:3:5:1"),
+            Some(YuvRange::Narrow)
+        );
+        assert_eq!(caps_range("video/x-raw"), None);
     }
 
     #[test]

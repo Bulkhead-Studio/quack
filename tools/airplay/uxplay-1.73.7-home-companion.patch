@@ -5,7 +5,7 @@ index 64eb7fb..c7b621f 100644
 @@ -390,6 +390,11 @@ raop_rtp_thread_udp(void *arg)
      /* initial audio stream has no data */    
      unsigned char no_data_marker[] = {0x00, 0x68, 0x34, 0x00 };
- 
+
 +    /* iOS pauses by just no longer sending (no FLUSH, no TEARDOWN most of the time), while about
 +     * 1.75 s of audio waits in the pipeline for its time: a gap in the data is a pause, flush. */
 +    const uint64_t pause_gap = 350000000;   /* ns; packets come every 8 ms */
@@ -25,12 +25,12 @@ index 64eb7fb..c7b621f 100644
 +                raop_rtp->callbacks.audio_flush(raop_rtp->callbacks.cls);
 +            }
 +        }
- 
+
          /* Set timeout value to 5ms */
          tv.tv_sec = 0;
 @@ -557,6 +569,7 @@ raop_rtp_thread_udp(void *arg)
- 
- 
+
+
          if (FD_ISSET(raop_rtp->dsock, &rfds)) {
 +            last_data = raop_ntp_get_local_time();
              if (!raop_rtp->initial_sync && !video_arrival_offset) {
@@ -42,7 +42,7 @@ index ddcd14e..30c0864 100644
 +++ b/renderers/audio_renderer.c
 @@ -381,6 +381,15 @@ void audio_renderer_set_volume(double volume) {
  }
- 
+
  void audio_renderer_flush() {
 +    /* With timestamps (-async, or mirroring with -vsync) the pipeline holds audio waiting for its
 +     * time, about 2 s ahead in ALAC mode: a pause must not play it out. Flush events sent to appsrc
@@ -54,24 +54,25 @@ index ddcd14e..30c0864 100644
 +    gst_element_send_event(renderer->appsrc, gst_event_new_flush_start());
 +    gst_element_send_event(renderer->appsrc, gst_event_new_flush_stop(FALSE));
  }
- 
+
  void audio_renderer_destroy() {
 diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
-index 6f4a5ff..b150b8e 100644
+index 6f4a5ff..8823cdf 100644
 --- a/renderers/video_renderer.c
 +++ b/renderers/video_renderer.c
-@@ -22,6 +22,7 @@
- 
+@@ -22,6 +22,8 @@
+
  #include <gst/gst.h>
  #include <gst/app/gstappsrc.h>
 +#include <gst/video/video.h>
++#include <glib/gstdio.h>
  #include "video_renderer.h"
- 
+
  #define SECOND_IN_NSECS 1000000000UL
-@@ -180,6 +181,17 @@ void video_renderer_size(float *f_width_source, float *f_height_source, float *f
+@@ -180,7 +182,83 @@ void video_renderer_size(float *f_width_source, float *f_height_source, float *f
      logger_log(logger, LOGGER_DEBUG, "begin video stream wxh = %dx%d; source %dx%d", width, height, width_source, height_source);
  }
- 
+
 +/* unixfdsink (frames to another process as dma-bufs): the decoder must be told that the
 + * receiver reads GstVideoMeta (plane offsets and strides), or a decoder with padded planes
 + * (venus: height aligned to 32) copies every frame into the sink's shared memory instead. */
@@ -83,10 +84,93 @@ index 6f4a5ff..b150b8e 100644
 +    return GST_PAD_PROBE_OK;
 +}
 +
++static gboolean hc_hls_audio = FALSE;
++
++void video_renderer_set_hc_hls_audio(bool enabled) {
++    hc_hls_audio = enabled;
++}
++
++/* The old pipeline has been destroyed before a new one is initialized. Remove its
++ * socket before the next unixfdsink binds it, even after an unclean shutdown. */
++static void unlink_unixfd_socket(GstElement *sink) {
++    gchar *path = NULL;
++    g_object_get(sink, "socket-path", &path, NULL);
++    if (path) {
++        g_unlink(path);
++        g_free(path);
++    }
++}
++
++static void prepare_unixfd_sink(GstElement *sink, bool remove_stale) {
++    if (remove_stale) {
++        unlink_unixfd_socket(sink);
++    }
++    GstPad *pad = gst_element_get_static_pad(sink, "sink");
++    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM, unixfdsink_allocation_probe, NULL, NULL);
++    gst_object_unref(pad);
++}
++
++static GstElement *make_hc_hls_video_sink(const char *options) {
++    GError *error = NULL;
++    gchar *pipeline = g_strdup_printf("videoconvert ! video/x-raw,format=NV12 ! unixfdsink name=hc_unixfd %s", options);
++    GstElement *bin = gst_parse_bin_from_description(pipeline, TRUE, &error);
++    g_free(pipeline);
++    if (error) {
++        logger_log(logger, LOGGER_ERR, "cannot create Home Companion HLS video sink: %s", error->message);
++        g_error_free(error);
++        if (bin) gst_object_unref(bin);
++        return NULL;
++    }
++    if (bin) {
++        GstElement *sink = gst_bin_get_by_name(GST_BIN(bin), "hc_unixfd");
++        prepare_unixfd_sink(sink, true);
++        gst_object_unref(sink);
++    }
++    return bin;
++}
++
++static void wire_hc_hls_audio(GstElement *playbin) {
++    GError *error = NULL;
++    GstElement *sink = gst_parse_bin_from_description(
++        "audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=44100,channels=2 ! fdsink fd=3 sync=true",
++        TRUE, &error);
++    if (!sink || error) {
++        logger_log(logger, LOGGER_ERR, "cannot create Home Companion HLS audio sink: %s",
++                   error ? error->message : "no sink");
++        g_clear_error(&error);
++        if (sink) gst_object_unref(sink);
++        exit(1);
++    }
++    gst_object_ref_sink(sink);
++    g_object_set(playbin, "audio-sink", sink, NULL);
++    gst_object_unref(sink);
++}
++
  GstElement *make_video_sink(const char *videosink, const char *videosink_options) {
++    if (!strcmp(videosink, "unixfdsink")) {
++        return make_hc_hls_video_sink(videosink_options);
++    }
      /* used to build a videosink for playbin, using the user-specified string "videosink" */ 
      GstElement *video_sink = gst_element_factory_make(videosink, "videosink");
-@@ -376,7 +388,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+     if (!video_sink) {
+@@ -332,10 +410,16 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+                 if (!playbin_videosink) {
+                     logger_log(logger, LOGGER_ERR, "video_renderer_init: failed to create playbin_videosink");
++                    if (!strcmp(videosink, "unixfdsink")) exit(1);
+                 } else {
++                    gst_object_ref_sink(playbin_videosink);
+                     logger_log(logger, LOGGER_DEBUG, "video_renderer_init: create playbin_videosink at %p", playbin_videosink);
+                     g_object_set(G_OBJECT (renderer_type[i]->pipeline), "video-sink", playbin_videosink, NULL);
++                    gst_object_unref(playbin_videosink);
+                 }
+             }
++            if (hc_hls_audio) {
++                wire_hc_hls_audio(renderer_type[i]->pipeline);
++            }
+             gint flags = 0;
+             g_object_get(renderer_type[i]->pipeline, "flags", &flags, NULL);
+             flags |= GST_PLAY_FLAG_DOWNLOAD;
+@@ -376,7 +460,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
                  append_videoflip(launch, &videoflip[0], &videoflip[1]);
                  g_string_append(launch, converter);
                  g_string_append(launch, " ! ");
@@ -97,7 +181,7 @@ index 6f4a5ff..b150b8e 100644
                  if (jpeg_pipeline) {
                      g_string_append(launch, " imagefreeze allow-replace=TRUE ! textoverlay name=metadata_overlay ! ");
                  }
-@@ -421,6 +435,20 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -421,6 +507,16 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
                  g_clear_error (&error);
              }
              g_assert (renderer_type[i]->pipeline);
@@ -105,11 +189,7 @@ index 6f4a5ff..b150b8e 100644
 +                GstIterator *it = gst_bin_iterate_sinks(GST_BIN(renderer_type[i]->pipeline));
 +                GValue item = G_VALUE_INIT;
 +                while (gst_iterator_next(it, &item) == GST_ITERATOR_OK) {
-+                    GstPad *pad = gst_element_get_static_pad(GST_ELEMENT(g_value_get_object(&item)), "sink");
-+                    if (pad) {
-+                        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM, unixfdsink_allocation_probe, NULL, NULL);
-+                        gst_object_unref(pad);
-+                    }
++                    prepare_unixfd_sink(GST_ELEMENT(g_value_get_object(&item)), i == 0);
 +                    g_value_reset(&item);
 +                }
 +                g_value_unset(&item);
@@ -118,11 +198,31 @@ index 6f4a5ff..b150b8e 100644
              GstClock *clock = gst_system_clock_obtain();
              g_object_set(clock, "clock-type", GST_CLOCK_TYPE_REALTIME, NULL);
              gst_pipeline_use_clock(GST_PIPELINE_CAST(renderer_type[i]->pipeline), clock);
+diff --git a/renderers/video_renderer.h b/renderers/video_renderer.h
+index 4277277..6c4d23e 100644
+--- a/renderers/video_renderer.h
++++ b/renderers/video_renderer.h
+@@ -56,6 +56,7 @@ void video_renderer_stop ();
+ void video_renderer_set_device_model(const char *model, const char *name);
+ void video_renderer_set_track_metadata(const char *title, const char *artist, const char *album);
+ void video_renderer_pause ();
++void video_renderer_set_hc_hls_audio(bool enabled);
+ void video_renderer_hls_ready ();
+ void video_renderer_seek(float position);
+ void video_renderer_set_start(float position);
 diff --git a/uxplay.cpp b/uxplay.cpp
-index fad6c1e..ccf3e0e 100644
+index fad6c1e..a0a4004 100644
 --- a/uxplay.cpp
 +++ b/uxplay.cpp
-@@ -166,6 +166,30 @@ static unsigned short pin = 0;
+@@ -23,6 +23,7 @@
+ #include <stddef.h>
+ #include <cstring>
+ #include <unistd.h>
++#include <atomic>
+ #include <ctype.h>
+ #include <string>
+ #include <algorithm>
+@@ -166,6 +167,38 @@ static unsigned short pin = 0;
  static std::string keyfile = "";
  static std::string mac_address = "";
  static std::string dacpfile = "";
@@ -131,6 +231,7 @@ index fad6c1e..ccf3e0e 100644
 + * the sender's volume is reported there and not applied to the audio. */
 +static bool hc_events = false;
 +static std::string hc_dir = "";
++static std::atomic_bool hc_hls_active{false};
 +
 +static std::string hc_clean(const char *text, size_t len) {
 +    std::string out(text, len);
@@ -150,10 +251,25 @@ index fad6c1e..ccf3e0e 100644
 +    printf("@hc %s\n", line);
 +    fflush(stdout);
 +}
++/* Called by the main loop and by the RAOP request handlers. */
++static void hc_hls_stop() {
++    if (hc_hls_active.exchange(false)) {
++        hc_event("mirror stop");
++        hc_event("stop");
++    }
++}
  static bool registration_list = false;
  static std::string pairing_register = "";
  static std::vector <std::string> registered_keys;
-@@ -994,6 +1018,8 @@ static void print_info (char *name) {
+@@ -659,6 +692,7 @@ static gboolean video_eos_watch_callback (gpointer loop) {
+         /* HLS video has sent EOS */
+         LOGI("hls video has sent EOS");
+         video_renderer_hls_ready();
++        hc_hls_stop();
+         raop_handle_eos(raop);
+     }
+     return TRUE;
+@@ -994,6 +1028,8 @@ static void print_info (char *name) {
      printf("          if mac xx:xx:xx:xx:xx:xx is not given, a random MAC is used\n");
      printf("-key [fn] Store private key in $HOME/.uxplay.pem (or in file \"fn\")\n");
      printf("-dacp [fn]Export client DACP information to file $HOME/.uxplay.dacp\n");
@@ -162,7 +278,7 @@ index fad6c1e..ccf3e0e 100644
      printf("          (option to use file \"fn\" instead); used for client remote\n");
      printf("-ble [fn] For BluetoothLE beacon: write data to file ~/.uxplay.ble\n");
      printf("          optional: write to file \"fn\" (\"fn\" = \"off\" to cancel)\n");
-@@ -1652,6 +1678,14 @@ static void parse_arguments (int argc, char *argv[]) {
+@@ -1652,6 +1688,14 @@ static void parse_arguments (int argc, char *argv[]) {
              } else {
                  pin_pw = 3;  //a random password (pin) will be displayed at each connection
              }
@@ -177,19 +293,19 @@ index fad6c1e..ccf3e0e 100644
          } else if (arg == "-dacp") {
              dacpfile.erase();
              if (i < argc - 1 && *argv[i+1] != '-') {
-@@ -1862,6 +1896,9 @@ static void process_metadata(int count, const char *dmap_tag, const unsigned cha
+@@ -1862,6 +1906,9 @@ static void process_metadata(int count, const char *dmap_tag, const unsigned cha
          }
      }
- 
+
 +    if (dmap_type == 9 && (!strcmp(dmap_tag, "minm") || !strcmp(dmap_tag, "asar") || !strcmp(dmap_tag, "asal"))) {
 +        hc_event("meta %s %s", dmap_tag, hc_clean((const char *) metadata, datalen).c_str());
 +    }
      if (dmap_type == 9) {
          char *str = (char *) calloc(datalen + 1, sizeof(char));
          if (!str) {
-@@ -2116,6 +2153,9 @@ static bool check_blocked_client(char *deviceid) {
+@@ -2116,6 +2163,9 @@ static bool check_blocked_client(char *deviceid) {
  //to be simplified
- 
+
  extern "C" void video_reset(void *cls, reset_type_t type) {
 +    if (type != RESET_TYPE_ON_VIDEO_PLAY) {
 +        hc_event("mirror stop");
@@ -197,23 +313,31 @@ index fad6c1e..ccf3e0e 100644
      switch (type) {
      case RESET_TYPE_NOHOLD:
          LOGD("video_reset: type = NoHold");
-@@ -2183,6 +2223,7 @@ extern "C" int video_set_codec(void *cls, video_codec_t codec) {
+@@ -2160,6 +2210,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+             url.erase();
+             raop_destroy_airplay_video(raop, -1);
+         }
++        hc_hls_stop();
+         raop_remove_hls_connections(raop);
+         preserve_connections = true;
+         remote_clock_offset = 0;
+@@ -2183,6 +2234,7 @@ extern "C" int video_set_codec(void *cls, video_codec_t codec) {
      if (!use_video) {
          return 0;
      }
 +    hc_event("mirror start");
      return video_renderer_choose_codec(false, video_is_h265);
  }
- 
-@@ -2211,6 +2252,7 @@ extern "C" const char *passwd(void *cls, int *len){
+
+@@ -2211,6 +2263,7 @@ extern "C" const char *passwd(void *cls, int *len){
  }
- 
+
  extern "C" void export_dacp(void *cls, const char *active_remote, const char *dacp_id) {
 +    hc_event("dacp %s %s", dacp_id, active_remote);
        if (dacpfile.length()) {
          FILE *fp = fopen(dacpfile.c_str(), "w");
          if (fp) {
-@@ -2233,6 +2275,7 @@ extern "C" void conn_destroy (void *cls) {
+@@ -2233,6 +2286,7 @@ extern "C" void conn_destroy (void *cls) {
      open_connections--;
      LOGD("Open connections: %i", open_connections);
      if (open_connections == 0) {
@@ -221,7 +345,7 @@ index fad6c1e..ccf3e0e 100644
          remote_clock_offset = 0;
          if (use_audio) {
              audio_renderer_stop();
-@@ -2286,6 +2329,9 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
+@@ -2286,6 +2340,9 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
          *admit = false;
          LOGI("*** attempt to connect by blocked client (clientID %s): DENIED\n", deviceid);
      }
@@ -231,7 +355,7 @@ index fad6c1e..ccf3e0e 100644
      // Pass device model to renderer for device frame display
      if (*admit && use_video) {
          video_renderer_set_device_model(model, name);
-@@ -2341,8 +2387,12 @@ extern "C" void video_process (void *cls, raop_ntp_t *ntp, video_decode_struct *
+@@ -2341,8 +2398,12 @@ extern "C" void video_process (void *cls, raop_ntp_t *ntp, video_decode_struct *
          }
          int count = 0;
          uint64_t pts_mismatch = 0;
@@ -245,15 +369,15 @@ index fad6c1e..ccf3e0e 100644
              pts_mismatch = video_renderer_render_buffer(data->data, &(data->data_len), &(data->nal_count), &(data->ntp_time_remote));
              if (pts_mismatch) {
                  LOGI("adjust timestamps by %8.6f secs", (double) pts_mismatch / SECOND_IN_NSECS);
-@@ -2376,6 +2426,7 @@ extern "C" void video_resume (void *cls) {
- 
- 
+@@ -2376,6 +2437,7 @@ extern "C" void video_resume (void *cls) {
+
+
  extern "C" void audio_flush (void *cls) {
 +    hc_event("flush");
      if (use_audio) {
          audio_renderer_flush();
      }
-@@ -2396,6 +2447,13 @@ extern "C" void audio_set_volume (void *cls, float volume) {
+@@ -2396,6 +2458,13 @@ extern "C" void audio_set_volume (void *cls, float volume) {
      if (!use_audio) {
        return;
      }
@@ -267,9 +391,9 @@ index fad6c1e..ccf3e0e 100644
      /* convert from AirPlay dB  volume in range {-30dB : 0dB}, to GStreamer volume */
      if (volume == -144.0f) {   /* AirPlay "mute" signal */
          frac = 0.0;
-@@ -2474,12 +2532,31 @@ extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *
+@@ -2474,12 +2543,31 @@ extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *
  }
- 
+
  extern "C" void video_report_size(void *cls, float *width_source, float *height_source, float *width, float *height) {
 +    /* the sender's real picture: the decoded frame may be padded to whole macroblocks (an iPad
 +     * upright: 556 wide in a 560 frame), the parent crops to this aspect ratio */
@@ -278,7 +402,7 @@ index fad6c1e..ccf3e0e 100644
          video_renderer_size(width_source, height_source, width, height);
      }
  }
- 
+
  extern "C" void audio_set_coverart(void *cls, const void *buffer, int buflen) {
 +    if (hc_events) {
 +        if (!buffer || buflen <= 0) {
@@ -299,9 +423,9 @@ index fad6c1e..ccf3e0e 100644
      if (buffer && coverart_filename.length()) {
          write_coverart(coverart_filename.c_str(), buffer, buflen);
          LOGI("coverart size %d written to %s", buflen,  coverart_filename.c_str());
-@@ -2491,6 +2568,12 @@ extern "C" void audio_set_coverart(void *cls, const void *buffer, int buflen) {
+@@ -2491,6 +2579,12 @@ extern "C" void audio_set_coverart(void *cls, const void *buffer, int buflen) {
  }
- 
+
  extern "C" void audio_stop_coverart_rendering(void *cls) {
 +    /* Called at the audio stream's TEARDOWN, which is how iOS pauses: the audio waiting in the
 +     * pipeline for its time (about 2 s with -async) must not play out after the pause. */
@@ -312,7 +436,7 @@ index fad6c1e..ccf3e0e 100644
      if (render_coverart) {
          video_reset(cls, RESET_TYPE_RTP_SHUTDOWN);
      }
-@@ -2540,6 +2623,7 @@ extern "C" void audio_set_metadata(void *cls, const void *buffer, int buflen) {
+@@ -2540,6 +2634,7 @@ extern "C" void audio_set_metadata(void *cls, const void *buffer, int buflen) {
          buflen -= datalen;
      }
      LOGI("%s", metadata_text.c_str());
@@ -320,3 +444,40 @@ index fad6c1e..ccf3e0e 100644
      if (metadata_filename.length()) {
          write_metadata(metadata_filename.c_str(), metadata_text.c_str());
      }
+@@ -2596,6 +2691,12 @@ extern "C" void on_video_play(void *cls, const char* location, const float start
+     relaunch_video = true;
+     preserve_connections = true;
+     LOGI("********************on_video_play: location = %s*** start position %f ********************", url.c_str(), start_position);
++    if (hc_events && use_video) {
++        hc_event("flush");
++        hc_event("mirror-size reset");
++        hc_hls_active = true;
++        hc_event("mirror start");
++    }
+     video_reset(cls, RESET_TYPE_ON_VIDEO_PLAY);
+ }
+
+@@ -2630,6 +2731,7 @@ extern "C" float on_video_playlist_remove (void *cls) {
+  extern "C" void on_video_stop(void *cls) {
+     LOGI("**************************on_video_stop\n");
+     video_renderer_hls_ready();
++    hc_hls_stop();
+  }
+
+ extern "C" void on_video_acquire_playback_info (void *cls, playback_info_t *playback_info) {
+@@ -3135,6 +3237,7 @@ int main (int argc, char *argv[]) {
+     logger_set_callback(render_logger, log_callback, NULL);
+     logger_set_level(render_logger, log_level);
+
++    video_renderer_set_hc_hls_audio(hc_events && use_audio && audiosink.find("fdsink fd=3") != std::string::npos);
+     if (use_audio) {
+         audio_renderer_init(render_logger, audiosink.c_str(), &audio_sync, &video_sync, audio_rtp_pipeline.c_str());
+     } else {
+@@ -3263,6 +3366,7 @@ int main (int argc, char *argv[]) {
+         }
+         goto reconnect;
+     } else {
++        hc_hls_stop();
+         LOGI("Stopping RAOP Server...");
+         stop_raop_server();
+         stop_dnssd();

@@ -4,8 +4,12 @@
 set -euo pipefail
 
 SHUTTER_FILE="/run/quack-camera/shutter"
-if [ -f "$SHUTTER_FILE" ] && [ "$(cat "$SHUTTER_FILE")" != "open" ]; then
-  echo "quack-camera-publisher: refusing to start while privacy shutter is closed" >&2
+if [ -e /var/lib/home-companion/camera-disabled ]; then
+  echo "quack-camera-publisher: camera is disabled in Settings" >&2
+  exit 1
+fi
+if [ "$(cat "$SHUTTER_FILE" 2>/dev/null)" != open ]; then
+  echo "quack-camera-publisher: privacy shutter is not confirmed open" >&2
   exit 1
 fi
 

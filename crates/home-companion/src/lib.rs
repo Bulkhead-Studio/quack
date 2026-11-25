@@ -9,6 +9,9 @@ pub mod airplay;
 pub mod alarms;
 pub mod args;
 pub mod brain_link;
+pub mod camera_ui;
+pub mod cameras;
+pub mod dial;
 pub mod config;
 pub mod conversation;
 pub mod core;
@@ -16,6 +19,7 @@ pub mod cues;
 pub mod ha;
 pub mod history;
 pub mod logger;
+pub mod presence;
 pub mod quack_bridge;
 pub mod reflex;
 pub mod repeat;
@@ -151,3 +155,6 @@ pub fn satellite_info(cfg: &config::Config, model: &wakeword::Model) -> wyoming:
         }],
     })
 }
+
+#[cfg(feature = "qa")]
+pub mod quack_qa;

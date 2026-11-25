@@ -121,16 +121,14 @@ pub struct CharacterCatalog {
 }
 
 impl CharacterCatalog {
-    /// Resolve default characters directory (`/work/characters` inside Docker or
-    /// `/opt/quack/characters` on host, falling back to `characters`).
+    /// Resolve character packs relative to the current working directory.
     pub fn default_dir() -> PathBuf {
-        for candidate in ["/work/characters", "/opt/quack/characters", "characters"] {
-            let p = PathBuf::from(candidate);
-            if p.is_dir() {
-                return p;
-            }
+        let local = PathBuf::from("characters");
+        if local.is_dir() {
+            return local;
         }
-        PathBuf::from("characters")
+        // Cargo integration tests run from the package directory.
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../characters")
     }
 
     pub fn scan(characters_dir: impl Into<PathBuf>) -> Self {

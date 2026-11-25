@@ -16,6 +16,20 @@ thinking is Home Assistant's: its pipeline (speech-to-text, conversation agent, 
 How it is built and why: [docs/design.md](docs/design.md); the screen: [docs/ui.md](docs/ui.md). A ready task for a
 contributor or a coding assistant: [docs/android-port.md](docs/android-port.md).
 
+## Open-Source Decoupling
+
+- Keep Quack's public code, tests and docs free of personal data, family names, household entity IDs,
+  and hardcoded homelab paths or hostnames. Tests use synthetic fixtures.
+- Build a protocol-first, plugin-friendly core and provide an opinionated reference setup that
+  other households and their agents can adapt to their own stack.
+- Keep household state in private on-device configuration (`/etc/home-companion/*.toml` and
+  `quack-secrets.env`) and external private packs or repositories. Pass environment-specific
+  deployment paths through `QUACK_UNIT_DIR`, `QUACK_UNIT_HOST_KEY_ALIAS`, `QUACK_CARGO_CACHE`
+  and `QUACK_TARGET_CACHE`. Set optional Home Assistant helpers, kit roles, and entity-to-kit
+  aliases in the private `[quack.presence]` configuration.
+- **Linux-first, similar-hardware-facing & multi-board testable:** Target Linux touchscreen appliances broadly, treating Lenovo ThinkSmart View (`msm8953` / Adreno 506) as **Reference Board #1** behind a declarative `BoardProfile` (`boards/*.toml`) and standard Linux subsystem abstractions (`DRM/KMS`/`fbdev`, ALSA, `evdev`, `sysfs`/IIO, kernel HCI `btproxy`, `libcamera`/V4L2, `SLINT_SCALE_FACTOR`) so Quack can be generalized and tested cleanly on other Linux touchscreens, SBCs, and desktops without hardcoded GPIOs or board-specific branches in core app logic.
+- **Mandatory pre-public gate (remove personal character kits before going public):** Keep only the generic reference kit (`characters/alfred/`) in public `quack`. Before making this repository public, remove any personal household character kits tracked in `characters/`, move them to private storage (`/var/lib/home-companion/packs/characters/`), scrub those paths from git history (`git filter-repo`), and enforce the `characters/` allowlist in `./tools/check-private.sh`.
+
 ## Map
 
 | Crate | What |
@@ -28,7 +42,7 @@ contributor or a coding assistant: [docs/android-port.md](docs/android-port.md).
 | `crates/wyoming` | Wyoming protocol, the satellite server and a fake Home Assistant for tests |
 | `crates/brain` | `home-companion-brain`: MCP tools for Home Assistant's agent, memory (SQLite FTS5), reminders, gates |
 | `crates/quack-agent` | Project Quack modular `adk-rust` voice runtime, 37-tool governed registry, SQLite FTS5 Pack/memory store, loopback HTTP MCP (`127.0.0.1:8765`), `quackctl` |
-| `crates/character`, `crates/locale` | character packages (`characters/`: `alfred`, `guy`, `character_a`, `character_c`, `character_b`), the body's words (`locales/`) |
+| `crates/character`, `crates/locale` | character packages (`characters/` includes the Alfred reference kit), the body's words (`locales/`) |
 | `crates/webview-*` | the protocol and test tools of the Home Assistant view helper (`web/`, C) |
 | `crates/spike-*` | M0 experiments, kept for measurements |
 

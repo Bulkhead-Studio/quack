@@ -14,6 +14,9 @@ use adk_eval::{ToolTrajectoryConfig, ToolTrajectoryScorer, ToolUse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::character_pipeline::{
+    CharacterKitProvider, CharacterKitRequest, FixtureCharacterKitProvider,
+};
 use crate::policy::CallerPrincipal;
 use crate::sounds_pipeline::encode_pcm16_wav;
 use crate::state::MockHomeAdapter;
@@ -254,12 +257,12 @@ pub fn default_golden_cases() -> Vec<GoldenCase> {
             attach_silent_wav: false,
         },
         GoldenCase {
-            id: "en_character_disable_lulu".into(),
+            id: "en_character_disable_alex".into(),
             language: "en".into(),
-            prompt: "Disable character character_b".into(),
+            prompt: "Disable character alex".into(),
             confirmed: false,
             expected_tool: "character.set_enabled".into(),
-            expected_args: json!({ "id": "character_b", "enabled": false }),
+            expected_args: json!({ "id": "alex", "enabled": false }),
             expected_ok: true,
             expected_status: None,
             expected_error_code: None,
@@ -325,6 +328,28 @@ pub fn default_golden_cases() -> Vec<GoldenCase> {
 pub async fn run_golden_eval() -> Result<GoldenEvalReport, String> {
     let tmp_dir = std::env::temp_dir().join(format!("quack-eval-{}", uuid::Uuid::new_v4()));
     let mut cfg = QuackRuntimeConfig::new(&tmp_dir);
+    let characters = tmp_dir.join("characters");
+    let provider = FixtureCharacterKitProvider::default();
+    for (id, name) in [("alfred", "Alfred"), ("alex", "Alex")] {
+        let fixture = provider
+            .generate_kit(&CharacterKitRequest {
+                id: id.into(),
+                name: name.into(),
+                prompt: None,
+                background: "#03050d".into(),
+            })
+            .await?;
+        let kit = characters.join(id);
+        let poses = kit.join("poses");
+        std::fs::create_dir_all(&poses).map_err(|e| format!("create eval kit: {e}"))?;
+        std::fs::write(kit.join("character.toml"), fixture.character_toml)
+            .map_err(|e| format!("write eval kit manifest: {e}"))?;
+        for (pose, png) in fixture.poses {
+            std::fs::write(poses.join(format!("{pose}.png")), png)
+                .map_err(|e| format!("write eval kit pose: {e}"))?;
+        }
+    }
+    cfg.characters_dir = Some(characters);
     cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
     cfg.safety.allowed_ha_entities = [
         "light.kitchen",

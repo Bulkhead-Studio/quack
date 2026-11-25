@@ -10,13 +10,16 @@
 //! - ZERO live Gemini API calls (in-process scripted `VoiceSession`).
 //! - ZERO network touches outside `127.0.0.1:0` loopback for inbound MCP HTTP verification.
 
+#[path = "support/character_fixtures.rs"]
+mod character_fixtures;
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use home_companion::config::Config;
@@ -65,7 +68,9 @@ fn no_ha_quack_config(state_dir: &Path) -> Config {
     cfg.audio.backend = "null".into();
     cfg.ui.renderer = "headless".into();
     cfg.quack.enabled = true;
-    cfg.quack.characters_dir = root.join("characters").to_string_lossy().into_owned();
+    let chars = state_dir.join("characters");
+    character_fixtures::install(&chars, &root.join("characters"));
+    cfg.quack.characters_dir = chars.to_string_lossy().into_owned();
     cfg.quack.packs_dir = state_dir.join("packs").to_string_lossy().into_owned();
     cfg.quack.mcp_bind = "127.0.0.1:0".into();
     cfg
@@ -252,7 +257,7 @@ fn scenario_1_clean_no_ha_boot(screen: &CompanionWindow) {
 }
 
 /// Test 2 — Direct Voice -> Tool Registry -> Slint UI (Zero Wyoming, Zero Vosk Reflex):
-/// Scripted in-process `VoiceSession` emits `sounds_play("duck")`, `character_set("guy", visible=true)`,
+/// Scripted in-process `VoiceSession` emits `sounds_play("duck")`, `character_set("alex", visible=true)`,
 /// `timer_set(180)`, `settings_patch(clock_face="minimal")`, and `settings_undo`, plus a barge-in
 /// fencing check. Verifies tool execution, tool responses, turn traces, and Slint UI projection.
 fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow) {
@@ -266,7 +271,7 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
     let mock_session = ScriptedVoiceSession::new(vec![
         VoiceEvent::SessionReady,
         VoiceEvent::InputTranscript(
-            "Play a duck, show Guy, set a 3 minute timer, switch to minimal clock, then undo".into(),
+            "Play a duck, show Alex, set a 3 minute timer, switch to minimal clock, then undo".into(),
         ),
         VoiceEvent::ToolCall {
             call_id: "call-1".into(),
@@ -276,7 +281,7 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
         VoiceEvent::ToolCall {
             call_id: "call-2".into(),
             name: "character_set".into(),
-            arguments: json!({ "id": "guy", "visible": true }),
+            arguments: json!({ "id": "alex", "visible": true }),
         },
         VoiceEvent::ToolCall {
             call_id: "call-3".into(),
@@ -303,7 +308,7 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
     let outcome = controller
         .run_direct_voice_turn(
             &mock_session,
-            "Play a duck, switch to Guy, set a 3 minute timer",
+            "Play a duck, switch to Alex, set a 3 minute timer",
             Some(&silent_pcm_fixture),
         )
         .expect("direct voice turn succeeds");
@@ -340,7 +345,7 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
     Screen::set_state(screen, "home");
     controller.sync_runtime_to_screen(screen, Some(&mut switcher));
 
-    assert_eq!(screen.get_character_id(), "guy");
+    assert_eq!(screen.get_character_id(), "alex");
     assert!(screen.get_character_visible());
     assert_eq!(
         screen.get_clock_face(),
@@ -441,7 +446,7 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
         "home.* tools must stay unregistered when HA is unconfigured"
     );
 
-    // 3. tools/call: character.set -> character_a, visible=true
+    // 3. tools/call: character.set -> sam, visible=true
     let (status, resp) = mcp_http_post(
         addr,
         &json!({
@@ -450,13 +455,13 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
             "method": "tools/call",
             "params": {
                 "name": "character.set",
-                "arguments": { "id": "character_a", "visible": true }
+                "arguments": { "id": "sam", "visible": true }
             }
         }),
     );
     assert_eq!(status, 200);
     assert_eq!(resp["result"]["isError"], false);
-    assert_eq!(resp["result"]["structuredContent"]["id"], "character_a");
+    assert_eq!(resp["result"]["structuredContent"]["id"], "sam");
 
     // 4. tools/call: sounds.search
     let (status, resp) = mcp_http_post(
@@ -512,7 +517,7 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
     Screen::set_state(screen, "home");
     controller.sync_runtime_to_screen(screen, Some(&mut switcher));
 
-    assert_eq!(screen.get_character_id(), "character_a");
+    assert_eq!(screen.get_character_id(), "sam");
     assert!(screen.get_character_visible());
     assert_eq!(screen.get_clock_face(), "minimal");
     assert_eq!(screen.get_apps_layout(), "grid");
@@ -536,11 +541,17 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
     controller.sync_runtime_to_screen(screen, Some(&mut switcher));
     assert_eq!(screen.get_clock_face(), "flip");
     assert_eq!(screen.get_apps_layout(), "carousel");
-    assert_eq!(screen.get_character_id(), "character_a");
+    assert_eq!(screen.get_character_id(), "sam");
 
     // Verify Slint touchscreen callbacks hit the exact same QuackRuntime Tool Registry.
     QuackApplianceController::wire_screen_callbacks(screen, Arc::clone(&controller));
     screen.invoke_apps_layout_changed("watch".into());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while controller.runtime().ctx.settings.get().launcher != LauncherMode::Watch
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(
         controller.runtime().ctx.settings.get().launcher,
         LauncherMode::Watch
@@ -580,9 +591,9 @@ fn count_stage_left_diff_pixels(
 }
 
 /// Test 4 — Regression: Live `Ui` loop (`alfred` base + `animations: true`) MUST NEVER overwrite
-/// a runtime Character Pack switch (`guy`, `character_a`) or re-paint Alfred when characters are off.
+/// a runtime Character Pack switch (`alex`, `sam`) or re-paint Alfred when characters are off.
 ///
-/// Reproduces the exact on-device Unit 01 bug where `CharacterSwitcher` switched to `guy` while
+/// Reproduces the exact on-device Unit 01 bug where `CharacterSwitcher` switched to `alex` while
 /// `Ui::show` / `Ui::poll` / `Ui::set_pose` / `Ui::step` overwrote the stage with Alfred's pose
 /// or animation frames.
 fn scenario_4_quack_character_switch_not_overwritten_by_ui_alfred(screen: CompanionWindow) {
@@ -639,55 +650,55 @@ fn scenario_4_quack_character_switch_not_overwritten_by_ui_alfred(screen: Compan
     assert_eq!(ui.screen.get_character_id(), "alfred");
     assert_eq!(ui.screen.get_frame().size().width, 0);
 
-    // 2. Switch to Guy, then run every `Ui` refresh path that previously overwrote Guy with Alfred.
+    // 2. Switch to Alex, then run every `Ui` refresh path that previously overwrote Alex with Alfred.
     let res = controller.invoke_sync(
         CallerPrincipal::ExternalMcp,
         "character.set",
-        json!({ "id": "guy", "visible": true }),
+        json!({ "id": "alex", "visible": true }),
     );
-    assert!(res.ok, "character.set(guy) must succeed");
+    assert!(res.ok, "character.set(alex) must succeed");
     controller.sync_runtime_to_screen(&ui.screen, Some(&mut switcher));
     ui.show(Phase::Home);
     ui.poll();
     ui.step();
     ui.tick_clock();
-    let snap_guy = ui.screen.window().take_snapshot().expect("snapshot guy");
-    assert_eq!(ui.screen.get_character_id(), "guy");
-    assert_eq!(ui.screen.get_character_name(), "Guy");
+    let snap_alex = ui.screen.window().take_snapshot().expect("snapshot alex");
+    assert_eq!(ui.screen.get_character_id(), "alex");
+    assert_eq!(ui.screen.get_character_name(), "Alex");
     assert!(ui.screen.get_character_visible());
     assert_eq!(
         ui.screen.get_frame().size().width,
         0,
-        "Alfred animation frame must never overlay Guy"
+        "Alfred animation frame must never overlay Alex"
     );
-    let diff_alfred_guy = count_stage_left_diff_pixels(&snap_alfred, &snap_guy);
+    let diff_alfred_alex = count_stage_left_diff_pixels(&snap_alfred, &snap_alex);
     assert!(
-        diff_alfred_guy > 20_000,
-        "rendered stage-left pixels for Guy must differ markedly from Alfred (got only {diff_alfred_guy} changed px)"
+        diff_alfred_alex > 20_000,
+        "rendered stage-left pixels for Alex must differ markedly from Alfred (got only {diff_alfred_alex} changed px)"
     );
 
-    // 3. Switch to character_a, verify rendered stage pixels differ from both Alfred and Guy, and Guy evicted.
+    // 3. Switch to Sam, verify rendered stage pixels differ from both Alfred and Alex, and Alex evicted.
     let res = controller.invoke_sync(
         CallerPrincipal::ExternalMcp,
         "character.set",
-        json!({ "id": "character_a", "visible": true }),
+        json!({ "id": "sam", "visible": true }),
     );
-    assert!(res.ok, "character.set(character_a) must succeed");
+    assert!(res.ok, "character.set(sam) must succeed");
     controller.sync_runtime_to_screen(&ui.screen, Some(&mut switcher));
     ui.show(Phase::Listening);
     ui.poll();
     ui.step();
-    let snap_pola = ui.screen.window().take_snapshot().expect("snapshot character_a");
-    assert_eq!(ui.screen.get_character_id(), "character_a");
-    assert_eq!(ui.screen.get_character_name(), "character_a");
-    assert_eq!(switcher.last_evicted_id(), Some("guy"));
+    let snap_sam = ui.screen.window().take_snapshot().expect("snapshot sam");
+    assert_eq!(ui.screen.get_character_id(), "sam");
+    assert_eq!(ui.screen.get_character_name(), "Sam");
+    assert_eq!(switcher.last_evicted_id(), Some("alex"));
     assert!(
-        count_stage_left_diff_pixels(&snap_alfred, &snap_pola) > 20_000,
-        "character_a must not be overwritten by Alfred"
+        count_stage_left_diff_pixels(&snap_alfred, &snap_sam) > 20_000,
+        "Sam must not be overwritten by Alfred"
     );
     assert!(
-        count_stage_left_diff_pixels(&snap_guy, &snap_pola) > 20_000,
-        "character_a must differ visually from Guy"
+        count_stage_left_diff_pixels(&snap_alex, &snap_sam) > 20_000,
+        "Sam must differ visually from Alex"
     );
 
     // 4. Toggle character_visible=false and verify Ui::show does not resurrect Alfred on pure #000000.

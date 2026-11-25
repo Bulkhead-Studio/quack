@@ -15,6 +15,7 @@ name = "audio-bench"
 path = "src/bin/audio_bench.rs"
 
 [features]
+qa = []
 # `alsa` only has an effect on Linux (the dependency is Linux-only); elsewhere use `cpal`.
 default = ["alsa"]
 alsa = ["dep:alsa"]
@@ -29,6 +30,8 @@ webrtc-system = ["dep:webrtc-audio-processing"]
 [dependencies]
 rubato = "5"
 hound = "3.5"
+symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis"] }
+symphonia-opus = "0.1.1"
 libc = "0.2"
 log = "0.4"
 thiserror = "2"

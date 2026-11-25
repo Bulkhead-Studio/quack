@@ -470,15 +470,15 @@ mod tests {
         let c = Cache::with_bounds(dir.clone(), 2, 1 << 20);
         assert_eq!(c.get("k1"), None);
         c.put("k1", &speech(5)).unwrap();
-        // Distinct times, older first (a coarse file system clock would tie them).
+        c.put("k2", &speech(6)).unwrap();
+        // Backdate k2 so k1's touch is strictly newer, even with a coarse clock.
         let old = SystemTime::now() - Duration::from_secs(60);
         std::fs::File::options()
             .write(true)
-            .open(dir.join("k1.wav"))
+            .open(dir.join("k2.wav"))
             .unwrap()
             .set_modified(old)
             .unwrap();
-        c.put("k2", &speech(6)).unwrap();
         assert_eq!(c.get("k1"), Some(speech(5)), "a hit is a use");
         c.put("k3", &speech(7)).unwrap();
         assert_eq!(c.get("k2"), None, "the least recently used went");

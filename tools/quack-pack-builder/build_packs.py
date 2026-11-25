@@ -1,0 +1,1920 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+"""Deterministic open-licensed Sound Pack v2 builder, DSP click-QA, and contact sheet tool.
+
+Reads `packs/packs-catalog.toml` (zero binary media in git), fetches 2-3 genuinely
+distinct real landscape photographs (>=1280x800, zero cartoons/sketches/watermarks,
+dHash-deduplicated, saliency smart-cropped to exact 1280x800 WebP q=78 + 360x225
+thumb.webp) and 2-3 distinct open-licensed real audio takes (trimmed, 12 ms fade-in +
+25 ms fade-out, -14 LUFS / -2 dBFS ceiling, 1.5-6.0 s, 48 kHz mono Ogg/Opus 64 kbps
+and/or PCM16 WAV, verified <300 counts in first 2 ms), and writes Sound Pack v2
+`pack.toml` + `ATTRIBUTION.md` outside git (e.g. `/tmp/quack-sound-packs-v2/`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
+
+USER_AGENT = (
+    "QuackPackBuilder/2.0 (https://github.com/quack-project; open-source sound pack builder)"
+)
+
+ALLOWED_LICENSE_PATTERNS = (
+    "cc0",
+    "public domain",
+    "pd",
+    "pdm",
+    "cc-by",
+    "cc by",
+    "attribution",
+    "by-sa",
+    "by ",
+)
+FORBIDDEN_LICENSE_PATTERNS = (
+    "non-free",
+    "fair use",
+    "all rights reserved",
+    "copyrighted",
+    "nc",
+    "nd",
+    "noncommercial",
+    "noderivs",
+)
+
+BAD_IMAGE_KEYWORDS = (
+    "diagram",
+    "illustration",
+    "drawing",
+    "sketch",
+    "cartoon",
+    "clipart",
+    "vector",
+    "svg",
+    "icon",
+    "logo",
+    "symbol",
+    "emblem",
+    "crest",
+    "badge",
+    "coat of arms",
+    "flag",
+    "map",
+    "chart",
+    "graph",
+    "stamp",
+    "postage",
+    "coin",
+    "medal",
+    "painting",
+    "engraving",
+    "lithograph",
+    "woodcut",
+    "etching",
+    "poster",
+    "book",
+    "page",
+    "manuscript",
+    "newspaper",
+    "magazine",
+    "brochure",
+    "advertisement",
+    "blueprint",
+    "patent",
+    "schematic",
+    "cross-section",
+    "anatomy",
+    "skeleton",
+    "fossil",
+    "skull",
+    "taxidermy",
+    "stuffed",
+    "plush",
+    "lego",
+    "toy",
+    "statue",
+    "sculpture",
+    "figurine",
+    "origami",
+    "graffiti",
+    "mural",
+    "mosaic",
+    "tattoo",
+    "road sign",
+    "traffic sign",
+    "warning sign",
+    "signage",
+    "black and white",
+    "monochrome",
+    "sepia",
+    "herbarium",
+    "specimen",
+    "dead",
+    "roadkill",
+    "carcass",
+    "bone",
+    "bones",
+    "beached",
+    "stranded",
+    "footprint",
+    "tracks",
+    "scat",
+    "feces",
+    "lens cap",
+    "hangar",
+    "museum",
+    "succulent",
+    "cactus",
+    "potted",
+    "nail polish",
+    "infographic",
+    "plos",
+    "pmc",
+    "journal",
+    "bar chart",
+    "figure",
+    "prey",
+    "blood",
+    "feeding on",
+    "sheet music",
+    "notation",
+    "album cover",
+    "vinyl",
+    "storefront",
+    "watermark",
+    "shutterstock",
+    "getty",
+    "istock",
+    "alamy",
+    "123rf",
+    "dreamstime",
+    "wikimedia logo",
+)
+
+BAD_AUDIO_KEYWORDS = (
+    "ll-q",
+    "en-us-",
+    "en-uk-",
+    "en-gb-",
+    "en-au-",
+    "en-ca-",
+    "de-",
+    "fr-",
+    "nl-",
+    "ru-",
+    "he-",
+    "es-",
+    "it-",
+    "pl-",
+    "sv-",
+    "zh-",
+    "ja-",
+    "pronunciation",
+    "spoken",
+    "wiktionary",
+    "wikipedia",
+    "audiobook",
+    "podcast",
+    "interview",
+    "lecture",
+    "speech",
+    "story",
+    "reading",
+    "dubstep",
+    "techno",
+    "hip hop",
+    "hip-hop",
+    "remix",
+    "lyrics",
+    "karaoke",
+    "test tone",
+    "sine wave",
+)
+
+FORBIDDEN_BARE_ALIASES = {
+    "en": {"siren", "truck", "water", "kid"},
+    "he": {"סירנה", "משאית", "מים"},
+    "ru": {"сирена", "грузовик", "вода", "звонок", "гармошка"},
+}
+
+REQUIRED_STARTER_IDS = [
+    "cat",
+    "dog",
+    "duck",
+    "lion",
+    "cow",
+    "pig",
+    "sheep",
+    "horse",
+    "rooster",
+    "chicken",
+    "owl",
+    "elephant",
+    "monkey",
+    "frog",
+    "wolf",
+    "bear",
+    "tiger",
+    "dolphin",
+    "whale",
+    "bee",
+    "fire_truck",
+    "ambulance",
+    "police_car",
+    "train",
+    "steam_train",
+    "airplane",
+    "jet",
+    "helicopter",
+    "dump_truck",
+    "tractor",
+    "hammer",
+    "piano",
+    "guitar",
+    "violin",
+    "drums",
+    "trumpet",
+    "thunder",
+    "rain",
+    "ocean_waves",
+    "doorbell",
+]
+
+HOST_LOCKS: dict[str, threading.Lock] = {}
+HOST_LAST_REQ: dict[str, float] = {}
+HOST_META_LOCK = threading.Lock()
+HOST_MIN_INTERVAL = {
+    "commons.wikimedia.org": 0.45,
+    "upload.wikimedia.org": 0.35,
+    "api.openverse.org": 0.55,
+    "api.inaturalist.org": 0.35,
+    "inaturalist-open-data.s3.amazonaws.com": 0.15,
+    "freesound.org": 0.45,
+}
+
+
+def _rate_limit(url: str) -> None:
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    min_gap = HOST_MIN_INTERVAL.get(host, 0.25)
+    with HOST_META_LOCK:
+        lock = HOST_LOCKS.setdefault(host, threading.Lock())
+    with lock:
+        now = time.monotonic()
+        last = HOST_LAST_REQ.get(host, 0.0)
+        wait = min_gap - (now - last)
+        if wait > 0:
+            time.sleep(wait)
+        HOST_LAST_REQ[host] = time.monotonic()
+
+
+def http_get_bytes(
+    url: str,
+    cache_dir: Path | None = None,
+    timeout: int = 20,
+    max_bytes: int = 25 * 1024 * 1024,
+    retries: int = 3,
+    extra_headers: dict[str, str] | None = None,
+) -> bytes:
+    cache_path = None
+    if cache_dir is not None:
+        h = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        cache_path = cache_dir / "http" / h[:2] / f"{h}.bin"
+        if cache_path.is_file() and cache_path.stat().st_size > 0:
+            return cache_path.read_bytes()
+
+    headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+    if extra_headers:
+        headers.update(extra_headers)
+
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        _rate_limit(url)
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit() and int(cl) > max_bytes:
+                    raise ValueError(f"response too large: {cl} bytes")
+                chunks = []
+                total = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"stream exceeded {max_bytes} bytes")
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+                if cache_path is not None and data:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = cache_path.with_suffix(".tmp")
+                    tmp.write_bytes(data)
+                    tmp.replace(cache_path)
+                return data
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+        except Exception as e:
+            last_err = e
+            if attempt + 1 < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            raise
+    raise RuntimeError(f"failed fetching {url}: {last_err}")
+
+
+def http_get_json(
+    url: str,
+    cache_dir: Path | None = None,
+    timeout: int = 20,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    raw = http_get_bytes(url, cache_dir=cache_dir, timeout=timeout, extra_headers=extra_headers)
+    return json.loads(raw.decode("utf-8"))
+
+
+def strip_html(text: str) -> str:
+    return re.sub(r"<[^>]+>", " ", text or "").strip()
+
+
+def is_open_license(license_str: str) -> bool:
+    s = (license_str or "").strip().lower()
+    if not s:
+        return False
+    for bad in FORBIDDEN_LICENSE_PATTERNS:
+        if re.search(rf"(^|[^a-z]){re.escape(bad)}([^a-z]|$)", s):
+            return False
+    return any(ok in s for ok in ALLOWED_LICENSE_PATTERNS)
+
+
+def normalize_license(license_str: str) -> str:
+    s = (license_str or "").strip()
+    low = s.lower()
+    if "cc0" in low or low == "0":
+        return "CC0-1.0"
+    if "pdm" in low or "public domain" in low or low.startswith("pd"):
+        return "Public-Domain"
+    m = re.search(r"by-sa[\s-]*([0-9.]+)?", low)
+    if m:
+        ver = m.group(1) or "4.0"
+        return f"CC-BY-SA-{ver}"
+    m = re.search(r"by[\s-]*([0-9.]+)?", low)
+    if m:
+        ver = m.group(1) or "4.0"
+        return f"CC-BY-{ver}"
+    return s or "Open-License"
+
+
+def has_bad_keyword(text: str, bad_words: tuple[str, ...]) -> bool:
+    low = f" {text.lower()} "
+    for kw in bad_words:
+        if kw in low:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Catalog validation
+# ---------------------------------------------------------------------------
+
+
+def validate_catalog(catalog_path: Path) -> tuple[dict[str, Any], list[str]]:
+    data = tomllib.loads(catalog_path.read_text(encoding="utf-8"))
+    errors: list[str] = []
+    packs = data.get("packs", [])
+    if len(packs) < 100:
+        errors.append(f"catalog must define >= 100 canonical entities, found {len(packs)}")
+
+    seen_ids: set[str] = set()
+    seen_aliases: dict[str, dict[str, str]] = {"en": {}, "he": {}, "ru": {}}
+    starter_ids: set[str] = set()
+
+    for idx, p in enumerate(packs):
+        cid = p.get("canonical_id", "")
+        if not cid or not re.fullmatch(r"[a-z0-9_]+", cid):
+            errors.append(f"pack[{idx}] invalid canonical_id: {cid!r}")
+            continue
+        if cid in seen_ids:
+            errors.append(f"duplicate canonical_id: {cid}")
+        seen_ids.add(cid)
+
+        if p.get("starter"):
+            starter_ids.add(cid)
+
+        titles = p.get("titles", {})
+        aliases = p.get("aliases", {})
+        for lang in ("en", "he", "ru"):
+            if not str(titles.get(lang, "")).strip():
+                errors.append(f"{cid}: missing titles.{lang}")
+            al = aliases.get(lang, [])
+            if not al or not isinstance(al, list):
+                errors.append(f"{cid}: missing aliases.{lang}")
+                continue
+            for raw_a in al:
+                norm = " ".join(str(raw_a).strip().lower().split())
+                if not norm:
+                    errors.append(f"{cid}: empty alias in {lang}")
+                    continue
+                if norm in FORBIDDEN_BARE_ALIASES.get(lang, set()):
+                    errors.append(f"{cid}: forbidden ambiguous bare alias {lang}:{norm!r}")
+                prev = seen_aliases[lang].get(norm)
+                if prev is not None and prev != cid:
+                    errors.append(
+                        f"alias collision ({lang}): {norm!r} appears on both {prev!r} and {cid!r}"
+                    )
+                seen_aliases[lang][norm] = cid
+
+        if cid == "lion" and "cat" in [a.lower() for a in aliases.get("en", [])]:
+            errors.append("lion must never carry bare alias 'cat'")
+
+        if not p.get("photo_queries"):
+            errors.append(f"{cid}: missing photo_queries")
+        if not p.get("audio_queries"):
+            errors.append(f"{cid}: missing audio_queries")
+
+    missing_starters = [s for s in REQUIRED_STARTER_IDS if s not in starter_ids]
+    if missing_starters:
+        errors.append(f"missing required starter IDs: {missing_starters}")
+
+    return data, errors
+
+
+# ---------------------------------------------------------------------------
+# Image candidate fetching, real-photo QA, dHash deduplication, smart-crop
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MediaCandidate:
+    url: str
+    source: str
+    source_page: str
+    title: str
+    author: str
+    license: str
+    width: int = 0
+    height: int = 0
+    duration_s: float = 0.0
+    score: float = 0.0
+
+
+def fetch_inat_photo_candidates(
+    pack: dict[str, Any], cache_dir: Path | None
+) -> list[MediaCandidate]:
+    taxon_id = pack.get("inat_taxon_id")
+    if not taxon_id and pack.get("scientific_name"):
+        q = urllib.parse.urlencode({"q": pack["scientific_name"], "per_page": 1})
+        try:
+            tdata = http_get_json(f"https://api.inaturalist.org/v1/taxa?{q}", cache_dir=cache_dir)
+            res = tdata.get("results") or []
+            if res:
+                taxon_id = res[0].get("id")
+        except Exception:
+            taxon_id = None
+    if not taxon_id:
+        return []
+
+    out: list[MediaCandidate] = []
+    seen: set[str] = set()
+    for order_by in ("votes", "observed_on"):
+        params = urllib.parse.urlencode(
+            {
+                "taxon_id": taxon_id,
+                "quality_grade": "research",
+                "photos": "true",
+                "photo_license": "cc0,cc-by,cc-by-sa",
+                "term_id": "17",
+                "term_value_id": "18",  # Alive only (no skulls/carcasses)
+                "without_term_value_id": "19,25,26,27,28,29,30,31,32",  # No dead/bones/tracks/scat
+                "order_by": order_by,
+                "per_page": 25,
+            }
+        )
+        try:
+            data = http_get_json(
+                f"https://api.inaturalist.org/v1/observations?{params}", cache_dir=cache_dir
+            )
+        except Exception:
+            continue
+        for obs in data.get("results", []):
+            obs_desc = f"{obs.get('description') or ''} {' '.join(obs.get('tags') or [])} {obs.get('species_guess') or ''}"
+            if has_bad_keyword(obs_desc, BAD_IMAGE_KEYWORDS):
+                continue
+            # Double-check observation annotations for Dead (19) or Evidence != Organism (25..32).
+            bad_ann = False
+            for ann in obs.get("annotations") or []:
+                if ann.get("controlled_value_id") in (19, 25, 26, 27, 28, 29, 30, 31, 32):
+                    bad_ann = True
+                    break
+            if bad_ann:
+                continue
+            obs_uri = obs.get("uri") or f"https://www.inaturalist.org/observations/{obs.get('id')}"
+            user = (obs.get("user") or {}).get("name") or (obs.get("user") or {}).get("login") or "iNaturalist observer"
+            for ph in obs.get("photos", [])[:2]:
+                lic = ph.get("license_code") or ""
+                if not is_open_license(lic):
+                    continue
+                dims = ph.get("original_dimensions") or {}
+                w = int(dims.get("width") or 0)
+                h = int(dims.get("height") or 0)
+                if w < 1280 or h < 800:
+                    continue
+                aspect = w / max(h, 1)
+                if not (1.15 <= aspect <= 2.35):
+                    continue
+                raw_url = ph.get("url") or ""
+                if not raw_url:
+                    continue
+                # iNaturalist /original. is full resolution (>=1280x800).
+                orig_url = re.sub(r"/(square|small|medium|large)\.", "/original.", raw_url)
+                if orig_url in seen:
+                    continue
+                seen.add(orig_url)
+                aspect_bonus = 1.0 - min(abs(aspect - 1.6), 0.8)
+                out.append(
+                    MediaCandidate(
+                        url=orig_url,
+                        source="inaturalist",
+                        source_page=obs_uri,
+                        title=f"{pack['titles']['en']} observation",
+                        author=ph.get("attribution") or user,
+                        license=normalize_license(lic),
+                        width=w,
+                        height=h,
+                        score=2.0 + aspect_bonus + (0.4 if order_by == "votes" else 0.0),
+                    )
+                )
+        if len(out) >= 12:
+            break
+    return out
+
+
+def fetch_wikimedia_photo_candidates(
+    pack: dict[str, Any], cache_dir: Path | None
+) -> list[MediaCandidate]:
+    out: list[MediaCandidate] = []
+    seen: set[str] = set()
+    queries = list(pack.get("photo_queries") or [])
+    for q_idx, query in enumerate(queries):
+        params = urllib.parse.urlencode(
+            {
+                "action": "query",
+                "generator": "search",
+                "gsrnamespace": "6",
+                "gsrsearch": f"{query} filetype:bitmap",
+                "gsrlimit": "20",
+                "prop": "imageinfo",
+                "iiprop": "url|size|mime|extmetadata",
+                "iiurlwidth": "1920",
+                "format": "json",
+            }
+        )
+        try:
+            data = http_get_json(
+                f"https://commons.wikimedia.org/w/api.php?{params}", cache_dir=cache_dir
+            )
+        except Exception:
+            continue
+        pages = (data.get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            title = str(page.get("title") or "")
+            infos = page.get("imageinfo") or []
+            if not infos:
+                continue
+            ii = infos[0]
+            mime = str(ii.get("mime") or "").lower()
+            if mime != "image/jpeg":
+                continue
+            w = int(ii.get("width") or 0)
+            h = int(ii.get("height") or 0)
+            if w < 1280 or h < 800:
+                continue
+            aspect = w / max(h, 1)
+            if not (1.15 <= aspect <= 2.35):
+                continue
+            meta = ii.get("extmetadata") or {}
+            lic_raw = str((meta.get("LicenseShortName") or {}).get("value") or "")
+            if not is_open_license(lic_raw):
+                continue
+            desc = strip_html(str((meta.get("ImageDescription") or {}).get("value") or ""))
+            cats = strip_html(str((meta.get("Categories") or {}).get("value") or ""))
+            combined_text = f"{title} {desc} {cats}"
+            if has_bad_keyword(combined_text, BAD_IMAGE_KEYWORDS):
+                continue
+            # Subject relevance check: require at least one core subject word in title/description/categories.
+            subject_terms = {
+                w.lower()
+                for s in [pack["titles"]["en"], pack["canonical_id"].replace("_", " ")] + list(pack.get("aliases", {}).get("en", [])[:4])
+                for w in re.split(r"[\s\-_]+", s)
+                if len(w) >= 3
+            }
+            if pack.get("scientific_name"):
+                subject_terms.update(w.lower() for w in pack["scientific_name"].split() if len(w) >= 4)
+            combined_low = combined_text.lower()
+            if subject_terms and not any(t in combined_low for t in subject_terms):
+                continue
+            title_low = title.lower()
+            title_match_bonus = 0.8 if any(t in title_low for t in subject_terms) else 0.0
+            # Prefer 1920px JPEG thumb when it is still >= 1280x800, else original.
+            tw = int(ii.get("thumbwidth") or 0)
+            th = int(ii.get("thumbheight") or 0)
+            dl_url = str(ii.get("thumburl") or "") if (tw >= 1280 and th >= 800) else str(ii.get("url") or "")
+            if not dl_url or dl_url in seen:
+                continue
+            seen.add(dl_url)
+            author = strip_html(str((meta.get("Artist") or {}).get("value") or "Wikimedia Commons contributor"))
+            author = re.sub(r"\s+", " ", author)[:120]
+            page_url = str(ii.get("descriptionurl") or f"https://commons.wikimedia.org/wiki/{urllib.parse.quote(title)}")
+            quality_bonus = 0.6 if ("featured pictures" in cats.lower() or "quality images" in cats.lower()) else 0.0
+            aspect_bonus = 1.0 - min(abs(aspect - 1.6), 0.8)
+            out.append(
+                MediaCandidate(
+                    url=dl_url,
+                    source="wikimedia",
+                    source_page=page_url,
+                    title=title.replace("File:", ""),
+                    author=author,
+                    license=normalize_license(lic_raw),
+                    width=tw if (tw >= 1280 and th >= 800) else w,
+                    height=th if (tw >= 1280 and th >= 800) else h,
+                    score=1.8 + quality_bonus + title_match_bonus + aspect_bonus - q_idx * 0.15,
+                )
+            )
+    return out
+
+
+def fetch_openverse_photo_candidates(
+    pack: dict[str, Any], cache_dir: Path | None
+) -> list[MediaCandidate]:
+    out: list[MediaCandidate] = []
+    seen: set[str] = set()
+    queries = list(pack.get("photo_queries") or [])[:2]
+    for q_idx, query in enumerate(queries):
+        params = urllib.parse.urlencode(
+            {
+                "q": query,
+                "category": "photograph",
+                "size": "large",
+                "license_type": "commercial,modification",
+                "page_size": "20",
+            }
+        )
+        try:
+            data = http_get_json(
+                f"https://api.openverse.org/v1/images/?{params}", cache_dir=cache_dir
+            )
+        except Exception:
+            continue
+        for item in data.get("results", []):
+            url = str(item.get("url") or "")
+            if not url or url in seen:
+                continue
+            if not re.search(r"\.(jpe?g|webp)(\?|$)", url, re.IGNORECASE) and "flickr" not in url.lower():
+                # Skip SVGs/GIFs/PNGs likely to be diagrams unless jpg/webp/flickr photo.
+                continue
+            w = int(item.get("width") or 0)
+            h = int(item.get("height") or 0)
+            if w and h:
+                if w < 1280 or h < 800:
+                    continue
+                aspect = w / max(h, 1)
+                if not (1.15 <= aspect <= 2.35):
+                    continue
+            else:
+                aspect = 1.5
+            lic = f"{item.get('license', '')}-{item.get('license_version', '')}"
+            if not is_open_license(lic):
+                continue
+            title = str(item.get("title") or "")
+            tags = " ".join(str(t.get("name", "")) for t in (item.get("tags") or []) if isinstance(t, dict))
+            if has_bad_keyword(f"{title} {tags}", BAD_IMAGE_KEYWORDS):
+                continue
+            seen.add(url)
+            author = str(item.get("creator") or "Openverse contributor")[:120]
+            page_url = str(item.get("foreign_landing_url") or url)
+            aspect_bonus = 1.0 - min(abs(aspect - 1.6), 0.8)
+            out.append(
+                MediaCandidate(
+                    url=url,
+                    source="openverse",
+                    source_page=page_url,
+                    title=title,
+                    author=author,
+                    license=normalize_license(lic),
+                    width=w,
+                    height=h,
+                    score=1.5 + aspect_bonus - q_idx * 0.15,
+                )
+            )
+    return out
+
+
+def compute_dhash(img: Image.Image) -> int:
+    gray = img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    px = list(gray.getdata())
+    bits = 0
+    for y in range(8):
+        row = y * 9
+        for x in range(8):
+            bits = (bits << 1) | (1 if px[row + x] > px[row + x + 1] else 0)
+    return bits
+
+
+def hamming_distance(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+
+def inspect_real_photo_quality(img: Image.Image, canonical_id: str) -> tuple[bool, str]:
+    w, h = img.size
+    if w < 1280 or h < 800:
+        return False, f"too small ({w}x{h})"
+    aspect = w / max(h, 1)
+    if not (1.15 <= aspect <= 2.40):
+        return False, f"aspect out of range ({aspect:.2f})"
+
+    rgb = img.convert("RGB")
+    small = rgb.resize((160, 100), Image.Resampling.BILINEAR)
+
+    # 1. Reject B&W / grayscale / sepia sketches.
+    pixels = list(small.getdata())
+    chroma_sum = 0.0
+    for r, g, b in pixels:
+        chroma_sum += abs(r - g) + abs(g - b) + abs(r - b)
+    mean_chroma = chroma_sum / len(pixels)
+    hsv = small.convert("HSV")
+    s_vals = sorted(hsv.getdata(1))
+    mean_sat = sum(s_vals) / len(s_vals)
+    p90_sat = s_vals[int(len(s_vals) * 0.90)]
+
+    min_chroma = 8.0 if canonical_id == "thunder" else 13.0
+    min_p90_sat = 28 if canonical_id == "thunder" else 42
+    if mean_chroma < min_chroma or p90_sat < min_p90_sat:
+        return False, f"low color/grayscale (chroma={mean_chroma:.1f}, sat={mean_sat:.1f}, p90={p90_sat})"
+
+    # 2. Reject white-background product cutouts / line-art diagrams / letterboxed frames.
+    border_px = []
+    for x in range(160):
+        border_px.append(small.getpixel((x, 0)))
+        border_px.append(small.getpixel((x, 99)))
+    for y in range(100):
+        border_px.append(small.getpixel((0, y)))
+        border_px.append(small.getpixel((159, y)))
+    white_border = sum(1 for r, g, b in border_px if r > 244 and g > 244 and b > 244) / len(border_px)
+    black_border = sum(1 for r, g, b in border_px if r < 6 and g < 6 and b < 6) / len(border_px)
+    if white_border > 0.35:
+        return False, f"white cutout/diagram border ({white_border:.0%})"
+    if black_border > 0.65 and canonical_id != "thunder":
+        return False, f"heavy black letterbox border ({black_border:.0%})"
+
+    white_all = sum(1 for r, g, b in pixels if r > 246 and g > 246 and b > 246) / len(pixels)
+    if white_all > 0.42:
+        return False, f"excessive pure white background ({white_all:.0%})"
+
+    # 3. Reject flat graphics / ultra-blurry images via edge energy & tonal variance.
+    gray = small.convert("L")
+    luma_std = ImageStat.Stat(gray).stddev[0]
+    if luma_std < 18.0:
+        return False, f"low tonal contrast (std={luma_std:.1f})"
+    edges = gray.filter(ImageFilter.FIND_EDGES)
+    edge_mean = ImageStat.Stat(edges).mean[0]
+    if edge_mean < 6.0:
+        return False, f"too blurry/flat (edge={edge_mean:.1f})"
+
+    return True, "ok"
+
+
+def smart_crop_16_10(img: Image.Image, target_w: int = 1280, target_h: int = 800) -> Image.Image:
+    """Saliency-weighted smart crop to exact 16:10 landscape (1280x800)."""
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    w, h = img.size
+    target_aspect = target_w / target_h
+    cur_aspect = w / h
+
+    if abs(cur_aspect - target_aspect) < 0.01:
+        return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+    # Compute saliency map (edges + saturation + slight upper-center bias).
+    sw = 160
+    sh = max(40, int(round(sw / cur_aspect)))
+    small = img.resize((sw, sh), Image.Resampling.BILINEAR)
+    edge_img = small.convert("L").filter(ImageFilter.FIND_EDGES)
+    sat_img = small.convert("HSV").getchannel(1)
+    e_px = list(edge_img.getdata())
+    s_px = list(sat_img.getdata())
+
+    # Build 2D energy array.
+    grid = [[0.0] * sw for _ in range(sh)]
+    for y in range(sh):
+        # Gentle vertical bias favoring upper-middle (y ~ 0.42) so heads/eyes stay framed.
+        y_bias = 1.0 + 0.25 * math.exp(-(((y / max(sh - 1, 1)) - 0.42) ** 2) / 0.12)
+        row_off = y * sw
+        for x in range(sw):
+            x_bias = 1.0 + 0.15 * math.exp(-(((x / max(sw - 1, 1)) - 0.50) ** 2) / 0.18)
+            grid[y][x] = (e_px[row_off + x] * 1.4 + s_px[row_off + x] * 0.4) * x_bias * y_bias
+
+    if cur_aspect > target_aspect:
+        # Image is wider than 16:10 -> slide horizontally.
+        crop_w = int(round(h * target_aspect))
+        win_sw = max(1, int(round(sh * target_aspect)))
+        col_sums = [sum(grid[y][x] for y in range(sh)) for x in range(sw)]
+        best_x = 0
+        best_score = -1.0
+        for sx in range(0, max(1, sw - win_sw + 1)):
+            sc = sum(col_sums[sx : sx + win_sw])
+            if sc > best_score:
+                best_score = sc
+                best_x = sx
+        left = int(round((best_x / max(sw, 1)) * w))
+        left = max(0, min(left, w - crop_w))
+        cropped = img.crop((left, 0, left + crop_w, h))
+    else:
+        # Image is taller than 16:10 -> slide vertically.
+        crop_h = int(round(w / target_aspect))
+        win_sh = max(1, int(round(sw / target_aspect)))
+        row_sums = [sum(grid[y]) for y in range(sh)]
+        best_y = 0
+        best_score = -1.0
+        for sy in range(0, max(1, sh - win_sh + 1)):
+            sc = sum(row_sums[sy : sy + win_sh])
+            if sc > best_score:
+                best_score = sc
+                best_y = sy
+        top = int(round((best_y / max(sh, 1)) * h))
+        top = max(0, min(top, h - crop_h))
+        cropped = img.crop((0, top, w, top + crop_h))
+
+    return cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+
+# ---------------------------------------------------------------------------
+# Audio candidate fetching, DSP mastering, and click-free QA (<300 counts/2ms)
+# ---------------------------------------------------------------------------
+
+
+def fetch_openverse_audio_candidates(
+    pack: dict[str, Any], cache_dir: Path | None
+) -> list[MediaCandidate]:
+    out: list[MediaCandidate] = []
+    seen: set[str] = set()
+    category = pack.get("category", "")
+    for q_idx, query in enumerate(pack.get("audio_queries") or []):
+        params = urllib.parse.urlencode(
+            {
+                "q": query,
+                "license_type": "commercial,modification",
+                "page_size": "20",
+            }
+        )
+        try:
+            data = http_get_json(
+                f"https://api.openverse.org/v1/audio/?{params}", cache_dir=cache_dir
+            )
+        except Exception:
+            continue
+        for item in data.get("results", []):
+            url = str(item.get("url") or "")
+            # Prefer open-format OGG/WAV/FLAC from alt_files or Freesound's -hq.ogg mirror.
+            alt_urls = [
+                str(af.get("url") or "")
+                for af in (item.get("alt_files") or [])
+                if isinstance(af, dict)
+            ]
+            open_alt = next(
+                (u for u in alt_urls if re.search(r"\.(ogg|oga|opus|wav|flac)(\?|$)", u, re.IGNORECASE)),
+                "",
+            )
+            if open_alt:
+                url = open_alt
+            elif "cdn.freesound.org/previews/" in url and url.lower().endswith(".mp3"):
+                url = url[:-4] + ".ogg"
+            elif url.lower().endswith(".mp3"):
+                continue
+            if not url or url in seen:
+                continue
+            dur_ms = int(item.get("duration") or 0)
+            dur_s = dur_ms / 1000.0 if dur_ms > 0 else 0.0
+            if dur_s > 0 and (dur_s < 0.6 or dur_s > 120.0):
+                continue
+            lic = f"{item.get('license', '')}-{item.get('license_version', '')}"
+            if not is_open_license(lic):
+                continue
+            title = str(item.get("title") or "")
+            genres = " ".join(str(g) for g in (item.get("genres") or []))
+            tags = " ".join(str(t.get("name", "")) for t in (item.get("tags") or []) if isinstance(t, dict))
+            combined = f"{title} {genres} {tags}"
+            if has_bad_keyword(combined, BAD_AUDIO_KEYWORDS):
+                continue
+            item_cat = str(item.get("category") or "").lower()
+            if item_cat == "music" and category != "instruments":
+                continue
+            seen.add(url)
+            source_name = str(item.get("source") or "openverse")
+            author = str(item.get("creator") or f"{source_name} contributor")[:120]
+            page_url = str(item.get("foreign_landing_url") or url)
+            # Prefer concise SFX clips (1.5-15s).
+            dur_bonus = 0.6 if (1.5 <= dur_s <= 15.0) else (0.2 if dur_s <= 45.0 else -0.3)
+            out.append(
+                MediaCandidate(
+                    url=url,
+                    source=f"openverse/{source_name}",
+                    source_page=page_url,
+                    title=title,
+                    author=author,
+                    license=normalize_license(lic),
+                    duration_s=dur_s,
+                    score=2.0 + dur_bonus - q_idx * 0.2,
+                )
+            )
+    return out
+
+
+def fetch_wikimedia_audio_candidates(
+    pack: dict[str, Any], cache_dir: Path | None
+) -> list[MediaCandidate]:
+    out: list[MediaCandidate] = []
+    seen: set[str] = set()
+    for q_idx, query in enumerate(pack.get("audio_queries") or []):
+        params = urllib.parse.urlencode(
+            {
+                "action": "query",
+                "generator": "search",
+                "gsrnamespace": "6",
+                "gsrsearch": f"{query} filetype:audio",
+                "gsrlimit": "20",
+                "prop": "imageinfo",
+                "iiprop": "url|size|mime|duration|extmetadata",
+                "format": "json",
+            }
+        )
+        try:
+            data = http_get_json(
+                f"https://commons.wikimedia.org/w/api.php?{params}", cache_dir=cache_dir
+            )
+        except Exception:
+            continue
+        pages = (data.get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            title = str(page.get("title") or "")
+            infos = page.get("imageinfo") or []
+            if not infos:
+                continue
+            ii = infos[0]
+            url = str(ii.get("url") or "")
+            if not url or url in seen:
+                continue
+            dur_s = float(ii.get("duration") or 0.0)
+            if dur_s > 0 and (dur_s < 0.7 or dur_s > 120.0):
+                continue
+            meta = ii.get("extmetadata") or {}
+            lic_raw = str((meta.get("LicenseShortName") or {}).get("value") or "")
+            if not is_open_license(lic_raw):
+                continue
+            desc = strip_html(str((meta.get("ImageDescription") or {}).get("value") or ""))
+            cats = strip_html(str((meta.get("Categories") or {}).get("value") or ""))
+            if has_bad_keyword(f"{title} {desc} {cats}", BAD_AUDIO_KEYWORDS):
+                continue
+            seen.add(url)
+            author = strip_html(str((meta.get("Artist") or {}).get("value") or "Wikimedia Commons contributor"))
+            author = re.sub(r"\s+", " ", author)[:120]
+            page_url = str(ii.get("descriptionurl") or f"https://commons.wikimedia.org/wiki/{urllib.parse.quote(title)}")
+            dur_bonus = 0.5 if (1.5 <= dur_s <= 20.0) else 0.0
+            out.append(
+                MediaCandidate(
+                    url=url,
+                    source="wikimedia",
+                    source_page=page_url,
+                    title=title.replace("File:", ""),
+                    author=author,
+                    license=normalize_license(lic_raw),
+                    duration_s=dur_s,
+                    score=1.7 + dur_bonus - q_idx * 0.2,
+                )
+            )
+    return out
+
+
+def fetch_freesound_audio_candidates(
+    pack: dict[str, Any], cache_dir: Path | None
+) -> list[MediaCandidate]:
+    api_key = os.environ.get("FREESOUND_API_KEY", "").strip()
+    if not api_key:
+        return []
+    out: list[MediaCandidate] = []
+    seen: set[str] = set()
+    for q_idx, query in enumerate((pack.get("audio_queries") or [])[:2]):
+        params = urllib.parse.urlencode(
+            {
+                "query": query,
+                "filter": 'license:("Creative Commons 0" OR "Attribution") duration:[1.0 TO 30.0]',
+                "fields": "id,name,username,license,duration,url,previews",
+                "page_size": "15",
+            }
+        )
+        try:
+            data = http_get_json(
+                f"https://freesound.org/apiv2/search/text/?{params}",
+                cache_dir=cache_dir,
+                extra_headers={"Authorization": f"Token {api_key}"},
+            )
+        except Exception:
+            continue
+        for item in data.get("results", []):
+            previews = item.get("previews") or {}
+            url = previews.get("preview-hq-ogg") or previews.get("preview-hq-mp3") or ""
+            if not url or url in seen:
+                continue
+            lic = str(item.get("license") or "")
+            if not is_open_license(lic):
+                continue
+            title = str(item.get("name") or "")
+            if has_bad_keyword(title, BAD_AUDIO_KEYWORDS):
+                continue
+            seen.add(url)
+            out.append(
+                MediaCandidate(
+                    url=url,
+                    source="freesound",
+                    source_page=str(item.get("url") or url),
+                    title=title,
+                    author=str(item.get("username") or "Freesound contributor"),
+                    license=normalize_license(lic),
+                    duration_s=float(item.get("duration") or 0.0),
+                    score=2.3 - q_idx * 0.2,
+                )
+            )
+    return out
+
+
+def decode_to_pcm16_48k(path: Path) -> bytes:
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        wav_tmp = Path(tf.name)
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-c:a",
+                "pcm_s16le",
+                str(wav_tmp),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        with wave.open(str(wav_tmp), "rb") as wf:
+            return wf.readframes(wf.getnframes())
+    finally:
+        if wav_tmp.exists():
+            wav_tmp.unlink()
+
+
+def write_pcm16_wav(path: Path, samples: list[int], sr: int = 48000) -> None:
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+
+
+def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
+    n = len(pcm) // 2
+    if n == 0:
+        return {"samples": 0, "duration_ms": 0, "peak": 0, "first_2ms_peak": 0, "rms_dbfs": -120.0}
+    samples = struct.unpack(f"<{n}h", pcm[: n * 2])
+    first_2ms_n = min(n, int(sr * 0.002))  # 96 samples @ 48 kHz
+    first_2ms_peak = max(abs(s) for s in samples[:first_2ms_n])
+    peak = max(abs(s) for s in samples)
+    sq_sum = sum(s * s for s in samples)
+    rms = math.sqrt(sq_sum / n)
+    rms_dbfs = 20.0 * math.log10(rms / 32768.0) if rms > 0 else -120.0
+    # Compact 16-bin envelope fingerprint for take deduplication.
+    bin_sz = max(1, n // 16)
+    env = []
+    for i in range(16):
+        chunk = samples[i * bin_sz : (i + 1) * bin_sz]
+        if chunk:
+            env.append(sum(abs(x) for x in chunk) / len(chunk))
+        else:
+            env.append(0.0)
+    mx = max(env) or 1.0
+    env = [v / mx for v in env]
+    return {
+        "samples": n,
+        "duration_ms": int(round(n * 1000.0 / sr)),
+        "peak": peak,
+        "first_2ms_peak": first_2ms_peak,
+        "rms_dbfs": rms_dbfs,
+        "envelope": env,
+    }
+
+
+def find_active_window(samples: tuple[int, ...], sr: int = 48000, max_sec: float = 5.5) -> tuple[int, int]:
+    """Trim leading/trailing silence and locate the most energetic 1.5-5.5 s window (sample indices)."""
+    n = len(samples)
+    if n < sr // 3:
+        return 0, n
+    hop = sr // 20  # 50 ms frames
+    energies = []
+    for i in range(0, n, hop):
+        chunk = samples[i : i + hop]
+        if not chunk:
+            break
+        energies.append(math.sqrt(sum(s * s for s in chunk) / len(chunk)))
+    if not energies:
+        return 0, n
+    peak_e = max(energies)
+    if peak_e < 120.0:
+        return 0, 0
+
+    thresh = max(peak_e * 0.08, 120.0)
+    first_idx = next((i for i, e in enumerate(energies) if e >= thresh), 0)
+    last_idx = len(energies) - 1 - next((i for i, e in enumerate(reversed(energies)) if e >= thresh), 0)
+    start_s = max(0.0, first_idx * 0.05 - 0.02)
+    end_s = min(n / sr, (last_idx + 1) * 0.05 + 0.08)
+
+    if end_s - start_s > max_sec:
+        win_frames = int(round(min(max_sec, 4.8) / 0.05))
+        best_i = first_idx
+        cur = sum(energies[first_idx : first_idx + win_frames])
+        best_sum = cur
+        for i in range(first_idx + 1, max(first_idx + 1, len(energies) - win_frames + 1)):
+            cur += energies[i + win_frames - 1] - energies[i - 1]
+            if cur > best_sum:
+                best_sum = cur
+                best_i = i
+        start_s = best_i * 0.05
+        end_s = min(n / sr, start_s + min(max_sec, 4.8))
+    return int(round(start_s * sr)), min(n, int(round(end_s * sr)))
+
+
+def master_audio_take(
+    raw_bytes: bytes,
+    out_base: Path,
+    audio_format: str,
+    tmpdir: Path,
+) -> tuple[bool, dict[str, Any], str]:
+    """Pure-Python deterministic DSP mastering: trim silence, DC remove, -14 LUFS loudness norm,
+    -2 dBFS true-peak ceiling, 12 ms fade-in / 25 ms fade-out, encode Opus/WAV & verify <300 counts in first 2 ms."""
+    raw_path = tmpdir / "raw_input.audio"
+    raw_path.write_bytes(raw_bytes)
+    try:
+        pcm_raw = decode_to_pcm16_48k(raw_path)
+    except Exception as e:
+        return False, {}, f"ffmpeg decode failed: {e}"
+
+    n_raw = len(pcm_raw) // 2
+    if n_raw < 4800:
+        return False, {}, "audio too short"
+    sr = 48000
+    raw_samples = struct.unpack(f"<{n_raw}h", pcm_raw[: n_raw * 2])
+
+    start_i, end_i = find_active_window(raw_samples, sr=sr, max_sec=5.5)
+    active_len = end_i - start_i
+    if active_len < int(0.35 * sr):
+        return False, {}, f"audio too short or silent ({active_len / sr:.2f}s)"
+
+    seg = list(raw_samples[start_i:end_i])
+    # 1. Remove DC offset.
+    dc = sum(seg) / len(seg)
+    floats = [(s - dc) / 32768.0 for s in seg]
+
+    # 2. Gated active-frame loudness normalization to -14 LUFS (~ -14 dBFS active RMS).
+    frame_sz = sr // 10  # 100 ms blocks
+    block_powers = []
+    for i in range(0, len(floats), frame_sz):
+        blk = floats[i : i + frame_sz]
+        if len(blk) >= frame_sz // 2:
+            p = sum(x * x for x in blk) / len(blk)
+            if p > 1e-6:
+                block_powers.append(p)
+    if not block_powers:
+        return False, {}, "no active audio blocks"
+    mean_p = sum(block_powers) / len(block_powers)
+    # Relative gate (-10 dB below ungated mean, similar to BS.1770).
+    gated = [p for p in block_powers if p >= mean_p * 0.1]
+    active_rms = math.sqrt(sum(gated) / len(gated)) if gated else math.sqrt(mean_p)
+    if active_rms < 1e-4:
+        return False, {}, "active RMS silent"
+
+    target_rms = 10.0 ** (-14.0 / 20.0)  # -14 dBFS
+    ceiling = 10.0 ** (-2.0 / 20.0)      # -2 dBFS (~0.7943 -> ~26027 counts)
+    gain = min(target_rms / active_rms, 12.0)  # cap noise boost at +21.6 dB
+
+    # Apply gain + soft-knee peak limiting at -2 dBFS ceiling.
+    knee = ceiling * 0.88
+    scaled = []
+    for x in floats:
+        y = x * gain
+        ay = abs(y)
+        if ay > knee:
+            # Smooth tanh compression into [knee, ceiling].
+            excess = (ay - knee) / (ceiling - knee)
+            ay = knee + (ceiling - knee) * math.tanh(excess)
+            y = math.copysign(min(ay, ceiling), y)
+        scaled.append(y)
+
+    # 3. Pad trailing silence if percussive sound < 1.5 s; clamp to <= 5.9 s.
+    min_len = int(1.5 * sr)
+    max_len = int(5.9 * sr)
+    if len(scaled) < min_len:
+        scaled.extend([0.0] * (min_len - len(scaled)))
+    elif len(scaled) > max_len:
+        scaled = scaled[:max_len]
+
+    # 4. Apply 12 ms fade-in + 25 ms fade-out (with 3 ms zero guard fallback if Opus codec ringing >= 300).
+    for attempt in range(2):
+        lead_zeros = 0 if attempt == 0 else int(0.003 * sr)
+        fade_in_n = int((0.012 if attempt == 0 else 0.020) * sr)
+        fade_out_n = int(0.025 * sr)
+
+        buf = ([0.0] * lead_zeros) + list(scaled)
+        if len(buf) > int(6.0 * sr):
+            buf = buf[: int(6.0 * sr)]
+
+        # Raised half-sine / squared-sine fade-in keeps the first 2 ms ultra-gentle (<300 counts).
+        for i in range(min(fade_in_n, len(buf) - lead_zeros)):
+            t = i / max(fade_in_n, 1)
+            env = math.sin(0.5 * math.pi * t) ** 2
+            buf[lead_zeros + i] *= env
+        for i in range(min(fade_out_n, len(buf))):
+            t = i / max(fade_out_n, 1)
+            env = math.sin(0.5 * math.pi * t) ** 2
+            buf[len(buf) - 1 - i] *= env
+
+        pcm_out = [max(-32767, min(32767, int(round(v * 32767.0)))) for v in buf]
+        master_wav = tmpdir / f"master_{attempt}.wav"
+        write_pcm16_wav(master_wav, pcm_out, sr=sr)
+
+        outputs: list[tuple[str, Path]] = []
+        if audio_format in ("opus", "both"):
+            ogg_path = out_base.with_suffix(".ogg")
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(master_wav),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "48000",
+                    "-c:a",
+                    "libopus",
+                    "-b:a",
+                    "64k",
+                    "-vbr",
+                    "on",
+                    "-application",
+                    "audio",
+                    str(ogg_path),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            outputs.append(("opus", ogg_path))
+
+        if audio_format in ("wav", "both"):
+            wav_path = out_base.with_suffix(".wav")
+            shutil.copyfile(master_wav, wav_path)
+            outputs.append(("wav", wav_path))
+
+        # Verify ACTUAL encoded output file(s) via PCM decode.
+        primary_fmt, primary_path = outputs[0]
+        decoded_pcm = decode_to_pcm16_48k(primary_path)
+        stats = analyze_pcm16(decoded_pcm, sr=sr)
+
+        if stats["duration_ms"] < 1400 or stats["duration_ms"] > 6150:
+            return False, {}, f"duration out of range ({stats['duration_ms']} ms)"
+        if stats["peak"] < 1800 or stats["rms_dbfs"] < -42.0:
+            return False, {}, f"output too quiet (peak={stats['peak']}, rms={stats['rms_dbfs']:.1f} dBFS)"
+        if stats["first_2ms_peak"] < 300:
+            if len(outputs) > 1:
+                sec_stats = analyze_pcm16(decode_to_pcm16_48k(outputs[1][1]), sr=sr)
+                if sec_stats["first_2ms_peak"] >= 300:
+                    continue
+            stats["primary_format"] = primary_fmt
+            stats["primary_path"] = primary_path
+            stats["all_paths"] = [p for _, p in outputs]
+            return True, stats, "ok"
+
+    return False, {}, "click QA failed: first 2ms peak >= 300"
+
+
+# ---------------------------------------------------------------------------
+# Pack builder (per canonical entity)
+# ---------------------------------------------------------------------------
+
+
+def toml_escape(s: str) -> str:
+    return (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .strip()
+    )
+
+
+def toml_str_list(items: list[str]) -> str:
+    return "[" + ", ".join(f'"{toml_escape(x)}"' for x in items) + "]"
+
+
+def build_single_pack(
+    pack: dict[str, Any],
+    out_root: Path,
+    cache_dir: Path,
+    target_photos: int,
+    target_takes: int,
+    min_photos: int,
+    min_takes: int,
+    audio_format: str,
+    photo_w: int,
+    photo_h: int,
+    thumb_w: int,
+    thumb_h: int,
+    force: bool = False,
+) -> dict[str, Any]:
+    cid = pack["canonical_id"]
+    pack_dir = out_root / cid
+    manifest_path = pack_dir / "pack.toml"
+
+    if manifest_path.is_file() and not force:
+        try:
+            existing = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            if (
+                existing.get("schema_version") == 2
+                and len(existing.get("photos", [])) >= min_photos
+                and len(existing.get("takes", [])) >= min_takes
+            ):
+                return {
+                    "canonical_id": cid,
+                    "status": "cached",
+                    "photos": len(existing["photos"]),
+                    "takes": len(existing["takes"]),
+                    "max_first_2ms": max(t.get("first_2ms_peak_counts", 0) for t in existing["takes"]),
+                }
+        except Exception:
+            pass
+
+    stage_dir = out_root / f".stage-{cid}-{os.getpid()}-{threading.get_ident()}"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    (stage_dir / "photos").mkdir(parents=True, exist_ok=True)
+    (stage_dir / "takes").mkdir(parents=True, exist_ok=True)
+
+    # 1. Gather photo candidates according to preferred source order (respecting source priority!).
+    sources = list(pack.get("preferred_photo_sources") or ["wikimedia", "openverse"])
+    photo_candidates: list[MediaCandidate] = []
+    for src_idx, src in enumerate(sources):
+        src_bonus = (len(sources) - src_idx) * 1.2
+        batch: list[MediaCandidate] = []
+        if src == "inat":
+            batch = fetch_inat_photo_candidates(pack, cache_dir)
+        elif src == "wikimedia":
+            batch = fetch_wikimedia_photo_candidates(pack, cache_dir)
+        elif src == "openverse":
+            batch = fetch_openverse_photo_candidates(pack, cache_dir)
+        for c in batch:
+            c.score += src_bonus
+        photo_candidates.extend(batch)
+    photo_candidates.sort(key=lambda c: c.score, reverse=True)
+
+    accepted_photos: list[dict[str, Any]] = []
+    accepted_dhashes: list[int] = []
+    seen_photo_urls: set[str] = set()
+
+    for cand in photo_candidates:
+        if len(accepted_photos) >= target_photos:
+            break
+        if cand.url in seen_photo_urls:
+            continue
+        seen_photo_urls.add(cand.url)
+        try:
+            raw = http_get_bytes(cand.url, cache_dir=cache_dir, timeout=20, max_bytes=18 * 1024 * 1024)
+            with Image.open(io.BytesIO(raw)) as im:
+                im = ImageOps.exif_transpose(im)
+                ok, _reason = inspect_real_photo_quality(im, cid)
+                if not ok:
+                    continue
+                cropped = smart_crop_16_10(im, photo_w, photo_h)
+                dh = compute_dhash(cropped)
+                if any(hamming_distance(dh, prev) <= 10 for prev in accepted_dhashes):
+                    continue
+                idx = len(accepted_photos) + 1
+                rel_path = f"photos/photo_{idx}.webp"
+                dest = stage_dir / rel_path
+                cropped.save(dest, format="WEBP", quality=78, method=5)
+                file_bytes = dest.read_bytes()
+                if idx == 1:
+                    thumb = cropped.resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
+                    thumb.save(stage_dir / "thumb.webp", format="WEBP", quality=76, method=5)
+                accepted_dhashes.append(dh)
+                accepted_photos.append(
+                    {
+                        "file": rel_path,
+                        "width": photo_w,
+                        "height": photo_h,
+                        "bytes": len(file_bytes),
+                        "sha256": hashlib.sha256(file_bytes).hexdigest(),
+                        "dhash": f"{dh:016x}",
+                        "source": cand.source,
+                        "source_url": cand.source_page,
+                        "author": cand.author,
+                        "license": cand.license,
+                        "title": cand.title,
+                    }
+                )
+        except Exception:
+            continue
+
+    # 2. Gather audio candidates across Freesound (if key set), Openverse, Wikimedia Commons.
+    audio_candidates: list[MediaCandidate] = []
+    audio_candidates.extend(fetch_freesound_audio_candidates(pack, cache_dir))
+    audio_candidates.extend(fetch_openverse_audio_candidates(pack, cache_dir))
+    audio_candidates.extend(fetch_wikimedia_audio_candidates(pack, cache_dir))
+    audio_candidates.sort(key=lambda c: c.score, reverse=True)
+
+    accepted_takes: list[dict[str, Any]] = []
+    accepted_envs: list[list[float]] = []
+    seen_audio_urls: set[str] = set()
+
+    with tempfile.TemporaryDirectory(prefix=f"quack-audio-{cid}-") as td:
+        tmp_path = Path(td)
+        for cand in audio_candidates:
+            if len(accepted_takes) >= target_takes:
+                break
+            if cand.url in seen_audio_urls:
+                continue
+            seen_audio_urls.add(cand.url)
+            try:
+                raw = http_get_bytes(cand.url, cache_dir=cache_dir, timeout=25, max_bytes=20 * 1024 * 1024)
+                idx = len(accepted_takes) + 1
+                out_base = stage_dir / "takes" / f"take_{idx}"
+                ok, stats, _reason = master_audio_take(raw, out_base, audio_format, tmp_path)
+                if not ok:
+                    for ext in (".ogg", ".wav"):
+                        p = out_base.with_suffix(ext)
+                        if p.exists():
+                            p.unlink()
+                    continue
+                env = stats.get("envelope", [])
+                # Deduplicate nearly identical takes via L1 envelope distance.
+                if env and any(
+                    sum(abs(a - b) for a, b in zip(env, prev)) / len(env) < 0.04
+                    for prev in accepted_envs
+                ):
+                    for p in stats.get("all_paths", []):
+                        if p.exists():
+                            p.unlink()
+                    continue
+                primary_path: Path = stats["primary_path"]
+                file_bytes = primary_path.read_bytes()
+                accepted_envs.append(env)
+                accepted_takes.append(
+                    {
+                        "id": f"{cid}-take-{idx}",
+                        "file": f"takes/{primary_path.name}",
+                        "format": stats["primary_format"],
+                        "sample_rate": 48000,
+                        "channels": 1,
+                        "duration_ms": stats["duration_ms"],
+                        "first_2ms_peak_counts": stats["first_2ms_peak"],
+                        "peak_counts": stats["peak"],
+                        "rms_dbfs": round(stats["rms_dbfs"], 2),
+                        "bytes": len(file_bytes),
+                        "sha256": hashlib.sha256(file_bytes).hexdigest(),
+                        "source": cand.source,
+                        "source_url": cand.source_page,
+                        "author": cand.author,
+                        "license": cand.license,
+                        "title": cand.title,
+                    }
+                )
+            except Exception:
+                continue
+
+    if len(accepted_photos) < min_photos or len(accepted_takes) < min_takes:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        return {
+            "canonical_id": cid,
+            "status": "incomplete",
+            "photos": len(accepted_photos),
+            "takes": len(accepted_takes),
+            "max_first_2ms": max((t["first_2ms_peak_counts"] for t in accepted_takes), default=-1),
+        }
+
+    # 3. Write Sound Pack v2 `pack.toml`.
+    thumb_bytes = (stage_dir / "thumb.webp").read_bytes()
+    lines = [
+        "schema_version = 2",
+        f'canonical_id = "{toml_escape(cid)}"',
+        f'category = "{toml_escape(pack.get("category", "general"))}"',
+        f'pinned = {"true" if pack.get("starter") else "false"}',
+        'thumb = "thumb.webp"',
+        f'thumb_sha256 = "{hashlib.sha256(thumb_bytes).hexdigest()}"',
+        "",
+        "[titles]",
+        f'en = "{toml_escape(pack["titles"]["en"])}"',
+        f'he = "{toml_escape(pack["titles"]["he"])}"',
+        f'ru = "{toml_escape(pack["titles"]["ru"])}"',
+        "",
+        "[aliases]",
+        f'en = {toml_str_list(pack["aliases"]["en"])}',
+        f'he = {toml_str_list(pack["aliases"]["he"])}',
+        f'ru = {toml_str_list(pack["aliases"]["ru"])}',
+        "",
+    ]
+    for ph in accepted_photos:
+        lines.extend(
+            [
+                "[[photos]]",
+                f'file = "{ph["file"]}"',
+                f'width = {ph["width"]}',
+                f'height = {ph["height"]}',
+                f'bytes = {ph["bytes"]}',
+                f'sha256 = "{ph["sha256"]}"',
+                f'dhash = "{ph["dhash"]}"',
+                f'source = "{toml_escape(ph["source"])}"',
+                f'source_url = "{toml_escape(ph["source_url"])}"',
+                f'author = "{toml_escape(ph["author"])}"',
+                f'license = "{toml_escape(ph["license"])}"',
+                "",
+            ]
+        )
+    for tk in accepted_takes:
+        lines.extend(
+            [
+                "[[takes]]",
+                f'id = "{toml_escape(tk["id"])}"',
+                f'file = "{tk["file"]}"',
+                f'format = "{tk["format"]}"',
+                f'sample_rate = {tk["sample_rate"]}',
+                f'channels = {tk["channels"]}',
+                f'duration_ms = {tk["duration_ms"]}',
+                f'first_2ms_peak_counts = {tk["first_2ms_peak_counts"]}',
+                f'peak_counts = {tk["peak_counts"]}',
+                f'rms_dbfs = {tk["rms_dbfs"]}',
+                f'bytes = {tk["bytes"]}',
+                f'sha256 = "{tk["sha256"]}"',
+                f'source = "{toml_escape(tk["source"])}"',
+                f'source_url = "{toml_escape(tk["source_url"])}"',
+                f'author = "{toml_escape(tk["author"])}"',
+                f'license = "{toml_escape(tk["license"])}"',
+                "",
+            ]
+        )
+    (stage_dir / "pack.toml").write_text("\n".join(lines), encoding="utf-8")
+
+    # 4. Write `ATTRIBUTION.md`.
+    attr_lines = [
+        f"# Attribution — {pack['titles']['en']} (`{cid}`)",
+        "",
+        "All media in this Sound Pack v2 is sourced under permissive open licenses.",
+        "",
+        "## Photographs",
+        "",
+    ]
+    for ph in accepted_photos:
+        attr_lines.append(
+            f"- `{ph['file']}` — **{ph['author']}** ({ph['license']}, via {ph['source']}): {ph['source_url']}"
+        )
+    attr_lines.extend(["", "## Audio Takes", ""])
+    for tk in accepted_takes:
+        attr_lines.append(
+            f"- `{tk['file']}` — **{tk['author']}** ({tk['license']}, via {tk['source']}): {tk['source_url']}"
+        )
+    attr_lines.append("")
+    (stage_dir / "ATTRIBUTION.md").write_text("\n".join(attr_lines), encoding="utf-8")
+
+    # Atomic swap into final pack directory.
+    if pack_dir.exists():
+        shutil.rmtree(pack_dir)
+    stage_dir.replace(pack_dir)
+
+    return {
+        "canonical_id": cid,
+        "status": "built",
+        "photos": len(accepted_photos),
+        "takes": len(accepted_takes),
+        "max_first_2ms": max(t["first_2ms_peak_counts"] for t in accepted_takes),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Contact sheet & QA report
+# ---------------------------------------------------------------------------
+
+
+def generate_contact_sheet(out_root: Path, sheet_path: Path) -> int:
+    pack_dirs = sorted(
+        p for p in out_root.iterdir() if p.is_dir() and not p.name.startswith(".") and (p / "pack.toml").is_file()
+    )
+    if not pack_dirs:
+        return 0
+
+    cell_w, cell_h = 240, 150
+    label_h = 30
+    pad = 8
+    cols = 3  # show up to 3 photos per pack on one row, 2 packs per wide row -> 6 cells wide!
+    packs_per_row = 2
+    row_w = packs_per_row * (cols * (cell_w + pad) + pad * 2)
+    num_rows = math.ceil(len(pack_dirs) / packs_per_row)
+    row_h = cell_h + label_h + pad * 2
+    sheet_w = row_w + pad
+    sheet_h = num_rows * row_h + 44
+
+    canvas = Image.new("RGB", (sheet_w, sheet_h), (12, 14, 20))
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default()
+    draw.text(
+        (16, 14),
+        f"Project Quack — Sound Pack v2 Visual QA Contact Sheet ({len(pack_dirs)} packs, 1280x800 WebP smart-crop)",
+        fill=(238, 210, 128),
+        font=font,
+    )
+
+    for idx, pdir in enumerate(pack_dirs):
+        meta = tomllib.loads((pdir / "pack.toml").read_text(encoding="utf-8"))
+        cid = meta["canonical_id"]
+        photos = meta.get("photos", [])
+        takes = meta.get("takes", [])
+        max_2ms = max((t.get("first_2ms_peak_counts", 0) for t in takes), default=0)
+
+        r = idx // packs_per_row
+        c = idx % packs_per_row
+        bx = pad + c * (cols * (cell_w + pad) + pad * 2)
+        by = 44 + r * row_h
+
+        # Subtle group panel.
+        panel_w = cols * (cell_w + pad) + pad
+        draw.rectangle([bx, by, bx + panel_w, by + row_h - pad], fill=(20, 24, 34), outline=(45, 52, 68))
+        badge_color = (120, 230, 150) if (len(photos) >= 2 and len(takes) >= 2 and max_2ms < 300) else (245, 120, 110)
+        draw.text(
+            (bx + 8, by + 7),
+            f"{cid} ({meta['titles']['en']})  |  {len(photos)} photos  |  {len(takes)} takes  |  2ms<={max_2ms}",
+            fill=badge_color,
+            font=font,
+        )
+
+        for pi in range(cols):
+            px = bx + pad + pi * (cell_w + pad)
+            py = by + label_h
+            if pi < len(photos):
+                img_path = pdir / photos[pi]["file"]
+                try:
+                    with Image.open(img_path) as im:
+                        thumb = im.convert("RGB").resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+                        canvas.paste(thumb, (px, py))
+                except Exception:
+                    draw.rectangle([px, py, px + cell_w, py + cell_h], fill=(90, 20, 20))
+            else:
+                draw.rectangle([px, py, px + cell_w, py + cell_h], fill=(16, 18, 26), outline=(36, 40, 52))
+                draw.text((px + 70, py + 68), "(no photo 3)", fill=(90, 96, 110), font=font)
+
+    canvas.save(sheet_path, format="PNG", optimize=True)
+    return len(pack_dirs)
+
+
+def run_qa_audit(out_root: Path) -> dict[str, Any]:
+    pack_dirs = sorted(
+        p for p in out_root.iterdir() if p.is_dir() and not p.name.startswith(".") and (p / "pack.toml").is_file()
+    )
+    total_bytes = 0
+    total_photos = 0
+    total_takes = 0
+    worst_first_2ms = 0
+    failures: list[str] = []
+
+    for pdir in pack_dirs:
+        meta = tomllib.loads((pdir / "pack.toml").read_text(encoding="utf-8"))
+        cid = meta["canonical_id"]
+        for f in pdir.rglob("*"):
+            if f.is_file():
+                total_bytes += f.stat().st_size
+
+        photos = meta.get("photos", [])
+        takes = meta.get("takes", [])
+        total_photos += len(photos)
+        total_takes += len(takes)
+
+        if len(photos) < 2:
+            failures.append(f"{cid}: only {len(photos)} photos (<2)")
+        if len(takes) < 2:
+            failures.append(f"{cid}: only {len(takes)} takes (<2)")
+
+        dhashes = []
+        for ph in photos:
+            pp = pdir / ph["file"]
+            if not pp.is_file():
+                failures.append(f"{cid}: missing {ph['file']}")
+                continue
+            with Image.open(pp) as im:
+                if im.size != (1280, 800):
+                    failures.append(f"{cid}: {ph['file']} wrong size {im.size}")
+                dh = compute_dhash(im)
+                if any(hamming_distance(dh, prev) <= 10 for prev in dhashes):
+                    failures.append(f"{cid}: duplicate photo dHash on {ph['file']}")
+                dhashes.append(dh)
+
+        thumb_p = pdir / meta.get("thumb", "thumb.webp")
+        if not thumb_p.is_file():
+            failures.append(f"{cid}: missing thumb.webp")
+        else:
+            with Image.open(thumb_p) as tim:
+                if tim.size != (360, 225):
+                    failures.append(f"{cid}: thumb wrong size {tim.size}")
+
+        for tk in takes:
+            tp = pdir / tk["file"]
+            if not tp.is_file():
+                failures.append(f"{cid}: missing {tk['file']}")
+                continue
+            pcm = decode_to_pcm16_48k(tp)
+            st = analyze_pcm16(pcm, sr=48000)
+            worst_first_2ms = max(worst_first_2ms, st["first_2ms_peak"])
+            if st["first_2ms_peak"] >= 300:
+                failures.append(f"{cid}: {tk['file']} first 2ms peak {st['first_2ms_peak']} >= 300")
+            if st["peak"] < 1800:
+                failures.append(f"{cid}: {tk['file']} silent/quiet peak {st['peak']}")
+            if not (1400 <= st["duration_ms"] <= 6200):
+                failures.append(f"{cid}: {tk['file']} duration {st['duration_ms']}ms out of bounds")
+
+    return {
+        "packs": len(pack_dirs),
+        "photos": total_photos,
+        "takes": total_takes,
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+        "worst_first_2ms_peak": worst_first_2ms,
+        "failures": failures,
+    }
+
+
+def main() -> int:
+    repo_root = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(description="Build & QA Project Quack Sound Pack v2 assets.")
+    parser.add_argument(
+        "--catalog",
+        type=Path,
+        default=repo_root / "packs" / "packs-catalog.toml",
+        help="Path to declarative packs-catalog.toml",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("/tmp/quack-sound-packs-v2"),
+        help="Output directory OUTSIDE git for built Sound Pack v2 folders",
+    )
+    parser.add_argument("--validate-catalog", action="store_true", help="Validate catalog TOML and exit")
+    parser.add_argument("--starter", action="store_true", help="Build starter=true packs (top 40)")
+    parser.add_argument("--all", action="store_true", help="Build every pack in the catalog")
+    parser.add_argument("--ids", type=str, default="", help="Comma-separated canonical_ids to build")
+    parser.add_argument("--format", choices=("opus", "wav", "both"), default="opus", help="Audio take format")
+    parser.add_argument("--photos", type=int, default=3, help="Target photos per pack (default 3)")
+    parser.add_argument("--takes", type=int, default=3, help="Target audio takes per pack (default 3)")
+    parser.add_argument("--min-photos", type=int, default=2, help="Minimum required photos per pack")
+    parser.add_argument("--min-takes", type=int, default=2, help="Minimum required takes per pack")
+    parser.add_argument("--workers", type=int, default=4, help="Parallel worker threads")
+    parser.add_argument("--force", action="store_true", help="Rebuild packs even if already built")
+    parser.add_argument("--contact-sheet", action="store_true", help="Generate packs-contact-sheet.png")
+    parser.add_argument("--qa-report", action="store_true", help="Run full decoded PCM & WebP QA audit")
+    args = parser.parse_args()
+
+    catalog, errors = validate_catalog(args.catalog)
+    if errors:
+        print("Catalog validation FAILED:", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+
+    packs_all = catalog["packs"]
+    print(f"Catalog OK: {len(packs_all)} canonical entities, zero alias collisions.")
+    if args.validate_catalog:
+        return 0
+
+    selected = []
+    if args.ids:
+        want = [x.strip() for x in args.ids.split(",") if x.strip()]
+        by_id = {p["canonical_id"]: p for p in packs_all}
+        for cid in want:
+            if cid not in by_id:
+                print(f"Unknown canonical_id: {cid}", file=sys.stderr)
+                return 1
+            selected.append(by_id[cid])
+    elif args.all:
+        selected = list(packs_all)
+    elif args.starter:
+        selected = [p for p in packs_all if p.get("starter")]
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    cache_dir = args.out / ".cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    photo_w = int(catalog.get("photo_width", 1280))
+    photo_h = int(catalog.get("photo_height", 800))
+    thumb_w = int(catalog.get("thumb_width", 360))
+    thumb_h = int(catalog.get("thumb_height", 225))
+
+    if selected:
+        print(
+            f"Building {len(selected)} pack(s) -> {args.out} "
+            f"(format={args.format}, photos={args.photos}, takes={args.takes}, workers={args.workers})..."
+        )
+        incomplete = []
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            futs = {
+                pool.submit(
+                    build_single_pack,
+                    p,
+                    args.out,
+                    cache_dir,
+                    args.photos,
+                    args.takes,
+                    args.min_photos,
+                    args.min_takes,
+                    args.format,
+                    photo_w,
+                    photo_h,
+                    thumb_w,
+                    thumb_h,
+                    args.force,
+                ): p["canonical_id"]
+                for p in selected
+            }
+            for fut in as_completed(futs):
+                cid = futs[fut]
+                try:
+                    res = fut.result()
+                    print(
+                        f"  [{res['status']:10s}] {cid:16s} "
+                        f"photos={res['photos']} takes={res['takes']} max_2ms={res['max_first_2ms']}",
+                        flush=True,
+                    )
+                    if res["status"] == "incomplete":
+                        incomplete.append(res)
+                except Exception as exc:
+                    print(f"  [error     ] {cid:16s} {exc}", file=sys.stderr)
+                    incomplete.append({"canonical_id": cid, "error": str(exc)})
+        if incomplete:
+            print(f"WARNING: {len(incomplete)} pack(s) incomplete: {[x['canonical_id'] for x in incomplete]}", file=sys.stderr)
+
+    if args.contact_sheet:
+        sheet = args.out / "packs-contact-sheet.png"
+        count = generate_contact_sheet(args.out, sheet)
+        print(f"Contact sheet written: {sheet} ({count} packs)")
+
+    if args.qa_report:
+        report = run_qa_audit(args.out)
+        print(
+            f"QA Audit: packs={report['packs']} photos={report['photos']} takes={report['takes']} "
+            f"size={report['total_mb']} MB worst_first_2ms={report['worst_first_2ms_peak']} counts "
+            f"failures={len(report['failures'])}"
+        )
+        for f in report["failures"]:
+            print(f"  FAIL: {f}", file=sys.stderr)
+        if report["failures"]:
+            return 2
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -49,6 +49,40 @@ pub struct Config {
     pub quack: QuackCfg,
 }
 
+/// Runtime language and locale settings (`[quack.locale]`).
+///
+/// OSS default is English-only; households configure additional spoken languages
+/// (e.g. `spoken_languages = ["en", "he", "ru"]`) in `home-companion.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LocaleConfig {
+    pub ui_language: String,
+    pub spoken_languages: Vec<String>,
+    pub follow_spoken_language: bool,
+}
+
+impl Default for LocaleConfig {
+    fn default() -> Self {
+        Self {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into()],
+            follow_spoken_language: true,
+        }
+    }
+}
+
+impl LocaleConfig {
+    /// Convert into `quack_agent::state::LocaleConfig` for runtime prompt and tool localization.
+    pub fn to_agent_locale(&self) -> quack_agent::state::LocaleConfig {
+        quack_agent::state::LocaleConfig {
+            ui_language: self.ui_language.clone(),
+            spoken_languages: self.spoken_languages.clone(),
+            follow_spoken_language: self.follow_spoken_language,
+        }
+        .normalized()
+    }
+}
+
 /// Project Quack direct-voice agent, Tool Registry, Pack storage, and inbound MCP configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -71,8 +105,16 @@ pub struct QuackCfg {
     pub calendar_ics_url: String,
     /// Allowlisted Home Assistant entity IDs exposed via optional `home.*` tools.
     pub ha_allowed_entities: Vec<String>,
+    /// Optional household presence aliases, roles and Home Assistant helpers.
+    pub presence: crate::presence::PresenceConfig,
+    /// Runtime UI and spoken language configuration (`[quack.locale]`).
+    pub locale: LocaleConfig,
     /// YouTube TV viewer backend: `wpe_tv` | `cattube` | `mpv_ytdlp`.
     pub youtube_viewer: String,
+    /// DIAL HTTP port. Zero disables LAN discovery.
+    pub dial_port: u16,
+    pub cameras: Vec<quack_agent::cameras::CameraDescriptor>,
+    pub go2rtc: Option<quack_agent::cameras::Go2RtcConfig>,
 }
 
 impl Default for QuackCfg {
@@ -87,7 +129,12 @@ impl Default for QuackCfg {
             archive_dir: String::new(),
             calendar_ics_url: String::new(),
             ha_allowed_entities: Vec::new(),
+            presence: crate::presence::PresenceConfig::default(),
+            locale: LocaleConfig::default(),
             youtube_viewer: "wpe_tv".into(),
+            dial_port: crate::dial::DEFAULT_DIAL_PORT,
+            cameras: Vec::new(),
+            go2rtc: None,
         }
     }
 }
@@ -853,6 +900,22 @@ impl Config {
                 self.quack.calendar_ics_url
             ));
         }
+        if self.quack.locale.ui_language.trim().is_empty() {
+            return Err("quack.locale.ui_language must not be empty".into());
+        }
+        if self.quack.locale.spoken_languages.is_empty()
+            || self
+                .quack
+                .locale
+                .spoken_languages
+                .iter()
+                .any(|lang| lang.trim().is_empty())
+        {
+            return Err(
+                "quack.locale.spoken_languages must contain at least one non-empty language tag"
+                    .into(),
+            );
+        }
         Ok(())
     }
 
@@ -1209,8 +1272,26 @@ mod tests {
         assert!(c.quack.archive_dir.is_empty());
         assert!(c.quack.calendar_ics_url.is_empty());
 
-        // Default config keeps quack.enabled = false for full Alfred backward compatibility.
+        // Default config keeps quack.enabled = false for full Alfred backward compatibility
+        // and uses the OSS English-only locale default.
         let def = Config::default();
         assert!(!def.quack.enabled);
+        assert_eq!(def.quack.locale.ui_language, "en");
+        assert_eq!(def.quack.locale.spoken_languages, vec!["en".to_string()]);
+        assert!(def.quack.locale.follow_spoken_language);
+
+        let p_loc = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\n[quack.locale]\nui_language = \"he\"\nspoken_languages = [\"en\", \"he\", \"ru\"]\nfollow_spoken_language = true\n",
+        );
+        let (c_loc, _) = load(Some(&p_loc), false).unwrap();
+        assert_eq!(c_loc.quack.locale.ui_language, "he");
+        assert_eq!(
+            c_loc.quack.locale.spoken_languages,
+            vec!["en".to_string(), "he".to_string(), "ru".to_string()]
+        );
+        let agent_loc = c_loc.quack.locale.to_agent_locale();
+        assert_eq!(agent_loc.ui_language, "he");
+        assert_eq!(agent_loc.spoken_languages, vec!["en", "he", "ru"]);
     }
 }

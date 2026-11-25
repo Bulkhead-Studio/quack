@@ -19,6 +19,7 @@ name = "home-companion"
 path = "src/main.rs"
 
 [features]
+qa = ["audio/qa"]
 default = ["simulator"]
 # Desktop window (winit, software renderer) and the laptop's microphone and speaker (cpal).
 simulator = ["slint/backend-winit", "slint/backend-winit-x11", "audio/cpal"]
@@ -40,7 +41,7 @@ wyoming = { path = "../wyoming" }
 webview-proto = { path = "../webview-proto" }
 reflex = { path = "../reflex" }
 quack-agent = { path = "../quack-agent" }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 async-trait = "0.1"
 slint = { version = "1.18.1", default-features = false, features = ["compat-1-18", "std", "renderer-software"] }
 # The icons are SVG files drawn at run time (resvg): the GPU and window backends turn this on

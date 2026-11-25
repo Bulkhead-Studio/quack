@@ -101,6 +101,23 @@ struct State {
     tmp: Vec<f32>,
 }
 
+impl State {
+    fn add(&mut self, id: SourceId, kind: Kind, at: Option<u64>) {
+        self.voices.push(Voice {
+            id,
+            kind,
+            start_at: at.unwrap_or(self.pos),
+            fade: None,
+            first: None,
+            done: None,
+        });
+    }
+
+    fn busy(&self) -> bool {
+        !self.voices.is_empty() || !self.pending.is_empty()
+    }
+}
+
 /// A source whose last sample was mixed in this period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Ended {
@@ -148,9 +165,9 @@ impl MixBus {
         self.rate
     }
 
-    /// Frames a stream must have buffered before it starts (100 ms), unless finished.
+    /// Frames a stream must have buffered before it starts, unless finished.
     fn stream_min_start(&self) -> usize {
-        self.rate as usize / 10
+        crate::player::stream_prebuffer_frames(self.rate)
     }
 
     fn fade_frames(&self) -> usize {
@@ -182,7 +199,7 @@ impl MixBus {
     }
 
     /// Output frames mixed so far.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "qa"))]
     pub fn position(&self) -> u64 {
         lock(&self.state).pos
     }
@@ -209,6 +226,28 @@ impl MixBus {
         );
     }
 
+    pub fn add_idle_clip(&self, clip: Arc<Clip>) -> Option<SourceId> {
+        let mut st = lock(&self.state);
+        if st.busy() {
+            return None;
+        }
+        let id = self.next_id();
+        st.add(
+            id,
+            Kind::Clip {
+                clip,
+                pos: 0,
+                repeats_left: 1,
+                gap: 0,
+                gap_left: 0,
+            },
+            None,
+        );
+        drop(st);
+        self.cond.notify_all();
+        Some(id)
+    }
+
     pub fn add_stream(&self, id: SourceId, shared: Arc<StreamShared>) {
         self.add(
             id,
@@ -222,17 +261,7 @@ impl MixBus {
     }
 
     fn add(&self, id: SourceId, kind: Kind, at: Option<u64>) {
-        let mut st = lock(&self.state);
-        let start_at = at.unwrap_or(st.pos);
-        st.voices.push(Voice {
-            id,
-            kind,
-            start_at,
-            fade: None,
-            first: None,
-            done: None,
-        });
-        drop(st);
+        lock(&self.state).add(id, kind, at);
         self.cond.notify_all();
     }
 
@@ -270,8 +299,7 @@ impl MixBus {
 
     /// Something is playing, scheduled, or waiting to leave the pcm.
     pub fn busy(&self) -> bool {
-        let st = lock(&self.state);
-        !st.voices.is_empty() || !st.pending.is_empty()
+        lock(&self.state).busy()
     }
 
     /// Something can be mixed right now (a clip, scheduled or playing, or a stream with data
@@ -311,7 +339,7 @@ impl MixBus {
     /// Waits until something is queued (or `timeout`).
     pub fn wait_for_work(&self, timeout: Duration) {
         let st = lock(&self.state);
-        if st.voices.is_empty() && st.pending.is_empty() {
+        if !st.busy() {
             let _ = self.cond.wait_timeout(st, timeout);
         }
     }
@@ -719,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_waits_for_100_ms_then_finishes_once() {
+    fn stream_waits_for_50_ms_then_finishes_once() {
         let m = MixBus::new(48000, 1.0);
         let id = m.next_id();
         let sh = Arc::new(StreamShared::default());
@@ -729,16 +757,16 @@ mod tests {
         let r = m.render(&mut buf, 1);
         assert!(
             buf.iter().all(|&s| s == 0) && r.ended.is_empty(),
-            "under 100 ms"
+            "under 50 ms"
         );
-        lock(&sh.buf).data.extend(std::iter::repeat_n(100.0, 3000));
+        lock(&sh.buf).data.extend(std::iter::repeat_n(100.0, 400));
         let r = m.render(&mut buf, 1);
         assert!(buf.iter().all(|&s| s == 100) && !r.starved);
         lock(&sh.buf).finished = true;
         let (out, ended, stopped) = run(&m, 48000, 960);
-        assert_eq!(out.iter().filter(|&&s| s == 100).count(), 5000 - 960);
+        assert_eq!(out.iter().filter(|&&s| s == 100).count(), 2400 - 960);
         assert_eq!(ended.len(), 1);
-        assert_eq!(ended[0].end - ended[0].start, 5000);
+        assert_eq!(ended[0].end - ended[0].start, 2400);
         assert!(stopped.is_empty());
     }
 

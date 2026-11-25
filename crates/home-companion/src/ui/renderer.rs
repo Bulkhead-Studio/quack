@@ -335,6 +335,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
             ctx.core.clone(),
         );
         driver.wire_callbacks(&ui.screen);
+        driver.wire_brightness(&ui);
         driver.sync_now(&ui.screen);
         driver
     });

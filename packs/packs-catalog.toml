@@ -1,0 +1,2419 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+# Project Quack — Declarative Open-Source Sound Pack v2 Catalog (EN / HE / RU)
+#
+# Zero binary media lives in git. Use `tools/quack-pack-builder/build_packs.py` to
+# fetch, filter, normalize, click-QA, and package open-licensed (CC0 / PD / CC-BY /
+# CC-BY-SA) photographs and audio recordings from iNaturalist, Wikimedia Commons,
+# and Openverse into compact Sound Pack v2 directories.
+#
+# Anti-collision invariant:
+# - Every alias across `en`, `he`, and `ru` is strictly exact-subject and unique.
+# - No generic cross-species terms (e.g., never `"cat"` on `"lion"`, never bare
+#   `"siren"` on emergency vehicles, never bare `"truck"` on `"dump_truck"`).
+
+schema_version = 2
+default_photos_per_pack = 3
+default_takes_per_pack = 3
+photo_width = 1280
+photo_height = 800
+thumb_width = 360
+thumb_height = 225
+allowed_licenses = [
+  "cc0",
+  "cc0-1.0",
+  "pdm",
+  "pd",
+  "public-domain",
+  "cc-by",
+  "cc-by-2.0",
+  "cc-by-2.5",
+  "cc-by-3.0",
+  "cc-by-4.0",
+  "cc-by-sa",
+  "cc-by-sa-2.0",
+  "cc-by-sa-2.5",
+  "cc-by-sa-3.0",
+  "cc-by-sa-4.0",
+]
+
+# =============================================================================
+# 1. PETS (9)
+# =============================================================================
+
+[[packs]]
+canonical_id = "cat"
+category = "pets"
+starter = true
+scientific_name = "Felis catus"
+wikidata_qid = "Q146"
+titles = { en = "Cat", he = "חתול", ru = "Кот" }
+aliases = { en = ["cat", "kitty", "kitten", "kitty cat", "house cat"], he = ["חתול", "חתולה", "חתלתול", "חתלתולה", "מיצי"], ru = ["кот", "кошка", "котёнок", "котик", "кошечка", "киса", "киска"] }
+photo_queries = ["tabby cat", "orange tabby cat", "domestic cat portrait"]
+audio_queries = ["cat meow", "domestic cat meowing", "kitten meow sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "dog"
+category = "pets"
+starter = true
+scientific_name = "Canis lupus familiaris"
+wikidata_qid = "Q144"
+titles = { en = "Dog", he = "כלב", ru = "Собака" }
+aliases = { en = ["dog", "puppy", "pup", "doggy", "doggie", "pooch", "hound"], he = ["כלב", "כלבה", "כלבלב", "גור כלבים"], ru = ["собака", "пёс", "собачка", "пёсик", "щенок", "щеночек"] }
+photo_queries = ["golden retriever dog", "border collie dog", "labrador retriever dog"]
+audio_queries = ["dog bark", "dog barking sound", "puppy bark"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "rabbit"
+category = "pets"
+starter = false
+scientific_name = "Oryctolagus cuniculus"
+wikidata_qid = "Q9394"
+titles = { en = "Rabbit", he = "ארנב", ru = "Кролик" }
+aliases = { en = ["rabbit", "bunny", "bunny rabbit"], he = ["ארנב", "ארנבון", "ארנבת"], ru = ["кролик", "крольчонок", "крольчиха"] }
+photo_queries = ["european rabbit grass", "domestic rabbit outdoor"]
+audio_queries = ["rabbit sound", "bunny squeak"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "guinea_pig"
+category = "pets"
+starter = false
+scientific_name = "Cavia porcellus"
+wikidata_qid = "Q79803"
+titles = { en = "Guinea Pig", he = "שרקן", ru = "Морская свинка" }
+aliases = { en = ["guinea pig", "cavy"], he = ["שרקן", "קביה", "חזיר ים"], ru = ["морская свинка"] }
+photo_queries = ["guinea pig eating grass", "cavia porcellus pet"]
+audio_queries = ["guinea pig wheek", "guinea pig squeaking"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "hamster"
+category = "pets"
+starter = false
+scientific_name = "Mesocricetus auratus"
+wikidata_qid = "Q6573"
+titles = { en = "Hamster", he = "אוגר", ru = "Хомяк" }
+aliases = { en = ["hamster"], he = ["אוגר", "אוגרת"], ru = ["хомяк", "хомячок"] }
+photo_queries = ["golden hamster close up", "syrian hamster"]
+audio_queries = ["hamster squeak", "hamster sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "ferret"
+category = "pets"
+starter = false
+scientific_name = "Mustela furo"
+wikidata_qid = "Q18339"
+titles = { en = "Ferret", he = "חמוס", ru = "Хорёк" }
+aliases = { en = ["ferret"], he = ["חמוס", "חמוסה"], ru = ["хорёк", "хорь", "фретка"] }
+photo_queries = ["domestic ferret portrait", "ferret outdoor grass"]
+audio_queries = ["ferret dooking", "ferret sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "cockatiel"
+category = "pets"
+starter = false
+scientific_name = "Nymphicus hollandicus"
+wikidata_qid = "Q514802"
+titles = { en = "Cockatiel", he = "קוקטייל", ru = "Корелла" }
+aliases = { en = ["cockatiel"], he = ["קוקטייל", "תוכי קוקטייל"], ru = ["корелла", "попугай корелла"] }
+photo_queries = ["cockatiel bird portrait", "Nymphicus hollandicus"]
+audio_queries = ["cockatiel whistle", "cockatiel chirping"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "budgie"
+category = "pets"
+starter = false
+scientific_name = "Melopsittacus undulatus"
+wikidata_qid = "Q121221"
+titles = { en = "Budgie", he = "תוכון", ru = "Волнистый попугай" }
+aliases = { en = ["budgie", "budgerigar", "parakeet"], he = ["תוכון", "תוכון אוסטרלי"], ru = ["волнистый попугай", "волнистик"] }
+photo_queries = ["budgerigar parrot perch", "Melopsittacus undulatus"]
+audio_queries = ["budgie chirping", "budgerigar warble"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "canary"
+category = "pets"
+starter = false
+scientific_name = "Serinus canaria"
+wikidata_qid = "Q217123"
+titles = { en = "Canary", he = "קנרית", ru = "Канарейка" }
+aliases = { en = ["canary", "canary bird"], he = ["קנרית", "קנרי"], ru = ["канарейка", "кенар"] }
+photo_queries = ["yellow canary bird", "Serinus canaria"]
+audio_queries = ["canary singing", "canary bird song"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+# =============================================================================
+# 2. FARM (19)
+# =============================================================================
+
+[[packs]]
+canonical_id = "cow"
+category = "farm"
+starter = true
+scientific_name = "Bos taurus"
+wikidata_qid = "Q830"
+titles = { en = "Cow", he = "פרה", ru = "Корова" }
+aliases = { en = ["cow", "moo cow", "calf", "dairy cow"], he = ["פרה", "עגל", "עגלה"], ru = ["корова", "коровка", "коровушка", "бурёнка", "телёнок"] }
+photo_queries = ["Holstein Friesian cow", "brown cow alpine meadow", "dairy cow grazing grass"]
+audio_queries = ["cow moo", "cow mooing sound", "cattle moo farm"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bull"
+category = "farm"
+starter = false
+scientific_name = "Bos taurus"
+wikidata_qid = "Q693690"
+titles = { en = "Bull", he = "שור", ru = "Бык" }
+aliases = { en = ["bull", "ox", "steer"], he = ["שור", "פר"], ru = ["бык", "бычок", "вол"] }
+photo_queries = ["bull cattle pasture", "highland bull horns field"]
+audio_queries = ["bull bellow", "bull snort sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "pig"
+category = "farm"
+starter = true
+scientific_name = "Sus scrofa domesticus"
+wikidata_qid = "Q787"
+titles = { en = "Pig", he = "חזיר", ru = "Свинья" }
+aliases = { en = ["pig", "piggy", "piggie", "piglet", "hog", "sow", "swine"], he = ["חזיר", "חזירה", "חזרזיר"], ru = ["свинья", "свинка", "поросёнок", "хрюшка"] }
+photo_queries = ["domestic pig", "piglet", "Sus scrofa domesticus"]
+audio_queries = ["pig oink", "pig grunt sound", "pig squeal farm"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "sheep"
+category = "farm"
+starter = true
+scientific_name = "Ovis aries"
+wikidata_qid = "Q7368"
+titles = { en = "Sheep", he = "כבשה", ru = "Овца" }
+aliases = { en = ["sheep", "lamb", "ewe"], he = ["כבשה", "כבש", "טלה", "כבשים"], ru = ["овца", "овечка", "ягнёнок", "овцы"] }
+photo_queries = ["white sheep pasture", "sheep meadow grazing", "lamb sheep field"]
+audio_queries = ["sheep baa", "sheep bleating", "lamb bleat sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "ram"
+category = "farm"
+starter = false
+scientific_name = "Ovis aries"
+wikidata_qid = "Q2929800"
+titles = { en = "Ram", he = "איל", ru = "Баран" }
+aliases = { en = ["ram"], he = ["איל"], ru = ["баран", "барашек"] }
+photo_queries = ["bighorn ram horns", "horned ram sheep"]
+audio_queries = ["ram bleat", "sheep ram sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "goat"
+category = "farm"
+starter = false
+scientific_name = "Capra hircus"
+wikidata_qid = "Q2934"
+titles = { en = "Goat", he = "עז", ru = "Коза" }
+aliases = { en = ["goat", "billy goat", "nanny goat"], he = ["עז", "תיש", "גדי", "עיזה"], ru = ["коза", "козочка", "козёл", "козлик", "козлёнок"] }
+photo_queries = ["domestic goat pasture", "mountain goat meadow"]
+audio_queries = ["goat bleat", "goat sound"]
+preferred_photo_sources = ["wikimedia", "openverse", "inat"]
+
+[[packs]]
+canonical_id = "horse"
+category = "farm"
+starter = true
+scientific_name = "Equus caballus"
+wikidata_qid = "Q726"
+titles = { en = "Horse", he = "סוס", ru = "Лошадь" }
+aliases = { en = ["horse", "pony", "foal", "mare", "stallion", "horsey"], he = ["סוס", "סוסה", "סייח", "פוני"], ru = ["лошадь", "лошадка", "конь", "коняшка", "жеребёнок", "пони"] }
+photo_queries = ["brown horse running meadow", "horse portrait pasture", "chestnut horse field"]
+audio_queries = ["horse neigh", "horse whinny sound", "horse gallop neigh"]
+preferred_photo_sources = ["wikimedia", "openverse", "inat"]
+
+[[packs]]
+canonical_id = "donkey"
+category = "farm"
+starter = false
+scientific_name = "Equus asinus"
+wikidata_qid = "Q3537778"
+titles = { en = "Donkey", he = "חמור", ru = "Осёл" }
+aliases = { en = ["donkey", "burro", "ass"], he = ["חמור", "אתון", "עיר"], ru = ["осёл", "ослик", "ослица", "ослёнок"] }
+photo_queries = ["donkey standing pasture", "gray donkey farm"]
+audio_queries = ["donkey bray", "donkey hee haw"]
+preferred_photo_sources = ["wikimedia", "openverse", "inat"]
+
+[[packs]]
+canonical_id = "mule"
+category = "farm"
+starter = false
+wikidata_qid = "Q41692"
+titles = { en = "Mule", he = "פרד", ru = "Мул" }
+aliases = { en = ["mule"], he = ["פרד", "פרדה"], ru = ["мул"] }
+photo_queries = ["mule animal pasture", "farm mule portrait"]
+audio_queries = ["mule bray", "donkey mule sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "chicken"
+category = "farm"
+starter = true
+scientific_name = "Gallus gallus domesticus"
+wikidata_qid = "Q780"
+titles = { en = "Chicken", he = "תרנגולת", ru = "Курица" }
+aliases = { en = ["chicken", "hen"], he = ["תרנגולת"], ru = ["курица", "курочка", "наседка"] }
+photo_queries = ["brown hen chicken", "laying hen farm", "white hen grass"]
+audio_queries = ["chicken clucking", "hen cluck sound", "chickens clucking farm"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "rooster"
+category = "farm"
+starter = true
+scientific_name = "Gallus gallus domesticus"
+wikidata_qid = "Q1501417"
+titles = { en = "Rooster", he = "תרנגול", ru = "Петух" }
+aliases = { en = ["rooster", "cockerel"], he = ["תרנגול"], ru = ["петух", "петушок"] }
+photo_queries = ["rooster cockerel", "rooster crowing", "red rooster farm"]
+audio_queries = ["rooster crow", "rooster crowing morning", "cockerel crow sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "chick"
+category = "farm"
+starter = false
+scientific_name = "Gallus gallus domesticus"
+wikidata_qid = "Q780"
+titles = { en = "Chick", he = "אפרוח", ru = "Цыплёнок" }
+aliases = { en = ["chick", "baby chick", "baby chicken"], he = ["אפרוח"], ru = ["цыплёнок", "цыпа", "цыпочка"] }
+photo_queries = ["yellow baby chick grass", "fluffy newborn chick"]
+audio_queries = ["baby chick cheeping", "chick peep sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "duck"
+category = "farm"
+starter = true
+scientific_name = "Anas platyrhynchos"
+inat_taxon_id = 6930
+wikidata_qid = "Q3736439"
+titles = { en = "Duck", he = "ברווז", ru = "Утка" }
+aliases = { en = ["duck", "duckling", "drake", "mallard"], he = ["ברווז", "ברווזה", "ברווזון", "ברוז"], ru = ["утка", "уточка", "утёнок", "селезень"] }
+photo_queries = ["mallard duck swimming pond", "Anas platyrhynchos water", "duck on lake"]
+audio_queries = ["duck quack", "mallard duck quacking", "Anas platyrhynchos"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "goose"
+category = "farm"
+starter = false
+scientific_name = "Anser anser"
+inat_taxon_id = 7020
+wikidata_qid = "Q16529345"
+titles = { en = "Goose", he = "אווז", ru = "Гусь" }
+aliases = { en = ["goose", "geese", "gander", "gosling"], he = ["אווז", "אווזה", "אווזון", "אוז"], ru = ["гусь", "гусыня", "гусёнок", "гуси"] }
+photo_queries = ["greylag goose water", "white domestic goose grass"]
+audio_queries = ["goose honk", "geese honking"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "turkey"
+category = "farm"
+starter = false
+scientific_name = "Meleagris gallopavo"
+inat_taxon_id = 906
+wikidata_qid = "Q848706"
+titles = { en = "Turkey", he = "תרנגול הודו", ru = "Индюк" }
+aliases = { en = ["turkey", "tom turkey"], he = ["תרנגול הודו", "הודו"], ru = ["индюк", "индейка", "индюшка", "индюшонок"] }
+photo_queries = ["wild turkey bird meadow", "Meleagris gallopavo"]
+audio_queries = ["turkey gobble", "wild turkey gobbling"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "llama"
+category = "farm"
+starter = false
+scientific_name = "Lama glama"
+wikidata_qid = "Q41684"
+titles = { en = "Llama", he = "למה", ru = "Лама" }
+aliases = { en = ["llama"], he = ["למה"], ru = ["лама"] }
+photo_queries = ["llama andes mountain", "llama pasture portrait"]
+audio_queries = ["llama hum sound", "llama vocalization"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "alpaca"
+category = "farm"
+starter = false
+scientific_name = "Vicugna pacos"
+wikidata_qid = "Q43133"
+titles = { en = "Alpaca", he = "אלפקה", ru = "Альпака" }
+aliases = { en = ["alpaca"], he = ["אלפקה"], ru = ["альпака"] }
+photo_queries = ["alpaca meadow portrait", "fluffy alpaca farm"]
+audio_queries = ["alpaca hum", "alpaca sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "yak"
+category = "farm"
+starter = false
+scientific_name = "Bos grunniens"
+wikidata_qid = "Q12055141"
+titles = { en = "Yak", he = "יאק", ru = "Як" }
+aliases = { en = ["yak"], he = ["יאק"], ru = ["як"] }
+photo_queries = ["tibetan yak mountain", "domestic yak meadow"]
+audio_queries = ["yak grunt", "yak sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "water_buffalo"
+category = "farm"
+starter = false
+scientific_name = "Bubalus bubalis"
+wikidata_qid = "Q42710"
+titles = { en = "Water Buffalo", he = "תאו", ru = "Водяной буйвол" }
+aliases = { en = ["water buffalo"], he = ["תאו", "תאו מים", "ג'מוס"], ru = ["водяной буйвол", "азиатский буйвол"] }
+photo_queries = ["water buffalo river", "Bubalus bubalis field"]
+audio_queries = ["water buffalo sound", "buffalo grunt"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+# =============================================================================
+# 3. WILD / SAFARI (32)
+# =============================================================================
+
+[[packs]]
+canonical_id = "lion"
+category = "safari"
+starter = true
+scientific_name = "Panthera leo"
+inat_taxon_id = 41964
+wikidata_qid = "Q140"
+titles = { en = "Lion", he = "אריה", ru = "Лев" }
+aliases = { en = ["lion", "lioness", "lion cub"], he = ["אריה", "לביאה", "כפיר"], ru = ["лев", "львица", "львёнок"] }
+photo_queries = ["Panthera leo male mane", "lioness resting savanna", "african lion portrait"]
+audio_queries = ["lion roar", "african lion roaring", "Panthera leo roar"]
+preferred_photo_sources = ["wikimedia", "inat", "openverse"]
+
+[[packs]]
+canonical_id = "tiger"
+category = "safari"
+starter = true
+scientific_name = "Panthera tigris"
+inat_taxon_id = 41967
+wikidata_qid = "Q19939"
+titles = { en = "Tiger", he = "טיגריס", ru = "Тигр" }
+aliases = { en = ["tiger", "tigress", "tiger cub"], he = ["טיגריס", "טיגריסית"], ru = ["тигр", "тигрица", "тигрёнок"] }
+photo_queries = ["bengal tiger forest", "siberian tiger walking", "Panthera tigris portrait"]
+audio_queries = ["tiger roar", "tiger growl sound", "bengal tiger roaring"]
+preferred_photo_sources = ["wikimedia", "openverse", "inat"]
+
+[[packs]]
+canonical_id = "leopard"
+category = "safari"
+starter = false
+scientific_name = "Panthera pardus"
+inat_taxon_id = 41963
+wikidata_qid = "Q34706"
+titles = { en = "Leopard", he = "נמר", ru = "Леопард" }
+aliases = { en = ["leopard"], he = ["נמר", "נמרה"], ru = ["леопард"] }
+photo_queries = ["african leopard tree", "Panthera pardus savanna"]
+audio_queries = ["leopard growl", "leopard roar sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "snow_leopard"
+category = "safari"
+starter = false
+scientific_name = "Panthera uncia"
+wikidata_qid = "Q30197"
+titles = { en = "Snow Leopard", he = "נמר שלג", ru = "Снежный барс" }
+aliases = { en = ["snow leopard"], he = ["נמר שלג", "נמר השלג"], ru = ["снежный барс", "ирбис", "снежный леопард"] }
+photo_queries = ["snow leopard mountain rocks", "Panthera uncia"]
+audio_queries = ["snow leopard call", "snow leopard growl"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "cheetah"
+category = "safari"
+starter = false
+scientific_name = "Acinonyx jubatus"
+inat_taxon_id = 41955
+wikidata_qid = "Q23907"
+titles = { en = "Cheetah", he = "ברדלס", ru = "Гепард" }
+aliases = { en = ["cheetah"], he = ["ברדלס", "צ'יטה", "ציטה"], ru = ["гепард"] }
+photo_queries = ["cheetah savanna africa", "Acinonyx jubatus running"]
+audio_queries = ["cheetah chirp", "cheetah purr sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "jaguar"
+category = "safari"
+starter = false
+scientific_name = "Panthera onca"
+inat_taxon_id = 41970
+wikidata_qid = "Q35694"
+titles = { en = "Jaguar", he = "יגואר", ru = "Ягуар" }
+aliases = { en = ["jaguar"], he = ["יגואר"], ru = ["ягуар"] }
+photo_queries = ["jaguar pantanal wildlife", "Panthera onca jungle"]
+audio_queries = ["jaguar roar", "jaguar growl"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "panther"
+category = "safari"
+starter = false
+wikidata_qid = "Q207963"
+titles = { en = "Panther", he = "פנתר", ru = "Пантера" }
+aliases = { en = ["panther", "black panther"], he = ["פנתר", "פנתר שחור", "פנתרה"], ru = ["пантера", "чёрная пантера"] }
+photo_queries = ["black panther melanistic leopard", "black jaguar wildlife"]
+audio_queries = ["panther growl", "black panther roar"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "puma"
+category = "safari"
+starter = false
+scientific_name = "Puma concolor"
+inat_taxon_id = 42007
+wikidata_qid = "Q35255"
+titles = { en = "Puma", he = "פומה", ru = "Пума" }
+aliases = { en = ["puma", "cougar", "mountain lion"], he = ["פומה", "אריה הרים"], ru = ["пума", "кугуар"] }
+photo_queries = ["cougar mountain lion wildlife", "Puma concolor"]
+audio_queries = ["cougar scream", "puma growl"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "elephant"
+category = "safari"
+starter = true
+scientific_name = "Loxodonta africana"
+inat_taxon_id = 43694
+wikidata_qid = "Q7378"
+titles = { en = "Elephant", he = "פיל", ru = "Слон" }
+aliases = { en = ["elephant", "baby elephant"], he = ["פיל", "פילה", "פילון"], ru = ["слон", "слониха", "слонёнок", "слоник"] }
+photo_queries = ["african elephant savanna", "Loxodonta africana wildlife", "asian elephant walking"]
+audio_queries = ["elephant trumpet", "elephant trumpeting sound", "african elephant call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "giraffe"
+category = "safari"
+starter = false
+scientific_name = "Giraffa camelopardalis"
+inat_taxon_id = 42159
+wikidata_qid = "Q15083"
+titles = { en = "Giraffe", he = "ג'ירפה", ru = "Жираф" }
+aliases = { en = ["giraffe"], he = ["ג'ירפה", "ג'ירף", "גירפה", "גירף"], ru = ["жираф", "жирафик"] }
+photo_queries = ["giraffe savanna africa", "Giraffa camelopardalis"]
+audio_queries = ["giraffe hum", "giraffe sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "zebra"
+category = "safari"
+starter = false
+scientific_name = "Equus quagga"
+inat_taxon_id = 43331
+wikidata_qid = "Q32789"
+titles = { en = "Zebra", he = "זברה", ru = "Зебра" }
+aliases = { en = ["zebra"], he = ["זברה"], ru = ["зебра"] }
+photo_queries = ["plains zebra savanna", "Equus quagga africa"]
+audio_queries = ["zebra bark", "zebra braying sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "hippopotamus"
+category = "safari"
+starter = false
+scientific_name = "Hippopotamus amphibius"
+inat_taxon_id = 42152
+wikidata_qid = "Q34505"
+titles = { en = "Hippopotamus", he = "היפופוטם", ru = "Бегемот" }
+aliases = { en = ["hippopotamus", "hippo"], he = ["היפופוטם", "היפו", "סוס יאור"], ru = ["бегемот", "бегемотик", "гиппопотам"] }
+photo_queries = ["hippopotamus river africa", "Hippopotamus amphibius"]
+audio_queries = ["hippo grunt", "hippopotamus honk"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "rhinoceros"
+category = "safari"
+starter = false
+scientific_name = "Ceratotherium simum"
+inat_taxon_id = 43349
+wikidata_qid = "Q34718"
+titles = { en = "Rhinoceros", he = "קרנף", ru = "Носорог" }
+aliases = { en = ["rhinoceros", "rhino"], he = ["קרנף", "קרנפית"], ru = ["носорог", "носорожек"] }
+photo_queries = ["white rhinoceros savanna", "Ceratotherium simum"]
+audio_queries = ["rhinoceros snort", "rhino sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "hyena"
+category = "safari"
+starter = false
+scientific_name = "Crocuta crocuta"
+inat_taxon_id = 41878
+wikidata_qid = "Q178080"
+titles = { en = "Hyena", he = "צבוע", ru = "Гиена" }
+aliases = { en = ["hyena", "spotted hyena"], he = ["צבוע"], ru = ["гиена"] }
+photo_queries = ["spotted hyena savanna", "Crocuta crocuta"]
+audio_queries = ["hyena laugh", "spotted hyena whoop"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "jackal"
+category = "safari"
+starter = false
+scientific_name = "Canis aureus"
+wikidata_qid = "Q128098"
+titles = { en = "Jackal", he = "תן", ru = "Шакал" }
+aliases = { en = ["jackal"], he = ["תן"], ru = ["шакал"] }
+photo_queries = ["golden jackal wildlife", "black backed jackal"]
+audio_queries = ["jackal howl", "golden jackal call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "monkey"
+category = "safari"
+starter = true
+scientific_name = "Macaca mulatta"
+inat_taxon_id = 43464
+wikidata_qid = "Q1367"
+titles = { en = "Monkey", he = "קוף", ru = "Обезьяна" }
+aliases = { en = ["monkey"], he = ["קוף", "קופה", "קופיף"], ru = ["обезьяна", "обезьянка", "мартышка"] }
+photo_queries = ["rhesus macaque monkey branch", "capuchin monkey jungle tree", "vervet monkey wildlife"]
+audio_queries = ["monkey chatter", "monkey screech sound", "monkeys jungle call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "chimpanzee"
+category = "safari"
+starter = false
+scientific_name = "Pan troglodytes"
+wikidata_qid = "Q80174"
+titles = { en = "Chimpanzee", he = "שימפנזה", ru = "Шимпанзе" }
+aliases = { en = ["chimpanzee", "chimp"], he = ["שימפנזה", "שימפנז"], ru = ["шимпанзе"] }
+photo_queries = ["chimpanzee forest portrait", "Pan troglodytes"]
+audio_queries = ["chimpanzee pant hoot", "chimpanzee vocalization"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "gorilla"
+category = "safari"
+starter = false
+scientific_name = "Gorilla beringei"
+wikidata_qid = "Q36611"
+titles = { en = "Gorilla", he = "גורילה", ru = "Горилла" }
+aliases = { en = ["gorilla"], he = ["גורילה"], ru = ["горилла"] }
+photo_queries = ["mountain gorilla forest", "silverback gorilla"]
+audio_queries = ["gorilla chest beat", "gorilla grunt sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "orangutan"
+category = "safari"
+starter = false
+scientific_name = "Pongo pygmaeus"
+wikidata_qid = "Q41050"
+titles = { en = "Orangutan", he = "אורנגאוטן", ru = "Орангутан" }
+aliases = { en = ["orangutan", "orangutang"], he = ["אורנגאוטן", "אורנגאוטנג"], ru = ["орангутан", "орангутанг"] }
+photo_queries = ["bornean orangutan tree", "Pongo pygmaeus"]
+audio_queries = ["orangutan long call", "orangutan sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "baboon"
+category = "safari"
+starter = false
+scientific_name = "Papio anubis"
+inat_taxon_id = 43483
+wikidata_qid = "Q159786"
+titles = { en = "Baboon", he = "בבון", ru = "Бабуин" }
+aliases = { en = ["baboon"], he = ["בבון"], ru = ["бабуин", "павиан"] }
+photo_queries = ["olive baboon africa", "Papio anubis wildlife"]
+audio_queries = ["baboon bark", "baboon call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "gibbon"
+category = "safari"
+starter = false
+scientific_name = "Hylobates lar"
+wikidata_qid = "Q162049"
+titles = { en = "Gibbon", he = "גיבון", ru = "Гиббон" }
+aliases = { en = ["gibbon"], he = ["גיבון"], ru = ["гиббон"] }
+photo_queries = ["lar gibbon tree branch", "white handed gibbon"]
+audio_queries = ["gibbon singing", "gibbon call forest"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "lemur"
+category = "safari"
+starter = false
+scientific_name = "Lemur catta"
+inat_taxon_id = 43616
+wikidata_qid = "Q185385"
+titles = { en = "Lemur", he = "למור", ru = "Лемур" }
+aliases = { en = ["lemur"], he = ["למור"], ru = ["лемур"] }
+photo_queries = ["ring tailed lemur madagascar", "Lemur catta"]
+audio_queries = ["ring tailed lemur call", "lemur sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "camel"
+category = "safari"
+starter = false
+scientific_name = "Camelus dromedarius"
+wikidata_qid = "Q7375"
+titles = { en = "Camel", he = "גמל", ru = "Верблюд" }
+aliases = { en = ["camel", "dromedary"], he = ["גמל", "נאקה"], ru = ["верблюд", "верблюжонок"] }
+photo_queries = ["dromedary camel desert", "camel dunes portrait"]
+audio_queries = ["camel groan", "camel grunt sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "buffalo"
+category = "safari"
+starter = false
+scientific_name = "Bison bison"
+inat_taxon_id = 74105
+wikidata_qid = "Q83276"
+titles = { en = "Buffalo", he = "באפלו", ru = "Бизон" }
+aliases = { en = ["buffalo", "bison", "american bison"], he = ["באפלו", "ביזון"], ru = ["бизон", "буйвол"] }
+photo_queries = ["american bison plains", "Bison bison yellowstone"]
+audio_queries = ["bison grunt", "bison bellow sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "boar"
+category = "safari"
+starter = false
+scientific_name = "Sus scrofa"
+inat_taxon_id = 42134
+wikidata_qid = "Q58697"
+titles = { en = "Wild Boar", he = "חזיר בר", ru = "Кабан" }
+aliases = { en = ["boar", "wild boar"], he = ["חזיר בר"], ru = ["кабан", "кабанчик", "вепрь"] }
+photo_queries = ["wild boar forest", "Sus scrofa wildlife"]
+audio_queries = ["wild boar grunt", "boar sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "panda"
+category = "safari"
+starter = false
+scientific_name = "Ailuropoda melanoleuca"
+wikidata_qid = "Q33602"
+titles = { en = "Panda", he = "פנדה", ru = "Панда" }
+aliases = { en = ["panda", "giant panda", "panda bear"], he = ["פנדה", "דוב פנדה", "דב פנדה"], ru = ["панда", "большая панда"] }
+photo_queries = ["giant panda eating bamboo", "Ailuropoda melanoleuca"]
+audio_queries = ["giant panda bleat", "panda vocalization"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "polar_bear"
+category = "safari"
+starter = false
+scientific_name = "Ursus maritimus"
+inat_taxon_id = 41637
+wikidata_qid = "Q33609"
+titles = { en = "Polar Bear", he = "דוב קוטב", ru = "Белый медведь" }
+aliases = { en = ["polar bear"], he = ["דוב קוטב", "דב קוטב", "דוב לבן"], ru = ["белый медведь", "полярный медведь"] }
+photo_queries = ["polar bear snow arctic", "Ursus maritimus ice"]
+audio_queries = ["polar bear growl", "polar bear roar"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "kangaroo"
+category = "safari"
+starter = false
+scientific_name = "Osphranter rufus"
+wikidata_qid = "Q5070208"
+titles = { en = "Kangaroo", he = "קנגורו", ru = "Кенгуру" }
+aliases = { en = ["kangaroo", "joey"], he = ["קנגורו", "קנגרו"], ru = ["кенгуру", "кенгурёнок"] }
+photo_queries = ["red kangaroo australia", "eastern grey kangaroo grass"]
+audio_queries = ["kangaroo sound", "kangaroo cough grunt"]
+preferred_photo_sources = ["wikimedia", "openverse", "inat"]
+
+[[packs]]
+canonical_id = "koala"
+category = "safari"
+starter = false
+scientific_name = "Phascolarctos cinereus"
+inat_taxon_id = 42983
+wikidata_qid = "Q36101"
+titles = { en = "Koala", he = "קואלה", ru = "Коала" }
+aliases = { en = ["koala", "koala bear"], he = ["קואלה"], ru = ["коала"] }
+photo_queries = ["koala eucalyptus tree", "Phascolarctos cinereus"]
+audio_queries = ["koala bellow", "koala mating call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "sloth"
+category = "safari"
+starter = false
+scientific_name = "Bradypus variegatus"
+inat_taxon_id = 47071
+wikidata_qid = "Q43138"
+titles = { en = "Sloth", he = "עצלן", ru = "Ленивец" }
+aliases = { en = ["sloth"], he = ["עצלן"], ru = ["ленивец"] }
+photo_queries = ["three toed sloth tree", "Bradypus variegatus"]
+audio_queries = ["sloth call", "sloth sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "meerkat"
+category = "safari"
+starter = false
+scientific_name = "Suricata suricatta"
+inat_taxon_id = 41944
+wikidata_qid = "Q134015"
+titles = { en = "Meerkat", he = "סוריקטה", ru = "Сурикат" }
+aliases = { en = ["meerkat"], he = ["סוריקטה"], ru = ["сурикат", "суриката"] }
+photo_queries = ["meerkat standing lookout", "Suricata suricatta"]
+audio_queries = ["meerkat alarm call", "meerkat chirping"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "antelope"
+category = "safari"
+starter = false
+scientific_name = "Aepyceros melampus"
+inat_taxon_id = 42317
+wikidata_qid = "Q25894"
+titles = { en = "Antelope", he = "אנטילופה", ru = "Антилопа" }
+aliases = { en = ["antelope"], he = ["אנטילופה"], ru = ["антилопа"] }
+photo_queries = ["impala antelope savanna", "springbok antelope africa"]
+audio_queries = ["impala snort", "antelope call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+# =============================================================================
+# 4. BIRDS (22)
+# =============================================================================
+
+[[packs]]
+canonical_id = "bird"
+category = "birds"
+starter = false
+scientific_name = "Erithacus rubecula"
+inat_taxon_id = 12832
+wikidata_qid = "Q5113"
+titles = { en = "Bird", he = "ציפור", ru = "Птица" }
+aliases = { en = ["bird", "birdie", "songbird"], he = ["ציפור", "ציפור שיר"], ru = ["птица", "птичка"] }
+photo_queries = ["european robin songbird branch", "bluebird sitting branch"]
+audio_queries = ["songbird chirping morning", "bird singing forest"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "owl"
+category = "birds"
+starter = true
+scientific_name = "Bubo virginianus"
+inat_taxon_id = 20044
+wikidata_qid = "Q25222"
+titles = { en = "Owl", he = "ינשוף", ru = "Сова" }
+aliases = { en = ["owl", "barn owl", "great horned owl"], he = ["ינשוף", "ינשופה", "תנשמת"], ru = ["сова", "совушка", "филин"] }
+photo_queries = ["great horned owl tree", "barn owl portrait", "tawny owl branch"]
+audio_queries = ["owl hoot", "great horned owl hooting", "tawny owl call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "eagle"
+category = "birds"
+starter = false
+scientific_name = "Aquila chrysaetos"
+inat_taxon_id = 5098
+wikidata_qid = "Q2092297"
+titles = { en = "Eagle", he = "עיט", ru = "Орёл" }
+aliases = { en = ["eagle"], he = ["עיט"], ru = ["орёл", "орлица", "орлёнок"] }
+photo_queries = ["golden eagle flying", "Aquila chrysaetos portrait"]
+audio_queries = ["eagle screech", "golden eagle call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bald_eagle"
+category = "birds"
+starter = false
+scientific_name = "Haliaeetus leucocephalus"
+inat_taxon_id = 5305
+wikidata_qid = "Q127216"
+titles = { en = "Bald Eagle", he = "עיטם לבן-ראש", ru = "Белоголовый орлан" }
+aliases = { en = ["bald eagle"], he = ["עיטם לבן-ראש", "עיטם לבן ראש", "עיט קירח"], ru = ["белоголовый орлан"] }
+photo_queries = ["bald eagle perched branch", "Haliaeetus leucocephalus flying"]
+audio_queries = ["bald eagle call", "Haliaeetus leucocephalus sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "hawk"
+category = "birds"
+starter = false
+scientific_name = "Buteo jamaicensis"
+inat_taxon_id = 5212
+wikidata_qid = "Q208707"
+titles = { en = "Hawk", he = "נץ", ru = "Ястреб" }
+aliases = { en = ["hawk"], he = ["נץ"], ru = ["ястреб"] }
+photo_queries = ["red tailed hawk perched", "Buteo jamaicensis"]
+audio_queries = ["red tailed hawk screech", "hawk call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "falcon"
+category = "birds"
+starter = false
+scientific_name = "Falco peregrinus"
+inat_taxon_id = 4647
+wikidata_qid = "Q43489"
+titles = { en = "Falcon", he = "בז", ru = "Сокол" }
+aliases = { en = ["falcon", "peregrine falcon"], he = ["בז"], ru = ["сокол"] }
+photo_queries = ["peregrine falcon perched", "Falco peregrinus"]
+audio_queries = ["peregrine falcon call", "falcon screech"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "vulture"
+category = "birds"
+starter = false
+scientific_name = "Gyps fulvus"
+inat_taxon_id = 5365
+wikidata_qid = "Q25438"
+titles = { en = "Vulture", he = "נשר", ru = "Гриф" }
+aliases = { en = ["vulture", "condor"], he = ["נשר"], ru = ["гриф", "стервятник"] }
+photo_queries = ["griffon vulture flying", "Gyps fulvus rock"]
+audio_queries = ["vulture hiss", "vulture sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "crow"
+category = "birds"
+starter = false
+scientific_name = "Corvus brachyrhynchos"
+inat_taxon_id = 8021
+wikidata_qid = "Q25357"
+titles = { en = "Crow", he = "עורב", ru = "Ворона" }
+aliases = { en = ["crow"], he = ["עורב", "עורב אפור"], ru = ["ворона"] }
+photo_queries = ["american crow branch", "hooded crow grass"]
+audio_queries = ["crow caw", "crow cawing sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "raven"
+category = "birds"
+starter = false
+scientific_name = "Corvus corax"
+inat_taxon_id = 8005
+wikidata_qid = "Q25357"
+titles = { en = "Raven", he = "עורב שחור", ru = "Ворон" }
+aliases = { en = ["raven"], he = ["עורב שחור"], ru = ["ворон"] }
+photo_queries = ["common raven rock", "Corvus corax flying"]
+audio_queries = ["common raven croak", "Corvus corax call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "parrot"
+category = "birds"
+starter = false
+scientific_name = "Ara macao"
+inat_taxon_id = 19015
+wikidata_qid = "Q31431"
+titles = { en = "Parrot", he = "תוכי", ru = "Попугай" }
+aliases = { en = ["parrot", "african grey", "african grey parrot"], he = ["תוכי", "תוכי אפור", "ג'אקו"], ru = ["попугай", "попугайчик", "жако"] }
+photo_queries = ["scarlet macaw parrot branch", "african grey parrot"]
+audio_queries = ["parrot squawk", "macaw parrot call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "peacock"
+category = "birds"
+starter = false
+scientific_name = "Pavo cristatus"
+inat_taxon_id = 1933
+wikidata_qid = "Q201251"
+titles = { en = "Peacock", he = "טווס", ru = "Павлин" }
+aliases = { en = ["peacock", "peafowl"], he = ["טווס", "טווסה", "טוס"], ru = ["павлин"] }
+photo_queries = ["indian peacock feathers", "Pavo cristatus"]
+audio_queries = ["peacock call", "peafowl cry"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "flamingo"
+category = "birds"
+starter = false
+scientific_name = "Phoenicopterus roseus"
+inat_taxon_id = 4259
+wikidata_qid = "Q41994"
+titles = { en = "Flamingo", he = "פלמינגו", ru = "Фламинго" }
+aliases = { en = ["flamingo"], he = ["פלמינגו"], ru = ["фламинго"] }
+photo_queries = ["greater flamingo water", "pink flamingo flock"]
+audio_queries = ["flamingo honk", "flamingo flock call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "penguin"
+category = "birds"
+starter = false
+scientific_name = "Aptenodytes forsteri"
+inat_taxon_id = 3810
+wikidata_qid = "Q9147"
+titles = { en = "Penguin", he = "פינגווין", ru = "Пингвин" }
+aliases = { en = ["penguin"], he = ["פינגווין", "פינגוין"], ru = ["пингвин", "пингвинёнок"] }
+photo_queries = ["emperor penguin snow", "gentoo penguin beach"]
+audio_queries = ["penguin call", "penguin braying sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "ostrich"
+category = "birds"
+starter = false
+scientific_name = "Struthio camelus"
+inat_taxon_id = 20502
+wikidata_qid = "Q17592"
+titles = { en = "Ostrich", he = "יען", ru = "Страус" }
+aliases = { en = ["ostrich"], he = ["יען", "בת יענה"], ru = ["страус", "страусёнок"] }
+photo_queries = ["common ostrich savanna", "Struthio camelus"]
+audio_queries = ["ostrich boom", "ostrich call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "seagull"
+category = "birds"
+starter = false
+scientific_name = "Larus argentatus"
+inat_taxon_id = 4399
+wikidata_qid = "Q27589"
+titles = { en = "Seagull", he = "שחף", ru = "Чайка" }
+aliases = { en = ["seagull", "sea gull", "gull"], he = ["שחף"], ru = ["чайка"] }
+photo_queries = ["herring gull beach", "seagull flying ocean"]
+audio_queries = ["seagull cry", "seagulls ocean call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "swan"
+category = "birds"
+starter = false
+scientific_name = "Cygnus olor"
+inat_taxon_id = 6912
+wikidata_qid = "Q34403"
+titles = { en = "Swan", he = "ברבור", ru = "Лебедь" }
+aliases = { en = ["swan", "cygnet"], he = ["ברבור", "ברבורה", "ברבורון"], ru = ["лебедь", "лебёдушка"] }
+photo_queries = ["mute swan lake", "white swan swimming"]
+audio_queries = ["whooper swan call", "swan trumpet sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "pigeon"
+category = "birds"
+starter = false
+scientific_name = "Columba livia"
+inat_taxon_id = 3017
+wikidata_qid = "Q3515"
+titles = { en = "Pigeon", he = "יונה", ru = "Голубь" }
+aliases = { en = ["pigeon"], he = ["יונה", "יונת רחוב"], ru = ["голубь", "голубок", "гуля"] }
+photo_queries = ["rock pigeon bird", "Columba livia park"]
+audio_queries = ["pigeon coo", "pigeon cooing sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "sparrow"
+category = "birds"
+starter = false
+scientific_name = "Passer domesticus"
+inat_taxon_id = 13858
+wikidata_qid = "Q14683"
+titles = { en = "Sparrow", he = "דרור", ru = "Воробей" }
+aliases = { en = ["sparrow"], he = ["דרור", "ציפור דרור"], ru = ["воробей", "воробушек", "воробышек"] }
+photo_queries = ["house sparrow branch", "Passer domesticus"]
+audio_queries = ["house sparrow chirp", "sparrow chirping"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "woodpecker"
+category = "birds"
+starter = false
+scientific_name = "Dendrocopos major"
+inat_taxon_id = 17855
+wikidata_qid = "Q25439"
+titles = { en = "Woodpecker", he = "נקר", ru = "Дятел" }
+aliases = { en = ["woodpecker"], he = ["נקר"], ru = ["дятел"] }
+photo_queries = ["great spotted woodpecker tree", "pileated woodpecker trunk"]
+audio_queries = ["woodpecker drumming", "woodpecker pecking wood"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "cuckoo"
+category = "birds"
+starter = false
+scientific_name = "Cuculus canorus"
+inat_taxon_id = 1852
+wikidata_qid = "Q18845"
+titles = { en = "Cuckoo", he = "קוקייה", ru = "Кукушка" }
+aliases = { en = ["cuckoo", "cuckoo bird"], he = ["קוקייה", "קוקיה"], ru = ["кукушка"] }
+photo_queries = ["common cuckoo branch", "Cuculus canorus"]
+audio_queries = ["cuckoo bird call", "Cuculus canorus song"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "nightingale"
+category = "birds"
+starter = false
+scientific_name = "Luscinia megarhynchos"
+inat_taxon_id = 13004
+wikidata_qid = "Q25393"
+titles = { en = "Nightingale", he = "זמיר", ru = "Соловей" }
+aliases = { en = ["nightingale"], he = ["זמיר"], ru = ["соловей", "соловушка"] }
+photo_queries = ["common nightingale branch", "Luscinia megarhynchos"]
+audio_queries = ["nightingale song", "Luscinia megarhynchos singing"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "kookaburra"
+category = "birds"
+starter = false
+scientific_name = "Dacelo novaeguineae"
+inat_taxon_id = 2317
+wikidata_qid = "Q211883"
+titles = { en = "Kookaburra", he = "קוקברה", ru = "Кукабарра" }
+aliases = { en = ["kookaburra"], he = ["קוקברה"], ru = ["кукабарра", "кукабара"] }
+photo_queries = ["laughing kookaburra branch", "Dacelo novaeguineae"]
+audio_queries = ["laughing kookaburra call", "kookaburra laughing"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+# =============================================================================
+# 5. OCEAN / AQUATIC (10)
+# =============================================================================
+
+[[packs]]
+canonical_id = "whale"
+category = "ocean"
+starter = true
+scientific_name = "Megaptera novaeangliae"
+inat_taxon_id = 41562
+wikidata_qid = "Q1865281"
+titles = { en = "Whale", he = "לווייתן", ru = "Кит" }
+aliases = { en = ["whale"], he = ["לווייתן", "לוויתן", "לויתן"], ru = ["кит", "китёнок"] }
+photo_queries = ["humpback whale breaching", "whale tail fluke", "Megaptera novaeangliae jumping"]
+audio_queries = ["humpback whale song", "whale singing underwater", "whale call ocean"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "humpback_whale"
+category = "ocean"
+starter = false
+scientific_name = "Megaptera novaeangliae"
+inat_taxon_id = 41562
+wikidata_qid = "Q132905"
+titles = { en = "Humpback Whale", he = "לווייתן גדול-סנפיר", ru = "Горбатый кит" }
+aliases = { en = ["humpback whale", "humpback"], he = ["לווייתן גדול-סנפיר", "לווייתן גדול סנפיר", "לווייתן גיבן"], ru = ["горбатый кит", "горбач"] }
+photo_queries = ["humpback whale jumping sea", "Megaptera novaeangliae"]
+audio_queries = ["humpback whale song", "Megaptera novaeangliae singing"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "orca"
+category = "ocean"
+starter = false
+scientific_name = "Orcinus orca"
+inat_taxon_id = 41521
+wikidata_qid = "Q26843"
+titles = { en = "Orca", he = "אורקה", ru = "Косатка" }
+aliases = { en = ["orca", "killer whale"], he = ["אורקה", "קטלן", "לווייתן קטלן"], ru = ["косатка", "кит-убийца"] }
+photo_queries = ["orca killer whale ocean", "Orcinus orca swimming"]
+audio_queries = ["orca whale call", "killer whale underwater sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "dolphin"
+category = "ocean"
+starter = true
+scientific_name = "Tursiops truncatus"
+inat_taxon_id = 41482
+wikidata_qid = "Q7369"
+titles = { en = "Dolphin", he = "דולפין", ru = "Дельфин" }
+aliases = { en = ["dolphin"], he = ["דולפין", "דולפינה"], ru = ["дельфин", "дельфинчик", "дельфинёнок"] }
+photo_queries = ["bottlenose dolphin jumping", "dolphins ocean swimming", "Tursiops truncatus"]
+audio_queries = ["dolphin whistle", "dolphin clicks sound", "bottlenose dolphin vocalization"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "seal"
+category = "ocean"
+starter = false
+scientific_name = "Phoca vitulina"
+inat_taxon_id = 41709
+wikidata_qid = "Q25587"
+titles = { en = "Seal", he = "כלב ים", ru = "Тюлень" }
+aliases = { en = ["seal", "harbor seal", "fur seal"], he = ["כלב ים"], ru = ["тюлень", "нерпа", "морской котик"] }
+photo_queries = ["harbor seal beach rocks", "Phoca vitulina"]
+audio_queries = ["seal bark", "harbor seal vocalization"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "sea_lion"
+category = "ocean"
+starter = false
+scientific_name = "Zalophus californianus"
+inat_taxon_id = 41757
+wikidata_qid = "Q380778"
+titles = { en = "Sea Lion", he = "אריה ים", ru = "Морской лев" }
+aliases = { en = ["sea lion"], he = ["אריה ים"], ru = ["морской лев"] }
+photo_queries = ["california sea lion rocks", "Zalophus californianus"]
+audio_queries = ["sea lion bark", "california sea lions barking"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "walrus"
+category = "ocean"
+starter = false
+scientific_name = "Odobenus rosmarus"
+inat_taxon_id = 41761
+wikidata_qid = "Q40994"
+titles = { en = "Walrus", he = "ניבתן", ru = "Морж" }
+aliases = { en = ["walrus"], he = ["ניבתן", "סוס ים"], ru = ["морж", "моржик"] }
+photo_queries = ["walrus tusks ice beach", "Odobenus rosmarus"]
+audio_queries = ["walrus bellow", "walrus sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "otter"
+category = "ocean"
+starter = false
+scientific_name = "Enhydra lutris"
+inat_taxon_id = 41860
+wikidata_qid = "Q41407"
+titles = { en = "Otter", he = "לוטרה", ru = "Выдра" }
+aliases = { en = ["otter", "sea otter", "river otter"], he = ["לוטרה"], ru = ["выдра", "калан"] }
+photo_queries = ["sea otter floating water", "river otter swimming"]
+audio_queries = ["otter squeak", "river otter chirp"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "beluga_whale"
+category = "ocean"
+starter = false
+scientific_name = "Delphinapterus leucas"
+wikidata_qid = "Q132064"
+titles = { en = "Beluga Whale", he = "לבנתן", ru = "Белуха" }
+aliases = { en = ["beluga whale", "beluga", "white whale"], he = ["לבנתן", "בלוגה", "לווייתן לבן"], ru = ["белуха"] }
+photo_queries = ["beluga whale swimming", "Delphinapterus leucas"]
+audio_queries = ["beluga whale singing", "beluga whale chirps"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "shark"
+category = "ocean"
+starter = false
+scientific_name = "Carcharodon carcharias"
+wikidata_qid = "Q7372"
+titles = { en = "Shark", he = "כריש", ru = "Акула" }
+aliases = { en = ["shark", "great white shark"], he = ["כריש", "כרישה"], ru = ["акула"] }
+photo_queries = ["great white shark underwater", "reef shark swimming ocean"]
+audio_queries = ["underwater ocean bubbles", "shark water splash"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+# =============================================================================
+# 6. FOREST / WOODLAND (16)
+# =============================================================================
+
+[[packs]]
+canonical_id = "bear"
+category = "forest"
+starter = true
+scientific_name = "Ursus arctos"
+inat_taxon_id = 41641
+wikidata_qid = "Q11788"
+titles = { en = "Bear", he = "דוב", ru = "Медведь" }
+aliases = { en = ["bear", "grizzly bear", "brown bear", "black bear"], he = ["דוב", "דב", "דובה", "דובון"], ru = ["медведь", "мишка", "мишутка", "медвежонок", "медведица"] }
+photo_queries = ["brown bear forest wildlife", "grizzly bear river alaska", "Ursus arctos meadow"]
+audio_queries = ["bear growl", "grizzly bear roar", "brown bear growling sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "wolf"
+category = "forest"
+starter = true
+scientific_name = "Canis lupus"
+inat_taxon_id = 42048
+wikidata_qid = "Q18498"
+titles = { en = "Wolf", he = "זאב", ru = "Волк" }
+aliases = { en = ["wolf", "gray wolf", "grey wolf", "timber wolf"], he = ["זאב", "זאבה", "גור זאבים"], ru = ["волк", "волчица", "волчок", "волчонок"] }
+photo_queries = ["gray wolf snow forest", "Canis lupus portrait", "timber wolf wildlife"]
+audio_queries = ["wolf howl", "gray wolf howling", "wolves howling night"]
+preferred_photo_sources = ["wikimedia", "openverse", "inat"]
+
+[[packs]]
+canonical_id = "coyote"
+category = "forest"
+starter = false
+scientific_name = "Canis latrans"
+inat_taxon_id = 42051
+wikidata_qid = "Q44299"
+titles = { en = "Coyote", he = "קויוט", ru = "Койот" }
+aliases = { en = ["coyote"], he = ["קויוט", "זאב ערבות"], ru = ["койот"] }
+photo_queries = ["coyote desert meadow", "Canis latrans wildlife"]
+audio_queries = ["coyote howl", "coyotes yipping"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "fox"
+category = "forest"
+starter = false
+scientific_name = "Vulpes vulpes"
+inat_taxon_id = 42069
+wikidata_qid = "Q185194"
+titles = { en = "Fox", he = "שועל", ru = "Лиса" }
+aliases = { en = ["fox", "red fox"], he = ["שועל", "שועלה", "שועלון"], ru = ["лиса", "лисица", "лисичка", "лис", "лисёнок"] }
+photo_queries = ["red fox forest meadow", "Vulpes vulpes snow"]
+audio_queries = ["red fox bark", "fox call sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "deer"
+category = "forest"
+starter = false
+scientific_name = "Cervus elaphus"
+inat_taxon_id = 42220
+wikidata_qid = "Q23390"
+titles = { en = "Deer", he = "אייל", ru = "Олень" }
+aliases = { en = ["deer", "buck", "doe", "fawn", "stag"], he = ["אייל", "איילה", "עופר"], ru = ["олень", "оленёнок", "олениха"] }
+photo_queries = ["red deer stag forest", "white tailed deer meadow"]
+audio_queries = ["red deer stag roar", "deer bellow"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "elk"
+category = "forest"
+starter = false
+scientific_name = "Cervus canadensis"
+inat_taxon_id = 200974
+wikidata_qid = "Q131283"
+titles = { en = "Elk", he = "אייל קנדי", ru = "Вапити" }
+aliases = { en = ["elk", "wapiti"], he = ["אייל קנדי", "וואפיטי"], ru = ["вапити", "благородный олень", "марал"] }
+photo_queries = ["bull elk antlers yellowstone", "Cervus canadensis"]
+audio_queries = ["elk bugle", "bull elk bugling"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "moose"
+category = "forest"
+starter = false
+scientific_name = "Alces alces"
+inat_taxon_id = 522195
+wikidata_qid = "Q35517"
+titles = { en = "Moose", he = "אייל קורא", ru = "Лось" }
+aliases = { en = ["moose"], he = ["אייל קורא", "מוס"], ru = ["лось", "лосиха", "лосёнок"] }
+photo_queries = ["bull moose antlers lake", "Alces alces forest"]
+audio_queries = ["moose call", "moose grunt sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "reindeer"
+category = "forest"
+starter = false
+scientific_name = "Rangifer tarandus"
+inat_taxon_id = 42195
+wikidata_qid = "Q39624"
+titles = { en = "Reindeer", he = "אייל צפוני", ru = "Северный олень" }
+aliases = { en = ["reindeer", "caribou"], he = ["אייל צפוני", "קאריבו"], ru = ["северный олень"] }
+photo_queries = ["reindeer snow tundra", "Rangifer tarandus"]
+audio_queries = ["reindeer grunt", "caribou sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "raccoon"
+category = "forest"
+starter = false
+scientific_name = "Procyon lotor"
+inat_taxon_id = 41663
+wikidata_qid = "Q121439"
+titles = { en = "Raccoon", he = "דביבון", ru = "Енот" }
+aliases = { en = ["raccoon", "racoon"], he = ["דביבון", "ראקון"], ru = ["енот", "енотик"] }
+photo_queries = ["raccoon forest tree", "Procyon lotor"]
+audio_queries = ["raccoon chatter", "raccoon sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "badger"
+category = "forest"
+starter = false
+scientific_name = "Meles meles"
+inat_taxon_id = 41807
+wikidata_qid = "Q27066"
+titles = { en = "Badger", he = "גירית", ru = "Барсук" }
+aliases = { en = ["badger"], he = ["גירית"], ru = ["барсук", "барсучок"] }
+photo_queries = ["european badger woodland", "Meles meles"]
+audio_queries = ["badger growl", "badger sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "beaver"
+category = "forest"
+starter = false
+scientific_name = "Castor canadensis"
+inat_taxon_id = 43794
+wikidata_qid = "Q47542"
+titles = { en = "Beaver", he = "בונה", ru = "Бобёр" }
+aliases = { en = ["beaver"], he = ["בונה"], ru = ["бобёр", "бобр", "бобрик"] }
+photo_queries = ["beaver pond wood", "Castor canadensis"]
+audio_queries = ["beaver tail slap", "beaver chewing wood"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "squirrel"
+category = "forest"
+starter = false
+scientific_name = "Sciurus vulgaris"
+inat_taxon_id = 46020
+wikidata_qid = "Q858243"
+titles = { en = "Squirrel", he = "סנאי", ru = "Белка" }
+aliases = { en = ["squirrel"], he = ["סנאי", "סנאית"], ru = ["белка", "белочка", "бельчонок"] }
+photo_queries = ["red squirrel tree branch", "eastern gray squirrel park"]
+audio_queries = ["squirrel chatter", "squirrel alarm call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "chipmunk"
+category = "forest"
+starter = false
+scientific_name = "Tamias striatus"
+inat_taxon_id = 46194
+wikidata_qid = "Q22364"
+titles = { en = "Chipmunk", he = "טמיאס", ru = "Бурундук" }
+aliases = { en = ["chipmunk"], he = ["טמיאס", "סנאי מפוספס"], ru = ["бурундук", "бурундучок"] }
+photo_queries = ["eastern chipmunk log", "Tamias striatus"]
+audio_queries = ["chipmunk chirp", "chipmunk call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "hedgehog"
+category = "forest"
+starter = false
+scientific_name = "Erinaceus europaeus"
+inat_taxon_id = 43055
+wikidata_qid = "Q6122"
+titles = { en = "Hedgehog", he = "קיפוד", ru = "Ёж" }
+aliases = { en = ["hedgehog"], he = ["קיפוד", "קיפודה", "קפוד"], ru = ["ёж", "ёжик", "ежонок"] }
+photo_queries = ["european hedgehog grass", "Erinaceus europaeus"]
+audio_queries = ["hedgehog snuffle", "hedgehog snorting"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "mouse"
+category = "forest"
+starter = false
+scientific_name = "Mus musculus"
+inat_taxon_id = 44705
+wikidata_qid = "Q39275"
+titles = { en = "Mouse", he = "עכבר", ru = "Мышь" }
+aliases = { en = ["mouse", "mice"], he = ["עכבר", "עכברה", "עכברון"], ru = ["мышь", "мышка", "мышонок", "мыши"] }
+photo_queries = ["wood mouse grass", "field mouse portrait"]
+audio_queries = ["mouse squeak", "mouse squeaking sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bat"
+category = "forest"
+starter = false
+scientific_name = "Pteropus vampyrus"
+wikidata_qid = "Q28425"
+titles = { en = "Bat", he = "עטלף", ru = "Летучая мышь" }
+aliases = { en = ["bat", "fruit bat"], he = ["עטלף"], ru = ["летучая мышь"] }
+photo_queries = ["fruit bat flying fox", "brown bat night"]
+audio_queries = ["bat echolocation", "bats squeaking cave"]
+preferred_photo_sources = ["wikimedia", "openverse", "inat"]
+
+# =============================================================================
+# 7. INSECTS / REPTILES / AMPHIBIANS (13)
+# =============================================================================
+
+[[packs]]
+canonical_id = "frog"
+category = "reptiles_insects"
+starter = true
+scientific_name = "Hyla arborea"
+inat_taxon_id = 23862
+wikidata_qid = "Q3116510"
+titles = { en = "Frog", he = "צפרדע", ru = "Лягушка" }
+aliases = { en = ["frog", "tree frog"], he = ["צפרדע"], ru = ["лягушка", "лягушонок"] }
+photo_queries = ["green tree frog leaf", "pond frog lily pad", "Hyla arborea green"]
+audio_queries = ["frog croak", "frog ribbit pond", "frogs croaking night"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bullfrog"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Lithobates catesbeianus"
+inat_taxon_id = 65979
+wikidata_qid = "Q467067"
+titles = { en = "Bullfrog", he = "צפרדע שור", ru = "Лягушка-бык" }
+aliases = { en = ["bullfrog", "bull frog"], he = ["צפרדע שור"], ru = ["лягушка-бык", "лягушка бык"] }
+photo_queries = ["american bullfrog pond", "Lithobates catesbeianus"]
+audio_queries = ["american bullfrog call", "bullfrog croak"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "alligator"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Alligator mississippiensis"
+inat_taxon_id = 26159
+wikidata_qid = "Q193327"
+titles = { en = "Alligator", he = "אליגטור", ru = "Аллигатор" }
+aliases = { en = ["alligator", "gator"], he = ["אליגטור"], ru = ["аллигатор"] }
+photo_queries = ["american alligator swamp", "Alligator mississippiensis"]
+audio_queries = ["alligator bellow", "alligator roar"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "crocodile"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Crocodylus niloticus"
+inat_taxon_id = 26074
+wikidata_qid = "Q25363"
+titles = { en = "Crocodile", he = "תנין", ru = "Крокодил" }
+aliases = { en = ["crocodile", "croc"], he = ["תנין", "קרוקודיל"], ru = ["крокодил", "крокодильчик"] }
+photo_queries = ["nile crocodile riverbank", "saltwater crocodile"]
+audio_queries = ["crocodile growl", "crocodile hiss"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "snake"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Python bivittatus"
+wikidata_qid = "Q2102"
+titles = { en = "Snake", he = "נחש", ru = "Змея" }
+aliases = { en = ["snake", "serpent", "viper", "cobra"], he = ["נחש"], ru = ["змея", "змейка"] }
+photo_queries = ["green tree python branch", "king cobra wildlife"]
+audio_queries = ["snake hiss", "cobra hissing sound"]
+preferred_photo_sources = ["wikimedia", "openverse", "inat"]
+
+[[packs]]
+canonical_id = "rattlesnake"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Crotalus atrox"
+inat_taxon_id = 30754
+wikidata_qid = "Q217497"
+titles = { en = "Rattlesnake", he = "עכסן", ru = "Гремучая змея" }
+aliases = { en = ["rattlesnake", "rattler"], he = ["עכסן", "נחש פעמונים"], ru = ["гремучая змея"] }
+photo_queries = ["western diamondback rattlesnake", "Crotalus atrox desert"]
+audio_queries = ["rattlesnake rattle", "rattlesnake tail sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "turtle"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Chelonia mydas"
+inat_taxon_id = 39660
+wikidata_qid = "Q1705322"
+titles = { en = "Turtle", he = "צב", ru = "Черепаха" }
+aliases = { en = ["turtle", "tortoise", "sea turtle"], he = ["צב", "צבה", "צב ים"], ru = ["черепаха", "черепашка"] }
+photo_queries = ["green sea turtle swimming", "tortoise walking grass"]
+audio_queries = ["tortoise sound", "turtle vocalization"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bee"
+category = "reptiles_insects"
+starter = true
+scientific_name = "Apis mellifera"
+inat_taxon_id = 47219
+wikidata_qid = "Q7391"
+titles = { en = "Bee", he = "דבורה", ru = "Пчела" }
+aliases = { en = ["bee", "honeybee", "honey bee", "bumblebee"], he = ["דבורה", "דבורת דבש"], ru = ["пчела", "пчёлка", "шмель"] }
+photo_queries = ["Apis mellifera flower", "honeybee pollen", "bumblebee flower"]
+audio_queries = ["bee buzzing", "honeybee buzz hive", "bumblebee buzzing sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "wasp"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Vespula vulgaris"
+inat_taxon_id = 233560
+wikidata_qid = "Q217121"
+titles = { en = "Wasp", he = "צרעה", ru = "Оса" }
+aliases = { en = ["wasp", "yellowjacket", "hornet"], he = ["צרעה", "דבור"], ru = ["оса", "шершень"] }
+photo_queries = ["yellowjacket wasp flower", "Vespula vulgaris macro"]
+audio_queries = ["wasp buzzing", "hornet buzz"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "mosquito"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Culex pipiens"
+wikidata_qid = "Q7367"
+titles = { en = "Mosquito", he = "יתוש", ru = "Комар" }
+aliases = { en = ["mosquito", "skeeter"], he = ["יתוש", "יתושה"], ru = ["комар", "комарик"] }
+photo_queries = ["mosquito macro leaf", "Aedes mosquito close up"]
+audio_queries = ["mosquito buzz", "mosquito flying sound"]
+preferred_photo_sources = ["wikimedia", "openverse", "inat"]
+
+[[packs]]
+canonical_id = "cricket"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Gryllus campestris"
+inat_taxon_id = 71270
+wikidata_qid = "Q47328"
+titles = { en = "Cricket", he = "צרצר", ru = "Сверчок" }
+aliases = { en = ["cricket"], he = ["צרצר"], ru = ["сверчок"] }
+photo_queries = ["field cricket grass macro", "Gryllus campestris"]
+audio_queries = ["cricket chirping", "crickets night sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "cicada"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Magicicada septendecim"
+wikidata_qid = "Q189122"
+titles = { en = "Cicada", he = "ציקדה", ru = "Цикада" }
+aliases = { en = ["cicada"], he = ["ציקדה"], ru = ["цикада"] }
+photo_queries = ["cicada insect tree bark", "green cicada macro"]
+audio_queries = ["cicada singing", "cicadas summer buzz"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "grasshopper"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Chorthippus biguttulus"
+wikidata_qid = "Q83902"
+titles = { en = "Grasshopper", he = "חגב", ru = "Кузнечик" }
+aliases = { en = ["grasshopper", "locust"], he = ["חגב", "ארבה"], ru = ["кузнечик", "саранча"] }
+photo_queries = ["green grasshopper leaf macro", "meadow grasshopper"]
+audio_queries = ["grasshopper chirping", "grasshopper stridulation"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+# =============================================================================
+# 8. PREHISTORIC / DINOSAURS (6)
+# =============================================================================
+
+[[packs]]
+canonical_id = "dinosaur"
+category = "dinosaurs"
+starter = false
+wikidata_qid = "Q430"
+titles = { en = "Dinosaur", he = "דינוזאור", ru = "Динозавр" }
+aliases = { en = ["dinosaur", "dino"], he = ["דינוזאור", "דינו"], ru = ["динозавр", "динозаврик"] }
+photo_queries = ["dinosaur park model outdoor", "dinosaur exhibit"]
+audio_queries = ["dinosaur roar", "monster reptile roar"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "t_rex"
+category = "dinosaurs"
+starter = false
+wikidata_qid = "Q14332"
+titles = { en = "T-Rex", he = "טירנוזאורוס רקס", ru = "Тираннозавр" }
+aliases = { en = ["t-rex", "t rex", "trex", "tyrannosaurus", "tyrannosaurus rex"], he = ["טי רקס", "טי-רקס", "טירקס", "טירנוזאורוס", "טירנוזאורוס רקס"], ru = ["тирекс", "ти-рекс", "тираннозавр", "тираннозавр рекс"] }
+photo_queries = ["tyrannosaurus rex dinosaur park", "t rex dinosaur sculpture outdoor"]
+audio_queries = ["t rex roar", "dinosaur roar deep"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "triceratops"
+category = "dinosaurs"
+starter = false
+wikidata_qid = "Q14388"
+titles = { en = "Triceratops", he = "טריצרטופס", ru = "Трицератопс" }
+aliases = { en = ["triceratops"], he = ["טריצרטופס"], ru = ["трицератопс"] }
+photo_queries = ["triceratops model park", "triceratops dinosaur outdoor"]
+audio_queries = ["dinosaur bellow", "triceratops sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "velociraptor"
+category = "dinosaurs"
+starter = false
+wikidata_qid = "Q14403"
+titles = { en = "Velociraptor", he = "ולוצירפטור", ru = "Велоцираптор" }
+aliases = { en = ["velociraptor", "raptor"], he = ["ולוצירפטור", "רפטור"], ru = ["велоцираптор", "раптор"] }
+photo_queries = ["velociraptor model outdoor", "raptor dinosaur park"]
+audio_queries = ["raptor screech", "dinosaur hiss"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "stegosaurus"
+category = "dinosaurs"
+starter = false
+wikidata_qid = "Q14385"
+titles = { en = "Stegosaurus", he = "סטגוזאורוס", ru = "Стегозавр" }
+aliases = { en = ["stegosaurus"], he = ["סטגוזאורוס"], ru = ["стегозавр"] }
+photo_queries = ["stegosaurus dinosaur park", "stegosaurus outdoor"]
+audio_queries = ["dinosaur groan", "deep reptile sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "mammoth"
+category = "dinosaurs"
+starter = false
+wikidata_qid = "Q36715"
+titles = { en = "Mammoth", he = "ממותה", ru = "Мамонт" }
+aliases = { en = ["mammoth", "woolly mammoth"], he = ["ממותה"], ru = ["мамонт", "мамонтёнок"] }
+photo_queries = ["woolly mammoth replica outdoor", "mammoth park"]
+audio_queries = ["mammoth trumpet", "elephant deep trumpet"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+# =============================================================================
+# 9. VEHICLES & CONSTRUCTION (22)
+# =============================================================================
+
+[[packs]]
+canonical_id = "fire_truck"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q208281"
+titles = { en = "Fire Truck", he = "כבאית", ru = "Пожарная машина" }
+aliases = { en = ["fire truck", "fire engine", "firetruck", "fire apparatus"], he = ["כבאית", "משאית כיבוי", "משאית כיבוי אש", "אוטו מכבי אש", "מכבי אש"], ru = ["пожарная машина", "пожарка", "пожарный автомобиль"] }
+photo_queries = ["red fire engine truck street", "fire truck ladder emergency", "firefighter truck station"]
+audio_queries = ["fire truck siren", "fire engine siren horn", "firetruck siren passing"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "ambulance"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q180481"
+titles = { en = "Ambulance", he = "אמבולנס", ru = "Скорая помощь" }
+aliases = { en = ["ambulance", "paramedic van", "rescue ambulance"], he = ["אמבולנס", "אוטו אמבולנס", "ניידת אמבולנס", "ניידת מד\"א"], ru = ["скорая помощь", "скорая", "машина скорой помощи", "карета скорой помощи"] }
+photo_queries = ["ambulance emergency vehicle street", "paramedic ambulance flashing", "rescue ambulance van"]
+audio_queries = ["ambulance siren", "emergency ambulance siren passing", "medical siren"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "police_car"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q189166"
+titles = { en = "Police Car", he = "ניידת משטרה", ru = "Полицейская машина" }
+aliases = { en = ["police car", "cop car", "patrol car", "police cruiser", "squad car"], he = ["ניידת משטרה", "מכונית משטרה", "אוטו משטרה", "ניידת"], ru = ["полицейская машина", "машина полиции", "патрульная машина", "полиция"] }
+photo_queries = ["police patrol car street", "police cruiser lights road", "police car vehicle"]
+audio_queries = ["police siren", "police car siren wail", "patrol car siren"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "train"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q870"
+titles = { en = "Train", he = "רכבת", ru = "Поезд" }
+aliases = { en = ["train", "passenger train", "freight train", "commuter train"], he = ["רכבת", "רכבת נוסעים", "רכבת משא"], ru = ["поезд", "пассажирский поезд", "товарный поезд", "электричка"] }
+photo_queries = ["passenger train railway", "high speed train", "express train bridge"]
+audio_queries = ["train horn passing", "passenger train tracks", "train horn railway"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "steam_train"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q171043"
+titles = { en = "Steam Train", he = "רכבת קיטור", ru = "Паровоз" }
+aliases = { en = ["steam train", "steam locomotive", "choo-choo train", "choo choo", "locomotive"], he = ["רכבת קיטור", "קטר קיטור", "קטר", "רכבת צ'ו צ'ו"], ru = ["паровоз", "паровой поезд", "чух-чух", "паровозик"] }
+photo_queries = ["steam locomotive train smoke", "steam train railway bridge", "heritage steam locomotive"]
+audio_queries = ["steam train whistle", "steam locomotive chugging", "steam train horn"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "airplane"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q197"
+titles = { en = "Airplane", he = "מטוס", ru = "Самолёт" }
+aliases = { en = ["airplane", "aeroplane", "plane", "airliner", "propeller plane"], he = ["מטוס", "אווירון", "מטוס נוסעים"], ru = ["самолёт", "самолет", "аэроплан", "лайнер"] }
+photo_queries = ["Boeing 747 takeoff", "Airbus A320 flying", "Boeing 777 takeoff"]
+audio_queries = ["airplane flying overhead", "propeller airplane engine", "airliner takeoff sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "jet"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q206592"
+titles = { en = "Jet", he = "מטוס סילון", ru = "Реактивный самолёт" }
+aliases = { en = ["jet", "jet plane", "jet airplane", "fighter jet", "sonic boom"], he = ["מטוס סילון", "סילון", "מטוס קרב"], ru = ["реактивный самолёт", "реактивный самолет", "джет", "истребитель"] }
+photo_queries = ["F-16 Fighting Falcon flight", "F-22 Raptor flying", "F-15 Eagle flight"]
+audio_queries = ["fighter jet flyby", "jet aircraft flyover", "jet engine roar takeoff"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "helicopter"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q34486"
+titles = { en = "Helicopter", he = "מסוק", ru = "Вертолёт" }
+aliases = { en = ["helicopter", "chopper", "heli", "whirlybird"], he = ["מסוק", "הליקופטר"], ru = ["вертолёт", "вертолет", "вертушка"] }
+photo_queries = ["rescue helicopter flying", "Bell 412 helicopter", "Eurocopter helicopter flight"]
+audio_queries = ["helicopter flying", "helicopter rotor blades", "helicopter hover sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "dump_truck"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q754796"
+titles = { en = "Dump Truck", he = "משאית עפר", ru = "Самосвал" }
+aliases = { en = ["dump truck", "dumper", "tipper truck", "tipper"], he = ["משאית עפר", "משאית שפיכה", "משאית חול", "דאמפר"], ru = ["самосвал", "грузовик-самосвал"] }
+photo_queries = ["dump truck construction", "Caterpillar haul truck", "yellow dump truck"]
+audio_queries = ["diesel truck engine", "dump truck reversing beep", "heavy truck air brake"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "garbage_truck"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q628981"
+titles = { en = "Garbage Truck", he = "משאית זבל", ru = "Мусоровоз" }
+aliases = { en = ["garbage truck", "trash truck", "rubbish truck", "refuse truck", "bin lorry"], he = ["משאית זבל", "משאית אשפה", "אוטו זבל"], ru = ["мусоровоз", "мусорная машина"] }
+photo_queries = ["garbage truck street", "refuse collection truck", "waste collection truck"]
+audio_queries = ["garbage truck", "trash truck hydraulic", "refuse truck compactor"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "tractor"
+category = "vehicles"
+starter = true
+wikidata_qid = "Q39495"
+titles = { en = "Tractor", he = "טרקטור", ru = "Трактор" }
+aliases = { en = ["tractor", "farm tractor"], he = ["טרקטור", "טרקטור חקלאי"], ru = ["трактор", "тракторок"] }
+photo_queries = ["John Deere tractor", "farm tractor field", "red tractor farm"]
+audio_queries = ["tractor engine idling", "farm tractor diesel", "tractor driving field"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "excavator"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q182661"
+titles = { en = "Excavator", he = "מחפר", ru = "Экскаватор" }
+aliases = { en = ["excavator", "digger", "backhoe", "power shovel"], he = ["מחפר", "באגר", "מחפרון"], ru = ["экскаватор", "копатель"] }
+photo_queries = ["yellow excavator digging construction", "hydraulic excavator site"]
+audio_queries = ["excavator engine construction", "digger hydraulic sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bulldozer"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q131677"
+titles = { en = "Bulldozer", he = "דחפור", ru = "Бульдозер" }
+aliases = { en = ["bulldozer", "dozer", "crawler dozer"], he = ["דחפור", "בולדוזר"], ru = ["бульдозер"] }
+photo_queries = ["yellow bulldozer construction dirt", "crawler bulldozer site"]
+audio_queries = ["bulldozer engine", "heavy machinery bulldozer"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "motorcycle"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q34493"
+titles = { en = "Motorcycle", he = "אופנוע", ru = "Мотоцикл" }
+aliases = { en = ["motorcycle", "motorbike", "dirt bike", "harley"], he = ["אופנוע"], ru = ["мотоцикл", "мотик", "байк"] }
+photo_queries = ["motorcycle riding highway", "sport motorbike road"]
+audio_queries = ["motorcycle revving engine", "motorbike passing road"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "car"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q1420"
+titles = { en = "Car", he = "מכונית", ru = "Машина" }
+aliases = { en = ["car", "automobile", "sedan", "car horn", "car engine"], he = ["מכונית", "אוטו", "רכב", "צופר רכב"], ru = ["машина", "машинка", "автомобиль", "легковушка", "бибика"] }
+photo_queries = ["red sedan car scenic road", "automobile driving highway"]
+audio_queries = ["car horn honk", "car engine start"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "race_car"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q673687"
+titles = { en = "Race Car", he = "מכונית מרוץ", ru = "Гоночная машина" }
+aliases = { en = ["race car", "racing car", "racecar", "formula one car", "f1 car"], he = ["מכונית מרוץ", "אוטו מרוץ", "רכב מרוץ", "פורמולה 1"], ru = ["гоночная машина", "гоночный автомобиль", "болид", "формула 1"] }
+photo_queries = ["formula one race car track", "racing car circuit speed"]
+audio_queries = ["race car pass by", "formula 1 engine sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bus"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q5638"
+titles = { en = "Bus", he = "אוטובוס", ru = "Автобус" }
+aliases = { en = ["bus", "city bus", "school bus", "double-decker bus"], he = ["אוטובוס", "אוטובוס בית ספר"], ru = ["автобус", "школьный автобус"] }
+photo_queries = ["yellow school bus road", "red double decker bus street"]
+audio_queries = ["city bus engine air brakes", "bus passing street"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "boat"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q35872"
+titles = { en = "Boat", he = "סירה", ru = "Лодка" }
+aliases = { en = ["boat", "motorboat", "speedboat", "sailboat", "rowboat"], he = ["סירה", "סירת מנוע", "סירת מפרש"], ru = ["лодка", "моторная лодка", "катер", "парусник"] }
+photo_queries = ["motorboat ocean waves", "sailboat lake sunny"]
+audio_queries = ["motorboat engine water", "boat outboard motor"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "ship"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q11446"
+titles = { en = "Ship", he = "אונייה", ru = "Корабль" }
+aliases = { en = ["ship", "foghorn", "fog horn", "cruise ship", "cargo ship", "ferry", "steamboat"], he = ["אונייה", "אוניה", "ספינה", "צופר ערפל", "צופר אונייה", "מעבורת"], ru = ["корабль", "пароход", "судно", "туманный горн", "гудок корабля", "паром"] }
+photo_queries = ["cruise ship ocean harbor", "container ship sea"]
+audio_queries = ["ship foghorn", "cruise ship horn harbor"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "rocket"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q41291"
+titles = { en = "Rocket", he = "טיל", ru = "Ракета" }
+aliases = { en = ["rocket", "space rocket", "rocket launch", "spaceship", "space shuttle", "blast off"], he = ["טיל", "רקטה", "חללית", "שיגור טיל", "מעבורת חלל"], ru = ["ракета", "космическая ракета", "запуск ракеты", "космический корабль"] }
+photo_queries = ["space rocket launch pad fire", "nasa rocket liftoff"]
+audio_queries = ["rocket launch liftoff", "space shuttle launch sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bicycle_bell"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q1392523"
+titles = { en = "Bicycle Bell", he = "פעמון אופניים", ru = "Велосипедный звонок" }
+aliases = { en = ["bicycle bell", "bike bell", "bicycle", "bike"], he = ["פעמון אופניים", "זמזם אופניים", "אופניים"], ru = ["велосипедный звонок", "звонок велосипеда", "велосипед", "велик"] }
+photo_queries = ["bicycle handlebar bell", "classic bicycle park path"]
+audio_queries = ["bicycle bell ring", "bike bell ding"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "submarine"
+category = "vehicles"
+starter = false
+wikidata_qid = "Q2811"
+titles = { en = "Submarine", he = "צוללת", ru = "Подводная лодка" }
+aliases = { en = ["submarine", "sub", "sonar", "sonar ping", "submarine sonar"], he = ["צוללת", "סונאר", "פינג סונאר"], ru = ["подводная лодка", "подлодка", "субмарина", "сонар", "пинг сонара"] }
+photo_queries = ["submarine surfaced ocean", "naval submarine sea"]
+audio_queries = ["submarine sonar ping", "sonar ping underwater"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+# =============================================================================
+# 10. MUSICAL INSTRUMENTS (18)
+# =============================================================================
+
+[[packs]]
+canonical_id = "piano"
+category = "instruments"
+starter = true
+wikidata_qid = "Q5994"
+titles = { en = "Piano", he = "פסנתר", ru = "Пианино" }
+aliases = { en = ["piano", "grand piano", "upright piano", "electric piano"], he = ["פסנתר", "פסנתר כנף", "פסנתר חשמלי"], ru = ["пианино", "фортепиано", "рояль"] }
+photo_queries = ["grand piano keyboard", "Steinway grand piano", "piano keys"]
+audio_queries = ["piano chord melody", "grand piano notes", "acoustic piano riff"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "guitar"
+category = "instruments"
+starter = true
+wikidata_qid = "Q6607"
+titles = { en = "Guitar", he = "גיטרה", ru = "Гитара" }
+aliases = { en = ["guitar"], he = ["גיטרה"], ru = ["гитара"] }
+photo_queries = ["acoustic wooden guitar close up", "classical guitar strings photo", "musician playing acoustic guitar"]
+audio_queries = ["acoustic guitar strum", "guitar chord riff", "classical guitar arpeggio"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "acoustic_guitar"
+category = "instruments"
+starter = false
+wikidata_qid = "Q31561"
+titles = { en = "Acoustic Guitar", he = "גיטרה אקוסטית", ru = "Акустическая гитара" }
+aliases = { en = ["acoustic guitar", "classical guitar", "nylon guitar"], he = ["גיטרה אקוסטית", "גיטרה קלאסית"], ru = ["акустическая гитара", "классическая гитара"] }
+photo_queries = ["acoustic guitar wood body", "classical nylon guitar"]
+audio_queries = ["acoustic guitar strumming", "nylon guitar chord"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "electric_guitar"
+category = "instruments"
+starter = false
+wikidata_qid = "Q78987"
+titles = { en = "Electric Guitar", he = "גיטרה חשמלית", ru = "Электрогитара" }
+aliases = { en = ["electric guitar", "rock guitar"], he = ["גיטרה חשמלית"], ru = ["электрогитара", "электрическая гитара"] }
+photo_queries = ["electric guitar stage concert", "stratocaster electric guitar"]
+audio_queries = ["electric guitar riff", "rock guitar chord"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "violin"
+category = "instruments"
+starter = true
+wikidata_qid = "Q8355"
+titles = { en = "Violin", he = "כינור", ru = "Скрипка" }
+aliases = { en = ["violin", "fiddle"], he = ["כינור"], ru = ["скрипка", "скрипочка"] }
+photo_queries = ["Stradivarius violin", "violinist playing violin", "wooden violin bow"]
+audio_queries = ["violin solo melody", "violin bow note", "classical violin phrase"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "drums"
+category = "instruments"
+starter = true
+wikidata_qid = "Q11404"
+titles = { en = "Drums", he = "תופים", ru = "Барабаны" }
+aliases = { en = ["drums", "drum", "drum kit", "drum set", "snare drum", "kick drum"], he = ["תופים", "תוף", "מערכת תופים"], ru = ["барабаны", "барабан", "ударные", "барабанная установка"] }
+photo_queries = ["drum kit stage cymbals", "acoustic drum set concert", "drummer playing snare drum"]
+audio_queries = ["drum beat groove", "drum kit fill", "snare drum roll"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "trumpet"
+category = "instruments"
+starter = true
+wikidata_qid = "Q8338"
+titles = { en = "Trumpet", he = "חצוצרה", ru = "Труба" }
+aliases = { en = ["trumpet", "bugle", "cornet"], he = ["חצוצרה"], ru = ["труба", "музыкальная труба", "горн"] }
+photo_queries = ["brass trumpet instrument", "trumpet player jazz", "golden trumpet valves"]
+audio_queries = ["trumpet fanfare", "brass trumpet melody", "jazz trumpet note"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "saxophone"
+category = "instruments"
+starter = false
+wikidata_qid = "Q9798"
+titles = { en = "Saxophone", he = "סקסופון", ru = "Саксофон" }
+aliases = { en = ["saxophone", "sax", "tenor saxophone", "alto saxophone", "baritone saxophone"], he = ["סקסופון", "סקס"], ru = ["саксофон", "сакс"] }
+photo_queries = ["brass saxophone jazz stage", "alto saxophone close up"]
+audio_queries = ["saxophone jazz lick", "alto saxophone solo"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "flute"
+category = "instruments"
+starter = false
+wikidata_qid = "Q11405"
+titles = { en = "Flute", he = "חליל", ru = "Флейта" }
+aliases = { en = ["flute", "concert flute", "piccolo"], he = ["חליל", "חליל צד"], ru = ["флейта", "поперечная флейта"] }
+photo_queries = ["silver concert flute musician", "transverse flute close up"]
+audio_queries = ["flute melody", "concert flute solo"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "harp"
+category = "instruments"
+starter = false
+wikidata_qid = "Q47369"
+titles = { en = "Harp", he = "נבל", ru = "Арфа" }
+aliases = { en = ["harp", "concert harp", "autoharp"], he = ["נבל"], ru = ["арфа"] }
+photo_queries = ["concert harp strings orchestra", "golden pedal harp"]
+audio_queries = ["harp glissando", "harp arpeggio"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "xylophone"
+category = "instruments"
+starter = false
+wikidata_qid = "Q165666"
+titles = { en = "Xylophone", he = "קסילופון", ru = "Ксилофон" }
+aliases = { en = ["xylophone"], he = ["קסילופון"], ru = ["ксилофон"] }
+photo_queries = ["wooden xylophone mallets", "concert xylophone percussion"]
+audio_queries = ["xylophone melody", "xylophone scale notes"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "accordion"
+category = "instruments"
+starter = false
+wikidata_qid = "Q79838"
+titles = { en = "Accordion", he = "אקורדיון", ru = "Аккордеон" }
+aliases = { en = ["accordion", "concertina"], he = ["אקורדיון"], ru = ["аккордеон", "баян"] }
+photo_queries = ["piano accordion instrument", "musician playing accordion"]
+audio_queries = ["accordion chord melody", "accordion folk riff"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "cello"
+category = "instruments"
+starter = false
+wikidata_qid = "Q8371"
+titles = { en = "Cello", he = "צ'לו", ru = "Виолончель" }
+aliases = { en = ["cello", "violoncello"], he = ["צ'לו", "צלו"], ru = ["виолончель"] }
+photo_queries = ["cellist playing cello concert", "wooden cello bow"]
+audio_queries = ["cello solo note", "cello bow melody"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "clarinet"
+category = "instruments"
+starter = false
+wikidata_qid = "Q8343"
+titles = { en = "Clarinet", he = "קלרינט", ru = "Кларнет" }
+aliases = { en = ["clarinet"], he = ["קלרינט"], ru = ["кларнет"] }
+photo_queries = ["black clarinet keys orchestra", "musician playing clarinet"]
+audio_queries = ["clarinet melody", "clarinet jazz note"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "harmonica"
+category = "instruments"
+starter = false
+wikidata_qid = "Q51290"
+titles = { en = "Harmonica", he = "מפוחית", ru = "Губная гармоника" }
+aliases = { en = ["harmonica", "mouth organ", "blues harp"], he = ["מפוחית", "מפוחית פה"], ru = ["губная гармоника", "губная гармошка"] }
+photo_queries = ["blues harmonica wood table", "diatonic harmonica close up"]
+audio_queries = ["blues harmonica riff", "harmonica chord"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "tambourine"
+category = "instruments"
+starter = false
+wikidata_qid = "Q193762"
+titles = { en = "Tambourine", he = "תוף מרים", ru = "Бубен" }
+aliases = { en = ["tambourine"], he = ["תוף מרים", "טמבורין"], ru = ["бубен", "тамбурин"] }
+photo_queries = ["wooden tambourine percussion", "tambourine jingles photo"]
+audio_queries = ["tambourine shake rhythm", "tambourine hit"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "organ"
+category = "instruments"
+starter = false
+wikidata_qid = "Q1444"
+titles = { en = "Organ", he = "עוגב", ru = "Орган" }
+aliases = { en = ["organ", "pipe organ", "church organ", "hammond organ"], he = ["עוגב", "אורגן", "אורגן כנסייה"], ru = ["орган", "церковный орган", "электроорган"] }
+photo_queries = ["pipe organ cathedral pipes", "church pipe organ console"]
+audio_queries = ["pipe organ chord", "church organ melody"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "banjo"
+category = "instruments"
+starter = false
+wikidata_qid = "Q258896"
+titles = { en = "Banjo", he = "בנג'ו", ru = "Банджо" }
+aliases = { en = ["banjo"], he = ["בנג'ו", "בנגו"], ru = ["банджо"] }
+photo_queries = ["five string banjo instrument", "musician playing banjo"]
+audio_queries = ["banjo picking riff", "bluegrass banjo"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+# =============================================================================
+# 11. NATURE & WEATHER (8)
+# =============================================================================
+
+[[packs]]
+canonical_id = "thunder"
+category = "nature"
+starter = true
+wikidata_qid = "Q83301"
+titles = { en = "Thunder", he = "רעם", ru = "Гром" }
+aliases = { en = ["thunder", "thunderstorm", "thunderclap", "lightning and thunder", "storm"], he = ["רעם", "רעמים", "סופת רעמים", "ברקים ורעמים"], ru = ["гром", "гроза", "раскат грома", "гром и молния"] }
+photo_queries = ["lightning bolt storm", "thunderstorm lightning sky", "cloud to ground lightning"]
+audio_queries = ["thunderclap rumble", "thunderstorm thunder crack", "loud thunder rolling"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "rain"
+category = "nature"
+starter = true
+wikidata_qid = "Q7925"
+titles = { en = "Rain", he = "גשם", ru = "Дождь" }
+aliases = { en = ["rain", "rainfall", "raindrops", "rainstorm", "heavy rain", "city rain"], he = ["גשם", "טיפות גשם", "מטר", "גשם חזק"], ru = ["дождь", "ливень", "дождик", "шум дождя", "капли дождя"] }
+photo_queries = ["raindrops puddle", "rain drops leaf", "raindrops window"]
+audio_queries = ["heavy rain falling", "rain sound ambience", "raindrops on roof"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "ocean_waves"
+category = "nature"
+starter = true
+wikidata_qid = "Q165848"
+titles = { en = "Ocean Waves", he = "גלי ים", ru = "Океанские волны" }
+aliases = { en = ["ocean", "ocean waves", "sea waves", "waves", "beach waves", "surf", "sea"], he = ["ים", "גלים", "גלי ים", "אוקיינוס", "רחש גלים", "חוף ים"], ru = ["океан", "волны", "морские волны", "шум моря", "прибой", "море"] }
+photo_queries = ["ocean wave breaking", "sea waves beach sunset", "surf waves coast"]
+audio_queries = ["ocean waves crashing beach", "sea waves shore", "ocean surf ambience"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "wind"
+category = "nature"
+starter = false
+wikidata_qid = "Q7094"
+titles = { en = "Wind", he = "רוח", ru = "Ветер" }
+aliases = { en = ["wind", "blowing wind", "howling wind", "gust", "breeze"], he = ["רוח", "משב רוח", "רוח שורקת", "סופת רוח"], ru = ["ветер", "шум ветра", "порыв ветра", "завывание ветра"] }
+photo_queries = ["wind blowing wheat field grass", "windy trees coastal storm"]
+audio_queries = ["howling wind blowing", "strong wind trees"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "river"
+category = "nature"
+starter = false
+wikidata_qid = "Q4022"
+titles = { en = "River", he = "נהר", ru = "Река" }
+aliases = { en = ["river", "stream", "babbling brook", "brook", "creek", "flowing stream"], he = ["נהר", "נחל", "פלג מים", "נחל מפכה", "מים זורמים"], ru = ["река", "ручей", "речка", "журчание ручья", "поток воды"] }
+photo_queries = ["mountain river stream forest", "babbling brook rocks nature"]
+audio_queries = ["babbling brook stream", "flowing river water"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "crackling_fire"
+category = "nature"
+starter = false
+wikidata_qid = "Q3196"
+titles = { en = "Crackling Fire", he = "מדורה", ru = "Треск огня" }
+aliases = { en = ["crackling fire", "fireplace", "campfire", "bonfire", "fire", "hearth"], he = ["מדורה", "אש", "אח בוערת", "קמין", "פצפוץ אש"], ru = ["огонь", "костёр", "костер", "камин", "треск огня", "треск костра"] }
+photo_queries = ["burning campfire logs flames", "cozy wood fireplace glowing"]
+audio_queries = ["campfire crackling fire", "fireplace wood crackling"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "waterfall"
+category = "nature"
+starter = false
+wikidata_qid = "Q34038"
+titles = { en = "Waterfall", he = "מפל מים", ru = "Водопад" }
+aliases = { en = ["waterfall", "cascade", "rushing waterfall"], he = ["מפל", "מפל מים"], ru = ["водопад", "шум водопада"] }
+photo_queries = ["waterfall lush green canyon", "rushing waterfall iceland"]
+audio_queries = ["waterfall rushing water", "loud waterfall sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "volcano"
+category = "nature"
+starter = false
+wikidata_qid = "Q8072"
+titles = { en = "Volcano", he = "הר געש", ru = "Вулкан" }
+aliases = { en = ["volcano", "volcanic eruption", "erupting volcano", "lava eruption"], he = ["הר געש", "התפרצות הר געש", "לבה"], ru = ["вулкан", "извержение вулкана"] }
+photo_queries = ["volcano lava eruption night", "glowing lava volcano crater"]
+audio_queries = ["volcano eruption rumble", "lava bubbling rumble"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+# =============================================================================
+# 12. HOUSEHOLD, TOOLS & EVERYDAY OBJECTS (19)
+# =============================================================================
+
+[[packs]]
+canonical_id = "hammer"
+category = "household"
+starter = true
+wikidata_qid = "Q25294"
+titles = { en = "Hammer", he = "פטיש", ru = "Молоток" }
+aliases = { en = ["hammer", "hammering", "nail hammering", "pounding nail"], he = ["פטיש", "דפיקת פטיש", "דפיקה בפטיש"], ru = ["молоток", "стук молотка", "забивание гвоздя"] }
+photo_queries = ["claw hammer", "carpenter hammer", "hammer woodworking"]
+audio_queries = ["hammering nail wood", "hammer hit nail", "carpenter hammer pounding"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "saw"
+category = "household"
+starter = false
+wikidata_qid = "Q52154"
+titles = { en = "Saw", he = "מסור", ru = "Пила" }
+aliases = { en = ["saw", "hand saw", "wood saw", "sawing wood", "chainsaw"], he = ["מסור", "ניסור", "מסור עץ", "מסור חשמלי"], ru = ["пила", "ножовка", "пиление", "бензопила"] }
+photo_queries = ["carpenter hand saw cutting wood", "woodworking saw sawdust bench"]
+audio_queries = ["hand saw cutting wood", "sawing wood sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "drill"
+category = "household"
+starter = false
+wikidata_qid = "Q58964"
+titles = { en = "Drill", he = "מקדחה", ru = "Дрель" }
+aliases = { en = ["drill", "power drill", "cordless drill", "electric drill"], he = ["מקדחה", "קידוח", "מברגה"], ru = ["дрель", "сверление", "шуруповёрт", "шуруповерт"] }
+photo_queries = ["cordless power drill wood workshop", "electric drill carpenter"]
+audio_queries = ["power drill whirring", "electric drill sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "doorbell"
+category = "household"
+starter = true
+wikidata_qid = "Q384459"
+titles = { en = "Doorbell", he = "פעמון דלת", ru = "Дверной звонок" }
+aliases = { en = ["doorbell", "door bell", "ding dong", "ding-dong", "front door bell"], he = ["פעמון דלת", "פעמון כניסה", "פעמון בדלת", "דינג דונג"], ru = ["дверной звонок", "звонок в дверь", "динь-дон"] }
+photo_queries = ["doorbell", "door bell button", "house doorbell"]
+audio_queries = ["doorbell ding dong", "front door bell chime", "doorbell ring sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "alarm_clock"
+category = "household"
+starter = false
+wikidata_qid = "Q212758"
+titles = { en = "Alarm Clock", he = "שעון מעורר", ru = "Будильник" }
+aliases = { en = ["alarm clock", "wake up alarm", "morning alarm", "alarm ringing"], he = ["שעון מעורר", "צלצול שעון מעורר"], ru = ["будильник", "звонок будильника"] }
+photo_queries = ["twin bell alarm clock bedside", "vintage analog alarm clock"]
+audio_queries = ["alarm clock ringing", "mechanical alarm clock bell"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "ticking_clock"
+category = "household"
+starter = false
+wikidata_qid = "Q376"
+titles = { en = "Ticking Clock", he = "שעון מתקתק", ru = "Тиканье часов" }
+aliases = { en = ["ticking clock", "clock ticking", "tick tock", "tick-tock", "grandfather clock", "wall clock"], he = ["שעון מתקתק", "תקתוק שעון", "תיק תק", "שעון קיר", "שעון אורלוגין"], ru = ["тиканье часов", "тик-так", "часы тикают", "настенные часы"] }
+photo_queries = ["antique pendulum clock face", "wooden wall clock closeup"]
+audio_queries = ["clock ticking tick tock", "grandfather clock ticking"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "telephone"
+category = "household"
+starter = false
+wikidata_qid = "Q11035"
+titles = { en = "Telephone", he = "טלפון", ru = "Телефон" }
+aliases = { en = ["telephone", "phone ringing", "telephone ring", "rotary phone", "landline"], he = ["טלפון", "צלצול טלפון", "טלפון מצלצל", "טלפון חוגה"], ru = ["телефон", "телефонный звонок", "звонок телефона", "телефон звонит"] }
+photo_queries = ["vintage rotary telephone desk", "classic red telephone"]
+audio_queries = ["rotary telephone ringing", "old phone ring"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "vacuum_cleaner"
+category = "household"
+starter = false
+wikidata_qid = "Q101674"
+titles = { en = "Vacuum Cleaner", he = "שואב אבק", ru = "Пылесос" }
+aliases = { en = ["vacuum cleaner", "vacuum", "hoover"], he = ["שואב אבק", "שואב"], ru = ["пылесос", "шум пылесоса"] }
+photo_queries = ["vacuum cleaner carpet living room", "upright vacuum cleaner home"]
+audio_queries = ["vacuum cleaner running", "vacuum cleaner sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "blender"
+category = "household"
+starter = false
+wikidata_qid = "Q501862"
+titles = { en = "Blender", he = "בלנדר", ru = "Блендер" }
+aliases = { en = ["blender", "kitchen blender", "food blender", "smoothie blender"], he = ["בלנדר", "מערבל", "מיקסר"], ru = ["блендер", "миксер"] }
+photo_queries = ["kitchen smoothie blender fruit", "glass countertop blender"]
+audio_queries = ["kitchen blender whirring", "blender running sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "microwave"
+category = "household"
+starter = false
+wikidata_qid = "Q127956"
+titles = { en = "Microwave", he = "מיקרוגל", ru = "Микроволновка" }
+aliases = { en = ["microwave", "microwave oven", "microwave beep", "microwave ding"], he = ["מיקרוגל", "צפצוף מיקרוגל"], ru = ["микроволновка", "микроволновая печь", "свч"] }
+photo_queries = ["microwave oven kitchen counter", "stainless microwave kitchen"]
+audio_queries = ["microwave oven beep", "microwave hum ding"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "camera_shutter"
+category = "household"
+starter = false
+wikidata_qid = "Q15328"
+titles = { en = "Camera Shutter", he = "מצלמה", ru = "Затвор камеры" }
+aliases = { en = ["camera shutter", "camera", "camera click", "shutter click", "taking a photo"], he = ["מצלמה", "תריס מצלמה", "קליק מצלמה", "צילום"], ru = ["фотоаппарат", "затвор камеры", "щелчок камеры", "щелчок фотоаппарата"] }
+photo_queries = ["dslr camera lens close up", "vintage slr film camera"]
+audio_queries = ["camera shutter click", "slr camera shutter"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "whistle"
+category = "household"
+starter = false
+wikidata_qid = "Q204917"
+titles = { en = "Whistle", he = "משרוקית", ru = "Свисток" }
+aliases = { en = ["whistle", "referee whistle", "sports whistle", "whistling"], he = ["משרוקית", "שריקה", "משרוקית שופט"], ru = ["свисток", "свист", "судейский свисток"] }
+photo_queries = ["metal referee sports whistle", "brass whistle lanyard"]
+audio_queries = ["referee whistle blow", "sports pea whistle"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bell"
+category = "household"
+starter = false
+wikidata_qid = "Q101401"
+titles = { en = "Bell", he = "פעמון", ru = "Колокол" }
+aliases = { en = ["bell", "hand bell", "school bell", "church bell", "ringing bell", "desk bell"], he = ["פעמון", "פעמון יד", "פעמון בית ספר", "פעמון כנסייה", "צלצול פעמון"], ru = ["колокол", "колокольчик", "звон колокола", "школьный звонок", "ручной колокольчик"] }
+photo_queries = ["bronze church bell tower", "brass hand bell wood"]
+audio_queries = ["church bell ringing", "brass hand bell chime"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "fireworks"
+category = "household"
+starter = false
+wikidata_qid = "Q127933"
+titles = { en = "Fireworks", he = "זיקוקים", ru = "Фейерверк" }
+aliases = { en = ["fireworks", "firework", "firecrackers", "pyrotechnics"], he = ["זיקוקים", "זיקוקי דינור", "זיקוק"], ru = ["фейерверк", "салют", "петарды"] }
+photo_queries = ["colorful fireworks night sky", "fireworks festival reflection"]
+audio_queries = ["fireworks exploding sky", "firework burst crackle"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "applause"
+category = "household"
+starter = false
+wikidata_qid = "Q176554"
+titles = { en = "Applause", he = "מחיאות כפיים", ru = "Аплодисменты" }
+aliases = { en = ["applause", "clapping", "clap", "hand clap", "ovation", "cheering and clapping"], he = ["מחיאות כפיים", "כפיים", "למחוא כפיים", "תשואות"], ru = ["аплодисменты", "хлопки в ладоши", "хлопать в ладоши", "овации"] }
+photo_queries = ["concert audience clapping hands", "theater applause crowd"]
+audio_queries = ["audience applause clapping", "crowd cheering applause"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "laughter"
+category = "household"
+starter = false
+wikidata_qid = "Q170585"
+titles = { en = "Laughter", he = "צחוק", ru = "Смех" }
+aliases = { en = ["laughter", "laugh", "laughing", "giggle", "chuckle", "cackle"], he = ["צחוק", "צחקוק", "לצחוק", "גיחוך"], ru = ["смех", "хохот", "хихиканье", "смеяться"] }
+photo_queries = ["happy child laughing outdoor", "friends laughing park"]
+audio_queries = ["child giggling laughter", "happy laughter sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "sneeze"
+category = "household"
+starter = false
+wikidata_qid = "Q35830"
+titles = { en = "Sneeze", he = "עיטוש", ru = "Чихание" }
+aliases = { en = ["sneeze", "sneezing", "achoo", "atishoo"], he = ["עיטוש", "אפצ'י", "להתעטש"], ru = ["чихание", "чих", "апчхи", "чихнуть"] }
+photo_queries = ["dandelion seeds blowing breeze", "tissues box table"]
+audio_queries = ["human sneeze achoo", "sneeze sound effect"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "yawn"
+category = "household"
+starter = false
+wikidata_qid = "Q182180"
+titles = { en = "Yawn", he = "פיהוק", ru = "Зевок" }
+aliases = { en = ["yawn", "yawning"], he = ["פיהוק", "לפהק"], ru = ["зевок", "зевание", "зевать"] }
+photo_queries = ["sleepy cat yawning wide", "lion yawning afternoon"]
+audio_queries = ["human yawn tired", "yawning sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "snoring"
+category = "household"
+starter = false
+wikidata_qid = "Q191779"
+titles = { en = "Snoring", he = "נחירות", ru = "Храп" }
+aliases = { en = ["snoring", "snore", "snort"], he = ["נחירות", "נחירה", "לנחור"], ru = ["храп", "храпеть", "всхрап"] }
+photo_queries = ["sleeping dog cozy bed", "cozy pillow bedroom morning"]
+audio_queries = ["snoring sleeping sound", "loud snore"]
+preferred_photo_sources = ["wikimedia", "openverse"]

@@ -203,6 +203,7 @@ pub struct SoundPackTileView {
 /// One installed character Pack tile in the Character Library (compact downscaled portrait thumb).
 #[derive(Debug, Clone, Default)]
 pub struct CharacterTileView {
+    pub family_group_included: bool,
     pub id: String,
     pub name: String,
     pub bg: Color,
@@ -240,6 +241,17 @@ pub struct HomeTileView {
     pub kind: String,
     pub on: bool,
     pub detail: String,
+    pub level: i32,
+    pub available: bool,
+}
+
+#[derive(Clone)]
+pub struct FamilySpriteView {
+    pub id: String,
+    pub name: String,
+    pub image: Image,
+    pub slot: crate::presence::GatheringSlot,
+    pub leaving: bool,
 }
 
 /// One quick scene pill on the v0 Home App.
@@ -262,6 +274,7 @@ pub struct YouTubeVideoView {
 /// Snapshot of the v0 Quack Settings page (`page == "quack-settings"`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuackSettingsView {
+    pub presence_auto_sync: bool,
     pub clock_face: String,
     pub apps_layout: String,
     pub speech_pace: String,
@@ -287,6 +300,10 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn get_state(&self) -> String;
     fn set_page(&self, s: &str);
     fn get_page(&self) -> String;
+    #[cfg(feature = "qa")]
+    fn qa_snapshot(&self) -> serde_json::Value;
+    #[cfg(feature = "qa")]
+    fn qa_open_control(&self);
     fn get_dialog(&self) -> String;
     fn set_dialog(&self, s: &str);
     fn set_pose(&self, i: Image);
@@ -388,6 +405,18 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_update_result_seen(&self, f: impl Fn() + 'static);
     fn on_camera_shoot(&self, f: impl Fn() + 'static);
     fn on_photo_open(&self, f: impl Fn(usize) + 'static);
+    fn on_control_refresh(&self, f: impl Fn() + 'static);
+    fn on_night_toggled(&self, f: impl Fn(bool) + 'static);
+    fn set_volume_level(&self, percent: u8);
+    fn set_sounds_pinned(&self, pinned: bool);
+    fn on_sounds_active_pin_toggled(&self, f: impl Fn() + 'static);
+    fn set_dial_name(&self, name: &str);
+    fn show_pack_ready(&self, announcement: &str);
+    fn set_cameras_available(&self, available: bool);
+    fn on_camera_action(&self, f: impl Fn(String, i32, String) + 'static);
+    #[cfg(target_os = "linux")]
+    fn set_camera_wall(&self, view: &crate::cameras::CameraWallView);
+
     fn on_control_opened(&self, f: impl Fn() + 'static);
     fn on_control_volume(&self, f: impl Fn(i32) + 'static);
     fn on_control_brightness(&self, f: impl Fn(i32) + 'static);
@@ -536,6 +565,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
 
     // ---- Project Quack shell controls ----
     fn set_character_visible(&self, visible: bool);
+    fn set_quack_character_managed(&self, managed: bool);
     fn get_character_visible(&self) -> bool;
     fn on_character_visible_changed(&self, f: impl Fn(bool) + 'static);
     fn set_character_id(&self, id: &str);
@@ -552,6 +582,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn upsert_character_tile(&self, tile: CharacterTileView) -> usize;
     fn character_tile_count(&self) -> usize;
     fn set_character_ready_text(&self, text: &str);
+    fn on_presence_auto_sync_changed(&self, f: impl Fn(bool) + 'static);
+    fn on_family_group_toggled(&self, f: impl Fn(String, bool) + 'static);
     fn on_character_enabled_toggled(&self, f: impl Fn(String, bool) + 'static);
     fn set_jobs(&self, jobs: &[JobCardView]);
     fn set_jobs_sheet_open(&self, open: bool);
@@ -590,6 +622,23 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
 
     // ---- Project Quack v0 Apps & Optional Calendar Glance ----
     fn set_calendar_glance(&self, shown: bool, title: &str, when: &str);
+    fn set_family_stage(&self, sprites: &[FamilySpriteView]);
+    fn set_home_presence(&self, roster: Option<&crate::presence::PresenceRoster>, connection: &str);
+    fn set_home_rooms(&self, rooms: &[String]);
+    fn set_home_guest_available(&self, available: bool);
+    fn set_youtube_link_status(&self, status: &str, linked: bool);
+    fn home_room(&self) -> String;
+    fn on_home_room_selected(&self, f: impl Fn() + 'static);
+    fn on_home_level_changed(&self, f: impl Fn(String, i32) + 'static);
+    fn on_home_guest_changed(&self, f: impl Fn(bool) + 'static);
+    fn on_home_retry(&self, f: impl Fn() + 'static);
+    fn set_camera_privacy(&self, state: &crate::camera_ui::CameraUiState);
+    fn on_camera_allow_changed(&self, f: impl Fn(bool) + 'static);
+    fn camera_allow(&self) -> bool;
+    fn on_youtube_viewer_clicked(&self, f: impl Fn() + 'static);
+    fn set_youtube_link(&self, url: &str, qr: Image);
+    fn youtube_link_open(&self) -> bool;
+    fn on_youtube_link_cancelled(&self, f: impl Fn() + 'static);
     fn set_home_tiles(&self, tiles: &[HomeTileView]);
     fn set_home_scenes(&self, scenes: &[HomeSceneView]);
     fn on_home_tile_toggled(&self, f: impl Fn(String) + 'static);
@@ -701,6 +750,55 @@ macro_rules! impl_screen {
             fn set_page(&self, s: &str) {
                 $m::CompanionWindow::set_page(self, s.into())
             }
+            #[cfg(feature = "qa")]
+            fn qa_open_control(&self) {
+                self.invoke_control_opened();
+            }
+
+            #[cfg(feature = "qa")]
+            fn qa_snapshot(&self) -> serde_json::Value {
+                use slint::Model as _;
+                let tiles = self.get_home_tiles();
+                serde_json::json!({
+                    "page": self.get_page().as_str(),
+                    "state": self.get_state().as_str(),
+                    "control_open": self.get_control_open(),
+                    "control_dragging": self.get_control_dragging(),
+                    "control_drag_y": self.get_control_drag_y(),
+                    "control_visible": self.get_qa_control_visible(),
+                    "control_y": self.get_qa_control_y(),
+                    "night": self.get_night(),
+                    "dnd": self.get_dnd(),
+                    "dnd_prop": self.get_qa_dnd_prop_visible(),
+                    "volume_shown": self.get_volume_shown(),
+                    "volume": self.get_quack_volume(),
+                    "brightness": self.get_quack_brightness(),
+                    "character_visible": self.get_character_visible(),
+                    "character_ready": self.get_character_visible() && self.get_pose().size().width > 0,
+                    "character_thumbnails": self.get_character_library_tiles().iter().filter(|tile| tile.thumb.size().width > 0).count(),
+                    "sounds_thumbnails": self.get_sounds_library_packs().iter().filter(|tile| tile.thumb.size().width > 0).count(),
+                    "family_gathering": self.get_qa_gathering_active(),
+                    "home_tile_count": tiles.row_count(),
+                    "home_entity_types": tiles.iter().filter_map(|tile| {
+                        tile.id.split_once('.').map(|(domain, _)| domain.to_string())
+                    }).collect::<Vec<_>>(),
+                    "home_room": self.get_home_room().as_str(),
+                    "presence_names": self.get_home_people().iter().map(|p| p.name.to_string()).collect::<Vec<_>>(),
+                    "voice_heard": self.get_heard().as_str(),
+                    "voice_answer": self.get_answer().as_str(),
+                    "voice_error_visible": self.get_qa_voice_error_visible(),
+                    "voice_error": if self.get_qa_voice_error_visible() { self.get_phrase_error().to_string() } else { String::new() },
+                    "sounds_title": self.get_sounds_title().as_str(),
+                    "sounds_subtitle": self.get_sounds_subtitle().as_str(),
+                    "sounds_fullbleed": self.get_sounds_fullbleed(),
+                    "sounds_image_ready": self.get_sounds_image().size().width > 0,
+                    "youtube_title": self.get_youtube_current_title().as_str(),
+                    "youtube_subtitle": self.get_youtube_current_channel().as_str(),
+                    "youtube_link_status": self.get_youtube_link_status().as_str(),
+                    "apps_layout": self.get_apps_layout().as_str(),
+                })
+            }
+
             fn get_page(&self) -> String {
                 $m::CompanionWindow::get_page(self).into()
             }
@@ -1251,6 +1349,56 @@ macro_rules! impl_screen {
             fn on_control_tile(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_control_tile(self, move |k| f(k.into()))
             }
+            fn on_control_refresh(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_control_refresh(self, f);
+            }
+            fn on_night_toggled(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_night_toggled(self, f);
+            }
+            fn set_volume_level(&self, percent: u8) {
+                $m::CompanionWindow::set_volume(self, i32::from(percent));
+            }
+            fn set_sounds_pinned(&self, pinned: bool) {
+                $m::CompanionWindow::set_sounds_pinned(self, pinned);
+            }
+            fn on_sounds_active_pin_toggled(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_sounds_active_pin_toggled(self, f);
+            }
+            fn set_cameras_available(&self, available: bool) {
+                $m::CompanionWindow::set_cameras_available(self, available);
+            }
+            fn on_camera_action(&self, f: impl Fn(String, i32, String) + 'static) {
+                $m::CompanionWindow::on_camera_action(self, move |action, slot, name| {
+                    f(action.to_string(), slot, name.to_string());
+                });
+            }
+            #[cfg(target_os = "linux")]
+            fn set_camera_wall(&self, view: &crate::cameras::CameraWallView) {
+                let rows = view.tiles.iter().map(|tile| $m::CameraTile {
+                    id: tile.id.as_str().into(),
+                    name: tile.name.as_str().into(),
+                    status: tile.status.as_str().into(),
+                    frame: tile.frame.clone().map(Image::from_rgba8).unwrap_or_default(),
+                    has_frame: tile.frame.is_some(),
+                    has_audio: tile.has_audio,
+                    unmuted: tile.unmuted,
+                    retry_seconds: tile.retry_seconds,
+                }).collect::<Vec<_>>();
+                let choices = view.choices.iter().map(|(id, name)| $m::CameraChoice {
+                    id: id.as_str().into(), name: name.as_str().into(),
+                    thumbnail: Image::default(), has_thumbnail: false,
+                }).collect::<Vec<_>>();
+                $m::CompanionWindow::set_camera_wall_tiles(self, model!(rows));
+                $m::CompanionWindow::set_camera_wall_choices(self, model!(choices));
+                $m::CompanionWindow::set_camera_wall_layout(self, view.layout as i32);
+                $m::CompanionWindow::set_camera_wall_monitor(self, view.constant_monitor);
+            }
+            fn show_pack_ready(&self, announcement: &str) {
+                $m::CompanionWindow::invoke_show_pack_ready(self, announcement.into());
+            }
+            fn set_dial_name(&self, name: &str) {
+                $m::CompanionWindow::set_youtube_dial_name(self, name.into());
+            }
             fn on_control_opened(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_control_opened(self, f)
             }
@@ -1702,6 +1850,9 @@ macro_rules! impl_screen {
             fn set_character_visible(&self, visible: bool) {
                 $m::CompanionWindow::set_character_visible(self, visible)
             }
+            fn set_quack_character_managed(&self, managed: bool) {
+                $m::CompanionWindow::set_quack_character_managed(self, managed);
+            }
             fn get_character_visible(&self) -> bool {
                 $m::CompanionWindow::get_character_visible(self)
             }
@@ -1784,6 +1935,7 @@ macro_rules! impl_screen {
                 let rows: Vec<$m::CharacterTile> = tiles
                     .iter()
                     .map(|t| $m::CharacterTile {
+                        family_group_included: t.family_group_included,
                         id: t.id.as_str().into(),
                         name: t.name.as_str().into(),
                         bg: t.bg,
@@ -1800,6 +1952,7 @@ macro_rules! impl_screen {
             }
             fn upsert_character_tile(&self, tile: CharacterTileView) -> usize {
                 let row = $m::CharacterTile {
+                    family_group_included: tile.family_group_included,
                     id: tile.id.as_str().into(),
                     name: tile.name.as_str().into(),
                     bg: tile.bg,
@@ -1833,6 +1986,14 @@ macro_rules! impl_screen {
             }
             fn set_character_ready_text(&self, text: &str) {
                 $m::CompanionWindow::set_character_ready_text(self, text.into())
+            }
+            fn on_presence_auto_sync_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_presence_auto_sync_changed(self, f)
+            }
+            fn on_family_group_toggled(&self, f: impl Fn(String, bool) + 'static) {
+                $m::CompanionWindow::on_family_group_toggled(self, move |id, included| {
+                    f(id.into(), included)
+                })
             }
             fn on_character_enabled_toggled(&self, f: impl Fn(String, bool) + 'static) {
                 $m::CompanionWindow::on_character_enabled_toggled(self, move |id, en| {
@@ -1985,28 +2146,93 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_calendar_glance_title(self, title.into());
                 $m::CompanionWindow::set_calendar_glance_when(self, when.into());
             }
+            fn set_family_stage(&self, sprites: &[FamilySpriteView]) {
+                let rows = sprites.iter().map(|sprite| $m::FamilySprite {
+                    id: sprite.id.as_str().into(), name: sprite.name.as_str().into(),
+                    sprite: sprite.image.clone(), left: sprite.slot.x as f32, top: sprite.slot.y as f32,
+                    w: sprite.slot.width as f32, h: sprite.slot.height as f32,
+                    z_order: sprite.slot.z_order, leaving: sprite.leaving,
+                }).collect::<Vec<_>>();
+                $m::CompanionWindow::set_family_sprites(self, model!(rows));
+            }
+            fn set_home_presence(&self, roster: Option<&crate::presence::PresenceRoster>, connection: &str) {
+                use crate::presence::PresenceSource;
+                let rows = roster.into_iter().flat_map(|roster| roster.display_entries()).map(|entry| $m::MintPresence {
+                    id: entry.entity_id.as_str().into(), name: entry.name.as_str().into(),
+                    kind: if entry.source == PresenceSource::PetFlag { "pet" } else { "person" }.into(),
+                    home: entry.home,
+                }).collect::<Vec<_>>();
+                $m::CompanionWindow::set_home_people(self, model!(rows));
+                $m::CompanionWindow::set_home_connection(self, connection.into());
+                $m::CompanionWindow::set_home_guest_mode(self, roster.is_some_and(|roster| roster.guest_mode));
+            }
+            fn set_home_rooms(&self, rooms: &[String]) {
+                let rows = rooms.iter().map(|room| $m::MintRoom {
+                    id: room.as_str().into(), name: room.as_str().into(),
+                }).collect::<Vec<_>>();
+                $m::CompanionWindow::set_home_rooms(self, model!(rows));
+            }
+            fn set_home_guest_available(&self, available: bool) {
+                $m::CompanionWindow::set_home_guest_available(self, available);
+            }
+            fn set_youtube_link_status(&self, status: &str, linked: bool) {
+                $m::CompanionWindow::set_youtube_link_status(self, status.into());
+                $m::CompanionWindow::set_youtube_linked(self, linked);
+            }
+            fn home_room(&self) -> String {
+                $m::CompanionWindow::get_home_room(self).into()
+            }
+            fn on_home_room_selected(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_home_room_selected(self, f)
+            }
+            fn on_home_level_changed(&self, f: impl Fn(String, i32) + 'static) {
+                $m::CompanionWindow::on_home_level_changed(self, move |id, level| f(id.into(), level))
+            }
+            fn on_home_guest_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_home_guest_changed(self, f)
+            }
+            fn on_home_retry(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_home_retry(self, f)
+            }
+            fn set_camera_privacy(&self, state: &crate::camera_ui::CameraUiState) {
+                $m::CompanionWindow::set_camera_streaming(self, state.streaming_active);
+                $m::CompanionWindow::set_camera_toast(self, state.toast_message.as_deref().unwrap_or("").into());
+                $m::CompanionWindow::set_camera_privacy_available(self, state.hardware_present);
+                $m::CompanionWindow::set_camera_allow(self, state.allow_camera);
+                $m::CompanionWindow::set_camera_privacy_status(self, state.status_label.as_str().into());
+            }
+            fn on_camera_allow_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_camera_allow_changed(self, f)
+            }
+            fn camera_allow(&self) -> bool {
+                $m::CompanionWindow::get_camera_allow(self)
+            }
+            fn on_youtube_viewer_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_viewer_clicked(self, f)
+            }
+            fn set_youtube_link(&self, url: &str, qr: Image) {
+                $m::CompanionWindow::set_youtube_link_url(self, url.into());
+                $m::CompanionWindow::set_youtube_link_qr(self, qr);
+            }
+            fn youtube_link_open(&self) -> bool {
+                $m::CompanionWindow::get_youtube_link_overlay_open(self)
+            }
+            fn on_youtube_link_cancelled(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_link_cancelled(self, f)
+            }
             fn set_home_tiles(&self, tiles: &[HomeTileView]) {
-                let rows: Vec<$m::HomeTileRow> = tiles
-                    .iter()
-                    .map(|t| $m::HomeTileRow {
-                        id: t.id.as_str().into(),
-                        name: t.name.as_str().into(),
-                        room: t.room.as_str().into(),
-                        kind: t.kind.as_str().into(),
-                        on: t.on,
-                        detail: t.detail.as_str().into(),
-                    })
-                    .collect();
+                let rows: Vec<$m::MintDevice> = tiles.iter().map(|tile| $m::MintDevice {
+                    id: tile.id.as_str().into(), name: tile.name.as_str().into(),
+                    room: tile.room.as_str().into(), kind: tile.kind.as_str().into(),
+                    on: tile.on, detail: tile.detail.as_str().into(), level: tile.level,
+                    available: tile.available, pending: false,
+                }).collect();
                 $m::CompanionWindow::set_home_tiles(self, model!(rows));
             }
             fn set_home_scenes(&self, scenes: &[HomeSceneView]) {
-                let rows: Vec<$m::HomeSceneRow> = scenes
-                    .iter()
-                    .map(|s| $m::HomeSceneRow {
-                        id: s.id.as_str().into(),
-                        name: s.name.as_str().into(),
-                    })
-                    .collect();
+                let rows: Vec<$m::MintScene> = scenes.iter().map(|scene| $m::MintScene {
+                    id: scene.id.as_str().into(), name: scene.name.as_str().into(), active: false,
+                }).collect();
                 $m::CompanionWindow::set_home_scenes(self, model!(rows));
             }
             fn on_home_tile_toggled(&self, f: impl Fn(String) + 'static) {
@@ -2098,6 +2324,7 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_music_lyric_next2(self, next2.into());
             }
             fn set_quack_settings(&self, v: &QuackSettingsView) {
+                $m::CompanionWindow::set_presence_auto_sync(self, v.presence_auto_sync);
                 $m::CompanionWindow::set_clock_face(self, v.clock_face.as_str().into());
                 $m::CompanionWindow::set_apps_layout(self, v.apps_layout.as_str().into());
                 $m::CompanionWindow::set_quack_speech_pace(self, v.speech_pace.as_str().into());

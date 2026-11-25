@@ -8,6 +8,7 @@
 //! `adk-tool`, `adk-plugin`, `adk-session`, `adk-eval`) with zero WebRTC/LiveKit/Opus bloat.
 
 pub mod calendar_ical;
+pub mod cameras;
 pub mod character;
 pub mod character_pipeline;
 pub mod cloud_media;

@@ -5,7 +5,7 @@
 //!
 //! Mirrors `src/sounds_pipeline.rs`:
 //! - Pluggable `CharacterKitProvider` trait (`FixtureCharacterKitProvider` for deterministic tests,
-//!   `SkillCommandCharacterKitProvider` pointing at `/opt/quack-private/skills/quack-character-kit/`).
+//!   `SkillCommandCharacterKitProvider` configured with `QUACK_CHARACTER_KIT_SKILL_DIR`).
 //! - Request deduplication / coalescing for identical pending character IDs returning the same `job_id`.
 //! - Strict validation in staging before atomic rename into `characters_dir/<id>/`:
 //!   - `character.toml`: `format = 1`, matching `id`, non-empty `name`, valid `#rrggbb` `colors.background`,
@@ -108,7 +108,7 @@ impl CharacterKitProvider for FixtureCharacterKitProvider {
                 "id = \"{id}\"\n",
                 "name = \"{name}\"\n",
                 "license = \"CC0-1.0\"\n",
-                "authors = [\"quack-ops\"]\n",
+                "authors = [\"Project Quack\"]\n",
                 "languages = [\"en\"]\n",
                 "wake_word = \"Okay {name}\"\n",
                 "crop = [{cx0}, {cy0}, {cx1}, {cy1}]\n",
@@ -156,7 +156,7 @@ impl CharacterKitProvider for FixtureCharacterKitProvider {
     }
 }
 
-/// Skill-backed provider pointing at `/opt/quack-private/skills/quack-character-kit/`
+/// Skill-backed provider configured with `QUACK_CHARACTER_KIT_SKILL_DIR`.
 /// for future real on-demand family character kit generation (bounded with timeout).
 pub struct SkillCommandCharacterKitProvider {
     pub skill_dir: PathBuf,
@@ -166,7 +166,9 @@ pub struct SkillCommandCharacterKitProvider {
 impl Default for SkillCommandCharacterKitProvider {
     fn default() -> Self {
         Self {
-            skill_dir: PathBuf::from("/opt/quack-private/skills/quack-character-kit"),
+            skill_dir: std::env::var_os("QUACK_CHARACTER_KIT_SKILL_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("skills/quack-character-kit")),
             timeout: Duration::from_secs(300),
         }
     }

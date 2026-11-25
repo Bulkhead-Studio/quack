@@ -4,7 +4,7 @@
 //! Spec-compliant inbound JSON-RPC 2.0 MCP Server (stdio + Streamable HTTP).
 //!
 //! Speaks protocol versions `2025-11-25`, `2025-06-18`, and `2025-03-26`, extending the
-//! lean pattern of `/opt/quack/crates/brain/src/mcp.rs` with zero extra web-framework
+//! lean pattern of `crates/brain/src/mcp.rs` with zero extra web-framework
 //! bloat. Exposes Quack's exact unified Rust Tool Registry with caller principal enforcement
 //! and Gemini-safe JSON schema verification.
 
@@ -199,20 +199,39 @@ pub async fn bind_http(bind_addr: &str) -> std::io::Result<(TcpListener, SocketA
 }
 
 /// Serve Streamable HTTP MCP requests until the listener fails or task is aborted.
+pub type LoopbackTool = Arc<
+    dyn Fn(String, Value) -> std::pin::Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>
+        + Send + Sync,
+>;
+
 pub async fn serve_http(
     runtime: Arc<QuackRuntime>,
     principal: CallerPrincipal,
     listener: TcpListener,
     allow_ips: Vec<IpAddr>,
 ) -> std::io::Result<()> {
+    serve_http_with_loopback_tool(runtime, principal, listener, allow_ips, None).await
+}
+
+pub async fn serve_http_with_loopback_tool(
+    runtime: Arc<QuackRuntime>,
+    principal: CallerPrincipal,
+    listener: TcpListener,
+    allow_ips: Vec<IpAddr>,
+    loopback_tool: Option<LoopbackTool>,
+) -> std::io::Result<()> {
+    let loopback_tool = loopback_tool.filter(|_| {
+        listener.local_addr().is_ok_and(|addr| addr.ip().is_loopback())
+    });
     loop {
         let (stream, peer) = listener.accept().await?;
         if !allow_ips.is_empty() && !allow_ips.contains(&peer.ip()) {
             continue;
         }
         let rt = runtime.clone();
+        let tool = loopback_tool.clone().filter(|_| peer.ip().is_loopback());
         tokio::spawn(async move {
-            let _ = handle_http_conn(rt, principal, stream).await;
+            let _ = handle_http_conn(rt, principal, stream, tool).await;
         });
     }
 }
@@ -221,6 +240,7 @@ async fn handle_http_conn(
     runtime: Arc<QuackRuntime>,
     principal: CallerPrincipal,
     stream: TcpStream,
+    loopback_tool: Option<LoopbackTool>,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -231,6 +251,8 @@ async fn handle_http_conn(
     let method = req_line.split_whitespace().next().unwrap_or("");
     let mut content_length = 0usize;
     let mut chunked = false;
+    let mut qa_content_type = false;
+    let mut has_origin = false;
 
     loop {
         let mut hdr = String::new();
@@ -243,6 +265,11 @@ async fn handle_http_conn(
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             match k.trim().to_ascii_lowercase().as_str() {
+                "origin" => has_origin = true,
+                "content-type" => {
+                    qa_content_type = v.split(';').next().unwrap_or("").trim()
+                        .eq_ignore_ascii_case("application/json");
+                }
                 "content-length" => content_length = v.trim().parse().unwrap_or(0),
                 "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
                 _ => {}
@@ -295,7 +322,26 @@ async fn handle_http_conn(
         }
     };
 
-    match handle_payload(&runtime, principal, &payload).await {
+    let method = payload["method"].as_str();
+    let name = payload["params"]["name"].as_str().unwrap_or("");
+    let id = &payload["id"];
+    let response = if let Some(tool) = loopback_tool
+        && qa_content_type && !has_origin
+        && method == Some("tools/call") && name.starts_with("qa.") && !id.is_null()
+    {
+        let (value, error) = match tool(name.to_string(), payload["params"]["arguments"].clone()).await {
+            Ok(value) => (value, false),
+            Err(error) => (json!({"error": error}), true),
+        };
+        Some(json!({"jsonrpc": "2.0", "id": id, "result": {
+            "content": [{"type": "text", "text": value.to_string()}],
+            "structuredContent": value,
+            "isError": error,
+        }}))
+    } else {
+        handle_payload(&runtime, principal, &payload).await
+    };
+    match response {
         Some(v) => write_http_response(&mut write_half, "200 OK", &v.to_string()).await,
         None => write_http_response(&mut write_half, "202 Accepted", "").await,
     }

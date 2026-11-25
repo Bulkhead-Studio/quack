@@ -11,6 +11,9 @@
 //! Safety & reliability guarantees:
 //! - Bounded 5 s HTTP timeout (configurable).
 //! - Bearer token is never logged or included in `Debug` output.
+//! - Static long-lived tokens or a dynamic [`HaTokenProvider`] (OAuth access tokens expire every
+//!   30 minutes): the provider is called per request, and an HTTP `401` forces one fresh token +
+//!   one retry. Auth failures are logged and returned, never silently swallowed.
 //! - Unicode invisible-character & bidi-control sanitization on all returned friendly names,
 //!   device classes, and states.
 //! - Always performs an **observed-state readback** (`GET /api/states/<entity_id>`) after
@@ -18,9 +21,11 @@
 //! - Runs HTTP requests on a dedicated single-threaded worker runtime so synchronous
 //!   `HomeAdapter` calls never block or panic inside single-thread or multi-thread Tokio runtimes.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -30,6 +35,58 @@ use crate::voice::ensure_rustls_crypto_provider;
 
 /// Default bounded timeout for Home Assistant LAN REST calls.
 pub const DEFAULT_HA_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long fetched Home Assistant room/area mappings stay cached before refreshing.
+pub const DEFAULT_HA_AREA_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Backoff after a failed `POST /api/template` area fetch so offline/restricted HA instances
+/// never incur extra per-poll latency.
+const AREA_FETCH_ERROR_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Jinja2 template submitted to `POST /api/template` to fetch `entity_id -> area_name` in one call.
+const HA_AREA_MAP_TEMPLATE: &str = "\
+{% set ns = namespace(items=[]) %}\
+{% for s in states %}\
+{% set a = area_name(s.entity_id) %}\
+{% if a %}{% set ns.items = ns.items + [(s.entity_id, a)] %}{% endif %}\
+{% endfor %}\
+{{ dict(ns.items) | to_json }}";
+
+/// Dynamic bearer-token source for Home Assistant (e.g. OAuth `ha-auth.json` access tokens that
+/// expire every 30 minutes). Called on the adapter's worker thread before **every** request, so
+/// it may block briefly (read a file, refresh over HTTP). Must never log the token.
+pub type HaTokenProvider = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+
+/// Where the adapter gets its bearer token.
+struct TokenSource {
+    /// Token for each request (static token, or a provider that refreshes near expiry).
+    provider: HaTokenProvider,
+    /// Optional "force a fresh token now" callback used once after an HTTP 401. When `None`,
+    /// the provider itself is asked again (it may re-read a token refreshed elsewhere).
+    refresher: Option<HaTokenProvider>,
+    kind: &'static str,
+}
+
+impl TokenSource {
+    fn non_empty(res: Result<String, String>, what: &str) -> Result<String, String> {
+        match res {
+            Ok(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
+            Ok(_) => Err(format!("Home Assistant {what} returned an empty token")),
+            Err(e) => Err(format!("Home Assistant {what} failed: {e}")),
+        }
+    }
+
+    fn current(&self) -> Result<String, String> {
+        Self::non_empty((self.provider)(), "token provider")
+    }
+
+    fn fresh(&self) -> Result<String, String> {
+        match &self.refresher {
+            Some(r) => Self::non_empty(r(), "token refresher"),
+            None => Self::non_empty((self.provider)(), "token provider"),
+        }
+    }
+}
 
 enum HaCommand {
     ListEntities {
@@ -49,13 +106,31 @@ enum HaCommand {
         scene_id: String,
         reply: mpsc::SyncSender<Result<HomeEntity, String>>,
     },
+    FetchAreas {
+        reply: mpsc::SyncSender<Result<HashMap<String, String>, String>>,
+    },
+}
+
+#[derive(Debug, Default)]
+struct AreaCacheState {
+    last_success: Option<Instant>,
+    last_attempt: Option<Instant>,
 }
 
 /// Real Home Assistant REST adapter backed by `reqwest` + `rustls`.
+///
+/// Token handling: a static long-lived token ([`Self::new`]) or a dynamic
+/// [`HaTokenProvider`] ([`Self::with_token_provider`]) called per request. On HTTP `401` the
+/// adapter forces a fresh token (refresher, else provider) and retries **once**; a second `401`
+/// is surfaced as an error and logged (never silently turned into an empty entity list).
 pub struct HttpHomeAssistantAdapter {
     base_url: String,
     timeout: Duration,
+    token_kind: &'static str,
     tx: mpsc::Sender<HaCommand>,
+    areas: Arc<RwLock<HashMap<String, String>>>,
+    area_cache_state: Arc<Mutex<AreaCacheState>>,
+    area_cache_ttl: Duration,
 }
 
 impl fmt::Debug for HttpHomeAssistantAdapter {
@@ -63,27 +138,83 @@ impl fmt::Debug for HttpHomeAssistantAdapter {
         f.debug_struct("HttpHomeAssistantAdapter")
             .field("base_url", &self.base_url)
             .field("timeout", &self.timeout)
+            .field("token_source", &self.token_kind)
             .field("token", &"<redacted>")
             .finish()
     }
 }
 
 impl HttpHomeAssistantAdapter {
-    /// Construct a new Home Assistant REST adapter with bounded timeout (default 5 s).
+    /// Construct a new Home Assistant REST adapter with a static (long-lived) bearer token and
+    /// bounded timeout (default 5 s).
     pub fn new(
         base_url: impl Into<String>,
         bearer_token: impl Into<String>,
         timeout: Option<Duration>,
     ) -> Result<Self, String> {
-        let base_url = base_url.into().trim().trim_end_matches('/').to_string();
+        let token = bearer_token.into().trim().to_string();
+        if token.is_empty() {
+            return Err("Home Assistant bearer token must not be empty".into());
+        }
+        let provider: HaTokenProvider = Arc::new(move || Ok(token.clone()));
+        Self::build(
+            base_url.into(),
+            TokenSource {
+                provider,
+                refresher: None,
+                kind: "static",
+            },
+            timeout,
+        )
+    }
+
+    /// Construct an adapter whose bearer token comes from `provider`, called before every
+    /// request (e.g. `ha::auth::Auth::access_token`, which refreshes OAuth tokens a minute
+    /// before their 30-minute expiry). On HTTP `401` the provider is asked again and the
+    /// request retried once.
+    pub fn with_token_provider(
+        base_url: impl Into<String>,
+        provider: HaTokenProvider,
+        timeout: Option<Duration>,
+    ) -> Result<Self, String> {
+        Self::with_token_provider_and_refresher(base_url, provider, None, timeout)
+    }
+
+    /// Like [`Self::with_token_provider`], plus an explicit `refresher` that forces a brand-new
+    /// token (e.g. an OAuth refresh-token grant ignoring the cached expiry). It is called once
+    /// after an HTTP `401`, before the single retry.
+    pub fn with_token_provider_and_refresher(
+        base_url: impl Into<String>,
+        provider: HaTokenProvider,
+        refresher: Option<HaTokenProvider>,
+        timeout: Option<Duration>,
+    ) -> Result<Self, String> {
+        let kind = if refresher.is_some() {
+            "provider+refresher"
+        } else {
+            "provider"
+        };
+        Self::build(
+            base_url.into(),
+            TokenSource {
+                provider,
+                refresher,
+                kind,
+            },
+            timeout,
+        )
+    }
+
+    fn build(
+        base_url: String,
+        tokens: TokenSource,
+        timeout: Option<Duration>,
+    ) -> Result<Self, String> {
+        let base_url = base_url.trim().trim_end_matches('/').to_string();
         if base_url.is_empty()
             || (!base_url.starts_with("http://") && !base_url.starts_with("https://"))
         {
             return Err("Home Assistant base_url must start with http:// or https://".into());
-        }
-        let token = bearer_token.into().trim().to_string();
-        if token.is_empty() {
-            return Err("Home Assistant bearer token must not be empty".into());
         }
         let timeout = timeout.unwrap_or(DEFAULT_HA_TIMEOUT);
 
@@ -95,7 +226,7 @@ impl HttpHomeAssistantAdapter {
 
         let (tx, rx) = mpsc::channel::<HaCommand>();
         let worker_base = base_url.clone();
-        let worker_token = token;
+        let token_kind = tokens.kind;
 
         std::thread::Builder::new()
             .name("quack-ha-rest".to_string())
@@ -105,12 +236,15 @@ impl HttpHomeAssistantAdapter {
                     .build()
                 {
                     Ok(rt) => rt,
-                    Err(_) => return,
+                    Err(e) => {
+                        tracing::error!(error = %e, "Home Assistant REST worker: runtime init failed");
+                        return;
+                    }
                 };
                 let inner = HaRestClient {
                     client,
                     base_url: worker_base,
-                    token: worker_token,
+                    tokens,
                 };
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
@@ -132,6 +266,9 @@ impl HttpHomeAssistantAdapter {
                         HaCommand::ActivateScene { scene_id, reply } => {
                             let _ = reply.send(rt.block_on(inner.activate_scene(&scene_id)));
                         }
+                        HaCommand::FetchAreas { reply } => {
+                            let _ = reply.send(rt.block_on(inner.fetch_area_map()));
+                        }
                     }
                 }
             })
@@ -140,7 +277,11 @@ impl HttpHomeAssistantAdapter {
         Ok(Self {
             base_url,
             timeout,
+            token_kind,
             tx,
+            areas: Arc::new(RwLock::new(HashMap::new())),
+            area_cache_state: Arc::new(Mutex::new(AreaCacheState::default())),
+            area_cache_ttl: DEFAULT_HA_AREA_CACHE_TTL,
         })
     }
 
@@ -164,34 +305,147 @@ impl HttpHomeAssistantAdapter {
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
-}
 
-impl HomeAdapter for HttpHomeAssistantAdapter {
-    fn list_entities(&self) -> Vec<HomeEntity> {
+    /// `GET /api/states` with the real error (auth, network, decode) instead of an empty list.
+    /// Applies any already-cached room/area names without adding extra HTTP round trips.
+    pub fn try_list_entities(&self) -> Result<Vec<HomeEntity>, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if self
-            .tx
+        self.tx
             .send(HaCommand::ListEntities { reply: reply_tx })
-            .is_err()
-        {
-            return Vec::new();
-        }
-        reply_rx.recv().ok().and_then(Result::ok).unwrap_or_default()
+            .map_err(|_| "Home Assistant worker channel closed".to_string())?;
+        let mut entities = reply_rx
+            .recv()
+            .map_err(|_| "Home Assistant worker dropped reply".to_string())??;
+        self.apply_cached_areas(&mut entities);
+        Ok(entities)
     }
 
-    fn get_entity(&self, entity_id: &str) -> Option<HomeEntity> {
+    /// `GET /api/states/<entity_id>`: `Ok(None)` for 404, `Err` for auth/network failures.
+    pub fn try_get_entity(&self, entity_id: &str) -> Result<Option<HomeEntity>, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if self
-            .tx
+        self.tx
             .send(HaCommand::GetEntity {
                 entity_id: entity_id.to_string(),
                 reply: reply_tx,
             })
-            .is_err()
-        {
-            return None;
+            .map_err(|_| "Home Assistant worker channel closed".to_string())?;
+        let mut entity = reply_rx
+            .recv()
+            .map_err(|_| "Home Assistant worker dropped reply".to_string())??;
+        if let Some(ref mut ent) = entity {
+            self.apply_cached_areas(std::slice::from_mut(ent));
         }
-        reply_rx.recv().ok().and_then(Result::ok).flatten()
+        Ok(entity)
+    }
+
+    /// Fetch `entity_id -> area_name` via `POST /api/template` and update the local room cache.
+    pub fn refresh_areas(&self) -> Result<HashMap<String, String>, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(HaCommand::FetchAreas { reply: reply_tx })
+            .map_err(|_| "Home Assistant worker channel closed".to_string())?;
+        let res = reply_rx
+            .recv()
+            .map_err(|_| "Home Assistant worker dropped reply".to_string())?;
+        let now = Instant::now();
+        {
+            let mut st = self.area_cache_state.lock().unwrap();
+            st.last_attempt = Some(now);
+            if res.is_ok() {
+                st.last_success = Some(now);
+            }
+        }
+        if let Ok(ref map) = res {
+            *self.areas.write().unwrap() = map.clone();
+        }
+        res
+    }
+
+    /// Snapshot of the cached `entity_id -> area_name` room map.
+    pub fn cached_areas(&self) -> HashMap<String, String> {
+        self.areas.read().unwrap().clone()
+    }
+
+    /// Apply cached room names onto `entities` (`attributes["area_name"]`) without overwriting
+    /// any non-empty `area_name` already present.
+    pub fn apply_cached_areas(&self, entities: &mut [HomeEntity]) {
+        let map = self.areas.read().unwrap();
+        if map.is_empty() {
+            return;
+        }
+        for ent in entities {
+            let has_area = ent
+                .attributes
+                .get("area_name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_area
+                && let Some(area) = map.get(&ent.entity_id)
+                && let Some(obj) = ent.attributes.as_object_mut()
+            {
+                obj.insert("area_name".to_string(), json!(area));
+            }
+        }
+    }
+
+    /// Refresh HA room names if the cache is stale (subject to TTL + error backoff) with
+    /// graceful fallback when `POST /api/template` is unavailable.
+    pub fn refresh_areas_if_stale(&self) {
+        let should_fetch = {
+            let st = self.area_cache_state.lock().unwrap();
+            if let Some(last_ok) = st.last_success
+                && last_ok.elapsed() < self.area_cache_ttl
+            {
+                false
+            } else if let Some(last_try) = st.last_attempt
+                && last_try.elapsed() < AREA_FETCH_ERROR_BACKOFF
+            {
+                false
+            } else {
+                true
+            }
+        };
+        if !should_fetch {
+            return;
+        }
+        if let Err(err) = self.refresh_areas() {
+            tracing::debug!(error = %err, "Home Assistant area enrichment unavailable; continuing without room tabs");
+        }
+    }
+}
+
+impl HomeAdapter for HttpHomeAssistantAdapter {
+    fn try_list_entities(&self) -> Result<Vec<HomeEntity>, String> {
+        HttpHomeAssistantAdapter::try_list_entities(self)
+    }
+
+    fn try_get_entity(&self, entity_id: &str) -> Result<Option<HomeEntity>, String> {
+        HttpHomeAssistantAdapter::try_get_entity(self, entity_id)
+    }
+
+    fn enrich_areas_in_place(&self, entities: &mut [HomeEntity]) {
+        self.refresh_areas_if_stale();
+        self.apply_cached_areas(entities);
+    }
+
+    fn list_entities(&self) -> Vec<HomeEntity> {
+        match self.try_list_entities() {
+            Ok(entities) => entities,
+            Err(e) => {
+                tracing::warn!(error = %e, "Home Assistant list_entities failed; returning no entities");
+                Vec::new()
+            }
+        }
+    }
+
+    fn get_entity(&self, entity_id: &str) -> Option<HomeEntity> {
+        match self.try_get_entity(entity_id) {
+            Ok(ent) => ent,
+            Err(e) => {
+                tracing::warn!(error = %e, entity_id, "Home Assistant get_entity failed");
+                None
+            }
+        }
     }
 
     fn set_entity(
@@ -231,19 +485,59 @@ impl HomeAdapter for HttpHomeAssistantAdapter {
 struct HaRestClient {
     client: reqwest::Client,
     base_url: String,
-    token: String,
+    tokens: TokenSource,
 }
 
 impl HaRestClient {
+    /// Send a request with the current bearer token; on HTTP 401 force a fresh token and retry
+    /// exactly once. A failed refresh or a second 401 is logged and returned as an error.
+    async fn send_authed<F>(&self, label: &str, build: F) -> Result<reqwest::Response, String>
+    where
+        F: Fn(&str) -> reqwest::RequestBuilder,
+    {
+        let token = self.tokens.current().inspect_err(|e| {
+            tracing::warn!(request = label, error = %e, "Home Assistant: no access token");
+        })?;
+        let resp = build(&token)
+            .send()
+            .await
+            .map_err(|e| format!("HA {label} error: {e}"))?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(resp);
+        }
+
+        tracing::warn!(
+            request = label,
+            "Home Assistant rejected the access token (HTTP 401); refreshing and retrying once"
+        );
+        let fresh = self.tokens.fresh().map_err(|e| {
+            let msg = format!("HA {label} HTTP 401 Unauthorized and token refresh failed: {e}");
+            tracing::warn!(request = label, error = %e, "Home Assistant token refresh failed");
+            msg
+        })?;
+        let retry = build(&fresh)
+            .send()
+            .await
+            .map_err(|e| format!("HA {label} retry error: {e}"))?;
+        if retry.status() == reqwest::StatusCode::UNAUTHORIZED {
+            tracing::warn!(
+                request = label,
+                "Home Assistant still returns HTTP 401 after a token refresh (link expired or revoked?)"
+            );
+            return Err(format!(
+                "HA {label} HTTP 401 Unauthorized after token refresh (Home Assistant link expired or revoked?)"
+            ));
+        }
+        Ok(retry)
+    }
+
     async fn list_entities(&self) -> Result<Vec<HomeEntity>, String> {
         let url = format!("{}/api/states", self.base_url);
         let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| format!("HA GET /api/states error: {e}"))?;
+            .send_authed("GET /api/states", |tok| {
+                self.client.get(&url).bearer_auth(tok)
+            })
+            .await?;
         if !resp.status().is_success() {
             return Err(format!("HA GET /api/states HTTP {}", resp.status()));
         }
@@ -257,21 +551,15 @@ impl HaRestClient {
     async fn get_entity(&self, entity_id: &str) -> Result<Option<HomeEntity>, String> {
         let clean_id = validate_entity_id(entity_id)?;
         let url = format!("{}/api/states/{}", self.base_url, clean_id);
+        let label = format!("GET /api/states/{clean_id}");
         let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| format!("HA GET /api/states/{clean_id} error: {e}"))?;
+            .send_authed(&label, |tok| self.client.get(&url).bearer_auth(tok))
+            .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !resp.status().is_success() {
-            return Err(format!(
-                "HA GET /api/states/{clean_id} HTTP {}",
-                resp.status()
-            ));
+            return Err(format!("HA {label} HTTP {}", resp.status()));
         }
         let body: Value = resp
             .json()
@@ -295,21 +583,17 @@ impl HaRestClient {
         if let Some(brightness_pct) = params.get("brightness_pct").and_then(Value::as_u64) {
             payload.insert("brightness_pct".into(), json!(brightness_pct.min(100)));
         }
+        let payload = Value::Object(payload);
 
         let url = format!("{}/api/services/{}/{}", self.base_url, domain, service);
+        let label = format!("POST /api/services/{domain}/{service}");
         let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.token)
-            .json(&Value::Object(payload))
-            .send()
-            .await
-            .map_err(|e| format!("HA POST /api/services/{domain}/{service} error: {e}"))?;
+            .send_authed(&label, |tok| {
+                self.client.post(&url).bearer_auth(tok).json(&payload)
+            })
+            .await?;
         if !resp.status().is_success() {
-            return Err(format!(
-                "HA POST /api/services/{domain}/{service} HTTP {}",
-                resp.status()
-            ));
+            return Err(format!("HA {label} HTTP {}", resp.status()));
         }
 
         // Always read back real observed state from Home Assistant after service execution.
@@ -324,25 +608,50 @@ impl HaRestClient {
             return Err(format!("scene_id '{clean_id}' must be in the 'scene.' domain"));
         }
         let url = format!("{}/api/services/scene/turn_on", self.base_url);
+        let payload = json!({ "entity_id": clean_id });
+        let label = "POST /api/services/scene/turn_on";
         let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.token)
-            .json(&json!({ "entity_id": clean_id }))
-            .send()
-            .await
-            .map_err(|e| format!("HA POST /api/services/scene/turn_on error: {e}"))?;
+            .send_authed(label, |tok| {
+                self.client.post(&url).bearer_auth(tok).json(&payload)
+            })
+            .await?;
         if !resp.status().is_success() {
-            return Err(format!(
-                "HA POST /api/services/scene/turn_on HTTP {}",
-                resp.status()
-            ));
+            return Err(format!("HA {label} HTTP {}", resp.status()));
         }
 
         // Always read back real observed state after activating the scene.
         self.get_entity(&clean_id)
             .await?
             .ok_or_else(|| format!("scene '{clean_id}' missing on observed-state readback"))
+    }
+
+    async fn fetch_area_map(&self) -> Result<HashMap<String, String>, String> {
+        let url = format!("{}/api/template", self.base_url);
+        let payload = json!({ "template": HA_AREA_MAP_TEMPLATE });
+        let resp = self
+            .send_authed("POST /api/template", |tok| {
+                self.client.post(&url).bearer_auth(tok).json(&payload)
+            })
+            .await?;
+        if !resp.status().is_success() {
+            return Err(format!("HA POST /api/template HTTP {}", resp.status()));
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("HA /api/template body read: {e}"))?;
+        let raw_map: HashMap<String, Value> = serde_json::from_str(body.trim())
+            .map_err(|e| format!("HA /api/template JSON decode: {e}"))?;
+        let mut clean = HashMap::with_capacity(raw_map.len());
+        for (entity_id, val) in raw_map {
+            if let Some(area) = val.as_str() {
+                let sanitized = sanitize_text(area.trim(), 64);
+                if !sanitized.is_empty() {
+                    clean.insert(sanitize_text(entity_id.trim(), 128), sanitized);
+                }
+            }
+        }
+        Ok(clean)
     }
 }
 
@@ -476,5 +785,214 @@ mod tests {
         assert_eq!(map_action_to_ha_service("cover", "close").unwrap(), "close_cover");
         assert_eq!(map_action_to_ha_service("cover", "open").unwrap(), "open_cover");
         assert_eq!(map_action_to_ha_service("valve", "close").unwrap(), "close_valve");
+    }
+
+    /// Minimal loopback HTTP/1.1 server: `GET /api/states` returns one light when the bearer
+    /// token is `fresh-tok`, otherwise HTTP 401. Counts requests. One request per connection.
+    fn spawn_auth_mock() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                let (status, body) = if head.contains("authorization: bearer fresh-tok") {
+                    (
+                        "200 OK",
+                        r#"[{"entity_id":"light.kitchen","state":"on","attributes":{"friendly_name":"Kitchen Light"}}]"#,
+                    )
+                } else {
+                    ("401 Unauthorized", r#"{"message":"Invalid authentication"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    #[test]
+    fn expired_token_401_refreshes_via_provider_and_succeeds_on_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (base, hits) = spawn_auth_mock();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_p = calls.clone();
+        // First call hands out the expired token; later calls the refreshed one.
+        let provider: HaTokenProvider = Arc::new(move || {
+            Ok(if calls_p.fetch_add(1, Ordering::SeqCst) == 0 {
+                "expired-tok".to_string()
+            } else {
+                "fresh-tok".to_string()
+            })
+        });
+        let adapter = HttpHomeAssistantAdapter::with_token_provider(&base, provider, None).unwrap();
+        let dbg = format!("{adapter:?}");
+        assert!(!dbg.contains("expired-tok") && !dbg.contains("fresh-tok"));
+        assert!(dbg.contains("\"provider\""));
+
+        let ents = adapter.try_list_entities().expect("retry after 401 must succeed");
+        assert_eq!(ents.len(), 1);
+        assert_eq!(ents[0].entity_id, "light.kitchen");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "provider asked again after 401");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "exactly one retry");
+
+        // Subsequent requests use the (now fresh) provider token directly: no extra 401.
+        assert_eq!(adapter.list_entities().len(), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn explicit_refresher_is_used_on_401_and_persistent_401_is_an_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (base, hits) = spawn_auth_mock();
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refreshes_r = refreshes.clone();
+        let provider: HaTokenProvider = Arc::new(|| Ok("expired-tok".to_string()));
+        let refresher: HaTokenProvider = Arc::new(move || {
+            refreshes_r.fetch_add(1, Ordering::SeqCst);
+            Ok("fresh-tok".to_string())
+        });
+        let adapter = HttpHomeAssistantAdapter::with_token_provider_and_refresher(
+            &base,
+            provider,
+            Some(refresher),
+            None,
+        )
+        .unwrap();
+        assert_eq!(adapter.try_list_entities().unwrap().len(), 1);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // A token that stays rejected: one retry, then a logged error (not a silent empty list).
+        let (base2, hits2) = spawn_auth_mock();
+        let revoked: HaTokenProvider = Arc::new(|| Ok("revoked-tok".to_string()));
+        let adapter2 = HttpHomeAssistantAdapter::with_token_provider(&base2, revoked, None).unwrap();
+        let err = adapter2.try_list_entities().unwrap_err();
+        assert!(err.contains("401"), "{err}");
+        assert_eq!(hits2.load(Ordering::SeqCst), 2);
+        let erased: &dyn HomeAdapter = &adapter2;
+        assert!(erased.try_list_entities().unwrap_err().contains("401"));
+        assert_eq!(hits2.load(Ordering::SeqCst), 4);
+
+        // A provider that fails outright surfaces its error.
+        let broken: HaTokenProvider = Arc::new(|| Err("not linked".to_string()));
+        let adapter3 = HttpHomeAssistantAdapter::with_token_provider(&base2, broken, None).unwrap();
+        let err = adapter3.try_list_entities().unwrap_err();
+        assert!(err.contains("not linked"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rejected_ha_credentials_surface_as_a_home_list_tool_error() {
+        use crate::policy::CallerPrincipal;
+        use crate::tools::{QuackRuntime, QuackRuntimeConfig};
+
+        let (base, _) = spawn_auth_mock();
+        let adapter =
+            HttpHomeAssistantAdapter::with_token_provider(base, Arc::new(|| Ok("expired-tok".into())), None)
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = QuackRuntimeConfig::new(dir.path());
+        config.home_adapter = Some(Arc::new(adapter));
+        let runtime = QuackRuntime::new(config).unwrap();
+        let result = runtime
+            .invoke(CallerPrincipal::FamilyVoice, "home_list", json!({}))
+            .await;
+        assert!(!result.ok);
+        assert!(
+            result.output["error"].as_str().unwrap().contains("401"),
+            "{:?}",
+            result.output
+        );
+    }
+
+    #[test]
+    fn area_enrichment_fetches_template_caches_and_falls_back_gracefully() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let template_hits = Arc::new(AtomicUsize::new(0));
+        let fail_template = Arc::new(AtomicBool::new(false));
+        let th = template_hits.clone();
+        let ft = fail_template.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let (status, body) = if head.starts_with("POST /api/template") {
+                    th.fetch_add(1, Ordering::SeqCst);
+                    if ft.load(Ordering::SeqCst) {
+                        ("404 Not Found", "not found")
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"light.kitchen":"Kitchen\u200B","light.living_room":"Living Room"}"#,
+                        )
+                    }
+                } else {
+                    (
+                        "200 OK",
+                        r#"[{"entity_id":"light.kitchen","state":"on","attributes":{"friendly_name":"Kitchen Light"}},{"entity_id":"light.living_room","state":"off","attributes":{"friendly_name":"Living Room"}}]"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let adapter =
+            HttpHomeAssistantAdapter::new(format!("http://{addr}"), "test-tok", None).unwrap();
+        let mut ents = adapter.try_list_entities().unwrap();
+        assert!(ents[0].attributes.get("area_name").is_none());
+
+        // First enrichment fetches POST /api/template once and populates sanitized area_name.
+        adapter.enrich_areas_in_place(&mut ents);
+        assert_eq!(template_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ents[0].attributes["area_name"], "Kitchen");
+        assert_eq!(ents[1].attributes["area_name"], "Living Room");
+
+        // Second enrichment hits the in-memory cache (0 extra template requests!).
+        let mut ents2 = adapter.try_list_entities().unwrap();
+        assert_eq!(ents2[0].attributes["area_name"], "Kitchen");
+        adapter.enrich_areas_in_place(&mut ents2);
+        assert_eq!(template_hits.load(Ordering::SeqCst), 1);
+
+        // Unavailable /api/template degrades gracefully without failing entity refresh.
+        fail_template.store(true, Ordering::SeqCst);
+        let adapter2 =
+            HttpHomeAssistantAdapter::new(format!("http://{addr}"), "test-tok", None).unwrap();
+        let mut ents3 = adapter2.try_list_entities().unwrap();
+        adapter2.enrich_areas_in_place(&mut ents3);
+        assert_eq!(ents3.len(), 2);
+        assert!(ents3[0].attributes.get("area_name").is_none());
     }
 }

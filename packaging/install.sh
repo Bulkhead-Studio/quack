@@ -31,10 +31,14 @@ BTPROXY_URL=https://github.com/yuzi-co/btproxy/releases/download/v${BTPROXY_VERS
 BTPROXY_SHA256=5653bc94125d45ef2dea73c961f60d0d6c2c1448eb24f32009a4cc989242b103
 CAMERA_NFT_FILE=/etc/nftables.d/60-quack-camera.nft
 CAMERA_UDEV_RULE=/etc/udev/rules.d/70-camera-dma-heap.rules
+CAMERA_DISABLED_FILE=/var/lib/home-companion/camera-disabled
 MEDIAMTX_VERSION=1.21.4
 MEDIAMTX_URL=https://github.com/bluenviron/mediamtx/releases/download/v${MEDIAMTX_VERSION}/mediamtx_v${MEDIAMTX_VERSION}_linux_arm64.tar.gz
 MEDIAMTX_SHA256=47784081da54c0608ea4dc359f5cfb19880209434769c532b3ed3a67ea99c29d
 ARCH_LIBS=/usr/lib/aarch64-linux-gnu
+TAILSCALE_REPO=https://pkgs.tailscale.com/stable/debian
+TAILSCALE_KEYRING=/usr/share/keyrings/tailscale-archive-keyring.gpg
+TAILSCALE_SOURCE=/etc/apt/sources.list.d/tailscale.list
 
 # The Vosk model of each language the reflexes know (a characters/*/grammar/<lang>.toml in the bundle):
 # language, model name (https://alphacephei.com/vosk/models, Apache-2.0), sha256 of its zip.
@@ -73,10 +77,14 @@ address are chosen on the device's screen at first start unless given here.
   --no-web              no Home Assistant view on the screen (default: on when the system has
                         WPE WebKit 2.54, thinksmart-view-debian WEB=1)
   --web                 the view on, or stop when WPE WebKit 2.54 is missing
+                        Quack mode only enables the web helper when --web is given
+  --brain               enable the stock Alfred brain helper in Quack mode
   --no-btproxy          do not install/configure yuzi-co/btproxy (default: on when hci0 is present)
   --btproxy             install/configure yuzi-co/btproxy (ESPHome BLE proxy on TCP 6053)
   --no-camera           do not install/configure shutter-gated MediaMTX RTSP/WebRTC camera stack
   --camera              install/configure shutter-gated MediaMTX RTSP/WebRTC camera stack (default: on when /dev/media0 is present)
+  --tailscale           install official Tailscale and enable tailscaled
+  --no-tailscale        skip Tailscale setup (default)
   --no-reflexes         no reflexes: the Vosk models are not downloaded
   --keep-config         keep an existing configuration without asking (the default with --yes)
   --new-config          write a new configuration over an existing one (the old one is kept as *.prev)
@@ -89,7 +97,7 @@ address are chosen on the device's screen at first start unless given here.
 EOF
 }
 
-LANGUAGE='' DEVICE_NAME='' HA_URL='' AIRPLAY='' WEB='' BTPROXY='' REFLEXES=yes CONFIG_MODE='' YES='' DRY='' UNINSTALL='' PURGE=''
+LANGUAGE='' DEVICE_NAME='' HA_URL='' AIRPLAY='' WEB='' BRAIN='' BTPROXY='' TAILSCALE=no REFLEXES=yes CONFIG_MODE='' YES='' DRY='' UNINSTALL='' PURGE=''
 _keep=''
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -103,10 +111,13 @@ while [ $# -gt 0 ]; do
     --no-airplay) AIRPLAY=no ;;
     --web) WEB=yes ;;
     --no-web) WEB=no ;;
+    --brain) BRAIN=yes ;;
     --btproxy) BTPROXY=yes ;;
     --no-btproxy) BTPROXY=no ;;
     --camera) CAMERA=yes ;;
     --no-camera) CAMERA=no ;;
+    --tailscale) TAILSCALE=yes ;;
+    --no-tailscale) TAILSCALE=no ;;
     --no-reflexes) REFLEXES=no ;;
     --keep-config) CONFIG_MODE=keep ;;
     --new-config) CONFIG_MODE=new ;;
@@ -333,6 +344,41 @@ else
     note "Debian packages: all there"
 fi
 
+# A fresh configuration uses stock Alfred. Read the retained mode before changing any units.
+QUACK_MODE=no
+if [ "$CONFIG_MODE" = keep ]; then
+    QUACK_MODE=$(python3 - "$ETC/home-companion.toml" <<'PY'
+import sys
+import tomllib
+
+try:
+    with open(sys.argv[1], "rb") as config:
+        quack_enabled = tomllib.load(config).get("quack", {}).get("enabled") is True
+except (OSError, ValueError, AttributeError):
+    sys.exit("Cannot read Quack mode from home-companion.toml")
+print("yes" if quack_enabled else "no")
+PY
+    ) || die "fix the kept configuration before installing"
+    if [ "$QUACK_MODE" = yes ] && [ "$WEB" = yes ] && [ "$WEB_AVAILABLE" != yes ]; then
+        die "--web: $WEB_WHY"
+    fi
+fi
+
+if [ "$TAILSCALE" = yes ]; then
+    say "Tailscale (official Debian stable package)"
+    if ! installed tailscale; then
+        run install -d -m 0755 /usr/share/keyrings /etc/apt/sources.list.d
+        run curl -fsSL "$TAILSCALE_REPO/trixie.noarmor.gpg" -o "$TAILSCALE_KEYRING.new"
+        run curl -fsSL "$TAILSCALE_REPO/trixie.tailscale-keyring.list" -o "$TAILSCALE_SOURCE.new"
+        run chmod 0644 "$TAILSCALE_KEYRING.new" "$TAILSCALE_SOURCE.new"
+        run mv -f "$TAILSCALE_KEYRING.new" "$TAILSCALE_KEYRING"
+        run mv -f "$TAILSCALE_SOURCE.new" "$TAILSCALE_SOURCE"
+        run apt-get update -q
+        run env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends --no-remove tailscale
+    fi
+    run systemctl enable --now tailscaled.service
+fi
+
 # ---------------------------------------------------------------- users
 ensure_user() { # name home
     if ! getent passwd "$1" >/dev/null; then
@@ -496,7 +542,7 @@ if [ "$WEB_AVAILABLE" = yes ]; then
     elif [ -e "$WEB_MESA_DROPIN" ]; then
         run rm -f "$WEB_MESA_DROPIN"
     fi
-elif have_unit home-companion-web.service; then
+elif [ "$QUACK_MODE" = no ] && have_unit home-companion-web.service; then
     run systemctl disable home-companion-web.service
     run rm -f "$UNITS/home-companion-web.service"
 fi
@@ -555,7 +601,7 @@ if [ "$BTPROXY" = yes ]; then
         if [ -n "$DEVICE_NAME" ]; then
             _bt_friendly=$DEVICE_NAME
         else
-            _bt_friendly=$(printf '%s' "$_bt_slug" | sed -E 's/^quack-ops-/quack-ops /; s/-/ /g')
+            _bt_friendly=$(printf '%s' "$_bt_slug" | tr '-' ' ')
         fi
         if [ -n "$DRY" ]; then
             printf '    + write /etc/btproxy/config.json (name "%s", friendly-name "%s")\n' "$_bt_slug" "$_bt_friendly"
@@ -652,6 +698,42 @@ EOF
     put "$HERE/packaging/quack-camera-gate.service" "$UNITS/quack-camera-gate.service" 0644
     put "$HERE/packaging/quack-camera-publisher.service" "$UNITS/quack-camera-publisher.service" 0644
     put "$HERE/packaging/mediamtx.service" "$UNITS/mediamtx.service" 0644
+    # The app owns the setting. Systemd applies it to the root-run publisher without giving the app
+    # permission to manage system units. The publisher condition also applies on boot and on demand.
+    _privacy_dropin=$UNITS/quack-camera-publisher.service.d
+    run install -d -m 0755 "$_privacy_dropin"
+    if [ -n "$DRY" ]; then
+        note "write camera privacy publisher condition and stop units"
+    else
+        (
+            umask 022
+            cat > "$_privacy_dropin/privacy.conf.new" <<EOF
+[Unit]
+ConditionPathExists=!$CAMERA_DISABLED_FILE
+
+[Service]
+ExecCondition=/usr/bin/grep -qx open /run/quack-camera/shutter
+EOF
+            cat > "$UNITS/quack-camera-privacy-stop.path.new" <<EOF
+[Path]
+PathChanged=$CAMERA_DISABLED_FILE
+
+[Install]
+WantedBy=multi-user.target
+EOF
+            cat > "$UNITS/quack-camera-privacy-stop.service.new" <<EOF
+[Unit]
+ConditionPathExists=$CAMERA_DISABLED_FILE
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl stop quack-camera-publisher.service
+EOF
+        )
+        mv -f "$_privacy_dropin/privacy.conf.new" "$_privacy_dropin/privacy.conf"
+        mv -f "$UNITS/quack-camera-privacy-stop.path.new" "$UNITS/quack-camera-privacy-stop.path"
+        mv -f "$UNITS/quack-camera-privacy-stop.service.new" "$UNITS/quack-camera-privacy-stop.service"
+    fi
     if [ ! -f /etc/mediamtx/credentials.env ]; then
         if [ -n "$DRY" ]; then
             printf '    + generate /etc/mediamtx/credentials.env and /etc/mediamtx/mediamtx.yml\n'
@@ -740,6 +822,8 @@ EOF
         fi
     fi
     run systemctl daemon-reload
+    run systemctl enable --now quack-camera-privacy-stop.path
+    run systemctl start quack-camera-privacy-stop.service
     run systemctl enable --now quack-camera-gate.service mediamtx.service
 fi
 
@@ -756,18 +840,31 @@ done
 # ---------------------------------------------------------------- start
 run install -m 0644 "$HERE/VERSION" "$PREFIX/VERSION"
 run systemctl daemon-reload
-UNITS_ON="home-companion.service home-companion-brain.service"
-[ "$WEB_AVAILABLE" = yes ] && UNITS_ON="$UNITS_ON home-companion-web.service"
+UNITS_ON=home-companion.service
+if [ "$QUACK_MODE" = no ] || [ "$BRAIN" = yes ]; then
+    UNITS_ON="$UNITS_ON home-companion-brain.service"
+else
+    run systemctl disable --now home-companion-brain.service
+fi
+if [ "$QUACK_MODE" = yes ] && [ "$WEB" != yes ]; then
+    if [ "$WEB_AVAILABLE" = yes ] || have_unit home-companion-web.service; then
+        # Disabling removes the .wants link, so restarting the body cannot pull the helper back in.
+        run systemctl disable --now home-companion-web.service
+    fi
+elif [ "$WEB_AVAILABLE" = yes ]; then
+    UNITS_ON="$UNITS_ON home-companion-web.service"
+fi
 # shellcheck disable=SC2086
 run systemctl enable $UNITS_ON
 run systemctl enable --now home-companion-update.path
 if [ -n "$DRY" ] || systemctl -q is-active home-companion.service; then
     say "restarting the services"
-    # home-companion-web is PartOf home-companion: it restarts with it
-    run systemctl restart home-companion.service home-companion-brain.service
+    # shellcheck disable=SC2086
+    run systemctl restart $UNITS_ON
 else
     say "starting the services"
-    run systemctl start home-companion.service home-companion-brain.service
+    # shellcheck disable=SC2086
+    run systemctl start $UNITS_ON
 fi
 
 # ---------------------------------------------------------------- next steps

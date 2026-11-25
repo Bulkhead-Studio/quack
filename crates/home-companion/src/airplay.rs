@@ -151,7 +151,7 @@ pub struct AirplayCfg {
     pub port: u16,
     /// Music level while the character listens, thinks, speaks or rings (0..1).
     pub duck: f32,
-    /// Optional UxPlay `-hls` / `-hls <n>` support for direct iPhone YouTube video AirPlay.
+    /// UxPlay `-hls` / `-hls <n>` for direct video from the YouTube iOS app (on by default).
     pub hls: HlsMode,
 }
 
@@ -163,7 +163,7 @@ impl Default for AirplayCfg {
             uxplay: "/opt/home-companion/airplay/uxplay".into(),
             port: 6010,
             duck: 0.15,
-            hls: HlsMode::Off,
+            hls: HlsMode::Default,
         }
     }
 }
@@ -683,6 +683,20 @@ impl Music {
         }
     }
 
+    /// Discard buffered audio after a seek or when the sender ends playback.
+    /// Both RAOP audio and direct HLS use the same fd 3 and MixBus stream.
+    fn flush_stream(&self) {
+        let mut st = lock(&self.0.state);
+        if let Some(s) = st.stream.take() {
+            s.abort();
+            log::info!(event = "airplay_audio", state = "flush"; "AirPlay: flushed (pause or jump)");
+            if st.session && st.now.playing {
+                st.now.playing = false;
+                (self.0.events)(MusicEvent::Now(st.now.clone()));
+            }
+        }
+    }
+
     fn set_mirroring(&self, on: bool) {
         let mut st = lock(&self.0.state);
         if st.mirroring == on {
@@ -734,25 +748,11 @@ impl Music {
             Event::End => {
                 log::info!(event = "airplay_session", state = "end"; "AirPlay: session over");
                 self.set_mirroring(false);
+                self.flush_stream();
                 self.end_session();
             }
             Event::Mirror(on) => self.set_mirroring(on),
-            // The audio stream torn down: some apps do it at every track change, the
-            // connection, its sender and its remote stay. Playing or not follows the audio.
-            // A flush (a jump), or the audio stream torn down: how iOS pauses, and some apps
-            // change track. The connection, its sender and its remote stay; our queue goes, the
-            // stream opens again with the next audio.
-            Event::Flush | Event::Stop => {
-                let mut st = lock(&self.0.state);
-                if let Some(s) = st.stream.take() {
-                    s.abort();
-                    log::info!(event = "airplay_audio", state = "flush"; "AirPlay: flushed (pause or jump)");
-                    if st.session && st.now.playing {
-                        st.now.playing = false;
-                        (self.0.events)(MusicEvent::Now(st.now.clone()));
-                    }
-                }
-            }
+            Event::Flush | Event::Stop => self.flush_stream(),
             ev => {
                 let mut st = lock(&self.0.state);
                 st.session = true;
@@ -918,7 +918,7 @@ pub enum Event {
     Flush,
     /// The audio stream was torn down: a pause on iOS (the connection stays).
     Stop,
-    /// Screen mirroring started (true) or stopped.
+    /// The screen mirroring or direct HLS video surface started (true) or stopped.
     Mirror(bool),
     /// The sender's real picture's aspect ratio (width / height): the frames may be padded.
     MirrorAspect(f32),
@@ -956,6 +956,8 @@ pub fn parse_event(line: &str) -> Option<Event> {
         "stop" => Event::Stop,
         "mirror" if arg.trim() == "start" => Event::Mirror(true),
         "mirror" if arg.trim() == "stop" => Event::Mirror(false),
+        // Direct video has no sender-reported mirroring aspect. Use the decoded size.
+        "mirror-size" if arg.trim() == "reset" => Event::MirrorAspect(0.0),
         "mirror-size" => {
             let v: Vec<f32> = arg
                 .split_whitespace()
@@ -1137,6 +1139,10 @@ mod tests {
         assert_eq!(parse_event("@hc mirror start"), Some(Event::Mirror(true)));
         assert_eq!(parse_event("@hc mirror stop"), Some(Event::Mirror(false)));
         assert_eq!(
+            parse_event("@hc mirror-size reset"),
+            Some(Event::MirrorAspect(0.0))
+        );
+        assert_eq!(
             parse_event("@hc mirror-size 1112 1600 556 800"),
             Some(Event::MirrorAspect(1112.0 / 1600.0))
         );
@@ -1217,11 +1223,13 @@ mod tests {
 
     #[test]
     fn command_line() {
+        let cfg = AirplayCfg::default();
+        assert_eq!(cfg.hls, HlsMode::Default);
         let a = uxplay_args(
             "Alfred",
-            6010,
+            cfg.port,
             Path::new("/var/lib/home-companion/airplay"),
-            HlsMode::Off,
+            cfg.hls,
         );
         let pos = |s: &str| a.iter().position(|x| x == s).unwrap();
         assert_eq!(a[pos("-n") + 1], "Alfred");
@@ -1242,15 +1250,16 @@ mod tests {
             a.contains(&"-async".to_string()),
             "packets played at their own time"
         );
-        assert!(!a.contains(&"-hls".to_string()));
+        assert_eq!(a.last().map(String::as_str), Some("-hls"));
+        assert_eq!(a.iter().filter(|arg| *arg == "-hls").count(), 1);
 
-        let hls_default = uxplay_args(
+        let hls_off = uxplay_args(
             "Alfred",
             6010,
             Path::new("/var/lib/home-companion/airplay"),
-            HlsMode::Default,
+            HlsMode::Off,
         );
-        assert_eq!(hls_default.last().map(String::as_str), Some("-hls"));
+        assert_eq!(hls_off, &a[..a.len() - 1]);
 
         let hls_two = uxplay_args(
             "Alfred",
@@ -1264,8 +1273,8 @@ mod tests {
 
     #[test]
     fn hls_config_parses_bool_int_and_string() {
-        let off: AirplayCfg = toml::from_str("").unwrap();
-        assert_eq!(off.hls, HlsMode::Off);
+        let default: AirplayCfg = toml::from_str("").unwrap();
+        assert_eq!(default.hls, HlsMode::Default);
         let on: AirplayCfg = toml::from_str("hls = true").unwrap();
         assert_eq!(on.hls, HlsMode::Default);
         let two_int: AirplayCfg = toml::from_str("hls = 2").unwrap();

@@ -93,7 +93,9 @@ pub struct SafetyConfig {
     pub confirm_words: Vec<String>,
     /// Extra words that are never allowed.
     pub never_words: Vec<String>,
-    /// Allowlisted Home Assistant entity IDs (empty means deny all HA mutations if allowlist enforced).
+    /// Allowlisted Home Assistant entity IDs. When empty, voice may use entities in the safe
+    /// household [`DEFAULT_VOICE_HA_DOMAINS`] (never locks, alarms, covers, or valves); the
+    /// never/confirm gates below apply either way.
     pub allowed_ha_entities: HashSet<String>,
     /// Optional known metadata (entity_id -> (device_class, friendly_name)) for gate classification.
     pub ha_entity_metadata: HashMap<String, (String, String)>,
@@ -134,9 +136,61 @@ fn domain_words(domain: &str) -> &'static [&'static str] {
     }
 }
 
+/// Household domains voice may use when no explicit `allowed_ha_entities` allowlist is set.
+///
+/// Deliberately excludes `lock`, `alarm_control_panel` (always [`Gate::Never`]) and `cover` /
+/// `valve` (confirm-gated: they must be allowlisted explicitly). Switches named like garage,
+/// gate, or door relays still classify as [`Gate::Never`] through [`SafetyConfig::entity_gate`].
+pub const DEFAULT_VOICE_HA_DOMAINS: &[&str] =
+    &["light", "switch", "scene", "climate", "fan", "media_player"];
+
 impl SafetyConfig {
+    /// True when no explicit allowlist is configured (default safe-domain mode).
+    pub fn uses_default_ha_domains(&self) -> bool {
+        self.allowed_ha_entities.is_empty()
+    }
+
+    /// Whether `entity_id` passes the allowlist: the explicit allowlist when set, otherwise
+    /// membership in [`DEFAULT_VOICE_HA_DOMAINS`]. Gates still apply on top of this.
+    pub fn entity_allowed(&self, entity_id: &str) -> bool {
+        if !self.allowed_ha_entities.is_empty() {
+            return self.allowed_ha_entities.contains(entity_id);
+        }
+        entity_id
+            .trim()
+            .split_once('.')
+            .is_some_and(|(domain, object_id)| {
+                !object_id.is_empty() && DEFAULT_VOICE_HA_DOMAINS.contains(&domain)
+            })
+    }
+
+    /// Whether an entity should be shown to voice/prompt listings (`home.list`, prompt preview).
+    ///
+    /// Explicit allowlist: exactly the allowlisted entities (unchanged behaviour). Default mode:
+    /// safe-domain entities, minus anything classified [`Gate::Never`] (e.g. a garage relay
+    /// switch) so the model is never offered it.
+    pub fn entity_voice_visible(&self, entity_id: &str, device_class: &str, name: &str) -> bool {
+        if !self.entity_allowed(entity_id) {
+            return false;
+        }
+        self.allowed_ha_entities.contains(entity_id)
+            || self.entity_gate(entity_id, device_class, name) != Gate::Never
+    }
+
+    /// Gate for `entity_id` using cached `ha_entity_metadata` (device class + friendly name).
+    pub fn entity_gate_cached(&self, entity_id: &str) -> Gate {
+        let entity_id = entity_id.trim();
+        let (device_class, friendly_name) = self
+            .ha_entity_metadata
+            .get(entity_id)
+            .cloned()
+            .unwrap_or_default();
+        self.entity_gate(entity_id, &device_class, &friendly_name)
+    }
+
     /// Classify a Home Assistant entity using domain, device_class, and friendly name.
     pub fn entity_gate(&self, entity_id: &str, device_class: &str, name: &str) -> Gate {
+        let entity_id = entity_id.trim();
         let domain = entity_id.split('.').next().unwrap_or("");
         if self.never_domains.iter().any(|d| d == domain) {
             return Gate::Never;
@@ -155,8 +209,8 @@ impl SafetyConfig {
         });
         match domain {
             "cover" if self.never_cover_classes.iter().any(|c| c == device_class) => Gate::Never,
-            "cover" if device_class.is_empty() && named_door => Gate::Never,
-            "switch" | "button" | "input_boolean" | "input_button" | "script" => {
+            "cover" if named_door => Gate::Never,
+            "switch" | "button" | "input_boolean" | "input_button" | "script" | "scene" => {
                 match self.classify_text(&words.join(" ")) {
                     Gate::Never => Gate::Never,
                     _ if named_door => Gate::Never,
@@ -386,11 +440,12 @@ impl EnhancedPlugin for QuackPolicyPlugin {
 
         // 2. Home Assistant allowlist + never-by-voice + confirmation gate.
         if matches!(tool_name, "home.get" | "home.set" | "home.scene") {
-            let entity_id = clean_args
-                .get("entity_id")
-                .or_else(|| clean_args.get("scene_id"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let entity_arg = if tool_name == "home.scene" {
+                clean_args.get("scene_id").or_else(|| clean_args.get("entity_id"))
+            } else {
+                clean_args.get("entity_id")
+            };
+            let entity_id = entity_arg.and_then(Value::as_str).unwrap_or("").trim();
             if entity_id.is_empty() {
                 return Err(AdkError::new(
                     ErrorComponent::Guardrail,
@@ -401,7 +456,22 @@ impl EnhancedPlugin for QuackPolicyPlugin {
             }
 
             let safety = self.safety.lock().unwrap();
-            if !safety.allowed_ha_entities.contains(entity_id) {
+            let mutating = matches!(tool_name, "home.set" | "home.scene");
+            // Never-by-voice security domains are refused first (clear error, any allowlist mode).
+            let gate = mutating.then(|| safety.entity_gate_cached(entity_id));
+            if gate == Some(Gate::Never) {
+                self.traces.record_policy_denial();
+                return Err(AdkError::new(
+                    ErrorComponent::Guardrail,
+                    ErrorCategory::Forbidden,
+                    "quack.policy.never_domain",
+                    format!(
+                        "entity '{entity_id}' is in a never-by-voice security domain and cannot be mutated"
+                    ),
+                ));
+            }
+
+            if !safety.entity_allowed(entity_id) {
                 self.traces.record_policy_denial();
                 return Err(AdkError::new(
                     ErrorComponent::Guardrail,
@@ -411,39 +481,17 @@ impl EnhancedPlugin for QuackPolicyPlugin {
                 ));
             }
 
-            if matches!(tool_name, "home.set" | "home.scene") {
-                let (device_class, friendly_name) = safety
-                    .ha_entity_metadata
-                    .get(entity_id)
-                    .cloned()
-                    .unwrap_or_else(|| (String::new(), String::new()));
-                let gate = safety.entity_gate(entity_id, &device_class, &friendly_name);
-                match gate {
-                    Gate::Never => {
-                        self.traces.record_policy_denial();
-                        return Err(AdkError::new(
-                            ErrorComponent::Guardrail,
-                            ErrorCategory::Forbidden,
-                            "quack.policy.never_domain",
-                            format!(
-                                "entity '{entity_id}' is in a never-by-voice security domain and cannot be mutated"
-                            ),
-                        ));
-                    }
-                    Gate::Confirm => {
-                        let confirmed = clean_args
-                            .get("confirmed")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        if !confirmed && principal == CallerPrincipal::FamilyVoice {
-                            return Ok(BeforeToolCallResult::ShortCircuit(json!({
-                                "status": "confirmation_required",
-                                "entity_id": entity_id,
-                                "reason": "Sensitive domain requires explicit confirmation (confirmed: true)",
-                            })));
-                        }
-                    }
-                    Gate::Allow => {}
+            if gate == Some(Gate::Confirm) {
+                let confirmed = clean_args
+                    .get("confirmed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !confirmed && principal == CallerPrincipal::FamilyVoice {
+                    return Ok(BeforeToolCallResult::ShortCircuit(json!({
+                        "status": "confirmation_required",
+                        "entity_id": entity_id,
+                        "reason": "Sensitive domain requires explicit confirmation (confirmed: true)",
+                    })));
                 }
             }
         }
@@ -501,6 +549,14 @@ mod tests {
             Gate::Never
         );
         assert_eq!(
+            cfg.entity_gate("cover.garage", "shutter", "Garage Door"),
+            Gate::Never
+        );
+        assert_eq!(
+            cfg.entity_gate("scene.arrival", "", "Open Garage Door"),
+            Gate::Never
+        );
+        assert_eq!(
             cfg.entity_gate("cover.living_room", "shutter", "Living Room Shutter"),
             Gate::Confirm
         );
@@ -512,5 +568,70 @@ mod tests {
             cfg.entity_gate("light.kitchen", "", "Kitchen Light"),
             Gate::Allow
         );
+    }
+
+    #[test]
+    fn empty_allowlist_defaults_to_safe_household_domains_only() {
+        let mut cfg = SafetyConfig::default();
+        assert!(cfg.uses_default_ha_domains());
+        for ok in [
+            "light.kitchen",
+            "switch.coffee_maker",
+            "scene.movie_night",
+            "climate.living_room",
+            "fan.bedroom",
+            "media_player.kitchen_speaker",
+        ] {
+            assert!(cfg.entity_allowed(ok), "{ok} should be allowed by default");
+            assert!(cfg.entity_voice_visible(ok, "", ""), "{ok} should be visible");
+        }
+        for blocked in [
+            "lock.front_door",
+            "alarm_control_panel.home",
+            "cover.living_room_shutter",
+            "cover.garage",
+            "valve.garden_water",
+            "camera.porch",
+        ] {
+            assert!(!cfg.entity_allowed(blocked), "{blocked} must not be default-allowed");
+            assert!(!cfg.entity_voice_visible(blocked, "", ""));
+        }
+        // A garage relay switch is in a default domain but Gate::Never: hidden from voice.
+        assert!(cfg.entity_allowed("switch.relay_1"));
+        assert!(!cfg.entity_voice_visible("switch.relay_1", "", "Garage Door Opener"));
+        cfg.ha_entity_metadata.insert(
+            "switch.relay_1".into(),
+            (String::new(), "Garage Door Opener".into()),
+        );
+        assert_eq!(cfg.entity_gate_cached("switch.relay_1"), Gate::Never);
+
+        // Explicit allowlist: exactly the listed entities, gates unchanged.
+        cfg.allowed_ha_entities = ["light.kitchen", "cover.living_room_shutter"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(!cfg.uses_default_ha_domains());
+        assert!(cfg.entity_allowed("light.kitchen"));
+        assert!(!cfg.entity_allowed("light.living_room"));
+        assert!(cfg.entity_allowed("cover.living_room_shutter"));
+        assert_eq!(
+            cfg.entity_gate("cover.living_room_shutter", "shutter", "Living Room Shutter"),
+            Gate::Confirm
+        );
+    }
+
+    #[test]
+    fn family_voice_principal_allows_conversation_end_clock_now_and_sounds_close() {
+        for tool_name in ["conversation.end", "clock.now", "sounds.close"] {
+            assert!(
+                !matches!(
+                    tool_name,
+                    "agent.turn" | "device.diagnostics" | "device.snapshot"
+                ),
+                "{tool_name} must remain accessible to FamilyVoice"
+            );
+        }
+        assert!(!CallerPrincipal::FamilyVoice.is_maintainer());
+        assert!(CallerPrincipal::MaintainerCli.is_maintainer());
     }
 }

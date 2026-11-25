@@ -1,0 +1,1054 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+// Project Quack: the presence-driven Family Gathering stage and the native Mint Home app.
+//
+// - QuackFamilyStage: 1-5 pre-scaled idle sprites (crates/home-companion/src/presence.rs) at
+//   absolute 1280x800 slot coordinates, with 60 fps fade/slide entrances and exits (instant when
+//   `still`, i.e. Night mode or reduced motion), plus staggered idle motion.
+// - QuackMintHomeApp: obsidian-and-gold Home screen in three touch-first bands (Scenes strip,
+//   Rooms & Favorite Devices grid, Household Presence strip) with clean connecting / re-auth /
+//   offline / empty states, so the centre is never a blank black hole.
+//
+// Wiring (Wave 2): `members` / `devices` / `people` are plain models fed by Rust; filtering by
+// room happens in Rust on `room-selected`; an exiting gathering member is kept in the model with
+// `leaving: true` for `exit-ms` before Rust drops it.
+
+import { Theme } from "tokens.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, Feedback } from "components.slint";
+import { QuackCornerButton } from "quack-components.slint";
+
+// ---- Family Gathering stage -----------------------------------------------------------------
+
+// One member on stage: `presence::GatheringSlot` + its `presence::IdleSprite`.
+export struct FamilySprite {
+    id: string,        // installed kit slug
+    name: string,
+    sprite: image,     // pre-scaled transparent RGBA idle pose
+    left: length,      // slot x (screen px)
+    top: length,       // slot y
+    w: length,
+    h: length,
+    z-order: int,
+    leaving: bool,     // true while fading out; Rust removes it after `exit-ms`
+}
+
+component FamilyMember inherits Rectangle {
+    in property <FamilySprite> member;
+    in property <bool> still: false;
+    in property <bool> night: false;
+    in property <bool> show-name: false;
+
+    // Flipped one frame after creation so the entrance animates (initial values never do).
+    property <bool> entered: false;
+    property <bool> shown: (root.still || root.night || self.entered) && !root.member.leaving;
+
+    x: root.member.left;
+    y: root.member.top + (root.shown ? 0px : root.show-name ? 0px : 18px);
+    width: root.member.w;
+    height: root.member.h;
+    z: root.member.z-order;
+    opacity: root.shown ? 1.0 : 0.0;
+
+    animate opacity { duration: (root.still || root.night) ? 0ms : 320ms; easing: ease-out; }
+    animate y { duration: (root.still || root.night) ? 0ms : 380ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    // Relayout (someone arrives or leaves): everyone glides to their new slot.
+    animate x, width, height { duration: (root.still || root.night) ? 0ms : 420ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+    Timer {
+        interval: 16ms;
+        running: !root.entered;
+        triggered => {
+            root.entered = true;
+        }
+    }
+
+    // Stagger a small idle movement without moving the slot or its hit area.
+    Image {
+        x: 0;
+        y: root.still || root.night ? 0px
+            : 3px * sin(360deg * (animation-tick() / 3000ms) + root.member.z-order * 23deg);
+        width: parent.width;
+        height: parent.height;
+        source: root.member.sprite;
+        image-fit: fill;
+        image-rendering: smooth;
+    }
+
+    if root.show-name: Text {
+        x: (parent.width - self.width) / 2;
+        y: parent.height + 4px;
+        width: max(parent.width, 96px);
+        text: root.member.name;
+        font-size: 16px;
+        font-weight: 500;
+        color: Theme.text-3;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Absolute 1280x800 overlay: place it at (0, 0) over the stage-left area; slots never reach the
+// Flip Clock (presence::GATHERING_DESK_CX).
+export component QuackFamilyStage inherits Rectangle {
+    in property <[FamilySprite]> members: [];
+    in property <bool> still: false;
+    in property <bool> night: false;
+    in property <bool> show-names: false;
+    // Keep in sync with Rust's exit delay before dropping a `leaving` member.
+    out property <duration> exit-ms: (root.still || root.night) ? 0ms : 320ms;
+
+    width: 1280px;
+    height: 800px;
+    background: transparent;
+
+    for m in root.members: FamilyMember {
+        member: m;
+        still: root.still;
+        night: root.night;
+        show-name: root.show-names;
+    }
+}
+
+// ---- Mint Home app ------------------------------------------------------------------------
+
+export struct MintScene {
+    id: string,        // scene.* entity
+    name: string,
+    active: bool,      // just activated (gold for a moment)
+}
+
+export struct MintRoom {
+    id: string,        // area id ("" = Favorites)
+    name: string,
+}
+
+export struct MintDevice {
+    id: string,        // entity id
+    name: string,
+    room: string,
+    kind: string,      // "light" | "switch" | "plug" | "climate" | "cover" | "lock" | "sensor"
+    on: bool,          // lights/switches: on; climate: heating/cooling; lock: locked
+    level: int,        // 0..100 brightness/position; -1 when not dimmable
+    detail: string,    // "21.5°", "Locked", ...; "" shows On/Off
+    available: bool,
+    pending: bool,     // waiting for Home Assistant to confirm
+}
+
+export struct MintPresence {
+    id: string,        // person.* or input_boolean.<slug>_home
+    name: string,
+    kind: string,      // "person" | "pet" | "guest"
+    home: bool,
+}
+
+component MintScenePill inherits Rectangle {
+    in property <MintScene> scene;
+    in property <bool> still: false;
+    callback activated(string);
+
+    height: 52px;
+    width: clamp(label.preferred-width + 68px, 120px, 320px);
+    border-radius: 26px;
+    background: touch.pressed ? Theme.surface-2 : root.scene.active ? Theme.accent-deep : #0a0d16;
+    border-width: root.scene.active ? 1.5px : 1px;
+    border-color: root.scene.active ? Theme.accent : Theme.line;
+    animate background, border-color { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+
+    Rectangle {
+        x: 22px;
+        y: (parent.height - 8px) / 2;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.accent.with-alpha(root.scene.active ? 1.0 : 0.6);
+    }
+    label := Text {
+        x: 40px;
+        width: parent.width - 58px;
+        height: parent.height;
+        text: root.scene.name;
+        font-size: 20px;
+        font-weight: root.scene.active ? 500 : 400;
+        color: root.scene.active ? Theme.text : Theme.text-2;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.activated(root.scene.id);
+        }
+    }
+}
+
+component MintChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 44px;
+    width: max(96px, txt.preferred-width + 40px);
+    border-radius: 22px;
+    background: touch.pressed ? Theme.surface-2 : root.active ? Theme.accent-deep : transparent;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent.with-alpha(0.8) : Theme.line;
+
+    txt := Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        font-size: 19px;
+        font-weight: root.active ? 500 : 400;
+        color: root.active ? Theme.text : Theme.text-3;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+// A drawn padlock (no icon asset needed); closed shackle when `locked`.
+component LockGlyph inherits Path {
+    in property <bool> locked: true;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke-width: 2.2px;
+    commands: root.locked
+        ? "M 7 11 L 7 8 A 5 5 0 0 1 17 8 L 17 11 M 5 11 L 19 11 L 19 21 L 5 21 Z M 12 15 L 12 17"
+        : "M 7 11 L 7 7 A 5 5 0 0 1 16.6 5 M 5 11 L 19 11 L 19 21 L 5 21 Z M 12 15 L 12 17";
+}
+
+component MintDeviceTile inherits Rectangle {
+    in property <MintDevice> tile;
+    in property <bool> still: false;
+    in property <bool> locks-controllable: false;
+    callback toggled(string);
+    callback level-changed(string, int);
+    callback lock-requested(string);
+
+    property <bool> is-lock: root.tile.kind == "lock";
+    property <bool> dimmable: root.tile.level >= 0 && root.controllable;
+    property <bool> controllable: root.tile.kind == "light" || root.tile.kind == "switch"
+        || root.tile.kind == "plug" || root.tile.kind == "climate";
+    property <bool> tappable: root.tile.available && !root.tile.pending
+        && (root.controllable || (root.is-lock && root.locks-controllable));
+    property <int> drag-level: root.tile.level;
+    property <int> shown-level: track-touch.pressed ? root.drag-level : root.tile.level;
+    property <length> track-x: 22px;
+    property <length> track-w: root.width - 44px;
+    // Locks read gold when locked (safe), lights when on.
+    property <bool> lit: root.tile.on && root.tile.available;
+
+    width: 264px;
+    height: 196px;
+    border-radius: 24px;
+    background: touch.pressed && root.tappable ? Theme.surface-2 : root.lit ? #18140d : #0a0d16;
+    border-width: root.lit ? 1.5px : 1px;
+    border-color: root.tile.pending ? Theme.accent.with-alpha(0.4)
+        : root.lit ? Theme.accent.with-alpha(0.78) : Theme.line;
+    opacity: root.tile.available ? 1.0 : 0.45;
+    animate background, border-color { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+
+    touch := TouchArea {
+        enabled: root.tappable;
+        clicked => {
+            Feedback.tap();
+            if root.is-lock {
+                root.lock-requested(root.tile.id);
+            } else {
+                root.toggled(root.tile.id);
+            }
+        }
+    }
+
+    // Icon badge.
+    Rectangle {
+        x: 22px;
+        y: 22px;
+        width: 52px;
+        height: 52px;
+        border-radius: 26px;
+        background: root.lit ? Theme.accent-deep : #15171f;
+        border-width: 1px;
+        border-color: root.lit ? Theme.accent.with-alpha(0.55) : Theme.line;
+
+        if !root.is-lock: Icon {
+            x: 12px;
+            y: 12px;
+            width: 28px;
+            height: 28px;
+            source: root.tile.kind == "light" ? QuackIcons.bulb
+                : root.tile.kind == "plug" || root.tile.kind == "switch" ? QuackIcons.plug
+                : root.tile.kind == "cover" || root.tile.kind == "blinds" ? QuackIcons.blinds
+                : root.tile.kind == "climate" ? QuackIcons.climate
+                : QuackIcons.home-house;
+            color: root.lit ? Theme.accent : Theme.text-3;
+        }
+        if root.is-lock: LockGlyph {
+            x: 13px;
+            y: 12px;
+            width: 26px;
+            height: 26px;
+            locked: root.tile.on;
+            stroke: root.lit ? Theme.accent : Theme.danger;
+        }
+    }
+
+    // State / detail, top-right.
+    Text {
+        x: 84px;
+        y: 30px;
+        width: parent.width - 84px - 22px;
+        text: !root.tile.available ? "Unavailable"
+            : root.tile.pending ? "…"
+            : root.tile.detail != "" ? root.tile.detail
+            : root.is-lock ? (root.tile.on ? "Locked" : "Unlocked")
+            : root.dimmable && root.tile.on ? root.shown-level + "%"
+            : (root.tile.on ? "On" : "Off");
+        font-family: "Inter Tnum";
+        font-size: 20px;
+        font-weight: 500;
+        color: root.lit ? Theme.accent : (root.is-lock && root.tile.available ? Theme.danger : Theme.text-3);
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    // Name & room.
+    Text {
+        x: 22px;
+        y: root.dimmable ? 92px : 110px;
+        width: parent.width - 44px;
+        text: root.tile.name;
+        font-size: 24px;
+        font-weight: 500;
+        color: root.lit ? Theme.text : Theme.text-2;
+        overflow: elide;
+    }
+    Text {
+        x: 22px;
+        y: root.dimmable ? 124px : 144px;
+        width: parent.width - 44px;
+        text: root.tile.room;
+        font-size: 17px;
+        color: Theme.text-3;
+        overflow: elide;
+    }
+
+    // Dimmer: drag along the bottom track; one service call on release.
+    if root.dimmable: Rectangle {
+        x: root.track-x;
+        y: parent.height - 30px;
+        width: root.track-w;
+        height: 8px;
+        border-radius: 4px;
+        background: #1c1f28;
+
+        Rectangle {
+            x: 0;
+            y: 0;
+            height: parent.height;
+            width: parent.width * (root.tile.on || track-touch.pressed ? root.shown-level : 0) / 100;
+            border-radius: 4px;
+            background: Theme.accent;
+            animate width { duration: track-touch.pressed || root.still ? 0ms : 160ms; easing: ease-out; }
+        }
+    }
+    track-touch := TouchArea {
+        x: 0;
+        y: parent.height - 64px;
+        width: parent.width;
+        height: 64px;
+        enabled: root.dimmable && root.tappable;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                root.drag-level = clamp(round((self.mouse-x - root.track-x) / root.track-w * 100), 0, 100);
+            }
+            if ev.kind == PointerEventKind.up {
+                Feedback.tap();
+                root.level-changed(root.tile.id, root.drag-level);
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.drag-level = clamp(round((self.mouse-x - root.track-x) / root.track-w * 100), 0, 100);
+            }
+        }
+    }
+}
+
+component MintPresencePill inherits Rectangle {
+    in property <MintPresence> person;
+    in property <bool> still: false;
+
+    height: 56px;
+    width: max(132px, name.preferred-width + 86px);
+    border-radius: 28px;
+    background: root.person.home ? #12100b : #0a0d16;
+    border-width: 1px;
+    border-color: root.person.home ? Theme.accent.with-alpha(0.55) : Theme.line;
+    animate background, border-color { duration: root.still ? 0ms : 240ms; easing: ease-out; }
+
+    // Kind glyph in a ring (gold when home).
+    ring := Rectangle {
+        x: 10px;
+        y: 10px;
+        width: 36px;
+        height: 36px;
+        border-radius: 18px;
+        background: root.person.home ? Theme.accent-deep : #15171f;
+        border-width: 1.5px;
+        border-color: root.person.home ? Theme.accent : Theme.line;
+        property <color> ink: root.person.home ? Theme.accent : Theme.text-3;
+
+        // Guest: a plain plus.
+        if root.person.kind == "guest": Text {
+            width: parent.width;
+            height: parent.height;
+            text: "+";
+            font-size: 22px;
+            color: ring.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        // Pet: a drawn paw (pad + four toes).
+        if root.person.kind == "pet": Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            Rectangle { x: 12px; y: 16px; width: 12px; height: 10px; border-radius: 5px; background: ring.ink; }
+            Rectangle { x: 8px; y: 11px; width: 5px; height: 6px; border-radius: 2.5px; background: ring.ink; }
+            Rectangle { x: 13px; y: 8px; width: 5px; height: 6px; border-radius: 2.5px; background: ring.ink; }
+            Rectangle { x: 19px; y: 8px; width: 5px; height: 6px; border-radius: 2.5px; background: ring.ink; }
+            Rectangle { x: 24px; y: 11px; width: 5px; height: 6px; border-radius: 2.5px; background: ring.ink; }
+        }
+        if root.person.kind != "guest" && root.person.kind != "pet": Icon {
+            x: 8px;
+            y: 8px;
+            width: 20px;
+            height: 20px;
+            source: QuackIcons.person;
+            color: ring.ink;
+        }
+    }
+    name := Text {
+        x: 56px;
+        width: parent.width - 56px - 18px;
+        height: parent.height;
+        text: root.person.name;
+        font-size: 19px;
+        font-weight: root.person.home ? 500 : 400;
+        color: root.person.home ? Theme.text : Theme.text-3;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component MintGuestToggle inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <bool> on: false;
+    in property <bool> still: false;
+    in property <string> label: "Guest mode";
+    callback toggled(bool);
+
+    height: 56px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    width: txt.preferred-width + 112px;
+    border-radius: 28px;
+    background: touch.pressed ? Theme.surface-2 : root.on ? Theme.accent-deep : #0a0d16;
+    border-width: root.on ? 1.5px : 1px;
+    border-color: root.on ? Theme.accent : Theme.line;
+
+    txt := Text {
+        x: 22px;
+        height: parent.height;
+        text: root.label;
+        font-size: 19px;
+        font-weight: 500;
+        color: root.on ? Theme.text : Theme.text-2;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        x: parent.width - 18px - 56px;
+        y: (parent.height - 32px) / 2;
+        width: 56px;
+        height: 32px;
+        border-radius: 16px;
+        background: root.on ? Theme.accent : Theme.line;
+        animate background { duration: root.still ? 0ms : 140ms; }
+        Rectangle {
+            x: root.on ? 28px : 4px;
+            y: 4px;
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            background: root.on ? Theme.on-accent : Theme.text-3;
+            animate x { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            Feedback.tap();
+            root.toggled(!root.on);
+        }
+    }
+}
+
+component MintStateCard inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    in property <string> action: "";
+    in property <bool> busy: false;
+    in property <bool> warn: false;
+    in property <bool> still: false;
+    callback action-clicked();
+
+    width: 640px;
+    height: max(root.action != "" ? 260px : 196px,
+        hint-label.y + hint-label.height + (root.action != "" ? 112px : 36px));
+    border-radius: 28px;
+    background: #0a0d16;
+    border-width: 1px;
+    border-color: root.warn ? Theme.danger.with-alpha(0.5) : Theme.line;
+
+    // Connecting: three breathing gold dots (static when still).
+    if root.busy: HorizontalLayout {
+        x: (parent.width - 72px) / 2;
+        y: 36px;
+        width: 72px;
+        height: 14px;
+        spacing: 15px;
+        for k in 3: Rectangle {
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: Theme.accent;
+            opacity: root.still ? 0.8
+                : 0.3 + 0.7 * abs(sin(360deg * (animation-tick() / 1200ms) - k * 40deg));
+        }
+    }
+    if !root.busy: Rectangle {
+        x: (parent.width - 14px) / 2;
+        y: 36px;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.warn ? Theme.danger : Theme.accent.with-alpha(0.7);
+    }
+
+    title-label := Text {
+        x: 40px;
+        y: 72px;
+        width: parent.width - 80px;
+        height: self.preferred-height;
+        text: root.title;
+        font-size: 30px;
+        font-weight: 400;
+        color: Theme.text;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    hint-label := Text {
+        x: 48px;
+        y: title-label.y + title-label.height + 12px;
+        width: parent.width - 96px;
+        height: self.preferred-height;
+        text: root.hint;
+        font-size: 20px;
+        color: Theme.text-2;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    if root.action != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 84px;
+        width: max(220px, act.preferred-width + 64px);
+        height: 56px;
+        border-radius: 28px;
+        background: act-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
+        act := Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.action;
+            font-size: 20px;
+            font-weight: 500;
+            color: Theme.on-accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        act-touch := TouchArea {
+            clicked => {
+                Feedback.tap();
+                root.action-clicked();
+            }
+        }
+    }
+}
+
+export component QuackMintHomeApp inherits Rectangle {
+    // "ready" | "connecting" | "reauth" | "offline"
+    in property <string> connection: "connecting";
+    in property <[MintScene]> scenes: [];
+    in property <[MintRoom]> rooms: [];
+    // Already filtered by `selected-room` in Rust.
+    in property <[MintDevice]> devices: [];
+    in property <[MintPresence]> people: [];
+    in-out property <string> selected-room: "";
+    in property <bool> guest-mode: false;
+    in property <bool> guest-available: true;
+    // Locks show status unless the household enabled touch control;
+    // even then every lock change needs an explicit confirm.
+    in property <bool> locks-controllable: false;
+    in property <bool> still: false;
+
+    // Household words (localized by Rust).
+    in property <string> title: "Home";
+    in property <string> favorites-label: "Favorites";
+    in property <string> active-label: "Active";
+    in property <string> recent-label: "Recent";
+    in property <string> presence-label: "Who's home";
+    in property <string> guest-label: "Guest mode";
+    in property <string> connecting-title: "Connecting to your home…";
+    in property <string> connecting-hint: "Waiting for Home Assistant.";
+    in property <string> reauth-title: "Reconnect to Home Assistant";
+    in property <string> reauth-hint: "Sign in again to use your devices and scenes.";
+    in property <string> reauth-action: "Reconnect";
+    in property <string> offline-title: "Can't reach your home right now";
+    in property <string> offline-hint: "Check that Home Assistant is running, then try again.";
+    in property <string> offline-action: "Try again";
+    in property <string> empty-title: "No favorites yet";
+    in property <string> empty-hint: "Select a room or add devices to Favorites.";
+    in property <string> empty-active-title: "Nothing active right now";
+    in property <string> empty-active-hint: "Lights and devices currently on appear here.";
+    in property <string> empty-recent-title: "No recent devices yet";
+    in property <string> empty-recent-hint: "Devices you control from Quack appear here.";
+    in property <string> empty-room-title: "No devices in this room";
+    in property <string> empty-room-hint: "Choose another room or return to Favorites.";
+    in property <string> confirm-cancel: "Cancel";
+    in property <string> lock-word: "Lock";
+    in property <string> unlock-word: "Unlock";
+    // Cap rendered tiles per page (<= 16) so 120+ HA entities stay <16 ms per UI tick.
+    in property <int> page-size: 16;
+    in-out property <int> page-index: 0;
+
+    callback back();
+    callback scene-activated(string);
+    callback room-selected(string);
+    callback device-toggled(string);
+    callback device-level-changed(string, int);
+    // (entity id, wanted locked state) after the explicit confirm.
+    callback lock-confirmed(string, bool);
+    callback guest-mode-toggled(bool);
+    callback reauth-clicked();
+    callback retry-clicked();
+
+    property <bool> ready: root.connection == "ready";
+    property <bool> empty: root.ready && root.devices.length == 0;
+    property <bool> has-scenes: root.ready && root.scenes.length > 0;
+    property <bool> has-filter-bar: root.ready && (root.rooms.length > 0 || root.devices.length > 0 || root.selected-room != "");
+    property <int> safe-page-size: clamp(root.page-size, 4, 24);
+    property <int> total-pages: max(1, ceil(root.devices.length / root.safe-page-size));
+    property <int> clamped-page: clamp(root.page-index, 0, root.total-pages - 1);
+    property <int> page-start: root.clamped-page * root.safe-page-size;
+    property <int> page-tile-count: clamp(root.devices.length - root.page-start, 0, root.safe-page-size);
+    property <length> band-x: 82px;
+    property <length> band-w: 1116px;
+    property <length> grid-y: root.has-scenes ? (root.has-filter-bar ? 236px : 176px)
+        : (root.has-filter-bar ? 156px : 104px);
+    property <length> grid-h: 644px - root.grid-y;
+
+    // Lock confirm sheet.
+    property <bool> confirm-open: false;
+    property <string> confirm-id;
+    property <int> confirm-index: -1;
+    property <string> confirm-name;
+    property <bool> confirm-locked-now;
+    property <MintDevice> no-device;
+    property <MintDevice> confirm-device: root.confirm-index >= 0 && root.confirm-index < root.devices.length
+        ? root.devices[root.confirm-index] : root.no-device;
+    property <bool> confirm-valid: root.ready && root.locks-controllable
+        && root.confirm-index >= 0 && root.confirm-index < root.devices.length
+        && root.confirm-device.id == root.confirm-id && root.confirm-device.kind == "lock"
+        && root.confirm-device.available && !root.confirm-device.pending
+        && root.confirm-device.on == root.confirm-locked-now;
+    changed confirm-valid => {
+        if !root.confirm-valid {
+            root.confirm-open = false;
+        }
+    }
+
+    width: 1280px;
+    height: 800px;
+    background: #000000;
+
+    QuackCornerButton {
+        x: 22px;
+        y: 18px;
+        icon: QuackIcons.arrow-left;
+        clicked => {
+            Feedback.back();
+            root.back();
+        }
+    }
+    Text {
+        x: 240px;
+        y: 26px;
+        width: parent.width - 480px;
+        height: 48px;
+        text: root.title;
+        font-size: 32px;
+        font-weight: 400;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Crisp pagination pill (top-right, visible only when devices exceed one page).
+    if root.ready && root.total-pages > 1: Rectangle {
+        x: root.band-x + root.band-w - self.width;
+        y: 28px;
+        width: 184px;
+        height: 44px;
+        border-radius: 22px;
+        background: #0a0d16;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        Rectangle {
+            x: 4px;
+            y: 4px;
+            width: 48px;
+            height: 36px;
+            border-radius: 18px;
+            background: prev-touch.pressed && root.clamped-page > 0 ? Theme.surface-2 : transparent;
+            opacity: root.clamped-page > 0 ? 1.0 : 0.35;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "‹";
+                font-size: 24px;
+                font-weight: 500;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            prev-touch := TouchArea {
+                enabled: root.clamped-page > 0;
+                clicked => {
+                    Feedback.tap();
+                    root.page-index = max(0, root.clamped-page - 1);
+                }
+            }
+        }
+
+        Text {
+            x: 52px;
+            width: 80px;
+            height: parent.height;
+            text: (root.clamped-page + 1) + " / " + root.total-pages;
+            font-family: "Inter Tnum";
+            font-size: 17px;
+            font-weight: 500;
+            color: Theme.text-2;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            x: parent.width - 52px;
+            y: 4px;
+            width: 48px;
+            height: 36px;
+            border-radius: 18px;
+            background: next-touch.pressed && root.clamped-page + 1 < root.total-pages ? Theme.surface-2 : transparent;
+            opacity: root.clamped-page + 1 < root.total-pages ? 1.0 : 0.35;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "›";
+                font-size: 24px;
+                font-weight: 500;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            next-touch := TouchArea {
+                enabled: root.clamped-page + 1 < root.total-pages;
+                clicked => {
+                    Feedback.tap();
+                    root.page-index = min(root.total-pages - 1, root.clamped-page + 1);
+                }
+            }
+        }
+    }
+
+    // ---- Band 1: Scenes strip (1-tap pills, scrolls sideways) ----
+    if root.has-scenes: Flickable {
+        x: root.band-x;
+        y: 96px;
+        width: root.band-w;
+        height: 56px;
+        content-width: max(self.width, scene-row.preferred-width);
+        scene-row := HorizontalLayout {
+            x: max(0px, (root.band-w - self.preferred-width) / 2);
+            height: 52px;
+            spacing: 12px;
+            for s in root.scenes: MintScenePill {
+                scene: s;
+                still: root.still;
+                activated(id) => { root.scene-activated(id); }
+            }
+        }
+    }
+
+    // ---- Band 2: Smart Filter Tabs (Favorites, Active, Recent) + Dynamic Rooms ----
+    if root.has-filter-bar: Flickable {
+        x: root.band-x;
+        y: root.has-scenes ? 168px : 96px;
+        width: root.band-w;
+        height: 48px;
+        content-width: max(self.width, room-row.preferred-width);
+        room-row := HorizontalLayout {
+            height: 44px;
+            spacing: 10px;
+            MintChip {
+                label: root.favorites-label;
+                active: root.selected-room == "";
+                clicked => {
+                    root.page-index = 0;
+                    root.selected-room = "";
+                    root.room-selected("");
+                }
+            }
+            MintChip {
+                label: root.active-label;
+                active: root.selected-room == "__active__";
+                clicked => {
+                    root.page-index = 0;
+                    root.selected-room = "__active__";
+                    root.room-selected("__active__");
+                }
+            }
+            MintChip {
+                label: root.recent-label;
+                active: root.selected-room == "__recent__";
+                clicked => {
+                    root.page-index = 0;
+                    root.selected-room = "__recent__";
+                    root.room-selected("__recent__");
+                }
+            }
+            for r in root.rooms: MintChip {
+                label: r.name;
+                active: root.selected-room == r.id;
+                clicked => {
+                    root.page-index = 0;
+                    root.selected-room = r.id;
+                    root.room-selected(r.id);
+                }
+            }
+        }
+    }
+
+    if root.ready && root.page-tile-count > 0: Flickable {
+        x: root.band-x;
+        y: root.grid-y;
+        width: root.band-w;
+        height: root.grid-h;
+        content-height: max(self.height, ceil(root.page-tile-count / 4) * 216px - 20px);
+        for slot in root.page-tile-count: MintDeviceTile {
+            property <int> dev-idx: root.page-start + slot;
+            property <MintDevice> dev: root.devices[self.dev-idx];
+            x: mod(slot, 4) * (264px + 20px);
+            y: floor(slot / 4) * (196px + 20px);
+            tile: self.dev;
+            still: root.still;
+            locks-controllable: root.locks-controllable;
+            toggled(id) => { root.device-toggled(id); }
+            level-changed(id, level) => { root.device-level-changed(id, level); }
+            lock-requested(id) => {
+                root.confirm-index = self.dev-idx;
+                root.confirm-id = id;
+                root.confirm-name = self.dev.name;
+                root.confirm-locked-now = self.dev.on;
+                root.confirm-open = true;
+            }
+        }
+    }
+
+    // ---- Never a blank centre: connecting / re-auth / offline / empty ----
+    if !root.ready || root.empty: MintStateCard {
+        x: (parent.width - self.width) / 2;
+        y: root.ready ? root.grid-y + (root.grid-h - self.height) / 2 : 200px;
+        still: root.still;
+        busy: root.connection == "connecting";
+        warn: root.connection == "offline" || root.connection == "reauth";
+        title: root.connection == "connecting" ? root.connecting-title
+            : root.connection == "reauth" ? root.reauth-title
+            : root.connection == "offline" ? root.offline-title
+            : root.selected-room == "__active__" ? root.empty-active-title
+            : root.selected-room == "__recent__" ? root.empty-recent-title
+            : root.selected-room != "" ? root.empty-room-title : root.empty-title;
+        hint: root.connection == "connecting" ? root.connecting-hint
+            : root.connection == "reauth" ? root.reauth-hint
+            : root.connection == "offline" ? root.offline-hint
+            : root.selected-room == "__active__" ? root.empty-active-hint
+            : root.selected-room == "__recent__" ? root.empty-recent-hint
+            : root.selected-room != "" ? root.empty-room-hint : root.empty-hint;
+        action: root.connection == "reauth" ? root.reauth-action
+            : root.connection == "offline" ? root.offline-action
+            : "";
+        action-clicked => {
+            if root.connection == "reauth" {
+                root.reauth-clicked();
+            } else {
+                root.retry-clicked();
+            }
+        }
+    }
+
+    // ---- Band 3: Household Presence strip ----
+    Rectangle {
+        x: root.band-x;
+        y: 664px;
+        width: root.band-w;
+        height: 96px;
+        border-radius: 28px;
+        background: #0a0d16;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        Text {
+            x: 28px;
+            width: 150px;
+            height: parent.height;
+            text: root.presence-label;
+            font-size: 18px;
+            font-weight: 500;
+            letter-spacing: 0.6px;
+            color: Theme.text-3;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Flickable {
+            x: 180px;
+            y: 20px;
+            width: parent.width - 180px - guest.width - 40px;
+            height: 56px;
+            content-width: max(self.width, people-row.preferred-width);
+            people-row := HorizontalLayout {
+                height: 56px;
+                spacing: 10px;
+                for p in root.people: MintPresencePill {
+                    person: p;
+                    still: root.still;
+                }
+            }
+        }
+        guest := MintGuestToggle {
+            x: parent.width - self.width - 20px;
+            y: 20px;
+            enabled: root.ready && root.guest-available;
+            on: root.guest-mode;
+            label: root.guest-label;
+            still: root.still;
+            toggled(on) => { root.guest-mode-toggled(on); }
+        }
+    }
+
+    // ---- Lock confirm sheet (static scrim, explicit confirm for every lock change) ----
+    if root.confirm-open && root.confirm-valid: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: Theme.scrim;
+        TouchArea {
+            clicked => { root.confirm-open = false; }
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 600px;
+            height: 280px;
+            border-radius: 28px;
+            background: #0a0d16;
+            border-width: 1px;
+            border-color: Theme.accent.with-alpha(0.5);
+            TouchArea {}  // swallow taps on the card
+
+            LockGlyph {
+                x: (parent.width - 36px) / 2;
+                y: 32px;
+                width: 36px;
+                height: 36px;
+                locked: !root.confirm-locked-now;
+                stroke: Theme.accent;
+            }
+            Text {
+                x: 40px;
+                y: 88px;
+                width: parent.width - 80px;
+                text: (root.confirm-locked-now ? root.unlock-word : root.lock-word) + " " + root.confirm-name + "?";
+                font-size: 30px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                x: 48px;
+                y: parent.height - 96px;
+                width: parent.width - 96px;
+                height: 60px;
+                spacing: 20px;
+                Rectangle {
+                    border-radius: 30px;
+                    background: cancel-touch.pressed ? Theme.surface-2 : Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    Text {
+                        text: root.confirm-cancel;
+                        font-size: 21px;
+                        color: Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    cancel-touch := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.confirm-open = false;
+                        }
+                    }
+                }
+                Rectangle {
+                    border-radius: 30px;
+                    background: ok-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
+                    Text {
+                        text: root.confirm-locked-now ? root.unlock-word : root.lock-word;
+                        font-size: 21px;
+                        font-weight: 500;
+                        color: Theme.on-accent;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    ok-touch := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.confirm-open = false;
+                            if root.confirm-valid {
+                                root.lock-confirmed(root.confirm-id, !root.confirm-locked-now);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

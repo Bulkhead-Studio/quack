@@ -365,6 +365,29 @@ pub enum YouTubeLinkState {
     },
 }
 
+struct DeviceLink {
+    state: YouTubeLinkState,
+    device_code: Option<String>,
+    generation: u64,
+}
+
+impl DeviceLink {
+    fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.device_code = None;
+        if matches!(self.state, YouTubeLinkState::PendingCode { .. }) {
+            self.state = YouTubeLinkState::Unlinked;
+        }
+    }
+
+    fn expire(&mut self, now: u64) {
+        if matches!(&self.state, YouTubeLinkState::PendingCode { expires_at_unix, .. } if now >= *expires_at_unix)
+        {
+            self.cancel();
+        }
+    }
+}
+
 /// Active playback state for the single-mixer YouTube controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -411,8 +434,7 @@ pub struct YouTubeService {
     viewer_backend: YouTubeViewerBackend,
     playback: Mutex<YouTubePlaybackState>,
     last_results: Mutex<Vec<YouTubeVideo>>,
-    link_state: Mutex<YouTubeLinkState>,
-    pending_device_code: Mutex<Option<String>>,
+    device_link: Mutex<DeviceLink>,
     device_flow_cfg: Option<YouTubeDeviceFlowConfig>,
     http: reqwest::Client,
 }
@@ -449,8 +471,11 @@ impl YouTubeService {
             viewer_backend,
             playback: Mutex::new(initial_pb),
             last_results: Mutex::new(Vec::new()),
-            link_state: Mutex::new(YouTubeLinkState::Unlinked),
-            pending_device_code: Mutex::new(None),
+            device_link: Mutex::new(DeviceLink {
+                state: YouTubeLinkState::Unlinked,
+                device_code: None,
+                generation: 0,
+            }),
             device_flow_cfg,
             http,
         })
@@ -480,19 +505,62 @@ impl YouTubeService {
         pb.clone()
     }
 
+    /// Start the local WPE viewer from a validated YouTube DIAL receiver URL.
+    pub fn open_dial(&self, url: String) {
+        if self.viewer_backend == YouTubeViewerBackend::WpeTv
+            && (url == YOUTUBE_TV_URL || url.starts_with("https://www.youtube.com/tv#/"))
+        {
+            *self.playback.lock().unwrap() = YouTubePlaybackState {
+                status: YouTubeStatus::Browsing,
+                viewer_url: Some(url),
+                ..Default::default()
+            };
+        }
+    }
+
     pub fn playback_state(&self) -> YouTubePlaybackState {
         self.playback.lock().unwrap().clone()
     }
 
     pub fn link_state(&self) -> YouTubeLinkState {
-        self.link_state.lock().unwrap().clone()
+        let mut link = self.device_link.lock().unwrap();
+        link.expire(now_unix());
+        link.state.clone()
+    }
+
+    /// QR target for active device authorization, or YouTube TV while unlinked.
+    /// Display the pending user code separately so the user can enter it on the verification page.
+    pub fn pairing_qr_url(&self) -> Option<String> {
+        match self.link_state() {
+            YouTubeLinkState::PendingCode {
+                verification_url, ..
+            } => Some(verification_url),
+            YouTubeLinkState::Unlinked => Some(YOUTUBE_TV_URL.into()),
+            YouTubeLinkState::Linked { .. } => None,
+        }
+    }
+
+    /// Start OAuth when configured. Otherwise the viewer can use YouTube TV's native pairing.
+    pub async fn start_pairing(&self) -> Result<YouTubeLinkState, String> {
+        if self.device_flow_cfg.is_some() {
+            self.start_device_link().await
+        } else {
+            Ok(self.link_state())
+        }
+    }
+
+    /// Discard a pending sign-in and ignore any in-flight OAuth response for it.
+    pub fn cancel_pairing(&self) -> YouTubeLinkState {
+        let mut link = self.device_link.lock().unwrap();
+        link.cancel();
+        link.state.clone()
     }
 
     pub fn unlink(&self) -> YouTubeLinkState {
-        *self.pending_device_code.lock().unwrap() = None;
-        let mut s = self.link_state.lock().unwrap();
-        *s = YouTubeLinkState::Unlinked;
-        s.clone()
+        let mut link = self.device_link.lock().unwrap();
+        link.cancel();
+        link.state = YouTubeLinkState::Unlinked;
+        link.state.clone()
     }
 
     /// Initiate Google OAuth Device Flow / TV-code sign-in (`POST device_code_url`).
@@ -501,6 +569,26 @@ impl YouTubeService {
             return Err("YouTube device-flow OAuth client is not configured".into());
         };
         cfg.validate()?;
+        let generation = {
+            let mut link = self.device_link.lock().unwrap();
+            link.cancel();
+            link.generation
+        };
+        let result = self.request_device_link(cfg).await;
+        let mut link = self.device_link.lock().unwrap();
+        if link.generation != generation {
+            return Ok(link.state.clone());
+        }
+        let (device_code, state) = result?;
+        link.device_code = Some(device_code);
+        link.state = state;
+        Ok(link.state.clone())
+    }
+
+    async fn request_device_link(
+        &self,
+        cfg: &YouTubeDeviceFlowConfig,
+    ) -> Result<(String, YouTubeLinkState), String> {
         let body = form_encode(&[
             ("client_id", cfg.client_id.as_str()),
             ("scope", cfg.scope.as_str()),
@@ -529,30 +617,23 @@ impl YouTubeService {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "device_code response missing device_code".to_string())?
             .to_string();
-        let user_code = sanitize_text(
-            v.get("user_code")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "device_code response missing user_code".to_string())?,
-            32,
-        );
-        let verification_url = sanitize_text(
-            v.get("verification_url")
-                .or_else(|| v.get("verification_uri"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| "device_code response missing verification_url".to_string())?,
-            256,
-        );
+        let user_code = v
+            .get("user_code")
+            .and_then(Value::as_str)
+            .filter(|code| {
+                !code.trim().is_empty() && code.len() <= 32 && !code.chars().any(char::is_control)
+            })
+            .ok_or_else(|| "device_code response missing a valid user_code".to_string())?;
+        let verification_url = device_verification_url(&v, user_code);
         let expires_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(1800);
         let expires_at_unix = now_unix().saturating_add(expires_in);
 
-        *self.pending_device_code.lock().unwrap() = Some(device_code);
-        let next = YouTubeLinkState::PendingCode {
-            user_code,
+        let state = YouTubeLinkState::PendingCode {
+            user_code: user_code.into(),
             verification_url,
             expires_at_unix,
         };
-        *self.link_state.lock().unwrap() = next.clone();
-        Ok(next)
+        Ok((device_code, state))
     }
 
     /// Poll Google OAuth Device Flow token endpoint once (`POST token_url`).
@@ -560,13 +641,63 @@ impl YouTubeService {
         let Some(cfg) = self.device_flow_cfg.as_ref() else {
             return Err("YouTube device-flow OAuth client is not configured".into());
         };
-        let Some(device_code) = self.pending_device_code.lock().unwrap().clone() else {
-            return Ok(self.link_state());
+        let (device_code, generation) = {
+            let mut link = self.device_link.lock().unwrap();
+            link.expire(now_unix());
+            let Some(device_code) = link.device_code.clone() else {
+                return Ok(link.state.clone());
+            };
+            (device_code, link.generation)
         };
 
+        let result = self.request_device_token(cfg, &device_code).await;
+        let mut link = self.device_link.lock().unwrap();
+        link.expire(now_unix());
+        if link.generation != generation {
+            return Ok(link.state.clone());
+        }
+        let (status, v) = result?;
+        if let Some(err_code) = v.get("error").and_then(Value::as_str) {
+            match err_code {
+                "authorization_pending" | "slow_down" => return Ok(link.state.clone()),
+                "expired_token" | "access_denied" => {
+                    link.cancel();
+                    return Err(format!("YouTube device link failed: {err_code}"));
+                }
+                other => return Err(format!("YouTube device token error: {other}")),
+            }
+        }
+        if !status.is_success() {
+            return Err(format!("device token poll HTTP {status}"));
+        }
+        // Verify token issuance without storing the token in link state.
+        if !v
+            .get("access_token")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err("device token response missing access_token".into());
+        }
+        let account_label = sanitize_text(
+            v.get("account_label")
+                .or_else(|| v.get("email"))
+                .and_then(Value::as_str)
+                .unwrap_or("YouTube Account"),
+            64,
+        );
+        link.cancel();
+        link.state = YouTubeLinkState::Linked { account_label };
+        Ok(link.state.clone())
+    }
+
+    async fn request_device_token(
+        &self,
+        cfg: &YouTubeDeviceFlowConfig,
+        device_code: &str,
+    ) -> Result<(reqwest::StatusCode, Value), String> {
         let mut pairs = vec![
             ("client_id", cfg.client_id.as_str()),
-            ("device_code", device_code.as_str()),
+            ("device_code", device_code),
             (
                 "grant_type",
                 "urn:ietf:params:oauth:grant-type:device_code",
@@ -594,44 +725,7 @@ impl YouTubeService {
             .await
             .map_err(|e| format!("device token JSON decode: {e}"))?;
 
-        if let Some(err_code) = v.get("error").and_then(Value::as_str) {
-            match err_code {
-                "authorization_pending" | "slow_down" => {
-                    return Ok(self.link_state());
-                }
-                "expired_token" | "access_denied" => {
-                    self.unlink();
-                    return Err(format!("YouTube device link failed: {err_code}"));
-                }
-                other => {
-                    return Err(format!("YouTube device token error: {other}"));
-                }
-            }
-        }
-        if !status.is_success() {
-            return Err(format!("device token poll HTTP {status}"));
-        }
-
-        // Verify an access_token was issued without ever logging or storing raw secret in state.
-        let has_token = v
-            .get("access_token")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if !has_token {
-            return Err("device token response missing access_token".into());
-        }
-
-        let account_label = sanitize_text(
-            v.get("account_label")
-                .or_else(|| v.get("email"))
-                .and_then(Value::as_str)
-                .unwrap_or("YouTube Account"),
-            64,
-        );
-        *self.pending_device_code.lock().unwrap() = None;
-        let linked = YouTubeLinkState::Linked { account_label };
-        *self.link_state.lock().unwrap() = linked.clone();
-        Ok(linked)
+        Ok((status, v))
     }
 
     /// Search videos and cache results for subsequent playback by `video_id`.
@@ -754,11 +848,26 @@ impl YouTubeService {
     pub fn stop(&self) -> bool {
         let mut pb = self.playback.lock().unwrap();
         let was_active = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
-        if was_active {
+        if pb.status != YouTubeStatus::Idle {
             *pb = YouTubePlaybackState::default();
         }
         was_active
     }
+}
+
+fn device_verification_url(response: &Value, user_code: &str) -> String {
+    // Google normally requires entering the user code manually at the returned verification URL.
+    for key in ["verification_url", "verification_uri"] {
+        if let Some(value) = response.get(key).and_then(Value::as_str)
+            && reqwest::Url::parse(value).is_ok_and(|url| url.scheme() == "https")
+        {
+            return value.to_owned();
+        }
+    }
+    format!(
+        "https://www.google.com/device?user_code={}",
+        pct_encode(user_code)
+    )
 }
 
 fn now_unix() -> u64 {
@@ -802,6 +911,95 @@ mod tests {
         let mut bad = good.clone();
         bad.scope = "https://www.googleapis.com/auth/calendar.readonly".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn pairing_qr_tracks_pending_expired_and_linked_state() {
+        let yt = YouTubeService::with_fixture();
+        assert_eq!(yt.pairing_qr_url().as_deref(), Some(YOUTUBE_TV_URL));
+
+        let pending = YouTubeLinkState::PendingCode {
+            user_code: "TEST-PAIR".into(),
+            verification_url: "https://www.google.com/device".into(),
+            expires_at_unix: now_unix() + 60,
+        };
+        yt.device_link.lock().unwrap().state = pending.clone();
+        assert_eq!(
+            yt.pairing_qr_url().as_deref(),
+            Some("https://www.google.com/device")
+        );
+        assert_eq!(yt.cancel_pairing(), YouTubeLinkState::Unlinked);
+        assert_eq!(yt.pairing_qr_url().as_deref(), Some(YOUTUBE_TV_URL));
+
+        yt.device_link.lock().unwrap().state = pending;
+        if let YouTubeLinkState::PendingCode {
+            expires_at_unix, ..
+        } = &mut yt.device_link.lock().unwrap().state
+        {
+            *expires_at_unix = now_unix();
+        }
+        assert_eq!(yt.pairing_qr_url().as_deref(), Some(YOUTUBE_TV_URL));
+        assert_eq!(yt.link_state(), YouTubeLinkState::Unlinked);
+
+        let linked = YouTubeLinkState::Linked {
+            account_label: "Test account".into(),
+        };
+        yt.device_link.lock().unwrap().state = linked.clone();
+        assert_eq!(yt.cancel_pairing(), linked);
+        assert_eq!(yt.pairing_qr_url(), None);
+        assert_eq!(yt.unlink(), YouTubeLinkState::Unlinked);
+    }
+
+    #[test]
+    fn pairing_qr_falls_back_to_an_encoded_google_device_url() {
+        assert_eq!(
+            device_verification_url(&serde_json::json!({}), "aB+Z &"),
+            "https://www.google.com/device?user_code=aB%2BZ+%26"
+        );
+        assert_eq!(
+            device_verification_url(
+                &serde_json::json!({"verification_uri": "https://example.com/pair?flow=tv"}),
+                "ABCD"
+            ),
+            "https://example.com/pair?flow=tv"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_pairing_without_oauth_uses_youtube_tv() {
+        let yt = YouTubeService::with_fixture();
+        assert_eq!(
+            yt.start_pairing().await.unwrap(),
+            YouTubeLinkState::Unlinked
+        );
+        assert_eq!(yt.pairing_qr_url().as_deref(), Some(YOUTUBE_TV_URL));
+    }
+
+    #[tokio::test]
+    async fn cancelling_pairing_discards_an_in_flight_device_code() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = YouTubeDeviceFlowConfig::google_default("test-client", None);
+        cfg.device_code_url = format!("http://{}/device/code", server.local_addr().unwrap());
+        let yt =
+            YouTubeService::new(Arc::new(FixtureYouTubeProvider::default()), Some(cfg)).unwrap();
+
+        let (result, ()) = tokio::join!(yt.start_pairing(), async {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            assert_eq!(yt.cancel_pairing(), YouTubeLinkState::Unlinked);
+            let body = r#"{"device_code":"test-device","user_code":"TEST-PAIR"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        assert_eq!(result.unwrap(), YouTubeLinkState::Unlinked);
+        assert_eq!(yt.pairing_qr_url().as_deref(), Some(YOUTUBE_TV_URL));
     }
 
     #[tokio::test]
