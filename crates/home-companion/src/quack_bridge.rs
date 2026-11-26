@@ -255,13 +255,18 @@ impl QuackApplianceController {
         let touch_dirty = Arc::clone(&ui_dirty);
         tokio_rt.spawn(async move {
             while let Some((tool, args)) = touch_rx.recv().await {
+                let volume_only = tool == "settings.patch"
+                    && args.as_object()
+                        .is_some_and(|args| args.len() == 1 && args.contains_key("volume"));
                 let result = touch_runtime
                     .invoke(CallerPrincipal::TouchUi, tool, args)
                     .await;
                 if !result.ok {
                     eprintln!("quack: {tool}: {}", result.output);
                 }
-                touch_dirty.store(true, Ordering::Release);
+                if !result.ok || !volume_only {
+                    touch_dirty.store(true, Ordering::Release);
+                }
             }
         });
         let initial_roster = PresenceRoster::from_entities(
@@ -2663,7 +2668,7 @@ pub struct QuackUiDriver {
     ready_events: tokio::sync::broadcast::Receiver<quack_agent::sounds_pipeline::PackReadyEvent>,
     pack_ready_pending: bool,
     projected_focus: Option<FocusMode>,
-    projected_settings_revision: Option<u64>,
+    projected_settings: Option<DeviceSettings>,
     projected_wake_key: Option<(Vec<String>, String)>,
     last_volume: Option<u8>,
     last_brightness: Option<u8>,
@@ -2739,7 +2744,7 @@ impl QuackUiDriver {
             ready_events,
             pack_ready_pending: true,
             projected_focus: None,
-            projected_settings_revision: None,
+            projected_settings: None,
             projected_wake_key: None,
             last_volume: None,
             last_brightness: None,
@@ -2942,16 +2947,30 @@ impl QuackUiDriver {
             .wake_enroll_controller()
             .is_some_and(|e| e.snapshot().open);
         let dirty = self.controller.take_ui_dirty();
+        let revision_changed =
+            self.projected_settings.as_ref().map(|s| s.revision) != Some(settings.revision);
+        let volume_only = revision_changed
+            && self.projected_settings.as_ref()
+                .is_some_and(|previous| settings_changed_only_volume(previous, &settings));
         if ready
             || dirty
             || visible_state_changed
             || enroll_active
             || self.projected_focus != Some(settings.focus_mode)
-            || self.projected_settings_revision != Some(settings.revision)
+            || (revision_changed && !volume_only)
             || self.last_sync.elapsed() >= Duration::from_millis(250)
         {
             self.project(screen);
             self.last_sync = Instant::now();
+        } else if volume_only {
+            screen.set_volume_level(settings.volume);
+            screen.set_volume_settings(
+                settings.volume,
+                settings.revision as i32,
+                self.controller.runtime.ctx.settings.undo_depth() > 0,
+            );
+            self.forward_volume(settings.volume);
+            self.projected_settings = Some(settings);
         }
         self.poll_stage_motion(screen);
         self.play_sound_when_quiet();
@@ -4180,7 +4199,7 @@ impl QuackUiDriver {
         // settings on the next tick, just as we do for a touchscreen edit.
         // Capture the starting revision so a write during projection gets
         // another pass on the next tick.
-        self.projected_settings_revision = Some(self.controller.runtime.ctx.settings.get().revision);
+        self.projected_settings = Some(self.controller.runtime.ctx.settings.get());
         self.prepare_sound();
         self.project_music(screen);
         self.controller.sync_runtime_to_screen_with_thumbs(
@@ -4208,12 +4227,7 @@ impl QuackUiDriver {
             self.last_active_app = settings.active_app.clone();
         }
 
-        if self.initialized && self.last_volume != Some(settings.volume) {
-            let _ = self
-                .core_tx
-                .send(CoreEvent::Volume(VolumeRequest::Set(settings.volume)));
-        }
-        self.last_volume = Some(settings.volume);
+        self.forward_volume(settings.volume);
         if self.projected_focus != Some(settings.focus_mode) {
             let _ = self.core_tx.send(CoreEvent::QuackFocus(settings.focus_mode));
             self.projected_focus = Some(settings.focus_mode);
@@ -4252,6 +4266,13 @@ impl QuackUiDriver {
             let _ = self.core_tx.send(CoreEvent::QuackBrightness(settings.brightness));
             self.last_brightness = Some(settings.brightness);
         }
+    }
+
+    fn forward_volume(&mut self, volume: u8) {
+        if self.initialized && self.last_volume != Some(volume) {
+            let _ = self.core_tx.send(CoreEvent::Volume(VolumeRequest::Set(volume)));
+        }
+        self.last_volume = Some(volume);
     }
 
     fn project_music(&mut self, screen: &impl Screen) {
@@ -5345,6 +5366,13 @@ fn qa_reply_timeout(name: &str, args: &Value) -> Duration {
     }
 }
 
+fn settings_changed_only_volume(previous: &DeviceSettings, next: &DeviceSettings) -> bool {
+    let mut with_next_volume = previous.clone();
+    with_next_volume.revision = next.revision;
+    with_next_volume.volume = next.volume;
+    with_next_volume == *next
+}
+
 fn resolve_characters_dir(cfg: &Config) -> PathBuf {
     if !cfg.quack.characters_dir.trim().is_empty() {
         return PathBuf::from(&cfg.quack.characters_dir);
@@ -5795,6 +5823,53 @@ mod tests {
         driver.last_sync = Instant::now();
         driver.poll(&prepared.screen, crate::core::Phase::Home);
         assert!(!prepared.screen.get_character_visible());
+    }
+
+    #[test]
+    fn volume_touch_updates_value_without_reprojecting_unrelated_models() {
+        let temp = TestDirectory::new("volume-projection");
+        let config = config(&temp.0);
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+        driver.wire_callbacks(screen);
+        driver.sync_now(screen);
+        controller.take_ui_dirty();
+        let jobs = screen.get_jobs();
+
+        screen.invoke_quack_volume_changed(52);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let settings = loop {
+            let settings = controller.runtime.ctx.settings.get();
+            if settings.volume == 52 {
+                break settings;
+            }
+            assert!(Instant::now() < deadline, "touch update never committed");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        driver.last_sync = Instant::now();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert_eq!(screen.get_volume(), 52);
+        assert_eq!(screen.get_quack_volume(), 52);
+        assert_eq!(screen.get_quack_settings_revision(), settings.revision as i32);
+        assert!(screen.get_quack_settings_can_undo());
+        assert!(jobs == screen.get_jobs(), "volume drag rebuilt job rows");
+        assert!(core_rx.try_iter().any(|event| matches!(
+            event, CoreEvent::Volume(VolumeRequest::Set(52))
+        )));
+
+        // A simultaneous non-volume update must still run the full projection.
+        controller.runtime.ctx.settings.patch(SettingsPatch {
+            volume: Some(53),
+            character_visible: Some(true),
+            ..Default::default()
+        }).unwrap();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert_eq!(screen.get_volume(), 53);
+        assert!(jobs != screen.get_jobs(), "non-volume settings were skipped");
     }
 
     #[test]

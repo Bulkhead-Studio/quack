@@ -525,6 +525,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_orientation_mode_changed(&self, f: impl Fn(String) + 'static);
     fn on_rotation_lock_toggled(&self, f: impl Fn() + 'static);
     fn set_volume_level(&self, percent: u8);
+    fn set_volume_settings(&self, percent: u8, revision: i32, can_undo: bool);
     fn set_sounds_pinned(&self, pinned: bool);
     fn on_sounds_active_pin_toggled(&self, f: impl Fn() + 'static);
     fn set_dial_name(&self, name: &str);
@@ -1610,6 +1611,11 @@ macro_rules! impl_screen {
             }
             fn set_volume_level(&self, percent: u8) {
                 $m::CompanionWindow::set_volume(self, i32::from(percent));
+            }
+            fn set_volume_settings(&self, percent: u8, revision: i32, can_undo: bool) {
+                $m::CompanionWindow::set_quack_volume(self, i32::from(percent));
+                $m::CompanionWindow::set_quack_settings_revision(self, revision);
+                $m::CompanionWindow::set_quack_settings_can_undo(self, can_undo);
             }
             fn set_sounds_pinned(&self, pinned: bool) {
                 $m::CompanionWindow::set_sounds_pinned(self, pinned);

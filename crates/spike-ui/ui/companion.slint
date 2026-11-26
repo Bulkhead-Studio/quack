@@ -1210,6 +1210,14 @@ export component CompanionWindow inherits Window {
     in property <[WhatRow]> what-rows: [];
     // The volume (percent) and whether its HUD is on screen (Rust hides it after 2 s).
     in property <int> volume: 40;
+    // A change within the current volume band must not invalidate the SVG
+    // source binding and its cached, colorized texture.
+    property <int> volume-icon-band: 2;
+    changed volume => {
+        root.volume-icon-band = root.volume == 0 ? 0
+            : root.volume >= 67 ? 3 : root.volume >= 34 ? 2 : 1;
+    }
+
     in property <bool> volume-shown: false;
 
     callback screenshot-requested();
@@ -6240,9 +6248,9 @@ export component CompanionWindow inherits Window {
             x: 24px;
             y: 364px;
             width: control.content-w;
-            icon: root.volume == 0 ? Icons.volume-off-28
-                : root.volume >= 67 ? Icons.volume-high-28
-                : root.volume >= 34 ? Icons.volume-medium-28 : Icons.volume-low-28;
+            icon: root.volume-icon-band == 0 ? Icons.volume-off-28
+                : root.volume-icon-band == 3 ? Icons.volume-high-28
+                : root.volume-icon-band == 2 ? Icons.volume-medium-28 : Icons.volume-low-28;
             level: root.volume;
             value: root.volume + "%";
             changed(v) => {
