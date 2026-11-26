@@ -5873,6 +5873,100 @@ mod tests {
     }
 
     #[test]
+    fn sounds_library_projects_only_when_visible_and_changed() {
+        use quack_agent::state::{LocaleConfig, SoundPackEntry};
+        use slint::Model as _;
+
+        let temp = TestDirectory::new("sounds-library-visibility");
+        let config = config(&temp.0);
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let phase = crate::core::Phase::Home;
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+        let ctx = &controller.runtime.ctx;
+        let artwork = temp.0.join("owl.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([32, 64, 96, 255]))
+            .save(&artwork)
+            .unwrap();
+        let mut pack = SoundPackEntry {
+            id: "fixture-owl".into(),
+            subject: "owl".into(),
+            title: "Owl".into(),
+            titles: [("en".into(), "Owl".into()), ("es".into(), "Búho".into())].into(),
+            qualifier: None,
+            generated: false,
+            pinned: false,
+            visual_path: artwork.display().to_string(),
+            images: Vec::new(),
+            takes: Vec::new(),
+        };
+        ctx.sounds.register_pack(pack.clone());
+        let row = || screen.get_sounds_library_packs().iter().find(|r| r.id == "fixture-owl");
+        let open = |app: &str| {
+            let result = controller.invoke_sync(CallerPrincipal::TouchUi, "app.open", json!({"app": app}));
+            assert!(result.ok, "{}", result.output);
+        };
+
+        driver.sync_now(screen);
+        driver.last_sync = Instant::now() - Duration::from_secs(1);
+        driver.poll(screen, phase);
+        assert!(row().is_none(), "Clock refresh projected a hidden Sounds row");
+
+        open("sounds");
+        driver.poll(screen, phase);
+        assert_eq!(screen.get_page(), "sounds-library");
+        assert_eq!(row().unwrap().title, "Owl", "entry must expose the catalog in the same tick");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while row().unwrap().thumb.size().width == 0 && Instant::now() < deadline {
+            driver.poll(screen, phase);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(row().unwrap().thumb.size().width > 0, "decoded thumbnail was not published");
+
+        // A sentinel makes an otherwise invisible rebuild of unchanged rows observable.
+        let model = screen.get_sounds_library_packs();
+        let index = model.iter().position(|r| r.id == "fixture-owl").unwrap();
+        let mut sentinel = row().unwrap();
+        sentinel.title = "Model sentinel".into();
+        model.set_row_data(index, sentinel);
+        driver.last_sync = Instant::now() - Duration::from_secs(1);
+        driver.poll(screen, phase);
+        assert_eq!(row().unwrap().title, "Model sentinel");
+
+        ctx.set_locale(LocaleConfig {
+            ui_language: "es".into(),
+            spoken_languages: vec!["es".into(), "en".into()],
+            follow_spoken_language: true,
+        });
+        pack.pinned = true;
+        ctx.sounds.register_pack(pack.clone());
+        driver.poll(screen, phase);
+        let updated = row().unwrap();
+        assert_eq!(updated.title, "Búho");
+        assert!(updated.subtitle.contains("Owl"));
+        assert!(updated.pinned);
+        assert!(updated.thumb.size().width > 0);
+
+        ctx.sounds.remove_pack(&pack.id);
+        driver.poll(screen, phase);
+        assert!(row().is_none(), "visible removal was not projected");
+
+        open("clock");
+        driver.poll(screen, phase);
+        ctx.sounds.register_pack(pack);
+        driver.last_sync = Instant::now() - Duration::from_secs(1);
+        driver.poll(screen, phase);
+        assert!(row().is_none(), "a hidden install rebuilt the native catalog");
+        open("sounds");
+        driver.poll(screen, phase);
+        assert_eq!(screen.get_page(), "sounds-library");
+        assert_eq!(row().unwrap().title, "Búho");
+    }
+
+    #[test]
     fn inbound_settings_revision_hides_the_stage_on_the_next_tick() {
         let temp = TestDirectory::new("stage-revision");
         let config = config(&temp.0);
