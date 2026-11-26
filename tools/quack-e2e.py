@@ -967,6 +967,20 @@ def run_workflows(
             seen_modes = []
             sleep_pulldown_ok = False
             dnd_prop_ok = False
+            # The mood changes as soon as Focus is selected. The pose changes
+            # only after the complete cast has been decoded and projected.
+            focus_cast = after_sliders["stage_order"]
+
+            def capture_focus_stage(label, mood, pose, portrait=False):
+                size = (800, 1280) if portrait else (1280, 800)
+                client.call("qa.wait_for", page="home", control_open=False, stage_mood=mood,
+                            stage_pose=pose, stage_order=focus_cast, portrait=portrait,
+                            orient_settle=1.0, settled=True, timeout_ms=6000)
+                state, _ = grab(label, annotate=False, expect_non_black=0.002, expected_size=size)
+                check(label, state["stage_pose"] == pose and state["stage_order"] == focus_cast
+                      and state["stage_solo"] is None and state["stage_arrival"] is None,
+                      f"{len(focus_cast)} characters settled in {pose}")
+
             for expected_mode in ("sleep", "do_not_disturb", "off"):
                 if not client.call("qa.snapshot")["control_open"]:
                     client.call("qa.act", action="swipe", dispatch=dispatch,
@@ -977,6 +991,13 @@ def run_workflows(
                 if expected_mode == "sleep":
                     if waited["snapshot"]["control_open"]:
                         client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+                    if focus_cast:
+                        capture_focus_stage("03-focus-sleep-stage", "sleep", "Sleeping")
+                        if unit01:
+                            client.call("display.orientation_set", mode="portrait")
+                            capture_focus_stage("03-focus-sleep-stage-portrait", "sleep", "Sleeping", portrait=True)
+                            client.call("display.orientation_set", mode="landscape")
+                            client.call("qa.wait_for", portrait=False, orient_settle=1.0, settled=True, timeout_ms=4000)
                     client.call("qa.act", action="swipe", dispatch=dispatch,
                                 points=[[640, 18], [640, 310]], duration_ms=240, settle_ms=240)
                     sleep_pulldown_ok = client.call("qa.snapshot").get("control_open") is True
@@ -987,7 +1008,10 @@ def run_workflows(
                     dnd_prop_ok = (dnd_snap.get("dnd") is True) and (
                         dnd_snap.get("dnd_prop") is True or dnd_snap.get("stage_mood") == "dnd"
                     )
-                    grab("04-focus-dnd-character", annotate=True, expect_non_black=0.01)
+                    if focus_cast:
+                        capture_focus_stage("04-focus-dnd-character", "dnd", "Muted")
+                    else:
+                        grab("04-focus-dnd-character", annotate=False, expect_non_black=0.01)
             if client.call("qa.snapshot")["control_open"]:
                 client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
             check("01-sleep-focus-pulldown", sleep_pulldown_ok, f"control_open_in_sleep={sleep_pulldown_ok}")

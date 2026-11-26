@@ -47,3 +47,5 @@ Use at least one fixture or starting state that exercises the changed behavior. 
   - Pre/post-tour RSS must stay below the 120 MiB budget in the v1 roadmap. The gate checks resource growth, zombie count, and journal errors since the pre-tour journal cursor.
 
 Tap a cast member in Music in landscape and portrait. With `--stage-music-clip ID`, verify that the tap starts the authored clip and that the character returns to the same pose and stage slot. Swipe the empty portrait Clock to check its gesture alongside character taps.
+
+When inspecting Focus, wait for the whole cast to project the Sleeping or Muted pose before taking the screenshot. On the device, inspect the settled Sleep cast in landscape and portrait.
