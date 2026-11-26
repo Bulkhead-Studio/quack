@@ -1519,10 +1519,16 @@ export component ControlTile inherits Rectangle {
     callback clicked();
     width: 208px;
     height: root.compact ? 100px : 120px;
-    border-radius: Grid.tile-radius;
-    background: touch.pressed ? Theme.surface-2 : root.on ? Theme.accent-deep : Theme.surface;
-    border-width: 1px;
-    border-color: root.on ? Theme.accent.with-alpha(0.35) : Theme.line;
+    // Tile content sits inside the corners. Round only the decoration so
+    // the parent's clip remains a rectangular scissor on FemtoVG.
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: Grid.tile-radius;
+        background: touch.pressed ? Theme.surface-2 : root.on ? Theme.accent-deep : Theme.surface;
+        border-width: 1px;
+        border-color: root.on ? Theme.accent.with-alpha(0.35) : Theme.line;
+    }
     Icon {
         // Material/SVG 24x24 viewBoxes carry ~2px transparent edge inset; nudging x by -2px
         // aligns the icon's visible stroke flush with the 20px text column below.
@@ -1570,16 +1576,23 @@ export component LevelBar inherits Rectangle {
     in property <bool> dim: false;
     callback changed(int);
     height: 72px;
-    border-radius: 36px;
-    background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.line;
     clip: true;
     Rectangle {
-        x: 0;
-        width: max(72px, parent.width * clamp(root.level, 0, 100) / 100);
+        width: parent.width;
         height: parent.height;
         border-radius: 36px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.line;
+    }
+    Rectangle {
+        // Contain the fill in the one-pixel rim without a rounded clip.
+        x: 1px;
+        y: 1px;
+        width: clamp(max(72px, parent.width * clamp(root.level, 0, 100) / 100) - 1px,
+                     0px, max(0px, parent.width - 2px));
+        height: parent.height - 2px;
+        border-radius: 35px;
         background: root.dim ? Theme.surface-2 : Theme.accent-deep;
     }
     Icon {
