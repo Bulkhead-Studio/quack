@@ -425,6 +425,12 @@ if [ "$WEB_AVAILABLE" = yes ]; then
     put "$HERE/opt/home-companion-web" "$PREFIX/home-companion-web" 0755
 fi
 tree "$HERE/opt/characters" "$PREFIX/characters"
+for kit in "$HERE"/opt/characters/*; do
+    [ -f "$kit/character.toml" ] || continue
+    if ! run "$PREFIX/home-companion" prepare-stage "$PREFIX/characters/${kit##*/}"; then
+        note "stage image preparation failed for ${kit##*/}; using its source image"
+    fi
+done
 tree "$HERE/opt/locales" "$PREFIX/locales"
 if [ -d "$HERE/opt/wakewords" ]; then
     run install -d -m 0755 "$PREFIX/wakewords"

@@ -124,6 +124,12 @@ for pack in /sim-character-fixtures/*; do
         cp -r "$pack" /tmp/sim-chars/
     fi
 done
+# Prepare writable copies only. Synthetic aliases deliberately exercise PNG fallback.
+for pack in /tmp/sim-chars/*; do
+    if [[ ! -L "$pack/poses" ]]; then
+        /target/release/home-companion prepare-stage "$pack"
+    fi
+done
 
 cat > /tmp/sim.toml <<TOML
 [paths]

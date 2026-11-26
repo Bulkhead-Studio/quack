@@ -12,6 +12,7 @@ pub const USAGE: &str =
        home-companion audio-probe [--config FILE]
        home-companion mic-levels [--seconds N] [--config FILE]
        home-companion wake-test FILE.wav... [--config FILE]
+       home-companion prepare-stage CHARACTER_DIR...
        home-companion check-config [--config FILE] [--simulator]
        home-companion web-login [--config FILE]
        home-companion web-url [--config FILE]
@@ -36,6 +37,7 @@ pub enum Command {
     AudioProbe,
     MicLevels { seconds: f64 },
     WakeTest { files: Vec<PathBuf> },
+    PrepareStage { packs: Vec<PathBuf> },
     CheckConfig,
     WebLogin,
     WebUrl,
@@ -116,7 +118,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--reset-console" => a.command = Command::ResetConsole,
             "--help" | "-h" => return Err(String::new()),
             f if !f.starts_with('-')
-                && matches!(sub.as_deref(), Some("wake-test" | "ha-setup")) =>
+                && matches!(sub.as_deref(), Some("wake-test" | "ha-setup" | "prepare-stage")) =>
             {
                 files.push(PathBuf::from(f))
             }
@@ -131,6 +133,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 return Err("wake-test needs at least one WAV file".into());
             }
             "wake-test" => Command::WakeTest { files },
+            "prepare-stage" if files.is_empty() => {
+                return Err("prepare-stage needs at least one character directory".into());
+            }
+            "prepare-stage" => Command::PrepareStage { packs: files },
             "check-config" => Command::CheckConfig,
             "web-login" => Command::WebLogin,
             "web-url" => Command::WebUrl,

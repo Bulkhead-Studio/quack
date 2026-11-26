@@ -23,12 +23,16 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::f32::consts::{PI, TAU};
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use character::{Crop, Rgb, State};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use slint::Image;
 
 use crate::ui::character_switch::{CharacterPackMeta, downscale_box};
@@ -1173,22 +1177,26 @@ fn decode_pose_bounded(
     max_pixels: u32,
 ) -> Result<DecodedRgba, String> {
     let character = character::load(pack_dir).map_err(|errs| errs.join("; "))?;
-    let (rel, crop) = character.pose(state);
-    let bg = character.background;
-    let (width, height) = character.pose_size;
-    if u64::from(width) * u64::from(height) > MAX_SOURCE_BYTES as u64 / 4 {
-        return Err("idle pose exceeds decoded size limit".into());
-    }
-    let mut full = decode_cropped_rgb_as_rgba(&pack_dir.join(rel), crop)?;
-    key_plate(&mut full, bg);
-    if state == State::Sleeping && !character.has_pose(State::Sleeping) {
-        for pixel in full.pixels.chunks_exact_mut(4) {
-            for (c, b) in pixel[..3].iter_mut().zip([bg.0, bg.1, bg.2]) {
-                *c = (b as f32 + (*c as f32 - b as f32) * 0.42).round() as u8;
-            }
+    check_stage_pose_size(&character)?;
+    let (source, crop) = character.pose(state);
+    let trimmed = if state == State::Idle {
+        read_prepared_idle(source, crop, character.background)
+    } else {
+        None
+    };
+    let trimmed = match trimmed {
+        Some(sprite) => sprite,
+        None => {
+            let file = File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
+            let synthesized_sleep = state == State::Sleeping && !character.has_pose(State::Sleeping);
+            decode_trimmed_pose(
+                io::BufReader::new(file),
+                crop,
+                character.background,
+                synthesized_sleep,
+            )?
         }
-    }
-    let trimmed = trim_to_figure(full);
+    };
     // Retain one texture pixel per display pixel for typical portraits while bounding the
     // RGBA allocation even for unusually wide poses. Each cache entry reserves room for a bust thumbnail.
     let aspect = f64::from(trimmed.width) / f64::from(trimmed.height);
@@ -1196,6 +1204,161 @@ fn decode_pose_bounded(
     let max_height = target_height.min(budget_height).max(1);
     let max_width = (max_pixels / max_height).min(GATHERING_STAGE.width as u32);
     Ok(downscale_box(&trimmed, max_width, max_height))
+}
+
+fn check_stage_pose_size(character: &character::Character) -> Result<(), String> {
+    let (width, height) = character.pose_size;
+    if u64::from(width) * u64::from(height) > MAX_SOURCE_BYTES as u64 / 4 {
+        return Err("stage pose exceeds decoded size limit".into());
+    }
+    Ok(())
+}
+
+fn decode_trimmed_pose(
+    source: impl io::BufRead + io::Seek,
+    crop: Crop,
+    bg: Rgb,
+    synthesized_sleep: bool,
+) -> Result<DecodedRgba, String> {
+    let mut full = decode_cropped_rgb_as_rgba(source, crop)?;
+    key_plate(&mut full, bg);
+    if synthesized_sleep {
+        for pixel in full.pixels.chunks_exact_mut(4) {
+            for (c, b) in pixel[..3].iter_mut().zip([bg.0, bg.1, bg.2]) {
+                *c = (b as f32 + (*c as f32 - b as f32) * 0.42).round() as u8;
+            }
+        }
+    }
+    Ok(trim_to_figure(full))
+}
+
+// Bump the version when the decoder, plate keying, or trim rules change the prepared pixels.
+const PREPARED_IDLE_MAGIC: &[u8; 8] = b"QSTIDLE1";
+// The file starts with the version, little-endian width and height, SHA-256, and pixel CRC-32.
+const PREPARED_IDLE_HEADER_LEN: usize = 52;
+const PREPARED_IDLE_NAME: &str = ".stage-idle.rgba";
+
+/// Builds a disposable figure beside the source pose, without starting the body or warming RAM.
+/// The original PNG and manifest remain the authority when the prepared image is missing or stale.
+pub fn prepare_stage_idle(pack_dir: &Path) -> Result<(), String> {
+    if !pack_dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return Err("character must be a real directory".into());
+    }
+    let canonical_pack = pack_dir.canonicalize().map_err(|err| err.to_string())?;
+    let poses = canonical_pack.join("poses");
+    let idle = poses.join("idle.png");
+    if !poses.canonicalize().is_ok_and(|path| path == poses)
+        || !idle.symlink_metadata().is_ok_and(|meta| meta.is_file())
+    {
+        return Err(
+            "idle pose must be a regular file under the character's real poses directory".into(),
+        );
+    }
+    let character = character::load(pack_dir).map_err(|errors| errors.join("; "))?;
+    check_stage_pose_size(&character)?;
+    let (source, crop) = character.pose(State::Idle);
+    if !source.canonicalize().is_ok_and(|path| path == idle) {
+        return Err("idle pose resolves outside the character's poses directory".into());
+    }
+    write_prepared_idle(&idle, crop, character.background).map_err(|err| err.to_string())
+}
+
+fn open_idle_file(path: &Path) -> io::Result<File> {
+    // A malformed derived file must not stall the stage worker on a FIFO.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("idle image must be a regular file"));
+    }
+    Ok(file)
+}
+
+fn read_idle_source(source: &Path) -> io::Result<(Vec<u8>, Permissions)> {
+    let file = open_idle_file(source)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_SOURCE_BYTES as u64 {
+        return Err(io::Error::other("idle source exceeds size limit"));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_SOURCE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::other("idle source exceeds size limit"));
+    }
+    Ok((bytes, metadata.permissions()))
+}
+
+fn idle_digest(source: &[u8], crop: Crop, bg: Rgb, dimensions: &[u8], checksum: &[u8]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(PREPARED_IDLE_MAGIC);
+    for edge in [crop.x0, crop.y0, crop.x1, crop.y1] {
+        digest.update(edge.to_le_bytes());
+    }
+    digest.update([bg.0, bg.1, bg.2]);
+    digest.update(dimensions);
+    digest.update(checksum);
+    digest.update(source);
+    digest.finalize().into()
+}
+
+fn write_prepared_idle(source: &Path, crop: Crop, bg: Rgb) -> io::Result<()> {
+    let (bytes, permissions) = read_idle_source(source)?;
+    let sprite =
+        decode_trimmed_pose(io::Cursor::new(&bytes), crop, bg, false).map_err(io::Error::other)?;
+    let mut header = [0; PREPARED_IDLE_HEADER_LEN];
+    header[..8].copy_from_slice(PREPARED_IDLE_MAGIC);
+    header[8..12].copy_from_slice(&sprite.width.to_le_bytes());
+    header[12..16].copy_from_slice(&sprite.height.to_le_bytes());
+    let checksum = crc32fast::hash(&sprite.pixels).to_le_bytes();
+    let digest = idle_digest(&bytes, crop, bg, &header[8..16], &checksum);
+    header[16..48].copy_from_slice(&digest);
+    header[48..].copy_from_slice(&checksum);
+    let destination = source.with_file_name(PREPARED_IDLE_NAME);
+    let poses = destination.parent().expect("idle has a directory");
+    let mut temporary = tempfile::NamedTempFile::new_in(poses)?;
+    temporary.write_all(&header)?;
+    temporary.write_all(&sprite.pixels)?;
+    temporary.as_file().set_permissions(permissions)?;
+    temporary.persist(destination)?;
+    Ok(())
+}
+
+fn read_prepared_idle(source: &Path, crop: Crop, bg: Rgb) -> Option<DecodedRgba> {
+    let mut file = open_idle_file(&source.with_file_name(PREPARED_IDLE_NAME)).ok()?;
+    let mut header = [0; PREPARED_IDLE_HEADER_LEN];
+    file.read_exact(&mut header).ok()?;
+    if &header[..8] != PREPARED_IDLE_MAGIC {
+        return None;
+    }
+    let width = u32::from_le_bytes(header[8..12].try_into().ok()?);
+    let height = u32::from_le_bytes(header[12..16].try_into().ok()?);
+    let count = u64::from(width) * u64::from(height);
+    if width > crop.width()
+        || height > crop.height()
+        || count == 0
+        || count > MAX_SOURCE_BYTES as u64 / 4
+    {
+        return None;
+    }
+    let length = count as usize * 4;
+    if file.metadata().ok()?.len() != (PREPARED_IDLE_HEADER_LEN + length) as u64 {
+        return None;
+    }
+    let mut pixels = vec![0; length];
+    file.read_exact(&mut pixels).ok()?;
+    let checksum = crc32fast::hash(&pixels).to_le_bytes();
+    if checksum != header[48..] {
+        return None;
+    }
+    let (bytes, _) = read_idle_source(source).ok()?;
+    (idle_digest(&bytes, crop, bg, &header[8..16], &checksum) == header[16..48]).then_some(
+        DecodedRgba {
+            width,
+            height,
+            pixels,
+        },
+    )
 }
 
 const ARRIVAL_BUST_FRACTION: f32 = 0.44;
@@ -1209,14 +1372,16 @@ fn extract_bust_rgba(figure: &DecodedRgba) -> DecodedRgba {
     };
     downscale_box(&crop, 128, 128)
 }
-fn decode_cropped_rgb_as_rgba(path: &Path, crop: Crop) -> Result<DecodedRgba, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+fn decode_cropped_rgb_as_rgba(
+    source: impl io::BufRead + io::Seek,
+    crop: Crop,
+) -> Result<DecodedRgba, String> {
+    let mut decoder = png::Decoder::new(source);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let info = reader.info();
     if crop.x0 >= crop.x1 || crop.y0 >= crop.y1 || crop.x1 > info.width || crop.y1 > info.height {
-        return Err(format!("{}: invalid crop", path.display()));
+        return Err("invalid pose crop".into());
     }
     let size = reader
         .output_buffer_size()
@@ -3235,6 +3400,52 @@ rect = [0, 0, 10, 10]
             kit.id = alias.into();
         }
         kits
+    }
+
+    #[test]
+    fn prepared_idle_matches_png_and_rejects_corrupt_or_stale_data() {
+        let root = tempfile::tempdir().unwrap();
+        let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters");
+        character_fixtures::install(root.path(), &reference);
+        let pack = root.path().join("alex");
+        let char = character::load(&pack).unwrap();
+        let (source, crop) = char.pose(State::Idle);
+        let prepared = source.with_file_name(PREPARED_IDLE_NAME);
+        let draw_idle = || decode_pose_sprite(&pack, State::Idle, 380).unwrap();
+        let original = draw_idle();
+        prepare_stage_idle(&pack).unwrap();
+        let valid = std::fs::read(&prepared).unwrap();
+        assert!(read_prepared_idle(source, crop, char.background).is_some());
+        assert!(draw_idle() == original);
+
+        let mut corrupt = valid.clone();
+        corrupt[PREPARED_IDLE_HEADER_LEN] ^= 0xff;
+        std::fs::write(&prepared, corrupt).unwrap();
+        assert!(read_prepared_idle(source, crop, char.background).is_none());
+        assert!(draw_idle() == original);
+
+        std::fs::write(&prepared, &valid).unwrap();
+        let manifest = pack.join("character.toml");
+        let initial_manifest = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, initial_manifest.replace("crop = [0,", "crop = [1,")).unwrap();
+        let changed = character::load(&pack).unwrap();
+        assert!(read_prepared_idle(source, changed.pose(State::Idle).1, changed.background).is_none());
+        assert!(draw_idle() == original); // The one removed column was transparent plate.
+        std::fs::write(manifest, initial_manifest).unwrap();
+
+        let mut changed = image::open(source).unwrap().to_rgba8();
+        for y in 320..330 {
+            for x in 220..230 {
+                changed.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        changed.save(source).unwrap();
+        assert!(read_prepared_idle(source, crop, char.background).is_none());
+        let updated = draw_idle();
+        assert!(updated != original);
+        prepare_stage_idle(&pack).unwrap();
+        assert!(read_prepared_idle(source, crop, char.background).is_some());
+        assert!(draw_idle() == updated);
     }
 
     #[test]

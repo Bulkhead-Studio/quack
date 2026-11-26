@@ -54,6 +54,15 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Command::PrepareStage { ref packs } => {
+            for pack in packs {
+                if let Err(err) = home_companion::presence::prepare_stage_idle(pack) {
+                    eprintln!("home-companion: {}: {err}", pack.display());
+                    return ExitCode::from(exit::DATA);
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
         _ => {}
     }
     let (mut cfg, source) = match config::load(a.config.as_deref(), a.simulator) {
@@ -105,7 +114,7 @@ fn main() -> ExitCode {
             }
             return code;
         }
-        Command::Version | Command::ResetConsole => unreachable!(),
+        Command::Version | Command::ResetConsole | Command::PrepareStage { .. } => unreachable!(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
