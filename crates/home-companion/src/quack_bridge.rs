@@ -32,7 +32,8 @@ use quack_agent::lyrics::{SyncedLyrics, active_lyric_window};
 use quack_agent::mcp_server;
 use quack_agent::policy::CallerPrincipal;
 use quack_agent::state::{
-    ClockFace, DeviceSettings, FocusMode, HomeAdapter, LauncherMode, SettingsPatch,
+    ClockFace, DeviceSettings, FocusMode, HomeAdapter, LauncherMode, LocaleConfig, SettingsPatch,
+    SoundPackEntry,
 };
 use quack_agent::tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
 use quack_agent::trace::{ActiveTurnTimer, ToolTraceEntry};
@@ -1435,17 +1436,23 @@ impl QuackApplianceController {
         char_switcher: Option<&mut CharacterSwitcher>,
     ) {
         let empty = HashMap::new();
-        self.sync_runtime_to_screen_with_thumbs(screen, char_switcher, &empty, &empty, None, false);
+        self.sync_runtime_to_screen_with_thumbs(screen, char_switcher, &empty, None, false);
+        let ctx = &self.runtime.ctx;
+        Self::project_sound_library(
+            screen,
+            ctx.sounds.list_packs(),
+            &HashMap::new(),
+            &ctx.locale(),
+        );
     }
 
-    /// Project the current `QuackRuntime` state onto `screen` using cached portrait and pack
-    /// thumbnails (and non-blocking `CharacterSwitcher` switches when `async_switch` is true).
+    /// Project the current `QuackRuntime` state using cached portraits and active Sounds artwork.
+    /// Character switches are non-blocking when `async_switch` is true.
     fn sync_runtime_to_screen_with_thumbs(
         &self,
         screen: &impl Screen,
         char_switcher: Option<&mut CharacterSwitcher>,
         char_thumbs: &HashMap<String, Image>,
-        sound_thumbs: &HashMap<String, Image>,
         sound_image: Option<(&str, &Image)>,
         async_switch: bool,
     ) {
@@ -1790,39 +1797,7 @@ impl QuackApplianceController {
             yt_paused,
         );
 
-        // 8. Sounds active stage + Grid Library metadata (with multilingual secondary subtitles).
-        let locale = ctx.locale();
-        let lang = locale.ui_language;
-        let spoken_languages = locale.spoken_languages;
-        let sound_tiles: Vec<SoundPackTileView> = ctx
-            .sounds
-            .list_packs()
-            .into_iter()
-            .map(|p| {
-                let thumb = sound_thumbs.get(&p.id).cloned().unwrap_or_default();
-                let title = p.title_for_lang(&lang);
-                let subtitle = quack_agent::state::multilingual_subtitle(
-                    &p.titles,
-                    &title,
-                    &spoken_languages,
-                    p.qualifier.as_deref().unwrap_or(""),
-                );
-                SoundPackTileView {
-                    id: p.id,
-                    title,
-                    subtitle,
-                    thumb,
-                    pinned: p.pinned,
-                    generated: p.generated,
-                    generating: false,
-                    stage: String::new(),
-                    progress: 1.0,
-                    just_settled: false,
-                }
-            })
-            .collect();
-        screen.set_sounds_library_packs(&sound_tiles);
-
+        // 8. Active Sounds overlay, independent of the library page.
         if let Some(active_sound) = ctx.sounds.active() {
             if active_sound.playing {
                 // Keep the previous decoded frame visible while the next take's image decodes on
@@ -1841,13 +1816,14 @@ impl QuackApplianceController {
                     )
                 };
                 if let Some(image) = image {
+                    let locale = ctx.locale();
                     let overlay_subtitle = quack_agent::state::multilingual_subtitle(
                         &active_sound.titles,
                         &active_sound.title,
-                        &spoken_languages,
+                        &locale.spoken_languages,
                         &active_sound.subtitle,
                     );
-                    screen.set_sounds_pinned(ctx.sounds.get_pack(&active_sound.pack_id).is_some_and(|p| p.pinned));
+                    screen.set_sounds_pinned(ctx.sounds.is_pack_pinned(&active_sound.pack_id));
                     screen.set_sounds_fullbleed(
                         &active_sound.title,
                         &overlay_subtitle,
@@ -1877,6 +1853,40 @@ impl QuackApplianceController {
         } else {
             screen.set_music_lyrics("", "", "", "");
         }
+    }
+
+    fn project_sound_library(
+        screen: &impl Screen,
+        packs: Vec<SoundPackEntry>,
+        sound_thumbs: &HashMap<String, Image>,
+        locale: &LocaleConfig,
+    ) {
+        let sound_tiles: Vec<SoundPackTileView> = packs
+            .into_iter()
+            .map(|p| {
+                let thumb = sound_thumbs.get(&p.id).cloned().unwrap_or_default();
+                let title = p.title_for_lang(&locale.ui_language);
+                let subtitle = quack_agent::state::multilingual_subtitle(
+                    &p.titles,
+                    &title,
+                    &locale.spoken_languages,
+                    p.qualifier.as_deref().unwrap_or(""),
+                );
+                SoundPackTileView {
+                    id: p.id,
+                    title,
+                    subtitle,
+                    thumb,
+                    pinned: p.pinned,
+                    generated: p.generated,
+                    generating: false,
+                    stage: String::new(),
+                    progress: 1.0,
+                    just_settled: false,
+                }
+            })
+            .collect();
+        screen.set_sounds_library_packs(&sound_tiles);
     }
 
     fn project_home(&self, screen: &impl Screen) {
@@ -2629,6 +2639,8 @@ pub struct QuackUiDriver {
     core_tx: std::sync::mpsc::Sender<CoreEvent>,
     char_thumbs: HashMap<String, Image>,
     sound_thumbs: HashMap<String, Image>,
+    sound_library_projection: Option<(u64, LocaleConfig)>,
+    sound_assets_revision: Option<u64>,
     last_sync: Instant,
     last_sound_presentation_id: Option<u64>,
     sound_image: Option<(String, Image)>,
@@ -2703,6 +2715,8 @@ impl QuackUiDriver {
             core_tx,
             char_thumbs: HashMap::new(),
             sound_thumbs: HashMap::new(),
+            sound_library_projection: None,
+            sound_assets_revision: None,
             last_sync: Instant::now() - Duration::from_secs(10),
             last_sound_presentation_id: None,
             sound_image: None,
@@ -2833,6 +2847,9 @@ impl QuackUiDriver {
     pub fn sync_now(&mut self, screen: &impl Screen) {
         let size = screen.window().size();
         self.last_portrait = size.width > 0 && size.height > 0 && size.width < size.height;
+        if is_sound_library_page(&screen.get_page()) {
+            self.project_sound_library_if_changed(screen);
+        }
         self.project(screen);
         self.initialized = true;
         self.last_sync = Instant::now();
@@ -2889,14 +2906,24 @@ impl QuackUiDriver {
         self.project_cameras(screen, phase);
         let page = screen.get_page();
         if page != self.last_library_page {
-            if matches!(page.as_str(), "character-library" | "sounds-library") {
+            if page == "character-library" {
                 self.load_library_assets(&page);
             }
-            self.last_library_page = page;
+            if is_sound_library_page(&self.last_library_page) {
+                // Retry missing thumbnail files on the next visit.
+                self.sound_assets_revision = None;
+            }
+            self.last_library_page = page.clone();
         }
-        if let Some(rx) = &mut self.asset_rx
-            && let Ok(assets) = rx.try_recv()
-        {
+        let assets = match self.asset_rx.as_mut().map(|rx| rx.try_recv()) {
+            Some(Ok(assets)) => Some(assets),
+            Some(Err(tokio::sync::oneshot::error::TryRecvError::Closed)) => {
+                self.asset_rx = None;
+                None
+            }
+            _ => None,
+        };
+        if let Some(assets) = assets {
             self.asset_rx = None;
             ready = true;
             if let Some(packs) = assets.character_packs
@@ -2905,6 +2932,9 @@ impl QuackUiDriver {
                 switcher.replace_packs(packs);
                 self.controller.runtime.ctx.home_refresh.notify_one();
             }
+            if !assets.characters && !assets.thumbnails.is_empty() {
+                self.sound_library_projection = None;
+            }
             for (id, image) in assets.thumbnails {
                 if assets.characters {
                     self.char_thumbs.insert(id, image.into_image());
@@ -2912,6 +2942,9 @@ impl QuackUiDriver {
                     self.sound_thumbs.insert(id, image.into_image());
                 }
             }
+        }
+        if is_sound_library_page(&page) {
+            self.project_sound_library_if_changed(screen);
         }
         if let Some(rx) = &mut self.sound_image_rx
             && let Ok(image) = rx.try_recv()
@@ -4147,7 +4180,7 @@ impl QuackUiDriver {
         let catalog = Arc::clone(&self.controller.runtime().ctx.characters);
         let root = self.controller.characters_dir().to_owned();
         let packs_dir = self.controller.packs_dir().to_owned();
-        let sounds = self.controller.runtime().ctx.sounds.list_packs();
+        let sounds = Arc::clone(&self.controller.runtime().ctx.sounds);
         let presence_cfg = self.controller.presence_config.clone();
         let cached: std::collections::HashSet<_> = if characters {
             self.char_thumbs.keys().cloned().collect()
@@ -4175,6 +4208,7 @@ impl QuackUiDriver {
                 (Some(packs), images)
             } else {
                 let images = sounds
+                    .list_packs()
                     .into_iter()
                     .filter(|pack| !cached.contains(&pack.id))
                     .filter_map(|pack| {
@@ -4200,6 +4234,30 @@ impl QuackUiDriver {
         });
     }
 
+    fn project_sound_library_if_changed(&mut self, screen: &impl Screen) {
+        let ctx = &self.controller.runtime.ctx;
+        // Read the revision before cloning rows so a concurrent catalog update
+        // invalidates this projection at the next visible tick.
+        let revision = ctx.sounds.packs_revision();
+        let projection = (revision, ctx.locale());
+        if self.sound_library_projection.as_ref() != Some(&projection) {
+            let packs = ctx.sounds.list_packs();
+            self.sound_thumbs
+                .retain(|id, _| packs.binary_search_by(|pack| pack.id.cmp(id)).is_ok());
+            QuackApplianceController::project_sound_library(
+                screen,
+                packs,
+                &self.sound_thumbs,
+                &projection.1,
+            );
+            self.sound_library_projection = Some(projection);
+        }
+        if self.sound_assets_revision != Some(revision) && self.asset_rx.is_none() {
+            self.load_library_assets("sounds-library");
+            self.sound_assets_revision = Some(revision);
+        }
+    }
+
     fn project(&mut self, screen: &impl Screen) {
         // HTTP MCP tools write the shared store directly. Project their
         // settings on the next tick, just as we do for a touchscreen edit.
@@ -4212,7 +4270,6 @@ impl QuackUiDriver {
             screen,
             self.switcher.as_mut(),
             &self.char_thumbs,
-            &self.sound_thumbs,
             self.sound_image
                 .as_ref()
                 .map(|(path, image)| (path.as_str(), image)),
@@ -4228,6 +4285,10 @@ impl QuackUiDriver {
         let settings = self.controller.runtime().ctx.settings.get();
         if settings.active_app != self.last_active_app {
             if let Some(page) = quack_app_to_slint_page(&settings.active_app) {
+                if is_sound_library_page(page) {
+                    // Populate the library before publishing its visible route.
+                    self.project_sound_library_if_changed(screen);
+                }
                 screen.set_page(page);
             }
             self.last_active_app = settings.active_app.clone();
@@ -5144,6 +5205,10 @@ struct LibraryAssets {
     characters: bool,
     character_packs: Option<Vec<crate::ui::character_switch::CharacterPackMeta>>,
     thumbnails: Vec<(String, DecodedRgba)>,
+}
+
+fn is_sound_library_page(page: &str) -> bool {
+    matches!(page, "sounds-library" | "quack-sounds")
 }
 
 fn phase_to_character_state(phase: crate::core::Phase) -> character::State {

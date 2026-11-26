@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -1694,6 +1695,7 @@ impl ActiveDecodedBuffer {
 /// Local Sounds Pack catalog + playback state machine (100% silent metadata/decode tracking).
 pub struct SoundsCatalog {
     packs: Mutex<BTreeMap<String, SoundPackEntry>>,
+    packs_revision: AtomicU64,
     active: Mutex<Option<ActiveSoundPresentation>>,
     decoded_ram: Mutex<ActiveDecodedBuffer>,
 }
@@ -1703,6 +1705,7 @@ impl SoundsCatalog {
     pub fn empty() -> Self {
         Self {
             packs: Mutex::new(BTreeMap::new()),
+            packs_revision: AtomicU64::new(0),
             active: Mutex::new(None),
             decoded_ram: Mutex::new(ActiveDecodedBuffer::default()),
         }
@@ -1781,17 +1784,32 @@ impl SoundsCatalog {
         }
         Self {
             packs: Mutex::new(packs),
+            packs_revision: AtomicU64::new(0),
             active: Mutex::new(None),
             decoded_ram: Mutex::new(ActiveDecodedBuffer::default()),
         }
     }
 
     pub fn register_pack(&self, pack: SoundPackEntry) {
-        self.packs.lock().unwrap().insert(pack.id.clone(), pack);
+        let mut packs = self.packs.lock().unwrap();
+        packs.insert(pack.id.clone(), pack);
+        self.packs_revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn remove_pack(&self, pack_id: &str) {
-        self.packs.lock().unwrap().remove(pack_id);
+        let mut packs = self.packs.lock().unwrap();
+        if packs.remove(pack_id).is_some() {
+            self.packs_revision.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Cheap change detection for views of the installed library.
+    pub fn packs_revision(&self) -> u64 {
+        self.packs_revision.load(Ordering::Acquire)
+    }
+
+    pub fn is_pack_pinned(&self, pack_id: &str) -> bool {
+        self.packs.lock().unwrap().get(pack_id).is_some_and(|pack| pack.pinned)
     }
 
     pub fn get_pack(&self, pack_id: &str) -> Option<SoundPackEntry> {
