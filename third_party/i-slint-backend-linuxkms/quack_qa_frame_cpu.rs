@@ -22,10 +22,14 @@ pub struct RenderDetail {
     pub frame: u64,
     pub draw_ns: u64,
     pub submitted_monotonic_ns: Option<u64>,
+    pub draw_cpu_by_cursor_callback_ns: Option<[u64; DRAW_CALLBACK_NAMES.len()]>,
     pub sample: RenderSample,
 }
 
 pub const PHASE_NAMES: [&str; 4] = ["draw", "flip_wait", "egl_swap", "present"];
+/// The post-callback portion includes GL flush and draw cleanup.
+#[cfg(feature = "quack-qa-render-detail")]
+pub const DRAW_CALLBACK_NAMES: [&str; 3] = ["before_cursor", "cursor", "after_cursor"];
 
 #[derive(Clone, Copy)]
 pub(crate) enum Phase {
@@ -58,6 +62,15 @@ impl ActiveFrame {
         self.phase_start_ns = now;
         self.phase = phase;
         Some(self)
+    }
+
+    #[cfg(feature = "quack-qa-render-detail")]
+    fn draw_cpu_by_cursor_callback(self, (entered, exited): (u64, u64)) -> Option<[u64; 3]> {
+        let before_cursor = entered.checked_sub(self.start_ns)?;
+        let cursor = exited.checked_sub(entered)?;
+        let after_cursor = self.cpu_by_phase_ns[Phase::Draw as usize]
+            .checked_sub(exited.checked_sub(self.start_ns)?)?;
+        Some([before_cursor, cursor, after_cursor])
     }
 }
 
@@ -102,6 +115,8 @@ impl FrameCpuStats {
 thread_local! {
     static STATS: Cell<FrameCpuStats> = Cell::new(FrameCpuStats::default());
     static SUBMISSION_PROBE: Cell<SubmissionProbe> = const { Cell::new(SubmissionProbe::Idle) };
+    #[cfg(feature = "quack-qa-render-detail")]
+    static CURSOR_CALLBACK_CPU: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
 }
 
 #[derive(Clone, Copy)]
@@ -161,10 +176,25 @@ pub(crate) fn start_frame() {
     let mut stats = snapshot();
     if stats.sampling {
         #[cfg(feature = "quack-qa-render-detail")]
-        render_qa::begin_frame(thread_cpu_ns);
+        {
+            render_qa::begin_frame(thread_cpu_ns);
+            CURSOR_CALLBACK_CPU.set(None);
+        }
         stats.active = thread_cpu_ns().map(ActiveFrame::new);
         STATS.set(stats);
     }
+}
+
+/// Slint calls the cursor callback after rendering scene items and before flushing GL.
+#[cfg(all(feature = "quack-qa-render-detail", feature = "renderer-femtovg"))]
+pub(crate) fn measure_cursor_callback(draw_cursor: impl FnOnce()) {
+    if !STATS.with(|stats| stats.get().active.is_some()) {
+        draw_cursor();
+        return;
+    }
+    let entered = thread_cpu_ns();
+    draw_cursor();
+    CURSOR_CALLBACK_CPU.set(entered.zip(thread_cpu_ns()));
 }
 
 pub(crate) fn enter_phase(phase: Phase) {
@@ -229,6 +259,9 @@ pub(crate) fn end_frame(rotation: RenderingRotation) {
                         frame: stats.measured_frames,
                         draw_ns: frame.cpu_by_phase_ns[Phase::Draw as usize],
                         submitted_monotonic_ns: clock_ns(ClockId::CLOCK_MONOTONIC),
+                        draw_cpu_by_cursor_callback_ns: CURSOR_CALLBACK_CPU
+                            .take()
+                            .and_then(|timestamps| frame.draw_cpu_by_cursor_callback(timestamps)),
                         sample,
                     };
                     if let Some(slot) = stats.first_render_details.get_mut((detail.frame - 1) as usize) {
@@ -270,6 +303,54 @@ mod tests {
         assert_eq!(stats.max_frame_number, 1);
         assert_eq!(stats.max_frame_cpu_by_phase_ns, [11, 2, 8, 9]);
         assert_eq!(stats.max_cpu_by_phase_ns, [11, 3, 8, 20]);
+    }
+
+    #[cfg(feature = "quack-qa-render-detail")]
+    #[test]
+    fn cursor_callback_parts_cover_draw_cpu_and_exclude_swap_wait_and_present() {
+        let frame = ActiveFrame::new(100)
+            .advance_to(110, Phase::FlipWait)
+            .unwrap()
+            .advance_to(115, Phase::EglSwap)
+            .unwrap()
+            .advance_to(119, Phase::Draw)
+            .unwrap()
+            .advance_to(121, Phase::Present)
+            .unwrap()
+            .advance_to(134, Phase::Present)
+            .unwrap();
+        assert_eq!(frame.draw_cpu_by_cursor_callback((104, 107)), Some([4, 3, 5]));
+        assert_eq!(frame.draw_cpu_by_cursor_callback((99, 107)), None);
+        assert_eq!(frame.draw_cpu_by_cursor_callback((108, 107)), None);
+        assert_eq!(frame.draw_cpu_by_cursor_callback((108, 113)), None);
+    }
+
+    #[cfg(all(feature = "quack-qa-render-detail", feature = "renderer-femtovg"))]
+    #[test]
+    fn cursor_callback_measurement_is_opt_in_and_frame_local() {
+        let mut calls = 0;
+        measure_cursor_callback(|| calls += 1);
+        assert!(CURSOR_CALLBACK_CPU.get().is_none());
+
+        begin_sample();
+        start_frame();
+        measure_cursor_callback(|| calls += 1);
+        enter_phase(Phase::Present);
+        end_frame(RenderingRotation::NoRotation);
+
+        start_frame();
+        enter_phase(Phase::Present);
+        end_frame(RenderingRotation::NoRotation);
+        let stats = end_sample();
+
+        let first = stats.first_render_details[0].unwrap();
+        assert!(first.submitted_monotonic_ns.is_some());
+        assert_eq!(
+            first.draw_cpu_by_cursor_callback_ns.unwrap().iter().sum::<u64>(),
+            first.draw_ns
+        );
+        assert!(stats.first_render_details[1].unwrap().draw_cpu_by_cursor_callback_ns.is_none());
+        assert_eq!(calls, 2);
     }
 
     #[test]

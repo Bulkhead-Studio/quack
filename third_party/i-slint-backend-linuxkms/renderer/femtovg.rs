@@ -205,6 +205,11 @@ impl crate::fullscreenwindowadapter::FullscreenRenderer for FemtoVGRendererAdapt
             rotation.translation_after_rotation(self.size),
             self.size,
             Some(&|item_renderer| {
+                #[cfg(feature = "quack-qa-render-detail")]
+                crate::quack_qa_frame_cpu::measure_cursor_callback(|| {
+                    draw_mouse_cursor_callback(item_renderer);
+                });
+                #[cfg(not(feature = "quack-qa-render-detail"))]
                 draw_mouse_cursor_callback(item_renderer);
             }),
         )?;

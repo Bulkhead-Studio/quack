@@ -3344,10 +3344,16 @@ impl QuackUiDriver {
                                     let counts: std::collections::BTreeMap<_, _> = sample::RENDER_COUNTERS.into_iter()
                                         .zip(detail.sample.counts)
                                         .collect();
+                                    let draw_cpu_by_cursor_callback_ms = detail.draw_cpu_by_cursor_callback_ns.map(|values| {
+                                        sample::DRAW_CALLBACK_NAMES.into_iter()
+                                            .zip(values.map(|ns| ns as f64 / 1_000_000.0))
+                                            .collect::<std::collections::BTreeMap<_, _>>()
+                                    });
                                     json!({
                                         "frame": detail.frame,
                                         "submitted_monotonic_ns": detail.submitted_monotonic_ns,
                                         "draw_cpu_ms": detail.draw_ns as f64 / 1_000_000.0,
+                                        "draw_cpu_by_cursor_callback_ms": draw_cpu_by_cursor_callback_ms,
                                         "outside_gl_flush_cpu_ms": detail.draw_ns.saturating_sub(detail.sample.ns[0]) as f64 / 1_000_000.0,
                                         "inclusive_cpu_ms": spans,
                                         "counts": counts,
