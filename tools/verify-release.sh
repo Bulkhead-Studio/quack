@@ -80,7 +80,7 @@ export QUACK_UI_QA_DIR=/target/quack-ui-qa
 check cargo test --locked --no-fail-fast --workspace --no-default-features --features home-companion/fbdev -- --test-threads=1
 if "$QUACK_FULL"; then
     check cargo test --locked --no-default-features --features home-companion/fbdev,home-companion/qa \
-        --no-fail-fast -p audio -p home-companion --test sound_pcm_qa --test quack_visual_matrix \
+        --no-fail-fast -p audio -p home-companion --test app_visibility --test sound_pcm_qa --test quack_visual_matrix \
         --test quack_touch_navigation --test quack_voice_multiturn_e2e -- --nocapture --test-threads=1
     chown -- "$QUACK_ARTIFACT_OWNER" /tmp/quack-qa-matrix/{manifest.json,[0-9][0-9]-*.png} 2>/dev/null || true
     chown -R -- "$QUACK_ARTIFACT_OWNER" /tmp/quack-qa-matrix/portrait 2>/dev/null || true
