@@ -4416,6 +4416,7 @@ impl QuackUiDriver {
             pose,
             |member| loader.peek_state(member, pose).map(|sprite| sprite.aspect()),
             |member| heights.get(&member.slug).copied(),
+            |member| roster.as_ref().map_or(1.0, |roster| roster.kit_sleep_scale(&member.slug)),
         );
         let mut next = members
             .iter()

@@ -21,6 +21,7 @@ Usage:
   ./tools/quack-sim.sh status
   ./tools/quack-sim.sh e2e [--out DIR] [--port PORT] [--ipc-dir DIR] [--skip-build] [--keep-alive]
                           [--stage-pins ID,ID,ID,ID] [--stage-height ID=CM ...]
+                          [--stage-sleep-scale ID=FRACTION ...]
                           [--feature-seed N ...] [--feature-negative-control]
 EOF
 }
@@ -39,7 +40,7 @@ while (( $# > 0 )); do
         --ipc-dir) IPC_DIR=$2; shift 2 ;;
         --skip-build) skip_build=true; shift ;;
         --keep-alive) keep_alive=true; shift ;;
-        --stage-pins|--stage-height|--feature-seed) qa_args+=("$1" "$2"); shift 2 ;;
+        --stage-pins|--stage-height|--stage-sleep-scale|--feature-seed) qa_args+=("$1" "$2"); shift 2 ;;
         --feature-negative-control) qa_args+=("$1"); shift ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'Unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;

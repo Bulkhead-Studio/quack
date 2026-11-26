@@ -412,6 +412,7 @@ pub struct PresenceRoster {
     raw_sources: Vec<RawPresenceSource>,
     installed: Vec<GatheringMember>,
     kit_heights_cm: HashMap<String, f32>,
+    kit_sleep_scales: HashMap<String, f32>,
     guest_entity: Option<String>,
     occupancy_entity: Option<String>,
 }
@@ -437,13 +438,20 @@ impl PresenceRoster {
         cfg: &PresenceConfig,
     ) -> Self {
         let mut kit_heights_cm = HashMap::new();
+        let mut kit_sleep_scales = HashMap::new();
         let kit_roles: HashMap<&str, MemberRole> = kits.iter().map(|kit| {
             let manifest = std::fs::read_to_string(kit.dir.join("character.toml"))
                 .ok().and_then(|text| text.parse::<toml::Table>().ok());
             let role = cfg.role_for_pack(kit, manifest.as_ref().and_then(manifest_role));
-            if let Some(cm) = manifest.as_ref().and_then(manifest_height_cm)
-            {
+            if let Some(cm) = manifest.as_ref().and_then(manifest_height_cm) {
                 kit_heights_cm.insert(kit.id.clone(), cm);
+            }
+            let sleep_scale = manifest.as_ref()
+                .and_then(|table| table.get("presence")?.get("sleep_scale"))
+                .and_then(positive_manifest_number)
+                .filter(|&scale| scale <= 1.0);
+            if let Some(scale) = sleep_scale {
+                kit_sleep_scales.insert(kit.id.clone(), scale);
             }
             (kit.id.as_str(), role)
         }).collect();
@@ -451,6 +459,7 @@ impl PresenceRoster {
             guest_entity: cfg.guest_entity.clone(),
             occupancy_entity: cfg.occupancy_entity.clone(),
             kit_heights_cm,
+            kit_sleep_scales,
             installed: kits
                 .iter()
                 .map(|kit| GatheringMember {
@@ -637,6 +646,10 @@ impl PresenceRoster {
         self.kit_heights_cm.get(id).copied()
     }
 
+    pub fn kit_sleep_scale(&self, id: &str) -> f32 {
+        self.kit_sleep_scales.get(id).copied().unwrap_or(1.0)
+    }
+
     /// IDs with a known away-to-home edge. Initial discovery and unavailable→home
     /// recovery are not arrivals.
     pub fn arrivals_since<'a>(&'a self, previous: &'a Self) -> impl Iterator<Item = &'a str> {
@@ -816,11 +829,15 @@ fn manifest_height_cm(manifest: &toml::Table) -> Option<f32> {
         .get("presence")
         .and_then(|presence| presence.get("height_cm"))
         .or_else(|| manifest.get("height_cm"))?;
+    positive_manifest_number(value)
+}
+
+fn positive_manifest_number(value: &toml::Value) -> Option<f32> {
     value
         .as_integer()
-        .map(|cm| cm as f32)
-        .or_else(|| value.as_float().map(|cm| cm as f32))
-        .filter(|cm| cm.is_finite() && *cm > 0.0)
+        .map(|number| number as f32)
+        .or_else(|| value.as_float().map(|number| number as f32))
+        .filter(|number| number.is_finite() && *number > 0.0)
 }
 
 fn manifest_role(manifest: &toml::Table) -> Option<MemberRole> {
@@ -946,6 +963,7 @@ pub struct LayoutMember {
     pub height_cm: Option<f32>,
     pub role: MemberRole,
     pub aspect: f32,
+    pub sleep_scale: f32,
 }
 
 impl LayoutMember {
@@ -954,6 +972,7 @@ impl LayoutMember {
             role,
             aspect: role.nominal_aspect(),
             height_cm: None,
+            sleep_scale: 1.0,
         }
     }
 }
@@ -1046,7 +1065,10 @@ fn layout_gathering_for_pose(
     let mut right = 0.;
     let mut previous_width = 0f32;
     for member in members {
-        let body_scale = MAX_UNIT_HEIGHT as f32 * figure_height_cm(member) / tallest_cm;
+        let mut body_scale = MAX_UNIT_HEIGHT as f32 * figure_height_cm(member) / tallest_cm;
+        if pose == State::Sleeping {
+            body_scale *= member.sleep_scale;
+        }
         let aspect = if member.aspect.is_finite() && member.aspect > 0.0 {
             member.aspect
         } else {
@@ -1109,7 +1131,7 @@ pub fn layout_members_in(
     portrait: bool,
     aspect_of: impl Fn(&GatheringMember) -> Option<f32>,
 ) -> Vec<GatheringSlot> {
-    layout_members_with_heights_in(members, portrait, State::Idle, aspect_of, |_| None)
+    layout_members_with_heights_in(members, portrait, State::Idle, aspect_of, |_| None, |_| 1.0)
 }
 
 pub fn layout_members_with_heights_in(
@@ -1118,6 +1140,7 @@ pub fn layout_members_with_heights_in(
     pose: State,
     aspect_of: impl Fn(&GatheringMember) -> Option<f32>,
     height_of: impl Fn(&GatheringMember) -> Option<f32>,
+    sleep_scale_of: impl Fn(&GatheringMember) -> f32,
 ) -> Vec<GatheringSlot> {
     let input: Vec<LayoutMember> = members
         .iter()
@@ -1125,6 +1148,7 @@ pub fn layout_members_with_heights_in(
             role: m.role,
             height_cm: height_of(m),
             aspect: aspect_of(m).unwrap_or_else(|| m.role.nominal_aspect()),
+            sleep_scale: sleep_scale_of(m),
         })
         .collect();
     layout_gathering_for_pose(&input, portrait, pose)
@@ -2592,22 +2616,31 @@ rect = [0, 0, 10, 10]
 
     #[test]
     fn reclining_sleep_pose_preserves_body_scale() {
-        let adult = LayoutMember {
+        let adult_member = LayoutMember {
             height_cm: Some(180.0),
             ..LayoutMember::nominal(MemberRole::Adult)
         };
-        let pet = LayoutMember {
+        let pet_member = LayoutMember {
             aspect: 1.76,
             height_cm: Some(100.0),
             ..LayoutMember::nominal(MemberRole::Pet)
         };
         for portrait in [false, true] {
-            let slots = layout_gathering_for_pose(&[adult, pet], portrait, State::Sleeping);
+            let slots = layout_gathering_for_pose(&[adult_member, pet_member], portrait, State::Sleeping);
             let adult = slots[0];
             let pet = slots[1];
             let expected_length = adult.height as f32 * 100.0 / 180.0;
             assert!((pet.width as f32 - expected_length).abs() <= 2.0);
             assert!((pet.width as f32 / pet.height as f32 - 1.76).abs() <= 0.02);
+
+            let calibrated = [adult_member, LayoutMember { sleep_scale: 0.60, ..pet_member }];
+            let sleep = layout_gathering_for_pose(&calibrated, portrait, State::Sleeping);
+            let expected_length = sleep[0].height as f32 * 100.0 / 180.0 * 0.60;
+            assert!((sleep[1].width as f32 - expected_length).abs() <= 2.0);
+            assert_eq!(
+                layout_gathering_in(&calibrated, portrait),
+                layout_gathering_in(&[adult_member, pet_member], portrait),
+            );
         }
     }
 
@@ -3040,9 +3073,8 @@ rect = [0, 0, 10, 10]
                 let input: Vec<LayoutMember> = roles
                     .iter()
                     .map(|r| LayoutMember {
-                        role: *r,
                         aspect,
-                        height_cm: None,
+                        ..LayoutMember::nominal(*r)
                     })
                     .collect();
                 assert_valid(&roles, &layout_gathering(&input));

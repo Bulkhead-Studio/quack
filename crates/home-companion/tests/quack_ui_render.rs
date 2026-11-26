@@ -484,6 +484,7 @@ fn render_gathering(w: &impl Screen) {
             State::Idle,
             |member| Some(loader.peek(member).expect("decoded idle sprite").aspect()),
             |member| cfg.heights.get(&member.slug).copied(),
+            |member| roster.kit_sleep_scale(&member.slug),
         )
     };
     let slots = layout(&members);

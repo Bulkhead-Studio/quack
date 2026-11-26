@@ -706,6 +706,7 @@ def run_workflows(
     stage_fixtures: bool = False,
     stage_pins: list[str] | None = None,
     stage_heights: dict[str, int] | None = None,
+    stage_sleep_scales: dict[str, float] | None = None,
     feature_seeds: tuple[int, ...] = DEFAULT_FEATURE_SEEDS,
     feature_negative_control: bool = False,
 ) -> dict:
@@ -1793,6 +1794,8 @@ def run_workflows(
 
         if stage_fixtures:
             with collect_workflow("stage-fixtures"):
+                sleep_scales = stage_sleep_scales or {}
+
                 def wait_for_stage(predicate, detail, timeout=8):
                     until = time.monotonic() + timeout
                     while True:
@@ -1877,16 +1880,21 @@ def run_workflows(
                     return visible
 
                 def check_sleep_envelopes(stance, awake, asleep):
-                    # A reclining pose trades height for width. Its longest
-                    # dimension should preserve the scale of its upright body.
-                    ratios = {member: max(asleep[member]) / height
-                              for member, (_, height) in awake.items()}
+                    # A reclining pose trades height for width. Compare its longest
+                    # side to the upright height adjusted by any authored scale.
+                    expected = {member: height * sleep_scales.get(member, 1.0)
+                                for member, (_, height) in awake.items()}
+                    ratios = {member: max(asleep[member]) / length
+                              for member, length in expected.items()}
                     oversized = [member for member, ratio in ratios.items() if ratio > 1.12]
                     undersized = [member for member, ratio in ratios.items() if ratio < 0.88]
-                    sizes = ", ".join(f"{member} {width:.0f}x{height:.0f}->{asleep[member][0]:.0f}x{asleep[member][1]:.0f}"
-                                      for member, (width, height) in awake.items())
+                    sizes = ", ".join(
+                        f"{member} {width:.0f}x{height:.0f}->{asleep[member][0]:.0f}x{asleep[member][1]:.0f}"
+                        f" (expected {expected[member]:.0f}px)"
+                        for member, (width, height) in awake.items()
+                    )
                     check(f"11-sleep-body-envelope-{stance}", not oversized and not undersized,
-                          f"{sizes}; oversized={oversized}; shrunk={undersized}")
+                          f"{sizes}. Oversized={oversized}, shrunk={undersized}")
 
                 client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
                 reset_clock()
@@ -1900,6 +1908,9 @@ def run_workflows(
                     raise RuntimeError("Stage pins must name enabled kits distinct from the two arrival fixtures")
                 if stage_heights and not stage_heights.keys() <= set(pinned) | set(arrivals):
                     raise RuntimeError("Stage heights must name cast members or arrival fixtures")
+                sleep_cast = set(pinned) if stage_pins else set(pinned) | set(arrivals)
+                if not sleep_scales.keys() <= sleep_cast:
+                    raise RuntimeError("Stage Sleep scales must name members of the Sleep cast")
                 for member_id in arrivals:
                     client.call("qa.stage_fixture", id=member_id, home=False)
                 client.call("focus.set", mode="off")
@@ -1968,7 +1979,6 @@ def run_workflows(
                       "Muted pose with no active choreography")
 
                 client.call("qa.stage_fixture", music=False)
-                sleep_cast = set(pinned) if stage_pins else expected_cast
                 for stance, awake_label, sleep_label in (
                     ("landscape", "stage-17-cast-awake", "stage-17-cast-sleep"),
                     ("portrait", "stage-18-cast-portrait", "stage-18-cast-portrait-sleep"),
@@ -2286,6 +2296,8 @@ def main() -> int:
     parser.add_argument("--stage-pins", help="Comma-separated list of up to four installed stage demo kits")
     parser.add_argument("--stage-height", action="append", default=[], metavar="ID=CM",
                         help="Set a private height measurement for a stage demo kit")
+    parser.add_argument("--stage-sleep-scale", action="append", default=[], metavar="ID=FRACTION",
+                        help="Verify an authored Sleep scale for a stage demo kit")
     parser.add_argument("--stage-fixtures", action="store_true", help="Exercise demo presence and Music fixtures")
     parser.add_argument("--feature-seed", type=int, action="append",
                         help="Replay specific simulator Home touch sequences (default: 23 and 101)")
@@ -2316,8 +2328,8 @@ def main() -> int:
         parser.error("feature replay requires the silent simulator")
     if args.feature_negative_control and len(args.feature_seed or []) != 1:
         parser.error("--feature-negative-control requires exactly one --feature-seed")
-    if (args.stage_pins or args.stage_height) and not args.stage_fixtures:
-        parser.error("--stage-pins and --stage-height require --stage-fixtures")
+    if (args.stage_pins or args.stage_height or args.stage_sleep_scale) and not args.stage_fixtures:
+        parser.error("--stage-pins, --stage-height, and --stage-sleep-scale require --stage-fixtures")
     stage_pins = [member.strip() for member in args.stage_pins.split(",")] if args.stage_pins else None
     if stage_pins and (len(stage_pins) > 4 or len(set(stage_pins)) != len(stage_pins) or "" in stage_pins):
         parser.error("--stage-pins requires up to four distinct character IDs")
@@ -2328,6 +2340,13 @@ def main() -> int:
             raise ValueError
     except ValueError:
         parser.error("--stage-height expects ID=CM with a whole-centimeter measurement")
+    try:
+        stage_sleep_scales = {id: float(scale) for id, scale in
+                              (item.split("=", 1) for item in args.stage_sleep_scale)}
+        if any(not id or not 0 < scale <= 1 for id, scale in stage_sleep_scales.items()):
+            raise ValueError
+    except ValueError:
+        parser.error("--stage-sleep-scale expects ID=FRACTION in (0, 1]")
 
     if args.unit01:
         if args.dispatch not in (None, "evdev"):
@@ -2361,6 +2380,7 @@ def main() -> int:
             stage_fixtures=args.stage_fixtures,
             stage_pins=stage_pins,
             stage_heights=stage_heights,
+            stage_sleep_scales=stage_sleep_scales,
             feature_seeds=tuple(args.feature_seed or DEFAULT_FEATURE_SEEDS),
             feature_negative_control=args.feature_negative_control,
         )
