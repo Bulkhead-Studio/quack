@@ -3305,7 +3305,7 @@ impl QuackUiDriver {
                                     .zip(ns.map(|value| value as f64 / 1_000_000.0))
                                     .collect::<std::collections::BTreeMap<_, _>>()
                             };
-                            Ok(json!({
+                            let result = json!({
                                 "rendered_frames": stats.measured_frames,
                                 "clock_failures": stats.clock_failures,
                                 "max_frame_cpu_ms": stats.max_cpu_ns as f64 / 1_000_000.0,
@@ -3314,7 +3314,35 @@ impl QuackUiDriver {
                                 "phase_maxima_ms": phase_ms(stats.max_cpu_by_phase_ns),
                                 "gbm_framebuffer_hits": stats.gbm_framebuffer_hits,
                                 "gbm_framebuffer_adds": stats.gbm_framebuffer_adds,
-                            }))
+                            });
+                            #[cfg(feature = "qa-render-detail")]
+                            let result = {
+                                let mut result = result;
+                                let project = |detail: sample::RenderDetail| {
+                                    let spans: std::collections::BTreeMap<_, _> = sample::RENDER_SPANS.into_iter()
+                                        .zip(detail.sample.ns.map(|ns| ns as f64 / 1_000_000.0))
+                                        .collect();
+                                    let counts: std::collections::BTreeMap<_, _> = sample::RENDER_COUNTERS.into_iter()
+                                        .zip(detail.sample.counts)
+                                        .collect();
+                                    json!({
+                                        "frame": detail.frame,
+                                        "draw_cpu_ms": detail.draw_ns as f64 / 1_000_000.0,
+                                        "outside_gl_flush_cpu_ms": detail.draw_ns.saturating_sub(detail.sample.ns[0]) as f64 / 1_000_000.0,
+                                        "inclusive_cpu_ms": spans,
+                                        "counts": counts,
+                                        "clock_failures": detail.sample.clock_failures,
+                                    })
+                                };
+                                result["renderer_detail"] = json!({
+                                    "first": stats.first_render_details.into_iter().flatten().map(project).collect::<Vec<_>>(),
+                                    "peak": stats.peak_render_detail.map(project),
+                                    "first_evdev_down_frame": stats.pointer_down_frame,
+                                    "first_evdev_move_frame": stats.pointer_move_frame,
+                                });
+                                result
+                            };
+                            Ok(result)
                         }
                         _ => Err("qa.frame_cpu expects start or stop".into()),
                     }

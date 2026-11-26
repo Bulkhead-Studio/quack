@@ -50,6 +50,7 @@ rustdoc-args = [
 ]
 
 [features]
+quack-qa-render-detail = []
 debug_inspector = []
 default = [
     "image-loading",

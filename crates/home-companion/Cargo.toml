@@ -20,6 +20,7 @@ path = "src/main.rs"
 
 [features]
 qa = ["audio/qa", "dep:i-slint-backend-testing", "i-slint-backend-linuxkms?/quack-qa-frame-cpu"]
+qa-render-detail = ["qa", "i-slint-backend-linuxkms?/quack-qa-render-detail"]
 default = ["simulator"]
 # Desktop window (winit, software renderer) and the laptop's microphone and speaker (cpal).
 simulator = ["slint/backend-winit", "slint/backend-winit-x11", "audio/cpal"]

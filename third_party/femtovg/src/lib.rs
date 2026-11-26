@@ -52,6 +52,8 @@ pub use crate::image::{ImageFilter, ImageFlags, ImageId, ImageInfo, ImageSource,
 mod color;
 pub use color::Color;
 
+#[cfg(feature = "quack-qa-render-detail")]
+pub mod quack_qa_render;
 pub mod renderer;
 pub use renderer::{RenderTarget, Renderer};
 

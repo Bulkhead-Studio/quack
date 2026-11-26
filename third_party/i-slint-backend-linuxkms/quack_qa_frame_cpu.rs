@@ -11,6 +11,19 @@ use nix::time::{ClockId, clock_gettime};
 
 use crate::display::RenderingRotation;
 
+#[cfg(feature = "quack-qa-render-detail")]
+pub use femtovg::quack_qa_render::{COUNTERS as RENDER_COUNTERS, SPANS as RENDER_SPANS};
+#[cfg(feature = "quack-qa-render-detail")]
+use femtovg::quack_qa_render::{self as render_qa, RenderSample};
+
+#[cfg(feature = "quack-qa-render-detail")]
+#[derive(Clone, Copy)]
+pub struct RenderDetail {
+    pub frame: u64,
+    pub draw_ns: u64,
+    pub sample: RenderSample,
+}
+
 pub const PHASE_NAMES: [&str; 4] = ["draw", "flip_wait", "egl_swap", "present"];
 
 #[derive(Clone, Copy)]
@@ -59,6 +72,14 @@ pub struct FrameCpuStats {
     pub max_cpu_by_phase_ns: [u64; PHASE_NAMES.len()],
     pub gbm_framebuffer_hits: u64,
     pub gbm_framebuffer_adds: u64,
+    #[cfg(feature = "quack-qa-render-detail")]
+    pub first_render_details: [Option<RenderDetail>; 3],
+    #[cfg(feature = "quack-qa-render-detail")]
+    pub peak_render_detail: Option<RenderDetail>,
+    #[cfg(feature = "quack-qa-render-detail")]
+    pub pointer_down_frame: Option<u64>,
+    #[cfg(feature = "quack-qa-render-detail")]
+    pub pointer_move_frame: Option<u64>,
     active: Option<ActiveFrame>,
     sampling: bool,
 }
@@ -117,6 +138,8 @@ pub fn begin_sample() {
 }
 
 pub fn end_sample() -> FrameCpuStats {
+    #[cfg(feature = "quack-qa-render-detail")]
+    render_qa::end_frame();
     let mut stats = snapshot();
     stats.sampling = false;
     stats.active = None;
@@ -132,6 +155,8 @@ fn thread_cpu_ns() -> Option<u64> {
 pub(crate) fn start_frame() {
     let mut stats = snapshot();
     if stats.sampling {
+        #[cfg(feature = "quack-qa-render-detail")]
+        render_qa::begin_frame(thread_cpu_ns);
         stats.active = thread_cpu_ns().map(ActiveFrame::new);
         STATS.set(stats);
     }
@@ -157,6 +182,28 @@ pub(crate) fn record_gbm_framebuffer(reused: bool) {
     }
 }
 
+/// Record which successful renderer frame follows the first dispatched input.
+#[cfg(feature = "quack-qa-render-detail")]
+pub fn mark_pointer_input(is_move: bool) {
+    let mut stats = snapshot();
+    if !stats.sampling {
+        return;
+    }
+    let target = if is_move {
+        // An earlier unpressed pointer movement does not mark a drag.
+        if stats.pointer_down_frame.is_none() {
+            return;
+        }
+        &mut stats.pointer_move_frame
+    } else {
+        &mut stats.pointer_down_frame
+    };
+    if target.is_none() {
+        *target = Some(stats.measured_frames + 1);
+        STATS.set(stats);
+    }
+}
+
 pub(crate) fn end_frame(rotation: RenderingRotation) {
     let mut stats = snapshot();
     stats.submitted_frames += 1;
@@ -166,11 +213,26 @@ pub(crate) fn end_frame(rotation: RenderingRotation) {
             .active
             .take()
             .and_then(|frame| frame.advance_to(thread_cpu_ns()?, frame.phase));
+        #[cfg(feature = "quack-qa-render-detail")]
+        let sample = render_qa::end_frame();
         match frame {
-            Some(frame) => stats.record_frame(
-                frame.phase_start_ns - frame.start_ns,
-                frame.cpu_by_phase_ns,
-            ),
+            Some(frame) => {
+                stats.record_frame(frame.phase_start_ns - frame.start_ns, frame.cpu_by_phase_ns);
+                #[cfg(feature = "quack-qa-render-detail")]
+                {
+                    let detail = RenderDetail {
+                        frame: stats.measured_frames,
+                        draw_ns: frame.cpu_by_phase_ns[Phase::Draw as usize],
+                        sample,
+                    };
+                    if let Some(slot) = stats.first_render_details.get_mut((detail.frame - 1) as usize) {
+                        *slot = Some(detail);
+                    }
+                    if detail.frame == stats.max_frame_number {
+                        stats.peak_render_detail = Some(detail);
+                    }
+                }
+            }
             None => stats.clock_failures += 1,
         }
     }

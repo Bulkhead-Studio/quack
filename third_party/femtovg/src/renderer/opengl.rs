@@ -16,6 +16,9 @@ use crate::{
     Scissor, Transform2D,
 };
 
+#[cfg(feature = "quack-qa-render-detail")]
+use crate::quack_qa_render::{self as render_qa, Counter, Measure, Span};
+
 use glow::HasContext;
 
 use super::{Command, CommandType, Params, RenderTarget, Renderer, ShaderType, SurfacelessRenderer};
@@ -553,7 +556,11 @@ impl OpenGl {
                     if let Ok(fb) = self
                         .framebuffers
                         .entry(id)
-                        .or_insert_with(|| Framebuffer::new(&context, texture))
+                        .or_insert_with(|| {
+                            #[cfg(feature = "quack-qa-render-detail")]
+                            render_qa::increment(Counter::NewFramebuffers);
+                            Framebuffer::new(&context, texture)
+                        })
                     {
                         fb.bind();
 
@@ -802,6 +809,39 @@ impl Renderer for OpenGl {
         verts: &[Vertex],
         commands: Vec<Command>,
     ) {
+        #[cfg(feature = "quack-qa-render-detail")]
+        let _cpu = Measure::new(Span::Flush);
+        #[cfg(feature = "quack-qa-render-detail")]
+        if render_qa::active() {
+            let mut counts = [0u64; render_qa::COUNTERS.len()];
+            counts[Counter::Flushes as usize] = 1;
+            counts[Counter::Commands as usize] = commands.len() as u64;
+            counts[Counter::Vertices as usize] = verts.len() as u64;
+            let source_in = CompositeOperationState::new(crate::CompositeOperation::SourceIn);
+            let mut offscreen = matches!(self.current_render_target, RenderTarget::Image(_));
+            for cmd in &commands {
+                counts[Counter::Textured as usize] += u64::from(cmd.image.is_some());
+                counts[Counter::Glyphs as usize] += u64::from(cmd.glyph_texture.image_id().is_some());
+                if let CommandType::SetRenderTarget(target) = &cmd.cmd_type {
+                    offscreen = matches!(target, RenderTarget::Image(_));
+                    if let RenderTarget::Image(id) = target {
+                        counts[Counter::OffscreenTargets as usize] += 1;
+                        if let Some(texture) = images.get(*id) {
+                            let info = texture.info();
+                            counts[Counter::OffscreenPixels as usize] +=
+                                (info.width() * info.height()) as u64;
+                        }
+                    }
+                }
+                if offscreen && cmd.composite_operation == source_in {
+                    counts[Counter::SourceInOffscreen as usize] += 1;
+                }
+                if matches!(cmd.cmd_type, CommandType::RenderFilteredImage { .. }) {
+                    counts[Counter::Filtered as usize] += 1;
+                }
+            }
+            render_qa::note(counts);
+        }
         self.current_program = 0;
         self.main_program().bind();
 
@@ -897,6 +937,15 @@ impl Renderer for OpenGl {
     }
 
     fn alloc_image(&mut self, info: ImageInfo) -> Result<Self::Image, ErrorKind> {
+        #[cfg(feature = "quack-qa-render-detail")]
+        let _cpu = Measure::new(Span::TextureAlloc);
+        #[cfg(feature = "quack-qa-render-detail")]
+        if render_qa::active() {
+            let mut counts = [0; render_qa::COUNTERS.len()];
+            counts[Counter::TextureAllocations as usize] = 1;
+            counts[Counter::TextureAllocPixels as usize] = (info.width() * info.height()) as u64;
+            render_qa::note(counts);
+        }
         Self::Image::new(&self.context, info, self.is_opengles_2_0)
     }
 
@@ -923,6 +972,20 @@ impl Renderer for OpenGl {
         x: usize,
         y: usize,
     ) -> Result<(), ErrorKind> {
+        #[cfg(feature = "quack-qa-render-detail")]
+        let _cpu = Measure::new(Span::TextureUpload);
+        #[cfg(feature = "quack-qa-render-detail")]
+        if render_qa::active() {
+            let mut counts = [0; render_qa::COUNTERS.len()];
+            let size = data.dimensions();
+            let pixels = (size.width * size.height) as u64;
+            counts[Counter::TextureUploads as usize] = 1;
+            counts[Counter::TextureUploadPixels as usize] = pixels;
+            if matches!(data, ImageSource::Gray(_)) {
+                counts[Counter::GrayUploadPixels as usize] = pixels;
+            }
+            render_qa::note(counts);
+        }
         image.update(&self.context, data, x, y, self.is_opengles_2_0)
     }
 

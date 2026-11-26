@@ -457,6 +457,10 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                     if casa.as_ref().is_some_and(|c| c.touch(&ev)) {
                         continue;
                     }
+                    #[cfg(all(feature = "gpu", feature = "qa-render-detail"))]
+                    if matches!(ev.kind, TouchKind::Down | TouchKind::Move) {
+                        i_slint_backend_linuxkms::quack_qa_frame_cpu::mark_pointer_input(ev.kind == TouchKind::Move);
+                    }
                     let position = LogicalPosition::new(ev.x, ev.y);
                     let button = slint::platform::PointerEventButton::Left;
                     let e = match ev.kind {

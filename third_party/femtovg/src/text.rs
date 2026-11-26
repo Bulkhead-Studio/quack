@@ -506,6 +506,10 @@ impl GlyphAtlas {
             let glyph_cache_entry = match glyph_cache_entry {
                 std::collections::hash_map::Entry::Occupied(occupied_entry) => occupied_entry,
                 std::collections::hash_map::Entry::Vacant(_) => {
+                    #[cfg(feature = "quack-qa-render-detail")]
+                    let _cpu = crate::quack_qa_render::Measure::new(crate::quack_qa_render::Span::GlyphMiss);
+                    #[cfg(feature = "quack-qa-render-detail")]
+                    crate::quack_qa_render::increment(crate::quack_qa_render::Counter::GlyphMisses);
                     let result = self.render_glyph(
                         canvas,
                         font_size,

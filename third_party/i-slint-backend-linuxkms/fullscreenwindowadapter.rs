@@ -134,7 +134,7 @@ impl FullscreenWindowAdapter {
         if self.redraw_requested.replace(false) {
             #[cfg(feature = "quack-qa-frame-cpu")]
             crate::quack_qa_frame_cpu::start_frame();
-            let outcome = self.renderer.render_and_present(self.rotation.get(), &|item_renderer| {
+            let result = self.renderer.render_and_present(self.rotation.get(), &|item_renderer| {
                 if let Some(mouse_position) = mouse_position.get() {
                     // The image is drawn at its natural size, so the hotspot is just clamped into it.
                     let image_and_hotspot = match &*self.mouse_cursor.borrow() {
@@ -169,7 +169,12 @@ impl FullscreenWindowAdapter {
                         self.renderer.as_core_renderer().mark_dirty_region(cursor_rect.into());
                     }
                 }
-            })?;
+            });
+            #[cfg(feature = "quack-qa-render-detail")]
+            if !matches!(result, Ok(DrawOutcome::Success)) {
+                femtovg::quack_qa_render::end_frame();
+            }
+            let outcome = result?;
             if !matches!(outcome, DrawOutcome::Success) {
                 self.redraw_requested.set(true);
             }

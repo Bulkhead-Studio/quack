@@ -2534,6 +2534,7 @@ dependencies = [
  "calloop 0.14.5",
  "cfg_aliases",
  "drm",
+ "femtovg",
  "gbm",
  "glutin",
  "i-slint-common",
