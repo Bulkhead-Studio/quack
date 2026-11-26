@@ -803,10 +803,7 @@ def run_workflows(
             client.call("app.open", app="clock")
         client.call("qa.wait_for", page="home", timeout_ms=3000)
 
-    def launch_from_grid(label: str, page: str):
-        reset_clock()
-        client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=320)
-        client.call("qa.wait_for", page="apps", timeout_ms=3000)
+    def tap_grid_tile(label: str, page: str):
         tree = client.call("qa.ui_tree")
         tile = next((element for element in tree["elements"]
                      if element.get("label") == label and element.get("role") == "Button"), None)
@@ -816,6 +813,43 @@ def run_workflows(
         client.call("qa.act", action="tap", dispatch=dispatch, ref=tile["ref"], settle_ms=0)
         opened = client.call("qa.wait_for", page=page, timeout_ms=3000)
         return opened["snapshot"], started
+
+    def launch_from_grid(label: str, page: str):
+        reset_clock()
+        client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=320)
+        client.call("qa.wait_for", page="apps", timeout_ms=3000)
+        return tap_grid_tile(label, page)
+
+    def verify_touch_entry(workflow: str, route: str, enter, app: str, page: str):
+        try:
+            enter()
+        except Exception as exc:
+            detail = str(exc).partition("last snapshot: ")[0].strip()
+            check(workflow, False, f"{route} failed ({type(exc).__name__}: {detail}). "
+                  f"Recovering with app.open({app}) for page checks.")
+            client.call("app.open", app=app)
+            client.call("qa.wait_for", page=page, timeout_ms=4000)
+        else:
+            check(workflow, True, f"{route} reached {page} by {dispatch} touch")
+
+    def open_character_library():
+        launch_from_grid("Settings", "quack-settings")
+        client.call("qa.act", action="tap", dispatch=dispatch, label="Library & Group", settle_ms=380)
+        client.call("qa.wait_for", page="character-library", timeout_ms=4000)
+
+    def tap_clock_timer_card(label: str):
+        deadline = time.monotonic() + 3.0
+        while True:
+            cards = client.call("qa.ui_tree")["elements"]
+            title = next((element for element in cards
+                          if element.get("role") == "Text" and element.get("label") == label), None)
+            if title:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("no visible timer card on the Clock")
+            time.sleep(0.08)
+        client.call("qa.act", action="tap", dispatch=dispatch, ref=title["ref"], settle_ms=300)
+        client.call("qa.wait_for", page="timers", timeout_ms=3000)
 
     def record_clip(clip_id: str, title: str, fn, fps: int = 14, max_frames: int = 24, filmstrip_name: str | None = None):
         client.call("qa.record", action="start", fps=fps, max_frames=max_frames)
@@ -1032,15 +1066,9 @@ def run_workflows(
                 check("02-bottom-up-apps-swipe", True, "bottom-up swipe opened Apps launcher")
             grab("05-apps-grid", annotate=True, expect_non_black=0.01)
 
-            try:
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Settings", settle_ms=320)
-            except Exception as exc:
-                check("02-settings-semantic-launcher-tap", False, f"Settings semantic tap failed: {exc}")
-                # Recovery is explicit and recorded; continue collecting Settings evidence.
-                client.call("app.open", app="settings")
-            if client.call("qa.snapshot")["page"] != "quack-settings":
-                client.call("app.open", app="settings")
-                client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            verify_touch_entry("02-settings-semantic-launcher-tap", "Apps → Settings",
+                               lambda: tap_grid_tile("Settings", "quack-settings"), "settings", "quack-settings")
+            time.sleep(0.32)
             grab("06-settings", annotate=True, expect_non_black=0.015)
 
             settings_tree = client.call("qa.ui_tree")
@@ -1059,8 +1087,8 @@ def run_workflows(
 
         # ---- 3. Gate 2: Characters App & Order-Invariant Real-Height Calibration -------------
         with collect_workflow("character-stage"):
-            client.call("app.open", app="characters")
-            client.call("qa.wait_for", page="character-library", timeout_ms=4000)
+            verify_touch_entry("03-characters-touch-entry", "Apps → Settings → Library & Group",
+                               open_character_library, "characters", "character-library")
             deadline = time.monotonic() + 3.0
             char_snap = client.call("qa.snapshot")
             min_thumbs = 1 if unit01 else 4
@@ -1503,8 +1531,9 @@ def run_workflows(
                         verify_mirror(f"{codec}-hls", ["playbin", f"uri={playlist.as_uri()}"], playbin=True)
 
         # ---- 7. Music & Synced Lyrics + YouTube + Timers Apps --------------------------------
-        with collect_workflow("music"):
+        with collect_workflow("music"), contextlib.ExitStack() as music_fixture:
             if not unit01:
+                music_fixture.callback(client.call, "qa.music_sim", action="stop")
                 client.call("qa.audio_tap", action="clear")
                 client.call(
                     "qa.music_sim",
@@ -1514,7 +1543,9 @@ def run_workflows(
                     album="Midnight Counter",
                     lyrics_open=False,
                 )
-                client.call("app.open", app="airplay")
+            verify_touch_entry("07-airplay-touch-entry", "Apps → AirPlay",
+                               lambda: launch_from_grid("AirPlay", "airplay"), "airplay", "airplay")
+            if not unit01:
                 client.call("qa.wait_for", page="airplay", music_active=True, timeout_ms=4000)
                 time.sleep(0.3)
                 client.call("qa.act", action="tap", dispatch=dispatch, x=1226, y=50, settle_ms=320)
@@ -1534,12 +1565,10 @@ def run_workflows(
                     and (audible or mu_snap.get("silent_lease_active", False)),
                     f"page={mu_snap.get('page')} lyrics={mu_snap.get('music_lyrics_open')} line_visible={lyrics_visible} line={lyrics!r}",
                 )
-                client.call("qa.music_sim", action="stop")
 
         with collect_workflow("youtube"):
-            reset_clock()
-            client.call("app.open", app="youtube")
-            client.call("qa.wait_for", page="youtube", timeout_ms=3000)
+            verify_touch_entry("07-youtube-touch-entry", "Apps → YouTube",
+                               lambda: launch_from_grid("YouTube", "youtube"), "youtube", "youtube")
             time.sleep(0.3)
             yt_snap, _ = grab("15-youtube-app", annotate=False, expect_non_black=0.01)
             yt_tree = client.call("qa.ui_tree")
@@ -1554,7 +1583,27 @@ def run_workflows(
                         points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=240)
 
         with collect_workflow("timers"):
-            client.call("app.open", app="timers")
+            reset_clock()
+            if unit01:
+                # The Apps grid has no Timers tile. Use an existing identifiable
+                # timer without changing the household's live timers.
+                labels = [timer["label"] for timer in client.call("timer.list")["timers"] if timer.get("label")]
+                if labels:
+                    verify_touch_entry("07-timers-touch-entry", "Clock → active timer card",
+                                       lambda: tap_clock_timer_card(labels[0]), "timers", "timers")
+                else:
+                    skip("07-timers-touch-entry", "no named timer fixture on Clock. app.open positions the read-only page check")
+                    client.call("app.open", app="timers")
+            else:
+                baseline = client.call("qa.snapshot")["timer_count"]
+                label = "QA timer entry"
+                seed = client.call("timer.set", label=label, duration_secs=300)["timer"]["id"]
+                try:
+                    verify_touch_entry("07-timers-touch-entry", "Clock → simulator timer card",
+                                       lambda: tap_clock_timer_card(label), "timers", "timers")
+                finally:
+                    client.call("timer.cancel", id=seed)
+                client.call("qa.wait_for", timer_count=baseline, timeout_ms=3000)
             timers = client.call("qa.wait_for", page="timers", timeout_ms=3000)["snapshot"]
             if not unit01:
                 client.call("qa.act", action="tap", dispatch=dispatch, label="New timer", settle_ms=300)
@@ -1755,8 +1804,13 @@ def run_workflows(
                   f"viewport={p_tray['viewport_width']}x{p_tray['viewport_height']} control={p_tray['control_open']}")
             client.call("qa.act", action="tap", dispatch=dispatch, x=400, y=1180, settle_ms=240)
 
-            client.call("app.open", app="settings")
-            client.call("qa.wait_for", page="quack-settings", portrait=True, timeout_ms=3000)
+            def open_portrait_settings():
+                client.call("qa.wait_for", page="home", portrait=True, control_open=False, timeout_ms=3000)
+                launch_from_grid("Settings", "quack-settings")
+                client.call("qa.wait_for", page="quack-settings", portrait=True, timeout_ms=3000)
+
+            verify_touch_entry("09-portrait-settings-touch-entry", "Portrait Clock → Apps → Settings",
+                               open_portrait_settings, "settings", "quack-settings")
             time.sleep(0.32)
             grab("20-portrait-settings", annotate=False, expect_non_black=0.015, expected_size=(800, 1280))
             client.call("qa.act", action="swipe", dispatch=dispatch,
