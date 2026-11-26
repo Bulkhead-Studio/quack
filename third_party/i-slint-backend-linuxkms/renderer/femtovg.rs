@@ -18,6 +18,8 @@ use glutin::{
 
 use crate::display::{Presenter, RenderingRotation, gbmdisplay::GbmDisplay};
 use crate::drmoutput::DrmOutput;
+#[cfg(feature = "quack-qa-frame-cpu")]
+use crate::quack_qa_frame_cpu::{Phase, enter_phase};
 
 pub struct FemtoVGRendererAdapter {
     renderer:
@@ -132,12 +134,19 @@ unsafe impl i_slint_renderer_femtovg::opengl::OpenGLInterface for GlContextWrapp
     fn swap_buffers(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Make sure the in-flight font-buffer from the previous swap_buffers call has been
         // posted to the screen.
+        #[cfg(feature = "quack-qa-frame-cpu")]
+        enter_phase(Phase::FlipWait);
         self.gbm_display.drm_output.wait_for_page_flip();
-        self.glutin_surface.swap_buffers(&self.glutin_context).map_err(
+        #[cfg(feature = "quack-qa-frame-cpu")]
+        enter_phase(Phase::EglSwap);
+        let result = self.glutin_surface.swap_buffers(&self.glutin_context).map_err(
             |glutin_error| -> PlatformError {
                 format!("FemtoVG: Error swapping buffers: {glutin_error}").into()
             },
-        )?;
+        );
+        #[cfg(feature = "quack-qa-frame-cpu")]
+        enter_phase(Phase::Draw);
+        result?;
         Ok(())
     }
 
@@ -200,6 +209,8 @@ impl crate::fullscreenwindowadapter::FullscreenRenderer for FemtoVGRendererAdapt
             }),
         )?;
         if matches!(outcome, DrawOutcome::Success) {
+            #[cfg(feature = "quack-qa-frame-cpu")]
+            enter_phase(Phase::Present);
             self.gbm_display.present()?;
         }
         Ok(outcome)

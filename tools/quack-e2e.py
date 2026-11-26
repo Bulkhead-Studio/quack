@@ -176,7 +176,7 @@ set -euo pipefail
 pid=$(systemctl show --property=MainPID --value home-companion.service)
 test "$pid" -gt 0
 echo "PID=$pid"
-awk '/^(VmRSS|Threads):/ { print $1, $2 }' "/proc/$pid/status"
+awk '/^(VmRSS|VmHWM|RssAnon|RssFile|RssShmem|VmSwap|Threads):/ { print $1, $2 }' "/proc/$pid/status"
 fds=$(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 -printf '.' | wc -c)
 echo "FDS=$fds"
 echo "---PS---"
@@ -192,6 +192,7 @@ ps -eo stat=,ppid=,comm=
     )
     pid = None
     rss_kb = None
+    memory_kb = {}
     threads = None
     fds = None
     zombies = 0
@@ -210,6 +211,9 @@ ps -eo stat=,ppid=,comm=
                 pid = int(val) if val.isdigit() else None
             elif line.startswith("VmRSS:"):
                 rss_kb = int(line.split()[1])
+            elif line.partition(":")[0] in {"VmHWM", "RssAnon", "RssFile", "RssShmem", "VmSwap"}:
+                key, _, value = line.partition(":")
+                memory_kb[key] = int(value.strip())
             elif line.startswith("Threads:"):
                 threads = int(line.split()[1])
             elif line.startswith("FDS="):
@@ -222,6 +226,7 @@ ps -eo stat=,ppid=,comm=
     return {
         "pid": pid,
         "rss_kb": rss_kb,
+        "memory_kb": memory_kb,
         "threads": threads,
         "fds": fds,
         "zombies": zombies if in_ps else None,
@@ -730,6 +735,7 @@ def run_workflows(
     hw_audit = None
     journal_cursor = None
     telemetry_errors = []
+    hw_milestones = {}
     if unit01:
         try:
             if ssh_ctx is None:
@@ -774,6 +780,15 @@ def run_workflows(
                 page = re.search(r'"page":"([^"]*)"', snapshot)
                 detail += f"page={page[1]}" if page else "screen did not reach the expected state"
             check(name, False, f"{type(exc).__name__}: {detail}")
+        finally:
+            if unit01 and ssh_ctx is not None and name in {
+                "clock-and-tray", "character-stage", "home", "sounds", "airplay-video",
+                "cameras", "voice-and-portrait", "unit01-kms-character-latency", "unit01-frame-cpu",
+            }:
+                try:
+                    hw_milestones[name] = collect_unit01_hw_snapshot(*ssh_ctx)
+                except Exception as exc:
+                    hw_milestones[name] = {"error": type(exc).__name__}
 
     def reset_clock():
         client.call("app.open", app="clock")
@@ -893,12 +908,14 @@ def run_workflows(
         client.call("focus.set", mode="off")
         client.call("settings.patch", character_visible=False, clock_face="flip", launcher="grid")
         client.call("app.open", app="clock")
-        client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
+        client.call("qa.wait_for", page="home", portrait=False, character_visible=False,
+                    stage_order=[], settled=True, timeout_ms=4000)
 
         # ---- 1. Clock/Stage & Control Tray (including Sleep Focus pull-down regression) -------
         with collect_workflow("clock-and-tray"):
             snap, _ = grab("01-idle-flip-clock", annotate=False, expect_non_black=0.002)
-            check("01-idle-clock", snap["page"] == "home" and not snap["character_visible"], f"page={snap['page']}")
+            check("01-idle-clock", snap["page"] == "home" and not snap["character_visible"] and not snap["stage_order"],
+                  f"page={snap['page']} visible={snap['character_visible']} cast_size={len(snap['stage_order'])}")
 
             client.call("settings.patch", character_visible=True, presence_auto_sync=False)
             client.call("qa.wait_for", character_ready=True, timeout_ms=4000)
@@ -1727,26 +1744,23 @@ def run_workflows(
                 reset_clock()
                 client.call("settings.patch", character_visible=True, presence_auto_sync=False,
                             custom_family_group=[])
-                before = client.call("qa.wait_for", character_ready=True, timeout_ms=3000)["snapshot"]
-                current = before.get("character_loaded_id")
-                if not current:
-                    raise RuntimeError("cannot identify the initially loaded character")
+                current = client.call("settings.get")["settings"]["active_character_id"]
                 kits = client.call("character.list")["characters"]
-                target = next((kit["id"] for kit in kits if kit["enabled"] and kit["id"] != current), None)
+                before = client.call("qa.wait_for", page="home", state="home", character_ready=True, stage_pose="Idle",
+                                     stage_order=[current], kms_stage_character_id=current, timeout_ms=3000)["snapshot"]
+                prepared = set(before["character_prepared_idle_ids"])
+                target = next((kit["id"] for kit in kits
+                               if kit["enabled"] and kit["id"] != current and kit["id"] not in prepared), None)
                 if target is None:
-                    raise RuntimeError("character switch measurement requires two enabled kits")
+                    raise RuntimeError("character switch measurement requires an enabled kit with no prepared Idle pose")
+
                 started = time.monotonic()
                 client.call("character.set", id=target)
-                changed = client.call("qa.wait_for", page="home", character_ready=True,
-                                      character_loaded_id=target, stage_order=[target], timeout_ms=3000)["snapshot"]
-                previous = changed["kms_submitted_frames"]
-                deadline = time.monotonic() + 2
-                while time.monotonic() < deadline:
-                    shown = client.call("qa.snapshot")
-                    if shown["kms_submitted_frames"] > previous:
-                        timings["character_switch_ms"] = (time.monotonic() - started) * 1000
-                        break
-                    time.sleep(0.005)
+                shown = client.call("qa.wait_for", page="home", state="home", character_ready=True, stage_pose="Idle",
+                                    stage_order=[target], kms_stage_character_id=target, timeout_ms=3000)["snapshot"]
+                if shown["kms_submitted_frames"] <= before["kms_submitted_frames"]:
+                    raise RuntimeError("no new KMS frame submitted for the cold character")
+                timings["character_switch_ms"] = (time.monotonic() - started) * 1000
 
             with collect_workflow("unit01-kms-rotation-latency"):
                 reset_clock()
@@ -1788,6 +1802,12 @@ def run_workflows(
                     timings["kms_rendered_frames"] = sample["rendered_frames"]
                     timings["kms_cpu_clock_failures"] = sample["clock_failures"]
                     timings["max_frame_cpu_ms"] = sample["max_frame_cpu_ms"]
+                    timings["kms_frame_cpu_details"] = {
+                        key: sample.get(key) for key in (
+                            "max_frame_number", "max_frame_cpu_by_phase_ms", "phase_maxima_ms",
+                            "gbm_framebuffer_hits", "gbm_framebuffer_adds",
+                        )
+                    }
                 end = client.call("qa.snapshot")
                 check("10-unit01-frame-cpu-workload", end["control_open"] and end["volume"] != start_volume,
                       "warmed Control Tray slider changed during the CPU sample")
@@ -2101,6 +2121,7 @@ def run_workflows(
         hw_audit = {
             "pre": pre_hw,
             "post": post_hw,
+            "milestones": hw_milestones,
             "timings": timings,
             "journal_entries": len(journal),
             "issues": hw_issues,

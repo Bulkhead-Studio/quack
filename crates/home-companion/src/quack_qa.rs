@@ -630,6 +630,40 @@ pub fn inject_evdev_key(key: &str) -> Result<(), String> {
 
 // ---- Off-UI-thread PNG, annotations, filmstrip & base64 helpers -----------------------------
 
+const RECORDING_MAX_EDGE: u32 = 640;
+
+/// Keep only the resolution used by motion-proof clips. Full-resolution stills
+/// use the separate screenshot command.
+pub fn recording_thumbnail(
+    buffer: SharedPixelBuffer<Rgba8Pixel>,
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    let width = buffer.width();
+    let height = buffer.height();
+    let edge = width.max(height);
+    if edge <= RECORDING_MAX_EDGE {
+        return buffer;
+    }
+    let scaled_dimension = |n: u32| ((n * RECORDING_MAX_EDGE + edge / 2) / edge).max(1);
+    let dst_width = scaled_dimension(width);
+    let dst_height = scaled_dimension(height);
+    let mut result = SharedPixelBuffer::new(dst_width, dst_height);
+    let input = buffer.as_slice();
+    let columns: Vec<_> = (0..dst_width as usize)
+        .map(|x| x * width as usize / dst_width as usize)
+        .collect();
+    for (y, row) in result
+        .make_mut_slice()
+        .chunks_exact_mut(dst_width as usize)
+        .enumerate()
+    {
+        let source_row = y * height as usize / dst_height as usize * width as usize;
+        for (pixel, &x) in row.iter_mut().zip(&columns) {
+            *pixel = input[source_row + x];
+        }
+    }
+    result
+}
+
 #[derive(Clone)]
 pub struct RecordedFrame {
     pub elapsed_ms: u64,
@@ -655,7 +689,7 @@ pub fn encode_png_with_stats(
 ) -> Result<(Vec<u8>, Value), String> {
     let w = buf.width();
     let h = buf.height();
-    let mut rgba = buf.as_bytes().to_vec();
+    let rgba = buf.as_bytes();
 
     // Compute fast visual health stats before drawing any QA overlay annotations.
     let mut lit_pixels = 0u64;
@@ -673,11 +707,13 @@ pub fn encode_png_with_stats(
     let non_black_ratio = lit_pixels as f64 / total as f64;
     let mean_luma = luma_sum as f64 / total as f64;
 
-    if let Some(m) = mark {
-        draw_touch_mark(&mut rgba, w, h, m);
-    }
-
-    let png_bytes = encode_rgba_png(&rgba, w, h)?;
+    let png_bytes = if let Some(m) = mark {
+        let mut annotated = rgba.to_vec();
+        draw_touch_mark(&mut annotated, w, h, m);
+        encode_rgba_png(&annotated, w, h)?
+    } else {
+        encode_rgba_png(rgba, w, h)?
+    };
     if let Some(path) = save_path {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -773,28 +809,7 @@ pub fn encode_filmstrip_with_frames(
         }
 
         if include_frames && fw > 0 && fh > 0 {
-            let (dst_w, dst_h) = if fw >= fh {
-                let dw = 640u32.min(fw);
-                let dh = ((fh as f64 * dw as f64) / fw as f64).round().max(1.0) as u32;
-                (dw, dh)
-            } else {
-                let dh = 640u32.min(fh);
-                let dw = ((fw as f64 * dh as f64) / fh as f64).round().max(1.0) as u32;
-                (dw, dh)
-            };
-            let mut scaled = vec![0u8; (dst_w * dst_h * 4) as usize];
-            for dy in 0..dst_h {
-                let sy = ((dy as u64 * fh as u64) / dst_h as u64).min(fh.saturating_sub(1) as u64) as u32;
-                for dx in 0..dst_w {
-                    let sx = ((dx as u64 * fw as u64) / dst_w as u64).min(fw.saturating_sub(1) as u64) as u32;
-                    let src_off = ((sy * fw + sx) * 4) as usize;
-                    let dst_off = ((dy * dst_w + dx) * 4) as usize;
-                    if src_off + 4 <= bytes.len() && dst_off + 4 <= scaled.len() {
-                        scaled[dst_off..dst_off + 4].copy_from_slice(&bytes[src_off..src_off + 4]);
-                    }
-                }
-            }
-            let frame_png = encode_rgba_png(&scaled, dst_w, dst_h)?;
+            let frame_png = encode_rgba_png(bytes, fw, fh)?;
             frames_png_base64.push(base64_encode(&frame_png));
             frame_rms_dbfs.push(frame.rms_dbfs);
             frame_pages.push(frame.page.clone());
@@ -1408,6 +1423,23 @@ pub fn check_audible_permission() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_frames_store_only_motion_proof_resolution() {
+        for (width, height, dst_width, dst_height) in [
+            (1280, 800, 640, 400),
+            (800, 1280, 400, 640),
+            (320, 200, 320, 200),
+        ] {
+            let mut input = SharedPixelBuffer::new(width, height);
+            let mark = Rgba8Pixel { r: 80, g: 160, b: 240, a: 255 };
+            input.make_mut_slice()[0] = mark;
+            let output = recording_thumbnail(input);
+            assert_eq!((output.width(), output.height()), (dst_width, dst_height));
+            assert_eq!(output.as_slice()[0], mark);
+            assert!(output.as_bytes().len() <= 640 * 400 * 4);
+        }
+    }
 
     #[test]
     fn base64_roundtrip_vectors() {

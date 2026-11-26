@@ -80,27 +80,35 @@ impl super::Presenter for GbmDisplay {
                 .map_err(|err| format!("Could not lock gbm front buffer: {err}"))?
         };
 
-        // Same logic as in drm-rs' `add_planar_framebuffer` function.
-        let flags = if drm::buffer::PlanarBuffer::modifier(&front_buffer)
-            .filter(|modifier| !matches!(modifier, drm::buffer::DrmModifier::Invalid))
-            .is_some()
-        {
-            drm::control::FbCmd2Flags::MODIFIERS
+        // GBM returns the same scanout buffers after release. Keep each DRM
+        // framebuffer attached to its buffer until GBM destroys that buffer.
+        let cached_fb = front_buffer.userdata().map(|framebuffer| framebuffer.handle);
+        let fb = if let Some(fb) = cached_fb {
+            fb
         } else {
-            drm::control::FbCmd2Flags::empty()
+            // Same logic as in drm-rs' `add_planar_framebuffer` function.
+            let flags = if drm::buffer::PlanarBuffer::modifier(&front_buffer)
+                .filter(|modifier| !matches!(modifier, drm::buffer::DrmModifier::Invalid))
+                .is_some()
+            {
+                drm::control::FbCmd2Flags::MODIFIERS
+            } else {
+                drm::control::FbCmd2Flags::empty()
+            };
+            let fb = self
+                .drm_output
+                .drm_device
+                .add_planar_framebuffer(&front_buffer, flags)
+                .map_err(|e| format!("Error adding gbm buffer as framebuffer: {e}"))?;
+            front_buffer.set_userdata(OwnedFramebufferHandle {
+                handle: fb,
+                device: self.drm_output.drm_device.clone(),
+            });
+            fb
         };
 
-        let fb = self
-            .drm_output
-            .drm_device
-            .add_planar_framebuffer(&front_buffer, flags)
-            .map_err(|e| format!("Error adding gbm buffer as framebuffer: {e}"))?;
-
-        front_buffer.set_userdata(OwnedFramebufferHandle {
-            handle: fb,
-            device: self.drm_output.drm_device.clone(),
-        });
-
+        #[cfg(feature = "quack-qa-frame-cpu")]
+        crate::quack_qa_frame_cpu::record_gbm_framebuffer(cached_fb.is_some());
         self.drm_output.present(front_buffer, fb)
     }
 }

@@ -133,7 +133,7 @@ impl FullscreenWindowAdapter {
     ) -> Result<(), PlatformError> {
         if self.redraw_requested.replace(false) {
             #[cfg(feature = "quack-qa-frame-cpu")]
-            let frame_cpu_started = crate::quack_qa_frame_cpu::start_frame();
+            crate::quack_qa_frame_cpu::start_frame();
             let outcome = self.renderer.render_and_present(self.rotation.get(), &|item_renderer| {
                 if let Some(mouse_position) = mouse_position.get() {
                     // The image is drawn at its natural size, so the hotspot is just clamped into it.
@@ -175,7 +175,7 @@ impl FullscreenWindowAdapter {
             }
             #[cfg(feature = "quack-qa-frame-cpu")]
             if matches!(outcome, DrawOutcome::Success) {
-                crate::quack_qa_frame_cpu::end_frame(frame_cpu_started, self.rotation.get());
+                crate::quack_qa_frame_cpu::end_frame(self.rotation.get());
             }
             // Check once after rendering if we have running animations and
             // remember that to trigger a redraw after the frame is on the screen.

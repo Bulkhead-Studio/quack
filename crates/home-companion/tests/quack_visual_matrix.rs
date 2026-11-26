@@ -234,7 +234,11 @@ fn loopback_snapshot_and_touch_use_the_same_window() {
         ),
         ("qa.snapshot", json!({})),
         ("qa.wait_for", json!({"page": "impossible-page", "timeout_ms": 2_250})),
+        ("qa.record", json!({"action": "start", "max_frames": 4})),
+        ("qa.lease", json!({"action": "release"})),
+        ("qa.record", json!({"action": "stop"})),
     ] {
+        let expect_discarded = name == "qa.record" && args["action"] == "stop";
         let response = std::thread::spawn(move || {
             let mut socket = std::net::TcpStream::connect(addr).unwrap();
             socket
@@ -254,6 +258,11 @@ fn loopback_snapshot_and_touch_use_the_same_window() {
             let error = result["structuredContent"]["error"].as_str().unwrap();
             assert!(error.starts_with("qa.wait_for timed out after "), "{error}");
             assert!(error.contains("last snapshot:"), "{error}");
+            continue;
+        }
+        if expect_discarded {
+            assert_eq!(result["isError"], true, "{result}");
+            assert_eq!(result["structuredContent"]["error"], "no active qa.record session");
             continue;
         }
         assert_eq!(result["isError"], false, "{result}");

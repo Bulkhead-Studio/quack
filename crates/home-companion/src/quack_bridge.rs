@@ -2655,6 +2655,7 @@ pub struct QuackUiDriver {
     ready_events: tokio::sync::broadcast::Receiver<quack_agent::sounds_pipeline::PackReadyEvent>,
     pack_ready_pending: bool,
     projected_focus: Option<FocusMode>,
+    projected_settings_revision: Option<u64>,
     projected_wake_key: Option<(Vec<String>, String)>,
     last_volume: Option<u8>,
     last_brightness: Option<u8>,
@@ -2730,6 +2731,7 @@ impl QuackUiDriver {
             ready_events,
             pack_ready_pending: true,
             projected_focus: None,
+            projected_settings_revision: None,
             projected_wake_key: None,
             last_volume: None,
             last_brightness: None,
@@ -2935,6 +2937,7 @@ impl QuackUiDriver {
             || dirty
             || enroll_active
             || self.projected_focus != Some(settings.focus_mode)
+            || self.projected_settings_revision != Some(settings.revision)
             || self.last_sync.elapsed() >= Duration::from_millis(250)
         {
             self.project(screen);
@@ -2973,11 +2976,27 @@ impl QuackUiDriver {
             .and_then(CharacterSwitcher::qa_pose_state)
             .map(|state| format!("{state:?}")));
         value["character_loaded_id"] = json!(self.switcher.as_ref().and_then(CharacterSwitcher::active_id));
+        let mut prepared_idle_ids = Vec::new();
+        if let Some(switcher) = self.switcher.as_ref() {
+            let roster = self.controller.roster.lock().unwrap();
+            for pack in switcher.packs() {
+                let stage_prepared = self.gathering_loader.as_ref()
+                    .zip(roster.as_ref().and_then(|roster| roster.installed_member(&pack.id)))
+                    .is_some_and(|(loader, member)| loader.qa_has_idle_work(member));
+                if stage_prepared || switcher.qa_has_idle_work(&pack.id) {
+                    prepared_idle_ids.push(pack.id.as_str());
+                }
+            }
+        }
+        value["character_prepared_idle_ids"] = json!(prepared_idle_ids);
         #[cfg(all(target_os = "linux", feature = "gpu"))]
         {
             let stats = i_slint_backend_linuxkms::quack_qa_frame_cpu::snapshot();
             value["kms_submitted_frames"] = json!(stats.submitted_frames);
             value["kms_submitted_rotation"] = json!(stats.submitted_rotation);
+            value["kms_stage_character_id"] = json!(self.qa.kms_stage_projection.as_ref()
+                .filter(|(_, before)| stats.submitted_frames > *before)
+                .map(|(id, _)| id));
         }
         value["stage_mood"] = json!(self.stage_mood.as_str());
         value["stage_pose"] = json!(format!("{:?}", self.stage_pose));
@@ -3050,6 +3069,10 @@ impl QuackUiDriver {
         };
         #[cfg(all(target_os = "linux", feature = "gpu"))]
         i_slint_backend_linuxkms::quack_qa_frame_cpu::end_sample();
+        // A disconnected client can leave a partially recorded filmstrip.
+        self.qa.recording = None;
+        self.qa.refs = Default::default();
+        self.qa.elements = Vec::new();
         if let Some(voice) = self.qa.voice.take() {
             voice.push(VoiceEvent::TurnComplete);
         }
@@ -3168,7 +3191,7 @@ impl QuackUiDriver {
                     rms_dbfs: self.player.output_level().rms_dbfs,
                     sounds_fullbleed,
                     home_on_states,
-                    buffer,
+                    buffer: crate::quack_qa::recording_thumbnail(buffer),
                 });
             }
         }
@@ -3233,10 +3256,20 @@ impl QuackUiDriver {
                         }
                         Some("stop") => {
                             let stats = sample::end_sample();
+                            let phase_ms = |ns: [u64; sample::PHASE_NAMES.len()]| {
+                                sample::PHASE_NAMES.into_iter()
+                                    .zip(ns.map(|value| value as f64 / 1_000_000.0))
+                                    .collect::<std::collections::BTreeMap<_, _>>()
+                            };
                             Ok(json!({
                                 "rendered_frames": stats.measured_frames,
                                 "clock_failures": stats.clock_failures,
                                 "max_frame_cpu_ms": stats.max_cpu_ns as f64 / 1_000_000.0,
+                                "max_frame_number": stats.max_frame_number,
+                                "max_frame_cpu_by_phase_ms": phase_ms(stats.max_frame_cpu_by_phase_ns),
+                                "phase_maxima_ms": phase_ms(stats.max_cpu_by_phase_ns),
+                                "gbm_framebuffer_hits": stats.gbm_framebuffer_hits,
+                                "gbm_framebuffer_adds": stats.gbm_framebuffer_adds,
                             }))
                         }
                         _ => Err("qa.frame_cpu expects start or stop".into()),
@@ -3405,7 +3438,7 @@ impl QuackUiDriver {
                                 rms_dbfs: self.player.output_level().rms_dbfs,
                                 sounds_fullbleed,
                                 home_on_states,
-                                buffer,
+                                buffer: crate::quack_qa::recording_thumbnail(buffer),
                             });
                         }
                         self.qa.recording = Some(QaRecording {
@@ -4067,6 +4100,11 @@ impl QuackUiDriver {
     }
 
     fn project(&mut self, screen: &impl Screen) {
+        // HTTP MCP tools write the shared store directly. Project their
+        // settings on the next tick, just as we do for a touchscreen edit.
+        // Capture the starting revision so a write during projection gets
+        // another pass on the next tick.
+        self.projected_settings_revision = Some(self.controller.runtime.ctx.settings.get().revision);
         self.prepare_sound();
         self.project_music(screen);
         self.controller.sync_runtime_to_screen_with_thumbs(
@@ -4463,6 +4501,17 @@ impl QuackUiDriver {
                 .map(|sprite| (&sprite.id, sprite.slot, sprite.leaving)))
         {
             screen.set_family_stage(&next);
+            #[cfg(all(feature = "qa", target_os = "linux", feature = "gpu"))]
+            {
+                // Record the KMS serial at projection time, before rendering
+                // can submit a frame with the newly decoded character.
+                self.qa.kms_stage_projection = if let [member] = members.as_slice() {
+                    let before = i_slint_backend_linuxkms::quack_qa_frame_cpu::snapshot().submitted_frames;
+                    Some((member.slug.clone(), before))
+                } else {
+                    None
+                };
+            }
             self.family_sprites = next;
             self.stage_motion_revision = None;
         }
@@ -5522,6 +5571,8 @@ struct QaDriverState {
     recording: Option<QaRecording>,
     last_touch: Option<crate::quack_qa::TouchMark>,
     last_ui_tick_ms: f64,
+    #[cfg(all(target_os = "linux", feature = "gpu"))]
+    kms_stage_projection: Option<(String, u64)>,
 }
 
 #[cfg(feature = "qa")]
@@ -5622,6 +5673,30 @@ mod tests {
         config.paths.state_dir = directory.display().to_string();
         config.audio.backend = "null".into();
         config
+    }
+
+    #[test]
+    fn inbound_settings_revision_hides_the_stage_on_the_next_tick() {
+        let temp = TestDirectory::new("stage-revision");
+        let config = config(&temp.0);
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+        prepared.screen.set_character_visible(true);
+
+        // The HTTP endpoint invokes the registry directly, without invoke_sync's dirty flag.
+        controller.runtime.ctx.settings.patch(SettingsPatch {
+            character_visible: Some(false),
+            clock_scale: Some(1.1),
+            ..Default::default()
+        }).unwrap();
+        controller.take_ui_dirty();
+        driver.last_sync = Instant::now();
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(!prepared.screen.get_character_visible());
     }
 
     #[test]

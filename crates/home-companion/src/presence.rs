@@ -1713,6 +1713,12 @@ impl GatheringSpriteLoader {
         self.cache.peek(&self.key(m, state))
     }
 
+    #[cfg(feature = "qa")]
+    pub(crate) fn qa_has_idle_work(&self, member: &GatheringMember) -> bool {
+        let key = self.key(member, State::Idle);
+        self.cache.contains(&key) || self.in_flight.as_ref() == Some(&key) || self.pending.contains(&key)
+    }
+
     /// Whether every requested member has settled. Use `peek` to select the sprites that
     /// decoded successfully, then lay out that subset.
     pub fn all_ready(&self, members: &[GatheringMember]) -> bool {

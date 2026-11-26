@@ -237,8 +237,7 @@ impl MixBus {
             self.out_rms.store((-120f32).to_bits(), Ordering::Relaxed);
             self.out_peak.store(0f32.to_bits(), Ordering::Relaxed);
             {
-                let mut tap = lock(&self.tap);
-                tap.enabled = false;
+                *lock(&self.tap) = TapState::default();
             }
             self.silent_output.store(false, Ordering::Release);
             self.cond.notify_all();
@@ -1011,6 +1010,8 @@ mod tests {
         // Releasing silent tap while 3,840 samples remain MUST purge active voices first.
         m.set_silent_tap(false, 0);
         assert!(!m.is_silent_tap());
+        assert_eq!(m.tap_snapshot().buffered_frames, 0);
+        assert_eq!(lock(&m.tap).samples.capacity(), 0);
         assert!(!m.busy(), "active QA voices must be purged before unmuting");
         let mut after_buf = vec![999i16; 960 * 2];
         m.render(&mut after_buf, 2);

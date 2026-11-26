@@ -318,6 +318,13 @@ impl CharacterSwitcher {
         self.active.as_ref().map_or(0, |a| a.bitmap_bytes)
     }
 
+    #[cfg(feature = "qa")]
+    pub(crate) fn qa_has_idle_work(&self, id: &str) -> bool {
+        self.active_id() == Some(id)
+            || self.in_flight_id.as_deref() == Some(id)
+            || self.warm_idle.as_ref().is_some_and(|entry| entry.character.id == id)
+    }
+
     /// Decoded RGBA bitmap bytes retained in the 1-slot warm Idle cache (0 when active or empty).
     pub fn warm_cache_bytes(&self) -> usize {
         self.warm_idle.as_ref().map_or(0, |w| w.bitmap_bytes)
@@ -904,13 +911,19 @@ fn loader_loop(rx: Receiver<LoadRequest>, tx: Sender<LoadResult>) {
             std::thread::sleep(latest.simulated_delay);
         }
 
-        match latest.mode {
+        // Once a newer character is wanted, finish at most the current asset.
+        // Do not queue its first frame behind every pose of the previous pack.
+        let mut superseded = || {
+            pending = rx.try_recv().ok();
+            pending.is_some()
+        };
+        let phase2 = match latest.mode {
             LoadMode::FullTwoPhase => {
                 let phase1 = decode_character_idle(&latest.dir, &latest.lang);
-                let idle_for_fallback = phase1
-                    .as_ref()
-                    .ok()
-                    .map(|p| (p.character.clone(), p.idle_pose.clone()));
+                let secondary_source = phase1.as_ref().ok().map(|phase| {
+                    let idle = (!phase.character.has_pose(State::Sleeping)).then(|| phase.idle_pose.clone());
+                    (phase.character.clone(), idle)
+                });
                 if tx
                     .send(LoadResult::IdleReady {
                         generation: latest.generation,
@@ -920,46 +933,39 @@ fn loader_loop(rx: Receiver<LoadRequest>, tx: Sender<LoadResult>) {
                 {
                     break;
                 }
-                // Check if a newer switch superseded this one before starting Phase 2.
-                if let Ok(newer) = rx.try_recv() {
-                    pending = Some(newer);
+                let Some((character, idle)) = secondary_source else {
                     continue;
-                }
-                if let Some((character, idle_rgba)) = idle_for_fallback {
-                    let phase2 = decode_character_secondary(&character, &latest.dir, Some(&idle_rgba));
-                    if tx
-                        .send(LoadResult::SecondaryReady {
-                            generation: latest.generation,
-                            outcome: phase2,
-                        })
-                        .is_err()
-                    {
-                        break;
+                };
+                decode_character_secondary(&character, &latest.dir, idle.as_ref(), &mut superseded)
+            }
+            LoadMode::SecondaryOnly => character::load(&latest.dir)
+                .map_err(|errs| errs.join("; "))
+                .and_then(|character| {
+                    if superseded() {
+                        return Ok(None);
                     }
-                }
-            }
-            LoadMode::SecondaryOnly => {
-                let phase2 = character::load(&latest.dir)
-                    .map_err(|errs| errs.join("; "))
-                    .and_then(|character| {
-                        let idle_fallback = if !character.has_pose(State::Sleeping) {
-                            let (rel, crop) = character.pose(State::Idle);
-                            decode_stage_pose(&latest.dir.join(rel), crop, character.background).ok()
-                        } else {
-                            None
-                        };
-                        decode_character_secondary(&character, &latest.dir, idle_fallback.as_ref())
-                    });
-                if tx
-                    .send(LoadResult::SecondaryReady {
-                        generation: latest.generation,
-                        outcome: phase2,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+                    let idle_fallback = if !character.has_pose(State::Sleeping) {
+                        let (rel, crop) = character.pose(State::Idle);
+                        decode_stage_pose(&latest.dir.join(rel), crop, character.background).ok()
+                    } else {
+                        None
+                    };
+                    decode_character_secondary(&character, &latest.dir, idle_fallback.as_ref(), &mut superseded)
+                }),
+        };
+        let outcome = match phase2 {
+            Ok(Some(decoded)) => Ok(decoded),
+            Ok(None) => continue,
+            Err(err) => Err(err),
+        };
+        if tx
+            .send(LoadResult::SecondaryReady {
+                generation: latest.generation,
+                outcome,
+            })
+            .is_err()
+        {
+            break;
         }
     }
 }
@@ -1012,7 +1018,8 @@ fn decode_character_secondary(
     character: &Character,
     dir: &Path,
     idle_for_sleeping_fallback: Option<&DecodedRgba>,
-) -> Result<DecodedSecondaryPhase, String> {
+    mut superseded: impl FnMut() -> bool,
+) -> Result<Option<DecodedSecondaryPhase>, String> {
     let mut poses = BTreeMap::new();
     let mut bitmap_bytes = 0usize;
 
@@ -1024,12 +1031,18 @@ fn decode_character_secondary(
         if !is_required && !character.has_pose(state) {
             continue;
         }
+        if superseded() {
+            return Ok(None);
+        }
         let (rel, crop) = character.pose(state);
         let rgba = decode_stage_pose(&dir.join(rel), crop, character.background)?;
         bitmap_bytes += rgba.pixels.len();
         poses.insert(state, rgba);
     }
 
+    if superseded() {
+        return Ok(None);
+    }
     // Always provide a genuine `State::Sleeping` pose so Night mode works uniformly across Packs.
     if !poses.contains_key(&State::Sleeping) {
         if let Some(idle) = idle_for_sleeping_fallback {
@@ -1039,22 +1052,28 @@ fn decode_character_secondary(
         }
     }
 
+    if superseded() {
+        return Ok(None);
+    }
     let dnd_prop = decode_optional_prop(&dir.join("poses/dnd.png"), character.background);
     if let Some(ref p) = dnd_prop {
         bitmap_bytes += p.pixels.len();
+    }
+    if superseded() {
+        return Ok(None);
     }
     let music_prop = decode_optional_prop(&dir.join("poses/music.png"), character.background);
     if let Some(ref p) = music_prop {
         bitmap_bytes += p.pixels.len();
     }
 
-    Ok(DecodedSecondaryPhase {
+    Ok(Some(DecodedSecondaryPhase {
         character_id: character.id.clone(),
         poses,
         dnd_prop,
         music_prop,
         bitmap_bytes,
-    })
+    }))
 }
 
 fn decode_optional_prop(path: &Path, bg: Rgb) -> Option<DecodedRgba> {
@@ -1301,6 +1320,26 @@ offline = "Offline"
                 [212, 171, 99],
             );
         }
+    }
+
+    #[test]
+    fn superseded_hydration_yields_before_the_next_pose() {
+        let root = std::env::temp_dir().join(format!("quack-char-yield-{}", std::process::id()));
+        create_temp_family_pack(&root, "family-member", "#000000", [0, 0, 0]);
+        let dir = root.join("family-member");
+        let character = character::load(&dir).unwrap();
+        std::fs::remove_file(dir.join("poses/thinking.png")).unwrap();
+
+        // Let the first secondary pose decode, then enqueue the next switch.
+        // Hydration must yield before touching the now-missing second pose.
+        let mut assets_started = 0;
+        let result = decode_character_secondary(&character, &dir, None, || {
+            assets_started += 1;
+            assets_started > 1
+        });
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(assets_started, 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
