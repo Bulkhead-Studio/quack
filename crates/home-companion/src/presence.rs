@@ -1230,18 +1230,26 @@ fn decode_cropped_rgb_as_rgba(path: &Path, crop: Crop) -> Result<DecodedRgba, St
     let channels = frame.color_type.samples();
     let mut pixels = Vec::with_capacity(crop.width() as usize * crop.height() as usize * 4);
     for y in crop.y0..crop.y1 {
-        let row = &data[y as usize * frame.line_size..];
-        for p in
-            row[crop.x0 as usize * channels..crop.x1 as usize * channels].chunks_exact(channels)
-        {
-            let rgba = match p {
-                &[r, g, b, a] => [r, g, b, a],
-                &[r, g, b] => [r, g, b, 255],
-                &[v, a] => [v, v, v, a],
-                &[v] => [v, v, v, 255],
-                _ => return Err("unsupported PNG channels".into()),
-            };
-            pixels.extend_from_slice(&rgba);
+        let offset = y as usize * frame.line_size;
+        let row = &data[offset + crop.x0 as usize * channels..offset + crop.x1 as usize * channels];
+        match channels {
+            4 => pixels.extend_from_slice(row),
+            3 => {
+                for rgb in row.chunks_exact(3) {
+                    pixels.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+            2 => {
+                for gray_alpha in row.chunks_exact(2) {
+                    pixels.extend_from_slice(&[gray_alpha[0], gray_alpha[0], gray_alpha[0], gray_alpha[1]]);
+                }
+            }
+            1 => {
+                for &gray in row {
+                    pixels.extend_from_slice(&[gray, gray, gray, 255]);
+                }
+            }
+            _ => return Err("unsupported PNG channels".into()),
         }
     }
     Ok(DecodedRgba {
@@ -1298,49 +1306,57 @@ fn is_plate_bg(px: &[u8], bg: Rgb, tol: u8) -> bool {
     max_channel_diff(px, bg) <= tol
 }
 
-fn neighbors4(i: usize, w: usize, n: usize) -> impl Iterator<Item = usize> {
-    [
-        (i % w > 0).then(|| i - 1),
-        (i % w + 1 < w).then_some(i + 1),
-        (i >= w).then(|| i - w),
-        (i + w < n).then_some(i + w),
-    ]
-    .into_iter()
-    .flatten()
-}
-
 fn key_plate(img: &mut DecodedRgba, bg: Rgb) {
-    let w = img.width as usize;
-    let n = img.pixels.len() / 4;
-    if n == 0 {
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w == 0 || h == 0 {
         return;
     }
     let tol = PLATE_TOLERANCE.max(8);
-    let plate: Vec<bool> = img
-        .pixels
-        .chunks_exact(4)
-        .map(|p| is_plate_bg(p, bg, tol))
-        .collect();
-    let mut keyed = vec![false; n];
+    // A false perimeter lets floods and edge checks use fixed offsets.
+    // Avoid dividing by the image width for each visited background pixel.
+    let stride = w + 2;
+    let len = stride * (h + 2);
+    let mut plate = vec![false; len];
+    let mut candidates = vec![false; len];
+    let mut keyed = vec![false; len];
+    for (y, row) in img.pixels.chunks_exact(w * 4).enumerate() {
+        let start = (y + 1) * stride + 1;
+        for (x, pixel) in row.chunks_exact(4).enumerate() {
+            let i = start + x;
+            plate[i] = is_plate_bg(pixel, bg, tol);
+            candidates[i] = plate[i] || pixel[3] == 0;
+        }
+    }
+
     let mut queue = VecDeque::new();
-    let exterior_candidate = |i: usize| plate[i] || img.pixels[i * 4 + 3] == 0;
-    for i in 0..n {
-        if (i < w || i >= n - w || i % w == 0 || i % w == w - 1) && exterior_candidate(i) {
+    let mut seed = |i: usize| {
+        if candidates[i] && !keyed[i] {
             keyed[i] = true;
             queue.push_back(i);
         }
+    };
+    for x in 1..=w {
+        seed(stride + x);
+        seed(h * stride + x);
     }
+    for y in 1..=h {
+        seed(y * stride + 1);
+        seed(y * stride + w);
+    }
+    let neighbors = |i: usize| [i - 1, i + 1, i - stride, i + stride];
     while let Some(i) = queue.pop_front() {
-        for j in neighbors4(i, w, n) {
-            if !keyed[j] && exterior_candidate(j) {
+        for j in neighbors(i) {
+            if !keyed[j] && candidates[j] {
                 keyed[j] = true;
                 queue.push_back(j);
             }
         }
     }
-    let mut seen = keyed.clone();
+
+    let mut seen = candidates;
+    seen.copy_from_slice(&keyed);
     let mut component = Vec::new();
-    for start in 0..n {
+    for start in stride + 1..h * stride + w + 1 {
         if seen[start] || !plate[start] {
             continue;
         }
@@ -1350,23 +1366,22 @@ fn key_plate(img: &mut DecodedRgba, bg: Rgb) {
         let mut core = 0;
         while let Some(i) = queue.pop_front() {
             component.push(i);
-            // Every remaining component lies strictly inside the frame.
             if [
-                i - w - 1,
-                i - w,
-                i - w + 1,
+                i - stride - 1,
+                i - stride,
+                i - stride + 1,
                 i - 1,
                 i + 1,
-                i + w - 1,
-                i + w,
-                i + w + 1,
+                i + stride - 1,
+                i + stride,
+                i + stride + 1,
             ]
             .iter()
             .all(|&j| plate[j])
             {
                 core += 1;
             }
-            for j in neighbors4(i, w, n) {
+            for j in neighbors(i) {
                 if !seen[j] && plate[j] {
                     seen[j] = true;
                     queue.push_back(j);
@@ -1379,14 +1394,18 @@ fn key_plate(img: &mut DecodedRgba, bg: Rgb) {
             }
         }
     }
-    for (i, px) in img.pixels.chunks_exact_mut(4).enumerate() {
-        if keyed[i] {
-            px.fill(0);
-        } else if px[3] == 255 && neighbors4(i, w, n).any(|j| keyed[j]) {
-            let diff = max_channel_diff(px, bg);
-            if diff <= tol.saturating_mul(2) {
-                px[3] = (u32::from(diff.saturating_sub(tol)) * 255 / u32::from(tol)).clamp(48, 255)
-                    as u8;
+    for (y, row) in img.pixels.chunks_exact_mut(w * 4).enumerate() {
+        let start = (y + 1) * stride + 1;
+        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            let i = start + x;
+            if keyed[i] {
+                px.fill(0);
+            } else if px[3] == 255 && neighbors(i).iter().any(|&j| keyed[j]) {
+                let diff = max_channel_diff(px, bg);
+                if diff <= tol.saturating_mul(2) {
+                    px[3] = (u32::from(diff.saturating_sub(tol)) * 255 / u32::from(tol)).clamp(48, 255)
+                        as u8;
+                }
             }
         }
     }
@@ -1515,6 +1534,16 @@ pub struct IdleSprite {
     pub width: u32,
     pub height: u32,
     pub bytes: usize,
+    #[cfg(feature = "qa")]
+    pub(crate) decode_timing: SpriteDecodeTiming,
+}
+
+#[cfg(feature = "qa")]
+#[derive(Clone, Copy)]
+pub(crate) struct SpriteDecodeTiming {
+    pub queued_at: Instant,
+    pub started_at: Instant,
+    pub finished_at: Instant,
 }
 
 impl IdleSprite {
@@ -1525,11 +1554,15 @@ impl IdleSprite {
 
 struct SpriteRequest {
     key: SpriteKey,
+    #[cfg(feature = "qa")]
+    queued_at: Instant,
 }
 
 struct SpriteResult {
     key: SpriteKey,
     outcome: Result<(DecodedRgba, DecodedRgba), String>,
+    #[cfg(feature = "qa")]
+    decode_timing: SpriteDecodeTiming,
 }
 
 /// Off-UI-thread idle sprite loader + LRU cache. The UI thread calls [`Self::request`] whenever
@@ -1556,6 +1589,8 @@ impl GatheringSpriteLoader {
             .name("gathering-sprites".into())
             .spawn(move || {
                 while let Ok(req) = worker_rx.recv() {
+                    #[cfg(feature = "qa")]
+                    let started_at = Instant::now();
                     let outcome = decode_pose_bounded(
                         &req.key.pack_dir,
                         req.key.state,
@@ -1570,6 +1605,12 @@ impl GatheringSpriteLoader {
                         .send(SpriteResult {
                             key: req.key,
                             outcome,
+                            #[cfg(feature = "qa")]
+                            decode_timing: SpriteDecodeTiming {
+                                queued_at: req.queued_at,
+                                started_at,
+                                finished_at: Instant::now(),
+                            },
                         })
                         .is_err()
                     {
@@ -1638,7 +1679,11 @@ impl GatheringSpriteLoader {
             return;
         }
         if let Some(key) = self.pending.pop_front() {
-            if self.tx.send(SpriteRequest { key: key.clone() }).is_ok() {
+            if self.tx.send(SpriteRequest {
+                key: key.clone(),
+                #[cfg(feature = "qa")]
+                queued_at: Instant::now(),
+            }).is_ok() {
                 self.in_flight = Some(key);
             } else {
                 self.pending.clear();
@@ -1678,6 +1723,8 @@ impl GatheringSpriteLoader {
                     height: rgba.height,
                     bytes,
                     image: rgba.into_image(),
+                    #[cfg(feature = "qa")]
+                    decode_timing: res.decode_timing,
                 };
                 self.cache.insert(res.key, sprite, bytes)
             }

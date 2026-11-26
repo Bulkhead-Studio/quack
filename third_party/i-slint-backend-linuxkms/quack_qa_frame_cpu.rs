@@ -5,6 +5,7 @@
 //! Thread CPU time excludes time blocked waiting for EGL or a DRM page flip.
 
 use std::cell::Cell;
+use std::time::Instant;
 
 use nix::time::{ClockId, clock_gettime};
 
@@ -78,6 +79,27 @@ impl FrameCpuStats {
 
 thread_local! {
     static STATS: Cell<FrameCpuStats> = Cell::new(FrameCpuStats::default());
+    static SUBMISSION_PROBE: Cell<SubmissionProbe> = const { Cell::new(SubmissionProbe::Idle) };
+}
+
+#[derive(Clone, Copy)]
+enum SubmissionProbe {
+    Idle,
+    Armed,
+    Submitted(Instant),
+}
+
+/// Record the time of the first successful KMS submission after this call.
+/// This must be armed and read on the rendering thread.
+pub fn arm_submission_probe() {
+    SUBMISSION_PROBE.set(SubmissionProbe::Armed);
+}
+
+pub fn first_probed_submission_at() -> Option<Instant> {
+    match SUBMISSION_PROBE.get() {
+        SubmissionProbe::Submitted(at) => Some(at),
+        _ => None,
+    }
 }
 
 pub fn snapshot() -> FrameCpuStats {
@@ -153,6 +175,9 @@ pub(crate) fn end_frame(rotation: RenderingRotation) {
         }
     }
     STATS.set(stats);
+    if matches!(SUBMISSION_PROBE.get(), SubmissionProbe::Armed) {
+        SUBMISSION_PROBE.set(SubmissionProbe::Submitted(Instant::now()));
+    }
 }
 
 #[cfg(test)]
@@ -177,5 +202,24 @@ mod tests {
         assert_eq!(stats.max_frame_number, 1);
         assert_eq!(stats.max_frame_cpu_by_phase_ns, [11, 2, 8, 9]);
         assert_eq!(stats.max_cpu_by_phase_ns, [11, 3, 8, 20]);
+    }
+
+    #[test]
+    fn submission_probe_keeps_only_the_first_frame_until_rearmed() {
+        end_frame(RenderingRotation::NoRotation);
+        assert!(first_probed_submission_at().is_none());
+
+        let armed_at = Instant::now();
+        arm_submission_probe();
+        end_frame(RenderingRotation::NoRotation);
+        let first = first_probed_submission_at().unwrap();
+        assert!(first >= armed_at);
+        end_frame(RenderingRotation::NoRotation);
+        assert_eq!(first_probed_submission_at(), Some(first));
+
+        arm_submission_probe();
+        assert!(first_probed_submission_at().is_none());
+        end_frame(RenderingRotation::NoRotation);
+        assert!(first_probed_submission_at().unwrap() >= first);
     }
 }

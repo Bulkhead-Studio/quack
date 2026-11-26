@@ -1486,7 +1486,21 @@ macro_rules! impl_screen {
                         tappable: t.tappable,
                     })
                     .collect();
-                $m::CompanionWindow::set_control_tiles(self, model!(rows));
+                // A late status refresh should not rebuild every visible
+                // ControlTile or invalidate its render resources.
+                let current = $m::CompanionWindow::get_control_tiles(self);
+                if let Some(model) = current.as_any().downcast_ref::<VecModel<ControlRow>>()
+                    && current.row_count() == rows.len()
+                    && current.iter().zip(&rows).all(|(old, new)| old.key == new.key)
+                {
+                    for (index, row) in rows.into_iter().enumerate() {
+                        if model.row_data(index).as_ref() != Some(&row) {
+                            model.set_row_data(index, row);
+                        }
+                    }
+                } else {
+                    $m::CompanionWindow::set_control_tiles(self, model!(rows));
+                }
                 $m::CompanionWindow::set_brightness(self, brightness as i32);
                 $m::CompanionWindow::set_brightness_auto(self, auto);
                 $m::CompanionWindow::set_brightness_label(self, auto_label.into());
@@ -2919,3 +2933,42 @@ macro_rules! impl_screen {
 }
 
 impl_screen!(sw);
+
+#[cfg(test)]
+mod tests {
+    use super::{Screen, control::ControlTileView, renderer};
+    use slint::Model as _;
+
+    #[test]
+    fn control_tray_status_refresh_keeps_visible_rows_mounted() {
+        let prepared = renderer::prepare_fb(
+            renderer::Kind::Headless,
+            std::path::Path::new(""),
+            0,
+        )
+        .unwrap();
+        let screen = &prepared.screen;
+        let mut tiles = [ControlTileView {
+            key: "wifi",
+            label: "Wi-Fi".into(),
+            status: "Connecting".into(),
+            on: true,
+            enabled: true,
+            tappable: false,
+        }];
+        screen.set_control(true, &tiles, 62, true, "Auto");
+        let mounted = screen.get_control_tiles();
+        screen.set_control(true, &tiles, 62, true, "Auto");
+        assert!(mounted == screen.get_control_tiles());
+
+        tiles[0].status = "Connected".into();
+        screen.set_control(true, &tiles, 62, true, "Auto");
+        assert!(mounted == screen.get_control_tiles());
+        assert_eq!(mounted.row_data(0).unwrap().status.as_str(), "Connected");
+
+        tiles[0].key = "airplay";
+        screen.set_control(true, &tiles, 62, true, "Auto");
+        assert!(mounted != screen.get_control_tiles());
+        assert_eq!(screen.get_control_tiles().row_data(0).unwrap().key.as_str(), "airplay");
+    }
+}

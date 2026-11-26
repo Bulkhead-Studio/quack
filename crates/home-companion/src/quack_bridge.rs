@@ -1601,9 +1601,17 @@ impl QuackApplianceController {
         );
         if settings.character_visible {
             if let Some(switcher) = char_switcher {
-                if let Err(err) =
-                    switcher.request_switch(screen, character_id, &self.language)
-                {
+                // On the ordinary Clock the mood stage supplies Sleep/DND and
+                // Idle images. A warm re-show can avoid reading secondary
+                // images until a legacy screen or a voice turn needs them.
+                let hydrate_warm_now = !async_switch
+                    || screen.get_page() != "home"
+                    || screen.get_state() != "home"
+                    || settings.focus_mode != FocusMode::Off
+                    || roster.as_ref().is_none_or(|roster| roster.installed_member(character_id).is_none());
+                if let Err(err) = switcher.request_switch_with_warm_hydration(
+                    screen, character_id, &self.language, hydrate_warm_now,
+                ) {
                     log::debug!("character switch: {err}");
                 } else if !async_switch && !switcher.is_ready_for(character_id) {
                     let _ = switcher.wait_and_apply(
@@ -1822,7 +1830,7 @@ impl QuackApplianceController {
                         .map(|(_, image)| image.clone())
                 } else {
                     Some(
-                        decode_pack_image(Path::new(&active_sound.visual_path), None)
+                        decode_pack_image(Path::new(&active_sound.visual_path), SOUND_ARTWORK_BOUNDS)
                             .map(DecodedRgba::into_image)
                             .unwrap_or_default(),
                     )
@@ -2859,6 +2867,7 @@ impl QuackUiDriver {
         } else {
             phase_to_character_state(phase)
         };
+        let visible_state_changed = state != self.last_state;
         let mut ready = false;
         if let Some(ref mut switcher) = self.switcher {
             ready = switcher.poll(screen, state).is_some();
@@ -2935,6 +2944,7 @@ impl QuackUiDriver {
         let dirty = self.controller.take_ui_dirty();
         if ready
             || dirty
+            || visible_state_changed
             || enroll_active
             || self.projected_focus != Some(settings.focus_mode)
             || self.projected_settings_revision != Some(settings.revision)
@@ -2994,9 +3004,22 @@ impl QuackUiDriver {
             let stats = i_slint_backend_linuxkms::quack_qa_frame_cpu::snapshot();
             value["kms_submitted_frames"] = json!(stats.submitted_frames);
             value["kms_submitted_rotation"] = json!(stats.submitted_rotation);
-            value["kms_stage_character_id"] = json!(self.qa.kms_stage_projection.as_ref()
-                .filter(|(_, before)| stats.submitted_frames > *before)
-                .map(|(id, _)| id));
+            if let Some(projection) = &self.qa.kms_stage_projection
+                && let Some(submitted_at) = i_slint_backend_linuxkms::quack_qa_frame_cpu::first_probed_submission_at()
+                && stats.submitted_frames > projection.before_frame
+            {
+                value["kms_stage_character_id"] = json!(projection.id);
+                let decode = projection.decode;
+                let millis = |elapsed: Duration| elapsed.as_secs_f64() * 1000.0;
+                value["stage_character_timing"] = json!({
+                    "character_stage_queue_ms": millis(decode.started_at.saturating_duration_since(decode.queued_at)),
+                    "character_stage_decode_ms": millis(decode.finished_at.saturating_duration_since(decode.started_at)),
+                    "character_stage_projection_ms": millis(projection.published_at.saturating_duration_since(decode.finished_at)),
+                    "character_stage_to_kms_ms": millis(submitted_at.saturating_duration_since(projection.published_at)),
+                });
+            } else {
+                value["kms_stage_character_id"] = Value::Null;
+            }
         }
         value["stage_mood"] = json!(self.stage_mood.as_str());
         value["stage_pose"] = json!(format!("{:?}", self.stage_pose));
@@ -3063,9 +3086,16 @@ impl QuackUiDriver {
     }
 
     #[cfg(feature = "qa")]
-    fn release_qa_lease(&mut self) -> Value {
+    fn release_qa_lease(
+        &mut self,
+        screen: &impl Screen,
+        reply: Option<tokio::sync::oneshot::Sender<Result<Value, String>>>,
+    ) {
         let Some(lease) = self.qa.lease.take() else {
-            return json!({ "released": false, "active": false });
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(json!({ "released": false, "active": false })));
+            }
+            return;
         };
         #[cfg(all(target_os = "linux", feature = "gpu"))]
         i_slint_backend_linuxkms::quack_qa_frame_cpu::end_sample();
@@ -3081,6 +3111,8 @@ impl QuackUiDriver {
         }
         let _ = self.core_tx.send(CoreEvent::QaMirror(None));
         self.invoke_qa_restore("media.stop", json!({}));
+        self.prepare_sound();
+        screen.clear_sounds_fullbleed();
         let s = &lease.saved_settings;
         self.invoke_qa_restore(
             "character.set",
@@ -3127,7 +3159,19 @@ impl QuackUiDriver {
             log::warn!("qa.lease release QaSilence send failed: {err}");
         }
         self.controller.mark_ui_dirty();
-        json!({ "released": true, "active": false })
+        let player = self.player.clone();
+        self.controller.tokio_handle().spawn_blocking(move || {
+            // Core frees the tap before unmuting. Give it a bounded chance to
+            // finish so glibc can return freed capture/audio pages together.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while player.is_silent_tap() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            crate::ui::screen::give_back_memory();
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(json!({ "released": true, "active": false })));
+            }
+        });
     }
 
     #[cfg(feature = "qa")]
@@ -3140,7 +3184,7 @@ impl QuackUiDriver {
             .is_some_and(|l| Instant::now() >= l.expires_at)
         {
             log::warn!("qa.lease expired: restoring pre-QA state and releasing silence gate");
-            let _ = self.release_qa_lease();
+            self.release_qa_lease(screen, None);
         }
 
         // 2. Step active non-blocking frame-paced Slint gesture (1 step per 20 ms tick).
@@ -3313,7 +3357,10 @@ impl QuackUiDriver {
                             "ttl_secs": ttl,
                         }))
                     }
-                    "release" => Ok(self.release_qa_lease()),
+                    "release" => {
+                        self.release_qa_lease(screen, Some(reply));
+                        return;
+                    }
                     "status" => Ok(json!({
                         "active": self.qa.lease.is_some(),
                         "silent_0db": self.qa.lease.as_ref().is_some_and(|l| !l.audible),
@@ -4085,7 +4132,7 @@ impl QuackUiDriver {
                             PathBuf::from(pack.visual_path),
                         ]
                         .iter()
-                        .find_map(|path| decode_pack_image(path, Some((300, 188))))?;
+                        .find_map(|path| decode_pack_image(path, (300, 188)))?;
                         Some((pack.id, image))
                     })
                     .collect();
@@ -4505,9 +4552,18 @@ impl QuackUiDriver {
             {
                 // Record the KMS serial at projection time, before rendering
                 // can submit a frame with the newly decoded character.
+                use i_slint_backend_linuxkms::quack_qa_frame_cpu as kms;
                 self.qa.kms_stage_projection = if let [member] = members.as_slice() {
-                    let before = i_slint_backend_linuxkms::quack_qa_frame_cpu::snapshot().submitted_frames;
-                    Some((member.slug.clone(), before))
+                    loader.peek_state(member, pose).map(|sprite| {
+                        let before_frame = kms::snapshot().submitted_frames;
+                        kms::arm_submission_probe();
+                        QaKmsStageProjection {
+                            id: member.slug.clone(),
+                            before_frame,
+                            published_at: Instant::now(),
+                            decode: sprite.decode_timing,
+                        }
+                    })
                 } else {
                     None
                 };
@@ -4656,7 +4712,7 @@ impl QuackUiDriver {
             self.sound_image_pending_path = Some(active.visual_path.clone());
             let path = active.visual_path.clone();
             self.controller.tokio_handle().spawn_blocking(move || {
-                let _ = tx.send(decode_pack_image(Path::new(&path), None));
+                let _ = tx.send(decode_pack_image(Path::new(&path), SOUND_ARTWORK_BOUNDS));
             });
         }
         self.controller.tokio_handle().spawn_blocking(move || {
@@ -5531,11 +5587,16 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     Some((r, g, b))
 }
 
-fn decode_pack_image(path: &Path, bounds: Option<(u32, u32)>) -> Option<DecodedRgba> {
+// The two supported stances share a 1280px physical edge. Keep enough artwork
+// for it without retaining the source-sized RGBA in Slint and the GPU.
+const SOUND_ARTWORK_BOUNDS: (u32, u32) = (1280, 1280);
+
+fn decode_pack_image(path: &Path, (width, height): (u32, u32)) -> Option<DecodedRgba> {
     let image = image::open(path).ok()?;
-    let rgba = match bounds {
-        Some((width, height)) => image.thumbnail(width, height).to_rgba8(),
-        None => image.into_rgba8(),
+    let rgba = if image.width() > width || image.height() > height {
+        image.thumbnail(width, height).into_rgba8()
+    } else {
+        image.into_rgba8()
     };
     let (width, height) = rgba.dimensions();
     Some(DecodedRgba {
@@ -5572,7 +5633,15 @@ struct QaDriverState {
     last_touch: Option<crate::quack_qa::TouchMark>,
     last_ui_tick_ms: f64,
     #[cfg(all(target_os = "linux", feature = "gpu"))]
-    kms_stage_projection: Option<(String, u64)>,
+    kms_stage_projection: Option<QaKmsStageProjection>,
+}
+
+#[cfg(all(feature = "qa", target_os = "linux", feature = "gpu"))]
+struct QaKmsStageProjection {
+    id: String,
+    before_frame: u64,
+    published_at: Instant,
+    decode: presence::SpriteDecodeTiming,
 }
 
 #[cfg(feature = "qa")]
@@ -5851,6 +5920,25 @@ mod tests {
         assert_eq!(scene_icon_kind(None, "All Off"), "plug");
         assert_eq!(scene_icon_kind(None, "Dinner"), "bulb");
         assert_eq!(scene_icon_kind(None, "Welcome Home"), "sparkle");
+    }
+
+    #[test]
+    fn sound_artwork_preserves_aspect_ratio_with_bounded_pixels() {
+        let temp = TestDirectory::new("sounds-artwork-bounds");
+        let path = temp.0.join("art.png");
+        for (width, height, expected_width, expected_height) in [
+            (2560, 1600, 1280, 800),
+            (1600, 2560, 800, 1280),
+            (640, 400, 640, 400),
+        ] {
+            image::RgbaImage::from_pixel(width, height, image::Rgba([32, 64, 96, 255]))
+                .save(&path)
+                .unwrap();
+            let artwork = decode_pack_image(&path, SOUND_ARTWORK_BOUNDS).unwrap();
+            assert_eq!((artwork.width, artwork.height), (expected_width, expected_height));
+            assert_eq!(artwork.pixels.len(), (expected_width * expected_height * 4) as usize);
+            assert_eq!(&artwork.pixels[..4], &[32, 64, 96, 255]);
+        }
     }
 
     #[test]

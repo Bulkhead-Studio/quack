@@ -999,7 +999,7 @@ enum Undo {
 }
 
 /// Freed sheets are many small blocks: glibc keeps them for later unless asked (`malloc_trim`).
-fn give_back_memory() {
+pub(crate) fn give_back_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only releases free heap memory; no pointer is involved.
     unsafe {

@@ -1756,11 +1756,13 @@ def run_workflows(
 
                 started = time.monotonic()
                 client.call("character.set", id=target)
+                timings["character_tool_response_ms"] = (time.monotonic() - started) * 1000
                 shown = client.call("qa.wait_for", page="home", state="home", character_ready=True, stage_pose="Idle",
                                     stage_order=[target], kms_stage_character_id=target, timeout_ms=3000)["snapshot"]
                 if shown["kms_submitted_frames"] <= before["kms_submitted_frames"]:
                     raise RuntimeError("no new KMS frame submitted for the cold character")
                 timings["character_switch_ms"] = (time.monotonic() - started) * 1000
+                timings.update(shown["stage_character_timing"])
 
             with collect_workflow("unit01-kms-rotation-latency"):
                 reset_clock()
@@ -1784,33 +1786,47 @@ def run_workflows(
             with collect_workflow("unit01-frame-cpu"):
                 reset_clock()
                 client.call("display.orientation_set", mode="landscape")
-                client.call("qa.wait_for", portrait=False, timeout_ms=3000)
-                client.call("qa.act", action="swipe", dispatch=dispatch, points=[[640, 18], [640, 310]],
-                            duration_ms=260, settle_ms=350)
-                client.call("qa.wait_for", control_open=True, settled=True, timeout_ms=3000)
-                # Warm the visible slider before sampling. Avoid recorder/screenshot work in this window.
-                client.call("qa.act", action="drag", dispatch=dispatch, points=[[360, 400], [680, 400]],
-                            duration_ms=600, settle_ms=150)
-                start_volume = client.call("qa.snapshot")["volume"]
-                client.call("qa.frame_cpu", action="start")
-                try:
-                    for start_x, end_x in ((680, 360), (360, 680), (680, 360)):
+                client.call("qa.wait_for", page="home", portrait=False, orient_settle=1.0,
+                            control_open=False, settled=True, timeout_ms=3500)
+
+                cpu_samples = {}
+
+                @contextlib.contextmanager
+                def measure_workload(name):
+                    client.call("qa.frame_cpu", action="start")
+                    try:
+                        yield
+                    finally:
+                        cpu_samples[name] = client.call("qa.frame_cpu", action="stop")
+
+                # Include every frame of the tray's visible entrance, then
+                # isolate slider frames from the preceding orientation change.
+                with measure_workload("tray_open"):
+                    client.call("qa.act", action="swipe", dispatch=dispatch,
+                                points=[[640, 18], [640, 310]], duration_ms=260, settle_ms=350)
+                    client.call("qa.wait_for", control_open=True, control_y=0.0, settled=True, timeout_ms=3000)
+
+                observed_volumes = [client.call("qa.snapshot")["volume"]]
+                with measure_workload("slider_drags"):
+                    for start_x, end_x in ((360, 680), (680, 360), (360, 680)):
                         client.call("qa.act", action="drag", dispatch=dispatch,
-                                    points=[[start_x, 400], [end_x, 400]], duration_ms=760, settle_ms=0)
-                finally:
-                    sample = client.call("qa.frame_cpu", action="stop")
-                    timings["kms_rendered_frames"] = sample["rendered_frames"]
-                    timings["kms_cpu_clock_failures"] = sample["clock_failures"]
-                    timings["max_frame_cpu_ms"] = sample["max_frame_cpu_ms"]
-                    timings["kms_frame_cpu_details"] = {
-                        key: sample.get(key) for key in (
-                            "max_frame_number", "max_frame_cpu_by_phase_ms", "phase_maxima_ms",
-                            "gbm_framebuffer_hits", "gbm_framebuffer_adds",
-                        )
-                    }
-                end = client.call("qa.snapshot")
-                check("10-unit01-frame-cpu-workload", end["control_open"] and end["volume"] != start_volume,
-                      "warmed Control Tray slider changed during the CPU sample")
+                                    points=[[start_x, 400], [end_x, 400]], duration_ms=760, settle_ms=100)
+                        end = client.call("qa.snapshot")
+                        if not end["control_open"]:
+                            raise RuntimeError("Control Tray closed during volume measurement")
+                        observed_volumes.append(end["volume"])
+
+                worst, sample = max(cpu_samples.items(), key=lambda item: item[1]["max_frame_cpu_ms"])
+                timings["kms_rendered_frames"] = cpu_samples["slider_drags"]["rendered_frames"]
+                timings["kms_cpu_clock_failures"] = sum(item["clock_failures"] for item in cpu_samples.values())
+                timings["max_frame_cpu_ms"] = sample["max_frame_cpu_ms"]
+                timings["kms_frame_cpu_details"] = {"workload": worst, **sample}
+                timings["kms_frame_cpu_workloads"] = cpu_samples
+                check(
+                    "10-unit01-frame-cpu-workload",
+                    cpu_samples["tray_open"]["rendered_frames"] > 1 and len(set(observed_volumes)) >= 2,
+                    f"tray_frames={cpu_samples['tray_open']['rendered_frames']} volume={observed_volumes}",
+                )
 
         if stage_fixtures:
             with collect_workflow("stage-fixtures"):

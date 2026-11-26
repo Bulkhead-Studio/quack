@@ -189,6 +189,9 @@ pub struct CharacterSwitcher {
     generation: u64,
     /// Generation whose Phase 2 (secondary poses + props) is still hydrating asynchronously.
     hydrating_gen: Option<u64>,
+    /// The Clock needs only the warm Idle image. Hydrate on demand when
+    /// Voice or a legacy screen needs the rest of this active kit.
+    warm_hydration_deferred: bool,
     /// Pack id whose Phase 1 Idle decode is still wanted.
     /// Re-requesting the same id while it is in flight is a no-op, which is what keeps the 250 ms
     /// `QuackUiDriver::project` re-sync from starving decodes slower than 250 ms.
@@ -224,6 +227,7 @@ impl CharacterSwitcher {
             outgoing: None,
             generation: 0,
             hydrating_gen: None,
+            warm_hydration_deferred: false,
             in_flight_id: None,
             last_failed: None,
             last_evicted_id: None,
@@ -458,12 +462,25 @@ impl CharacterSwitcher {
         id: &str,
         lang: &str,
     ) -> Result<(), String> {
+        self.request_switch_with_warm_hydration(screen, id, lang, true)
+    }
+
+    pub(crate) fn request_switch_with_warm_hydration(
+        &mut self,
+        screen: &impl Screen,
+        id: &str,
+        lang: &str,
+        hydrate_warm_now: bool,
+    ) -> Result<(), String> {
         if self.in_flight_id.as_deref() == Some(id) {
             return Ok(());
         }
         if self.active_id() == Some(id) {
             if self.in_flight_id.is_some() {
                 self.cancel_in_flight();
+            }
+            if hydrate_warm_now && self.warm_hydration_deferred {
+                self.queue_warm_hydration()?;
             }
             return Ok(());
         }
@@ -481,7 +498,6 @@ impl CharacterSwitcher {
                 .is_some_and(|w| w.character.id == id && w.lang == lang)
         {
             let warm = self.warm_idle.take().expect("checked above");
-            let dir = warm.character.dir.clone();
             let idle_bytes = warm.bitmap_bytes;
             let mut poses = HashMap::new();
             poses.insert(State::Idle, warm.idle_pose.clone());
@@ -518,22 +534,15 @@ impl CharacterSwitcher {
             });
             self.last_failed = None;
 
-            // Hydrate remaining poses (Listening/Thinking/Speaking/Sleeping) & props off-UI-thread.
-            self.generation = self.generation.wrapping_add(1);
-            self.hydrating_gen = Some(self.generation);
-            let _ = self.load_tx.send(LoadRequest {
-                generation: self.generation,
-                dir,
-                lang: lang.to_string(),
-                mode: LoadMode::SecondaryOnly,
-                #[cfg(test)]
-                simulated_delay: Duration::ZERO,
-            });
+            self.warm_hydration_deferred = !hydrate_warm_now;
+            if hydrate_warm_now {
+                self.queue_warm_hydration()?;
+            }
             log::info!(
                 event = "character_warm_hit",
                 id = id,
                 idle_bytes = idle_bytes as u64;
-                "Restored warm Idle character {id} ({idle_bytes} bytes, async Phase 2 queued)"
+                "Restored warm Idle character {id} ({idle_bytes} bytes, hydrate_now={hydrate_warm_now})"
             );
             return Ok(());
         }
@@ -581,6 +590,22 @@ impl CharacterSwitcher {
             self.cancel_in_flight();
             return Err("character-loader thread stopped".to_string());
         }
+        Ok(())
+    }
+
+    fn queue_warm_hydration(&mut self) -> Result<(), String> {
+        let active = self.active.as_ref().ok_or("no character to hydrate")?;
+        self.generation = self.generation.wrapping_add(1);
+        self.load_tx.send(LoadRequest {
+            generation: self.generation,
+            dir: active.character.dir.clone(),
+            lang: active.lang.clone(),
+            mode: LoadMode::SecondaryOnly,
+            #[cfg(test)]
+            simulated_delay: Duration::ZERO,
+        }).map_err(|_| "character-loader thread stopped".to_string())?;
+        self.warm_hydration_deferred = false;
+        self.hydrating_gen = Some(self.generation);
         Ok(())
     }
 
@@ -754,6 +779,7 @@ impl CharacterSwitcher {
         outcome: Result<DecodedIdlePhase, String>,
     ) -> Result<String, String> {
         let decoded = outcome?;
+        self.warm_hydration_deferred = false;
         let id = decoded.character.id.clone();
 
         // Ensure no previous transition is lingering before starting the new crossfade.
@@ -1320,6 +1346,30 @@ offline = "Offline"
                 [212, 171, 99],
             );
         }
+    }
+
+    #[test]
+    fn quiet_clock_defers_warm_hydration_until_needed() {
+        let root = std::env::temp_dir().join(format!("quack-char-clock-idle-{}", std::process::id()));
+        create_temp_family_pack(&root, "family-member", "#000000", [0, 0, 0]);
+        let prepared = headless_screen();
+        let screen = &prepared.screen;
+        let mut switcher = CharacterSwitcher::new(vec![root.clone()]).unwrap();
+        let id = "family-member";
+        switcher.request_switch(screen, id, "en").unwrap();
+        switcher.wait_and_apply(screen, State::Idle, Duration::from_secs(3)).unwrap();
+        switcher.evict_active(screen);
+
+        switcher.request_switch_with_warm_hydration(screen, id, "en", false).unwrap();
+        assert!(switcher.is_ready_for(id));
+        assert!(!switcher.is_fully_hydrated());
+        assert!(switcher.hydrating_gen.is_none());
+
+        switcher.request_switch(screen, id, "en").unwrap();
+        switcher.wait_and_apply(screen, State::Listening, Duration::from_secs(3)).unwrap();
+        assert!(switcher.is_fully_hydrated());
+        assert!(switcher.has_pose(State::Listening));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
