@@ -1731,6 +1731,7 @@ component SoundLibraryCard inherits Rectangle {
 // Quack Voices Grid Library (pure #000000, NEVER shows character, 320x200 thumbnails only).
 export component QuackSoundsLibrary inherits Rectangle {
     in property <[SoundPackTile]> packs: [];
+    in-out property <length> scroll-y: 0px;
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
     callback pack-opened(string);
@@ -1782,6 +1783,7 @@ export component QuackSoundsLibrary inherits Rectangle {
         width: root.grid-w;
         height: root.height - 294px;
         content-height: max(self.height, ceil(root.packs.length / root.grid-cols) * (222px + root.card-gap) - root.card-gap);
+        viewport-y <=> root.scroll-y;
 
         for p[i] in root.packs: SoundLibraryCard {
             width: root.card-w;

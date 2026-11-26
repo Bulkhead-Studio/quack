@@ -2415,8 +2415,9 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Quack Voices Grid Library (pure #000000, character NEVER shown, 60 fps glide transition).
-    Rectangle {
+    sounds-library-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "sounds-library";
+        property <length> scroll-y: 0px;
         x: self.active ? root.back-drag-x : 0px;
         y: self.active ? 0px : 18px;
         width: root.width;
@@ -2428,7 +2429,10 @@ export component CompanionWindow inherits Window {
         animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
         animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
-        QuackSoundsLibrary {
+        if sounds-library-page.active || sounds-library-page.visible: QuackSoundsLibrary {
+            width: parent.width;
+            height: parent.height;
+            scroll-y <=> sounds-library-page.scroll-y;
             packs: root.sounds-library-packs;
             still: root.is-night || root.still;
             talk-label: root.t.talk;
@@ -2611,7 +2615,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- v0 AirPlay / Music App (large hero cover + 60 fps synced lyrics + smooth transition).
-    Rectangle {
+    airplay-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "airplay";
         x: self.active ? root.back-drag-x : 0px;
         y: self.active ? 0px : 18px;
@@ -2624,7 +2628,9 @@ export component CompanionWindow inherits Window {
         animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
         animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
-        QuackAirPlayApp {
+        if airplay-page.active || airplay-page.visible: QuackAirPlayApp {
+            width: parent.width;
+            height: parent.height;
             playing: root.music-playing;
             title: root.music-title;
             artist: root.music-artist;
@@ -2665,7 +2671,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- v0 Quack Settings Page (pure #000000 two-column Mint settings + Clock Face Gallery + Undo).
-    Rectangle {
+    quack-settings-page := Rectangle {
         property <bool> active: root.desk && (root.norm-page == "quack-settings" || root.norm-page == "settings");
         x: self.active ? root.back-drag-x : 0px;
         y: self.active ? 0px : 18px;
@@ -2678,7 +2684,9 @@ export component CompanionWindow inherits Window {
         animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
         animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
-        QuackSettingsPage {
+        if quack-settings-page.active || quack-settings-page.visible: QuackSettingsPage {
+            width: parent.width;
+            height: parent.height;
             clock-face <=> root.clock-face;
             apps-layout <=> root.apps-layout;
             active-character: root.character-name;
