@@ -9,7 +9,8 @@ mod appliance_harness;
 use std::time::{Duration, Instant};
 
 use appliance_harness::Appliance;
-use home_companion::core::{CoreEvent, UiEvent};
+use home_companion::core::{CoreEvent, UiCommand, UiEvent};
+use home_companion::timers::{TimerView, format_left, now_unix};
 use home_companion::ui::Screen;
 use serde_json::json;
 use slint::platform::{PointerEventButton, WindowEvent};
@@ -140,6 +141,20 @@ fn test_portrait_timer_list_and_dialog_touch_targets() {
         let window = app.ui.screen.window();
         window.dispatch_event(WindowEvent::PointerMoved { position });
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        if !agent_timer {
+            // The in-process harness handles Core events but does not run its
+            // one-second clock. Deliver the same update as the native clock.
+            let row = app.ui.screen.get_timer_rows().row_data(0).unwrap();
+            let seconds_left = if undo { 3599.0 } else { 3598.0 };
+            app.ui.apply(UiCommand::Timers(vec![TimerView {
+                id: row.id.to_string(),
+                name: row.name.to_string(),
+                left: format_left(seconds_left),
+                fraction: (seconds_left / 3600.0) as f32,
+                paused: false,
+                due_unix: now_unix() + seconds_left,
+            }]));
+        }
         assert!(
             app.wait(Duration::from_secs(2), |a| countdown(a) != before),
             "countdown did not update while Cancel was pressed"
