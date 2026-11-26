@@ -6098,8 +6098,8 @@ export component CompanionWindow inherits Window {
         y: 0px;
         width: root.width;
         height: root.height;
-        background: #000000;
-        opacity: self.open-amt * 0.72;
+        // Paint only the scrim with alpha so its TouchArea does not trigger a viewport-sized layer.
+        background: #000000.with-alpha(self.open-amt * 0.72);
         visible: self.open-amt > 0.01;
         TouchArea {
             enabled: root.control-open || root.control-dragging;
