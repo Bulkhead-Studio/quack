@@ -784,7 +784,8 @@ def run_workflows(
         finally:
             if unit01 and ssh_ctx is not None and name in {
                 "clock-and-tray", "character-stage", "home", "sounds", "airplay-video",
-                "cameras", "voice-and-portrait", "unit01-kms-character-latency", "unit01-frame-cpu",
+                "youtube", "timers", "cameras", "voice-and-portrait",
+                "unit01-kms-character-latency", "unit01-frame-cpu",
             }:
                 try:
                     hw_milestones[name] = collect_unit01_hw_snapshot(*ssh_ctx)
