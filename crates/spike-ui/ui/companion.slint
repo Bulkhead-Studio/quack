@@ -1997,6 +1997,10 @@ export component CompanionWindow inherits Window {
 
         // Flip Clock (default face): two spacious obsidian split-flap tiles (stacked in portrait).
         if root.clock-face != "minimal" && root.clock-face != "analog" && root.clock-face != "night": QuackFlipClock {
+            // The scrim is translucent. Only the settled panel's square interior can hide tiles.
+            property <bool> has-opaque-cover: root.control-open && !root.control-dragging
+                && control.y == 0px && root.orient-settle == 1.0 && !root.orient-snapping
+                && root.covered == 0.0 && home-view.home-active && home-view.transform-scale == 1.0;
             x: root.desk-cx - self.width / 2;
             y: root.portrait
                 ? (root.stage-active ? 84px : (home-view.has-cards ? 118px : 274px))
@@ -2006,6 +2010,12 @@ export component CompanionWindow inherits Window {
             compact-stage: root.stage-active;
             stacked: root.portrait && !root.stage-active;
             still: root.is-night || root.still;
+            opaque-cover: self.has-opaque-cover ? {
+                left: control.x - home-view.x - self.x,
+                top: -self.y,
+                right: control.x + control.width - home-view.x - self.x,
+                bottom: control.height - control.bottom-radius - self.y,
+            } : { left: 0px, top: 0px, right: 0px, bottom: 0px };
         }
 
         // Mint Minimal Light face: iconic 168px (144px with character) Inter Tnum Light;
@@ -6132,6 +6142,7 @@ export component CompanionWindow inherits Window {
     }
     control := Rectangle {
         property <length> content-w: root.portrait ? (root.width - 48px) : Grid.col-width;
+        property <length> bottom-radius: 28px;
         property <int> total-tiles: root.control-tiles.length + (root.quack-character-managed ? 2 : 0);
         property <int> last-row: floor(max(0, self.total-tiles - 1) / 3);
         property <int> last-row-count: max(1, self.total-tiles - self.last-row * 3);
@@ -6153,8 +6164,8 @@ export component CompanionWindow inherits Window {
             width: parent.width;
             height: parent.height;
             background: Theme.bg;
-            border-bottom-left-radius: 28px;
-            border-bottom-right-radius: 28px;
+            border-bottom-left-radius: control.bottom-radius;
+            border-bottom-right-radius: control.bottom-radius;
         }
         // Live finger-tracking swipe-up to close the Control Tray.
         TouchArea {

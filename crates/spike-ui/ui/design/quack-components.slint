@@ -152,6 +152,13 @@ export component QuackFlipTile inherits Rectangle {
     }
 }
 
+export struct FlipClockCover {
+    left: length,
+    top: length,
+    right: length,
+    bottom: length,
+}
+
 // Two split-flap tiles with subtle centered colon dots (horizontal in landscape/stage,
 // monumental stacked HH over MM in calm default portrait mode).
 export component QuackFlipClock inherits Rectangle {
@@ -160,6 +167,14 @@ export component QuackFlipClock inherits Rectangle {
     in property <bool> compact-stage: false;
     in property <bool> stacked: false;
     in property <bool> still: false;
+    // An opaque rectangle in this clock's coordinates. Its default empty area covers nothing.
+    in property <FlipClockCover> opaque-cover;
+
+    function tile-visible(x: length, y: length, w: length, h: length) -> bool {
+        // Leave room for anti-aliased edges.
+        return x - 2px < root.opaque-cover.left || y - 2px < root.opaque-cover.top
+            || x + w + 2px > root.opaque-cover.right || y + h + 2px > root.opaque-cover.bottom;
+    }
 
     property <length> tile-w: root.stacked ? 316px : root.compact-stage ? 210px : 248px;
     property <length> tile-h: root.stacked ? 236px : root.compact-stage ? 194px : 228px;
@@ -180,6 +195,7 @@ export component QuackFlipClock inherits Rectangle {
     QuackFlipTile {
         x: 0;
         y: 0;
+        visible: root.tile-visible(self.x, self.y, self.width, self.height);
         digits: root.hours;
         compact-stage: root.compact-stage;
         stacked-portrait: root.stacked;
@@ -207,6 +223,7 @@ export component QuackFlipClock inherits Rectangle {
     QuackFlipTile {
         x: root.stacked ? 0px : root.tile-w + root.gap;
         y: root.stacked ? root.tile-h + root.gap : 0px;
+        visible: root.tile-visible(self.x, self.y, self.width, self.height);
         digits: root.minutes;
         compact-stage: root.compact-stage;
         stacked-portrait: root.stacked;
