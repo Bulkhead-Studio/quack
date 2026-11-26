@@ -1309,7 +1309,9 @@ def run_workflows(
                 client.call("sounds.play", subject="duck")
                 test_sound_active = True
             else:
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Duck", settle_ms=240)
+                # A real card press spans multiple periodic catalog refreshes.
+                client.call("qa.act", action="long_press", dispatch=dispatch, label="Duck",
+                            hold_ms=700, settle_ms=240)
             client.call("qa.wait_for", sounds_fullbleed=True, sounds_image_ready=True, timeout_ms=4000)
             time.sleep(0.25)
             s1_snap, _ = grab("11-sounds-duck-take1", annotate=False, expect_non_black=0.02)

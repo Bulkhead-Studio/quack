@@ -874,6 +874,27 @@ macro_rules! model {
     };
 }
 
+// A periodic refresh may fall between pointer press and release. Keep the
+// same controls mounted while their ordered row IDs match.
+macro_rules! set_keyed_rows {
+    ($m:ident, $screen:expr, $row:ident, $rows:expr, $get:ident, $set:ident) => {{
+        let rows = $rows;
+        let current = $m::CompanionWindow::$get($screen);
+        if let Some(model) = current.as_any().downcast_ref::<VecModel<$m::$row>>()
+            && current.row_count() == rows.len()
+            && current.iter().zip(&rows).all(|(old, new)| old.id == new.id)
+        {
+            for (index, row) in rows.into_iter().enumerate() {
+                if model.row_data(index).as_ref() != Some(&row) {
+                    model.set_row_data(index, row);
+                }
+            }
+        } else {
+            $m::CompanionWindow::$set($screen, model!(rows));
+        }
+    }};
+}
+
 macro_rules! set_timer_model {
     ($m:ident, $screen:expr, $rows:expr, $get:ident, $set:ident) => {{
         let rows: Vec<$m::TimerRow> = $rows
@@ -887,21 +908,7 @@ macro_rules! set_timer_model {
                 paused: r.paused,
             })
             .collect();
-        let current = $m::CompanionWindow::$get($screen);
-        // A countdown update can land between pointer press and release.
-        // Keep the pressed TimerLine mounted while the list's identity is unchanged.
-        if let Some(model) = current.as_any().downcast_ref::<VecModel<$m::TimerRow>>()
-            && current.row_count() == rows.len()
-            && current.iter().zip(&rows).all(|(old, new)| old.id == new.id)
-        {
-            for (index, row) in rows.into_iter().enumerate() {
-                if model.row_data(index).as_ref() != Some(&row) {
-                    model.set_row_data(index, row);
-                }
-            }
-        } else {
-            $m::CompanionWindow::$set($screen, model!(rows));
-        }
+        set_keyed_rows!($m, $screen, TimerRow, rows, $get, $set);
     }};
 }
 
@@ -2164,7 +2171,9 @@ macro_rules! impl_screen {
                         just_settled: p.just_settled,
                     })
                     .collect();
-                $m::CompanionWindow::set_sounds_library_packs(self, model!(rows))
+                set_keyed_rows!(
+                    $m, self, SoundPackTile, rows, get_sounds_library_packs, set_sounds_library_packs
+                );
             }
             fn upsert_sounds_tile(&self, tile: SoundPackTileView) -> usize {
                 let row = $m::SoundPackTile {

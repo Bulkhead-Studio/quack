@@ -49,3 +49,5 @@ Use at least one fixture or starting state that exercises the changed behavior. 
 Tap a cast member in Music in landscape and portrait. With `--stage-music-clip ID`, verify that the tap starts the authored clip and that the character returns to the same pose and stage slot. Swipe the empty portrait Clock to check its gesture alongside character taps.
 
 When inspecting Focus, wait for the whole cast to project the Sleeping or Muted pose before taking the screenshot. On the device, inspect the settled Sleep cast in landscape and portrait.
+
+For the Sounds grid, hold an installed card through a periodic catalog refresh. The same card must open in full bleed on release with the expected title and a nonzero silent AudioTap.
