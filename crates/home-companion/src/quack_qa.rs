@@ -687,6 +687,14 @@ pub fn encode_png_with_stats(
     mark: Option<TouchMark>,
     save_path: Option<&Path>,
 ) -> Result<(Vec<u8>, Value), String> {
+    encode_owned_png_with_stats(buf.clone(), mark, save_path)
+}
+
+pub(crate) fn encode_owned_png_with_stats(
+    mut buf: SharedPixelBuffer<Rgba8Pixel>,
+    mark: Option<TouchMark>,
+    save_path: Option<&Path>,
+) -> Result<(Vec<u8>, Value), String> {
     let w = buf.width();
     let h = buf.height();
     let rgba = buf.as_bytes();
@@ -707,13 +715,10 @@ pub fn encode_png_with_stats(
     let non_black_ratio = lit_pixels as f64 / total as f64;
     let mean_luma = luma_sum as f64 / total as f64;
 
-    let png_bytes = if let Some(m) = mark {
-        let mut annotated = rgba.to_vec();
-        draw_touch_mark(&mut annotated, w, h, m);
-        encode_rgba_png(&annotated, w, h)?
-    } else {
-        encode_rgba_png(rgba, w, h)?
-    };
+    if let Some(m) = mark {
+        draw_touch_mark(buf.make_mut_bytes(), w, h, m);
+    }
+    let png_bytes = encode_rgba_png(buf.as_bytes(), w, h)?;
     if let Some(path) = save_path {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -1423,6 +1428,18 @@ pub fn check_audible_permission() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_annotations_preserve_source_pixels_and_unmarked_stats() {
+        let input = SharedPixelBuffer::new(48, 32);
+        let mark = Some(TouchMark { start: [12.0, 12.0], end: [32.0, 20.0] });
+        let (plain, stats) = encode_png_with_stats(&input, None, None).unwrap();
+        let (annotated, marked_stats) = encode_png_with_stats(&input, mark, None).unwrap();
+        assert_ne!(plain, annotated);
+        assert_eq!(stats, marked_stats);
+        assert!(input.as_bytes().iter().all(|&value| value == 0));
+        assert_eq!(encode_owned_png_with_stats(input, mark, None).unwrap(), (annotated, stats));
+    }
 
     #[test]
     fn recording_frames_store_only_motion_proof_resolution() {

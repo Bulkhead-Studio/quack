@@ -1025,13 +1025,15 @@ impl Renderer for OpenGl {
             );
         }
 
-        let mut flipped = Vec::with_capacity(w * h);
-
-        for row in image.rows().rev() {
-            flipped.extend_from_slice(row);
+        // OpenGL readback is bottom-up. Swap rows inside the tightly packed
+        // image to avoid a second full-size allocation for every captured frame.
+        for y in 0..h / 2 {
+            let bottom = (h - 1 - y) * w;
+            let (upper, lower) = image.buf_mut().split_at_mut(bottom);
+            upper[y * w..(y + 1) * w].swap_with_slice(&mut lower[..w]);
         }
 
-        Ok(ImgVec::new(flipped, w, h))
+        Ok(image)
     }
 }
 

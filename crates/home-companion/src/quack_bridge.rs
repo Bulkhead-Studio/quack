@@ -3523,8 +3523,8 @@ impl QuackUiDriver {
                 let save_path = args["path"].as_str().map(PathBuf::from);
                 let mark = if annotate { self.qa.last_touch } else { None };
                 self.controller.tokio_rt.spawn_blocking(move || {
-                    let res = crate::quack_qa::encode_png_with_stats(
-                        &buf,
+                    let res = crate::quack_qa::encode_owned_png_with_stats(
+                        buf,
                         mark,
                         save_path.as_deref(),
                     )
