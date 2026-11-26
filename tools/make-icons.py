@@ -56,12 +56,16 @@ USED = {
     "weather-windy": [32], "weather-windy-variant": [32],
 }
 USED["weather-night"] = [32, 28]
+VOLUME_GLYPHS = {"volume-high", "volume-medium", "volume-low", "volume-off"}
 
 
 def main():
     js = open(sys.argv[1]).read()
     mdi = {re.sub(r"(?<!^)(?=[A-Z0-9])", "-", k[3:]).lower(): v
            for k, v in re.findall(r'export var (mdi\w+) = "([^"]+)";', js)}
+    with open(os.path.join(UI, "tokens.slint")) as tokens:
+        # Runtime tinting elsewhere uses only the glyph's alpha.
+        accent = re.search(r"out property <color> accent: (#[0-9a-fA-F]{6});", tokens.read())[1]
     lines = [
         "// SPDX-License-Identifier: GPL-3.0-or-later",
         "// SPDX-FileCopyrightText: 2026 Andrea Mattera",
@@ -72,15 +76,18 @@ def main():
         "// with `Icon` (components.slint): an Image with `colorize`, at exactly the size in the name.",
         "",
         "export global Icons {",
+        "    // Built from Theme.accent by tools/make-icons.py.",
+        f"    out property <color> volume-glyph-fill: {accent};",
     ]
     n = 0
     for name in sorted(USED):
         for size in sorted(USED[name], reverse=True):
             d = os.path.join(UI, "icons", str(size))
             os.makedirs(d, exist_ok=True)
+            fill = accent if name in VOLUME_GLYPHS else "#fff"
             with open(os.path.join(d, f"{name}.svg"), "w") as f:
                 f.write(f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
-                        f'viewBox="0 0 24 24"><path fill="#fff" d="{mdi[name]}"/></svg>\n')
+                        f'viewBox="0 0 24 24"><path fill="{fill}" d="{mdi[name]}"/></svg>\n')
             lines.append(f'    out property <image> {name}-{size}: '
                          f'@image-url("icons/{size}/{name}.svg");')
             n += 1

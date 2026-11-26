@@ -6269,6 +6269,7 @@ export component CompanionWindow inherits Window {
             x: 24px;
             y: 364px;
             width: control.content-w;
+            icon-precolored: Theme.accent == Icons.volume-glyph-fill;
             icon: root.volume-icon-band == 0 ? Icons.volume-off-28
                 : root.volume-icon-band == 3 ? Icons.volume-high-28
                 : root.volume-icon-band == 2 ? Icons.volume-medium-28 : Icons.volume-low-28;

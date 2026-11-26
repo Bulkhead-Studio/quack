@@ -1571,6 +1571,7 @@ export component ControlTile inherits Rectangle {
 // inside the bar, 72 px tall so it is easy to hit from the sofa.
 export component LevelBar inherits Rectangle {
     in property <image> icon;
+    in property <bool> icon-precolored: false;
     in property <int> level;
     in property <string> value;
     in property <bool> dim: false;
@@ -1601,7 +1602,7 @@ export component LevelBar inherits Rectangle {
         width: 28px;
         height: 28px;
         source: root.icon;
-        color: root.dim ? Theme.text-3 : Theme.accent;
+        color: root.icon-precolored ? transparent : root.dim ? Theme.text-3 : Theme.accent;
     }
     Text {
         x: parent.width - 24px - self.width;
