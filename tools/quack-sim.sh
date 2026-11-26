@@ -206,6 +206,7 @@ SIM
 )
     docker run -d --name "$CONTAINER" --platform linux/arm64 \
         --network host \
+        --env-file <(sed -n 's/^Environment=\(MALLOC_ARENA_MAX=[0-9][0-9]*\)$/\1/p' packaging/home-companion.service) \
         -v "$PWD:/work:ro" -v "$TARGET_CACHE:/target:ro" -v "$IPC_DIR:$IPC_DIR" \
         "${character_mount[@]}" -w /work \
         -e HOME_COMPANION_QA_FIXTURES=1 \
