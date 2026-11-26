@@ -8,7 +8,7 @@ After=thinksmart-audio.service sound.target
 
 [Service]
 # Bound glibc heap arenas on the memory-constrained reference appliance.
-Environment=MALLOC_ARENA_MAX=1
+Environment=MALLOC_ARENA_MAX=2
 Type=simple
 User=home-companion
 Group=home-companion
