@@ -21,6 +21,7 @@ use femtovg::quack_qa_render::{self as render_qa, RenderSample};
 pub struct RenderDetail {
     pub frame: u64,
     pub draw_ns: u64,
+    pub submitted_monotonic_ns: Option<u64>,
     pub sample: RenderSample,
 }
 
@@ -148,7 +149,11 @@ pub fn end_sample() -> FrameCpuStats {
 }
 
 fn thread_cpu_ns() -> Option<u64> {
-    let ts = clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).ok()?;
+    clock_ns(ClockId::CLOCK_THREAD_CPUTIME_ID)
+}
+
+fn clock_ns(clock: ClockId) -> Option<u64> {
+    let ts = clock_gettime(clock).ok()?;
     Some(ts.tv_sec() as u64 * 1_000_000_000 + ts.tv_nsec() as u64)
 }
 
@@ -223,6 +228,7 @@ pub(crate) fn end_frame(rotation: RenderingRotation) {
                     let detail = RenderDetail {
                         frame: stats.measured_frames,
                         draw_ns: frame.cpu_by_phase_ns[Phase::Draw as usize],
+                        submitted_monotonic_ns: clock_ns(ClockId::CLOCK_MONOTONIC),
                         sample,
                     };
                     if let Some(slot) = stats.first_render_details.get_mut((detail.frame - 1) as usize) {

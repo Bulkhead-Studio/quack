@@ -3327,6 +3327,7 @@ impl QuackUiDriver {
                                         .collect();
                                     json!({
                                         "frame": detail.frame,
+                                        "submitted_monotonic_ns": detail.submitted_monotonic_ns,
                                         "draw_cpu_ms": detail.draw_ns as f64 / 1_000_000.0,
                                         "outside_gl_flush_cpu_ms": detail.draw_ns.saturating_sub(detail.sample.ns[0]) as f64 / 1_000_000.0,
                                         "inclusive_cpu_ms": spans,
