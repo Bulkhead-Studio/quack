@@ -873,6 +873,37 @@ macro_rules! model {
     };
 }
 
+macro_rules! set_timer_model {
+    ($m:ident, $screen:expr, $rows:expr, $get:ident, $set:ident) => {{
+        let rows: Vec<$m::TimerRow> = $rows
+            .iter()
+            .map(|r| $m::TimerRow {
+                id: r.id.as_str().into(),
+                name: r.name.as_str().into(),
+                detail: r.detail.as_str().into(),
+                left: r.left.as_str().into(),
+                remaining: r.remaining,
+                paused: r.paused,
+            })
+            .collect();
+        let current = $m::CompanionWindow::$get($screen);
+        // A countdown update can land between pointer press and release.
+        // Keep the pressed TimerLine mounted while the list's identity is unchanged.
+        if let Some(model) = current.as_any().downcast_ref::<VecModel<$m::TimerRow>>()
+            && current.row_count() == rows.len()
+            && current.iter().zip(&rows).all(|(old, new)| old.id == new.id)
+        {
+            for (index, row) in rows.into_iter().enumerate() {
+                if model.row_data(index).as_ref() != Some(&row) {
+                    model.set_row_data(index, row);
+                }
+            }
+        } else {
+            $m::CompanionWindow::$set($screen, model!(rows));
+        }
+    }};
+}
+
 macro_rules! impl_screen {
     ($m:ident) => {
         impl Screen for $m::CompanionWindow {
@@ -1379,32 +1410,10 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_chat(self, model!(v))
             }
             fn set_timer_rows(&self, rows: &[TimerLineView]) {
-                let v: Vec<$m::TimerRow> = rows
-                    .iter()
-                    .map(|r| $m::TimerRow {
-                        id: r.id.as_str().into(),
-                        name: r.name.as_str().into(),
-                        detail: r.detail.as_str().into(),
-                        left: r.left.as_str().into(),
-                        remaining: r.remaining,
-                        paused: r.paused,
-                    })
-                    .collect();
-                $m::CompanionWindow::set_timer_rows(self, model!(v))
+                set_timer_model!($m, self, rows, get_timer_rows, set_timer_rows)
             }
             fn set_quack_timer_rows(&self, rows: &[TimerLineView]) {
-                let v: Vec<$m::TimerRow> = rows
-                    .iter()
-                    .map(|r| $m::TimerRow {
-                        id: r.id.as_str().into(),
-                        name: r.name.as_str().into(),
-                        detail: r.detail.as_str().into(),
-                        left: r.left.as_str().into(),
-                        remaining: r.remaining,
-                        paused: r.paused,
-                    })
-                    .collect();
-                $m::CompanionWindow::set_quack_timer_rows(self, model!(v))
+                set_timer_model!($m, self, rows, get_quack_timer_rows, set_quack_timer_rows)
             }
             fn set_alarm_rows(&self, rows: &[AlarmLineView]) {
                 let v: Vec<$m::AlarmRow> = rows

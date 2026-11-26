@@ -37,7 +37,7 @@ class TouchJourney:
     def elements(self):
         return self.call("qa.ui_tree")["elements"]
 
-    def tap(self, name, *, label=None, element_id=None, point=None, offset=(0.5, 0.5)):
+    def tap(self, name, *, label=None, element_id=None, point=None, offset=(0.5, 0.5), hold_ms=None):
         if point is None:
             target = next(
                 (element for element in self.elements()
@@ -48,8 +48,15 @@ class TouchJourney:
             require(target is not None, f"missing touch target {name!r}")
             x, y, width, height = target["bounds"]
             point = (round(x + width * offset[0]), round(y + height * offset[1]))
-        self.trace.append({"tap": name, "point": list(point)})
-        self.call("qa.act", action="tap", dispatch="slint", x=point[0], y=point[1], settle_ms=325)
+        entry = {"tap": name, "point": list(point)}
+        action = "tap"
+        options = {}
+        if hold_ms is not None:
+            entry["hold_ms"] = hold_ms
+            action = "long_press"
+            options["hold_ms"] = hold_ms
+        self.trace.append(entry)
+        self.call("qa.act", action=action, dispatch="slint", x=point[0], y=point[1], settle_ms=325, **options)
 
     def rotate(self, portrait):
         self.open_page("settings", "quack-settings")
@@ -221,7 +228,8 @@ def portrait_timer_sequence(journey):
         require(all(x >= 0 and x + w <= snap["viewport_width"] for x, _, w, _ in rows),
                 f"timer row extends past the portrait viewport; row bounds={rows}")
         require(button is not None, "timer row has no visible Cancel touch target")
-        journey.tap("cancel timer in portrait", point=button["center"])
+        # Cross a one-second countdown update while the real Cancel target is held.
+        journey.tap("cancel timer in portrait", point=button["center"], hold_ms=1200)
         journey.wait(timer_count=0)
         journey.capture("feature-timer-portrait-undo", annotate=False, expected_size=(800, 1280))
         journey.tap("undo cancellation in portrait", label="Undo")

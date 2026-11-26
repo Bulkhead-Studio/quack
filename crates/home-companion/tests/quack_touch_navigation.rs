@@ -12,6 +12,7 @@ use appliance_harness::Appliance;
 use home_companion::core::{CoreEvent, UiEvent};
 use home_companion::ui::Screen;
 use serde_json::json;
+use slint::platform::{PointerEventButton, WindowEvent};
 use slint::Model as _;
 
 const ANIMATE: Duration = Duration::from_millis(420);
@@ -107,8 +108,8 @@ fn test_portrait_timer_list_and_dialog_touch_targets() {
         app.settle(ANIMATE);
     };
 
-    // Cancel and undo a native timer, then remove both the native and agent rows.
-    for (remaining, undo) in [(1, true), (1, false), (0, false)] {
+    // A countdown update during the press must preserve the Cancel touch target.
+    for (remaining, undo, agent_timer) in [(1, true, false), (1, false, false), (0, false, true)] {
         let tree = app.ui.screen.qa_ui_tree().0;
         let elements = tree["elements"].as_array().unwrap();
         let row = elements.iter().find(|el| el["type"] == "TimerLine").unwrap();
@@ -125,7 +126,29 @@ fn test_portrait_timer_list_and_dialog_touch_targets() {
             .unwrap();
         assert!(fits(cancel), "portrait cancel outside viewport: {cancel}");
         let center: [f32; 2] = serde_json::from_value(cancel["center"].clone()).unwrap();
-        app.gesture(&[center]);
+        let position = slint::LogicalPosition::new(center[0], center[1]);
+        let button = PointerEventButton::Left;
+        let countdown = |app: &Appliance| {
+            let rows = if agent_timer {
+                app.ui.screen.get_quack_timer_rows()
+            } else {
+                app.ui.screen.get_timer_rows()
+            };
+            rows.row_data(0).unwrap().left
+        };
+        let before = countdown(&app);
+        let window = app.ui.screen.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        assert!(
+            app.wait(Duration::from_secs(2), |a| countdown(a) != before),
+            "countdown did not update while Cancel was pressed"
+        );
+        let _ = app.ui.screen.window().take_snapshot();
+        app.ui
+            .screen
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
         assert!(app.wait(Duration::from_secs(2), |a| a.snap()["timer_count"] == remaining));
         if undo {
             tap_label(&mut app, "Undo");
