@@ -156,6 +156,16 @@ impl PathCache {
                         let (c2x, c2y) = transform.transform_point(c2x, c2y);
                         let (x, y) = transform.transform_point(x, y);
 
+                        // Rounded rectangles emit a constant cubic at each square corner.
+                        // Its zero-length chord never passes the flatness test, so subdivision
+                        // reaches the depth limit without emitting a point.
+                        if (last.pos.x, last.pos.y) == (x, y)
+                            && (c1x, c1y) == (x, y)
+                            && (c2x, c2y) == (x, y)
+                        {
+                            continue;
+                        }
+
                         cache.tesselate_bezier(
                             last.pos.x,
                             last.pos.y,
@@ -1174,3 +1184,49 @@ fn main() {
     }
 }
 */
+
+#[cfg(test)]
+mod cubic_tests {
+    use super::*;
+    use crate::Path;
+
+    #[test]
+    fn constant_cubic_keeps_the_same_mesh_as_a_square_corner() {
+        let position = (18.5, 16.25);
+        let mut direct = Path::new();
+        let mut constant = Path::new();
+        for path in [&mut direct, &mut constant] {
+            path.move_to(8.0, 8.0);
+            path.line_to(position.0, position.1);
+        }
+        constant.bezier_to(position.0, position.1, position.0, position.1, position.0, position.1);
+        for path in [&mut direct, &mut constant] {
+            path.line_to(8.0, 24.0);
+            path.close();
+        }
+        for transform in [
+            Transform2D::identity(),
+            Transform2D::rotation(270.0f32.to_radians()),
+            Transform2D::scaling(1.25, 1.25),
+        ] {
+            let mut expected = PathCache::new(direct.verbs(), &transform, 0.2, 0.008);
+            let mut actual = PathCache::new(constant.verbs(), &transform, 0.2, 0.008);
+            assert_eq!(expected.points.len(), actual.points.len());
+            expected.expand_fill(0.8, LineJoin::Miter, 2.4);
+            actual.expand_fill(0.8, LineJoin::Miter, 2.4);
+            assert_eq!(expected.contours[0].fill, actual.contours[0].fill);
+            assert_eq!(expected.contours[0].stroke, actual.contours[0].stroke);
+        }
+    }
+
+    #[test]
+    fn cubic_with_a_zero_length_chord_still_draws_a_loop() {
+        let mut path = Path::new();
+        path.move_to(16.0, 16.0);
+        path.bezier_to(80.0, 64.0, 5.0, 64.0, 16.0, 16.0);
+        path.close();
+        let geometry = PathCache::new(path.verbs(), &Transform2D::identity(), 0.25, 0.01);
+        assert!(geometry.points.len() > 2);
+        assert_eq!(geometry.contours.len(), 1);
+    }
+}
