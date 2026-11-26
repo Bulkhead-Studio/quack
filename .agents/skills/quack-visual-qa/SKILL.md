@@ -45,3 +45,5 @@ Use at least one fixture or starting state that exercises the changed behavior. 
   - If frame CPU exceeds budget, inspect `timings.kms_frame_cpu_workloads` for the entrance and slider samples and `timings.kms_frame_cpu_details` for the overall worst frame. Each sample includes draw, flip-wait, EGL-swap, and present times for its worst frame, independent phase peaks, and GBM framebuffer reuse.
   - Home requires at least one loaded tile within 600 ms. Character switch and both rotation timings must be below 250 ms. They measure request to the observed submission of a frame with the new loaded stage or KMS rotation, respectively. The character cross-fade may continue after a new pose first appears.
   - Pre/post-tour RSS must stay below the 120 MiB budget in the v1 roadmap. The gate checks resource growth, zombie count, and journal errors since the pre-tour journal cursor.
+
+Tap a cast member in Music in landscape and portrait. With `--stage-music-clip ID`, verify that the tap starts the authored clip and that the character returns to the same pose and stage slot. Swipe the empty portrait Clock to check its gesture alongside character taps.
