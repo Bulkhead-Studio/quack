@@ -2455,7 +2455,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Character Library (pure #000000, character stage OFF, 60 fps glide transition).
-    Rectangle {
+    character-library-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "character-library";
         x: self.active ? root.back-drag-x : 0px;
         y: self.active ? 0px : 18px;
@@ -2469,6 +2469,7 @@ export component CompanionWindow inherits Window {
         animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         QuackCharacterLibrary {
+            mount-cards: character-library-page.active || character-library-page.visible;
             characters: root.character-library-tiles;
             presence-auto-sync: root.presence-auto-sync;
             ready-text: root.character-ready-text;
@@ -2501,7 +2502,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- v0 Home App (pure #000000, character stage OFF, 60 fps horizontal glide-in).
-    Rectangle {
+    mint-home-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "home-app";
         x: self.active ? root.back-drag-x : 28px;
         y: 0px;
@@ -2515,6 +2516,7 @@ export component CompanionWindow inherits Window {
         animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         QuackMintHomeApp {
+            mount-device-tiles: mint-home-page.active || mint-home-page.visible;
             devices: root.home-tiles;
             scenes: root.home-scenes;
             rooms: root.home-rooms;

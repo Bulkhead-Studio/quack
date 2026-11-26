@@ -2228,6 +2228,8 @@ component CharacterLibraryCard inherits Rectangle {
 // Character Library (pure #000000, character stage OFF, compact portrait thumbnails).
 export component QuackCharacterLibrary inherits Rectangle {
     in property <[CharacterTile]> characters: [];
+    // Only the cards go away when hidden. The Flickable keeps its scroll position.
+    in property <bool> mount-cards: true;
     in property <bool> presence-auto-sync: true;
     in property <string> ready-text: "";
     in property <bool> still: false;
@@ -2364,7 +2366,7 @@ export component QuackCharacterLibrary inherits Rectangle {
             ? (self.width - (root.characters.length * 204px + max(0, root.characters.length - 1) * 20px)) / 2
             : 0px;
 
-        for c[i] in root.characters: CharacterLibraryCard {
+        for c[i] in (root.mount-cards ? root.characters : []): CharacterLibraryCard {
             x: char-grid.row-offset-x + mod(i, root.grid-cols) * (204px + 20px);
             y: char-grid.single-row-y + floor(i / root.grid-cols) * (374px + 20px);
             item: c;

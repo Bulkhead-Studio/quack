@@ -6,11 +6,11 @@
 
 use std::{ops::ControlFlow, rc::Rc, time::Duration};
 
-use home_companion::ui::sw::{CompanionWindow, SoundPackTile};
-use i_slint_backend_testing::{ElementRoot, init_no_event_loop, mock_elapsed_time};
+use home_companion::ui::sw::{CharacterTile, CompanionWindow, MintDevice, MintRoom, SoundPackTile};
+use i_slint_backend_testing::{ElementHandle, ElementRoot, init_no_event_loop, mock_elapsed_time};
 use i_slint_core::item_tree::ItemRc;
 use slint::platform::{PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, VecModel};
+use slint::{ComponentHandle, Image, LogicalPosition, ModelRc, PhysicalSize, Rgb8Pixel, SharedPixelBuffer, VecModel};
 
 fn items(screen: &CompanionWindow, name: &str) -> Vec<ItemRc> {
     let mut found = Vec::new();
@@ -117,4 +117,136 @@ fn hidden_page_contents_unmount_and_return_with_their_state() {
         let _ = items(&screen, item);
         tick(600);
     }
+}
+
+fn tap_element(screen: &CompanionWindow, element: ElementHandle) {
+    let pos = element.absolute_position();
+    let size = element.size();
+    touch(screen, &[(pos.x + size.width / 2.0, pos.y + size.height / 2.0)]);
+}
+
+fn settle(screen: &CompanionWindow, component: &str) {
+    let _ = items(screen, component).first().expect("page shell").is_visible();
+    tick(600);
+}
+
+fn open_grid_app(screen: &CompanionWindow, label: &str, width: f32, height: f32) {
+    let x = width / 2.0;
+    touch(screen, &[(x, height - 18.0), (x, height - 62.0), (x, height - 135.0), (x, height - 252.0)]);
+    assert_eq!(screen.get_page(), "apps");
+    settle(screen, "QuackAppsLauncher");
+    tap_element(screen, ElementHandle::find_by_accessible_label(screen, label)
+        .next().unwrap_or_else(|| panic!("missing launcher tile {label}")));
+}
+
+fn first_row_y(screen: &CompanionWindow, name: &str) -> f32 {
+    let items = items(screen, name);
+    let row = items.first().expect("page rows mounted");
+    row.map_to_window(row.geometry().origin).y
+}
+
+#[test]
+fn home_and_character_rows_leave_clock_and_return_at_the_same_scroll() {
+    init_no_event_loop();
+    let mut retained = Vec::new();
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        let screen = CompanionWindow::new().unwrap();
+        screen.window().set_size(PhysicalSize::new(width, height));
+        screen.set_page("home".into());
+        screen.set_apps_layout("grid".into());
+        screen.set_ha_configured(true);
+        screen.set_home_connection("ready".into());
+        screen.set_home_rooms(ModelRc::from(Rc::new(VecModel::from(vec![MintRoom {
+            id: "family-room".into(),
+            name: "Family Room".into(),
+        }]))));
+        screen.set_home_tiles(ModelRc::from(Rc::new(VecModel::from(
+            (0..24).map(|i| MintDevice {
+                id: format!("light.test_{i}").into(),
+                name: format!("Family Room Light {i}").into(),
+                room: "family-room".into(),
+                kind: "light".into(),
+                on: i % 2 == 0,
+                level: 60,
+                available: true,
+                has_controls: true,
+                ..Default::default()
+            }).collect::<Vec<_>>(),
+        ))));
+        screen.set_character_library_tiles(ModelRc::from(Rc::new(VecModel::from(
+            (0..8).map(|i| CharacterTile {
+                id: format!("kit-{i}").into(),
+                name: format!("Kit {i}").into(),
+                enabled: true,
+                active: i == 0,
+                height_cm: 150,
+                thumb: Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::new(200, 240)),
+                ..Default::default()
+            }).collect::<Vec<_>>(),
+        ))));
+        screen.show().unwrap();
+        for _ in 0..25 {
+            tick(16);
+            let _ = screen.get_orient_settle_progress();
+        }
+        assert_eq!(screen.get_orient_settle_progress(), 1.0);
+
+        for (launcher, page, shell, row, expected, scroll_x, scroll_y) in [
+            ("Home", "home-app", "QuackMintHomeApp", "MintDeviceTile",
+                if width > height { 16 } else { 8 }, 590.0, 520.0),
+            ("Settings", "character-library", "QuackCharacterLibrary", "CharacterLibraryCard",
+                8, 280.0, 435.0),
+        ] {
+            let open = || {
+                open_grid_app(&screen, launcher, width as f32, height as f32);
+                if launcher == "Settings" {
+                    assert_eq!(screen.get_page(), "quack-settings");
+                    settle(&screen, "QuackSettingsPage");
+                    tap_element(&screen, ElementHandle::find_by_element_id(
+                        &screen, "QuackSettingsPage::lib-touch"
+                    ).next().expect("Library & Group button"));
+                }
+                assert_eq!(screen.get_page(), page);
+                settle(&screen, shell);
+            };
+            open();
+            assert_eq!(items(&screen, row).len(), expected);
+            if launcher == "Home" {
+                tap_element(&screen, ElementHandle::find_by_accessible_label(&screen, "Family Room")
+                    .next().expect("Family Room filter"));
+                assert_eq!(screen.get_home_room(), "family-room");
+            }
+            let before = first_row_y(&screen, row);
+            // The portrait Home page fits its eight tiles without scrolling.
+            if width > height || launcher == "Settings" {
+                touch(&screen, &[(scroll_x, scroll_y), (scroll_x, scroll_y - 45.0),
+                    (scroll_x, scroll_y - 95.0), (scroll_x, scroll_y - 160.0)]);
+                tick(1000);
+            }
+            let after = first_row_y(&screen, row);
+            if width > height || launcher == "Settings" {
+                assert!(after < before - 20.0, "{page} did not scroll, {before} -> {after}");
+            }
+
+            touch(&screen, &[(50.0, 50.0)]);
+            assert_eq!(screen.get_page(), "home");
+            assert_eq!(items(&screen, row).len(), expected, "{page} lost its rows before the exit fade");
+            settle(&screen, shell);
+            let count = items(&screen, row).len();
+            eprintln!("{width}x{height} {page} rows after return to Clock: {count}");
+            if count > 0 {
+                retained.push((width, height, page, count));
+            }
+            open();
+            assert_eq!(items(&screen, row).len(), expected);
+            if launcher == "Home" {
+                assert_eq!(screen.get_home_room(), "family-room");
+            }
+            assert!((first_row_y(&screen, row) - after).abs() < 1.0, "{page} lost scroll");
+            touch(&screen, &[(50.0, 50.0)]);
+            assert_eq!(screen.get_page(), "home");
+            settle(&screen, shell);
+        }
+    }
+    assert!(retained.is_empty(), "Clock retained retired rows: {retained:?}");
 }

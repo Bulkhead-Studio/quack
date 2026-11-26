@@ -1725,6 +1725,8 @@ export component QuackMintHomeApp inherits Rectangle {
     in property <[MintRoom]> rooms: [];
     // Already filtered by `selected-room` in Rust.
     in property <[MintDevice]> devices: [];
+    // Keep the Flickable, filters and control sheet alive across the page fade.
+    in property <bool> mount-device-tiles: true;
     in property <[MintPresence]> people: [];
     in-out property <string> selected-room: "";
     in property <bool> guest-mode: false;
@@ -2002,7 +2004,7 @@ export component QuackMintHomeApp inherits Rectangle {
         width: root.band-w;
         height: root.grid-h;
         content-height: max(self.height, ceil(root.page-tile-count / root.grid-cols) * (root.tile-h + root.tile-gap) - root.tile-gap);
-        for slot in root.page-tile-count: MintDeviceTile {
+        for slot in (root.mount-device-tiles ? root.page-tile-count : 0): MintDeviceTile {
             property <int> dev-idx: root.page-start + slot;
             property <MintDevice> dev: root.devices[self.dev-idx];
             width: root.tile-w;
