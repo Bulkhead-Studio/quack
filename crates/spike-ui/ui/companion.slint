@@ -1594,6 +1594,73 @@ export component CompanionWindow inherits Window {
         visible: root.covered < 0.999;
         transform-scale: 1 - 0.06 * root.covered;
 
+    // Open Clock canvas gesture surface (behind the characters, cards, and buttons):
+    // - Long-press (500ms): opens Clock Face Gallery & Editor
+    // - Swipe Up: opens Apps Launcher
+    // - Swipe Left / Right: cycles cleanly between Clock / Home Glance / Character Stage toggle
+    TouchArea {
+        enabled: home-view.home-active && !root.control-open && !root.clock-editor-open;
+        x: root.desk-x + root.home-swipe-x;
+        y: 56px;
+        width: root.desk-width;
+        height: root.dock-y - 56px;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                home-view.lp-armed = true;
+                home-view.clock-gesture-moved = false;
+                root.home-swiping = false;
+                root.home-swipe-x = 0px;
+            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                home-view.lp-armed = false;
+                if (ev.kind == PointerEventKind.up && home-view.clock-gesture-moved) {
+                    if (self.pressed-y - self.mouse-y > 60px
+                        && abs(self.pressed-y - self.mouse-y) > abs(self.mouse-x - self.pressed-x)) {
+                        Feedback.tap();
+                        root.page = "apps";
+                    } else if (self.mouse-x - self.pressed-x > 72px
+                        && abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y)) {
+                        // Swipe Right: pull Character Stage in from stage-left (or Home Glance if already open).
+                        Feedback.tap();
+                        if (!root.character-visible) {
+                            root.request-character-visible(true);
+                        } else if (root.ha-configured) {
+                            root.page = "home-app";
+                        } else {
+                            root.request-character-visible(false);
+                        }
+                    } else if (self.pressed-x - self.mouse-x > 72px
+                        && abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y)) {
+                        // Swipe Left: tuck Character Stage away, or open Home Glance when HA configured.
+                        Feedback.tap();
+                        if (root.character-visible) {
+                            root.request-character-visible(false);
+                        } else if (root.ha-configured) {
+                            root.page = "home-app";
+                        } else {
+                            root.request-character-visible(true);
+                        }
+                    }
+                }
+                home-view.clock-gesture-moved = false;
+                root.home-swiping = false;
+                root.home-swipe-x = 0px;
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                if (abs(self.mouse-x - self.pressed-x) > 14px || abs(self.mouse-y - self.pressed-y) > 14px) {
+                    home-view.lp-armed = false;
+                    home-view.clock-gesture-moved = true;
+                }
+                if (abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y)
+                    && abs(self.mouse-x - self.pressed-x) > 14px) {
+                    root.home-swiping = true;
+                    root.home-swipe-x = clamp((self.mouse-x - self.pressed-x) * 0.32, -48px, 48px);
+                }
+            }
+        }
+    }
+
     // ---- The stage: optional full-height character (landscape left / portrait center-lower) ----
     if root.mood-stage-active: QuackFamilyStage {
         x: 0;
@@ -1917,73 +1984,6 @@ export component CompanionWindow inherits Window {
                 home-view.lp-armed = false;
                 Feedback.tap();
                 root.clock-editor-open = true;
-            }
-        }
-
-        // Open Clock canvas gesture surface (placed behind cards/buttons so interactive taps win):
-        // - Long-press (500ms): opens Clock Face Gallery & Editor
-        // - Swipe Up: opens Apps Launcher
-        // - Swipe Left / Right: cycles cleanly between Clock / Home Glance / Character Stage toggle
-        TouchArea {
-            enabled: home-view.home-active && !root.control-open && !root.clock-editor-open;
-            x: root.desk-x;
-            y: 56px;
-            width: root.desk-width;
-            height: root.dock-y - 56px;
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
-                    home-view.lp-armed = true;
-                    home-view.clock-gesture-moved = false;
-                    root.home-swiping = false;
-                    root.home-swipe-x = 0px;
-                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                    home-view.lp-armed = false;
-                    if (ev.kind == PointerEventKind.up && home-view.clock-gesture-moved) {
-                        if (self.pressed-y - self.mouse-y > 60px
-                            && abs(self.pressed-y - self.mouse-y) > abs(self.mouse-x - self.pressed-x)) {
-                            Feedback.tap();
-                            root.page = "apps";
-                        } else if (self.mouse-x - self.pressed-x > 72px
-                            && abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y)) {
-                            // Swipe Right: pull Character Stage in from stage-left (or Home Glance if already open).
-                            Feedback.tap();
-                            if (!root.character-visible) {
-                                root.request-character-visible(true);
-                            } else if (root.ha-configured) {
-                                root.page = "home-app";
-                            } else {
-                                root.request-character-visible(false);
-                            }
-                        } else if (self.pressed-x - self.mouse-x > 72px
-                            && abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y)) {
-                            // Swipe Left: tuck Character Stage away, or open Home Glance when HA configured.
-                            Feedback.tap();
-                            if (root.character-visible) {
-                                root.request-character-visible(false);
-                            } else if (root.ha-configured) {
-                                root.page = "home-app";
-                            } else {
-                                root.request-character-visible(true);
-                            }
-                        }
-                    }
-                    home-view.clock-gesture-moved = false;
-                    root.home-swiping = false;
-                    root.home-swipe-x = 0px;
-                }
-            }
-            moved => {
-                if (self.pressed) {
-                    if (abs(self.mouse-x - self.pressed-x) > 14px || abs(self.mouse-y - self.pressed-y) > 14px) {
-                        home-view.lp-armed = false;
-                        home-view.clock-gesture-moved = true;
-                    }
-                    if (abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y)
-                        && abs(self.mouse-x - self.pressed-x) > 14px) {
-                        root.home-swiping = true;
-                        root.home-swipe-x = clamp((self.mouse-x - self.pressed-x) * 0.32, -48px, 48px);
-                    }
-                }
             }
         }
 

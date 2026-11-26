@@ -712,6 +712,7 @@ def run_workflows(
     stage_pins: list[str] | None = None,
     stage_heights: dict[str, int] | None = None,
     stage_sleep_scales: dict[str, float] | None = None,
+    stage_music_clip: str | None = None,
     feature_seeds: tuple[int, ...] = DEFAULT_FEATURE_SEEDS,
     feature_negative_control: bool = False,
 ) -> dict:
@@ -1988,26 +1989,50 @@ def run_workflows(
                 music = client.call("qa.wait_for", stage_mood="music", stage_pose="Music", timeout_ms=5000)["snapshot"]
                 capture_visible_stage("stage-16-cast-music")
                 check("11-music-solo", music["stage_solo"] is not None, f"solo: {music['stage_solo']}")
-                still_music = wait_for_stage(lambda stage: stage["stage_solo"] is None,
-                                             "music solo did not settle before the tap")
-                target = still_music["stage_sprites"][-1]
-                x, y, width, height = target["bounds"]
+                def tap_music_member(portrait):
+                    suffix = "-portrait" if portrait else ""
+                    size = (800, 1280) if portrait else (1280, 800)
+                    still_music = wait_for_stage(
+                        lambda stage: stage["stage_solo"] is None and stage["stage_pose"] == "Music"
+                        and stage["portrait"] == portrait,
+                        "music solo did not settle before the tap",
+                    )
+                    sprites = still_music["stage_sprites"]
+                    target = next((sprite for sprite in sprites if sprite["id"] == stage_music_clip), sprites[-1])
+                    if stage_music_clip and target["id"] != stage_music_clip:
+                        raise RuntimeError(f"Music clip fixture {stage_music_clip!r} is outside the cast")
+                    x, y, width, height = target["bounds"]
+                    touch_x, touch_y = (0.60, 0.66) if stage_music_clip else (0.52, 0.38)
+
+                    def tapped_actor(stage):
+                        solo = stage.get("stage_solo") or {}
+                        return solo.get("id") == target["id"] and (not stage_music_clip or solo.get("action") == "music")
+
+                    client.call("qa.act", action="tap", dispatch=dispatch,
+                                x=x + width * touch_x, y=y + height * touch_y, settle_ms=90)
+                    tapped = wait_for_stage(tapped_actor, "tapped member did not take the Music solo", timeout=1.2)
+                    grab(f"stage-16-character-tap{suffix}", annotate=False, expected_size=size)
+                    settled = wait_for_stage(lambda stage: stage["stage_solo"] is None,
+                                             "tapped member did not return to their music pose")
+                    check(f"11-tap-solo-resume{suffix}",
+                          tapped["stage_pose"] == settled["stage_pose"] == "Music"
+                          and settled["stage_sprites"] == sprites,
+                          f"{target['id']} played {tapped['stage_solo']['action']} and returned to Music")
+
                 client.call("qa.record", action="start", fps=8, max_frames=30)
-                client.call("qa.act", action="tap", dispatch=dispatch, x=x + width * 0.52, y=y + height * 0.38,
-                            settle_ms=160)
-                tapped = wait_for_stage(lambda stage: (stage.get("stage_solo") or {}).get("id") == target["id"],
-                                        "tapped member did not take the solo", timeout=2)
-                grab("stage-16-character-tap", annotate=False)
-                settled = wait_for_stage(lambda stage: stage["stage_solo"] is None,
-                                         "tapped member did not return to their music pose")
-                check("11-tap-solo-resume", tapped["stage_pose"] == settled["stage_pose"] == "Music",
-                      f"{target['id']} took a turn and returned to Music")
+                tap_music_member(portrait=False)
                 tap_film = client.call("qa.record", action="stop", include_base64=True, thumb_width=640, timeout=30)
                 tap_path = out_dir / "stage-tap-filmstrip.png"
                 tap_path.write_bytes(base64.b64decode(tap_film["filmstrip_png_base64"]))
                 build_stage_motion_proof(out_dir / "character-tap.mp4", [(tap_path, tap_film["frame_count"])])
                 stage_motion["character-tap.mp4"] = str(out_dir / "character-tap.mp4")
                 check("11-character-tap-recording", tap_film["black_frames"] == 0, f"{tap_film['frame_count']} frames")
+
+                client.call("display.orientation_set", mode="portrait")
+                client.call("qa.wait_for", page="home", portrait=True, settled=True, timeout_ms=5000)
+                tap_music_member(portrait=True)
+                client.call("display.orientation_set", mode="landscape")
+                client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=5000)
                 client.call("focus.set", mode="do_not_disturb")
                 stage = client.call("qa.wait_for", stage_mood="dnd", stage_pose="Muted", timeout_ms=5000)["snapshot"]
                 capture_visible_stage("stage-17-cast-dnd")
@@ -2335,6 +2360,7 @@ def main() -> int:
                         help="Set a private height measurement for a stage demo kit")
     parser.add_argument("--stage-sleep-scale", action="append", default=[], metavar="ID=FRACTION",
                         help="Verify an authored Sleep scale for a stage demo kit")
+    parser.add_argument("--stage-music-clip", metavar="ID", help="Require an authored Music clip on a stage tap")
     parser.add_argument("--stage-fixtures", action="store_true", help="Exercise demo presence and Music fixtures")
     parser.add_argument("--feature-seed", type=int, action="append",
                         help="Replay specific simulator Home touch sequences (default: 23 and 101)")
@@ -2365,8 +2391,8 @@ def main() -> int:
         parser.error("feature replay requires the silent simulator")
     if args.feature_negative_control and len(args.feature_seed or []) != 1:
         parser.error("--feature-negative-control requires exactly one --feature-seed")
-    if (args.stage_pins or args.stage_height or args.stage_sleep_scale) and not args.stage_fixtures:
-        parser.error("--stage-pins, --stage-height, and --stage-sleep-scale require --stage-fixtures")
+    if (args.stage_pins or args.stage_height or args.stage_sleep_scale or args.stage_music_clip) and not args.stage_fixtures:
+        parser.error("Stage calibration and Music clip options require --stage-fixtures")
     stage_pins = [member.strip() for member in args.stage_pins.split(",")] if args.stage_pins else None
     if stage_pins and (len(stage_pins) > 4 or len(set(stage_pins)) != len(stage_pins) or "" in stage_pins):
         parser.error("--stage-pins requires up to four distinct character IDs")
@@ -2418,6 +2444,7 @@ def main() -> int:
             stage_pins=stage_pins,
             stage_heights=stage_heights,
             stage_sleep_scales=stage_sleep_scales,
+            stage_music_clip=args.stage_music_clip,
             feature_seeds=tuple(args.feature_seed or DEFAULT_FEATURE_SEEDS),
             feature_negative_control=args.feature_negative_control,
         )
