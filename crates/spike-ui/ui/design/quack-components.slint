@@ -1246,8 +1246,8 @@ component GridAppTile inherits Rectangle {
 }
 
 // Bounded Grid-Only Apps Launcher (pure #000000 canvas, NEVER shows character).
-// Strictly capped to 3×2 tiles in landscape (852×416px centered) and 2×3 tiles in portrait
-// (560×636px centered) so apps can never overflow screen edges regardless of installed count.
+// Strictly capped to 4×2 tiles in landscape (1132×412px centered) and 2×4 tiles in portrait
+// (556×844px centered) so apps can never overflow screen edges regardless of installed count.
 export component QuackAppsLauncher inherits Rectangle {
     in-out property <string> layout-mode: "grid";
     in-out property <int> focus-index: 0;
@@ -1262,10 +1262,10 @@ export component QuackAppsLauncher inherits Rectangle {
     callback talk-clicked();
 
     property <bool> portrait: root.width < root.height;
-    property <length> tile-w: root.portrait ? 268px : 268px;
+    property <length> tile-w: 268px;
     property <length> tile-h: 196px;
-    property <length> tile-gap: 24px;
-    property <int> max-cols: root.portrait ? 2 : 3;
+    property <length> tile-gap: 20px;
+    property <int> max-cols: root.portrait ? 2 : 4;
     property <length> grid-max-w: root.max-cols * root.tile-w + (root.max-cols - 1) * root.tile-gap;
 
     width: 100%;
@@ -1297,15 +1297,15 @@ export component QuackAppsLauncher inherits Rectangle {
         vertical-alignment: center;
     }
 
-    // ---- Bounded Centered Multi-Row Grid (Landscape: max 3×2 · Portrait: max 2×3) ----
+    // ---- Bounded Centered Multi-Row Grid (Landscape: max 4×2 · Portrait: max 2×4) ----
     Rectangle {
         x: (parent.width - min(root.grid-max-w, parent.width - 80px)) / 2;
-        y: root.portrait ? 212px : 132px;
+        y: root.portrait ? 148px : 132px;
         width: min(root.grid-max-w, parent.width - 80px);
-        height: root.portrait ? 636px : 416px;
+        height: root.portrait ? 844px : 416px;
         clip: true;
 
-        // Landscape: strictly max 3 columns × 2 rows (each row centered inside 852px safe stage).
+        // Landscape: strictly max 4 columns × 2 rows (each row centered inside 1132px safe stage).
         if !root.portrait: VerticalLayout {
             width: parent.width;
             height: parent.height;
@@ -1337,6 +1337,13 @@ export component QuackAppsLauncher inherits Rectangle {
                     label: "YouTube";
                     clicked => { root.app-opened("youtube"); }
                 }
+
+                GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.airplay;
+                    label: "AirPlay";
+                    clicked => { root.app-opened("airplay"); }
+                }
             }
 
             HorizontalLayout {
@@ -1345,9 +1352,9 @@ export component QuackAppsLauncher inherits Rectangle {
 
                 GridAppTile {
                     still: root.still;
-                    icon: QuackIcons.airplay;
-                    label: "AirPlay";
-                    clicked => { root.app-opened("airplay"); }
+                    icon: Icons.image-multiple-48;
+                    label: "Photos";
+                    clicked => { root.app-opened("photos"); }
                 }
 
                 if root.cameras-available: GridAppTile {
@@ -1366,7 +1373,7 @@ export component QuackAppsLauncher inherits Rectangle {
             }
         }
 
-        // Portrait: strictly max 2 columns × 3 rows (each row centered inside 560px safe stage).
+        // Portrait: strictly max 2 columns × ≤4 rows (each row centered inside 556px safe stage).
         if root.portrait: VerticalLayout {
             width: parent.width;
             height: parent.height;
@@ -1413,21 +1420,37 @@ export component QuackAppsLauncher inherits Rectangle {
                 }
                 if !root.ha-configured: GridAppTile {
                     still: root.still;
-                    icon: QuackIcons.settings-cog;
-                    label: "Settings";
-                    clicked => { root.app-opened("settings"); }
+                    icon: Icons.image-multiple-48;
+                    label: "Photos";
+                    clicked => { root.app-opened("photos"); }
                 }
             }
-            if root.ha-configured || root.cameras-available: HorizontalLayout {
+            HorizontalLayout {
                 spacing: root.tile-gap;
                 alignment: center;
+                if root.ha-configured: GridAppTile {
+                    still: root.still;
+                    icon: Icons.image-multiple-48;
+                    label: "Photos";
+                    clicked => { root.app-opened("photos"); }
+                }
                 if root.cameras-available: GridAppTile {
                     still: root.still;
                     icon: Icons.camera-44;
                     label: "Cameras";
                     clicked => { root.app-opened("cameras"); }
                 }
-                if root.ha-configured: GridAppTile {
+                if !(root.ha-configured && root.cameras-available): GridAppTile {
+                    still: root.still;
+                    icon: QuackIcons.settings-cog;
+                    label: "Settings";
+                    clicked => { root.app-opened("settings"); }
+                }
+            }
+            if root.ha-configured && root.cameras-available: HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+                GridAppTile {
                     still: root.still;
                     icon: QuackIcons.settings-cog;
                     label: "Settings";
@@ -4391,6 +4414,10 @@ export component QuackSettingsPage inherits Rectangle {
     in property <bool> camera-allow: false;
     in property <string> camera-status: "";
     callback camera-allow-changed(bool);
+    in-out property <bool> screensaver-enabled: false;
+    in property <string> screensaver-summary: "Off";
+    callback screensaver-enabled-changed(bool);
+    callback open-screensaver-setup();
     // Kept for backward compatibility; settings.undo is voice/MCP-only (no persistent top-right button).
     in property <bool> can-undo: true;
     in property <bool> still: false;
@@ -4844,6 +4871,94 @@ export component QuackSettingsPage inherits Rectangle {
                 toggled(allow) => {
                     root.camera-allow-changed(allow);
                 }
+            }
+        }
+    }
+
+    // ---- Row 4 Left (Landscape) / Row 8 (Portrait): Screen Saver card ----
+    Rectangle {
+        x: root.col-x;
+        y: root.portrait ? (root.camera-available ? 930px : 812px) : 458px;
+        width: root.col-w;
+        height: 104px;
+        border-radius: 24px;
+        background: screensaver-card-touch.pressed ? Theme.surface-2 : Theme.surface;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        screensaver-card-touch := TouchArea {
+            accessible-role: button;
+            accessible-label: "Screen Saver";
+            clicked => {
+                Feedback.tap();
+                root.open-screensaver-setup();
+            }
+        }
+
+        Text {
+            x: 24px;
+            y: 14px;
+            text: "SCREEN SAVER";
+            font-size: 14px;
+            font-weight: 500;
+            letter-spacing: 1.4px;
+            color: Theme.text-3;
+        }
+
+        Text {
+            x: 24px;
+            y: 48px;
+            width: parent.width - 232px;
+            text: root.screensaver-summary;
+            font-size: 20px;
+            font-weight: 500;
+            color: Theme.text;
+            overflow: elide;
+        }
+
+        Rectangle {
+            x: parent.width - 24px - 56px - 14px - 102px;
+            y: (parent.height - 44px) / 2;
+            width: 102px;
+            height: 44px;
+            border-radius: 22px;
+            transform-scale: configure-touch.pressed ? 0.96 : 1.0;
+            background: configure-touch.pressed ? Theme.surface-2 : #171920;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            animate transform-scale {
+                duration: root.still ? 0ms : 140ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "Set Up";
+                font-size: 20px;
+                font-weight: 500;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            configure-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.open-screensaver-setup();
+                }
+            }
+        }
+
+        QuackToggleSwitch {
+            x: parent.width - 24px - 56px;
+            y: (parent.height - 32px) / 2;
+            checked: root.screensaver-enabled;
+            still: root.still;
+            toggled(en) => {
+                root.screensaver-enabled = en;
+                root.screensaver-enabled-changed(en);
             }
         }
     }

@@ -50,6 +50,8 @@ use slint::{Color, Image};
 
 use crate::camera_ui::CameraPrivacyMonitor;
 use crate::config::{Config, FocusCfg, QuackWakeCfg};
+#[path = "screensaver_ui.rs"]
+mod screensaver_ui;
 use crate::core::{CoreEvent, MicControl, UiCommand, UiEvent};
 use crate::presence::{self, GatheringSpriteLoader, PresenceConfig, PresenceRoster, StageDirector, StageMood};
 use crate::ui::bidi::wrap_rtl_isolate;
@@ -129,6 +131,9 @@ pub struct QuackApplianceController {
     wake_enroll: Arc<Mutex<Option<Arc<WakeEnrollController>>>>,
     wake_toast: Arc<Mutex<Option<(String, Instant)>>>,
     youtube_pairing: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    screensaver_sync_notify: Arc<tokio::sync::Notify>,
+    screensaver_syncing: Arc<AtomicBool>,
+    photos_setup_requested: Arc<AtomicBool>,
     #[cfg(feature = "qa")]
     qa_tx: tokio::sync::mpsc::Sender<crate::quack_qa::Request>,
     #[cfg(feature = "qa")]
@@ -254,6 +259,8 @@ impl QuackApplianceController {
         let touch_runtime = Arc::clone(&runtime);
         let ui_dirty = Arc::new(AtomicBool::new(true));
         let touch_dirty = Arc::clone(&ui_dirty);
+        let photos_setup_requested = Arc::new(AtomicBool::new(false));
+        let touch_photos_setup = Arc::clone(&photos_setup_requested);
         tokio_rt.spawn(async move {
             while let Some((tool, args)) = touch_rx.recv().await {
                 let volume_only = tool == "settings.patch"
@@ -264,6 +271,12 @@ impl QuackApplianceController {
                     .await;
                 if !result.ok {
                     eprintln!("quack: {tool}: {}", result.output);
+                } else if tool == "app.open"
+                    && result.output.get("app").and_then(Value::as_str) == Some("photos")
+                    && result.output.get("screensaver_started").and_then(Value::as_bool)
+                        == Some(false)
+                {
+                    touch_photos_setup.store(true, Ordering::Release);
                 }
                 if !result.ok || !volume_only {
                     touch_dirty.store(true, Ordering::Release);
@@ -299,6 +312,9 @@ impl QuackApplianceController {
             ui_dirty,
             touch_tx,
             youtube_pairing: Mutex::new(None),
+            screensaver_sync_notify: Arc::new(tokio::sync::Notify::new()),
+            screensaver_syncing: Arc::new(AtomicBool::new(false)),
+            photos_setup_requested,
             mcp_server: Mutex::new(None),
             active_lyrics: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
@@ -337,6 +353,13 @@ impl QuackApplianceController {
         });
         controller.start_home_refresh(production.then(|| cfg.clone()));
         controller.start_camera_discovery(cfg, production);
+        screensaver_ui::spawn_periodic_sync(
+            &controller.tokio_rt,
+            Arc::clone(&controller.runtime.ctx.screensaver),
+            Arc::clone(&controller.screensaver_syncing),
+            Arc::clone(&controller.screensaver_sync_notify),
+            Arc::clone(&controller.ui_dirty),
+        );
         controller.runtime.ctx.attach_wake_backend(Arc::new(QuackWakeBackend {
             state_dir: controller.state_dir.clone(),
             character_dir: controller.character_dir.clone(),
@@ -823,6 +846,42 @@ impl QuackApplianceController {
 
     pub fn take_ui_dirty(&self) -> bool {
         self.ui_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn ui_dirty_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ui_dirty)
+    }
+
+    pub(crate) fn screensaver_syncing(&self) -> bool {
+        self.screensaver_syncing.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_photos_setup_requested(&self) -> bool {
+        self.photos_setup_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn trigger_screensaver_sync(&self) {
+        self.screensaver_sync_notify.notify_one();
+    }
+
+    pub(crate) fn trigger_screensaver_sync_via_tool(&self) {
+        if self.screensaver_syncing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.mark_ui_dirty();
+        let rt = Arc::clone(&self.runtime);
+        let syncing = Arc::clone(&self.screensaver_syncing);
+        let dirty = Arc::clone(&self.ui_dirty);
+        self.tokio_rt.spawn(async move {
+            let res = rt
+                .invoke(CallerPrincipal::TouchUi, "screensaver.sync_now", json!({}))
+                .await;
+            if !res.ok {
+                log::warn!("screensaver.sync_now failed: {}", res.output);
+            }
+            syncing.store(false, Ordering::Release);
+            dirty.store(true, Ordering::Release);
+        });
     }
 
     /// Substitutes the transport for the next real Core-triggered voice turn.
@@ -2689,6 +2748,7 @@ pub struct QuackUiDriver {
     last_state: character::State,
     last_portrait: bool,
     initialized: bool,
+    screensaver: screensaver_ui::ScreensaverUiState,
     #[cfg(feature = "qa")]
     qa: QaDriverState,
 }
@@ -2767,6 +2827,7 @@ impl QuackUiDriver {
             last_state: character::State::Idle,
             last_portrait: false,
             initialized: false,
+            screensaver: screensaver_ui::ScreensaverUiState::new(),
             #[cfg(feature = "qa")]
             qa: QaDriverState::default(),
         }
@@ -2828,6 +2889,15 @@ impl QuackUiDriver {
             let _ = tx.send(CoreEvent::Ui(UiEvent::Stop));
             c.invoke_touch("media.stop", json!({}));
         });
+        screensaver_ui::wire_screensaver_callbacks(
+            screen,
+            Arc::clone(&self.controller),
+            self.screensaver.worker_tx(),
+            self.screensaver.qr_stop_flag(),
+            self.screensaver.style_dirty_flag(),
+            self.screensaver.manual_scrub_flag(),
+            self.screensaver.undo_toast_flag(),
+        );
     }
 
     /// Apply manual brightness to the backlight in the same callback as the drag.
@@ -2851,6 +2921,13 @@ impl QuackUiDriver {
             self.project_sound_library_if_changed(screen);
         }
         self.project(screen);
+        self.screensaver.poll(
+            &self.controller,
+            screen,
+            crate::core::Phase::Home,
+            self.last_portrait,
+            true,
+        );
         self.initialized = true;
         self.last_sync = Instant::now();
     }
@@ -3005,6 +3082,8 @@ impl QuackUiDriver {
             self.forward_volume(settings.volume);
             self.projected_settings = Some(settings);
         }
+        self.screensaver
+            .poll(&self.controller, screen, phase, portrait, dirty);
         self.poll_stage_motion(screen);
         self.play_sound_when_quiet();
         // The queue also holds notifications emitted before the driver subscribed.
@@ -3163,6 +3242,8 @@ impl QuackUiDriver {
         }
         let _ = self.core_tx.send(CoreEvent::QaMirror(None));
         self.invoke_qa_restore("media.stop", json!({}));
+        self.invoke_qa_restore("screensaver.stop", json!({}));
+        self.controller.runtime().ctx.screensaver.stop_qr_link_session();
         self.prepare_sound();
         screen.clear_sounds_fullbleed();
         let s = &lease.saved_settings;
@@ -3197,6 +3278,14 @@ impl QuackUiDriver {
                 "character_heights_cm": heights,
                 "launcher": s.launcher,
                 "brightness": s.brightness,
+                "screensaver_enabled": s.screensaver_enabled,
+                "screensaver_idle_seconds": s.screensaver_idle_seconds,
+                "screensaver_slide_seconds": s.screensaver_slide_seconds,
+                "screensaver_style": s.screensaver_style,
+                "screensaver_album_mix": s.screensaver_album_mix,
+                "screensaver_show_clock": s.screensaver_show_clock,
+                "screensaver_show_caption": s.screensaver_show_caption,
+                "screensaver_on_this_day": s.screensaver_on_this_day,
             }),
         );
         self.invoke_qa_restore(
@@ -3464,6 +3553,18 @@ impl QuackUiDriver {
                 if let Some(obj) = tree.as_object_mut() {
                     obj.insert("page".into(), json!(screen.get_page()));
                     obj.insert("state".into(), json!(screen.get_state()));
+                    obj.insert(
+                        "screensaver_active".into(),
+                        json!(screen.get_quack_screensaver_active()),
+                    );
+                    obj.insert(
+                        "screensaver_setup_open".into(),
+                        json!(screen.get_quack_screensaver_setup_open()),
+                    );
+                    obj.insert(
+                        "screensaver_qr_open".into(),
+                        json!(screen.get_quack_screensaver_qr_open()),
+                    );
                 }
                 let _ = reply.send(Ok(tree));
             }
@@ -4283,7 +4384,8 @@ impl QuackUiDriver {
         }
 
         let settings = self.controller.runtime().ctx.settings.get();
-        if settings.active_app != self.last_active_app {
+        let app_changed = settings.active_app != self.last_active_app;
+        if app_changed {
             if let Some(page) = quack_app_to_slint_page(&settings.active_app) {
                 if is_sound_library_page(page) {
                     // Populate the library before publishing its visible route.
@@ -4292,6 +4394,13 @@ impl QuackUiDriver {
                 screen.set_page(page);
             }
             self.last_active_app = settings.active_app.clone();
+        }
+        if self.controller.take_photos_setup_requested()
+            || (app_changed
+                && settings.active_app == "photos"
+                && !self.screensaver.has_playable_photos())
+        {
+            screen.set_screensaver_setup_open(true);
         }
 
         self.forward_volume(settings.volume);
@@ -5233,6 +5342,7 @@ fn quack_app_to_slint_page(app: &str) -> Option<&'static str> {
         "youtube" => Some("youtube"),
         "airplay" => Some("airplay"),
         "music" => Some("music"),
+        "photos" => Some("home"),
         "timers" => Some("timers"),
         "settings" | "quack-settings" => Some("quack-settings"),
         "wake-words" | "wake_words" | "wakewords" => Some("wake-words"),
@@ -5542,6 +5652,9 @@ fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRunt
     rt_cfg.strict_disk_packs = true;
     rt_cfg.cameras_config = cfg.quack.cameras.clone();
     rt_cfg.music_config = cfg.quack.music.clone();
+    rt_cfg.screensaver_config = cfg.quack.screensaver.clone();
+    rt_cfg.screensaver_cache_dir = Some(cfg.state_dir().join("photos-cache"));
+    rt_cfg.screensaver_demo_fixtures = std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some();
     let decisions = quack_agent::decisions::DecisionSelector::from_config(&cfg.quack.decisions)
         .map(Arc::new);
     rt_cfg.visual_provider = Some(Arc::new(
@@ -6342,5 +6455,205 @@ path = "duck-2.wav"
             prepared.screen.get_sounds_subtitle().as_str(),
             "ברווז · Утка"
         );
+    }
+
+    #[test]
+    fn screensaver_decodes_off_ui_thread_sets_frame0_and_suppresses_in_sleep() {
+        use slint::Model as _;
+        let temp = TestDirectory::new("screensaver-ui");
+        let config = config(&temp.0);
+        let mut runtime = QuackRuntimeConfig::new(temp.0.clone());
+        runtime.screensaver_demo_fixtures = true;
+        runtime.screensaver_cache_dir = Some(temp.0.join("photos-cache"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.wire_callbacks(&prepared.screen);
+        driver.sync_now(&prepared.screen);
+
+        assert!(!prepared.screen.get_quack_screensaver_active());
+        assert_eq!(prepared.screen.get_quack_screensaver_albums().row_count(), 2);
+
+        // Start screensaver via tool; Frame 0 must arrive with decoded pixels under <16ms tick.
+        let res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "screensaver.start",
+            json!({}),
+        );
+        assert!(res.ok, "{}", res.output);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !prepared.screen.get_quack_screensaver_active() && Instant::now() < deadline {
+            let tick_start = Instant::now();
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            let elapsed = tick_start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(16),
+                "UI poll exceeded 16 ms budget ({elapsed:?})"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(prepared.screen.get_quack_screensaver_active());
+        assert!(
+            prepared.screen.get_quack_screensaver_slot_a().image.size().width > 0,
+            "Frame 0 must already have decoded pixels on slot_a"
+        );
+
+        // Sleep Focus immediately suppresses and stops the screensaver.
+        let sleep_res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "sleep" }),
+        );
+        assert!(sleep_res.ok, "{}", sleep_res.output);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(!prepared.screen.get_quack_screensaver_active());
+
+        // Verify Setup overlay and Settings Screen Saver card are reachable in qa.ui_tree.
+        #[cfg(feature = "qa")]
+        {
+            let off_res = controller.invoke_sync(
+                CallerPrincipal::TouchUi,
+                "focus.set",
+                json!({ "mode": "off" }),
+            );
+            assert!(off_res.ok, "{}", off_res.output);
+            Screen::set_still(&prepared.screen, true);
+            Screen::set_page(&prepared.screen, "quack-settings");
+            let _ = prepared.screen.window().take_snapshot();
+            let (settings_tree, _) = prepared.screen.qa_ui_tree();
+            let has_card = settings_tree["elements"].as_array().unwrap().iter().any(|el| {
+                el["label"].as_str() == Some("SCREEN SAVER")
+                    || el["id"].as_str().is_some_and(|id| id.contains("screensaver-card-touch"))
+            });
+            assert!(has_card, "Settings Screen Saver card missing from qa.ui_tree: {settings_tree}");
+
+            prepared.screen.set_screensaver_setup_open(true);
+            let _ = prepared.screen.window().take_snapshot();
+            let (setup_tree, _) = prepared.screen.qa_ui_tree();
+            let has_preview = setup_tree["elements"].as_array().unwrap().iter().any(|el| {
+                el["id"].as_str().is_some_and(|id| id.contains("preview-touch"))
+            });
+            let has_add_icloud = setup_tree["elements"].as_array().unwrap().iter().any(|el| {
+                el["id"].as_str().is_some_and(|id| id.contains("add-touch"))
+            });
+            assert!(has_preview && has_add_icloud, "Setup overlay controls missing from qa.ui_tree: {setup_tree}");
+        }
+    }
+
+    #[test]
+    fn photos_app_open_manual_scrub_320ms_and_hide_undo_toast_work() {
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+
+        // 1. With 0 photos configured, app.open("photos") opens Setup overlay cleanly.
+        {
+            let temp = TestDirectory::new("photos-empty");
+            let config = config(&temp.0);
+            let mut runtime = QuackRuntimeConfig::new(temp.0.clone());
+            runtime.screensaver_demo_fixtures = false;
+            runtime.screensaver_cache_dir = Some(temp.0.join("photos-cache"));
+            let controller =
+                QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+            let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+            let (core_tx, _) = std::sync::mpsc::channel();
+            let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+            driver.wire_callbacks(&prepared.screen);
+            driver.sync_now(&prepared.screen);
+
+            Screen::set_page(&prepared.screen, "apps");
+            let res = controller.invoke_sync(
+                CallerPrincipal::TouchUi,
+                "app.open",
+                json!({ "app": "photos" }),
+            );
+            assert!(res.ok, "{}", res.output);
+            assert_eq!(res.output["screensaver_started"], false);
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            assert_eq!(prepared.screen.get_page().as_str(), "home");
+            assert!(prepared.screen.get_quack_screensaver_setup_open());
+            assert!(!prepared.screen.get_quack_screensaver_active());
+        }
+
+        // Reset shared Slint screen state before part 2.
+        prepared.screen.set_screensaver_setup_open(false);
+        prepared.screen.set_screensaver_active(false);
+        Screen::set_page(&prepared.screen, "home");
+
+        // 2. With demo photos, app.open("photos") starts screensaver, manual scrub uses 320ms,
+        //    and hide/undo-hide drives hidden_count + toast state.
+        let temp = TestDirectory::new("photos-active");
+        let config = config(&temp.0);
+        let mut runtime = QuackRuntimeConfig::new(temp.0.clone());
+        runtime.screensaver_demo_fixtures = true;
+        runtime.screensaver_cache_dir = Some(temp.0.join("photos-cache"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.wire_callbacks(&prepared.screen);
+        driver.sync_now(&prepared.screen);
+
+        Screen::set_page(&prepared.screen, "apps");
+        let res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "app.open",
+            json!({ "app": "photos" }),
+        );
+        assert!(res.ok, "{}", res.output);
+        assert_eq!(res.output["screensaver_started"], true);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !prepared.screen.get_quack_screensaver_active() && Instant::now() < deadline {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(prepared.screen.get_quack_screensaver_active());
+        assert_eq!(prepared.screen.get_page().as_str(), "home");
+
+        let gen0 = prepared.screen.get_quack_screensaver_slide_gen();
+        prepared.screen.invoke_quack_screensaver_next();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while prepared.screen.get_quack_screensaver_slide_gen() == gen0 && Instant::now() < deadline {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(prepared.screen.get_quack_screensaver_slide_gen() > gen0);
+        assert_eq!(prepared.screen.get_quack_screensaver_transition_ms(), 320);
+
+        let gen1 = prepared.screen.get_quack_screensaver_slide_gen();
+        prepared.screen.invoke_quack_screensaver_hide_current();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (prepared.screen.get_quack_screensaver_hidden_count() != 1
+            || prepared.screen.get_quack_screensaver_slide_gen() == gen1)
+            && Instant::now() < deadline
+        {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(prepared.screen.get_quack_screensaver_hidden_count(), 1);
+        assert_eq!(
+            prepared.screen.get_quack_screensaver_toast().as_str(),
+            "Photo hidden"
+        );
+        assert!(prepared.screen.get_quack_screensaver_toast_undoable());
+        assert_eq!(prepared.screen.get_quack_screensaver_transition_ms(), 320);
+
+        prepared.screen.invoke_quack_screensaver_undo_hide();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while prepared.screen.get_quack_screensaver_hidden_count() != 0 && Instant::now() < deadline
+        {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(prepared.screen.get_quack_screensaver_hidden_count(), 0);
+        assert_eq!(
+            prepared.screen.get_quack_screensaver_toast().as_str(),
+            "Photo restored"
+        );
+        assert!(!prepared.screen.get_quack_screensaver_toast_undoable());
     }
 }

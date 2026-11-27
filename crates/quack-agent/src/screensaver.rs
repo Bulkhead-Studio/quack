@@ -1,0 +1,8153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Declarative multi-source Photos & Screensaver backend (ADR 0015 / ADR 0002 / ADR 0012).
+//!
+//! Supports:
+//! - Direct zero-login **Google Photos Shared Albums** (`photos.app.goo.gl` / `photos.google.com/share/`
+//!   HTML `AF_initDataCallback` parser), with strict HTTPS/host SSRF guards and bounded CDN fetches.
+//! - Direct zero-login Apple **iCloud Shared Albums** (`webstream` + `HTTP 330` shard discovery +
+//!   batched `webasseturls`), with strict token parsing, host-allowlist SSRF guards, decompression
+//!   bomb protection, EXIF/GPS/IPTC stripping, focal-point saliency, and strict revocation sync.
+//! - **Local Folder** photo albums (`.jpg`, `.jpeg`, `.png`, `.webp`).
+//! - Open **HTTP Plugin** (`GET {endpoint}/v1/photos`) with optional `${ENV_VAR}` bearer auth.
+//! - Ephemeral LAN QR setup server with one-time 128-bit nonce, 8 KiB body cap, and `0600`
+//!   dynamic album persistence.
+//! - Anti-pattern [`PhotoScheduler`] with "On This Day" priority round weaving, cycle-boundary
+//!   non-repeat, multi-album alternation, orientation-aware Smart Diptych pairing, and non-repeating
+//!   Ken Burns motion presets.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::io::Cursor;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{DynamicImage, ExtendedColorType, ImageReader, Rgb, RgbImage};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Url};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
+
+use crate::policy::sanitize_text;
+use crate::voice::ensure_rustls_crypto_provider;
+
+pub const DEFAULT_IDLE_SECONDS: u32 = 60;
+pub const DEFAULT_SLIDE_SECONDS: u32 = 18;
+pub const DEFAULT_CACHE_BUDGET_MIB: u32 = 64;
+pub const MIN_CACHE_BUDGET_MIB: u32 = 8;
+pub const MAX_CACHE_BUDGET_MIB: u32 = 512;
+pub const DEFAULT_POLL_MINUTES: u32 = 30;
+pub const DEFAULT_MAX_LONG_EDGE: u32 = 1600;
+pub const MAX_IMAGE_DIMENSION: u32 = 12_000;
+pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ASSET_BYTES: usize = 10 * 1024 * 1024;
+pub const ASSET_BATCH_CHUNK: usize = 32;
+pub const MANIFEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const ASSET_TIMEOUT: Duration = Duration::from_secs(20);
+pub const QR_LINK_TTL_SECONDS: i64 = 300;
+pub const QR_LINK_MAX_BODY_BYTES: usize = 8 * 1024;
+pub const DEFAULT_SHAREDSTREAMS_HOST: &str = "p01-sharedstreams.icloud.com";
+const SHOWN_FLUSH_BATCH: usize = 30;
+const ESTIMATED_CACHED_PHOTO_BYTES: u64 = 140 * 1024;
+const MAX_NEW_ARRIVAL_PREFETCH: usize = 8;
+
+#[derive(Debug, Error)]
+pub enum ScreensaverError {
+    #[error("invalid environment variable placeholder")]
+    InvalidPlaceholder,
+    #[error("required environment secret is missing or empty")]
+    MissingSecret,
+    #[error("invalid iCloud shared album token or link")]
+    InvalidToken,
+    #[error("rejected untrusted iCloud host")]
+    UntrustedHost,
+    #[error("invalid screensaver source or URL: {0}")]
+    InvalidSource(String),
+    #[error("album not found: {0}")]
+    AlbumNotFound(String),
+    #[error("image rejected: {0}")]
+    ImageRejected(String),
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("storage error: {0}")]
+    Storage(String),
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_idle_seconds() -> u32 {
+    DEFAULT_IDLE_SECONDS
+}
+
+const fn default_slide_seconds() -> u32 {
+    DEFAULT_SLIDE_SECONDS
+}
+
+fn default_style() -> String {
+    "memories".to_string()
+}
+
+fn default_album_mix() -> String {
+    "alternate".to_string()
+}
+
+const fn default_cache_budget_mib() -> u32 {
+    DEFAULT_CACHE_BUDGET_MIB
+}
+
+const fn default_priority_icloud() -> u32 {
+    10
+}
+
+const fn default_priority_google_photos() -> u32 {
+    15
+}
+
+const fn default_priority_local() -> u32 {
+    20
+}
+
+const fn default_priority_plugin() -> u32 {
+    30
+}
+
+const fn default_poll_minutes() -> u32 {
+    DEFAULT_POLL_MINUTES
+}
+
+/// Declarative `[quack.screensaver]` configuration.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScreensaverConfig {
+    pub enabled: bool,
+    #[serde(default = "default_idle_seconds")]
+    pub idle_seconds: u32,
+    #[serde(default = "default_slide_seconds")]
+    pub slide_seconds: u32,
+    #[serde(default = "default_style")]
+    pub style: String,
+    #[serde(default = "default_album_mix")]
+    pub album_mix: String,
+    #[serde(default = "default_true")]
+    pub show_clock: bool,
+    #[serde(default = "default_true")]
+    pub show_caption: bool,
+    #[serde(default = "default_cache_budget_mib")]
+    pub cache_budget_mib: u32,
+    #[serde(default = "default_true")]
+    pub respect_sleep_focus: bool,
+    #[serde(default = "default_true")]
+    pub on_this_day_priority: bool,
+    #[serde(default)]
+    pub sources: Vec<ScreensaverSourceConfig>,
+}
+
+impl Default for ScreensaverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_seconds: DEFAULT_IDLE_SECONDS,
+            slide_seconds: DEFAULT_SLIDE_SECONDS,
+            style: default_style(),
+            album_mix: default_album_mix(),
+            show_clock: true,
+            show_caption: true,
+            cache_budget_mib: DEFAULT_CACHE_BUDGET_MIB,
+            respect_sleep_focus: true,
+            on_this_day_priority: true,
+            sources: Vec::new(),
+        }
+    }
+}
+
+impl ScreensaverConfig {
+    pub fn effective_cache_budget_mib(&self) -> u32 {
+        self.cache_budget_mib
+            .clamp(MIN_CACHE_BUDGET_MIB, MAX_CACHE_BUDGET_MIB)
+    }
+
+    pub fn effective_cache_budget_bytes(&self) -> u64 {
+        u64::from(self.effective_cache_budget_mib()) * 1024 * 1024
+    }
+}
+
+impl fmt::Debug for ScreensaverConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScreensaverConfig")
+            .field("enabled", &self.enabled)
+            .field("idle_seconds", &self.idle_seconds)
+            .field("slide_seconds", &self.slide_seconds)
+            .field("style", &self.style)
+            .field("album_mix", &self.album_mix)
+            .field("show_clock", &self.show_clock)
+            .field("show_caption", &self.show_caption)
+            .field("cache_budget_mib", &self.effective_cache_budget_mib())
+            .field("respect_sleep_focus", &self.respect_sleep_focus)
+            .field("on_this_day_priority", &self.on_this_day_priority)
+            .field("sources", &self.sources)
+            .finish()
+    }
+}
+
+/// Declarative `[[quack.screensaver.sources]]` entry (ADR 0015).
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ScreensaverSourceConfig {
+    IcloudSharedAlbum {
+        id: String,
+        label: String,
+        token: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_priority_icloud")]
+        priority: u32,
+        #[serde(default = "default_poll_minutes")]
+        poll_minutes: u32,
+    },
+    GooglePhotosSharedAlbum {
+        id: String,
+        label: String,
+        share_url: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_priority_google_photos")]
+        priority: u32,
+        #[serde(default = "default_poll_minutes")]
+        poll_minutes: u32,
+    },
+    LocalFolder {
+        id: String,
+        label: String,
+        path: PathBuf,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_priority_local")]
+        priority: u32,
+    },
+    HttpPlugin {
+        id: String,
+        label: String,
+        endpoint: String,
+        #[serde(default)]
+        bearer_token: Option<String>,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_priority_plugin")]
+        priority: u32,
+        #[serde(default = "default_poll_minutes")]
+        poll_minutes: u32,
+    },
+}
+
+impl ScreensaverSourceConfig {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::IcloudSharedAlbum { id, .. }
+            | Self::GooglePhotosSharedAlbum { id, .. }
+            | Self::LocalFolder { id, .. }
+            | Self::HttpPlugin { id, .. } => id,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::IcloudSharedAlbum { label, .. }
+            | Self::GooglePhotosSharedAlbum { label, .. }
+            | Self::LocalFolder { label, .. }
+            | Self::HttpPlugin { label, .. } => label,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::IcloudSharedAlbum { .. } => "icloud_shared_album",
+            Self::GooglePhotosSharedAlbum { .. } => "google_photos_shared_album",
+            Self::LocalFolder { .. } => "local_folder",
+            Self::HttpPlugin { .. } => "http_plugin",
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        match self {
+            Self::IcloudSharedAlbum { enabled, .. }
+            | Self::GooglePhotosSharedAlbum { enabled, .. }
+            | Self::LocalFolder { enabled, .. }
+            | Self::HttpPlugin { enabled, .. } => *enabled,
+        }
+    }
+
+    pub fn priority(&self) -> u32 {
+        match self {
+            Self::IcloudSharedAlbum { priority, .. }
+            | Self::GooglePhotosSharedAlbum { priority, .. }
+            | Self::LocalFolder { priority, .. }
+            | Self::HttpPlugin { priority, .. } => *priority,
+        }
+    }
+}
+
+impl fmt::Debug for ScreensaverSourceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IcloudSharedAlbum {
+                id,
+                label,
+                token: _,
+                enabled,
+                priority,
+                poll_minutes,
+            } => f
+                .debug_struct("IcloudSharedAlbum")
+                .field("id", id)
+                .field("label", label)
+                .field("token", &"<redacted>")
+                .field("enabled", enabled)
+                .field("priority", priority)
+                .field("poll_minutes", poll_minutes)
+                .finish(),
+            Self::GooglePhotosSharedAlbum {
+                id,
+                label,
+                share_url: _,
+                enabled,
+                priority,
+                poll_minutes,
+            } => f
+                .debug_struct("GooglePhotosSharedAlbum")
+                .field("id", id)
+                .field("label", label)
+                .field("share_url", &"<redacted>")
+                .field("enabled", enabled)
+                .field("priority", priority)
+                .field("poll_minutes", poll_minutes)
+                .finish(),
+            Self::LocalFolder {
+                id,
+                label,
+                path,
+                enabled,
+                priority,
+            } => f
+                .debug_struct("LocalFolder")
+                .field("id", id)
+                .field("label", label)
+                .field("path", path)
+                .field("enabled", enabled)
+                .field("priority", priority)
+                .finish(),
+            Self::HttpPlugin {
+                id,
+                label,
+                endpoint,
+                bearer_token,
+                enabled,
+                priority,
+                poll_minutes,
+            } => f
+                .debug_struct("HttpPlugin")
+                .field("id", id)
+                .field("label", label)
+                .field("endpoint", endpoint)
+                .field(
+                    "bearer_token",
+                    &bearer_token.as_ref().map(|_| "<redacted>"),
+                )
+                .field("enabled", enabled)
+                .field("priority", priority)
+                .field("poll_minutes", poll_minutes)
+                .finish(),
+        }
+    }
+}
+
+/// Resolve an environment variable secret (`VAR_NAME` or `${VAR_NAME}`) without leaking its name or
+/// value in errors or logs.
+pub fn resolve_env_secret(var_name: &str) -> Result<String, ScreensaverError> {
+    let trimmed = var_name.trim();
+    let name = if trimmed.contains("${") {
+        let rest = trimmed
+            .strip_prefix("${")
+            .ok_or(ScreensaverError::InvalidPlaceholder)?;
+        let inner = rest
+            .strip_suffix('}')
+            .ok_or(ScreensaverError::InvalidPlaceholder)?;
+        if inner.contains("${") || inner.contains('}') {
+            return Err(ScreensaverError::InvalidPlaceholder);
+        }
+        inner
+    } else {
+        trimmed
+    };
+
+    let mut bytes = name.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        || !bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err(ScreensaverError::InvalidPlaceholder);
+    }
+
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or(ScreensaverError::MissingSecret)
+}
+
+fn resolve_secret_value(raw: &str) -> Result<String, ScreensaverError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ScreensaverError::MissingSecret);
+    }
+    if trimmed.contains("${") {
+        resolve_env_secret(trimmed)
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn is_valid_icloud_token(token: &str) -> bool {
+    (10..=48).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Parse and strictly validate an iCloud Shared Album token or share URL.
+///
+/// Accepts:
+/// - Bare token (`B0N59UlCqEPDuj`)
+/// - Legacy hash URL (`https://www.icloud.com/sharedalbum/#<TOKEN>`)
+/// - Post-2025 hashless URLs (`https://www.icloud.com/sharedalbum/<TOKEN>` and
+///   `https://photos.icloud.com/shared/album/<TOKEN>`, optional trailing `/` or query string).
+pub fn parse_icloud_shared_album_token(input: &str) -> Result<String, ScreensaverError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(ScreensaverError::InvalidToken);
+    }
+
+    if !trimmed.contains("://")
+        && !trimmed.contains('/')
+        && !trimmed.contains('#')
+        && !trimmed.contains('?')
+        && !trimmed.contains(':')
+        && !trimmed.chars().any(char::is_whitespace)
+    {
+        return is_valid_icloud_token(trimmed)
+            .then(|| trimmed.to_string())
+            .ok_or(ScreensaverError::InvalidToken);
+    }
+
+    let url = Url::parse(trimmed).map_err(|_| ScreensaverError::InvalidToken)?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return Err(ScreensaverError::InvalidToken);
+    }
+    let host = url
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or(ScreensaverError::InvalidToken)?;
+
+    let segments: Vec<&str> = url
+        .path_segments()
+        .ok_or(ScreensaverError::InvalidToken)?
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let token = match host.as_str() {
+        "www.icloud.com" | "icloud.com" => {
+            if segments.first().copied() != Some("sharedalbum") {
+                return Err(ScreensaverError::InvalidToken);
+            }
+            if let Some(frag) = url.fragment().filter(|f| !f.trim().is_empty()) {
+                if segments.len() != 1 {
+                    return Err(ScreensaverError::InvalidToken);
+                }
+                let raw_frag = frag.split('?').next().unwrap_or("");
+                raw_frag.trim_matches('/')
+            } else if segments.len() == 2 {
+                segments[1]
+            } else {
+                return Err(ScreensaverError::InvalidToken);
+            }
+        }
+        "photos.icloud.com" => {
+            if segments.len() != 3 || segments[0] != "shared" || segments[1] != "album" {
+                return Err(ScreensaverError::InvalidToken);
+            }
+            if url.fragment().is_some_and(|f| !f.trim().is_empty()) {
+                return Err(ScreensaverError::InvalidToken);
+            }
+            segments[2]
+        }
+        _ => return Err(ScreensaverError::InvalidToken),
+    };
+
+    is_valid_icloud_token(token)
+        .then(|| token.to_string())
+        .ok_or(ScreensaverError::InvalidToken)
+}
+
+/// Strictly validate `X-Apple-MMe-Host` (`^p[0-9]{1,3}-sharedstreams\.icloud\.com$`).
+pub fn validate_sharedstreams_host(host: &str) -> Result<String, ScreensaverError> {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+    {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    let rest = lower
+        .strip_prefix('p')
+        .and_then(|s| s.strip_suffix("-sharedstreams.icloud.com"))
+        .ok_or(ScreensaverError::UntrustedHost)?;
+    if !(1..=3).contains(&rest.len()) || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    Ok(lower)
+}
+
+/// Strictly validate iCloud CDN hostnames (`*.icloud-content.com` or `*.apple-cloudkit.com`).
+pub fn validate_icloud_cdn_host(host: &str) -> Result<String, ScreensaverError> {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.len() > 253
+        || lower.starts_with('.')
+        || lower.ends_with('.')
+        || lower.contains("..")
+        || lower
+            .bytes()
+            .any(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'))
+    {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    if lower.parse::<Ipv4Addr>().is_ok() {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    let prefix = lower
+        .strip_suffix(".icloud-content.com")
+        .or_else(|| lower.strip_suffix(".apple-cloudkit.com"))
+        .ok_or(ScreensaverError::UntrustedHost)?;
+    if prefix.is_empty() {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    for label in lower.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            || !label.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(ScreensaverError::UntrustedHost);
+        }
+    }
+    Ok(lower)
+}
+
+fn authority_has_explicit_port(raw: &str) -> bool {
+    raw.split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .is_some_and(|auth| {
+            let host_part = auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(auth);
+            host_part.contains(':')
+        })
+}
+
+fn is_valid_google_key_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Strictly parse and validate a Google Photos Shared Album link.
+///
+/// Accepts:
+/// - `https://photos.app.goo.gl/<alnum_- key>`
+/// - `https://photos.google.com/share/<id>?key=<key>` (and optional `/u/0/share/<id>...`)
+///
+/// Enforces `https` scheme only, no userinfo, no custom/explicit port, no fragments,
+/// strict host allowlist, and non-empty share path.
+pub fn parse_google_photos_share_url(input: &str) -> Result<String, ScreensaverError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+    {
+        return Err(ScreensaverError::InvalidSource(
+            "invalid Google Photos share URL".into(),
+        ));
+    }
+    if authority_has_explicit_port(trimmed) {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    let url = Url::parse(trimmed)
+        .map_err(|_| ScreensaverError::InvalidSource("invalid Google Photos share URL".into()))?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ScreensaverError::InvalidSource(
+            "Google Photos share URL must be clean https without userinfo, port, or fragment"
+                .into(),
+        ));
+    }
+
+    let host = url
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or(ScreensaverError::UntrustedHost)?;
+
+    let segments: Vec<&str> = url
+        .path_segments()
+        .ok_or_else(|| ScreensaverError::InvalidSource("invalid Google Photos path".into()))?
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() || segments.contains(&"..") || segments.contains(&".") {
+        return Err(ScreensaverError::InvalidSource(
+            "Google Photos share URL must have a valid non-empty path".into(),
+        ));
+    }
+
+    match host.as_str() {
+        "photos.app.goo.gl" => {
+            if segments.len() != 1 || !is_valid_google_key_segment(segments[0]) {
+                return Err(ScreensaverError::InvalidSource(
+                    "photos.app.goo.gl link must have a single valid key segment".into(),
+                ));
+            }
+        }
+        "photos.google.com" => {
+            let share_id = if segments.len() == 2 && segments[0] == "share" {
+                segments[1]
+            } else if segments.len() == 4
+                && segments[0] == "u"
+                && !segments[1].is_empty()
+                && segments[1].bytes().all(|b| b.is_ascii_digit())
+                && segments[2] == "share"
+            {
+                segments[3]
+            } else {
+                return Err(ScreensaverError::InvalidSource(
+                    "photos.google.com share link must use /share/<id> or /u/<n>/share/<id>".into(),
+                ));
+            };
+            if !is_valid_google_key_segment(share_id) {
+                return Err(ScreensaverError::InvalidSource(
+                    "invalid Google Photos share album id".into(),
+                ));
+            }
+            for (k, v) in url.query_pairs() {
+                if k == "key" && !is_valid_google_key_segment(&v) {
+                    return Err(ScreensaverError::InvalidSource(
+                        "invalid Google Photos share key parameter".into(),
+                    ));
+                }
+            }
+        }
+        _ => return Err(ScreensaverError::UntrustedHost),
+    }
+
+    Ok(url.to_string())
+}
+
+/// Strictly validate a Google Photos CDN image URL (`https://lh[0-9].googleusercontent.com/...`).
+///
+/// Enforces `https` only, no userinfo, no custom/explicit port, no fragment, host strictly matching
+/// `^lh[0-9]\.googleusercontent\.com$`, and a valid non-empty path without `..`.
+pub fn validate_google_cdn_url(url_str: &str) -> Result<Url, ScreensaverError> {
+    let trimmed = url_str.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+    {
+        return Err(ScreensaverError::InvalidSource(
+            "invalid or empty Google CDN URL".into(),
+        ));
+    }
+    if authority_has_explicit_port(trimmed) {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    let url = Url::parse(trimmed)
+        .map_err(|_| ScreensaverError::InvalidSource("invalid Google CDN URL".into()))?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+
+    let host = url
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or(ScreensaverError::UntrustedHost)?;
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    let valid_host = host.len() == "lh0.googleusercontent.com".len()
+        && host.starts_with("lh")
+        && host.as_bytes()[2].is_ascii_digit()
+        && &host[3..] == ".googleusercontent.com";
+    if !valid_host {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+
+    let path = url.path();
+    if path.is_empty()
+        || path == "/"
+        || !path.starts_with('/')
+        || path.contains("..")
+        || path.contains('\\')
+        || path.contains('@')
+    {
+        return Err(ScreensaverError::InvalidSource(
+            "invalid Google CDN image path".into(),
+        ));
+    }
+    let trimmed_path = path.trim_matches('/');
+    if trimmed_path.is_empty()
+        || trimmed_path == "pw"
+        || trimmed_path == "p"
+        || path.starts_with("/a/")
+        || path.starts_with("/a-/")
+    {
+        return Err(ScreensaverError::InvalidSource(
+            "Google CDN image path must reference a valid photo resource".into(),
+        ));
+    }
+
+    Ok(url)
+}
+
+/// Inspect image header dimensions BEFORE decoding full pixels to reject decompression bombs.
+pub fn validate_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), ScreensaverError> {
+    if bytes.is_empty() {
+        return Err(ScreensaverError::ImageRejected("empty image payload".into()));
+    }
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| ScreensaverError::ImageRejected(format!("unrecognized image header: {e}")))?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| ScreensaverError::ImageRejected(format!("invalid image header: {e}")))?;
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIMENSION
+        || height > MAX_IMAGE_DIMENSION
+        || (u64::from(width) * u64::from(height)) > MAX_IMAGE_PIXELS
+    {
+        return Err(ScreensaverError::ImageRejected(format!(
+            "image dimensions {width}x{height} exceed safe bounds"
+        )));
+    }
+    Ok((width, height))
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessedPhoto {
+    pub jpeg_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub focal_x: f32,
+    pub focal_y: f32,
+    pub sha256: String,
+}
+
+/// Validate size/dimensions, resize preserving aspect ratio, compute fast focal saliency, and
+/// re-encode as a clean JPEG with zero EXIF/GPS/IPTC metadata.
+pub fn process_and_strip_photo(
+    raw_bytes: &[u8],
+    max_long_edge: u32,
+) -> Result<ProcessedPhoto, ScreensaverError> {
+    if raw_bytes.len() > MAX_ASSET_BYTES {
+        return Err(ScreensaverError::ImageRejected(format!(
+            "asset exceeds {} byte limit",
+            MAX_ASSET_BYTES
+        )));
+    }
+    let _ = validate_image_dimensions(raw_bytes)?;
+    let decoded = ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .map_err(|e| ScreensaverError::ImageRejected(format!("guess format: {e}")))?
+        .decode()
+        .map_err(|e| ScreensaverError::ImageRejected(format!("decode image: {e}")))?;
+
+    let target_edge = if max_long_edge == 0 {
+        DEFAULT_MAX_LONG_EDGE
+    } else {
+        max_long_edge
+    };
+    let resized: DynamicImage = if decoded.width().max(decoded.height()) > target_edge {
+        decoded.resize(target_edge, target_edge, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let width = resized.width();
+    let height = resized.height();
+    let (focal_x, focal_y) = compute_focal_saliency(&resized);
+
+    let rgb = resized.to_rgb8();
+    let mut jpeg_bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg_bytes, 86)
+        .encode(rgb.as_raw(), width, height, ExtendedColorType::Rgb8)
+        .map_err(|e| ScreensaverError::ImageRejected(format!("encode clean jpeg: {e}")))?;
+
+    let sha256 = sha256_hex(&jpeg_bytes);
+    Ok(ProcessedPhoto {
+        jpeg_bytes,
+        width,
+        height,
+        focal_x,
+        focal_y,
+        sha256,
+    })
+}
+
+fn compute_focal_saliency(img: &DynamicImage) -> (f32, f32) {
+    let thumb = img.resize_exact(64, 64, FilterType::Triangle).to_rgb8();
+    let luma = |x: u32, y: u32| -> f32 {
+        let p = thumb.get_pixel(x, y).0;
+        0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])
+    };
+
+    let mut weight_sum = 0.0_f64;
+    let mut wx_sum = 0.0_f64;
+    let mut wy_sum = 0.0_f64;
+
+    for y in 1..63_u32 {
+        for x in 1..63_u32 {
+            let gx = (luma(x + 1, y) - luma(x - 1, y)).abs();
+            let gy = (luma(x, y + 1) - luma(x, y - 1)).abs();
+            let edge = f64::from(gx + gy);
+
+            let p = thumb.get_pixel(x, y).0;
+            let r = p[0];
+            let g = p[1];
+            let b = p[2];
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let skin_bonus = if r > 95
+                && g > 40
+                && b > 20
+                && r > g
+                && r > b
+                && (r - g) > 15
+                && (max_c - min_c) > 15
+            {
+                28.0_f64
+            } else {
+                0.0_f64
+            };
+
+            let nx = f64::from(x) / 63.0;
+            let ny = f64::from(y) / 63.0;
+            let dx = (nx - 0.5).abs() * 2.0;
+            let dy = (ny - 0.5).abs() * 2.0;
+            let center_bias = (1.15 - 0.35 * (dx * dx + dy * dy)).max(0.4);
+
+            let w = (edge + skin_bonus) * center_bias;
+            if w > 1.0 {
+                weight_sum += w;
+                wx_sum += w * nx;
+                wy_sum += w * ny;
+            }
+        }
+    }
+
+    if weight_sum <= 1e-3 {
+        return (0.5, 0.5);
+    }
+    let fx = (wx_sum / weight_sum).clamp(0.1, 0.9) as f32;
+    let fy = (wy_sum / weight_sum).clamp(0.1, 0.9) as f32;
+    (fx, fy)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhotoAsset {
+    pub guid: String,
+    pub checksum: String,
+    pub caption: String,
+    pub taken_at_epoch: i64,
+    pub width: u32,
+    pub height: u32,
+    pub media_type: String,
+    #[serde(default)]
+    pub location_label: String,
+    #[serde(default)]
+    pub derivative_id: Option<String>,
+    #[serde(default)]
+    pub local_path: Option<PathBuf>,
+    #[serde(default)]
+    pub plugin_url: Option<String>,
+    #[serde(default)]
+    pub people: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhotoManifest {
+    pub album_id: String,
+    pub album_name: String,
+    pub cursor: Option<String>,
+    pub resolved_shard_host: Option<String>,
+    pub assets: Vec<PhotoAsset>,
+}
+
+#[async_trait]
+pub trait PhotoProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn kind(&self) -> &'static str;
+    fn label(&self) -> &str;
+    fn priority(&self) -> u32;
+
+    async fn sync_manifest(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<PhotoManifest, ScreensaverError>;
+
+    async fn fetch_asset(
+        &self,
+        asset: &PhotoAsset,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ScreensaverError>;
+
+    async fn fetch_assets_batch(
+        &self,
+        assets: &[PhotoAsset],
+        max_bytes: usize,
+    ) -> Vec<(String, Result<Vec<u8>, ScreensaverError>)> {
+        let mut results = Vec::with_capacity(assets.len());
+        for asset in assets {
+            let res = self.fetch_asset(asset, max_bytes).await;
+            results.push((asset.guid.clone(), res));
+        }
+        results
+    }
+}
+
+fn build_http_client(timeout: Duration) -> Client {
+    ensure_rustls_crypto_provider();
+    Client::builder()
+        .redirect(Policy::none())
+        .timeout(timeout)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+async fn read_response_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ScreensaverError> {
+    if let Some(len) = response.content_length()
+        && len > limit as u64
+    {
+        return Err(ScreensaverError::Network(format!(
+            "response content-length {len} exceeds {limit} byte limit"
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| ScreensaverError::Network(format!("read response chunk: {e}")))?
+    {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return Err(ScreensaverError::Network(format!(
+                "response body exceeds {limit} byte limit"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn deserialize_opt_u32_or_str<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+        Some(Value::String(s)) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    })
+}
+
+fn deserialize_opt_u64_or_str<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct WebstreamDerivative {
+    #[serde(default)]
+    checksum: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u32_or_str")]
+    width: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_opt_u32_or_str")]
+    height: Option<u32>,
+    #[serde(default, rename = "fileSize", deserialize_with = "deserialize_opt_u64_or_str")]
+    file_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebstreamPhoto {
+    #[serde(default, rename = "photoGuid")]
+    photo_guid: String,
+    #[serde(default)]
+    caption: Option<String>,
+    #[serde(default, rename = "dateCreated")]
+    date_created: Option<String>,
+    #[serde(default, rename = "batchDateCreated")]
+    batch_date_created: Option<String>,
+    #[serde(default, rename = "mediaAssetType")]
+    media_asset_type: Option<String>,
+    #[serde(default)]
+    derivatives: BTreeMap<String, WebstreamDerivative>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebstreamResponse {
+    #[serde(default, rename = "streamName")]
+    stream_name: Option<String>,
+    #[serde(default, rename = "streamCtag")]
+    stream_ctag: Option<String>,
+    #[serde(default)]
+    photos: Vec<WebstreamPhoto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebassetLocation {
+    #[serde(default)]
+    hosts: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebassetItem {
+    #[serde(default)]
+    url_location: String,
+    #[serde(default)]
+    url_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebassetResponse {
+    #[serde(default)]
+    locations: HashMap<String, WebassetLocation>,
+    #[serde(default)]
+    items: HashMap<String, WebassetItem>,
+}
+
+fn is_video_derivative_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower.ends_with('p') && lower[..lower.len().saturating_sub(1)].bytes().all(|b| b.is_ascii_digit())
+        || lower.contains("video")
+        || lower.contains("mpeg")
+        || lower.contains("mov")
+}
+
+fn select_image_derivative(photo: &WebstreamPhoto) -> Option<(String, &WebstreamDerivative)> {
+    let is_video_asset = photo
+        .media_asset_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("video"));
+
+    let mut candidates: Vec<(&String, &WebstreamDerivative)> = photo
+        .derivatives
+        .iter()
+        .filter(|(k, d)| {
+            if d.checksum.trim().is_empty() {
+                return false;
+            }
+            if is_video_derivative_key(k) {
+                return false;
+            }
+            if is_video_asset {
+                let kl = k.to_ascii_lowercase();
+                let is_poster_key = kl.contains("poster")
+                    || kl.bytes().all(|b| b.is_ascii_digit());
+                if !is_poster_key {
+                    return false;
+                }
+            }
+            d.width.unwrap_or(0) > 0 && d.height.unwrap_or(0) > 0
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Prefer smallest image derivative with max(w, h) >= 1280.
+    let mut hi_res: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|(_, d)| d.width.unwrap_or(0).max(d.height.unwrap_or(0)) >= 1280)
+        .collect();
+    if !hi_res.is_empty() {
+        hi_res.sort_by_key(|(_, d)| {
+            let w = d.width.unwrap_or(0);
+            let h = d.height.unwrap_or(0);
+            (
+                w.max(h),
+                u64::from(w) * u64::from(h),
+                d.file_size.unwrap_or(u64::MAX),
+            )
+        });
+        let (k, d) = hi_res[0];
+        return Some((k.clone(), d));
+    }
+
+    // Fallback: largest image derivative available.
+    candidates.sort_by_key(|(_, d)| {
+        let w = d.width.unwrap_or(0);
+        let h = d.height.unwrap_or(0);
+        (w.max(h), u64::from(w) * u64::from(h))
+    });
+    let (k, d) = candidates.pop()?;
+    Some((k.clone(), d))
+}
+
+fn parse_icloud_timestamp(raw: Option<&str>) -> i64 {
+    raw.and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|dt| dt.timestamp())
+        .unwrap_or(0)
+}
+
+/// Direct zero-login Apple iCloud Shared Album provider (`sharedstreams` web API).
+pub struct IcloudSharedAlbumProvider {
+    id: String,
+    label: String,
+    token_raw: String,
+    priority: u32,
+    shard_host: Mutex<String>,
+    base_url_override: Option<String>,
+    manifest_client: Client,
+    asset_client: Client,
+}
+
+impl fmt::Debug for IcloudSharedAlbumProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IcloudSharedAlbumProvider")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("token", &"<redacted>")
+            .field("priority", &self.priority)
+            .field("has_base_url_override", &self.base_url_override.is_some())
+            .finish()
+    }
+}
+
+impl IcloudSharedAlbumProvider {
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        token_or_env: impl Into<String>,
+        priority: u32,
+        cached_shard_host: Option<&str>,
+        base_url_override: Option<String>,
+    ) -> Result<Self, ScreensaverError> {
+        let initial_host = match cached_shard_host {
+            Some(h) if !h.trim().is_empty() => validate_sharedstreams_host(h)?,
+            _ => DEFAULT_SHAREDSTREAMS_HOST.to_string(),
+        };
+        Ok(Self {
+            id: id.into(),
+            label: label.into(),
+            token_raw: token_or_env.into(),
+            priority,
+            shard_host: Mutex::new(initial_host),
+            base_url_override,
+            manifest_client: build_http_client(MANIFEST_TIMEOUT),
+            asset_client: build_http_client(ASSET_TIMEOUT),
+        })
+    }
+
+    fn resolve_token(&self) -> Result<String, ScreensaverError> {
+        let secret = resolve_secret_value(&self.token_raw)?;
+        parse_icloud_shared_album_token(&secret)
+    }
+
+    fn endpoint_url(&self, shard_host: &str, token: &str, path: &str) -> Result<Url, ScreensaverError> {
+        let suffix = format!("/{token}/sharedstreams/{path}");
+        if let Some(base) = &self.base_url_override {
+            let base_url = Url::parse(base)
+                .map_err(|_| ScreensaverError::InvalidSource("invalid mock base url".into()))?;
+            base_url
+                .join(&suffix)
+                .map_err(|_| ScreensaverError::InvalidSource("invalid mock path".into()))
+        } else {
+            let valid_host = validate_sharedstreams_host(shard_host)?;
+            Url::parse(&format!("https://{valid_host}{suffix}"))
+                .map_err(|_| ScreensaverError::UntrustedHost)
+        }
+    }
+
+    async fn post_sharedstreams(
+        &self,
+        token: &str,
+        endpoint_name: &str,
+        body: &Value,
+    ) -> Result<(Vec<u8>, String), ScreensaverError> {
+        for attempt in 0..2 {
+            let current_host = self.shard_host.lock().unwrap().clone();
+            let url = self.endpoint_url(&current_host, token, endpoint_name)?;
+            let resp = self
+                .manifest_client
+                .post(url)
+                .header("Origin", "https://www.icloud.com")
+                .header("Referer", "https://www.icloud.com/")
+                .header("Content-Type", "text/plain")
+                .json(body)
+                .send()
+                .await
+                .map_err(|e| ScreensaverError::Network(format!("sharedstreams request failed: {e}")))?;
+
+            if resp.status().as_u16() == 330 && attempt == 0 {
+                let header_host = resp
+                    .headers()
+                    .get("x-apple-mme-host")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body_bytes = read_response_limited(resp, 16 * 1024).await.unwrap_or_default();
+                let body_host = serde_json::from_slice::<Value>(&body_bytes)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("X-Apple-MMe-Host")
+                            .or_else(|| v.get("x-apple-mme-host"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    });
+                let next_host = header_host
+                    .or(body_host)
+                    .ok_or(ScreensaverError::UntrustedHost)?;
+                let validated = validate_sharedstreams_host(&next_host)?;
+                *self.shard_host.lock().unwrap() = validated;
+                continue;
+            }
+
+            if !resp.status().is_success() {
+                return Err(ScreensaverError::Network(format!(
+                    "sharedstreams {endpoint_name} HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+            let bytes = read_response_limited(resp, MAX_MANIFEST_BYTES).await?;
+            let resolved = self.shard_host.lock().unwrap().clone();
+            return Ok((bytes, resolved));
+        }
+
+        Err(ScreensaverError::Network(
+            "sharedstreams exceeded HTTP 330 redirect limit".into(),
+        ))
+    }
+
+    async fn fetch_webasseturls_chunk(
+        &self,
+        token: &str,
+        chunk: &[PhotoAsset],
+    ) -> Result<WebassetResponse, ScreensaverError> {
+        let guids: Vec<&str> = chunk.iter().map(|a| a.guid.as_str()).collect();
+        let body = json!({ "photoGuids": guids });
+        let (bytes, _) = self.post_sharedstreams(token, "webasseturls", &body).await?;
+        serde_json::from_slice::<WebassetResponse>(&bytes)
+            .map_err(|e| ScreensaverError::Network(format!("parse webasseturls json: {e}")))
+    }
+
+    async fn download_cdn_item(
+        &self,
+        resp_meta: &WebassetResponse,
+        checksum: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ScreensaverError> {
+        let item = resp_meta
+            .items
+            .get(checksum)
+            .ok_or_else(|| ScreensaverError::Network("missing checksum in webasseturls".into()))?;
+        let raw_host = resp_meta
+            .locations
+            .get(&item.url_location)
+            .and_then(|loc| loc.hosts.first())
+            .map(String::as_str)
+            .unwrap_or(item.url_location.as_str());
+
+        let valid_cdn_host = validate_icloud_cdn_host(raw_host)?;
+        if !item.url_path.starts_with('/') || item.url_path.contains('@') {
+            return Err(ScreensaverError::UntrustedHost);
+        }
+
+        let target_url = if let Some(base) = &self.base_url_override {
+            let base_url = Url::parse(base)
+                .map_err(|_| ScreensaverError::InvalidSource("invalid mock base url".into()))?;
+            base_url
+                .join(&item.url_path)
+                .map_err(|_| ScreensaverError::InvalidSource("invalid mock cdn path".into()))?
+        } else {
+            Url::parse(&format!("https://{valid_cdn_host}{}", item.url_path))
+                .map_err(|_| ScreensaverError::UntrustedHost)?
+        };
+
+        let resp = self
+            .asset_client
+            .get(target_url)
+            .send()
+            .await
+            .map_err(|e| ScreensaverError::Network(format!("cdn download failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(ScreensaverError::Network(format!(
+                "cdn download HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        read_response_limited(resp, max_bytes.min(MAX_ASSET_BYTES)).await
+    }
+}
+
+#[async_trait]
+impl PhotoProvider for IcloudSharedAlbumProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "icloud_shared_album"
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn priority(&self) -> u32 {
+        self.priority
+    }
+
+    async fn sync_manifest(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<PhotoManifest, ScreensaverError> {
+        let token = self.resolve_token()?;
+        let body = json!({ "streamCtag": cursor });
+        let (bytes, resolved_host) = self.post_sharedstreams(&token, "webstream", &body).await?;
+        let parsed: WebstreamResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| ScreensaverError::Network(format!("parse webstream json: {e}")))?;
+
+        let mut assets = Vec::new();
+        for photo in &parsed.photos {
+            if photo.photo_guid.trim().is_empty() {
+                continue;
+            }
+            let Some((deriv_key, deriv)) = select_image_derivative(photo) else {
+                continue;
+            };
+            let caption = sanitize_text(photo.caption.as_deref().unwrap_or(""), 240)
+                .trim()
+                .to_string();
+            let taken_at = parse_icloud_timestamp(
+                photo
+                    .date_created
+                    .as_deref()
+                    .or(photo.batch_date_created.as_deref()),
+            );
+            assets.push(PhotoAsset {
+                guid: photo.photo_guid.clone(),
+                checksum: deriv.checksum.clone(),
+                caption,
+                taken_at_epoch: taken_at,
+                width: deriv.width.unwrap_or(0),
+                height: deriv.height.unwrap_or(0),
+                media_type: "image".to_string(),
+                location_label: String::new(),
+                derivative_id: Some(deriv_key),
+                local_path: None,
+                plugin_url: None,
+                people: Vec::new(),
+            });
+        }
+
+        let album_name = parsed
+            .stream_name
+            .as_deref()
+            .map(|s| sanitize_text(s, 96).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.label.clone());
+
+        Ok(PhotoManifest {
+            album_id: self.id.clone(),
+            album_name,
+            cursor: parsed.stream_ctag,
+            resolved_shard_host: Some(resolved_host),
+            assets,
+        })
+    }
+
+    async fn fetch_asset(
+        &self,
+        asset: &PhotoAsset,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ScreensaverError> {
+        let token = self.resolve_token()?;
+        let meta = self
+            .fetch_webasseturls_chunk(&token, std::slice::from_ref(asset))
+            .await?;
+        self.download_cdn_item(&meta, &asset.checksum, max_bytes).await
+    }
+
+    async fn fetch_assets_batch(
+        &self,
+        assets: &[PhotoAsset],
+        max_bytes: usize,
+    ) -> Vec<(String, Result<Vec<u8>, ScreensaverError>)> {
+        let token = match self.resolve_token() {
+            Ok(t) => t,
+            Err(_e) => {
+                return assets
+                    .iter()
+                    .map(|a| (a.guid.clone(), Err(ScreensaverError::InvalidToken)))
+                    .collect();
+            }
+        };
+
+        let mut out = Vec::with_capacity(assets.len());
+        for chunk in assets.chunks(ASSET_BATCH_CHUNK) {
+            match self.fetch_webasseturls_chunk(&token, chunk).await {
+                Ok(meta) => {
+                    for asset in chunk {
+                        let res = self.download_cdn_item(&meta, &asset.checksum, max_bytes).await;
+                        out.push((asset.guid.clone(), res));
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    for asset in chunk {
+                        out.push((asset.guid.clone(), Err(ScreensaverError::Network(msg.clone()))));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Parsed photo item extracted from a Google Photos Shared Album page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoogleSharedPhotoEntry {
+    pub guid: String,
+    pub base_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub taken_at_epoch: i64,
+    pub caption: String,
+}
+
+fn strip_google_cdn_size_suffix(raw: &str) -> String {
+    let without_query = raw.split('?').next().unwrap_or(raw).trim();
+    if let Some(slash_pos) = without_query.rfind('/') {
+        let (prefix, last_seg) = without_query.split_at(slash_pos + 1);
+        if let Some(eq_pos) = last_seg.find('=') {
+            return format!("{prefix}{}", &last_seg[..eq_pos]);
+        }
+    }
+    without_query.to_string()
+}
+
+fn is_google_photo_candidate_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return false;
+    }
+    let Ok(url) = Url::parse(trimmed) else {
+        return false;
+    };
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let path = url.path();
+    if path.is_empty() || path == "/" || path.contains("..") || path.contains('\\') {
+        return false;
+    }
+    if host.ends_with(".googleusercontent.com") {
+        // Ignore user avatar/profile icons (/a/ or /a-/).
+        return !path.starts_with("/a/") && !path.starts_with("/a-/");
+    }
+    matches!(host.as_str(), "127.0.0.1" | "localhost")
+}
+
+fn extract_creation_epoch_from_slice(items: &[Value]) -> i64 {
+    for val in items {
+        if let Some(ms) = val.as_i64()
+            && ms > 1_000_000_000_000
+        {
+            return ms / 1000;
+        }
+    }
+    0
+}
+
+fn extract_balanced_json_slice(s: &str) -> Option<&str> {
+    let open = s.as_bytes().first().copied()?;
+    let close = match open {
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&s[..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn collect_google_entries_from_value(
+    val: &Value,
+    seen_guids: &mut HashSet<String>,
+    out: &mut Vec<GoogleSharedPhotoEntry>,
+) {
+    match val {
+        Value::Array(arr) => {
+            // Shape 1: ["<UID>", ["https://lh<N>.googleusercontent.com/pw/<TOKEN>", <W>, <H>, ...], <CREATION_MS>, ...]
+            if arr.len() >= 2
+                && let Some(uid) = arr[0].as_str().map(str::trim)
+                && !uid.is_empty()
+                && !uid.contains("://")
+                && !uid.starts_with('/')
+                && let Some(media) = arr[1].as_array()
+                && let Some(raw_url) = media.first().and_then(Value::as_str)
+                && is_google_photo_candidate_url(raw_url)
+            {
+                let base_url = strip_google_cdn_size_suffix(raw_url);
+                let width = media
+                    .get(1)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let height = media
+                    .get(2)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let taken_at_epoch =
+                    extract_creation_epoch_from_slice(&arr[2..arr.len().min(6)]);
+                if seen_guids.insert(uid.to_string()) {
+                    out.push(GoogleSharedPhotoEntry {
+                        guid: uid.to_string(),
+                        base_url,
+                        width,
+                        height,
+                        taken_at_epoch,
+                        caption: String::new(),
+                    });
+                }
+                return;
+            }
+
+            // Shape 2a: [["https://lh<N>.googleusercontent.com/pw/<TOKEN>", <W>, <H>], <CREATION_MS>, ...]
+            if arr.len() >= 2
+                && let Some(media) = arr[0].as_array()
+                && let Some(raw_url) = media.first().and_then(Value::as_str)
+                && is_google_photo_candidate_url(raw_url)
+            {
+                let base_url = strip_google_cdn_size_suffix(raw_url);
+                let url_path = Url::parse(&base_url)
+                    .map(|u| u.path().to_string())
+                    .unwrap_or_else(|_| base_url.clone());
+                let guid = format!("gp-{}", &sha256_hex(url_path.as_bytes())[..24]);
+                let width = media
+                    .get(1)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let height = media
+                    .get(2)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let taken_at_epoch =
+                    extract_creation_epoch_from_slice(&arr[1..arr.len().min(6)]);
+                if seen_guids.insert(guid.clone()) {
+                    out.push(GoogleSharedPhotoEntry {
+                        guid,
+                        base_url,
+                        width,
+                        height,
+                        taken_at_epoch,
+                        caption: String::new(),
+                    });
+                }
+                return;
+            }
+
+            // Shape 2b: ["https://lh<N>.googleusercontent.com/pw/<TOKEN>", <W>, <H>, ...] (omitted UID)
+            if let Some(raw_url) = arr.first().and_then(Value::as_str)
+                && is_google_photo_candidate_url(raw_url)
+            {
+                let base_url = strip_google_cdn_size_suffix(raw_url);
+                let url_path = Url::parse(&base_url)
+                    .map(|u| u.path().to_string())
+                    .unwrap_or_else(|_| base_url.clone());
+                let guid = format!("gp-{}", &sha256_hex(url_path.as_bytes())[..24]);
+                let width = arr
+                    .get(1)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let height = arr
+                    .get(2)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let taken_at_epoch =
+                    extract_creation_epoch_from_slice(&arr[3..arr.len().min(7)]);
+                if seen_guids.insert(guid.clone()) {
+                    out.push(GoogleSharedPhotoEntry {
+                        guid,
+                        base_url,
+                        width,
+                        height,
+                        taken_at_epoch,
+                        caption: String::new(),
+                    });
+                }
+                return;
+            }
+
+            for item in arr {
+                collect_google_entries_from_value(item, seen_guids, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_google_entries_from_value(v, seen_guids, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pure-Rust `AF_initDataCallback` / embedded JSON parser for Google Photos Shared Album HTML.
+pub fn parse_google_photos_share_html(html: &str) -> Vec<GoogleSharedPhotoEntry> {
+    let mut entries = Vec::new();
+    let mut seen_guids = HashSet::new();
+
+    // 1. Primary path: scan AF_initDataCallback(...) blocks and parse their `data:` JSON payloads.
+    let mut search_from = 0usize;
+    while let Some(rel) = html[search_from..].find("AF_initDataCallback(") {
+        let block_start = search_from + rel + "AF_initDataCallback(".len();
+        let tail = &html[block_start..];
+        let mut cursor = 0usize;
+        let mut parsed_block = false;
+        while let Some(data_rel) = tail[cursor..].find("data") {
+            let after_key = &tail[cursor + data_rel + 4..];
+            let trimmed_key = after_key.trim_start_matches('"').trim_start();
+            if let Some(after_colon) = trimmed_key.strip_prefix(':') {
+                let mut rhs = after_colon.trim_start();
+                if let Some(fn_rest) = rhs.strip_prefix("function")
+                    && let Some(ret_pos) = fn_rest.find("return")
+                {
+                    rhs = fn_rest[ret_pos + "return".len()..].trim_start();
+                }
+                if let Some(json_slice) = extract_balanced_json_slice(rhs)
+                    && let Ok(val) = serde_json::from_str::<Value>(json_slice)
+                {
+                    collect_google_entries_from_value(&val, &mut seen_guids, &mut entries);
+                    parsed_block = true;
+                    break;
+                }
+            }
+            cursor += data_rel + 4;
+            if cursor > 512 {
+                break;
+            }
+        }
+        if !parsed_block
+            && let Some(arr_pos) = tail.find('[')
+            && arr_pos < 256
+            && let Some(json_slice) = extract_balanced_json_slice(&tail[arr_pos..])
+            && let Ok(val) = serde_json::from_str::<Value>(json_slice)
+        {
+            collect_google_entries_from_value(&val, &mut seen_guids, &mut entries);
+        }
+        search_from = block_start;
+    }
+
+    // 2. Fallback: scan embedded top-level JSON arrays if no AF_initDataCallback entries matched.
+    if entries.is_empty() {
+        let mut idx = 0usize;
+        while let Some(rel) = html[idx..].find('[') {
+            let pos = idx + rel;
+            if let Some(json_slice) = extract_balanced_json_slice(&html[pos..]) {
+                if (json_slice.contains("googleusercontent.com")
+                    || json_slice.contains("/pw/")
+                    || json_slice.contains("/p/"))
+                    && let Ok(val) = serde_json::from_str::<Value>(json_slice)
+                {
+                    collect_google_entries_from_value(&val, &mut seen_guids, &mut entries);
+                }
+                idx = pos + json_slice.len();
+            } else {
+                idx = pos + 1;
+            }
+        }
+    }
+
+    entries
+}
+
+fn unescape_basic_html_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+}
+
+fn extract_html_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let pos = from + rel;
+        if pos > 0 && !tag.as_bytes()[pos - 1].is_ascii_whitespace() {
+            from = pos + needle.len();
+            continue;
+        }
+        let val_start = pos + needle.len();
+        let rest = &tag[val_start..];
+        let quote = rest.as_bytes().first().copied()?;
+        if quote == b'"' || quote == b'\'' {
+            let inner = &rest[1..];
+            if let Some(end) = inner.find(quote as char) {
+                return Some(&inner[..end]);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn extract_og_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("<meta") {
+        let start = from + rel;
+        let Some(end_rel) = html[start..].find('>') else {
+            break;
+        };
+        let tag = &html[start..=start + end_rel];
+        if extract_html_attr(tag, "property")
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("og:title"))
+            && let Some(content) = extract_html_attr(tag, "content")
+        {
+            let decoded = unescape_basic_html_entities(content);
+            let clean = sanitize_text(&decoded, 96).trim().to_string();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+        from = start + end_rel + 1;
+    }
+    None
+}
+
+/// Direct zero-login Google Photos Shared Album provider (`AF_initDataCallback` HTML parser).
+pub struct GooglePhotosSharedAlbumProvider {
+    id: String,
+    label: String,
+    share_url_raw: String,
+    priority: u32,
+    base_url_override: Option<String>,
+    manifest_client: Client,
+    asset_client: Client,
+}
+
+impl fmt::Debug for GooglePhotosSharedAlbumProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GooglePhotosSharedAlbumProvider")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("share_url", &"<redacted>")
+            .field("priority", &self.priority)
+            .field("has_base_url_override", &self.base_url_override.is_some())
+            .finish()
+    }
+}
+
+impl GooglePhotosSharedAlbumProvider {
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        share_url_or_env: impl Into<String>,
+        priority: u32,
+        base_url_override: Option<String>,
+    ) -> Result<Self, ScreensaverError> {
+        Ok(Self {
+            id: id.into(),
+            label: label.into(),
+            share_url_raw: share_url_or_env.into(),
+            priority,
+            base_url_override,
+            manifest_client: build_http_client(MANIFEST_TIMEOUT),
+            asset_client: build_http_client(ASSET_TIMEOUT),
+        })
+    }
+
+    fn resolve_initial_url(&self) -> Result<Url, ScreensaverError> {
+        let resolved = resolve_secret_value(&self.share_url_raw)?;
+        if let Some(base) = &self.base_url_override {
+            let base_url = Url::parse(base)
+                .map_err(|_| ScreensaverError::InvalidSource("invalid mock base url".into()))?;
+            if let Ok(parsed) = Url::parse(&resolved) {
+                let mut rel = parsed.path().to_string();
+                if let Some(q) = parsed.query() {
+                    rel.push('?');
+                    rel.push_str(q);
+                }
+                base_url
+                    .join(&rel)
+                    .map_err(|_| ScreensaverError::InvalidSource("invalid mock share path".into()))
+            } else {
+                base_url
+                    .join(resolved.trim_start_matches('/'))
+                    .map_err(|_| ScreensaverError::InvalidSource("invalid mock share path".into()))
+            }
+        } else {
+            let valid = parse_google_photos_share_url(&resolved)?;
+            Url::parse(&valid).map_err(|_| ScreensaverError::UntrustedHost)
+        }
+    }
+
+    fn validate_redirect_url(&self, current: &Url, location: &str) -> Result<Url, ScreensaverError> {
+        let resolved = current
+            .join(location.trim())
+            .map_err(|_| ScreensaverError::UntrustedHost)?;
+        if let Some(base) = &self.base_url_override {
+            let base_url = Url::parse(base)
+                .map_err(|_| ScreensaverError::InvalidSource("invalid mock base url".into()))?;
+            if resolved.host_str() == base_url.host_str() && resolved.port() == base_url.port() {
+                return Ok(resolved);
+            }
+            let validated = parse_google_photos_share_url(resolved.as_str())?;
+            let gp_url = Url::parse(&validated).map_err(|_| ScreensaverError::UntrustedHost)?;
+            let mut rel = gp_url.path().to_string();
+            if let Some(q) = gp_url.query() {
+                rel.push('?');
+                rel.push_str(q);
+            }
+            base_url
+                .join(&rel)
+                .map_err(|_| ScreensaverError::InvalidSource("invalid mock redirect path".into()))
+        } else {
+            let validated = parse_google_photos_share_url(resolved.as_str())?;
+            Url::parse(&validated).map_err(|_| ScreensaverError::UntrustedHost)
+        }
+    }
+
+    fn resolve_cdn_fetch_url(&self, raw_url: &str) -> Result<Url, ScreensaverError> {
+        if let Some(base) = &self.base_url_override {
+            let base_url = Url::parse(base)
+                .map_err(|_| ScreensaverError::InvalidSource("invalid mock base url".into()))?;
+            let parsed = Url::parse(raw_url)
+                .map_err(|_| ScreensaverError::InvalidSource("invalid Google CDN URL".into()))?;
+            if parsed.host_str() == base_url.host_str() && parsed.port() == base_url.port() {
+                return Ok(parsed);
+            }
+            let _ = validate_google_cdn_url(raw_url)?;
+            let mut rel = parsed.path().to_string();
+            if let Some(q) = parsed.query() {
+                rel.push('?');
+                rel.push_str(q);
+            }
+            base_url
+                .join(&rel)
+                .map_err(|_| ScreensaverError::InvalidSource("invalid mock cdn path".into()))
+        } else {
+            validate_google_cdn_url(raw_url)
+        }
+    }
+}
+
+#[async_trait]
+impl PhotoProvider for GooglePhotosSharedAlbumProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "google_photos_shared_album"
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn priority(&self) -> u32 {
+        self.priority
+    }
+
+    async fn sync_manifest(
+        &self,
+        _cursor: Option<&str>,
+    ) -> Result<PhotoManifest, ScreensaverError> {
+        let mut current_url = self.resolve_initial_url()?;
+        let mut html_bytes: Option<Vec<u8>> = None;
+
+        for hop in 0..=2 {
+            let resp = self
+                .manifest_client
+                .get(current_url.clone())
+                .header("Accept", "text/html,application/xhtml+xml")
+                .send()
+                .await
+                .map_err(|e| {
+                    ScreensaverError::Network(format!("google photos share request failed: {e}"))
+                })?;
+
+            let status = resp.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if hop == 2 {
+                    return Err(ScreensaverError::Network(
+                        "google photos share exceeded redirect limit".into(),
+                    ));
+                }
+                let loc = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        ScreensaverError::Network(
+                            "google photos redirect missing location header".into(),
+                        )
+                    })?;
+                current_url = self.validate_redirect_url(&current_url, loc)?;
+                continue;
+            }
+
+            if !status.is_success() {
+                return Err(ScreensaverError::Network(format!(
+                    "google photos share HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            html_bytes = Some(read_response_limited(resp, MAX_MANIFEST_BYTES).await?);
+            break;
+        }
+
+        let bytes = html_bytes.ok_or_else(|| {
+            ScreensaverError::Network("google photos share did not produce response body".into())
+        })?;
+        let html = String::from_utf8_lossy(&bytes);
+        let album_name = extract_og_title(&html).unwrap_or_else(|| self.label.clone());
+        let parsed_entries = parse_google_photos_share_html(&html);
+
+        let mut assets = Vec::with_capacity(parsed_entries.len());
+        let mut seen_guids = HashSet::new();
+        for entry in parsed_entries {
+            if !seen_guids.insert(entry.guid.clone()) {
+                continue;
+            }
+            if self.base_url_override.is_none() && validate_google_cdn_url(&entry.base_url).is_err()
+            {
+                continue;
+            }
+            let url_path = Url::parse(&entry.base_url)
+                .map(|u| u.path().to_string())
+                .unwrap_or_else(|_| entry.base_url.clone());
+            let checksum =
+                sha256_hex(format!("{}:{}", entry.guid, url_path).as_bytes())[..32].to_string();
+            let caption = sanitize_text(&entry.caption, 240).trim().to_string();
+            assets.push(PhotoAsset {
+                guid: entry.guid,
+                checksum,
+                caption,
+                taken_at_epoch: entry.taken_at_epoch,
+                width: entry.width,
+                height: entry.height,
+                media_type: "image".to_string(),
+                location_label: String::new(),
+                derivative_id: None,
+                local_path: None,
+                plugin_url: Some(format!("{}=w1600-h1600", entry.base_url)),
+                people: Vec::new(),
+            });
+        }
+
+        Ok(PhotoManifest {
+            album_id: self.id.clone(),
+            album_name,
+            cursor: None,
+            resolved_shard_host: None,
+            assets,
+        })
+    }
+
+    async fn fetch_asset(
+        &self,
+        asset: &PhotoAsset,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ScreensaverError> {
+        let raw_url = asset.plugin_url.as_deref().ok_or_else(|| {
+            ScreensaverError::InvalidSource("google photos asset missing remote url".into())
+        })?;
+        let target_url = self.resolve_cdn_fetch_url(raw_url)?;
+        let resp = self
+            .asset_client
+            .get(target_url)
+            .send()
+            .await
+            .map_err(|e| ScreensaverError::Network(format!("google cdn download failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(ScreensaverError::Network(format!(
+                "google cdn download HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        read_response_limited(resp, max_bytes.min(MAX_ASSET_BYTES)).await
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LocalPhotoMeta {
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    location_label: Option<String>,
+    #[serde(default)]
+    city: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    taken_at_epoch: Option<i64>,
+    #[serde(default)]
+    caption: Option<String>,
+    #[serde(default)]
+    people: Vec<String>,
+}
+
+fn resolve_meta_location(
+    location: Option<&str>,
+    location_label: Option<&str>,
+    city: Option<&str>,
+    country: Option<&str>,
+) -> String {
+    let raw = location
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            location_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            let c = city.map(str::trim).unwrap_or("");
+            let co = country.map(str::trim).unwrap_or("");
+            match (c.is_empty(), co.is_empty()) {
+                (false, false) => format!("{c}, {co}"),
+                (false, true) => c.to_string(),
+                (true, false) => co.to_string(),
+                (true, true) => String::new(),
+            }
+        });
+    sanitize_coarse_location(&raw)
+}
+
+fn read_sibling_photo_meta(file_path: &Path) -> Option<LocalPhotoMeta> {
+    let appended = PathBuf::from(format!("{}.json", file_path.display()));
+    for candidate in [appended, file_path.with_extension("json")] {
+        if candidate.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&candidate)
+            && let Ok(parsed) = serde_json::from_str::<LocalPhotoMeta>(&raw)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+/// Local filesystem folder photo album provider.
+#[derive(Debug, Clone)]
+pub struct LocalFolderPhotoProvider {
+    id: String,
+    label: String,
+    path: PathBuf,
+    priority: u32,
+}
+
+impl LocalFolderPhotoProvider {
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        path: PathBuf,
+        priority: u32,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            path,
+            priority,
+        }
+    }
+
+    pub fn scan_sync(&self) -> Result<PhotoManifest, ScreensaverError> {
+        if !self.path.exists() {
+            return Err(ScreensaverError::InvalidSource(format!(
+                "local folder does not exist: {}",
+                self.path.display()
+            )));
+        }
+        let folder_meta: HashMap<String, LocalPhotoMeta> = {
+            let meta_path = self.path.join("metadata.json");
+            std::fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<HashMap<String, LocalPhotoMeta>>(&raw).ok())
+                .unwrap_or_default()
+        };
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&self.path)
+            .map_err(|e| ScreensaverError::Storage(format!("read folder {}: {e}", self.path.display())))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "jpg" | "jpeg" | "png" | "webp"
+                            )
+                        })
+            })
+            .collect();
+        entries.sort();
+
+        let mut assets = Vec::new();
+        for file_path in entries {
+            let meta = match std::fs::metadata(&file_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.len() as usize > MAX_ASSET_BYTES || meta.len() == 0 {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&file_path) else {
+                continue;
+            };
+            let Ok((width, height)) = validate_image_dimensions(&bytes) else {
+                continue;
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let name = file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("photo")
+                .to_string();
+            let stem = file_path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .replace(['_', '-'], " ");
+            let sibling_meta = read_sibling_photo_meta(&file_path);
+            let json_meta = sibling_meta.as_ref().or_else(|| folder_meta.get(&name));
+            let caption = json_meta
+                .and_then(|m| m.caption.as_deref())
+                .map(|c| sanitize_text(c, 240).trim().to_string())
+                .filter(|c| !c.is_empty())
+                .unwrap_or(stem);
+            let taken_at_epoch = json_meta
+                .and_then(|m| m.taken_at_epoch)
+                .filter(|&t| t > 0)
+                .unwrap_or(mtime);
+            let location_label = json_meta
+                .map(|m| {
+                    resolve_meta_location(
+                        m.location.as_deref(),
+                        m.location_label.as_deref(),
+                        m.city.as_deref(),
+                        m.country.as_deref(),
+                    )
+                })
+                .unwrap_or_default();
+            let people = json_meta
+                .map(|m| sanitize_people_list(&m.people))
+                .unwrap_or_default();
+            let guid_input = format!("{}:{}:{}", self.id, name, meta.len());
+            let guid = format!("local-{}", &sha256_hex(guid_input.as_bytes())[..24]);
+            let csum_input = format!("{}:{}:{}", name, meta.len(), mtime);
+            let checksum = sha256_hex(csum_input.as_bytes())[..32].to_string();
+            assets.push(PhotoAsset {
+                guid,
+                checksum,
+                caption,
+                taken_at_epoch,
+                width,
+                height,
+                media_type: "image".to_string(),
+                location_label,
+                derivative_id: None,
+                local_path: Some(file_path),
+                plugin_url: None,
+                people,
+            });
+        }
+
+        Ok(PhotoManifest {
+            album_id: self.id.clone(),
+            album_name: self.label.clone(),
+            cursor: None,
+            resolved_shard_host: None,
+            assets,
+        })
+    }
+}
+
+#[async_trait]
+impl PhotoProvider for LocalFolderPhotoProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "local_folder"
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn priority(&self) -> u32 {
+        self.priority
+    }
+
+    async fn sync_manifest(
+        &self,
+        _cursor: Option<&str>,
+    ) -> Result<PhotoManifest, ScreensaverError> {
+        let clone = self.clone();
+        tokio::task::spawn_blocking(move || clone.scan_sync())
+            .await
+            .map_err(|e| ScreensaverError::Storage(format!("scan task join: {e}")))?
+    }
+
+    async fn fetch_asset(
+        &self,
+        asset: &PhotoAsset,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ScreensaverError> {
+        let Some(path) = asset.local_path.clone() else {
+            return Err(ScreensaverError::InvalidSource(
+                "local asset missing path".into(),
+            ));
+        };
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| ScreensaverError::Storage(format!("read {}: {e}", path.display())))?;
+        if bytes.len() > max_bytes.min(MAX_ASSET_BYTES) {
+            return Err(ScreensaverError::ImageRejected(
+                "local image exceeds max byte limit".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginPhotoEntry {
+    guid: String,
+    #[serde(default)]
+    checksum: String,
+    #[serde(default)]
+    caption: String,
+    #[serde(default)]
+    taken_at_epoch: i64,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+    url: String,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    location_label: Option<String>,
+    #[serde(default)]
+    city: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    people: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginManifestResponse {
+    #[serde(default)]
+    album_name: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    photos: Vec<PluginPhotoEntry>,
+}
+
+/// Open ADR 0015 HTTP plugin contract (`GET {endpoint}/v1/photos`).
+pub struct HttpPluginPhotoProvider {
+    id: String,
+    label: String,
+    endpoint: String,
+    bearer_token: Option<String>,
+    priority: u32,
+    manifest_client: Client,
+    asset_client: Client,
+}
+
+impl fmt::Debug for HttpPluginPhotoProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpPluginPhotoProvider")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("endpoint", &self.endpoint)
+            .field(
+                "has_bearer_token",
+                &self.bearer_token.as_ref().is_some_and(|s| !s.is_empty()),
+            )
+            .field("priority", &self.priority)
+            .finish()
+    }
+}
+
+impl HttpPluginPhotoProvider {
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        endpoint: impl Into<String>,
+        bearer_token: Option<String>,
+        priority: u32,
+    ) -> Result<Self, ScreensaverError> {
+        let ep = endpoint.into();
+        let url = Url::parse(ep.trim())
+            .map_err(|_| ScreensaverError::InvalidSource("invalid http plugin endpoint".into()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(ScreensaverError::InvalidSource(
+                "http plugin endpoint must use http or https".into(),
+            ));
+        }
+        Ok(Self {
+            id: id.into(),
+            label: label.into(),
+            endpoint: ep.trim().trim_end_matches('/').to_string(),
+            bearer_token,
+            priority,
+            manifest_client: build_http_client(MANIFEST_TIMEOUT),
+            asset_client: build_http_client(ASSET_TIMEOUT),
+        })
+    }
+
+    fn resolve_bearer(&self) -> Result<Option<String>, ScreensaverError> {
+        match self.bearer_token.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Ok(Some(resolve_secret_value(raw)?)),
+            _ => Ok(None),
+        }
+    }
+}
+
+#[async_trait]
+impl PhotoProvider for HttpPluginPhotoProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "http_plugin"
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn priority(&self) -> u32 {
+        self.priority
+    }
+
+    async fn sync_manifest(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<PhotoManifest, ScreensaverError> {
+        let url_str = format!("{}/v1/photos", self.endpoint);
+        let mut url = Url::parse(&url_str)
+            .map_err(|_| ScreensaverError::InvalidSource("invalid plugin manifest url".into()))?;
+        if let Some(c) = cursor.filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("cursor", c);
+        }
+        let mut req = self.manifest_client.get(url);
+        if let Some(tok) = self.resolve_bearer()? {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ScreensaverError::Network(format!("plugin manifest request: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(ScreensaverError::Network(format!(
+                "plugin manifest HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let bytes = read_response_limited(resp, MAX_MANIFEST_BYTES).await?;
+        let parsed: PluginManifestResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| ScreensaverError::Network(format!("parse plugin json: {e}")))?;
+
+        let assets = parsed
+            .photos
+            .into_iter()
+            .filter(|p| !p.guid.trim().is_empty() && !p.url.trim().is_empty())
+            .map(|p| {
+                let checksum = if p.checksum.trim().is_empty() {
+                    sha256_hex(format!("{}:{}", p.guid, p.url).as_bytes())[..24].to_string()
+                } else {
+                    p.checksum
+                };
+                let location_label = resolve_meta_location(
+                    p.location.as_deref(),
+                    p.location_label.as_deref(),
+                    p.city.as_deref(),
+                    p.country.as_deref(),
+                );
+                PhotoAsset {
+                    guid: p.guid,
+                    checksum,
+                    caption: sanitize_text(&p.caption, 240).trim().to_string(),
+                    taken_at_epoch: p.taken_at_epoch,
+                    width: p.width,
+                    height: p.height,
+                    media_type: "image".to_string(),
+                    location_label,
+                    derivative_id: None,
+                    local_path: None,
+                    plugin_url: Some(p.url),
+                    people: sanitize_people_list(&p.people),
+                }
+            })
+            .collect();
+
+        Ok(PhotoManifest {
+            album_id: self.id.clone(),
+            album_name: parsed
+                .album_name
+                .map(|s| sanitize_text(&s, 96).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.label.clone()),
+            cursor: parsed.cursor,
+            resolved_shard_host: None,
+            assets,
+        })
+    }
+
+    async fn fetch_asset(
+        &self,
+        asset: &PhotoAsset,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ScreensaverError> {
+        let raw_url = asset
+            .plugin_url
+            .as_deref()
+            .ok_or_else(|| ScreensaverError::InvalidSource("plugin asset missing url".into()))?;
+        let url = Url::parse(raw_url)
+            .map_err(|_| ScreensaverError::InvalidSource("invalid plugin asset url".into()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(ScreensaverError::InvalidSource(
+                "plugin asset url must use http or https".into(),
+            ));
+        }
+        let mut req = self.asset_client.get(url);
+        if let Some(tok) = self.resolve_bearer()? {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ScreensaverError::Network(format!("plugin asset request: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(ScreensaverError::Network(format!(
+                "plugin asset HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        read_response_limited(resp, max_bytes.min(MAX_ASSET_BYTES)).await
+    }
+}
+
+/// Programmatically render 2 synthetic demo albums (`demo-landscapes` 16:10 + `demo-portraits` 3:4)
+/// as real JPEG files so Smart Diptych pairing and Ken Burns are verifiable without network.
+pub fn create_demo_albums(cache_dir: &Path) -> Result<Vec<ScreensaverSourceConfig>, ScreensaverError> {
+    let demo_root = cache_dir.join("demo");
+    let landscapes_dir = demo_root.join("demo-landscapes");
+    let portraits_dir = demo_root.join("demo-portraits");
+    std::fs::create_dir_all(&landscapes_dir)
+        .map_err(|e| ScreensaverError::Storage(format!("create demo landscapes dir: {e}")))?;
+    std::fs::create_dir_all(&portraits_dir)
+        .map_err(|e| ScreensaverError::Storage(format!("create demo portraits dir: {e}")))?;
+
+    let landscape_specs: [(&str, [u8; 3], [u8; 3], [u8; 3], f32, f32, &str, i64); 4] = [
+        ("Alpine_Golden_Hour.jpg", [25, 32, 68], [235, 148, 64], [18, 22, 34], 0.62, 0.38, "Zermatt, Switzerland", demo_epoch_years_ago(2)),
+        ("Coastal_Twilight.jpg", [12, 24, 52], [44, 134, 152], [10, 20, 32], 0.35, 0.45, "Amalfi, Italy", demo_epoch_months_ago(8)),
+        ("Starry_Desert_Dunes.jpg", [8, 10, 26], [62, 46, 84], [126, 86, 52], 0.50, 0.35, "Wadi Rum, Jordan", demo_epoch_months_ago(11)),
+        ("Misty_Cedar_Ridge.jpg", [24, 48, 44], [116, 154, 142], [16, 32, 28], 0.42, 0.52, "Olympic Peninsula, USA", demo_epoch_months_ago(16)),
+    ];
+
+    let mut landscape_meta = serde_json::Map::new();
+    for (idx, (filename, top, horizon, ground, fx, fy, loc, taken_at)) in landscape_specs.iter().enumerate() {
+        let path = landscapes_dir.join(filename);
+        if !path.exists() {
+            write_synthetic_scene_jpeg(&path, 1280, 800, *top, *horizon, *ground, *fx, *fy, idx as u32)?;
+        }
+        if *filename == "Alpine_Golden_Hour.jpg" {
+            set_demo_file_years_ago(&path, 2);
+        }
+        landscape_meta.insert(
+            (*filename).to_string(),
+            json!({
+                "location": *loc,
+                "taken_at_epoch": *taken_at,
+            }),
+        );
+    }
+    std::fs::write(
+        landscapes_dir.join("metadata.json"),
+        serde_json::to_vec_pretty(&landscape_meta)
+            .map_err(|e| ScreensaverError::Storage(format!("serialize demo landscapes meta: {e}")))?,
+    )
+    .map_err(|e| ScreensaverError::Storage(format!("write demo landscapes meta: {e}")))?;
+
+    let portrait_specs: [(&str, [u8; 3], [u8; 3], [u8; 3], f32, f32, &str, i64); 4] = [
+        ("Botanical_Gold.jpg", [14, 20, 18], [52, 76, 58], [224, 176, 86], 0.50, 0.42, "Kyoto, Japan", demo_epoch_months_ago(14)),
+        ("Terracotta_Portrait_Study.jpg", [38, 22, 20], [176, 94, 62], [232, 186, 142], 0.48, 0.36, "Lisbon, Portugal", demo_epoch_years_ago(4)),
+        ("Rainy_Window_Bokeh.jpg", [14, 22, 38], [34, 58, 92], [236, 178, 78], 0.55, 0.48, "London, UK", demo_epoch_months_ago(6)),
+        ("Midnight_Lantern.jpg", [6, 8, 16], [24, 28, 46], [246, 198, 96], 0.50, 0.44, "Taipei, Taiwan", demo_epoch_months_ago(19)),
+    ];
+
+    let mut portrait_meta = serde_json::Map::new();
+    for (idx, (filename, top, mid, accent, fx, fy, loc, taken_at)) in portrait_specs.iter().enumerate() {
+        let path = portraits_dir.join(filename);
+        if !path.exists() {
+            write_synthetic_scene_jpeg(&path, 900, 1200, *top, *mid, *accent, *fx, *fy, (idx + 10) as u32)?;
+        }
+        if *filename == "Terracotta_Portrait_Study.jpg" {
+            set_demo_file_years_ago(&path, 4);
+        }
+        portrait_meta.insert(
+            (*filename).to_string(),
+            json!({
+                "location": *loc,
+                "taken_at_epoch": *taken_at,
+            }),
+        );
+    }
+    std::fs::write(
+        portraits_dir.join("metadata.json"),
+        serde_json::to_vec_pretty(&portrait_meta)
+            .map_err(|e| ScreensaverError::Storage(format!("serialize demo portraits meta: {e}")))?,
+    )
+    .map_err(|e| ScreensaverError::Storage(format!("write demo portraits meta: {e}")))?;
+
+    Ok(vec![
+        ScreensaverSourceConfig::LocalFolder {
+            id: "demo-landscapes".to_string(),
+            label: "Landscapes".to_string(),
+            path: landscapes_dir,
+            enabled: true,
+            priority: 10,
+        },
+        ScreensaverSourceConfig::LocalFolder {
+            id: "demo-portraits".to_string(),
+            label: "Portraits".to_string(),
+            path: portraits_dir,
+            enabled: true,
+            priority: 20,
+        },
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_synthetic_scene_jpeg(
+    path: &Path,
+    width: u32,
+    height: u32,
+    top: [u8; 3],
+    mid: [u8; 3],
+    accent: [u8; 3],
+    focal_x: f32,
+    focal_y: f32,
+    variant: u32,
+) -> Result<(), ScreensaverError> {
+    let mut img = RgbImage::new(width, height);
+    let wf = width as f32;
+    let hf = height as f32;
+    let cx = focal_x * wf;
+    let cy = focal_y * hf;
+    let sun_r = wf.min(hf) * 0.14;
+
+    for y in 0..height {
+        let ny = y as f32 / hf;
+        let ridge = 0.58 + 0.08 * ((y as f32 * 0.01) + variant as f32).sin();
+        for x in 0..width {
+            let nx = x as f32 / wf;
+            let wave = 0.58 + 0.09 * (nx * 6.5 + variant as f32 * 1.1).sin()
+                + 0.04 * (nx * 14.0).cos();
+            let mut rgb = if ny < wave {
+                let t = (ny / wave).clamp(0.0, 1.0);
+                [
+                    lerp_u8(top[0], mid[0], t),
+                    lerp_u8(top[1], mid[1], t),
+                    lerp_u8(top[2], mid[2], t),
+                ]
+            } else {
+                let t = ((ny - wave) / (1.0 - wave).max(0.01)).clamp(0.0, 1.0);
+                [
+                    lerp_u8(mid[0], accent[0], t * 0.65),
+                    lerp_u8(mid[1], accent[1], t * 0.65),
+                    lerp_u8(mid[2], accent[2], t * 0.65),
+                ]
+            };
+
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist < sun_r * 1.9 {
+                let glow = (1.0 - dist / (sun_r * 1.9)).powf(2.0);
+                let core = if dist < sun_r * 0.65 { 0.85 } else { glow * 0.55 };
+                rgb[0] = lerp_u8(rgb[0], accent[0].max(220), core);
+                rgb[1] = lerp_u8(rgb[1], accent[1].max(180), core);
+                rgb[2] = lerp_u8(rgb[2], accent[2].max(95), core);
+            }
+
+            if ny > ridge && variant % 2 == 1 {
+                let shade = 0.72;
+                rgb[0] = (f32::from(rgb[0]) * shade) as u8;
+                rgb[1] = (f32::from(rgb[1]) * shade) as u8;
+                rgb[2] = (f32::from(rgb[2]) * shade) as u8;
+            }
+            img.put_pixel(x, y, Rgb(rgb));
+        }
+    }
+
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, 85)
+        .encode(img.as_raw(), width, height, ExtendedColorType::Rgb8)
+        .map_err(|e| ScreensaverError::Storage(format!("encode demo jpeg: {e}")))?;
+    std::fs::write(path, bytes)
+        .map_err(|e| ScreensaverError::Storage(format!("write demo jpeg {}: {e}", path.display())))?;
+    Ok(())
+}
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let t = t.clamp(0.0, 1.0);
+    (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn today_ymd() -> (i32, u32, u32) {
+    let today = Local::now().date_naive();
+    (today.year(), today.month(), today.day())
+}
+
+fn tomorrow_ymd() -> (i32, u32, u32) {
+    let today = Local::now().date_naive();
+    let tomorrow = today.succ_opt().unwrap_or(today);
+    (tomorrow.year(), tomorrow.month(), tomorrow.day())
+}
+
+fn demo_epoch_years_ago(years_ago: i32) -> i64 {
+    let today = Local::now().date_naive();
+    let target_year = today.year() - years_ago;
+    let Some(date) = NaiveDate::from_ymd_opt(target_year, today.month(), today.day())
+        .or_else(|| NaiveDate::from_ymd_opt(target_year, 2, 28))
+    else {
+        return 0;
+    };
+    date.and_hms_opt(12, 0, 0)
+        .map(|naive_dt| Utc.from_utc_datetime(&naive_dt).timestamp())
+        .unwrap_or(0)
+}
+
+fn demo_epoch_months_ago(months_ago: u32) -> i64 {
+    let today = Local::now().date_naive();
+    let total_months = today.year() * 12 + (today.month() as i32 - 1) - (months_ago as i32);
+    let target_year = total_months.div_euclid(12);
+    let target_month = (total_months.rem_euclid(12) + 1) as u32;
+    // Shift day away from today.day() so regular demo photos never accidentally trigger On This Day.
+    let target_day = ((today.day() + 11) % 27) + 1;
+    let Some(date) = NaiveDate::from_ymd_opt(target_year, target_month, target_day)
+        .or_else(|| NaiveDate::from_ymd_opt(target_year, target_month, 15))
+    else {
+        return 0;
+    };
+    date.and_hms_opt(12, 0, 0)
+        .map(|naive_dt| Utc.from_utc_datetime(&naive_dt).timestamp())
+        .unwrap_or(0)
+}
+
+fn set_demo_file_years_ago(path: &Path, years_ago: i32) {
+    let ts = demo_epoch_years_ago(years_ago);
+    let Ok(secs) = u64::try_from(ts) else {
+        return;
+    };
+    let target_time = UNIX_EPOCH + Duration::from_secs(secs);
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(target_time);
+    }
+}
+
+/// Compute how many years ago a photo was taken if its UTC date matches `ref_ymd` (`(year, month, day)`)
+/// from a prior year, including Feb 29 -> Feb 28 fallback in non-leap years.
+pub fn compute_on_this_day_years_ago(taken_at_epoch: i64, ref_ymd: (i32, u32, u32)) -> Option<u32> {
+    if taken_at_epoch <= 0 {
+        return None;
+    }
+    let photo_date = DateTime::from_timestamp(taken_at_epoch, 0)?.date_naive();
+    let (py, pm, pd) = (photo_date.year(), photo_date.month(), photo_date.day());
+    let (ry, rm, rd) = ref_ymd;
+    if py >= ry {
+        return None;
+    }
+    let exact_match = (pm, pd) == (rm, rd);
+    let leap_day_fallback = (pm, pd) == (2, 29) && (rm, rd) == (2, 28) && !is_leap_year(ry);
+    if exact_match || leap_day_fallback {
+        u32::try_from(ry - py).ok()
+    } else {
+        None
+    }
+}
+
+/// Format an "On This Day" memory badge string for display on the slide overlay.
+pub fn format_memory_badge(years_ago: Option<u32>) -> String {
+    match years_ago {
+        Some(1) => "1 year ago today".to_string(),
+        Some(n) if n > 1 => format!("{n} years ago today"),
+        _ => String::new(),
+    }
+}
+
+fn looks_like_raw_coordinates(s: &str) -> bool {
+    let parts: Vec<&str> = s
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() == 2
+        && parts.iter().all(|p| {
+            let core = p.trim_end_matches(|c: char| {
+                matches!(c, '°' | 'n' | 'N' | 's' | 'S' | 'e' | 'E' | 'w' | 'W')
+            });
+            !core.is_empty() && core.parse::<f64>().is_ok()
+        })
+    {
+        return true;
+    }
+    let has_digit = s.chars().any(|c| c.is_ascii_digit());
+    has_digit
+        && (s.contains('°') || s.contains('.'))
+        && s.chars().all(|c| {
+            c.is_ascii_digit()
+                || matches!(
+                    c,
+                    '.' | ','
+                        | '+'
+                        | '-'
+                        | '°'
+                        | '\''
+                        | '"'
+                        | ' '
+                        | '\t'
+                        | 'N'
+                        | 'S'
+                        | 'E'
+                        | 'W'
+                        | 'n'
+                        | 's'
+                        | 'e'
+                        | 'w'
+                )
+        })
+}
+
+/// Sanitize a coarse location label (e.g., `"Zermatt, Switzerland"`), trimming, stripping control
+/// characters, capping at 48 characters, and rejecting raw GPS coordinate strings.
+pub fn sanitize_coarse_location(raw: &str) -> String {
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() || looks_like_raw_coordinates(trimmed) {
+        return String::new();
+    }
+    let clean = sanitize_text(trimmed, 48).trim().to_string();
+    if clean.chars().count() > 48 {
+        let mut s: String = clean.chars().take(47).collect();
+        s.push('…');
+        s
+    } else {
+        clean
+    }
+}
+
+fn sanitize_person_name(raw: &str) -> String {
+    let stripped: String = raw.chars().filter(|c| !is_invisible_or_ctrl(*c)).collect();
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clean = sanitize_text(trimmed, 48).trim().to_string();
+    if clean.chars().count() > 48 {
+        let mut s: String = clean.chars().take(47).collect();
+        s.push('…');
+        s
+    } else {
+        clean
+    }
+}
+
+fn is_invisible_or_ctrl(c: char) -> bool {
+    c.is_control()
+}
+
+fn sanitize_people_list(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw {
+        let clean = sanitize_person_name(entry);
+        if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+/// Format the subtle bottom-right screensaver subtitle whisper:
+/// `"City, Country · Mon YYYY"`, `"City, Country · Album"`, `"Mon YYYY · Album"`, or whichever
+/// single non-empty field is available.
+pub fn format_slide_subtitle(location_label: &str, taken_at_epoch: i64, album_label: &str) -> String {
+    let loc = sanitize_coarse_location(location_label);
+    let mon_yr = if taken_at_epoch > 0 {
+        DateTime::from_timestamp(taken_at_epoch, 0)
+            .map(|dt| dt.format("%b %Y").to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let album = sanitize_text(album_label, 48).trim().to_string();
+
+    match (!loc.is_empty(), !mon_yr.is_empty(), !album.is_empty()) {
+        (true, true, _) => format!("{loc} · {mon_yr}"),
+        (true, false, true) => format!("{loc} · {album}"),
+        (false, true, true) => format!("{mon_yr} · {album}"),
+        (true, false, false) => loc,
+        (false, true, false) => mon_yr,
+        (false, false, true) => album,
+        (false, false, false) => String::new(),
+    }
+}
+
+/// Non-repeating Ken Burns pan/zoom trajectory biased toward the photo's focal point.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KenBurnsMotion {
+    pub start_scale: f32,
+    pub end_scale: f32,
+    pub start_x: f32,
+    pub end_x: f32,
+    pub start_y: f32,
+    pub end_y: f32,
+    pub preset_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SlidePhoto {
+    pub album_id: String,
+    pub album_label: String,
+    pub guid: String,
+    pub caption: String,
+    pub taken_at_epoch: i64,
+    pub width: u32,
+    pub height: u32,
+    pub focal_x: f32,
+    pub focal_y: f32,
+    pub asset_path: PathBuf,
+    pub motion: KenBurnsMotion,
+    #[serde(default)]
+    pub memory_badge: String,
+    #[serde(default)]
+    pub location_label: String,
+    #[serde(default)]
+    pub people: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SlidePresentation {
+    pub layout: String,
+    pub primary: SlidePhoto,
+    pub secondary: Option<SlidePhoto>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduledPhotoCandidate {
+    pub album_id: String,
+    pub album_label: String,
+    pub guid: String,
+    pub caption: String,
+    pub taken_at_epoch: i64,
+    pub width: u32,
+    pub height: u32,
+    pub focal_x: f32,
+    pub focal_y: f32,
+    pub asset_path: PathBuf,
+    pub years_ago: Option<u32>,
+    pub location_label: String,
+    pub people: Vec<String>,
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn from_entropy() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let uuid_bits = Uuid::new_v4().as_u128();
+        let seed = nanos ^ (uuid_bits as u64) ^ ((uuid_bits >> 64) as u64);
+        Self(seed | 1)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            0
+        } else {
+            (self.next_u64() % (upper as u64)) as usize
+        }
+    }
+}
+
+/// Anti-pattern photo scheduler:
+/// - "On This Day" priority round weaving (starts each round with a matching anniversary memory
+///   and weaves memories every ~3rd slide without trapping playback in a small loop).
+/// - Non-repetitive Fisher-Yates shuffle bag with cycle-boundary anti-repeat (`min(3, n/2)`).
+/// - Multi-album `"alternate"` mode preventing >2 consecutive items from the same album.
+/// - Orientation-aware Smart Diptych pairing (landscape screen pairs portrait photos; portrait
+///   screen keeps portrait/square full-bleed and pairs landscapes only in `diptych` style).
+/// - Non-repeating Ken Burns motion presets biased toward focal saliency.
+const MAX_HISTORY_SLIDES: usize = 50;
+
+pub struct PhotoScheduler {
+    rng: SplitMix64,
+    pool: Vec<ScheduledPhotoCandidate>,
+    album_mix: String,
+    on_this_day_priority: bool,
+    ref_ymd_override: Option<(i32, u32, u32)>,
+    queue: VecDeque<usize>,
+    prev_tail_guids: Vec<String>,
+    recent_albums: VecDeque<String>,
+    last_motion_preset: Option<usize>,
+    history: Vec<SlidePresentation>,
+    history_index: Option<usize>,
+}
+
+impl Default for PhotoScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhotoScheduler {
+    pub fn new() -> Self {
+        Self::with_rng(SplitMix64::from_entropy())
+    }
+
+    pub fn with_seed(seed: u64) -> Self {
+        Self::with_rng(SplitMix64(seed | 1))
+    }
+
+    fn with_rng(rng: SplitMix64) -> Self {
+        Self {
+            rng,
+            pool: Vec::new(),
+            album_mix: "alternate".to_string(),
+            on_this_day_priority: true,
+            ref_ymd_override: None,
+            queue: VecDeque::new(),
+            prev_tail_guids: Vec::new(),
+            recent_albums: VecDeque::new(),
+            last_motion_preset: None,
+            history: Vec::new(),
+            history_index: None,
+        }
+    }
+
+    pub fn pool_len(&self) -> usize {
+        self.pool.len()
+    }
+
+    pub fn on_this_day_count(&self) -> usize {
+        if !self.on_this_day_priority {
+            return 0;
+        }
+        self.pool.iter().filter(|p| p.years_ago.is_some()).count()
+    }
+
+    pub fn current_presentation(&self) -> Option<&SlidePresentation> {
+        self.history_index.and_then(|idx| self.history.get(idx))
+    }
+
+    pub fn rebuild(
+        &mut self,
+        photos: Vec<ScheduledPhotoCandidate>,
+        selected_albums: &[String],
+        hidden_guids: &HashSet<String>,
+        album_mix: &str,
+    ) {
+        self.rebuild_with_options(
+            photos,
+            selected_albums,
+            hidden_guids,
+            album_mix,
+            self.on_this_day_priority,
+            self.ref_ymd_override,
+        );
+    }
+
+    pub fn rebuild_with_options(
+        &mut self,
+        photos: Vec<ScheduledPhotoCandidate>,
+        selected_albums: &[String],
+        hidden_guids: &HashSet<String>,
+        album_mix: &str,
+        on_this_day_priority: bool,
+        ref_ymd: Option<(i32, u32, u32)>,
+    ) {
+        let preserved_current = self.current_presentation().cloned();
+        let selected_set: HashSet<&str> = selected_albums.iter().map(String::as_str).collect();
+        let target_ymd = ref_ymd.unwrap_or_else(today_ymd);
+        self.on_this_day_priority = on_this_day_priority;
+        self.ref_ymd_override = ref_ymd;
+        self.pool = photos
+            .into_iter()
+            .filter(|p| {
+                !hidden_guids.contains(&p.guid)
+                    && (selected_set.is_empty() || selected_set.contains(p.album_id.as_str()))
+            })
+            .map(|mut p| {
+                p.years_ago = if on_this_day_priority {
+                    compute_on_this_day_years_ago(p.taken_at_epoch, target_ymd)
+                } else {
+                    None
+                };
+                p
+            })
+            .collect();
+        self.album_mix = if album_mix.eq_ignore_ascii_case("shuffle") {
+            "shuffle".to_string()
+        } else {
+            "alternate".to_string()
+        };
+        self.queue.clear();
+        self.prev_tail_guids.clear();
+        self.recent_albums.clear();
+        self.history.clear();
+        self.history_index = None;
+        if let Some(mut cur) = preserved_current
+            && let Some(primary_cand) = self.pool.iter().find(|p| p.guid == cur.primary.guid)
+        {
+            let secondary_ok = match cur.secondary.as_mut() {
+                Some(sec) => {
+                    if let Some(sec_cand) = self.pool.iter().find(|p| p.guid == sec.guid) {
+                        sec.memory_badge = if self.on_this_day_priority {
+                            format_memory_badge(sec_cand.years_ago)
+                        } else {
+                            String::new()
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => true,
+            };
+            if secondary_ok {
+                cur.primary.memory_badge = if self.on_this_day_priority {
+                    format_memory_badge(primary_cand.years_ago)
+                } else {
+                    String::new()
+                };
+                self.history.push(cur);
+                self.history_index = Some(0);
+            }
+        }
+    }
+
+    fn shuffle_bag(rng: &mut SplitMix64, bag: &mut [usize]) {
+        for i in (1..bag.len()).rev() {
+            let j = rng.gen_range(i + 1);
+            bag.swap(i, j);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_next_from_bag(
+        rng: &mut SplitMix64,
+        pool: &[ScheduledPhotoCandidate],
+        bag: &mut Vec<usize>,
+        pos: usize,
+        boundary_k: usize,
+        prev_tail_guids: &[String],
+        alternate_mode: bool,
+        a1: Option<&str>,
+        a2: Option<&str>,
+    ) -> usize {
+        let mut rem_counts: HashMap<&str, usize> = HashMap::new();
+        for &idx in bag.iter() {
+            *rem_counts.entry(pool[idx].album_id.as_str()).or_insert(0) += 1;
+        }
+        let total_rem = bag.len();
+
+        let boundary_filtered: Vec<usize> = if pos < boundary_k && !prev_tail_guids.is_empty() {
+            let filtered: Vec<usize> = bag
+                .iter()
+                .copied()
+                .filter(|&idx| !prev_tail_guids.contains(&pool[idx].guid))
+                .collect();
+            if filtered.is_empty() {
+                bag.clone()
+            } else {
+                filtered
+            }
+        } else {
+            bag.clone()
+        };
+
+        let streak_blocked_album = match (a1, a2) {
+            (Some(x), Some(y)) if x == y => Some(x),
+            _ => None,
+        };
+
+        let non_streak: Vec<usize> = if alternate_mode {
+            let filtered: Vec<usize> = boundary_filtered
+                .iter()
+                .copied()
+                .filter(|&idx| Some(pool[idx].album_id.as_str()) != streak_blocked_album)
+                .collect();
+            if filtered.is_empty() {
+                boundary_filtered
+            } else {
+                filtered
+            }
+        } else {
+            boundary_filtered
+        };
+
+        let chosen_idx = if alternate_mode {
+            let forced_album = rem_counts
+                .iter()
+                .filter(|(alb, _)| Some(**alb) != streak_blocked_album)
+                .find(|(_, cnt)| {
+                    let others = total_rem.saturating_sub(**cnt);
+                    **cnt > 2 * others
+                })
+                .map(|(alb, _)| *alb);
+
+            let pool_for_pick: Vec<usize> = if let Some(forced) = forced_album {
+                let v: Vec<usize> = non_streak
+                    .iter()
+                    .copied()
+                    .filter(|&idx| pool[idx].album_id == forced)
+                    .collect();
+                if v.is_empty() { non_streak } else { v }
+            } else if let Some(prev_alb) = a1 {
+                let diff_alb: Vec<usize> = non_streak
+                    .iter()
+                    .copied()
+                    .filter(|&idx| pool[idx].album_id != prev_alb)
+                    .collect();
+                if diff_alb.is_empty() {
+                    non_streak
+                } else {
+                    diff_alb
+                }
+            } else {
+                non_streak
+            };
+
+            let pick_pos = rng.gen_range(pool_for_pick.len());
+            pool_for_pick[pick_pos]
+        } else {
+            let pick_pos = rng.gen_range(non_streak.len());
+            non_streak[pick_pos]
+        };
+
+        if let Some(pos_in_bag) = bag.iter().position(|&x| x == chosen_idx) {
+            bag.remove(pos_in_bag);
+        }
+        chosen_idx
+    }
+
+    fn refill_queue(&mut self) {
+        let n = self.pool.len();
+        if n == 0 {
+            return;
+        }
+        let boundary_k = 3usize.min(n / 2);
+        let distinct_albums: HashSet<&str> =
+            self.pool.iter().map(|p| p.album_id.as_str()).collect();
+        let multi_album = distinct_albums.len() >= 2;
+        let alternate_mode = multi_album && self.album_mix == "alternate";
+
+        let mut otd_bag: Vec<usize> = Vec::new();
+        let mut reg_bag: Vec<usize> = Vec::new();
+        if self.on_this_day_priority {
+            for (idx, cand) in self.pool.iter().enumerate() {
+                if cand.years_ago.is_some() {
+                    otd_bag.push(idx);
+                } else {
+                    reg_bag.push(idx);
+                }
+            }
+        } else {
+            reg_bag = (0..n).collect();
+        }
+        let weave_otd = self.on_this_day_priority && !otd_bag.is_empty() && !reg_bag.is_empty();
+        if weave_otd {
+            Self::shuffle_bag(&mut self.rng, &mut otd_bag);
+            Self::shuffle_bag(&mut self.rng, &mut reg_bag);
+        } else {
+            otd_bag.append(&mut reg_bag);
+            Self::shuffle_bag(&mut self.rng, &mut otd_bag);
+        }
+
+        let mut ordered = Vec::with_capacity(n);
+        let mut a1: Option<String> = self.recent_albums.back().cloned();
+        let mut a2: Option<String> = if self.recent_albums.len() >= 2 {
+            self.recent_albums.get(self.recent_albums.len() - 2).cloned()
+        } else {
+            None
+        };
+
+        for pos in 0..n {
+            let chosen_idx = if weave_otd {
+                let use_otd = !otd_bag.is_empty() && (pos % 3 == 0 || reg_bag.is_empty());
+                let target_bag = if use_otd { &mut otd_bag } else { &mut reg_bag };
+                Self::pick_next_from_bag(
+                    &mut self.rng,
+                    &self.pool,
+                    target_bag,
+                    pos,
+                    boundary_k,
+                    &self.prev_tail_guids,
+                    alternate_mode,
+                    a1.as_deref(),
+                    a2.as_deref(),
+                )
+            } else {
+                Self::pick_next_from_bag(
+                    &mut self.rng,
+                    &self.pool,
+                    &mut otd_bag,
+                    pos,
+                    boundary_k,
+                    &self.prev_tail_guids,
+                    alternate_mode,
+                    a1.as_deref(),
+                    a2.as_deref(),
+                )
+            };
+
+            let alb = self.pool[chosen_idx].album_id.clone();
+            a2 = a1;
+            a1 = Some(alb.clone());
+            self.recent_albums.push_back(alb);
+            while self.recent_albums.len() > 4 {
+                self.recent_albums.pop_front();
+            }
+            ordered.push(chosen_idx);
+        }
+
+        self.prev_tail_guids = ordered
+            .iter()
+            .rev()
+            .take(boundary_k)
+            .map(|&idx| self.pool[idx].guid.clone())
+            .collect();
+        self.queue.extend(ordered);
+    }
+
+    fn pop_next_index(&mut self, portrait_screen: bool, style: &str) -> Option<usize> {
+        if self.pool.is_empty() {
+            return None;
+        }
+        if self.queue.is_empty() {
+            self.refill_queue();
+        }
+        // In portrait mode (when not forced into diptych), prefer pulling a portrait/square photo
+        // near the head of the queue so portrait displays stay naturally full-bleed.
+        if portrait_screen && style != "diptych" && self.queue.len() > 1 {
+            if let Some(front_idx) = self.queue.front().copied()
+                && is_landscape_candidate(&self.pool[front_idx])
+            {
+                let front_is_otd = self.pool[front_idx].years_ago.is_some();
+                let look_limit = self.queue.len().min(4);
+                if front_is_otd {
+                    if let Some(pos) = (1..look_limit).find(|&i| {
+                        let c = &self.pool[self.queue[i]];
+                        c.years_ago.is_some() && !is_landscape_candidate(c)
+                    }) {
+                        return self.queue.remove(pos);
+                    }
+                } else if let Some(pos) =
+                    (1..look_limit).find(|&i| !is_landscape_candidate(&self.pool[self.queue[i]]))
+                {
+                    return self.queue.remove(pos);
+                }
+            }
+        }
+        self.queue.pop_front()
+    }
+
+    fn take_diptych_partner(
+        &mut self,
+        primary: &ScheduledPhotoCandidate,
+        want_portrait: bool,
+        want_landscape: bool,
+    ) -> Option<usize> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, u8, u8, i64)> = None;
+        for (q_pos, &cand_idx) in self.queue.iter().enumerate() {
+            let cand = &self.pool[cand_idx];
+            if cand.guid == primary.guid {
+                continue;
+            }
+            if want_portrait && !is_portrait_candidate(cand) {
+                continue;
+            }
+            if want_landscape && !is_landscape_candidate(cand) {
+                continue;
+            }
+            let otd_rank: u8 = if primary.years_ago.is_some() {
+                if cand.years_ago.is_some() { 0 } else { 1 }
+            } else {
+                0
+            };
+            let same_album_rank = if cand.album_id == primary.album_id { 0 } else { 1 };
+            let date_diff = (cand.taken_at_epoch - primary.taken_at_epoch).abs();
+            let replace = match best {
+                None => true,
+                Some((_, b_otd, b_alb, b_diff)) => {
+                    (otd_rank, same_album_rank, date_diff) < (b_otd, b_alb, b_diff)
+                }
+            };
+            if replace {
+                best = Some((q_pos, otd_rank, same_album_rank, date_diff));
+            }
+        }
+        best.and_then(|(pos, _, _, _)| self.queue.remove(pos))
+    }
+
+    fn next_ken_burns_motion(&mut self, focal_x: f32, focal_y: f32) -> KenBurnsMotion {
+        const NUM_PRESETS: usize = 6;
+        let mut idx = self.rng.gen_range(NUM_PRESETS);
+        if Some(idx) == self.last_motion_preset {
+            idx = (idx + 1 + self.rng.gen_range(NUM_PRESETS - 1)) % NUM_PRESETS;
+        }
+        self.last_motion_preset = Some(idx);
+
+        let fx = focal_x.clamp(0.15, 0.85);
+        let fy = focal_y.clamp(0.15, 0.85);
+        let ox = (0.5 + (0.5 - fx) * 0.45).clamp(0.2, 0.8);
+        let oy = (0.5 + (0.5 - fy) * 0.45).clamp(0.2, 0.8);
+
+        match idx {
+            0 => KenBurnsMotion {
+                start_scale: 1.0,
+                end_scale: 1.12,
+                start_x: 0.5,
+                end_x: fx,
+                start_y: 0.5,
+                end_y: fy,
+                preset_index: 0,
+            },
+            1 => KenBurnsMotion {
+                start_scale: 1.12,
+                end_scale: 1.0,
+                start_x: fx,
+                end_x: 0.5,
+                start_y: fy,
+                end_y: 0.5,
+                preset_index: 1,
+            },
+            2 => KenBurnsMotion {
+                start_scale: 1.04,
+                end_scale: 1.11,
+                start_x: (ox - 0.08).clamp(0.15, 0.85),
+                end_x: fx,
+                start_y: (oy - 0.05).clamp(0.15, 0.85),
+                end_y: fy,
+                preset_index: 2,
+            },
+            3 => KenBurnsMotion {
+                start_scale: 1.05,
+                end_scale: 1.12,
+                start_x: (ox + 0.08).clamp(0.15, 0.85),
+                end_x: fx,
+                start_y: (oy + 0.05).clamp(0.15, 0.85),
+                end_y: fy,
+                preset_index: 3,
+            },
+            4 => KenBurnsMotion {
+                start_scale: 1.10,
+                end_scale: 1.02,
+                start_x: fx,
+                end_x: (ox + 0.06).clamp(0.15, 0.85),
+                start_y: fy,
+                end_y: (oy - 0.04).clamp(0.15, 0.85),
+                preset_index: 4,
+            },
+            _ => KenBurnsMotion {
+                start_scale: 1.02,
+                end_scale: 1.10,
+                start_x: (ox - 0.06).clamp(0.15, 0.85),
+                end_x: fx,
+                start_y: (oy + 0.06).clamp(0.15, 0.85),
+                end_y: fy,
+                preset_index: 5,
+            },
+        }
+    }
+
+    fn to_slide_photo(&mut self, cand: &ScheduledPhotoCandidate) -> SlidePhoto {
+        let motion = self.next_ken_burns_motion(cand.focal_x, cand.focal_y);
+        let memory_badge = if self.on_this_day_priority {
+            format_memory_badge(cand.years_ago)
+        } else {
+            String::new()
+        };
+        SlidePhoto {
+            album_id: cand.album_id.clone(),
+            album_label: cand.album_label.clone(),
+            guid: cand.guid.clone(),
+            caption: cand.caption.clone(),
+            taken_at_epoch: cand.taken_at_epoch,
+            width: cand.width,
+            height: cand.height,
+            focal_x: cand.focal_x,
+            focal_y: cand.focal_y,
+            asset_path: cand.asset_path.clone(),
+            motion,
+            memory_badge,
+            location_label: cand.location_label.clone(),
+            people: cand.people.clone(),
+        }
+    }
+
+    fn build_presentation_from_primary(
+        &mut self,
+        primary_cand: ScheduledPhotoCandidate,
+        portrait_screen: bool,
+        norm_style: &str,
+    ) -> SlidePresentation {
+        let secondary_cand = if !portrait_screen {
+            if norm_style == "diptych" {
+                let want_p = is_portrait_candidate(&primary_cand);
+                self.take_diptych_partner(&primary_cand, want_p, false)
+                    .or_else(|| self.take_diptych_partner(&primary_cand, false, false))
+                    .map(|i| self.pool[i].clone())
+            } else if norm_style == "memories" && is_portrait_candidate(&primary_cand) {
+                self.take_diptych_partner(&primary_cand, true, false)
+                    .map(|i| self.pool[i].clone())
+            } else {
+                None
+            }
+        } else if norm_style == "diptych" && is_landscape_candidate(&primary_cand) {
+            self.take_diptych_partner(&primary_cand, false, true)
+                .map(|i| self.pool[i].clone())
+        } else {
+            None
+        };
+
+        let primary = self.to_slide_photo(&primary_cand);
+        let secondary = secondary_cand.as_ref().map(|c| self.to_slide_photo(c));
+        let layout = if secondary.is_some() {
+            "diptych".to_string()
+        } else {
+            "single".to_string()
+        };
+        let pres = SlidePresentation {
+            layout,
+            primary,
+            secondary,
+        };
+        self.history.push(pres.clone());
+        if self.history.len() > MAX_HISTORY_SLIDES {
+            self.history.remove(0);
+        }
+        self.history_index = Some(self.history.len() - 1);
+        pres
+    }
+
+    pub fn next_presentation(
+        &mut self,
+        portrait_screen: bool,
+        style: &str,
+    ) -> Option<SlidePresentation> {
+        if let Some(pos) = self.history_index
+            && pos + 1 < self.history.len()
+        {
+            self.history_index = Some(pos + 1);
+            return self.history.get(pos + 1).cloned();
+        }
+
+        let norm_style = style.trim().to_ascii_lowercase();
+        let primary_idx = self.pop_next_index(portrait_screen, &norm_style)?;
+        let primary_cand = self.pool[primary_idx].clone();
+        Some(self.build_presentation_from_primary(primary_cand, portrait_screen, &norm_style))
+    }
+
+    pub fn present_guid(
+        &mut self,
+        guid: &str,
+        portrait_screen: bool,
+        style: &str,
+    ) -> Option<SlidePresentation> {
+        let Some(primary_idx) = self.pool.iter().position(|c| c.guid == guid) else {
+            return self.next_presentation(portrait_screen, style);
+        };
+        if let Some(q_pos) = self.queue.iter().position(|&idx| idx == primary_idx) {
+            self.queue.remove(q_pos);
+        }
+        let primary_cand = self.pool[primary_idx].clone();
+        let norm_style = style.trim().to_ascii_lowercase();
+        Some(self.build_presentation_from_primary(primary_cand, portrait_screen, &norm_style))
+    }
+
+    pub fn prev_presentation(&mut self) -> Option<SlidePresentation> {
+        let pos = self.history_index?;
+        if pos == 0 {
+            return self.history.first().cloned();
+        }
+        self.history_index = Some(pos - 1);
+        self.history.get(pos - 1).cloned()
+    }
+
+    pub fn update_cached_photo(
+        &mut self,
+        album_id: &str,
+        guid: &str,
+        asset_path: &Path,
+        width: u32,
+        height: u32,
+        focal_x: f32,
+        focal_y: f32,
+    ) {
+        for cand in &mut self.pool {
+            if cand.album_id == album_id && cand.guid == guid {
+                cand.asset_path = asset_path.to_path_buf();
+                cand.width = width;
+                cand.height = height;
+                cand.focal_x = focal_x;
+                cand.focal_y = focal_y;
+            }
+        }
+        for pres in &mut self.history {
+            if pres.primary.album_id == album_id && pres.primary.guid == guid {
+                pres.primary.asset_path = asset_path.to_path_buf();
+                pres.primary.width = width;
+                pres.primary.height = height;
+                pres.primary.focal_x = focal_x;
+                pres.primary.focal_y = focal_y;
+            }
+            if let Some(sec) = &mut pres.secondary
+                && sec.album_id == album_id
+                && sec.guid == guid
+            {
+                sec.asset_path = asset_path.to_path_buf();
+                sec.width = width;
+                sec.height = height;
+                sec.focal_x = focal_x;
+                sec.focal_y = focal_y;
+            }
+        }
+    }
+
+    pub fn replace_current_presentation(&mut self, pres: SlidePresentation) {
+        if let Some(idx) = self.history_index
+            && idx < self.history.len()
+        {
+            self.history[idx] = pres;
+        }
+    }
+}
+
+fn is_portrait_candidate(c: &ScheduledPhotoCandidate) -> bool {
+    let aspect = (c.width as f32) / (c.height.max(1) as f32);
+    aspect < 0.85
+}
+
+fn is_landscape_candidate(c: &ScheduledPhotoCandidate) -> bool {
+    let aspect = (c.width as f32) / (c.height.max(1) as f32);
+    aspect > 1.15
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlbumSummary {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub priority: u32,
+    pub photo_count: usize,
+    pub cached_count: usize,
+    pub last_sync_epoch: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrLinkSession {
+    pub session_id: String,
+    pub port: u16,
+    pub url: String,
+    pub expires_at_epoch: i64,
+    pub active: bool,
+}
+
+struct QrSessionHandle {
+    info: QrLinkSession,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+const MAX_LAST_HIDDEN_BATCHES: usize = 20;
+
+struct PlaybackState {
+    active: bool,
+    paused: bool,
+    style_override: Option<String>,
+    selected_albums: Vec<String>,
+    scheduler: PhotoScheduler,
+    last_hidden_stack: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedDynamicAlbums {
+    albums: Vec<ScreensaverSourceConfig>,
+}
+
+/// Persistent SQLite + `0600` dynamic album store + LRU cache + QR setup + scheduler service.
+pub struct ScreensaverService {
+    config: ScreensaverConfig,
+    albums_file: PathBuf,
+    assets_dir: PathBuf,
+    db: Mutex<Connection>,
+    dynamic_albums: Mutex<Vec<ScreensaverSourceConfig>>,
+    demo_sources: Vec<ScreensaverSourceConfig>,
+    playback: Mutex<PlaybackState>,
+    qr_session: Mutex<Option<QrSessionHandle>>,
+    mock_overrides: Mutex<HashMap<String, String>>,
+    dirty_shown: Mutex<HashMap<(String, String), i64>>,
+    cache_budget_bytes_override: Mutex<Option<u64>>,
+    on_this_day_priority: Mutex<bool>,
+}
+
+impl fmt::Debug for ScreensaverService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScreensaverService")
+            .field("config", &self.config)
+            .field("albums_file", &self.albums_file)
+            .field("assets_dir", &self.assets_dir)
+            .finish()
+    }
+}
+
+impl ScreensaverService {
+    pub fn new(
+        config: ScreensaverConfig,
+        state_dir: &Path,
+        cache_dir: &Path,
+        demo_fixtures: bool,
+    ) -> Result<Self, ScreensaverError> {
+        std::fs::create_dir_all(state_dir)
+            .map_err(|e| ScreensaverError::Storage(format!("create state dir: {e}")))?;
+        let assets_dir = cache_dir.join("assets");
+        std::fs::create_dir_all(&assets_dir)
+            .map_err(|e| ScreensaverError::Storage(format!("create assets dir: {e}")))?;
+
+        let db_path = cache_dir.join("photos_cache.db");
+        let conn = Connection::open(&db_path)
+            .map_err(|e| ScreensaverError::Storage(format!("open photos_cache.db: {e}")))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE IF NOT EXISTS albums (
+                 album_id TEXT PRIMARY KEY,
+                 label TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 priority INTEGER NOT NULL DEFAULT 10,
+                 stream_ctag TEXT,
+                 resolved_shard_host TEXT,
+                 last_sync_epoch INTEGER,
+                 last_error TEXT
+             );
+             CREATE TABLE IF NOT EXISTS photos (
+                 album_id TEXT NOT NULL,
+                 guid TEXT NOT NULL,
+                 checksum TEXT NOT NULL,
+                 caption TEXT NOT NULL,
+                 taken_at_epoch INTEGER NOT NULL,
+                 width INTEGER NOT NULL,
+                 height INTEGER NOT NULL,
+                 focal_x REAL NOT NULL DEFAULT 0.5,
+                 focal_y REAL NOT NULL DEFAULT 0.5,
+                 asset_sha256 TEXT,
+                 cached_bytes INTEGER NOT NULL DEFAULT 0,
+                 last_shown_epoch INTEGER NOT NULL DEFAULT 0,
+                 cached_at_epoch INTEGER NOT NULL DEFAULT 0,
+                 derivative_key TEXT,
+                 remote_url TEXT,
+                 local_path TEXT,
+                 location_label TEXT NOT NULL DEFAULT '',
+                 people_json TEXT NOT NULL DEFAULT '[]',
+                 PRIMARY KEY (album_id, guid)
+             );
+             CREATE TABLE IF NOT EXISTS hidden_guids (
+                 guid TEXT PRIMARY KEY,
+                 hidden_at_epoch INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS hidden_people (
+                 person_key TEXT PRIMARY KEY,
+                 display_name TEXT NOT NULL,
+                 hidden_at_epoch INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS metadata (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );",
+        )
+        .map_err(|e| ScreensaverError::Storage(format!("init photos_cache schema: {e}")))?;
+
+        {
+            let mut existing_cols = HashSet::new();
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(photos)")
+                .map_err(|e| ScreensaverError::Storage(format!("inspect photos schema: {e}")))?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| ScreensaverError::Storage(format!("map photos schema: {e}")))?;
+            for col in cols.flatten() {
+                existing_cols.insert(col);
+            }
+            for (col, ty) in [
+                ("derivative_key", "TEXT"),
+                ("remote_url", "TEXT"),
+                ("local_path", "TEXT"),
+                ("location_label", "TEXT NOT NULL DEFAULT ''"),
+                ("people_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ] {
+                if !existing_cols.contains(col) {
+                    conn.execute(
+                        &format!("ALTER TABLE photos ADD COLUMN {col} {ty}"),
+                        [],
+                    )
+                    .map_err(|e| {
+                        ScreensaverError::Storage(format!("migrate photos.{col}: {e}"))
+                    })?;
+                }
+            }
+        }
+
+        let albums_file = state_dir.join("screensaver-albums.json");
+        let dynamic_albums = load_dynamic_albums(&albums_file)?;
+        let demo_sources = if demo_fixtures {
+            create_demo_albums(cache_dir)?
+        } else {
+            Vec::new()
+        };
+
+        let selected_albums: Vec<String> = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = 'selected_albums'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| ScreensaverError::Storage(format!("read selected_albums: {e}")))?
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default();
+
+        let service = Self {
+            config: config.clone(),
+            albums_file,
+            assets_dir,
+            db: Mutex::new(conn),
+            dynamic_albums: Mutex::new(dynamic_albums),
+            demo_sources,
+            playback: Mutex::new(PlaybackState {
+                active: false,
+                paused: false,
+                style_override: None,
+                selected_albums,
+                scheduler: PhotoScheduler::new(),
+                last_hidden_stack: Vec::new(),
+            }),
+            qr_session: Mutex::new(None),
+            mock_overrides: Mutex::new(HashMap::new()),
+            dirty_shown: Mutex::new(HashMap::new()),
+            cache_budget_bytes_override: Mutex::new(None),
+            on_this_day_priority: Mutex::new(config.on_this_day_priority),
+        };
+
+        service.sync_album_metadata_rows()?;
+        if demo_fixtures {
+            let _ = service.sync_local_sources_blocking();
+        }
+        service.rebuild_scheduler(&config.album_mix)?;
+        Ok(service)
+    }
+
+    pub fn config(&self) -> &ScreensaverConfig {
+        &self.config
+    }
+
+    pub fn effective_cache_budget_bytes(&self) -> u64 {
+        self.cache_budget_bytes_override
+            .lock()
+            .unwrap()
+            .unwrap_or_else(|| self.config.effective_cache_budget_bytes())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cache_budget_bytes_override(&self, bytes: u64) {
+        *self.cache_budget_bytes_override.lock().unwrap() = Some(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mock_base_url(&self, album_id: &str, base_url: impl Into<String>) {
+        self.mock_overrides
+            .lock()
+            .unwrap()
+            .insert(album_id.to_string(), base_url.into());
+    }
+
+    pub fn all_sources(&self) -> Vec<ScreensaverSourceConfig> {
+        let mut combined = Vec::new();
+        let mut seen = BTreeSet::new();
+        for src in &self.config.sources {
+            if seen.insert(src.id().to_string()) {
+                combined.push(src.clone());
+            }
+        }
+        for src in self.dynamic_albums.lock().unwrap().iter() {
+            if seen.insert(src.id().to_string()) {
+                combined.push(src.clone());
+            }
+        }
+        for src in &self.demo_sources {
+            if seen.insert(src.id().to_string()) {
+                combined.push(src.clone());
+            }
+        }
+        combined.sort_by(|a, b| a.priority().cmp(&b.priority()).then(a.id().cmp(b.id())));
+        combined
+    }
+
+    fn sync_album_metadata_rows(&self) -> Result<(), ScreensaverError> {
+        let sources = self.all_sources();
+        let db = self.db.lock().unwrap();
+        for src in &sources {
+            db.execute(
+                "INSERT INTO albums (album_id, label, kind, enabled, priority)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(album_id) DO UPDATE SET
+                   label = excluded.label,
+                   kind = excluded.kind,
+                   enabled = excluded.enabled,
+                   priority = excluded.priority",
+                params![
+                    src.id(),
+                    src.label(),
+                    src.kind(),
+                    i64::from(src.enabled()),
+                    i64::from(src.priority()),
+                ],
+            )
+            .map_err(|e| ScreensaverError::Storage(format!("upsert album row: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn sync_local_sources_blocking(&self) -> Result<(), ScreensaverError> {
+        for src in self.all_sources() {
+            if !src.enabled() {
+                continue;
+            }
+            if let ScreensaverSourceConfig::LocalFolder {
+                id,
+                label,
+                path,
+                priority,
+                ..
+            } = src
+            {
+                let provider = LocalFolderPhotoProvider::new(id, label, path, priority);
+                if let Ok(manifest) = provider.scan_sync() {
+                    let existing = self.existing_checksums_for_album(provider.id())?;
+                    let mut fetched = Vec::new();
+                    for asset in &manifest.assets {
+                        if existing.get(&asset.guid).is_some_and(|(cs, has_file)| cs == &asset.checksum && *has_file) {
+                            continue;
+                        }
+                        if let Some(p) = &asset.local_path
+                            && let Ok(bytes) = std::fs::read(p)
+                            && let Ok(processed) = process_and_strip_photo(&bytes, DEFAULT_MAX_LONG_EDGE)
+                        {
+                            fetched.push((asset.guid.clone(), processed));
+                        }
+                    }
+                    self.commit_manifest_and_assets(&manifest, fetched)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn existing_checksums_for_album(
+        &self,
+        album_id: &str,
+    ) -> Result<HashMap<String, (String, bool)>, ScreensaverError> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db
+            .prepare("SELECT guid, checksum, asset_sha256 FROM photos WHERE album_id = ?1")
+            .map_err(|e| ScreensaverError::Storage(format!("query existing checksums: {e}")))?;
+        let rows = stmt
+            .query_map(params![album_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|e| ScreensaverError::Storage(format!("map existing checksums: {e}")))?;
+        let mut map = HashMap::new();
+        for row in rows.flatten() {
+            let has_file = row
+                .2
+                .as_deref()
+                .is_some_and(|sha| self.assets_dir.join(format!("{sha}.jpg")).exists());
+            map.insert(row.0, (row.1, has_file));
+        }
+        Ok(map)
+    }
+
+    fn build_provider(
+        &self,
+        src: &ScreensaverSourceConfig,
+        cached_shard_host: Option<&str>,
+    ) -> Result<Arc<dyn PhotoProvider>, ScreensaverError> {
+        match src {
+            ScreensaverSourceConfig::IcloudSharedAlbum {
+                id,
+                label,
+                token,
+                priority,
+                ..
+            } => {
+                let mock = self.mock_overrides.lock().unwrap().get(id).cloned();
+                Ok(Arc::new(IcloudSharedAlbumProvider::new(
+                    id.clone(),
+                    label.clone(),
+                    token.clone(),
+                    *priority,
+                    cached_shard_host,
+                    mock,
+                )?))
+            }
+            ScreensaverSourceConfig::GooglePhotosSharedAlbum {
+                id,
+                label,
+                share_url,
+                priority,
+                ..
+            } => {
+                let mock = self.mock_overrides.lock().unwrap().get(id).cloned();
+                Ok(Arc::new(GooglePhotosSharedAlbumProvider::new(
+                    id.clone(),
+                    label.clone(),
+                    share_url.clone(),
+                    *priority,
+                    mock,
+                )?))
+            }
+            ScreensaverSourceConfig::LocalFolder {
+                id,
+                label,
+                path,
+                priority,
+                ..
+            } => Ok(Arc::new(LocalFolderPhotoProvider::new(
+                id.clone(),
+                label.clone(),
+                path.clone(),
+                *priority,
+            ))),
+            ScreensaverSourceConfig::HttpPlugin {
+                id,
+                label,
+                endpoint,
+                bearer_token,
+                priority,
+                ..
+            } => Ok(Arc::new(HttpPluginPhotoProvider::new(
+                id.clone(),
+                label.clone(),
+                endpoint.clone(),
+                bearer_token.clone(),
+                *priority,
+            )?)),
+        }
+    }
+
+    pub async fn sync_album(&self, album_id: &str) -> Result<AlbumSummary, ScreensaverError> {
+        let src = self
+            .all_sources()
+            .into_iter()
+            .find(|s| s.id() == album_id)
+            .ok_or_else(|| ScreensaverError::AlbumNotFound(album_id.to_string()))?;
+
+        let (cursor, shard_host) = {
+            let db = self.db.lock().unwrap();
+            db.query_row(
+                "SELECT stream_ctag, resolved_shard_host FROM albums WHERE album_id = ?1",
+                params![album_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(|e| ScreensaverError::Storage(format!("read album cursor: {e}")))?
+            .unwrap_or((None, None))
+        };
+
+        let provider = self.build_provider(&src, shard_host.as_deref())?;
+        let manifest = match provider.sync_manifest(cursor.as_deref()).await {
+            Ok(m) => m,
+            Err(err) => {
+                let msg = err.to_string();
+                let db = self.db.lock().unwrap();
+                let _ = db.execute(
+                    "UPDATE albums SET last_error = ?2 WHERE album_id = ?1",
+                    params![album_id, msg],
+                );
+                return Err(err);
+            }
+        };
+
+        let existing = self.existing_checksums_for_album(album_id)?;
+        let missing_assets: Vec<PhotoAsset> = manifest
+            .assets
+            .iter()
+            .filter(|a| {
+                !existing
+                    .get(&a.guid)
+                    .is_some_and(|(cs, has_file)| cs == &a.checksum && *has_file)
+            })
+            .cloned()
+            .collect();
+
+        let budget = self.effective_cache_budget_bytes();
+        let enabled_count = self
+            .all_sources()
+            .into_iter()
+            .filter(|s| s.enabled())
+            .count()
+            .max(1) as u64;
+        let fair_share = (budget / enabled_count).max(1);
+        let (album_cached_bytes, album_cached_count): (u64, u64) = {
+            let db = self.db.lock().unwrap();
+            db.query_row(
+                "SELECT COALESCE(SUM(cached_bytes), 0), COUNT(*)
+                 FROM photos
+                 WHERE album_id = ?1 AND asset_sha256 IS NOT NULL",
+                params![album_id],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
+            )
+            .unwrap_or((0, 0))
+        };
+
+        let otd_enabled = *self.on_this_day_priority.lock().unwrap();
+        let today = today_ymd();
+        let tomorrow = tomorrow_ymd();
+        let mut otd_new_today: Vec<PhotoAsset> = Vec::new();
+        let mut otd_evicted_today: Vec<PhotoAsset> = Vec::new();
+        let mut otd_new_tomorrow: Vec<PhotoAsset> = Vec::new();
+        let mut otd_evicted_tomorrow: Vec<PhotoAsset> = Vec::new();
+        let mut brand_new: Vec<PhotoAsset> = Vec::new();
+        let mut evicted_or_deferred: Vec<PhotoAsset> = Vec::new();
+        for asset in missing_assets {
+            let is_existing = existing.contains_key(&asset.guid);
+            if otd_enabled
+                && compute_on_this_day_years_ago(asset.taken_at_epoch, today).is_some()
+            {
+                if is_existing {
+                    otd_evicted_today.push(asset);
+                } else {
+                    otd_new_today.push(asset);
+                }
+            } else if otd_enabled
+                && compute_on_this_day_years_ago(asset.taken_at_epoch, tomorrow).is_some()
+            {
+                if is_existing {
+                    otd_evicted_tomorrow.push(asset);
+                } else {
+                    otd_new_tomorrow.push(asset);
+                }
+            } else if is_existing {
+                evicted_or_deferred.push(asset);
+            } else {
+                brand_new.push(asset);
+            }
+        }
+        otd_new_today.sort_by(|a, b| b.taken_at_epoch.cmp(&a.taken_at_epoch));
+        otd_new_tomorrow.sort_by(|a, b| b.taken_at_epoch.cmp(&a.taken_at_epoch));
+        brand_new.sort_by(|a, b| b.taken_at_epoch.cmp(&a.taken_at_epoch));
+
+        let headroom = fair_share.saturating_sub(album_cached_bytes);
+        let avg_photo_bytes = if album_cached_count > 0 {
+            album_cached_bytes / album_cached_count
+        } else {
+            0
+        };
+        let est_photo_bytes = ESTIMATED_CACHED_PHOTO_BYTES.max(avg_photo_bytes);
+
+        let mut assets_to_fetch = Vec::new();
+        if album_cached_bytes >= fair_share
+            || (album_cached_bytes > 0 && headroom < est_photo_bytes)
+        {
+            let mut prioritized_new = otd_new_today;
+            prioritized_new.extend(otd_new_tomorrow);
+            prioritized_new.extend(brand_new);
+            assets_to_fetch.extend(prioritized_new.into_iter().take(MAX_NEW_ARRIVAL_PREFETCH));
+        } else {
+            let slots = (headroom / ESTIMATED_CACHED_PHOTO_BYTES).max(1) as usize;
+            let mut prioritized: Vec<PhotoAsset> = Vec::new();
+            prioritized.extend(otd_new_today);
+            prioritized.extend(otd_evicted_today);
+            prioritized.extend(otd_new_tomorrow);
+            prioritized.extend(otd_evicted_tomorrow);
+            prioritized.extend(brand_new);
+            let prio_take = slots.min(prioritized.len());
+            assets_to_fetch.extend(prioritized.into_iter().take(prio_take));
+            let rem_slots = slots.saturating_sub(prio_take);
+            if rem_slots > 0 && !evicted_or_deferred.is_empty() {
+                let total = evicted_or_deferred.len();
+                if total <= rem_slots {
+                    assets_to_fetch.extend(evicted_or_deferred);
+                } else {
+                    for k in 0..rem_slots {
+                        let idx = (k * total) / rem_slots;
+                        assets_to_fetch.push(evicted_or_deferred[idx].clone());
+                    }
+                }
+            }
+        }
+
+        let mut processed_assets = Vec::new();
+        if !assets_to_fetch.is_empty() {
+            let downloads = provider
+                .fetch_assets_batch(&assets_to_fetch, MAX_ASSET_BYTES)
+                .await;
+            for (guid, res) in downloads {
+                match res {
+                    Ok(raw_bytes) => {
+                        let processed = tokio::task::spawn_blocking(move || {
+                            process_and_strip_photo(&raw_bytes, DEFAULT_MAX_LONG_EDGE)
+                        })
+                        .await
+                        .map_err(|e| ScreensaverError::Storage(format!("image worker join: {e}")))?;
+                        match processed {
+                            Ok(p) => processed_assets.push((guid, p)),
+                            Err(e) => {
+                                tracing::warn!(album_id, guid = %guid, error = %e, "rejected screensaver asset");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(album_id, guid = %guid, error = %e, "failed fetching screensaver asset");
+                    }
+                }
+            }
+        }
+
+        self.commit_manifest_and_assets(&manifest, processed_assets)?;
+        self.enforce_cache_budget()?;
+        self.rebuild_scheduler(&self.config.album_mix)?;
+
+        self.list_albums()?
+            .into_iter()
+            .find(|a| a.id == album_id)
+            .ok_or_else(|| ScreensaverError::AlbumNotFound(album_id.to_string()))
+    }
+
+    pub async fn sync_all(&self) -> Result<Vec<AlbumSummary>, ScreensaverError> {
+        let sources: Vec<String> = self
+            .all_sources()
+            .into_iter()
+            .filter(|s| s.enabled())
+            .map(|s| s.id().to_string())
+            .collect();
+        for id in sources {
+            let _ = self.sync_album(&id).await;
+        }
+        self.list_albums()
+    }
+
+    fn commit_manifest_and_assets(
+        &self,
+        manifest: &PhotoManifest,
+        processed: Vec<(String, ProcessedPhoto)>,
+    ) -> Result<(), ScreensaverError> {
+        let now = now_epoch();
+        let processed_map: HashMap<String, ProcessedPhoto> = processed.into_iter().collect();
+        for p in processed_map.values() {
+            let path = self.assets_dir.join(format!("{}.jpg", p.sha256));
+            if !path.exists() {
+                let tmp = self.assets_dir.join(format!("{}.jpg.tmp", p.sha256));
+                std::fs::write(&tmp, &p.jpeg_bytes)
+                    .map_err(|e| ScreensaverError::Storage(format!("write cached asset: {e}")))?;
+                std::fs::rename(&tmp, &path)
+                    .map_err(|e| ScreensaverError::Storage(format!("rename cached asset: {e}")))?;
+            }
+        }
+
+        let live_guids: HashSet<&str> = manifest.assets.iter().map(|a| a.guid.as_str()).collect();
+        let mut stale_shas = Vec::new();
+
+        {
+            let mut db = self.db.lock().unwrap();
+            let tx = db
+                .transaction()
+                .map_err(|e| ScreensaverError::Storage(format!("begin sync tx: {e}")))?;
+
+            tx.execute(
+                "UPDATE albums SET label = ?2, stream_ctag = ?3, resolved_shard_host = COALESCE(?4, resolved_shard_host), last_sync_epoch = ?5, last_error = NULL WHERE album_id = ?1",
+                params![
+                    manifest.album_id,
+                    manifest.album_name,
+                    manifest.cursor,
+                    manifest.resolved_shard_host,
+                    now,
+                ],
+            )
+            .map_err(|e| ScreensaverError::Storage(format!("update album metadata: {e}")))?;
+
+            // Strict revocation sync: identify any cached guids absent from the new manifest.
+            {
+                let mut stmt = tx
+                    .prepare("SELECT guid, asset_sha256 FROM photos WHERE album_id = ?1")
+                    .map_err(|e| ScreensaverError::Storage(format!("select album guids: {e}")))?;
+                let existing_rows: Vec<(String, Option<String>)> = stmt
+                    .query_map(params![manifest.album_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| ScreensaverError::Storage(format!("map album guids: {e}")))?
+                    .filter_map(Result::ok)
+                    .collect();
+                for (guid, sha) in existing_rows {
+                    if !live_guids.contains(guid.as_str()) {
+                        tx.execute(
+                            "DELETE FROM photos WHERE album_id = ?1 AND guid = ?2",
+                            params![manifest.album_id, guid],
+                        )
+                        .map_err(|e| ScreensaverError::Storage(format!("revoke photo row: {e}")))?;
+                        if let Some(s) = sha {
+                            stale_shas.push(s);
+                        }
+                    }
+                }
+            }
+
+            for asset in &manifest.assets {
+                let prev: Option<(String, Option<String>, u64, i64, f32, f32, u32, u32)> = tx
+                    .query_row(
+                        "SELECT checksum, asset_sha256, cached_bytes, last_shown_epoch, focal_x, focal_y, width, height
+                         FROM photos WHERE album_id = ?1 AND guid = ?2",
+                        params![manifest.album_id, asset.guid],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get::<_, i64>(2)? as u64,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| ScreensaverError::Storage(format!("read prev photo: {e}")))?;
+
+                let local_path_str = asset
+                    .local_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let clean_location = sanitize_coarse_location(&asset.location_label);
+                let people_json = serde_json::to_string(&sanitize_people_list(&asset.people))
+                    .unwrap_or_else(|_| "[]".to_string());
+                if let Some(proc_photo) = processed_map.get(&asset.guid) {
+                    if let Some((_, Some(ref old_sha), _, _, _, _, _, _)) = prev
+                        && old_sha != &proc_photo.sha256
+                    {
+                        stale_shas.push(old_sha.clone());
+                    }
+                    let last_shown = prev.as_ref().map(|p| p.3).unwrap_or(0);
+                    tx.execute(
+                        "INSERT INTO photos (
+                            album_id, guid, checksum, caption, taken_at_epoch, width, height,
+                            focal_x, focal_y, asset_sha256, cached_bytes, last_shown_epoch, cached_at_epoch,
+                            derivative_key, remote_url, local_path, location_label, people_json
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                         ON CONFLICT(album_id, guid) DO UPDATE SET
+                           checksum = excluded.checksum,
+                           caption = excluded.caption,
+                           taken_at_epoch = excluded.taken_at_epoch,
+                           width = excluded.width,
+                           height = excluded.height,
+                           focal_x = excluded.focal_x,
+                           focal_y = excluded.focal_y,
+                           asset_sha256 = excluded.asset_sha256,
+                           cached_bytes = excluded.cached_bytes,
+                           cached_at_epoch = excluded.cached_at_epoch,
+                           derivative_key = excluded.derivative_key,
+                           remote_url = excluded.remote_url,
+                           local_path = excluded.local_path,
+                           location_label = excluded.location_label,
+                           people_json = excluded.people_json",
+                        params![
+                            manifest.album_id,
+                            asset.guid,
+                            asset.checksum,
+                            asset.caption,
+                            asset.taken_at_epoch,
+                            proc_photo.width,
+                            proc_photo.height,
+                            proc_photo.focal_x,
+                            proc_photo.focal_y,
+                            proc_photo.sha256,
+                            proc_photo.jpeg_bytes.len() as i64,
+                            last_shown,
+                            now,
+                            asset.derivative_id,
+                            asset.plugin_url,
+                            local_path_str,
+                            clean_location,
+                            people_json,
+                        ],
+                    )
+                    .map_err(|e| ScreensaverError::Storage(format!("upsert photo asset: {e}")))?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO photos (
+                            album_id, guid, checksum, caption, taken_at_epoch, width, height,
+                            derivative_key, remote_url, local_path, location_label, people_json
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                         ON CONFLICT(album_id, guid) DO UPDATE SET
+                           checksum = excluded.checksum,
+                           caption = excluded.caption,
+                           taken_at_epoch = excluded.taken_at_epoch,
+                           width = CASE WHEN photos.asset_sha256 IS NULL THEN excluded.width ELSE photos.width END,
+                           height = CASE WHEN photos.asset_sha256 IS NULL THEN excluded.height ELSE photos.height END,
+                           derivative_key = excluded.derivative_key,
+                           remote_url = excluded.remote_url,
+                           local_path = excluded.local_path,
+                           location_label = excluded.location_label,
+                           people_json = excluded.people_json",
+                        params![
+                            manifest.album_id,
+                            asset.guid,
+                            asset.checksum,
+                            asset.caption,
+                            asset.taken_at_epoch,
+                            asset.width,
+                            asset.height,
+                            asset.derivative_id,
+                            asset.plugin_url,
+                            local_path_str,
+                            clean_location,
+                            people_json,
+                        ],
+                    )
+                    .map_err(|e| ScreensaverError::Storage(format!("upsert photo metadata: {e}")))?;
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| ScreensaverError::Storage(format!("commit sync tx: {e}")))?;
+        }
+
+        self.cleanup_unreferenced_shas(stale_shas)?;
+        Ok(())
+    }
+
+    fn cleanup_unreferenced_shas(&self, shas: Vec<String>) -> Result<(), ScreensaverError> {
+        if shas.is_empty() {
+            return Ok(());
+        }
+        let db = self.db.lock().unwrap();
+        for sha in shas {
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM photos WHERE asset_sha256 = ?1",
+                    params![sha],
+                    |r| r.get(0),
+                )
+                .map_err(|e| ScreensaverError::Storage(format!("count sha refs: {e}")))?;
+            if count == 0 {
+                let path = self.assets_dir.join(format!("{sha}.jpg"));
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn enforce_cache_budget(&self) -> Result<u64, ScreensaverError> {
+        self.enforce_cache_budget_protecting(&[])
+    }
+
+    fn enforce_cache_budget_protecting(
+        &self,
+        protect: &[(&str, &str)],
+    ) -> Result<u64, ScreensaverError> {
+        self.flush_shown_timestamps();
+        let budget = self.effective_cache_budget_bytes();
+        let mut evicted_shas = Vec::new();
+
+        let total = {
+            let db = self.db.lock().unwrap();
+            let mut total: i64 = db
+                .query_row(
+                    "SELECT COALESCE(SUM(cached_bytes), 0) FROM photos WHERE asset_sha256 IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| ScreensaverError::Storage(format!("sum cache bytes: {e}")))?;
+
+            if (total as u64) > budget {
+                let candidates: Vec<(String, String, String, i64)> = {
+                    let mut stmt = db
+                        .prepare(
+                            "SELECT album_id, guid, asset_sha256, cached_bytes
+                             FROM photos
+                             WHERE asset_sha256 IS NOT NULL
+                             ORDER BY last_shown_epoch ASC, cached_at_epoch ASC, guid ASC",
+                        )
+                        .map_err(|e| ScreensaverError::Storage(format!("query lru victims: {e}")))?;
+                    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                        .map_err(|e| ScreensaverError::Storage(format!("map lru victims: {e}")))?
+                        .filter_map(Result::ok)
+                        .collect()
+                };
+
+                let mut unprotected = Vec::new();
+                let mut protected_rows = Vec::new();
+                for row in candidates {
+                    if protect.iter().any(|(pa, pg)| *pa == row.0 && *pg == row.1) {
+                        protected_rows.push(row);
+                    } else {
+                        unprotected.push(row);
+                    }
+                }
+
+                for (alb, guid, sha, bytes) in unprotected.into_iter().chain(protected_rows) {
+                    if (total as u64) <= budget {
+                        break;
+                    }
+                    db.execute(
+                        "UPDATE photos SET asset_sha256 = NULL, cached_bytes = 0 WHERE album_id = ?1 AND guid = ?2",
+                        params![alb, guid],
+                    )
+                    .map_err(|e| ScreensaverError::Storage(format!("evict photo row: {e}")))?;
+                    evicted_shas.push(sha);
+                    total = (total - bytes).max(0);
+                }
+            }
+            total as u64
+        };
+
+        self.cleanup_unreferenced_shas(evicted_shas)?;
+        Ok(total)
+    }
+
+    pub fn cache_bytes(&self) -> u64 {
+        let db = self.db.lock().unwrap();
+        db.query_row(
+            "SELECT COALESCE(SUM(cached_bytes), 0) FROM photos WHERE asset_sha256 IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as u64
+    }
+
+    pub fn list_albums(&self) -> Result<Vec<AlbumSummary>, ScreensaverError> {
+        let sources = self.all_sources();
+        let db = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        for src in sources {
+            let (label, sync_ep, err): (String, Option<i64>, Option<String>) = db
+                .query_row(
+                    "SELECT label, last_sync_epoch, last_error FROM albums WHERE album_id = ?1",
+                    params![src.id()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| ScreensaverError::Storage(format!("read album summary: {e}")))?
+                .unwrap_or_else(|| (src.label().to_string(), None, None));
+            let (photo_count, cached_count): (i64, i64) = db
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN asset_sha256 IS NOT NULL THEN 1 ELSE 0 END), 0)
+                     FROM photos WHERE album_id = ?1",
+                    params![src.id()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0));
+            out.push(AlbumSummary {
+                id: src.id().to_string(),
+                label,
+                kind: src.kind().to_string(),
+                enabled: src.enabled(),
+                priority: src.priority(),
+                photo_count: photo_count.max(0) as usize,
+                cached_count: cached_count.max(0) as usize,
+                last_sync_epoch: sync_ep,
+                last_error: err,
+            });
+        }
+        Ok(out)
+    }
+
+    fn load_candidates_and_hidden(
+        &self,
+    ) -> Result<(Vec<ScheduledPhotoCandidate>, HashSet<String>), ScreensaverError> {
+        let enabled_ids: HashSet<String> = self
+            .all_sources()
+            .into_iter()
+            .filter(|s| s.enabled())
+            .map(|s| s.id().to_string())
+            .collect();
+        let db = self.db.lock().unwrap();
+        let mut hidden = HashSet::new();
+        {
+            let mut stmt = db
+                .prepare("SELECT guid FROM hidden_guids")
+                .map_err(|e| ScreensaverError::Storage(format!("read hidden guids: {e}")))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| ScreensaverError::Storage(format!("map hidden guids: {e}")))?;
+            for g in rows.flatten() {
+                hidden.insert(g);
+            }
+        }
+
+        let mut hidden_people = HashSet::new();
+        {
+            let mut stmt = db
+                .prepare("SELECT person_key FROM hidden_people")
+                .map_err(|e| ScreensaverError::Storage(format!("read hidden people: {e}")))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| ScreensaverError::Storage(format!("map hidden people: {e}")))?;
+            for k in rows.flatten() {
+                hidden_people.insert(k.to_ascii_lowercase());
+            }
+        }
+
+        let mut stmt = db
+            .prepare(
+                "SELECT p.album_id, a.label, p.guid, p.caption, p.taken_at_epoch,
+                        p.width, p.height, p.focal_x, p.focal_y, p.asset_sha256, p.location_label, p.people_json
+                 FROM photos p
+                 JOIN albums a ON a.album_id = p.album_id",
+            )
+            .map_err(|e| ScreensaverError::Storage(format!("read photo candidates: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, u32>(5)?,
+                    r.get::<_, u32>(6)?,
+                    r.get::<_, f32>(7)?,
+                    r.get::<_, f32>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                ))
+            })
+            .map_err(|e| ScreensaverError::Storage(format!("map photo candidates: {e}")))?;
+
+        let mut cands = Vec::new();
+        for row in rows.flatten() {
+            if !enabled_ids.contains(&row.0) {
+                continue;
+            }
+            let raw_people = serde_json::from_str::<Vec<String>>(&row.11).unwrap_or_default();
+            let people = sanitize_people_list(&raw_people);
+            if !hidden_people.is_empty()
+                && people
+                    .iter()
+                    .any(|name| hidden_people.contains(&name.to_ascii_lowercase()))
+            {
+                continue;
+            }
+            let asset_path = row
+                .9
+                .as_deref()
+                .map(|sha| self.assets_dir.join(format!("{sha}.jpg")))
+                .filter(|p| p.is_file())
+                .unwrap_or_default();
+            cands.push(ScheduledPhotoCandidate {
+                album_id: row.0,
+                album_label: row.1,
+                guid: row.2,
+                caption: row.3,
+                taken_at_epoch: row.4,
+                width: row.5,
+                height: row.6,
+                focal_x: row.7,
+                focal_y: row.8,
+                asset_path,
+                years_ago: None,
+                location_label: sanitize_coarse_location(&row.10),
+                people,
+            });
+        }
+        Ok((cands, hidden))
+    }
+
+    pub fn on_this_day_priority(&self) -> bool {
+        *self.on_this_day_priority.lock().unwrap()
+    }
+
+    pub fn set_on_this_day_priority(
+        &self,
+        enabled: bool,
+        album_mix: &str,
+    ) -> Result<(), ScreensaverError> {
+        self.rebuild_scheduler_with_on_this_day(album_mix, enabled)
+    }
+
+    pub fn rebuild_scheduler(&self, album_mix: &str) -> Result<(), ScreensaverError> {
+        let on_this_day = *self.on_this_day_priority.lock().unwrap();
+        self.rebuild_scheduler_with_on_this_day(album_mix, on_this_day)
+    }
+
+    pub fn rebuild_scheduler_with_on_this_day(
+        &self,
+        album_mix: &str,
+        on_this_day_priority: bool,
+    ) -> Result<(), ScreensaverError> {
+        *self.on_this_day_priority.lock().unwrap() = on_this_day_priority;
+        let (cands, hidden) = self.load_candidates_and_hidden()?;
+        let mut pb = self.playback.lock().unwrap();
+        let selected = pb.selected_albums.clone();
+        pb.scheduler.rebuild_with_options(
+            cands,
+            &selected,
+            &hidden,
+            album_mix,
+            on_this_day_priority,
+            None,
+        );
+        Ok(())
+    }
+
+    pub fn add_album(
+        &self,
+        label: &str,
+        url_or_token: &str,
+        kind: Option<&str>,
+    ) -> Result<AlbumSummary, ScreensaverError> {
+        let clean_label = sanitize_text(label, 64).trim().to_string();
+        if clean_label.is_empty() {
+            return Err(ScreensaverError::InvalidSource(
+                "album label cannot be empty".into(),
+            ));
+        }
+        let kind_str = infer_album_kind(url_or_token, kind);
+
+        let id = make_album_id(&clean_label);
+        let source = match kind_str.as_str() {
+            "icloud" | "icloud_shared_album" => {
+                let token = parse_icloud_shared_album_token(url_or_token)?;
+                ScreensaverSourceConfig::IcloudSharedAlbum {
+                    id: id.clone(),
+                    label: clean_label,
+                    token,
+                    enabled: true,
+                    priority: default_priority_icloud(),
+                    poll_minutes: DEFAULT_POLL_MINUTES,
+                }
+            }
+            "google_photos" | "google_photos_shared_album" => {
+                let share_url = parse_google_photos_share_url(url_or_token)?;
+                ScreensaverSourceConfig::GooglePhotosSharedAlbum {
+                    id: id.clone(),
+                    label: clean_label,
+                    share_url,
+                    enabled: true,
+                    priority: default_priority_google_photos(),
+                    poll_minutes: DEFAULT_POLL_MINUTES,
+                }
+            }
+            "local" | "local_folder" => {
+                let path = PathBuf::from(url_or_token.trim());
+                if !path.is_dir() {
+                    return Err(ScreensaverError::InvalidSource(
+                        "local_folder path must be an existing directory".into(),
+                    ));
+                }
+                ScreensaverSourceConfig::LocalFolder {
+                    id: id.clone(),
+                    label: clean_label,
+                    path,
+                    enabled: true,
+                    priority: default_priority_local(),
+                }
+            }
+            "http_plugin" | "plugin" => {
+                let parsed = Url::parse(url_or_token.trim())
+                    .map_err(|_| ScreensaverError::InvalidSource("invalid endpoint url".into()))?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    return Err(ScreensaverError::InvalidSource(
+                        "http_plugin requires http or https endpoint".into(),
+                    ));
+                }
+                ScreensaverSourceConfig::HttpPlugin {
+                    id: id.clone(),
+                    label: clean_label,
+                    endpoint: url_or_token.trim().trim_end_matches('/').to_string(),
+                    bearer_token: None,
+                    enabled: true,
+                    priority: default_priority_plugin(),
+                    poll_minutes: DEFAULT_POLL_MINUTES,
+                }
+            }
+            other => {
+                return Err(ScreensaverError::InvalidSource(format!(
+                    "unsupported album kind '{other}'"
+                )));
+            }
+        };
+
+        {
+            let mut dyn_albs = self.dynamic_albums.lock().unwrap();
+            dyn_albs.retain(|a| a.id() != source.id());
+            dyn_albs.push(source.clone());
+            save_dynamic_albums(&self.albums_file, &dyn_albs)?;
+        }
+        self.sync_album_metadata_rows()?;
+
+        self.list_albums()?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or(ScreensaverError::AlbumNotFound(id))
+    }
+
+    pub fn remove_album(&self, album_id: &str) -> Result<bool, ScreensaverError> {
+        let existed_dynamic = {
+            let mut dyn_albs = self.dynamic_albums.lock().unwrap();
+            let before = dyn_albs.len();
+            dyn_albs.retain(|a| a.id() != album_id);
+            let removed = dyn_albs.len() < before;
+            if removed {
+                save_dynamic_albums(&self.albums_file, &dyn_albs)?;
+            }
+            removed
+        };
+
+        let stale_shas: Vec<String> = {
+            let mut db = self.db.lock().unwrap();
+            let tx = db
+                .transaction()
+                .map_err(|e| ScreensaverError::Storage(format!("begin remove tx: {e}")))?;
+            let shas: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT asset_sha256 FROM photos WHERE album_id = ?1 AND asset_sha256 IS NOT NULL")
+                    .map_err(|e| ScreensaverError::Storage(format!("query album shas: {e}")))?;
+                stmt.query_map(params![album_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| ScreensaverError::Storage(format!("map album shas: {e}")))?
+                    .filter_map(Result::ok)
+                    .collect()
+            };
+            let deleted_rows = tx
+                .execute("DELETE FROM photos WHERE album_id = ?1", params![album_id])
+                .map_err(|e| ScreensaverError::Storage(format!("delete album photos: {e}")))?;
+            let deleted_album = tx
+                .execute("DELETE FROM albums WHERE album_id = ?1", params![album_id])
+                .map_err(|e| ScreensaverError::Storage(format!("delete album row: {e}")))?;
+            tx.commit()
+                .map_err(|e| ScreensaverError::Storage(format!("commit remove tx: {e}")))?;
+            if !existed_dynamic && deleted_rows == 0 && deleted_album == 0 {
+                return Ok(false);
+            }
+            shas
+        };
+
+        self.cleanup_unreferenced_shas(stale_shas)?;
+        {
+            let mut pb = self.playback.lock().unwrap();
+            pb.selected_albums.retain(|id| id != album_id);
+        }
+        self.rebuild_scheduler(&self.config.album_mix)?;
+        Ok(true)
+    }
+
+    pub fn set_selected_albums(
+        &self,
+        album_ids: Vec<String>,
+        album_mix: &str,
+    ) -> Result<Vec<String>, ScreensaverError> {
+        let on_this_day = *self.on_this_day_priority.lock().unwrap();
+        self.set_selected_albums_with_on_this_day(album_ids, album_mix, on_this_day)
+    }
+
+    pub fn set_selected_albums_with_on_this_day(
+        &self,
+        album_ids: Vec<String>,
+        album_mix: &str,
+        on_this_day_priority: bool,
+    ) -> Result<Vec<String>, ScreensaverError> {
+        let valid_ids: HashSet<String> = self
+            .all_sources()
+            .into_iter()
+            .map(|s| s.id().to_string())
+            .collect();
+        for id in &album_ids {
+            if !valid_ids.contains(id) {
+                return Err(ScreensaverError::AlbumNotFound(id.clone()));
+            }
+        }
+        let serialized = serde_json::to_string(&album_ids)
+            .map_err(|e| ScreensaverError::Storage(format!("serialize selected_albums: {e}")))?;
+        {
+            let db = self.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO metadata (key, value) VALUES ('selected_albums', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![serialized],
+            )
+            .map_err(|e| ScreensaverError::Storage(format!("persist selected_albums: {e}")))?;
+        }
+        {
+            let mut pb = self.playback.lock().unwrap();
+            pb.selected_albums = album_ids.clone();
+        }
+        self.rebuild_scheduler_with_on_this_day(album_mix, on_this_day_priority)?;
+        Ok(album_ids)
+    }
+
+    pub fn start(
+        &self,
+        album_id: Option<&str>,
+        style: Option<&str>,
+        portrait_screen: bool,
+        default_style: &str,
+        album_mix: &str,
+    ) -> Result<Option<SlidePresentation>, ScreensaverError> {
+        let on_this_day = *self.on_this_day_priority.lock().unwrap();
+        self.start_with_on_this_day(
+            album_id,
+            style,
+            portrait_screen,
+            default_style,
+            album_mix,
+            on_this_day,
+        )
+    }
+
+    pub fn start_with_on_this_day(
+        &self,
+        album_id: Option<&str>,
+        style: Option<&str>,
+        portrait_screen: bool,
+        default_style: &str,
+        album_mix: &str,
+        on_this_day_priority: bool,
+    ) -> Result<Option<SlidePresentation>, ScreensaverError> {
+        if let Some(st) = style {
+            let norm = st.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "memories" | "diptych" | "classic") {
+                return Err(ScreensaverError::InvalidSource(
+                    "style must be memories, diptych, or classic".into(),
+                ));
+            }
+        }
+        if let Some(alb) = album_id {
+            self.set_selected_albums_with_on_this_day(
+                vec![alb.to_string()],
+                album_mix,
+                on_this_day_priority,
+            )?;
+        } else {
+            let prev_otd = *self.on_this_day_priority.lock().unwrap();
+            if prev_otd != on_this_day_priority {
+                self.rebuild_scheduler_with_on_this_day(album_mix, on_this_day_priority)?;
+            }
+        }
+
+        let effective_style = style
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| default_style.to_string());
+
+        let slide = {
+            let mut pb = self.playback.lock().unwrap();
+            pb.active = true;
+            pb.paused = false;
+            pb.style_override = style.map(|s| s.trim().to_ascii_lowercase());
+            if album_id.is_none()
+                && style.is_none()
+                && let Some(cur) = pb.scheduler.current_presentation().cloned()
+            {
+                Some(cur)
+            } else {
+                pb.scheduler.next_presentation(portrait_screen, &effective_style)
+            }
+        };
+        if let Some(ref s) = slide {
+            self.mark_slide_shown(s);
+        }
+        Ok(slide)
+    }
+
+    pub fn stop(&self) {
+        {
+            let mut pb = self.playback.lock().unwrap();
+            pb.active = false;
+            pb.paused = false;
+            pb.style_override = None;
+        }
+        self.flush_shown_timestamps();
+    }
+
+    pub fn set_paused(&self, paused: Option<bool>) -> bool {
+        let mut pb = self.playback.lock().unwrap();
+        let next = paused.unwrap_or(!pb.paused);
+        pb.paused = next;
+        next
+    }
+
+    pub fn next_slide(&self, portrait_screen: bool, default_style: &str) -> Option<SlidePresentation> {
+        let slide = {
+            let mut pb = self.playback.lock().unwrap();
+            let style = pb
+                .style_override
+                .clone()
+                .unwrap_or_else(|| default_style.to_string());
+            pb.scheduler.next_presentation(portrait_screen, &style)
+        };
+        if let Some(ref s) = slide {
+            self.mark_slide_shown(s);
+        }
+        slide
+    }
+
+    pub fn prev_slide(&self) -> Option<SlidePresentation> {
+        let slide = {
+            let mut pb = self.playback.lock().unwrap();
+            pb.scheduler.prev_presentation()
+        };
+        if let Some(ref s) = slide {
+            self.mark_slide_shown(s);
+        }
+        slide
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT COUNT(*) FROM hidden_guids", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize
+    }
+
+    pub fn hidden_people_list(&self) -> Vec<String> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut stmt) = db.prepare(
+            "SELECT display_name FROM hidden_people ORDER BY hidden_at_epoch DESC, display_name ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect()
+    }
+
+    pub fn resolve_album_fuzzy(&self, query: &str) -> Option<AlbumSummary> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        let albums = self.list_albums().ok()?;
+        let find_match = |only_enabled: bool| -> Option<AlbumSummary> {
+            albums
+                .iter()
+                .find(|a| {
+                    (!only_enabled || a.enabled)
+                        && (a.id.eq_ignore_ascii_case(&q) || a.label.eq_ignore_ascii_case(&q))
+                })
+                .cloned()
+                .or_else(|| {
+                    albums
+                        .iter()
+                        .find(|a| {
+                            (!only_enabled || a.enabled)
+                                && (a.label.to_ascii_lowercase().contains(&q)
+                                    || a.id.to_ascii_lowercase().contains(&q))
+                        })
+                        .cloned()
+                })
+        };
+        find_match(true).or_else(|| find_match(false))
+    }
+
+    pub fn prompt_summary_line(&self, settings: &crate::state::DeviceSettings) -> Option<String> {
+        let albums = self.list_albums().ok()?;
+        if albums.is_empty() {
+            return None;
+        }
+        let album_labels = albums
+            .iter()
+            .map(|a| sanitize_text(&a.label, 40))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let pb = self.playback.lock().unwrap();
+        let otd_count = if settings.screensaver_on_this_day {
+            pb.scheduler.on_this_day_count()
+        } else {
+            0
+        };
+        let state_part = if pb.active {
+            if let Some(cur) = pb.scheduler.current_presentation() {
+                let slide_name = if !cur.primary.caption.is_empty() {
+                    cur.primary.caption.as_str()
+                } else {
+                    cur.primary.album_label.as_str()
+                };
+                let diptych = cur.secondary.is_some();
+                if cur.primary.location_label.is_empty() {
+                    format!(
+                        "active (slide='{}', diptych={}, paused={})",
+                        sanitize_text(slide_name, 48),
+                        diptych,
+                        pb.paused
+                    )
+                } else {
+                    format!(
+                        "active (slide='{}', location='{}', diptych={}, paused={})",
+                        sanitize_text(slide_name, 48),
+                        sanitize_text(&cur.primary.location_label, 48),
+                        diptych,
+                        pb.paused
+                    )
+                }
+            } else {
+                format!("active (paused={})", pb.paused)
+            }
+        } else {
+            "idle".to_string()
+        };
+        Some(format!(
+            "{state_part} | albums=[{album_labels}] | on_this_day={otd_count}"
+        ))
+    }
+
+    pub fn hide_current(
+        &self,
+        portrait_screen: bool,
+        default_style: &str,
+        album_mix: &str,
+    ) -> Result<(Option<String>, Option<SlidePresentation>), ScreensaverError> {
+        let on_this_day = *self.on_this_day_priority.lock().unwrap();
+        self.hide_current_with_on_this_day(portrait_screen, default_style, album_mix, on_this_day)
+    }
+
+    pub fn hide_current_with_on_this_day(
+        &self,
+        portrait_screen: bool,
+        default_style: &str,
+        album_mix: &str,
+        on_this_day_priority: bool,
+    ) -> Result<(Option<String>, Option<SlidePresentation>), ScreensaverError> {
+        let (hidden, next) = self.hide_current_slot_with_on_this_day(
+            "primary",
+            portrait_screen,
+            default_style,
+            album_mix,
+            on_this_day_priority,
+        )?;
+        Ok((hidden.into_iter().next(), next))
+    }
+
+    pub fn hide_current_slot_with_on_this_day(
+        &self,
+        slot: &str,
+        portrait_screen: bool,
+        default_style: &str,
+        album_mix: &str,
+        on_this_day_priority: bool,
+    ) -> Result<(Vec<String>, Option<SlidePresentation>), ScreensaverError> {
+        let norm_slot = slot.trim().to_ascii_lowercase();
+        let target_guids = {
+            let pb = self.playback.lock().unwrap();
+            let Some(cur) = pb.scheduler.current_presentation() else {
+                return Ok((Vec::new(), None));
+            };
+            match norm_slot.as_str() {
+                "" | "primary" | "left" => vec![cur.primary.guid.clone()],
+                "secondary" | "right" => {
+                    if let Some(sec) = &cur.secondary {
+                        vec![sec.guid.clone()]
+                    } else {
+                        vec![cur.primary.guid.clone()]
+                    }
+                }
+                "both" => {
+                    let mut v = vec![cur.primary.guid.clone()];
+                    if let Some(sec) = &cur.secondary
+                        && sec.guid != cur.primary.guid
+                    {
+                        v.push(sec.guid.clone());
+                    }
+                    v
+                }
+                other => {
+                    return Err(ScreensaverError::InvalidSource(format!(
+                        "slot must be left, right, both, primary, or secondary (got '{other}')"
+                    )));
+                }
+            }
+        };
+        if target_guids.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let now = now_epoch();
+        {
+            let mut db = self.db.lock().unwrap();
+            let tx = db
+                .transaction()
+                .map_err(|e| ScreensaverError::Storage(format!("begin hide tx: {e}")))?;
+            for guid in &target_guids {
+                tx.execute(
+                    "INSERT INTO hidden_guids (guid, hidden_at_epoch) VALUES (?1, ?2)
+                     ON CONFLICT(guid) DO UPDATE SET hidden_at_epoch = excluded.hidden_at_epoch",
+                    params![guid, now],
+                )
+                .map_err(|e| ScreensaverError::Storage(format!("record hidden guid: {e}")))?;
+            }
+            tx.commit()
+                .map_err(|e| ScreensaverError::Storage(format!("commit hide tx: {e}")))?;
+        }
+        {
+            let mut pb = self.playback.lock().unwrap();
+            pb.last_hidden_stack.push(target_guids.clone());
+            if pb.last_hidden_stack.len() > MAX_LAST_HIDDEN_BATCHES {
+                pb.last_hidden_stack.remove(0);
+            }
+        }
+        self.rebuild_scheduler_with_on_this_day(album_mix, on_this_day_priority)?;
+        let next = if self.playback.lock().unwrap().active {
+            self.next_slide(portrait_screen, default_style)
+        } else {
+            None
+        };
+        Ok((target_guids, next))
+    }
+
+    pub fn unhide_last_with_on_this_day(
+        &self,
+        portrait_screen: bool,
+        default_style: &str,
+        album_mix: &str,
+        on_this_day_priority: bool,
+    ) -> Result<(Vec<String>, Option<SlidePresentation>), ScreensaverError> {
+        let batch = {
+            let mut pb = self.playback.lock().unwrap();
+            pb.last_hidden_stack.pop()
+        };
+        let to_restore: Vec<String> = match batch {
+            Some(guids) if !guids.is_empty() => guids,
+            _ => {
+                let db = self.db.lock().unwrap();
+                db.query_row(
+                    "SELECT guid FROM hidden_guids ORDER BY hidden_at_epoch DESC, rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| ScreensaverError::Storage(format!("query last hidden guid: {e}")))?
+                .into_iter()
+                .collect()
+            }
+        };
+        if to_restore.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        {
+            let mut db = self.db.lock().unwrap();
+            let tx = db
+                .transaction()
+                .map_err(|e| ScreensaverError::Storage(format!("begin unhide tx: {e}")))?;
+            for guid in &to_restore {
+                tx.execute("DELETE FROM hidden_guids WHERE guid = ?1", params![guid])
+                    .map_err(|e| ScreensaverError::Storage(format!("delete hidden guid: {e}")))?;
+            }
+            tx.commit()
+                .map_err(|e| ScreensaverError::Storage(format!("commit unhide tx: {e}")))?;
+        }
+        self.rebuild_scheduler_with_on_this_day(album_mix, on_this_day_priority)?;
+        let slide = {
+            let mut pb = self.playback.lock().unwrap();
+            if pb.active {
+                let style = pb
+                    .style_override
+                    .clone()
+                    .unwrap_or_else(|| default_style.to_string());
+                pb.scheduler
+                    .present_guid(&to_restore[0], portrait_screen, &style)
+            } else {
+                None
+            }
+        };
+        if let Some(ref s) = slide {
+            self.mark_slide_shown(s);
+        }
+        Ok((to_restore, slide))
+    }
+
+    pub fn restore_all_hidden_with_on_this_day(
+        &self,
+        album_mix: &str,
+        on_this_day_priority: bool,
+    ) -> Result<usize, ScreensaverError> {
+        let deleted = {
+            let db = self.db.lock().unwrap();
+            db.execute("DELETE FROM hidden_guids", [])
+                .map_err(|e| ScreensaverError::Storage(format!("clear hidden guids: {e}")))?
+        };
+        {
+            let mut pb = self.playback.lock().unwrap();
+            pb.last_hidden_stack.clear();
+        }
+        self.rebuild_scheduler_with_on_this_day(album_mix, on_this_day_priority)?;
+        Ok(deleted)
+    }
+
+    pub fn hide_person(
+        &self,
+        name: &str,
+        portrait_screen: bool,
+        default_style: &str,
+        album_mix: &str,
+        on_this_day_priority: bool,
+    ) -> Result<(String, Option<SlidePresentation>), ScreensaverError> {
+        let clean = sanitize_person_name(name);
+        if clean.is_empty() {
+            return Err(ScreensaverError::InvalidSource(
+                "person name cannot be empty".into(),
+            ));
+        }
+        let key = clean.to_ascii_lowercase();
+        {
+            let db = self.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO hidden_people (person_key, display_name, hidden_at_epoch) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(person_key) DO UPDATE SET
+                   display_name = excluded.display_name,
+                   hidden_at_epoch = excluded.hidden_at_epoch",
+                params![key, clean, now_epoch()],
+            )
+            .map_err(|e| ScreensaverError::Storage(format!("record hidden person: {e}")))?;
+        }
+        self.rebuild_scheduler_with_on_this_day(album_mix, on_this_day_priority)?;
+        let next = if self.playback.lock().unwrap().active {
+            self.next_slide(portrait_screen, default_style)
+        } else {
+            None
+        };
+        Ok((clean, next))
+    }
+
+    pub fn unhide_person(
+        &self,
+        name: &str,
+        album_mix: &str,
+        on_this_day_priority: bool,
+    ) -> Result<bool, ScreensaverError> {
+        let clean = sanitize_person_name(name);
+        if clean.is_empty() {
+            return Err(ScreensaverError::InvalidSource(
+                "person name cannot be empty".into(),
+            ));
+        }
+        let key = clean.to_ascii_lowercase();
+        let removed = {
+            let db = self.db.lock().unwrap();
+            db.execute("DELETE FROM hidden_people WHERE person_key = ?1", params![key])
+                .map_err(|e| ScreensaverError::Storage(format!("delete hidden person: {e}")))?
+                > 0
+        };
+        if removed {
+            self.rebuild_scheduler_with_on_this_day(album_mix, on_this_day_priority)?;
+        }
+        Ok(removed)
+    }
+
+    pub async fn hydrate_slide(
+        &self,
+        mut pres: SlidePresentation,
+        portrait_screen: bool,
+        default_style: &str,
+    ) -> Option<SlidePresentation> {
+        let primary_cached = pres.primary.asset_path.is_file();
+        let secondary_cached = pres
+            .secondary
+            .as_ref()
+            .is_none_or(|s| s.asset_path.is_file());
+        if primary_cached && secondary_cached {
+            return Some(pres);
+        }
+
+        if !primary_cached {
+            if let Err(err) = self.hydrate_slide_photo(&mut pres.primary).await {
+                tracing::warn!(
+                    album_id = %pres.primary.album_id,
+                    guid = %pres.primary.guid,
+                    error = %err,
+                    "on-demand slide hydration failed for primary; using cached fallback"
+                );
+                let fallback = self.next_cached_fallback_slide(
+                    portrait_screen,
+                    default_style,
+                    Some(&pres.primary.guid),
+                );
+                if let Some(ref fb) = fallback {
+                    let mut pb = self.playback.lock().unwrap();
+                    if pb
+                        .scheduler
+                        .current_presentation()
+                        .is_some_and(|cur| cur.primary.guid == pres.primary.guid)
+                    {
+                        pb.scheduler.replace_current_presentation(fb.clone());
+                    }
+                }
+                return fallback;
+            }
+            let protect = [(
+                pres.primary.album_id.as_str(),
+                pres.primary.guid.as_str(),
+            )];
+            let _ = self.enforce_cache_budget_protecting(&protect);
+        }
+
+        let mut downgraded = false;
+        if let Some(sec) = pres.secondary.as_mut()
+            && !sec.asset_path.is_file()
+        {
+            if let Err(err) = self.hydrate_slide_photo(sec).await {
+                tracing::warn!(
+                    album_id = %sec.album_id,
+                    guid = %sec.guid,
+                    error = %err,
+                    "on-demand slide hydration failed for secondary; downgrading diptych to single"
+                );
+                downgraded = true;
+            } else {
+                let protect = [
+                    (pres.primary.album_id.as_str(), pres.primary.guid.as_str()),
+                    (sec.album_id.as_str(), sec.guid.as_str()),
+                ];
+                let _ = self.enforce_cache_budget_protecting(&protect);
+                if !sec.asset_path.is_file() {
+                    downgraded = true;
+                }
+            }
+        }
+        if downgraded {
+            pres.layout = "single".to_string();
+            pres.secondary = None;
+        }
+
+        {
+            let mut pb = self.playback.lock().unwrap();
+            pb.scheduler.update_cached_photo(
+                &pres.primary.album_id,
+                &pres.primary.guid,
+                &pres.primary.asset_path,
+                pres.primary.width,
+                pres.primary.height,
+                pres.primary.focal_x,
+                pres.primary.focal_y,
+            );
+            if let Some(sec) = &pres.secondary {
+                pb.scheduler.update_cached_photo(
+                    &sec.album_id,
+                    &sec.guid,
+                    &sec.asset_path,
+                    sec.width,
+                    sec.height,
+                    sec.focal_x,
+                    sec.focal_y,
+                );
+            }
+            if pb
+                .scheduler
+                .current_presentation()
+                .is_some_and(|cur| cur.primary.guid == pres.primary.guid)
+            {
+                pb.scheduler.replace_current_presentation(pres.clone());
+            }
+        }
+
+        Some(pres)
+    }
+
+    async fn hydrate_slide_photo(&self, photo: &mut SlidePhoto) -> Result<(), ScreensaverError> {
+        if photo.asset_path.is_file() {
+            return Ok(());
+        }
+
+        let (existing_cached, asset, shard_host, old_sha) = {
+            let db = self.db.lock().unwrap();
+            let row: (
+                String,
+                String,
+                i64,
+                u32,
+                u32,
+                f32,
+                f32,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+            ) = db
+                .query_row(
+                    "SELECT checksum, caption, taken_at_epoch, width, height, focal_x, focal_y,
+                            asset_sha256, derivative_key, remote_url, local_path, location_label
+                     FROM photos
+                     WHERE album_id = ?1 AND guid = ?2",
+                    params![photo.album_id, photo.guid],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| ScreensaverError::Storage(format!("query photo for hydration: {e}")))?
+                .ok_or_else(|| {
+                    ScreensaverError::Storage(format!(
+                        "photo {} in album {} not found in index",
+                        photo.guid, photo.album_id
+                    ))
+                })?;
+
+            let existing_cached = row.7.as_deref().and_then(|sha| {
+                let p = self.assets_dir.join(format!("{sha}.jpg"));
+                if p.is_file() {
+                    Some((p, row.3, row.4, row.5, row.6))
+                } else {
+                    None
+                }
+            });
+
+            let shard_host: Option<String> = db
+                .query_row(
+                    "SELECT resolved_shard_host FROM albums WHERE album_id = ?1",
+                    params![photo.album_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| ScreensaverError::Storage(format!("query album shard host: {e}")))?
+                .flatten();
+
+            let clean_loc = sanitize_coarse_location(&row.11);
+            if photo.location_label.is_empty() && !clean_loc.is_empty() {
+                photo.location_label = clean_loc.clone();
+            }
+
+            let asset = PhotoAsset {
+                guid: photo.guid.clone(),
+                checksum: row.0,
+                caption: row.1,
+                taken_at_epoch: row.2,
+                width: row.3,
+                height: row.4,
+                media_type: "image".to_string(),
+                location_label: clean_loc,
+                derivative_id: row.8,
+                local_path: row.10.map(PathBuf::from),
+                plugin_url: row.9,
+                people: photo.people.clone(),
+            };
+            (existing_cached, asset, shard_host, row.7)
+        };
+
+        if let Some((path, width, height, focal_x, focal_y)) = existing_cached {
+            photo.asset_path = path;
+            photo.width = width;
+            photo.height = height;
+            photo.focal_x = focal_x;
+            photo.focal_y = focal_y;
+            return Ok(());
+        }
+
+        let src = self
+            .all_sources()
+            .into_iter()
+            .find(|s| s.id() == photo.album_id && s.enabled())
+            .ok_or_else(|| ScreensaverError::AlbumNotFound(photo.album_id.clone()))?;
+
+        let provider = self.build_provider(&src, shard_host.as_deref())?;
+        let mut results = provider
+            .fetch_assets_batch(std::slice::from_ref(&asset), MAX_ASSET_BYTES)
+            .await;
+        let raw_bytes = match results.pop() {
+            Some((_, Ok(bytes))) => bytes,
+            Some((_, Err(err))) => return Err(err),
+            None => {
+                return Err(ScreensaverError::Network(format!(
+                    "empty batch result for {}",
+                    photo.guid
+                )));
+            }
+        };
+
+        let processed = tokio::task::spawn_blocking(move || {
+            process_and_strip_photo(&raw_bytes, DEFAULT_MAX_LONG_EDGE)
+        })
+        .await
+        .map_err(|e| ScreensaverError::Storage(format!("image worker join: {e}")))??;
+
+        let final_path = self.assets_dir.join(format!("{}.jpg", processed.sha256));
+        if !final_path.is_file() {
+            let tmp_name = format!("{}.jpg.{}.tmp", processed.sha256, Uuid::new_v4().simple());
+            let tmp_path = self.assets_dir.join(tmp_name);
+            std::fs::write(&tmp_path, &processed.jpeg_bytes)
+                .map_err(|e| ScreensaverError::Storage(format!("write hydrated asset: {e}")))?;
+            if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                if !final_path.is_file() {
+                    return Err(ScreensaverError::Storage(format!("rename hydrated asset: {e}")));
+                }
+            }
+        }
+
+        let now = now_epoch();
+        {
+            let db = self.db.lock().unwrap();
+            db.execute(
+                "UPDATE photos
+                 SET asset_sha256 = ?1,
+                     cached_bytes = ?2,
+                     focal_x = ?3,
+                     focal_y = ?4,
+                     width = ?5,
+                     height = ?6,
+                     cached_at_epoch = ?7
+                 WHERE album_id = ?8 AND guid = ?9",
+                params![
+                    processed.sha256,
+                    processed.jpeg_bytes.len() as i64,
+                    processed.focal_x,
+                    processed.focal_y,
+                    processed.width,
+                    processed.height,
+                    now,
+                    photo.album_id,
+                    photo.guid,
+                ],
+            )
+            .map_err(|e| ScreensaverError::Storage(format!("update hydrated photo row: {e}")))?;
+        }
+        if let Some(prev) = old_sha
+            && prev != processed.sha256
+        {
+            let _ = self.cleanup_unreferenced_shas(vec![prev]);
+        }
+
+        photo.asset_path = final_path;
+        photo.width = processed.width;
+        photo.height = processed.height;
+        photo.focal_x = processed.focal_x;
+        photo.focal_y = processed.focal_y;
+        Ok(())
+    }
+
+    fn next_cached_fallback_slide(
+        &self,
+        portrait_screen: bool,
+        default_style: &str,
+        avoid_guid: Option<&str>,
+    ) -> Option<SlidePresentation> {
+        let enabled_ids: HashSet<String> = self
+            .all_sources()
+            .into_iter()
+            .filter(|s| s.enabled())
+            .map(|s| s.id().to_string())
+            .collect();
+        let selected_set: HashSet<String> = self
+            .playback
+            .lock()
+            .unwrap()
+            .selected_albums
+            .iter()
+            .cloned()
+            .collect();
+
+        let dirty_snapshot: HashMap<(String, String), i64> =
+            self.dirty_shown.lock().unwrap().clone();
+
+        let mut cached_cands: Vec<(i64, ScheduledPhotoCandidate)> = {
+            let db = self.db.lock().unwrap();
+            let mut hidden = HashSet::new();
+            if let Ok(mut stmt) = db.prepare("SELECT guid FROM hidden_guids")
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+            {
+                for g in rows.flatten() {
+                    hidden.insert(g);
+                }
+            }
+            let mut hidden_people = HashSet::new();
+            if let Ok(mut stmt) = db.prepare("SELECT person_key FROM hidden_people")
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+            {
+                for k in rows.flatten() {
+                    hidden_people.insert(k.to_ascii_lowercase());
+                }
+            }
+
+            let Ok(mut stmt) = db.prepare(
+                "SELECT p.album_id, a.label, p.guid, p.caption, p.taken_at_epoch,
+                        p.width, p.height, p.focal_x, p.focal_y, p.asset_sha256, p.last_shown_epoch,
+                        p.location_label, p.people_json
+                 FROM photos p
+                 JOIN albums a ON a.album_id = p.album_id
+                 WHERE p.asset_sha256 IS NOT NULL",
+            ) else {
+                return None;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, u32>(5)?,
+                    r.get::<_, u32>(6)?,
+                    r.get::<_, f32>(7)?,
+                    r.get::<_, f32>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                ))
+            }) else {
+                return None;
+            };
+
+            let mut out = Vec::new();
+            for row in rows.flatten() {
+                if !enabled_ids.contains(&row.0) || hidden.contains(&row.2) {
+                    continue;
+                }
+                if !selected_set.is_empty() && !selected_set.contains(&row.0) {
+                    continue;
+                }
+                let raw_people = serde_json::from_str::<Vec<String>>(&row.12).unwrap_or_default();
+                let people = sanitize_people_list(&raw_people);
+                if !hidden_people.is_empty()
+                    && people
+                        .iter()
+                        .any(|name| hidden_people.contains(&name.to_ascii_lowercase()))
+                {
+                    continue;
+                }
+                let asset_path = self.assets_dir.join(format!("{}.jpg", row.9));
+                if !asset_path.is_file() {
+                    continue;
+                }
+                let shown_ts = dirty_snapshot
+                    .get(&(row.0.clone(), row.2.clone()))
+                    .copied()
+                    .unwrap_or(row.10);
+                let otd_enabled = *self.on_this_day_priority.lock().unwrap();
+                let years_ago = if otd_enabled {
+                    compute_on_this_day_years_ago(row.4, today_ymd())
+                } else {
+                    None
+                };
+                out.push((
+                    shown_ts,
+                    ScheduledPhotoCandidate {
+                        album_id: row.0,
+                        album_label: row.1,
+                        guid: row.2,
+                        caption: row.3,
+                        taken_at_epoch: row.4,
+                        width: row.5,
+                        height: row.6,
+                        focal_x: row.7,
+                        focal_y: row.8,
+                        asset_path,
+                        years_ago,
+                        location_label: sanitize_coarse_location(&row.11),
+                        people,
+                    },
+                ));
+            }
+            out
+        };
+
+        if cached_cands.is_empty() {
+            return None;
+        }
+        if let Some(avoid) = avoid_guid
+            && cached_cands.iter().any(|(_, c)| c.guid != avoid)
+        {
+            cached_cands.retain(|(_, c)| c.guid != avoid);
+        }
+        if portrait_screen
+            && !default_style.eq_ignore_ascii_case("diptych")
+            && cached_cands.iter().any(|(_, c)| !is_landscape_candidate(c))
+        {
+            cached_cands.retain(|(_, c)| !is_landscape_candidate(c));
+        }
+
+        cached_cands.sort_by_key(|(shown_ts, _)| *shown_ts);
+        let min_shown = cached_cands[0].0;
+        let tied_count = cached_cands
+            .iter()
+            .take_while(|(ts, _)| *ts == min_shown)
+            .count()
+            .max(1);
+
+        let pres = {
+            let mut pb = self.playback.lock().unwrap();
+            let pick = pb.scheduler.rng.gen_range(tied_count);
+            let cand = &cached_cands[pick].1;
+            let primary = pb.scheduler.to_slide_photo(cand);
+            SlidePresentation {
+                layout: "single".to_string(),
+                primary,
+                secondary: None,
+            }
+        };
+        self.mark_slide_shown(&pres);
+        Some(pres)
+    }
+
+    fn mark_slide_shown(&self, slide: &SlidePresentation) {
+        let now = now_epoch();
+        let should_flush = {
+            let mut dirty = self.dirty_shown.lock().unwrap();
+            dirty.insert(
+                (slide.primary.album_id.clone(), slide.primary.guid.clone()),
+                now,
+            );
+            if let Some(sec) = &slide.secondary {
+                dirty.insert((sec.album_id.clone(), sec.guid.clone()), now);
+            }
+            dirty.len() >= SHOWN_FLUSH_BATCH
+        };
+        if should_flush {
+            self.flush_shown_timestamps();
+        }
+    }
+
+    pub fn flush_shown_timestamps(&self) {
+        let entries: Vec<((String, String), i64)> = {
+            let mut dirty = self.dirty_shown.lock().unwrap();
+            if dirty.is_empty() {
+                return;
+            }
+            dirty.drain().collect()
+        };
+        let mut db = self.db.lock().unwrap();
+        if let Ok(tx) = db.transaction() {
+            if let Ok(mut stmt) = tx.prepare(
+                "UPDATE photos SET last_shown_epoch = ?1 WHERE album_id = ?2 AND guid = ?3",
+            ) {
+                for ((album_id, guid), ts) in entries {
+                    let _ = stmt.execute(params![ts, album_id, guid]);
+                }
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    pub fn status_json(&self, settings: &crate::state::DeviceSettings) -> Value {
+        let albums = self.list_albums().unwrap_or_default();
+        let total_photos: usize = albums.iter().map(|a| a.photo_count).sum();
+        let cache_bytes = self.cache_bytes();
+        let hidden_count = self.hidden_count();
+        let hidden_people = self.hidden_people_list();
+        let qr_info = self
+            .qr_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|q| q.info.clone());
+        let pb = self.playback.lock().unwrap();
+        let current_slide = pb.scheduler.current_presentation().cloned();
+        let effective_style = pb
+            .style_override
+            .clone()
+            .unwrap_or_else(|| settings.screensaver_style.clone());
+        let on_this_day_count = if settings.screensaver_on_this_day {
+            pb.scheduler.on_this_day_count()
+        } else {
+            0
+        };
+        json!({
+            "enabled": settings.screensaver_enabled,
+            "active": pb.active,
+            "paused": pb.paused,
+            "style": effective_style,
+            "slide_seconds": settings.screensaver_slide_seconds,
+            "idle_seconds": settings.screensaver_idle_seconds,
+            "album_mix": settings.screensaver_album_mix,
+            "show_clock": settings.screensaver_show_clock,
+            "show_caption": settings.screensaver_show_caption,
+            "on_this_day_priority": settings.screensaver_on_this_day,
+            "on_this_day_count": on_this_day_count,
+            "selected_albums": pb.selected_albums,
+            "albums": albums,
+            "current_slide": current_slide,
+            "cache_bytes": cache_bytes,
+            "cache_budget_bytes": self.effective_cache_budget_bytes(),
+            "photo_count": total_photos,
+            "scheduler_pool_count": pb.scheduler.pool_len(),
+            "hidden_count": hidden_count,
+            "hidden_people": hidden_people,
+            "qr_link": qr_info,
+        })
+    }
+
+    pub fn compact_summary(&self, settings: &crate::state::DeviceSettings) -> Value {
+        let albums = self.list_albums().unwrap_or_default();
+        let total_photos: usize = albums.iter().map(|a| a.photo_count).sum();
+        let hidden_count = self.hidden_count();
+        let hidden_people = self.hidden_people_list();
+        let pb = self.playback.lock().unwrap();
+        let on_this_day_count = if settings.screensaver_on_this_day {
+            pb.scheduler.on_this_day_count()
+        } else {
+            0
+        };
+        json!({
+            "enabled": settings.screensaver_enabled,
+            "active": pb.active,
+            "paused": pb.paused,
+            "style": pb.style_override.as_deref().unwrap_or(&settings.screensaver_style),
+            "on_this_day_priority": settings.screensaver_on_this_day,
+            "on_this_day_count": on_this_day_count,
+            "album_count": albums.len(),
+            "photo_count": total_photos,
+            "hidden_count": hidden_count,
+            "hidden_people": hidden_people,
+            "cache_bytes": self.cache_bytes(),
+        })
+    }
+
+    /// Start an ephemeral LAN HTTP setup server (`0.0.0.0:0`, 128-bit hex nonce, 300s TTL)
+    /// returning the URL to encode in a QR code.
+    pub async fn start_qr_link_session(
+        self: &Arc<Self>,
+        lan_host: Option<&str>,
+    ) -> Result<QrLinkSession, ScreensaverError> {
+        self.stop_qr_link_session();
+
+        let listener = TcpListener::bind("0.0.0.0:0")
+            .await
+            .map_err(|e| ScreensaverError::Network(format!("bind qr link listener: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| ScreensaverError::Network(format!("read qr listener addr: {e}")))?
+            .port();
+        let nonce = format!("{:032x}", Uuid::new_v4().as_u128());
+        let host = lan_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1");
+        let url = format!("http://{host}:{port}/screensaver/link?s={nonce}");
+        let expires_at_epoch = now_epoch() + QR_LINK_TTL_SECONDS;
+        let info = QrLinkSession {
+            session_id: nonce.clone(),
+            port,
+            url,
+            expires_at_epoch,
+            active: true,
+        };
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        *self.qr_session.lock().unwrap() = Some(QrSessionHandle {
+            info: info.clone(),
+            shutdown: Some(tx),
+        });
+
+        let svc = Arc::clone(self);
+        tokio::spawn(async move {
+            let deadline = tokio::time::sleep(Duration::from_secs(QR_LINK_TTL_SECONDS as u64));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => {
+                        break;
+                    }
+                    _ = &mut rx => {
+                        break;
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _addr)) = accepted else {
+                            break;
+                        };
+                        let completed = handle_qr_http_connection(stream, &svc, &nonce).await;
+                        if completed {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut guard = svc.qr_session.lock().unwrap();
+            if guard.as_ref().is_some_and(|h| h.info.session_id == nonce) {
+                *guard = None;
+            }
+        });
+
+        Ok(info)
+    }
+
+    pub fn stop_qr_link_session(&self) {
+        let mut guard = self.qr_session.lock().unwrap();
+        if let Some(mut handle) = guard.take()
+            && let Some(tx) = handle.shutdown.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn infer_album_kind(url_or_token: &str, kind: Option<&str>) -> String {
+    let explicit = kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(str::to_ascii_lowercase);
+    if let Some(k) = explicit {
+        return k;
+    }
+    let trimmed = url_or_token.trim();
+    if let Ok(url) = Url::parse(trimmed)
+        && let Some(host) = url.host_str().map(str::to_ascii_lowercase)
+    {
+        if matches!(host.as_str(), "photos.app.goo.gl" | "photos.google.com") {
+            return "google_photos_shared_album".to_string();
+        }
+        if matches!(
+            host.as_str(),
+            "www.icloud.com" | "icloud.com" | "photos.icloud.com"
+        ) {
+            return "icloud_shared_album".to_string();
+        }
+        if matches!(url.scheme(), "http" | "https") {
+            return "http_plugin".to_string();
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("photos.app.goo.gl/") || lower.contains("photos.google.com/") {
+        return "google_photos_shared_album".to_string();
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if lower.contains("icloud.com/") {
+            return "icloud_shared_album".to_string();
+        }
+        return "http_plugin".to_string();
+    }
+    "icloud_shared_album".to_string()
+}
+
+fn make_album_id(label: &str) -> String {
+    let slug: String = label
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let base = if slug.is_empty() { "album" } else { &slug };
+    let suffix = &sha256_hex(Uuid::new_v4().as_bytes())[..6];
+    format!("{base}-{suffix}")
+}
+
+fn load_dynamic_albums(path: &Path) -> Result<Vec<ScreensaverSourceConfig>, ScreensaverError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ScreensaverError::Storage(format!("read {}: {e}", path.display())))?;
+    let parsed: PersistedDynamicAlbums = serde_json::from_str(&raw)
+        .map_err(|e| ScreensaverError::Storage(format!("parse {}: {e}", path.display())))?;
+    Ok(parsed.albums)
+}
+
+fn save_dynamic_albums(
+    path: &Path,
+    albums: &[ScreensaverSourceConfig],
+) -> Result<(), ScreensaverError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ScreensaverError::Storage(format!("create album store dir: {e}")))?;
+    }
+    let payload = PersistedDynamicAlbums {
+        albums: albums.to_vec(),
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| ScreensaverError::Storage(format!("serialize dynamic albums: {e}")))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| ScreensaverError::Storage(format!("write tmp album store: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| ScreensaverError::Storage(format!("chmod 0600 tmp album store: {e}")))?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| ScreensaverError::Storage(format!("rename album store: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| ScreensaverError::Storage(format!("chmod 0600 album store: {e}")))?;
+    }
+    Ok(())
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn url_decode_form(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_form_urlencoded(body: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in body.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(url_decode_form(k), url_decode_form(v));
+    }
+    map
+}
+
+fn extract_query_param(target: &str, key: &str) -> Option<String> {
+    let (_, q) = target.split_once('?')?;
+    parse_form_urlencoded(q).remove(key)
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+) {
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+fn qr_form_html(nonce: &str, error_msg: Option<&str>) -> String {
+    let err_banner = error_msg
+        .map(|e| format!("<div class=\"err\">{}</div>", html_escape(e)))
+        .unwrap_or_default();
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quack Photos Setup</title>
+<style>
+body{{margin:0;background:#03050d;color:#f5f2eb;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;padding:20px;box-sizing:border-box}}
+.card{{width:100%;max-width:420px;background:#0b101d;border:1px solid #2a3142;border-radius:18px;padding:24px;box-shadow:0 16px 40px rgba(0,0,0,.6)}}
+h1{{margin:0 0 8px;font-size:22px;color:#e6b85c}}
+p{{margin:0 0 18px;font-size:14px;color:#b8c0d0;line-height:1.45}}
+label{{display:block;font-size:13px;color:#d8deea;margin:12px 0 6px}}
+input,select{{width:100%;box-sizing:border-box;padding:12px 14px;border-radius:10px;border:1px solid #2e374d;background:#050811;color:#fff;font-size:15px}}
+button{{width:100%;margin-top:18px;padding:13px;border:0;border-radius:12px;background:#e6b85c;color:#090b12;font-weight:700;font-size:15px;cursor:pointer}}
+.err{{background:#3b161b;border:1px solid #a13d48;color:#ffd2d6;padding:10px 12px;border-radius:10px;margin-bottom:14px;font-size:13px}}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>Add Photo Album</h1>
+<p>Connect an iCloud Shared Album, Google Photos Shared Album, or an open Photo Feed / Bridge (Immich, HTTP Plugin) to your counter companion.</p>
+{err_banner}
+<form method="POST" action="/screensaver/link?s={nonce}">
+<input type="hidden" name="s" value="{nonce}">
+<label for="kind">Photo Provider</label>
+<select id="kind" name="kind">
+<option value="icloud_shared_album">iCloud Shared Album (Public Link)</option>
+<option value="google_photos_shared_album">Google Photos Shared Album (Share Link)</option>
+<option value="http_plugin">Photo Feed / Bridge (Immich, HTTP Plugin)</option>
+</select>
+<label for="label">Album Name</label>
+<input id="label" name="label" type="text" placeholder="Family Memories" required maxlength="64">
+<label for="url_or_token">Album Link, Token, or Feed Endpoint</label>
+<input id="url_or_token" name="url_or_token" type="text" placeholder="https://www.icloud.com/sharedalbum/#... or https://photos.app.goo.gl/..." required maxlength="256">
+<button type="submit">Link Album</button>
+</form>
+</div>
+</body>
+</html>"#
+    )
+}
+
+fn qr_success_html(label: &str) -> String {
+    let escaped = html_escape(label);
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Album Linked</title>
+<style>
+body{{margin:0;background:#03050d;color:#f5f2eb;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;padding:20px;box-sizing:border-box}}
+.card{{width:100%;max-width:420px;background:#0b101d;border:1px solid #e6b85c;border-radius:18px;padding:24px;text-align:center}}
+h1{{margin:0 0 10px;font-size:22px;color:#e6b85c}}
+p{{margin:0;font-size:15px;color:#c9d1e0;line-height:1.5}}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>Album Linked</h1>
+<p><strong>{escaped}</strong> is now saved and syncing to your Quack screensaver. You can close this page.</p>
+</div>
+</body>
+</html>"#
+    )
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn handle_qr_http_connection(
+    mut stream: TcpStream,
+    svc: &Arc<ScreensaverService>,
+    expected_nonce: &str,
+) -> bool {
+    const MAX_HEADER_BYTES: usize = 8 * 1024;
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 1024];
+
+    let header_end = loop {
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) => return false,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                if buf.len() > MAX_HEADER_BYTES {
+                    write_http_response(&mut stream, 431, "Request Header Fields Too Large", "text/plain", "headers too large").await;
+                    return false;
+                }
+            }
+            Ok(Err(_)) => return false,
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_str.lines();
+    let Some(request_line) = lines.next() else {
+        write_http_response(&mut stream, 400, "Bad Request", "text/plain", "bad request").await;
+        return false;
+    };
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        write_http_response(&mut stream, 400, "Bad Request", "text/plain", "bad request").await;
+        return false;
+    };
+
+    let path = target.split('?').next().unwrap_or(target);
+    if path != "/screensaver/link" {
+        write_http_response(&mut stream, 404, "Not Found", "text/plain", "not found").await;
+        return false;
+    }
+
+    let mut content_length: usize = 0;
+    let mut content_type = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl == "content-length" {
+                let Ok(len) = v.trim().parse::<usize>() else {
+                    write_http_response(&mut stream, 400, "Bad Request", "text/plain", "invalid content-length").await;
+                    return false;
+                };
+                if len > QR_LINK_MAX_BODY_BYTES {
+                    write_http_response(&mut stream, 413, "Payload Too Large", "text/plain", "body exceeds 8 KiB limit").await;
+                    return false;
+                }
+                content_length = len;
+            } else if kl == "content-type" {
+                content_type = v.trim().to_ascii_lowercase();
+            }
+        }
+    }
+
+    let body_start = header_end + 4;
+    let mut body = buf[body_start..].to_vec();
+    if body.len() > QR_LINK_MAX_BODY_BYTES {
+        write_http_response(&mut stream, 413, "Payload Too Large", "text/plain", "body exceeds 8 KiB limit").await;
+        return false;
+    }
+    while body.len() < content_length {
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
+                if body.len() + n > QR_LINK_MAX_BODY_BYTES {
+                    write_http_response(&mut stream, 413, "Payload Too Large", "text/plain", "body exceeds 8 KiB limit").await;
+                    return false;
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+        }
+    }
+
+    let query_nonce = extract_query_param(target, "s");
+
+    if method.eq_ignore_ascii_case("GET") {
+        let valid = query_nonce
+            .as_deref()
+            .is_some_and(|n| constant_time_eq(n, expected_nonce));
+        if !valid {
+            write_http_response(&mut stream, 403, "Forbidden", "text/plain", "invalid session").await;
+            return false;
+        }
+        let html = qr_form_html(expected_nonce, None);
+        write_http_response(&mut stream, 200, "OK", "text/html; charset=utf-8", &html).await;
+        return false;
+    }
+
+    if method.eq_ignore_ascii_case("POST") {
+        let body_str = String::from_utf8_lossy(&body);
+        let (submitted_nonce, label, url_or_token, kind) = if content_type.contains("application/json") {
+            let Ok(v) = serde_json::from_str::<Value>(&body_str) else {
+                write_http_response(&mut stream, 400, "Bad Request", "text/plain", "invalid json").await;
+                return false;
+            };
+            (
+                v.get("s")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or(query_nonce),
+                v.get("label").and_then(Value::as_str).unwrap_or("").to_string(),
+                v.get("url_or_token")
+                    .or_else(|| v.get("token"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                v.get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("auto")
+                    .to_string(),
+            )
+        } else {
+            let mut form = parse_form_urlencoded(&body_str);
+            (
+                form.remove("s").or(query_nonce),
+                form.remove("label").unwrap_or_default(),
+                form.remove("url_or_token")
+                    .or_else(|| form.remove("token"))
+                    .unwrap_or_default(),
+                form.remove("kind")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "auto".to_string()),
+            )
+        };
+
+        let valid_nonce = submitted_nonce
+            .as_deref()
+            .is_some_and(|n| constant_time_eq(n, expected_nonce));
+        if !valid_nonce {
+            write_http_response(&mut stream, 403, "Forbidden", "text/plain", "invalid session").await;
+            return false;
+        }
+
+        // Security: LAN QR link form only allows remote online providers (never arbitrary local filesystem paths).
+        let safe_kind = match kind.to_ascii_lowercase().as_str() {
+            "icloud" | "icloud_shared_album" => "icloud_shared_album",
+            "google_photos" | "google_photos_shared_album" => "google_photos_shared_album",
+            "http_plugin" | "plugin" => "http_plugin",
+            "auto" => "auto",
+            _ => {
+                let html = qr_form_html(expected_nonce, Some("Unsupported photo provider selected."));
+                write_http_response(&mut stream, 400, "Bad Request", "text/html; charset=utf-8", &html).await;
+                return false;
+            }
+        };
+
+        match svc.add_album(&label, &url_or_token, Some(safe_kind)) {
+            Ok(summary) => {
+                let svc_bg = Arc::clone(svc);
+                let alb_id = summary.id.clone();
+                tokio::spawn(async move {
+                    let _ = svc_bg.sync_album(&alb_id).await;
+                });
+                let html = qr_success_html(&summary.label);
+                write_http_response(&mut stream, 200, "OK", "text/html; charset=utf-8", &html).await;
+                return true;
+            }
+            Err(err) => {
+                let html = qr_form_html(expected_nonce, Some(&err.to_string()));
+                write_http_response(&mut stream, 400, "Bad Request", "text/html; charset=utf-8", &html).await;
+                return false;
+            }
+        }
+    }
+
+    write_http_response(&mut stream, 405, "Method Not Allowed", "text/plain", "method not allowed").await;
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::tempdir;
+
+    fn make_test_jpeg(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+        let mut img = RgbImage::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let c = if (x > width / 3 && x < width * 2 / 3) && (y > height / 4 && y < height / 2) {
+                    [225, 165, 120]
+                } else {
+                    color
+                };
+                img.put_pixel(x, y, Rgb(c));
+            }
+        }
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 85)
+            .encode(img.as_raw(), width, height, ExtendedColorType::Rgb8)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn icloud_token_parser_accepts_legacy_hashless_and_bare_and_rejects_malformed() {
+        assert_eq!(
+            parse_icloud_shared_album_token("B0N59UlCqEPDuj").unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
+            parse_icloud_shared_album_token("https://www.icloud.com/sharedalbum/#B0N59UlCqEPDuj").unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
+            parse_icloud_shared_album_token("https://www.icloud.com/sharedalbum/B0N59UlCqEPDuj/").unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
+            parse_icloud_shared_album_token("https://www.icloud.com/sharedalbum/B0N59UlCqEPDuj?utm_source=test").unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
+            parse_icloud_shared_album_token("https://photos.icloud.com/shared/album/B0N59UlCqEPDuj_2026/").unwrap(),
+            "B0N59UlCqEPDuj_2026"
+        );
+
+        for bad in [
+            "",
+            "short",
+            "http://www.icloud.com/sharedalbum/#B0N59UlCqEPDuj",
+            "https://evil.com/sharedalbum/#B0N59UlCqEPDuj",
+            "https://www.icloud.com.evil.com/sharedalbum/B0N59UlCqEPDuj",
+            "https://user:pass@www.icloud.com/sharedalbum/B0N59UlCqEPDuj",
+            "https://www.icloud.com:8443/sharedalbum/B0N59UlCqEPDuj",
+            "https://www.icloud.com/sharedalbum/bad$token!",
+            "https://photos.icloud.com/other/B0N59UlCqEPDuj",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                parse_icloud_shared_album_token(bad).is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn ssrf_host_guards_reject_spoofed_hosts_ips_ports_and_paths() {
+        assert_eq!(
+            validate_sharedstreams_host("P42-SharedStreams.iCloud.COM").unwrap(),
+            "p42-sharedstreams.icloud.com"
+        );
+        assert_eq!(
+            validate_sharedstreams_host("p1-sharedstreams.icloud.com").unwrap(),
+            "p1-sharedstreams.icloud.com"
+        );
+        for bad in [
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "p42-sharedstreams.icloud.com:443",
+            "user@p42-sharedstreams.icloud.com",
+            "p42-sharedstreams.icloud.com/evil",
+            "p42-sharedstreams.icloud.com.evil.com",
+            "p1234-sharedstreams.icloud.com",
+            "p-sharedstreams.icloud.com",
+            "evil.com",
+        ] {
+            assert!(
+                validate_sharedstreams_host(bad).is_err(),
+                "expected sharedstreams host rejection for '{bad}'"
+            );
+        }
+
+        assert_eq!(
+            validate_icloud_cdn_host("CVWS.iCloud-Content.com").unwrap(),
+            "cvws.icloud-content.com"
+        );
+        assert_eq!(
+            validate_icloud_cdn_host("a1.b2.apple-cloudkit.com").unwrap(),
+            "a1.b2.apple-cloudkit.com"
+        );
+        for bad in [
+            "icloud-content.com",
+            ".icloud-content.com",
+            "127.0.0.1",
+            "localhost",
+            "cvws.icloud-content.com:8443",
+            "cvws.icloud-content.com/path",
+            "user@cvws.icloud-content.com",
+            "cvws.icloud-content.com.evil.com",
+            "http://cvws.icloud-content.com",
+        ] {
+            assert!(
+                validate_icloud_cdn_host(bad).is_err(),
+                "expected cdn host rejection for '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn decompression_bomb_guard_and_exif_stripping_with_saliency() {
+        // Craft a minimal valid PNG header claiming 15000x15000 pixels (decompression bomb)
+        // without needing huge pixel buffers.
+        let mut fake_png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG sig
+            0x00, 0x00, 0x00, 0x0D, // IHDR length = 13
+            b'I', b'H', b'D', b'R',
+        ];
+        fake_png.extend_from_slice(&15_000u32.to_be_bytes());
+        fake_png.extend_from_slice(&15_000u32.to_be_bytes());
+        fake_png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        fake_png.extend_from_slice(&[0, 0, 0, 0]); // dummy CRC
+        assert!(validate_image_dimensions(&fake_png).is_err());
+
+        // Also reject >64MP even if each dimension <= 12000 (e.g. 9000x9000 = 81MP).
+        let mut mp_png = fake_png.clone();
+        mp_png[16..20].copy_from_slice(&9_000u32.to_be_bytes());
+        mp_png[20..24].copy_from_slice(&9_000u32.to_be_bytes());
+        assert!(validate_image_dimensions(&mp_png).is_err());
+
+        // Valid JPEG with injected EXIF APP1 segment gets resized, focal-analyzed, and EXIF-stripped.
+        let clean = make_test_jpeg(2400, 1600, [20, 35, 60]);
+        let mut with_exif = Vec::new();
+        with_exif.extend_from_slice(&clean[..2]); // SOI 0xFF 0xD8
+        // Inject APP1 EXIF marker (0xFF 0xE1) with GPS coordinates string inside
+        let exif_payload = b"Exif\0\0GPS_LAT_SECRET_32.08_LON_34.78";
+        let seg_len = (exif_payload.len() + 2) as u16;
+        with_exif.extend_from_slice(&[0xFF, 0xE1]);
+        with_exif.extend_from_slice(&seg_len.to_be_bytes());
+        with_exif.extend_from_slice(exif_payload);
+        with_exif.extend_from_slice(&clean[2..]);
+
+        let processed = process_and_strip_photo(&with_exif, 1600).unwrap();
+        assert_eq!(processed.width, 1600);
+        assert_eq!(processed.height, 1067);
+        assert!((0.0..=1.0).contains(&processed.focal_x));
+        assert!((0.0..=1.0).contains(&processed.focal_y));
+        assert!(
+            !processed
+                .jpeg_bytes
+                .windows(4)
+                .any(|w| w == b"Exif"),
+            "output JPEG must contain zero EXIF metadata"
+        );
+    }
+
+    #[test]
+    fn redacted_debug_never_leaks_tokens_or_bearer_secrets() {
+        let cfg = ScreensaverConfig {
+            enabled: true,
+            sources: vec![
+                ScreensaverSourceConfig::IcloudSharedAlbum {
+                    id: "alb-1".into(),
+                    label: "Family".into(),
+                    token: "SuperSecretToken999".into(),
+                    enabled: true,
+                    priority: 10,
+                    poll_minutes: 30,
+                },
+                ScreensaverSourceConfig::GooglePhotosSharedAlbum {
+                    id: "gp-1".into(),
+                    label: "Google Family".into(),
+                    share_url: "https://photos.app.goo.gl/SecretGoogleShareKey777".into(),
+                    enabled: true,
+                    priority: 15,
+                    poll_minutes: 30,
+                },
+                ScreensaverSourceConfig::HttpPlugin {
+                    id: "plug-1".into(),
+                    label: "Plugin".into(),
+                    endpoint: "https://example.invalid".into(),
+                    bearer_token: Some("BearerSecretXYZ".into()),
+                    enabled: true,
+                    priority: 30,
+                    poll_minutes: 30,
+                },
+            ],
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("SuperSecretToken999"));
+        assert!(!dbg.contains("SecretGoogleShareKey777"));
+        assert!(!dbg.contains("BearerSecretXYZ"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn photo_scheduler_anti_repeat_alternation_diptych_and_ken_burns() {
+        let mut sched = PhotoScheduler::with_seed(12345);
+        let mut cands = Vec::new();
+        for i in 0..6 {
+            cands.push(ScheduledPhotoCandidate {
+                album_id: "alb-a".into(),
+                album_label: "Album A".into(),
+                guid: format!("a-{i}"),
+                caption: format!("A {i}"),
+                taken_at_epoch: 1000 + i,
+                width: 900,
+                height: 1200, // portrait
+                focal_x: 0.5,
+                focal_y: 0.4,
+                asset_path: PathBuf::from(format!("/tmp/a_{i}.jpg")),
+                years_ago: None,
+                location_label: String::new(),
+                people: Vec::new(),
+            });
+            cands.push(ScheduledPhotoCandidate {
+                album_id: "alb-b".into(),
+                album_label: "Album B".into(),
+                guid: format!("b-{i}"),
+                caption: format!("B {i}"),
+                taken_at_epoch: 2000 + i,
+                width: 900,
+                height: 1200, // portrait
+                focal_x: 0.45,
+                focal_y: 0.5,
+                asset_path: PathBuf::from(format!("/tmp/b_{i}.jpg")),
+                years_ago: None,
+                location_label: String::new(),
+                people: Vec::new(),
+            });
+        }
+        let hidden = HashSet::new();
+        sched.rebuild(cands, &[], &hidden, "alternate");
+
+        // Classic single-slide run across 2+ full cycles (26 draws on 12 items):
+        let mut cycle1_tail = Vec::new();
+        let mut cycle2_head = Vec::new();
+        let mut album_seq = Vec::new();
+        let mut last_motion = None;
+        let mut last_guid = String::new();
+
+        for step in 0..24 {
+            let slide = sched.next_presentation(false, "classic").unwrap();
+            assert_eq!(slide.layout, "single");
+            assert!(slide.secondary.is_none());
+            if let Some(prev_m) = last_motion {
+                assert_ne!(
+                    slide.primary.motion.preset_index, prev_m,
+                    "Ken Burns motion must never repeat identically consecutively"
+                );
+            }
+            last_motion = Some(slide.primary.motion.preset_index);
+            last_guid = slide.primary.guid.clone();
+            album_seq.push(slide.primary.album_id.clone());
+            if (9..12).contains(&step) {
+                cycle1_tail.push(slide.primary.guid.clone());
+            }
+            if (12..15).contains(&step) {
+                cycle2_head.push(slide.primary.guid.clone());
+            }
+        }
+
+        // Cycle boundary anti-repeat: first 3 of cycle 2 cannot overlap last 3 of cycle 1.
+        for g in &cycle2_head {
+            assert!(
+                !cycle1_tail.contains(g),
+                "cycle boundary repeated guid {g}: tail={cycle1_tail:?} head={cycle2_head:?}"
+            );
+        }
+
+        // Multi-album anti-streak: same album never appears >2 times consecutively.
+        let mut streak = 1usize;
+        for w in album_seq.windows(2) {
+            if w[0] == w[1] {
+                streak += 1;
+                assert!(streak <= 2, "album streak exceeded 2: {album_seq:?}");
+            } else {
+                streak = 1;
+            }
+        }
+
+        // Smart Diptych in Landscape ("memories" pairs two portrait photos).
+        let diptych = sched.next_presentation(false, "memories").unwrap();
+        assert_eq!(diptych.layout, "diptych");
+        let sec = diptych.secondary.as_ref().expect("expected portrait diptych pair");
+        assert_ne!(diptych.primary.guid, sec.guid);
+
+        // prev_presentation steps back cleanly.
+        let back = sched.prev_presentation().unwrap();
+        assert_eq!(back.primary.guid, last_guid);
+    }
+
+    #[tokio::test]
+    async fn icloud_mock_330_webstream_webasseturls_cache_and_revocation_e2e() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let cache_dir = dir.path().join("cache");
+        let jpeg_bytes = Arc::new(make_test_jpeg(1600, 1000, [30, 50, 80]));
+        let phase = Arc::new(AtomicUsize::new(0));
+        let webstream_calls = Arc::new(AtomicUsize::new(0));
+        let redirect_calls = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let jpeg_srv = Arc::clone(&jpeg_bytes);
+        let phase_srv = Arc::clone(&phase);
+        let ws_calls_srv = Arc::clone(&webstream_calls);
+        let redir_srv = Arc::clone(&redirect_calls);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let jpeg_c = Arc::clone(&jpeg_srv);
+                let phase_c = Arc::clone(&phase_srv);
+                let ws_c = Arc::clone(&ws_calls_srv);
+                let red_c = Arc::clone(&redir_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if target.ends_with("/sharedstreams/webstream") {
+                        let call_num = ws_c.fetch_add(1, Ordering::SeqCst);
+                        if call_num == 0 {
+                            red_c.fetch_add(1, Ordering::SeqCst);
+                            let body = r#"{"X-Apple-MMe-Host":"p42-sharedstreams.icloud.com"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 330 Redirect\r\nX-Apple-MMe-Host: p42-sharedstreams.icloud.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        let cur_phase = phase_c.load(Ordering::SeqCst);
+                        let body = if cur_phase == 0 {
+                            json!({
+                                "streamName": "Mock Family Album",
+                                "streamCtag": "ctag-1",
+                                "photos": [
+                                    {
+                                        "photoGuid": "guid-1",
+                                        "caption": "Beach Sunset",
+                                        "dateCreated": "2026-06-01T12:00:00Z",
+                                        "derivatives": {
+                                            "512": { "checksum": "cs-small", "width": 512, "height": 320, "fileSize": 10000 },
+                                            "1600": { "checksum": "cs-1", "width": 1600, "height": 1000, "fileSize": 45000 }
+                                        }
+                                    },
+                                    {
+                                        "photoGuid": "guid-2",
+                                        "caption": "Mountain Hike",
+                                        "dateCreated": "2026-06-02T12:00:00Z",
+                                        "derivatives": {
+                                            "1600": { "checksum": "cs-2", "width": 1600, "height": 1000, "fileSize": 46000 }
+                                        }
+                                    },
+                                    {
+                                        "photoGuid": "guid-video-only",
+                                        "mediaAssetType": "video",
+                                        "derivatives": {
+                                            "720p": { "checksum": "cs-vid", "width": 1280, "height": 720, "fileSize": 999999 }
+                                        }
+                                    }
+                                ]
+                            })
+                        } else {
+                            // Phase 1: guid-2 was revoked/deleted from iCloud Shared Album!
+                            json!({
+                                "streamName": "Mock Family Album",
+                                "streamCtag": "ctag-2",
+                                "photos": [
+                                    {
+                                        "photoGuid": "guid-1",
+                                        "caption": "Beach Sunset",
+                                        "dateCreated": "2026-06-01T12:00:00Z",
+                                        "derivatives": {
+                                            "1600": { "checksum": "cs-1", "width": 1600, "height": 1000, "fileSize": 45000 }
+                                        }
+                                    }
+                                ]
+                            })
+                        };
+                        let body_s = body.to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body_s.len(),
+                            body_s
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if target.ends_with("/sharedstreams/webasseturls") {
+                        let body = json!({
+                            "locations": {
+                                "cvws.icloud-content.com": { "hosts": ["cvws.icloud-content.com"] }
+                            },
+                            "items": {
+                                "cs-1": { "url_location": "cvws.icloud-content.com", "url_path": "/cdn/photo1.jpg" },
+                                "cs-2": { "url_location": "cvws.icloud-content.com", "url_path": "/cdn/photo2.jpg" }
+                            }
+                        }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if target.starts_with("/cdn/") {
+                        let resp_hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            jpeg_c.len()
+                        );
+                        let _ = stream.write_all(resp_hdr.as_bytes()).await;
+                        let _ = stream.write_all(&jpeg_c).await;
+                    }
+                });
+            }
+        });
+
+        let cfg = ScreensaverConfig {
+            enabled: true,
+            sources: vec![ScreensaverSourceConfig::IcloudSharedAlbum {
+                id: "icloud-test".into(),
+                label: "Test Album".into(),
+                token: "B0N59UlCqEPDuj".into(),
+                enabled: true,
+                priority: 10,
+                poll_minutes: 30,
+            }],
+            ..Default::default()
+        };
+        let svc = ScreensaverService::new(cfg, &state_dir, &cache_dir, false).unwrap();
+        svc.set_mock_base_url("icloud-test", format!("http://127.0.0.1:{port}"));
+
+        let sum1 = svc.sync_album("icloud-test").await.unwrap();
+        assert_eq!(redirect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sum1.label, "Mock Family Album");
+        assert_eq!(sum1.photo_count, 2); // pure video asset ignored
+        assert_eq!(sum1.cached_count, 2);
+
+        // Verify shard host was persisted in SQLite.
+        let persisted_host: Option<String> = svc
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT resolved_shard_host FROM albums WHERE album_id = 'icloud-test'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            persisted_host.as_deref(),
+            Some("p42-sharedstreams.icloud.com")
+        );
+
+        // Phase 1: Revoke guid-2 and sync again.
+        phase.store(1, Ordering::SeqCst);
+        let sum2 = svc.sync_album("icloud-test").await.unwrap();
+        assert_eq!(sum2.photo_count, 1);
+        assert_eq!(sum2.cached_count, 1);
+
+        let remaining_guids: Vec<String> = {
+            let db = svc.db.lock().unwrap();
+            let mut stmt = db
+                .prepare("SELECT guid FROM photos WHERE album_id = 'icloud-test'")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        };
+        assert_eq!(remaining_guids, vec!["guid-1".to_string()]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn qr_link_http_server_enforces_nonce_body_limit_and_persists_0600() {
+        let dir = tempdir().unwrap();
+        let svc = Arc::new(
+            ScreensaverService::new(
+                ScreensaverConfig::default(),
+                &dir.path().join("state"),
+                &dir.path().join("cache"),
+                false,
+            )
+            .unwrap(),
+        );
+        let session = svc.start_qr_link_session(Some("127.0.0.1")).await.unwrap();
+        let client = Client::new();
+
+        // 1. Bad nonce -> 403
+        let bad_get = client
+            .get(format!("http://127.0.0.1:{}/screensaver/link?s=deadbeef", session.port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_get.status(), StatusCode::FORBIDDEN);
+
+        // 2. Valid GET -> 200 HTML form
+        let ok_get = client.get(&session.url).send().await.unwrap();
+        assert_eq!(ok_get.status(), StatusCode::OK);
+        let form_html = ok_get.text().await.unwrap();
+        assert!(form_html.contains("Add Photo Album"));
+        assert!(form_html.contains("name=\"kind\""));
+        assert!(form_html.contains("google_photos_shared_album"));
+        assert!(form_html.contains("http_plugin"));
+
+        // 3. Oversized (>8 KiB) POST -> 413 Payload Too Large
+        let big_body = "x".repeat(9000);
+        let too_big = client
+            .post(&session.url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(big_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 4. Valid POST -> 200 + persists album in 0600 file
+        let ok_post = client
+            .post(&session.url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "s={}&label=Vacation+Photos&url_or_token=https%3A%2F%2Fwww.icloud.com%2Fsharedalbum%2F%23B0N59UlCqEPDuj",
+                session.session_id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_post.status(), StatusCode::OK);
+        let albums = svc.list_albums().unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].label, "Vacation Photos");
+        assert_eq!(albums[0].kind, "icloud_shared_album");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("state/screensaver-albums.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    fn make_textured_test_jpeg(width: u32, height: u32, variant: u32) -> Vec<u8> {
+        let mut img = RgbImage::new(width, height);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(variant + 1);
+        for by in (0..height).step_by(4) {
+            for bx in (0..width).step_by(4) {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let r = ((state >> 24) & 0xFF) as u8;
+                let g = ((state >> 32) & 0xFF) as u8;
+                let b = ((state >> 40) & 0xFF) as u8;
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        if bx + dx < width && by + dy < height {
+                            img.put_pixel(bx + dx, by + dy, Rgb([r, g, b]));
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 85)
+            .encode(img.as_raw(), width, height, ExtendedColorType::Rgb8)
+            .unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn large_album_fair_share_sync_avoids_thrashing_and_hydrates_on_demand() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let cache_dir = dir.path().join("cache");
+
+        // Build 10 distinct ~110-135 KB JPEGs so 3 fit comfortably under a 3 * 140 KiB budget
+        // while 4 would exceed it.
+        let mut raw_jpegs: Vec<Vec<u8>> = Vec::with_capacity(10);
+        for i in 0..10u32 {
+            raw_jpegs.push(make_textured_test_jpeg(1600, 1000, i));
+        }
+        let sample_processed = process_and_strip_photo(&raw_jpegs[0], DEFAULT_MAX_LONG_EDGE).unwrap();
+        let photo_sz = sample_processed.jpeg_bytes.len() as u64;
+        // Budget fits ~3 photos and >= 3 * ESTIMATED_CACHED_PHOTO_BYTES when photo_sz <= 140 KiB,
+        // or 3 * photo_sz + 1024 if larger.
+        let budget = (3 * ESTIMATED_CACHED_PHOTO_BYTES).max(3 * photo_sz + 1024);
+
+        let jpegs = Arc::new(raw_jpegs);
+        let webasseturls_calls = Arc::new(AtomicUsize::new(0));
+        let cdn_calls = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let jpegs_srv = Arc::clone(&jpegs);
+        let wau_srv = Arc::clone(&webasseturls_calls);
+        let cdn_srv = Arc::clone(&cdn_calls);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let jpegs_c = Arc::clone(&jpegs_srv);
+                let wau_c = Arc::clone(&wau_srv);
+                let cdn_c = Arc::clone(&cdn_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if target.ends_with("/sharedstreams/webstream") {
+                        let photos: Vec<Value> = (0..10)
+                            .map(|i| {
+                                json!({
+                                    "photoGuid": format!("guid-{i}"),
+                                    "caption": format!("Photo {i}"),
+                                    "dateCreated": format!("2026-06-{:02}T12:00:00Z", i + 1),
+                                    "derivatives": {
+                                        "1600": {
+                                            "checksum": format!("cs-{i}"),
+                                            "width": 1600,
+                                            "height": 1000,
+                                            "fileSize": jpegs_c[i].len() as u64
+                                        }
+                                    }
+                                })
+                            })
+                            .collect();
+                        let body_s = json!({
+                            "streamName": "Large Mock Album",
+                            "streamCtag": "ctag-10",
+                            "photos": photos
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body_s.len(),
+                            body_s
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if target.ends_with("/sharedstreams/webasseturls") {
+                        wau_c.fetch_add(1, Ordering::SeqCst);
+                        let mut items = serde_json::Map::new();
+                        for i in 0..10 {
+                            items.insert(
+                                format!("cs-{i}"),
+                                json!({
+                                    "url_location": "cvws.icloud-content.com",
+                                    "url_path": format!("/cdn/photo-{i}.jpg")
+                                }),
+                            );
+                        }
+                        let body = json!({
+                            "locations": {
+                                "cvws.icloud-content.com": { "hosts": ["cvws.icloud-content.com"] }
+                            },
+                            "items": items
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if let Some(rest) = target.strip_prefix("/cdn/photo-")
+                        && let Some(idx_str) = rest.strip_suffix(".jpg")
+                        && let Ok(idx) = idx_str.parse::<usize>()
+                        && idx < jpegs_c.len()
+                    {
+                        cdn_c.fetch_add(1, Ordering::SeqCst);
+                        let bytes = &jpegs_c[idx];
+                        let resp_hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(resp_hdr.as_bytes()).await;
+                        let _ = stream.write_all(bytes).await;
+                    }
+                });
+            }
+        });
+
+        let cfg = ScreensaverConfig {
+            enabled: true,
+            sources: vec![ScreensaverSourceConfig::IcloudSharedAlbum {
+                id: "icloud-large".into(),
+                label: "Large Album".into(),
+                token: "B0N59UlCqEPDuj".into(),
+                enabled: true,
+                priority: 10,
+                poll_minutes: 30,
+            }],
+            ..Default::default()
+        };
+        let svc = ScreensaverService::new(cfg, &state_dir, &cache_dir, false).unwrap();
+        svc.set_cache_budget_bytes_override(budget);
+        svc.set_mock_base_url("icloud-large", format!("http://127.0.0.1:{port}"));
+
+        // 1. First sync: caches only up to fair-share budget while indexing all 10 photos.
+        let sum1 = svc.sync_album("icloud-large").await.unwrap();
+        assert_eq!(sum1.photo_count, 10);
+        assert!(
+            sum1.cached_count <= 3 && sum1.cached_count >= 1,
+            "expected 1..=3 cached photos under tiny budget, got {}",
+            sum1.cached_count
+        );
+        assert!(
+            svc.cache_bytes() <= budget,
+            "cache bytes {} exceeded budget {}",
+            svc.cache_bytes(),
+            budget
+        );
+        let pool_len = svc.playback.lock().unwrap().scheduler.pool_len();
+        assert_eq!(pool_len, 10, "scheduler must shuffle across full 10-photo pool");
+
+        let wau_after_first = webasseturls_calls.load(Ordering::SeqCst);
+        let cdn_after_first = cdn_calls.load(Ordering::SeqCst);
+        assert_eq!(wau_after_first, 1);
+
+        // 2. Second sync: downloads 0 evicted/deferred photos (zero thrashing!).
+        let sum2 = svc.sync_album("icloud-large").await.unwrap();
+        assert_eq!(sum2.photo_count, 10);
+        assert_eq!(
+            webasseturls_calls.load(Ordering::SeqCst),
+            wau_after_first,
+            "second sync_album must not call webasseturls for evicted/deferred photos"
+        );
+        assert_eq!(
+            cdn_calls.load(Ordering::SeqCst),
+            cdn_after_first,
+            "second sync_album must not download evicted/deferred photos"
+        );
+
+        // 3. Rotate across all 10 photos in the pool and hydrate uncached ones on demand.
+        svc.start(None, Some("classic"), false, "classic", "alternate")
+            .unwrap();
+        let mut seen_guids = HashSet::new();
+        for step in 0..10 {
+            let pres = if step == 0 {
+                svc.playback
+                    .lock()
+                    .unwrap()
+                    .scheduler
+                    .current_presentation()
+                    .cloned()
+                    .unwrap()
+            } else {
+                svc.next_slide(false, "classic").unwrap()
+            };
+            let hydrated = svc
+                .hydrate_slide(pres, false, "classic")
+                .await
+                .expect("online hydration must succeed");
+            assert!(
+                hydrated.primary.asset_path.is_file(),
+                "hydrated asset must exist on disk"
+            );
+            assert!(
+                svc.cache_bytes() <= budget,
+                "cache bytes {} exceeded budget {} during hydration step {}",
+                svc.cache_bytes(),
+                budget,
+                step
+            );
+            seen_guids.insert(hydrated.primary.guid);
+        }
+        assert_eq!(
+            seen_guids.len(),
+            10,
+            "full-pool shuffling must visit all 10 photos"
+        );
+        assert!(
+            webasseturls_calls.load(Ordering::SeqCst) > wau_after_first,
+            "rotating through uncached photos must hydrate on demand"
+        );
+
+        // 4. Shut down mock server (offline): next uncached slide falls back to an already-cached photo.
+        server.abort();
+        let mut verified_offline_fallback = false;
+        for _ in 0..10 {
+            let pres = svc.next_slide(false, "classic").unwrap();
+            let was_uncached = !pres.primary.asset_path.is_file();
+            let orig_guid = pres.primary.guid.clone();
+            let hydrated = svc
+                .hydrate_slide(pres, false, "classic")
+                .await
+                .expect("offline hydration must fall back to cached photo instead of None");
+            assert!(
+                hydrated.primary.asset_path.is_file(),
+                "offline fallback asset must exist on disk"
+            );
+            if was_uncached {
+                assert_ne!(
+                    hydrated.primary.guid, orig_guid,
+                    "offline uncached slide must fall back to a different cached photo"
+                );
+                verified_offline_fallback = true;
+                break;
+            }
+        }
+        assert!(
+            verified_offline_fallback,
+            "expected to encounter an uncached slide while offline and test fallback"
+        );
+    }
+
+    #[test]
+    fn shown_timestamps_are_write_coalesced_and_flushed_on_stop() {
+        let dir = tempdir().unwrap();
+        let svc = ScreensaverService::new(
+            ScreensaverConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            &dir.path().join("state"),
+            &dir.path().join("cache"),
+            true,
+        )
+        .unwrap();
+
+        let first = svc
+            .start(None, Some("classic"), false, "classic", "alternate")
+            .unwrap()
+            .expect("first demo slide");
+        let mut shown_guids = vec![first.primary.guid];
+        for _ in 0..4 {
+            let s = svc
+                .next_slide(false, "classic")
+                .expect("next demo slide");
+            shown_guids.push(s.primary.guid);
+        }
+
+        // Before stop/flush, SQLite must still have 0 rows with last_shown_epoch > 0.
+        let flushed_before: i64 = svc
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM photos WHERE last_shown_epoch > 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            flushed_before, 0,
+            "last_shown_epoch must be coalesced in memory until batch/stop/eviction flush"
+        );
+
+        svc.stop();
+
+        // After stop(), all 5 shown slides must be persisted in SQLite.
+        let flushed_after: i64 = svc
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM photos WHERE last_shown_epoch > 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(flushed_after, 5);
+        for guid in &shown_guids {
+            let ts: i64 = svc
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT last_shown_epoch FROM photos WHERE guid = ?1",
+                    params![guid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(ts > 0, "expected flushed timestamp > 0 for {guid}");
+        }
+    }
+
+    #[test]
+    fn google_photos_url_and_cdn_ssrf_guards() {
+        assert_eq!(
+            parse_google_photos_share_url("https://photos.app.goo.gl/AbCdEf12345_-").unwrap(),
+            "https://photos.app.goo.gl/AbCdEf12345_-"
+        );
+        assert_eq!(
+            parse_google_photos_share_url(
+                "https://photos.google.com/share/AF1QipN_album_123?key=Gv1sRgCK"
+            )
+            .unwrap(),
+            "https://photos.google.com/share/AF1QipN_album_123?key=Gv1sRgCK"
+        );
+        assert_eq!(
+            parse_google_photos_share_url(
+                "https://photos.google.com/u/0/share/AF1QipN_album_123?key=Gv1sRgCK"
+            )
+            .unwrap(),
+            "https://photos.google.com/u/0/share/AF1QipN_album_123?key=Gv1sRgCK"
+        );
+
+        for bad_share in [
+            "",
+            "http://photos.app.goo.gl/AbCdEf12345",
+            "https://photos.app.goo.gl/",
+            "https://photos.app.goo.gl/a/b",
+            "https://photos.google.com/",
+            "https://photos.google.com/share/",
+            "https://photos.google.com/other/AF1QipN_album",
+            "https://photos.app.goo.gl:443/AbCdEf12345",
+            "https://photos.google.com:8443/share/AF1QipN?key=abc",
+            "https://user:pass@photos.app.goo.gl/AbCdEf12345",
+            "https://photos.app.goo.gl/AbCdEf12345#frag",
+            "https://photos.app.goo.gl.evil.com/AbCdEf12345",
+            "https://127.0.0.1/share/AF1QipN",
+            "https://[::1]/share/AF1QipN",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                parse_google_photos_share_url(bad_share).is_err(),
+                "expected share URL rejection for '{bad_share}'"
+            );
+        }
+
+        assert!(
+            validate_google_cdn_url("https://lh3.googleusercontent.com/pw/AP1GczMxyz123=w1600-h1600")
+                .is_ok()
+        );
+        assert!(
+            validate_google_cdn_url("https://lh9.googleusercontent.com/p/AP1GczMxyz123").is_ok()
+        );
+        let metadata_ip_url = format!("https://{}.{}.{}.{}/latest/meta-data/", 169, 254, 169, 254);
+        for bad_cdn in [
+            "",
+            "http://lh3.googleusercontent.com/pw/AP1GczMxyz123",
+            "https://lh3.googleusercontent.com/",
+            "https://lh3.googleusercontent.com/pw/",
+            "https://lh3.googleusercontent.com/pw/../secret",
+            "https://lh10.googleusercontent.com/pw/AP1GczMxyz123",
+            "https://lhx.googleusercontent.com/pw/AP1GczMxyz123",
+            "https://evil.lh3.googleusercontent.com/pw/AP1GczMxyz123",
+            "https://lh3.googleusercontent.com.evil.com/pw/AP1GczMxyz123",
+            "https://lh3.googleusercontent.com:8443/pw/AP1GczMxyz123",
+            "https://lh3.googleusercontent.com:443/pw/AP1GczMxyz123",
+            "https://user@lh3.googleusercontent.com/pw/AP1GczMxyz123",
+            "https://lh3.googleusercontent.com/pw/AP1GczMxyz123#frag",
+            "https://127.0.0.1/pw/AP1GczMxyz123",
+            metadata_ip_url.as_str(),
+        ] {
+            assert!(
+                validate_google_cdn_url(bad_cdn).is_err(),
+                "expected CDN URL rejection for '{bad_cdn}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn google_photos_mock_redirect_af_init_parse_cache_and_revocation_e2e() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let cache_dir = dir.path().join("cache");
+        let jpeg1 = Arc::new(make_test_jpeg(1600, 1000, [40, 80, 120]));
+        let jpeg2 = Arc::new(make_test_jpeg(900, 1200, [140, 70, 50]));
+        let phase = Arc::new(AtomicUsize::new(0));
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let requested_cdn_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let j1_srv = Arc::clone(&jpeg1);
+        let j2_srv = Arc::clone(&jpeg2);
+        let phase_srv = Arc::clone(&phase);
+        let redir_srv = Arc::clone(&redirect_hits);
+        let paths_srv = Arc::clone(&requested_cdn_paths);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let j1 = Arc::clone(&j1_srv);
+                let j2 = Arc::clone(&j2_srv);
+                let ph = Arc::clone(&phase_srv);
+                let red = Arc::clone(&redir_srv);
+                let paths = Arc::clone(&paths_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if target == "/ShortKey123" {
+                        red.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/share/MockAlbumId?key=MockShareKey\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if target.starts_with("/share/MockAlbumId") {
+                        let cur_phase = ph.load(Ordering::SeqCst);
+                        let data_json = if cur_phase == 0 {
+                            json!([
+                                null,
+                                [
+                                    [
+                                        "gp-uid-1",
+                                        ["https://lh3.googleusercontent.com/pw/TOKEN_ONE=w400-h250-no", 1600, 1000],
+                                        1_700_000_000_000_i64
+                                    ],
+                                    [
+                                        "gp-uid-2",
+                                        ["https://lh5.googleusercontent.com/pw/TOKEN_TWO=s0", 900, 1200],
+                                        1_710_000_000_000_i64
+                                    ]
+                                ]
+                            ])
+                        } else {
+                            // Phase 1: gp-uid-2 revoked/removed from shared album!
+                            json!([
+                                null,
+                                [
+                                    [
+                                        "gp-uid-1",
+                                        ["https://lh3.googleusercontent.com/pw/TOKEN_ONE=w400-h250-no", 1600, 1000],
+                                        1_700_000_000_000_i64
+                                    ]
+                                ]
+                            ])
+                        };
+                        let html = format!(
+                            "<!doctype html><html><head><meta property=\"og:title\" content=\"Summer in Kyoto &amp; Nara\"></head>\
+                             <body><script>AF_initDataCallback({{key: 'ds:1', hash: '1', data:{}, sideChannel: {{}}}});</script></body></html>",
+                            data_json
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if target.starts_with("/pw/") {
+                        paths.lock().unwrap().push(target.to_string());
+                        let bytes = if target.contains("TOKEN_ONE") {
+                            &j1
+                        } else {
+                            &j2
+                        };
+                        let resp_hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(resp_hdr.as_bytes()).await;
+                        let _ = stream.write_all(bytes).await;
+                    }
+                });
+            }
+        });
+
+        let cfg = ScreensaverConfig {
+            enabled: true,
+            sources: vec![ScreensaverSourceConfig::GooglePhotosSharedAlbum {
+                id: "gp-test".into(),
+                label: "Fallback Label".into(),
+                share_url: "https://photos.app.goo.gl/ShortKey123".into(),
+                enabled: true,
+                priority: 15,
+                poll_minutes: 30,
+            }],
+            ..Default::default()
+        };
+        let svc = ScreensaverService::new(cfg, &state_dir, &cache_dir, false).unwrap();
+        svc.set_mock_base_url("gp-test", format!("http://127.0.0.1:{port}"));
+
+        // Phase 0: 302 redirect followed, og:title parsed, AF_initDataCallback parsed, =w1600-h1600 fetched & cached.
+        let sum1 = svc.sync_album("gp-test").await.unwrap();
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(sum1.kind, "google_photos_shared_album");
+        assert_eq!(sum1.label, "Summer in Kyoto & Nara");
+        assert_eq!(sum1.photo_count, 2);
+        assert_eq!(sum1.cached_count, 2);
+
+        let cdn_paths = requested_cdn_paths.lock().unwrap().clone();
+        assert!(cdn_paths.contains(&"/pw/TOKEN_ONE=w1600-h1600".to_string()));
+        assert!(cdn_paths.contains(&"/pw/TOKEN_TWO=w1600-h1600".to_string()));
+
+        let (ts1, sha2_before): (i64, String) = {
+            let db = svc.db.lock().unwrap();
+            let t1 = db
+                .query_row(
+                    "SELECT taken_at_epoch FROM photos WHERE album_id = 'gp-test' AND guid = 'gp-uid-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let s2 = db
+                .query_row(
+                    "SELECT asset_sha256 FROM photos WHERE album_id = 'gp-test' AND guid = 'gp-uid-2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (t1, s2)
+        };
+        assert_eq!(ts1, 1_700_000_000);
+        assert!(cache_dir.join(format!("assets/{sha2_before}.jpg")).is_file());
+
+        // Phase 1: Revoke gp-uid-2 and verify SQLite row + disk file are purged.
+        phase.store(1, Ordering::SeqCst);
+        let sum2 = svc.sync_album("gp-test").await.unwrap();
+        assert_eq!(sum2.photo_count, 1);
+        assert_eq!(sum2.cached_count, 1);
+        assert!(
+            !cache_dir.join(format!("assets/{sha2_before}.jpg")).exists(),
+            "revoked Google Photos asset file must be deleted from disk"
+        );
+
+        // Also verify omitted-UID fallback in parse_google_photos_share_html.
+        let fallback_html = r#"<script>AF_initDataCallback({key: 'ds:1', data: [[["https://lh4.googleusercontent.com/pw/NO_UID_TOKEN=w800-h600", 800, 600], 1720000000000]]});</script>"#;
+        let fallback_entries = parse_google_photos_share_html(fallback_html);
+        assert_eq!(fallback_entries.len(), 1);
+        assert!(fallback_entries[0].guid.starts_with("gp-"));
+        assert_eq!(
+            fallback_entries[0].base_url,
+            "https://lh4.googleusercontent.com/pw/NO_UID_TOKEN"
+        );
+        assert_eq!(fallback_entries[0].width, 800);
+        assert_eq!(fallback_entries[0].height, 600);
+        assert_eq!(fallback_entries[0].taken_at_epoch, 1_720_000_000);
+
+        server.abort();
+    }
+
+    #[test]
+    fn on_this_day_matching_leap_year_and_priority_round_weaving() {
+        let mk_utc = |y: i32, m: u32, d: u32| -> i64 {
+            Utc.from_utc_datetime(
+                &NaiveDate::from_ymd_opt(y, m, d)
+                    .unwrap()
+                    .and_hms_opt(12, 0, 0)
+                    .unwrap(),
+            )
+            .timestamp()
+        };
+
+        // Exact month/day match, 1 year vs multi-year vs same-year exclusion vs <= 0.
+        assert_eq!(
+            compute_on_this_day_years_ago(mk_utc(2025, 11, 27), (2026, 11, 27)),
+            Some(1)
+        );
+        assert_eq!(
+            compute_on_this_day_years_ago(mk_utc(2023, 11, 27), (2026, 11, 27)),
+            Some(3)
+        );
+        assert_eq!(
+            compute_on_this_day_years_ago(mk_utc(2026, 11, 27), (2026, 11, 27)),
+            None
+        );
+        assert_eq!(
+            compute_on_this_day_years_ago(mk_utc(2027, 11, 27), (2026, 11, 27)),
+            None
+        );
+        assert_eq!(
+            compute_on_this_day_years_ago(mk_utc(2024, 11, 26), (2026, 11, 27)),
+            None
+        );
+        assert_eq!(compute_on_this_day_years_ago(0, (2026, 11, 27)), None);
+
+        // Leap-day Feb 29 -> Feb 28 fallback in non-leap year, NOT in leap year!
+        assert_eq!(
+            compute_on_this_day_years_ago(mk_utc(2020, 2, 29), (2025, 2, 28)),
+            Some(5)
+        );
+        assert_eq!(
+            compute_on_this_day_years_ago(mk_utc(2020, 2, 29), (2024, 2, 28)),
+            None
+        );
+        assert_eq!(
+            compute_on_this_day_years_ago(mk_utc(2020, 2, 29), (2024, 2, 29)),
+            Some(4)
+        );
+
+        assert_eq!(format_memory_badge(Some(1)), "1 year ago today");
+        assert_eq!(format_memory_badge(Some(3)), "3 years ago today");
+        assert_eq!(format_memory_badge(None), "");
+
+        // Round weaving: 2 OTD photos + 7 regular photos across 2 albums.
+        let ref_ymd = (2026, 7, 15);
+        let mut cands = vec![
+            ScheduledPhotoCandidate {
+                album_id: "alb-a".into(),
+                album_label: "Album A".into(),
+                guid: "otd-1".into(),
+                caption: "Memory 1".into(),
+                taken_at_epoch: mk_utc(2023, 7, 15),
+                width: 1600,
+                height: 1000,
+                focal_x: 0.5,
+                focal_y: 0.5,
+                asset_path: PathBuf::from("/tmp/otd1.jpg"),
+                years_ago: None,
+                location_label: String::new(),
+                people: Vec::new(),
+            },
+            ScheduledPhotoCandidate {
+                album_id: "alb-b".into(),
+                album_label: "Album B".into(),
+                guid: "otd-2".into(),
+                caption: "Memory 2".into(),
+                taken_at_epoch: mk_utc(2025, 7, 15),
+                width: 1600,
+                height: 1000,
+                focal_x: 0.5,
+                focal_y: 0.5,
+                asset_path: PathBuf::from("/tmp/otd2.jpg"),
+                years_ago: None,
+                location_label: String::new(),
+                people: Vec::new(),
+            },
+        ];
+        for i in 0..7 {
+            cands.push(ScheduledPhotoCandidate {
+                album_id: if i % 2 == 0 { "alb-a" } else { "alb-b" }.into(),
+                album_label: "Album".into(),
+                guid: format!("reg-{i}"),
+                caption: format!("Reg {i}"),
+                taken_at_epoch: mk_utc(2024, 3, 1 + i as u32),
+                width: 1600,
+                height: 1000,
+                focal_x: 0.5,
+                focal_y: 0.5,
+                asset_path: PathBuf::from(format!("/tmp/reg{i}.jpg")),
+                years_ago: None,
+                location_label: String::new(),
+                people: Vec::new(),
+            });
+        }
+
+        let mut sched = PhotoScheduler::with_seed(42);
+        let hidden = HashSet::new();
+        sched.rebuild_with_options(cands.clone(), &[], &hidden, "alternate", true, Some(ref_ymd));
+        assert_eq!(sched.on_this_day_count(), 2);
+
+        let mut round1_guids = Vec::new();
+        let mut round1_badges = Vec::new();
+        for _ in 0..9 {
+            let slide = sched.next_presentation(false, "classic").unwrap();
+            round1_guids.push(slide.primary.guid);
+            round1_badges.push(slide.primary.memory_badge);
+        }
+        // Round opens with an On This Day memory at index 0, and weaves the 2nd at index 3.
+        assert!(
+            round1_guids[0].starts_with("otd-"),
+            "round must open with On This Day photo: {round1_guids:?}"
+        );
+        assert!(
+            round1_guids[3].starts_with("otd-"),
+            "2nd On This Day photo must be woven at slot 3: {round1_guids:?}"
+        );
+        assert!(
+            round1_badges[0] == "3 years ago today" || round1_badges[0] == "1 year ago today",
+            "unexpected badge: {:?}",
+            round1_badges[0]
+        );
+        // All 9 unique photos visited without trapping playback in an OTD-only loop!
+        let unique: HashSet<&str> = round1_guids.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 9);
+
+        // Toggling on_this_day_priority = false clears badges & priority.
+        sched.rebuild_with_options(cands, &[], &hidden, "alternate", false, Some(ref_ymd));
+        assert_eq!(sched.on_this_day_count(), 0);
+        for _ in 0..9 {
+            let slide = sched.next_presentation(false, "classic").unwrap();
+            assert!(slide.primary.memory_badge.is_empty());
+        }
+
+        // Demo fixtures also seed live On This Day badges ("2 years ago today" & "4 years ago today").
+        let dir = tempdir().unwrap();
+        let svc = ScreensaverService::new(
+            ScreensaverConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            &dir.path().join("state"),
+            &dir.path().join("cache"),
+            true,
+        )
+        .unwrap();
+        let first_demo = svc
+            .start(None, Some("classic"), false, "classic", "alternate")
+            .unwrap()
+            .unwrap();
+        assert!(
+            first_demo.primary.memory_badge == "2 years ago today"
+                || first_demo.primary.memory_badge == "4 years ago today",
+            "expected demo round to open with live On This Day badge, got '{}'",
+            first_demo.primary.memory_badge
+        );
+        assert!(
+            !first_demo.primary.location_label.is_empty(),
+            "expected demo photo to carry coarse location_label"
+        );
+    }
+
+    #[test]
+    fn coarse_location_sanitizer_and_subtitle_formatter() {
+        assert_eq!(sanitize_coarse_location("  Rome, Italy  "), "Rome, Italy");
+        assert_eq!(sanitize_coarse_location("Zermatt,\x00 Switzerland\n"), "Zermatt, Switzerland");
+        // Reject raw GPS coordinate strings so coordinates never leak onto the display.
+        assert_eq!(sanitize_coarse_location("32.0853, 34.7818"), "");
+        assert_eq!(sanitize_coarse_location("-33.8688, 151.2093"), "");
+        assert_eq!(sanitize_coarse_location("32°05'07\"N, 34°46'54\"E"), "");
+        assert_eq!(sanitize_coarse_location("32.0853 34.7818"), "");
+        // Cap at 48 characters.
+        let long_loc = "Very Long Municipality Name That Exceeds Forty Eight Characters, Country";
+        let sanitized = sanitize_coarse_location(long_loc);
+        assert!(sanitized.chars().count() <= 48);
+
+        let nov_2024 = Utc.with_ymd_and_hms(2024, 11, 15, 12, 0, 0).unwrap().timestamp();
+        // 1. location + taken_at -> "City, Country · Mon YYYY"
+        assert_eq!(
+            format_slide_subtitle("Zermatt, Switzerland", nov_2024, "Landscapes"),
+            "Zermatt, Switzerland · Nov 2024"
+        );
+        // 2. location + album (no valid timestamp) -> "City, Country · Album"
+        assert_eq!(
+            format_slide_subtitle("Amalfi, Italy", 0, "Trips"),
+            "Amalfi, Italy · Trips"
+        );
+        // 3. taken_at + album (no location / rejected GPS coords) -> "Mon YYYY · Album"
+        assert_eq!(
+            format_slide_subtitle("32.0853, 34.7818", nov_2024, "Family Favorites"),
+            "Nov 2024 · Family Favorites"
+        );
+        // 4. single non-empty field fallback
+        assert_eq!(format_slide_subtitle("Lisbon, Portugal", 0, ""), "Lisbon, Portugal");
+        assert_eq!(format_slide_subtitle("", nov_2024, ""), "Nov 2024");
+        assert_eq!(format_slide_subtitle("", 0, "Portraits"), "Portraits");
+        assert_eq!(format_slide_subtitle("", 0, ""), "");
+    }
+
+    #[tokio::test]
+    async fn http_plugin_provider_parses_city_and_country_into_location_label() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = json!({
+                    "album_name": "Travel Feed",
+                    "photos": [
+                        {
+                            "guid": "p-city-country",
+                            "caption": "Autumn Canal",
+                            "taken_at_epoch": 1731672000,
+                            "width": 1600,
+                            "height": 1000,
+                            "city": "Kyoto",
+                            "country": "Japan",
+                            "url": format!("http://127.0.0.1:{port}/p1.jpg")
+                        },
+                        {
+                            "guid": "p-gps-rejected",
+                            "caption": "Hidden Coords",
+                            "taken_at_epoch": 1731672000,
+                            "width": 1600,
+                            "height": 1000,
+                            "location": "32.0853, 34.7818",
+                            "url": format!("http://127.0.0.1:{port}/p2.jpg")
+                        }
+                    ]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let provider = HttpPluginPhotoProvider::new(
+            "plug-loc",
+            "Travel",
+            format!("http://127.0.0.1:{port}"),
+            None,
+            30,
+        )
+        .unwrap();
+        let manifest = provider.sync_manifest(None).await.unwrap();
+        server.abort();
+        assert_eq!(manifest.assets.len(), 2);
+        assert_eq!(manifest.assets[0].location_label, "Kyoto, Japan");
+        assert_eq!(manifest.assets[1].location_label, "");
+    }
+
+    #[test]
+    fn photo_scheduler_bidirectional_50_slide_history() {
+        let mut sched = PhotoScheduler::with_seed(98765);
+        let cands: Vec<ScheduledPhotoCandidate> = (0..60)
+            .map(|i| ScheduledPhotoCandidate {
+                album_id: "alb-hist".into(),
+                album_label: "History Album".into(),
+                guid: format!("h-{i:02}"),
+                caption: format!("Slide {i}"),
+                taken_at_epoch: 1_700_000_000 + i as i64 * 100,
+                width: 1600,
+                height: 1000,
+                focal_x: 0.5,
+                focal_y: 0.5,
+                asset_path: PathBuf::from(format!("/tmp/h_{i:02}.jpg")),
+                years_ago: None,
+                location_label: String::new(),
+                people: Vec::new(),
+            })
+            .collect();
+        sched.rebuild(cands, &[], &HashSet::new(), "alternate");
+
+        // next x 4
+        let s0 = sched.next_presentation(false, "classic").unwrap();
+        let s1 = sched.next_presentation(false, "classic").unwrap();
+        let s2 = sched.next_presentation(false, "classic").unwrap();
+        let s3 = sched.next_presentation(false, "classic").unwrap();
+        assert_ne!(s0.primary.guid, s1.primary.guid);
+        assert_ne!(s2.primary.guid, s3.primary.guid);
+
+        // prev x 2 -> s2, s1
+        let back1 = sched.prev_presentation().unwrap();
+        assert_eq!(back1.primary.guid, s2.primary.guid);
+        let back2 = sched.prev_presentation().unwrap();
+        assert_eq!(back2.primary.guid, s1.primary.guid);
+
+        // next x 2 -> exact same s2, s3 without discarding visited slides
+        let fwd1 = sched.next_presentation(false, "classic").unwrap();
+        assert_eq!(fwd1, s2);
+        let fwd2 = sched.next_presentation(false, "classic").unwrap();
+        assert_eq!(fwd2, s3);
+
+        // next draws a new slide s4
+        let s4 = sched.next_presentation(false, "classic").unwrap();
+        assert_ne!(s4.primary.guid, s3.primary.guid);
+
+        // Advance past 50 slides (total 55 slides drawn) and verify history is capped at 50 entries.
+        let mut last_drawn = s4;
+        for _ in 5..55 {
+            last_drawn = sched.next_presentation(false, "classic").unwrap();
+        }
+        assert_eq!(sched.history.len(), 50);
+        let mut steps_back = 0usize;
+        let mut cur = last_drawn;
+        for _ in 0..60 {
+            let prev = sched.prev_presentation().unwrap();
+            if prev.primary.guid != cur.primary.guid {
+                steps_back += 1;
+                cur = prev;
+            }
+        }
+        assert_eq!(steps_back, 49, "50-slide history allows 49 backward steps");
+        // Clamping at index 0 returns the earliest kept slide cleanly.
+        assert_eq!(sched.prev_presentation().unwrap().primary.guid, cur.primary.guid);
+    }
+
+    #[tokio::test]
+    async fn diptych_hide_slot_undo_restore_people_and_fuzzy_album() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let cache_dir = dir.path().join("cache");
+        let portraits_dir = dir.path().join("portraits_album");
+        let trips_dir = dir.path().join("summer_trips");
+        std::fs::create_dir_all(&portraits_dir).unwrap();
+        std::fs::create_dir_all(&trips_dir).unwrap();
+
+        let portrait_bytes = make_test_jpeg(900, 1200, [40, 80, 120]);
+        let landscape_bytes = make_test_jpeg(1280, 800, [120, 80, 40]);
+
+        let mut p_meta = serde_json::Map::new();
+        for (idx, people) in [
+            vec!["Alice", "Bob"],
+            vec!["Bob"],
+            vec!["Carol"],
+            vec![],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("p{idx}.jpg");
+            std::fs::write(portraits_dir.join(&name), &portrait_bytes).unwrap();
+            p_meta.insert(name, json!({ "caption": format!("Portrait {idx}"), "people": people }));
+        }
+        std::fs::write(
+            portraits_dir.join("metadata.json"),
+            serde_json::to_vec_pretty(&p_meta).unwrap(),
+        )
+        .unwrap();
+
+        for idx in 0..2 {
+            std::fs::write(trips_dir.join(format!("t{idx}.jpg")), &landscape_bytes).unwrap();
+        }
+
+        let cfg = ScreensaverConfig {
+            enabled: true,
+            style: "diptych".to_string(),
+            sources: vec![
+                ScreensaverSourceConfig::LocalFolder {
+                    id: "portraits-main".to_string(),
+                    label: "Family Portraits".to_string(),
+                    path: portraits_dir,
+                    enabled: true,
+                    priority: 10,
+                },
+                ScreensaverSourceConfig::LocalFolder {
+                    id: "trips-a1b2c3".to_string(),
+                    label: "Summer Trips".to_string(),
+                    path: trips_dir,
+                    enabled: true,
+                    priority: 20,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let svc = ScreensaverService::new(cfg, &state_dir, &cache_dir, false).unwrap();
+        svc.sync_all().await.unwrap();
+
+        // Fuzzy album matching
+        assert_eq!(svc.resolve_album_fuzzy("trips").unwrap().id, "trips-a1b2c3");
+        assert_eq!(svc.resolve_album_fuzzy("FAMILY PORTRAITS").unwrap().id, "portraits-main");
+        assert!(svc.resolve_album_fuzzy("nonexistent").is_none());
+
+        // Start in diptych on portraits-main
+        let slide1 = svc
+            .start_with_on_this_day(Some("portraits-main"), Some("diptych"), false, "diptych", "alternate", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(slide1.layout, "diptych");
+        let left1 = slide1.primary.guid.clone();
+        let right1 = slide1.secondary.as_ref().unwrap().guid.clone();
+
+        // Hide right slot -> only right1 hidden
+        let (hidden_r, slide2) = svc
+            .hide_current_slot_with_on_this_day("right", false, "diptych", "alternate", false)
+            .unwrap();
+        assert_eq!(hidden_r, vec![right1.clone()]);
+        assert_eq!(svc.hidden_count(), 1);
+        assert!(slide2.is_some());
+
+        // Undo last -> restores right1 and presents it
+        let (restored, res_slide) = svc
+            .unhide_last_with_on_this_day(false, "diptych", "alternate", false)
+            .unwrap();
+        assert_eq!(restored, vec![right1.clone()]);
+        assert_eq!(svc.hidden_count(), 0);
+        assert_eq!(res_slide.unwrap().primary.guid, right1);
+
+        // Hide both on a diptych -> hides 2 guids in one batch, then unhide_last restores both
+        let cur = svc
+            .start_with_on_this_day(Some("portraits-main"), Some("diptych"), false, "diptych", "alternate", false)
+            .unwrap()
+            .unwrap();
+        let expected_both = vec![
+            cur.primary.guid.clone(),
+            cur.secondary.as_ref().unwrap().guid.clone(),
+        ];
+        let (hidden_both, _) = svc
+            .hide_current_slot_with_on_this_day("both", false, "diptych", "alternate", false)
+            .unwrap();
+        assert_eq!(hidden_both, expected_both);
+        assert_eq!(svc.hidden_count(), 2);
+
+        let (restored_both, _) = svc
+            .unhide_last_with_on_this_day(false, "diptych", "alternate", false)
+            .unwrap();
+        assert_eq!(restored_both, expected_both);
+        assert_eq!(svc.hidden_count(), 0);
+
+        // Hide left then restore_all_hidden
+        let (hidden_l, _) = svc
+            .hide_current_slot_with_on_this_day("left", false, "diptych", "alternate", false)
+            .unwrap();
+        assert_eq!(hidden_l.len(), 1);
+        assert_ne!(hidden_l[0], "");
+        let _ = left1;
+        assert_eq!(svc.hidden_count(), 1);
+        let restored_all = svc.restore_all_hidden_with_on_this_day("alternate", false).unwrap();
+        assert_eq!(restored_all, 1);
+        assert_eq!(svc.hidden_count(), 0);
+
+        // People filtering: hiding "Bob" excludes the 2 photos tagged with Bob (4 -> 2 left in portraits-main)
+        let (hidden_p, _) = svc
+            .hide_person("Bob", false, "diptych", "alternate", false)
+            .unwrap();
+        assert_eq!(hidden_p, "Bob");
+        assert_eq!(svc.hidden_people_list(), vec!["Bob".to_string()]);
+        assert_eq!(svc.playback.lock().unwrap().scheduler.pool_len(), 2);
+
+        let unhid = svc.unhide_person("bob", "alternate", false).unwrap();
+        assert!(unhid);
+        assert!(svc.hidden_people_list().is_empty());
+        assert_eq!(svc.playback.lock().unwrap().scheduler.pool_len(), 4);
+
+        let settings = crate::state::DeviceSettings::default();
+        let status = svc.status_json(&settings);
+        assert_eq!(status["hidden_count"], 0);
+        assert_eq!(status["hidden_people"], json!([]));
+        let summary = svc.compact_summary(&settings);
+        assert_eq!(summary["hidden_count"], 0);
+        assert_eq!(summary["hidden_people"], json!([]));
+    }
+
+    #[test]
+    fn rebuild_scheduler_preserves_active_slide_for_hide_current() {
+        let dir = tempdir().unwrap();
+        let svc = ScreensaverService::new(
+            ScreensaverConfig::default(),
+            dir.path(),
+            &dir.path().join("cache"),
+            true,
+        )
+        .unwrap();
+        let started = svc
+            .start_with_on_this_day(None, None, false, "memories", "alternate", true)
+            .unwrap()
+            .expect("started slide");
+        let shown_guid = started.primary.guid.clone();
+
+        // Simulate a background periodic sync or settings rebuild while the slide is visible.
+        svc.rebuild_scheduler_with_on_this_day("alternate", true)
+            .unwrap();
+        let cur = svc
+            .playback
+            .lock()
+            .unwrap()
+            .scheduler
+            .current_presentation()
+            .cloned()
+            .expect("active slide must remain current after non-invalidating rebuild");
+        assert_eq!(cur.primary.guid, shown_guid);
+
+        // Hiding the currently visible photo right after a rebuild must still succeed.
+        let (hidden_guids, _) = svc
+            .hide_current_slot_with_on_this_day("primary", false, "memories", "alternate", true)
+            .unwrap();
+        assert_eq!(hidden_guids, vec![shown_guid]);
+        assert_eq!(svc.hidden_count(), 1);
+    }
+}

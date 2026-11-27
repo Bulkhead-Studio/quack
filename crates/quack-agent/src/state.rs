@@ -377,10 +377,42 @@ pub struct DeviceSettings {
     /// Household wake sensitivity (`"less" | "normal" | "more"`).
     #[serde(default = "default_wake_sensitivity")]
     pub wake_sensitivity: String,
+    #[serde(default)]
+    pub screensaver_enabled: bool,
+    #[serde(default = "default_screensaver_idle_seconds")]
+    pub screensaver_idle_seconds: u32,
+    #[serde(default = "default_screensaver_slide_seconds")]
+    pub screensaver_slide_seconds: u32,
+    #[serde(default = "default_screensaver_style")]
+    pub screensaver_style: String,
+    #[serde(default = "default_screensaver_album_mix")]
+    pub screensaver_album_mix: String,
+    #[serde(default = "default_true")]
+    pub screensaver_show_clock: bool,
+    #[serde(default = "default_true")]
+    pub screensaver_show_caption: bool,
+    #[serde(default = "default_true")]
+    pub screensaver_on_this_day: bool,
 }
 
 fn default_character_id() -> String {
     "alfred".to_string()
+}
+
+fn default_screensaver_idle_seconds() -> u32 {
+    60
+}
+
+fn default_screensaver_slide_seconds() -> u32 {
+    18
+}
+
+fn default_screensaver_style() -> String {
+    "memories".to_string()
+}
+
+fn default_screensaver_album_mix() -> String {
+    "alternate".to_string()
 }
 
 impl Default for DeviceSettings {
@@ -410,6 +442,14 @@ impl Default for DeviceSettings {
             wake_word: None,
             active_wake_words: Vec::new(),
             wake_sensitivity: default_wake_sensitivity(),
+            screensaver_enabled: false,
+            screensaver_idle_seconds: default_screensaver_idle_seconds(),
+            screensaver_slide_seconds: default_screensaver_slide_seconds(),
+            screensaver_style: default_screensaver_style(),
+            screensaver_album_mix: default_screensaver_album_mix(),
+            screensaver_show_clock: true,
+            screensaver_show_caption: true,
+            screensaver_on_this_day: true,
         }
     }
 }
@@ -448,6 +488,14 @@ pub struct SettingsPatch {
     pub active_wake_words: Option<Vec<String>>,
     /// Set wake sensitivity (`"less" | "normal" | "more"`).
     pub wake_sensitivity: Option<String>,
+    pub screensaver_enabled: Option<bool>,
+    pub screensaver_idle_seconds: Option<u32>,
+    pub screensaver_slide_seconds: Option<u32>,
+    pub screensaver_style: Option<String>,
+    pub screensaver_album_mix: Option<String>,
+    pub screensaver_show_clock: Option<bool>,
+    pub screensaver_show_caption: Option<bool>,
+    pub screensaver_on_this_day: Option<bool>,
 }
 
 /// Declarative layout proposal validated by `layout.preview` and committed by `layout.apply`.
@@ -629,6 +677,26 @@ impl SettingsStore {
             {
                 return Err("clock_scale must be within 0.75..=1.5 to prevent 1280x800 overflow".into());
             }
+            let validated_screensaver_style = match patch.screensaver_style {
+                Some(s) => {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if !matches!(norm.as_str(), "memories" | "diptych" | "classic") {
+                        return Err("screensaver_style must be memories, diptych, or classic".into());
+                    }
+                    Some(norm)
+                }
+                None => None,
+            };
+            let validated_screensaver_album_mix = match patch.screensaver_album_mix {
+                Some(s) => {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if !matches!(norm.as_str(), "alternate" | "shuffle") {
+                        return Err("screensaver_album_mix must be alternate or shuffle".into());
+                    }
+                    Some(norm)
+                }
+                None => None,
+            };
 
             let prev = g.current.clone();
             g.undo_stack.push(prev);
@@ -822,6 +890,30 @@ impl SettingsStore {
                 let norm = normalize_wake_sensitivity(&sens)
                     .ok_or_else(|| format!("invalid wake_sensitivity '{sens}' (expected less, normal, or more)"))?;
                 cur.wake_sensitivity = norm.to_string();
+            }
+            if let Some(v) = patch.screensaver_enabled {
+                cur.screensaver_enabled = v;
+            }
+            if let Some(v) = patch.screensaver_idle_seconds {
+                cur.screensaver_idle_seconds = v.clamp(0, 3600);
+            }
+            if let Some(v) = patch.screensaver_slide_seconds {
+                cur.screensaver_slide_seconds = v.clamp(5, 300);
+            }
+            if let Some(v) = validated_screensaver_style {
+                cur.screensaver_style = v;
+            }
+            if let Some(v) = validated_screensaver_album_mix {
+                cur.screensaver_album_mix = v;
+            }
+            if let Some(v) = patch.screensaver_show_clock {
+                cur.screensaver_show_clock = v;
+            }
+            if let Some(v) = patch.screensaver_show_caption {
+                cur.screensaver_show_caption = v;
+            }
+            if let Some(v) = patch.screensaver_on_this_day {
+                cur.screensaver_on_this_day = v;
             }
             cur.revision += 1;
             Ok(())
@@ -2522,7 +2614,15 @@ pub fn available_apps(home_configured: bool) -> Vec<&'static str> {
     if home_configured {
         apps.push("home");
     }
-    apps.extend(["youtube", "airplay", "settings", "timers", "characters", "apps"]);
+    apps.extend([
+        "youtube",
+        "airplay",
+        "photos",
+        "settings",
+        "timers",
+        "characters",
+        "apps",
+    ]);
     apps
 }
 

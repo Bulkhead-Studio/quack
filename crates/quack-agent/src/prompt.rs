@@ -34,6 +34,7 @@ pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - When asked for a timer, call `timer_set` with `duration_secs`.\n\
 - For music requests (\"play jazz\", \"play X on Spotify\", \"play X on YouTube Music\", \"play X on Apple Music\"), call `music_play` (omitting `provider` to use the household default player, or passing `provider` when named). For \"show lyrics\" / \"hide lyrics\", call `music_lyrics`. For \"pause\"/\"next\"/\"previous\"/\"stop\" music, call `music_control`. To change the default music player or switch/link accounts, call `music_set_default`, `music_account_switch`, or `music_account_link`.\n\
 - When asked to control a home light, switch, fan, climate, or media player (if Home tools are available), call `home_set` with the exact `entity_id` from the Home Integration list; for scenes call `home_scene`. Call `home_list` if unsure which entity is meant.\n\
+- For the photo screen saver (start, stop, next, back, pause, hide/undo photo, switch album/style, On This Day), call the single `photos` tool.\n\
 - Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
 - Keep every reply, story, search, and generated image or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
 - Keep replies brief (1-2 sentences) so audio feels snappy.\n";
@@ -70,6 +71,21 @@ const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
 - When asked for a timer, call `timer_set` with `duration_secs`.\n\
 - When asked to control a home light, switch, fan, climate, or media player (if Home tools are available), call `home_set` with the exact `entity_id` from the Home Integration list; for scenes call `home_scene`. Call `home_list` if unsure which entity is meant.\n\
 - Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n",
+    "\
+- Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared tool names (`sounds_play`, `sounds_create`, `sounds_replay`, `sounds_different`, `sounds_close`, `home_set`, `home_scene`, `home_list`, `timer_set`, `clock_now`, `conversation_end`).\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
+- When asked what sound an animal, vehicle, or object makes, call `sounds_play` immediately with the English subject (e.g. `subject: \"duck\"`).\n\
+- When calling `sounds_play`, say only a brief 2–4 word lead-in (e.g., 'Here's a duck!') and NEVER imitate the sound yourself — the device will play the real sound right after you finish speaking.\n\
+- On `sounds_play` `cache_miss`, immediately call `sounds_create` with localized `titles` and `aliases` for the configured spoken languages, and keep chatting warmly about the subject while it generates in the background.\n\
+- For \"again\" call `sounds_replay`; for \"a different one\" call `sounds_different`; to dismiss the sound screen call `sounds_close`.\n\
+- Call `conversation_end` ONLY when the user says goodbye, \"that's all\", or clearly finishes the conversation — otherwise stay ready for natural follow-up turns.\n\
+- When asked for a timer, call `timer_set` with `duration_secs`.\n\
+- For music requests (\"play jazz\", \"play X on Spotify\", \"play X on YouTube Music\", \"play X on Apple Music\"), call `music_play` (omitting `provider` to use the household default player, or passing `provider` when named). For \"show lyrics\" / \"hide lyrics\", call `music_lyrics`. For \"pause\"/\"next\"/\"previous\"/\"stop\" music, call `music_control`. To change the default music player or switch/link accounts, call `music_set_default`, `music_account_switch`, or `music_account_link`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if Home tools are available), call `home_set` with the exact `entity_id` from the Home Integration list; for scenes call `home_scene`. Call `home_list` if unsure which entity is meant.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep every reply, story, search, and generated image or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
 - Keep replies brief (1-2 sentences) so audio feels snappy.\n",
 ];
 
@@ -220,6 +236,8 @@ pub struct PromptContextSnapshot {
     pub sounds_packs: Vec<String>,
     pub home_entities: Vec<String>,
     #[serde(default)]
+    pub photos_summary: Option<String>,
+    #[serde(default)]
     pub locale: LocaleConfig,
     /// Optional ISO-639-1 spoken language hint from the triggering wake word (ADR 0018).
     #[serde(default)]
@@ -347,6 +365,9 @@ impl PromptAssembler {
         if let Some(ref cal) = snapshot.calendar_next {
             out.push_str(&format!("- calendar_next: {}\n", sanitize_text(cal, 160)));
         }
+        if let Some(ref photos) = snapshot.photos_summary {
+            out.push_str(&format!("- Photos: {}\n", sanitize_text(photos, 240)));
+        }
 
         out.push_str("\n# Local Sounds Packs\n");
         if snapshot.sounds_packs.is_empty() {
@@ -417,6 +438,7 @@ mod tests {
             calendar_next: None,
             sounds_packs: vec!["duck".into(), "dump-truck".into()],
             home_entities: vec!["light.kitchen (Kitchen Light: off)".into()],
+            photos_summary: Some("idle | albums=[Landscapes, Portraits] | on_this_day=2".into()),
             locale: LocaleConfig::default(),
             wake_language_hint: None,
         };
@@ -425,6 +447,7 @@ mod tests {
         assert!(prompt.contains("light.kitchen"));
         assert!(prompt.contains("duck, dump-truck"));
         assert!(prompt.contains("The kids love duck"));
+        assert!(prompt.contains("- Photos: idle | albums=[Landscapes, Portraits] | on_this_day=2"));
         assert!(prompt.contains("spoken_languages: English (en)"));
         assert!(!prompt.contains("Hebrew"), "OSS default locale must not hardcode Hebrew");
         assert!(!prompt.contains("Russian"), "OSS default locale must not hardcode Russian");
@@ -457,6 +480,7 @@ mod tests {
             "`timer_set`",
             "`clock_now`",
             "`conversation_end`",
+            "`photos`",
         ] {
             assert!(DEFAULT_VOICE_RULES_MD.contains(wire), "rules missing {wire}");
         }

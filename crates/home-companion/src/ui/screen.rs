@@ -41,6 +41,18 @@ use crate::settings::{Settings, WakeSensitivity};
 use crate::timers::{TimerView, now_unix};
 use serde_json::json;
 
+static USER_ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Record a user touch, wake, or navigation event so idle timers (such as the Photo Screen Saver)
+/// reset cleanly off the UI thread with zero locking.
+pub(crate) fn record_user_activity() {
+    USER_ACTIVITY_SEQ.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn user_activity_seq() -> u64 {
+    USER_ACTIVITY_SEQ.load(Ordering::Acquire)
+}
+
 fn color(c: Rgb) -> Color {
     Color::from_rgb_u8(c.0, c.1, c.2)
 }
@@ -1679,6 +1691,7 @@ impl<S: Screen> Ui<S> {
         });
         let ui = Rc::downgrade(self);
         self.screen.on_page_changed(move |page| {
+            record_user_activity();
             if let Some(ui) = ui.upgrade() {
                 ui.desk.borrow_mut().touched = Some(Instant::now());
                 ui.on_page(&page);
@@ -1686,10 +1699,12 @@ impl<S: Screen> Ui<S> {
         });
         let tx = self.core.clone();
         self.screen.on_talk_clicked(move || {
+            record_user_activity();
             let _ = tx.send(CoreEvent::Ui(UiEvent::Talk));
         });
         let ui = Rc::downgrade(self);
         self.screen.on_character_touched(move || {
+            record_user_activity();
             if let Some(ui) = ui.upgrade() {
                 ui.wake(WakeSource::Touch);
             }
@@ -1769,6 +1784,7 @@ impl<S: Screen> Ui<S> {
         });
         let (ui, tx) = (Rc::downgrade(self), self.core.clone());
         self.screen.on_volume_key(move |dir| {
+            record_user_activity();
             if let Some(ui) = ui.upgrade() {
                 ui.wake(WakeSource::Key(if dir > 0 {
                     super::sensors::KEY_VOLUMEUP
@@ -1781,6 +1797,7 @@ impl<S: Screen> Ui<S> {
         });
         let (ui, tx) = (Rc::downgrade(self), self.core.clone());
         self.screen.on_control_tile(move |key| {
+            record_user_activity();
             let Some(ui) = ui.upgrade() else { return };
             // Do not call wake(Touch) on Night toggle: manual Night must dim immediately, not wait 60s.
             if key != "night" {
@@ -1969,6 +1986,7 @@ impl<S: Screen> Ui<S> {
         });
         let tx = self.core.clone();
         self.screen.on_tap(move || {
+            record_user_activity();
             let _ = tx.send(CoreEvent::Ui(UiEvent::Tap));
         });
         let ui = Rc::downgrade(self);
@@ -2400,6 +2418,9 @@ impl<S: Screen> Ui<S> {
         if self.opts.demo.is_some() {
             return;
         }
+        if matches!(why, WakeSource::Touch | WakeSource::Key(_) | WakeSource::Signal | WakeSource::Conversation) {
+            record_user_activity();
+        }
         let now = Instant::now();
         if why == WakeSource::Touch {
             self.desk.borrow_mut().touched = Some(now);
@@ -2504,7 +2525,11 @@ impl<S: Screen> Ui<S> {
             let casa = super::webview::visible() || video;
             let awake = m.awake.is_awake(now) && !casa;
             let show = m.seq.show(now, awake);
+            let screensaver_on = self.opts.quack_managed_character
+                && self.screen.get_quack_screensaver_active()
+                && !night;
             let dim_home = !casa
+                && !screensaver_on
                 && m.loading_until.is_none()
                 && matches!(self.view.get(), Phase::Home | Phase::Offline);
             // Select the manual or ambient level first. Quack caps both in Sleep,
@@ -3955,6 +3980,7 @@ impl<S: Screen> Ui<S> {
             && page != "find-ha"
             && page != super::mirror::PAGE
             && !(page == "update" && self.update_going())
+            && !self.screen.get_quack_screensaver_setup_open()
             && self.screen.get_dialog().is_empty()
             && touched.is_none_or(|t| now.duration_since(t) >= PAGE_IDLE)
         {

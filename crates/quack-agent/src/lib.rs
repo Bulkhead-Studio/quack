@@ -23,6 +23,7 @@ pub mod music;
 pub mod pack_index;
 pub mod policy;
 pub mod prompt;
+pub mod screensaver;
 pub mod session;
 pub mod sounds_pipeline;
 pub mod state;
@@ -57,6 +58,17 @@ pub use music::{
 };
 pub use pack_index::{PackIndex, PackRecord, PackSearchHit, PackSearchResponse};
 pub use policy::{CallerPrincipal, Gate, SafetyConfig};
+pub use screensaver::{
+    AlbumSummary, GooglePhotosSharedAlbumProvider, GoogleSharedPhotoEntry, HttpPluginPhotoProvider,
+    IcloudSharedAlbumProvider, KenBurnsMotion, LocalFolderPhotoProvider, PhotoAsset, PhotoManifest,
+    PhotoProvider, PhotoScheduler, ProcessedPhoto, QrLinkSession, ScreensaverConfig,
+    ScreensaverError, ScreensaverService, ScreensaverSourceConfig, SlidePhoto, SlidePresentation,
+    compute_on_this_day_years_ago, create_demo_albums, format_memory_badge,
+    format_slide_subtitle, parse_google_photos_share_html, parse_google_photos_share_url,
+    parse_icloud_shared_album_token, process_and_strip_photo, sanitize_coarse_location,
+    validate_google_cdn_url, validate_icloud_cdn_host, validate_image_dimensions,
+    validate_sharedstreams_host,
+};
 pub use session::{LifecycleAction, SessionLifecycleConfig, SessionManager};
 pub use sounds_pipeline::{PackBudget, SoundsPipeline};
 pub use state::{

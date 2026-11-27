@@ -1,0 +1,1957 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+// Apple TV-caliber Photo Screen Saver overlay + Mint Settings setup sheet + zero-typing QR phone link.
+// Uses GPU-only clip + transform-scale + x/y + leaf opacity (never source-clip-* or parent overlay opacity).
+
+import { Theme, Grid } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, Feedback } from "components.slint";
+import { QuackCornerButton, QuackToggleSwitch } from "quack-components.slint";
+
+export struct ScreensaverAlbumRow {
+    id: string,
+    label: string,
+    photo-count: int,
+    selected: bool,
+    status: string,
+    removable: bool,
+}
+
+export struct ScreensaverSlideSlot {
+    image: image,
+    image-secondary: image,
+    diptych: bool,
+    caption: string,
+    album-label: string,
+    memory-badge: string,
+    start-scale: float,
+    end-scale: float,
+    start-x: float,
+    end-x: float,
+    start-y: float,
+    end-y: float,
+}
+
+// Single slide slot renderer: full-bleed 12%-oversized Ken Burns OR 12px-guttered Diptych.
+component ScreensaverSlotView inherits Rectangle {
+    in property <ScreensaverSlideSlot> slot;
+    in property <float> motion-t: 0.0;
+    in property <float> slot-opacity: 0.0;
+    in property <float> open-progress: 0.0;
+    in property <bool> portrait: false;
+    in property <string> style: "memories";
+
+    property <float> s0: root.slot.start-scale > 0.1 ? root.slot.start-scale : 1.0;
+    property <float> s1: root.slot.end-scale > 0.1
+        ? (root.style == "classic" ? min(root.slot.end-scale, 1.03) : root.slot.end-scale)
+        : (root.style == "classic" ? 1.02 : 1.06);
+    property <float> cur-scale: clamp(self.s0 + (self.s1 - self.s0) * root.motion-t, 1.0, 1.16);
+    property <float> max-pan: max(
+        max(abs(root.slot.start-x), abs(root.slot.end-x)),
+        max(abs(root.slot.start-y), abs(root.slot.end-y))
+    );
+    property <length> pan-unit: self.max-pan <= 1.05 ? 24px : 1px;
+    property <length> pan-x: root.style == "classic"
+        ? 0px
+        : clamp((root.slot.start-x + (root.slot.end-x - root.slot.start-x) * root.motion-t) * self.pan-unit, -36px, 36px);
+    property <length> pan-y: root.style == "classic"
+        ? 0px
+        : clamp((root.slot.start-y + (root.slot.end-y - root.slot.start-y) * root.motion-t) * self.pan-unit, -36px, 36px);
+    property <float> leaf-opacity: clamp(root.open-progress * root.slot-opacity, 0.0, 1.0);
+
+    width: 100%;
+    height: 100%;
+    clip: true;
+
+    // Single full-bleed photo with 12% oversize so ±28px Ken Burns pan never reveals black edges.
+    if !root.slot.diptych && root.slot.image.width > 0: Image {
+        width: parent.width * 1.12;
+        height: parent.height * 1.12;
+        x: (parent.width - self.width) / 2 + root.pan-x;
+        y: (parent.height - self.height) / 2 + root.pan-y;
+        transform-scale: root.cur-scale;
+        source: root.slot.image;
+        image-fit: cover;
+        opacity: root.leaf-opacity;
+    }
+
+    // Smart Diptych: two clipped frames with a crisp 12px #000000 gutter (side-by-side landscape, stacked portrait).
+    if root.slot.diptych && root.slot.image.width > 0: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.portrait ? parent.width : (parent.width - 12px) / 2;
+        height: root.portrait ? (parent.height - 12px) / 2 : parent.height;
+        clip: true;
+
+        Image {
+            width: parent.width * 1.08;
+            height: parent.height * 1.08;
+            x: (parent.width - self.width) / 2 - 6px * root.motion-t;
+            y: (parent.height - self.height) / 2;
+            transform-scale: 1.0 + 0.05 * root.motion-t;
+            source: root.slot.image;
+            image-fit: cover;
+            opacity: root.leaf-opacity;
+        }
+    }
+
+    if root.slot.diptych && root.slot.image.width > 0: Rectangle {
+        x: root.portrait ? 0px : (parent.width - 12px) / 2 + 12px;
+        y: root.portrait ? (parent.height - 12px) / 2 + 12px : 0px;
+        width: root.portrait ? parent.width : (parent.width - 12px) / 2;
+        height: root.portrait ? (parent.height - 12px) / 2 : parent.height;
+        clip: true;
+
+        Image {
+            width: parent.width * 1.08;
+            height: parent.height * 1.08;
+            x: (parent.width - self.width) / 2 + 6px * root.motion-t;
+            y: (parent.height - self.height) / 2;
+            transform-scale: 1.0 + 0.05 * root.motion-t;
+            source: root.slot.image-secondary.width > 0 ? root.slot.image-secondary : root.slot.image;
+            image-fit: cover;
+            opacity: root.leaf-opacity;
+        }
+    }
+}
+
+export component QuackScreensaverOverlay inherits Rectangle {
+    in property <bool> active: false;
+    in property <bool> paused: false;
+    in property <bool> still: false;
+    in property <bool> orient-snapping: false;
+    in property <string> clock-time: "10:42";
+    in property <string> clock-date: "";
+    in property <bool> show-clock: true;
+    in property <bool> show-caption: true;
+    in property <string> style: "memories";
+    in property <int> slide-ms: 18000;
+    in property <int> transition-ms: 1400;
+    in property <int> active-slot: 0;
+    in property <int> slide-gen: 0;
+    in property <ScreensaverSlideSlot> slot-a;
+    in property <ScreensaverSlideSlot> slot-b;
+    in property <string> toast-message: "";
+    in property <bool> toast-undoable: false;
+    out property <float> open-progress: root.active ? 1.0 : 0.0;
+
+    callback exit-clicked();
+    callback next-clicked();
+    callback prev-clicked();
+    callback toggle-pause();
+    callback hide-current();
+    callback undo-hide-clicked();
+    callback open-setup();
+
+    animate open-progress {
+        duration: (root.still || root.orient-snapping) ? 0ms : (root.active ? 650ms : 360ms);
+        easing: root.active ? ease-out : ease-in-out;
+    }
+
+    property <bool> portrait: root.width < root.height;
+    property <bool> hud-visible: false;
+    property <bool> swiping: false;
+    property <float> slot-a-t: 0.0;
+    property <float> slot-b-t: 0.0;
+    property <float> slot-a-opacity: (root.active && root.active-slot == 0) ? 1.0 : 0.0;
+    property <float> slot-b-opacity: (root.active && root.active-slot == 1) ? 1.0 : 0.0;
+
+    animate slot-a-opacity {
+        duration: (root.still || root.orient-snapping) ? 0ms : max(0, root.transition-ms) * 1ms;
+        easing: ease-in-out;
+    }
+    animate slot-b-opacity {
+        duration: (root.still || root.orient-snapping) ? 0ms : max(0, root.transition-ms) * 1ms;
+        easing: ease-in-out;
+    }
+
+    property <float> hud-amt: (root.hud-visible && root.active && root.open-progress > 0.45) ? 1.0 : 0.0;
+    animate hud-amt {
+        duration: (root.still || root.orient-snapping) ? 0ms : 220ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    property <float> whisper-opacity: max(0.0, (root.open-progress - 0.3) / 0.7);
+    property <string> cur-caption: root.active-slot == 0 ? root.slot-a.caption : root.slot-b.caption;
+    property <string> cur-album: root.active-slot == 0 ? root.slot-a.album-label : root.slot-b.album-label;
+    property <string> active-memory-badge: root.active-slot == 0 ? root.slot-a.memory-badge : root.slot-b.memory-badge;
+
+    changed active => {
+        if (root.active) {
+            if (root.active-slot == 0) {
+                root.slot-a-t = 0.0;
+            } else {
+                root.slot-b-t = 0.0;
+            }
+        } else {
+            root.hud-visible = false;
+            hud-timer.running = false;
+        }
+    }
+
+    changed active-slot => {
+        if (root.active-slot == 0) {
+            root.slot-a-t = 0.0;
+        } else {
+            root.slot-b-t = 0.0;
+        }
+    }
+
+    changed slide-gen => {
+        if (root.active-slot == 0) {
+            root.slot-a-t = 0.0;
+        } else {
+            root.slot-b-t = 0.0;
+        }
+    }
+
+    // 60 fps continuous Ken Burns progress timer (exact pause/resume, instant freeze in Sleep).
+    ken-burns-timer := Timer {
+        interval: 16ms;
+        running: root.active && !root.paused && !root.still;
+        triggered => {
+            if (root.active-slot == 0 || root.slot-a-opacity > 0.01) {
+                root.slot-a-t = min(1.0, root.slot-a-t + 16.0 / max(5000.0, root.slide-ms));
+            }
+            if (root.active-slot == 1 || root.slot-b-opacity > 0.01) {
+                root.slot-b-t = min(1.0, root.slot-b-t + 16.0 / max(5000.0, root.slide-ms));
+            }
+        }
+    }
+
+    hud-timer := Timer {
+        interval: 4000ms;
+        running: root.hud-visible && root.active && !root.still;
+        triggered => {
+            self.running = false;
+            root.hud-visible = false;
+        }
+    }
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    visible: root.open-progress > 0.001;
+
+    // Solid #000000 backdrop fades independently (never parent opacity over other screens).
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+        opacity: root.open-progress;
+    }
+
+    // Clipped photo stage with subtle 1.07 -> 1.00 cinematic settle-in scale.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        clip: true;
+        transform-scale: 1.07 - 0.07 * root.open-progress;
+
+        ScreensaverSlotView {
+            visible: root.slot-a-opacity > 0.001;
+            slot: root.slot-a;
+            motion-t: root.slot-a-t;
+            slot-opacity: root.slot-a-opacity;
+            open-progress: root.open-progress;
+            portrait: root.portrait;
+            style: root.style;
+        }
+
+        ScreensaverSlotView {
+            visible: root.slot-b-opacity > 0.001;
+            slot: root.slot-b;
+            motion-t: root.slot-b-t;
+            slot-opacity: root.slot-b-opacity;
+            open-progress: root.open-progress;
+            portrait: root.portrait;
+            style: root.style;
+        }
+
+        // Fallback if no photo image is loaded yet.
+        if root.slot-a.image.width == 0 && root.slot-b.image.width == 0: Rectangle {
+            width: parent.width;
+            height: parent.height;
+
+            Icon {
+                x: (parent.width - 48px) / 2;
+                y: parent.height / 2 - 58px;
+                width: 48px;
+                height: 48px;
+                source: Icons.image-multiple-48;
+                color: Theme.text-3.with-alpha(root.whisper-opacity);
+            }
+
+            Text {
+                x: 40px;
+                y: parent.height / 2 + 4px;
+                width: parent.width - 80px;
+                text: "No photos ready yet · Tap to configure";
+                font-size: 20px;
+                color: Theme.text-2.with-alpha(root.whisper-opacity);
+                horizontal-alignment: center;
+            }
+        }
+    }
+
+    // Soft bottom gradient scrim (transparent -> #000000 @ 62%) when clock or caption is shown.
+    if root.show-clock || root.show-caption: Rectangle {
+        x: 0;
+        y: parent.height - 160px;
+        width: parent.width;
+        height: 160px;
+        background: @linear-gradient(180deg, #00000000 0%, #0000009e 100%);
+        opacity: root.whisper-opacity;
+    }
+
+    // Interactive swipe & tap layer: leaves top Control pull (y<36), bottom Apps pull (y>height-28),
+    // and left swipe-back (x<28) completely unblocked.
+    TouchArea {
+        enabled: root.active;
+        x: 28px;
+        y: 36px;
+        width: parent.width - 28px;
+        height: parent.height - 64px;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.swiping = false;
+            } else if (ev.kind == PointerEventKind.up) {
+                if (self.mouse-x - self.pressed-x < -56px) {
+                    Feedback.tap();
+                    root.next-clicked();
+                    if (root.hud-visible) {
+                        hud-timer.running = false;
+                        hud-timer.running = true;
+                    }
+                } else if (self.mouse-x - self.pressed-x > 56px) {
+                    Feedback.tap();
+                    root.prev-clicked();
+                    if (root.hud-visible) {
+                        hud-timer.running = false;
+                        hud-timer.running = true;
+                    }
+                } else if (!root.swiping) {
+                    Feedback.tap();
+                    root.hud-visible = !root.hud-visible;
+                    if (root.hud-visible) {
+                        hud-timer.running = false;
+                        hud-timer.running = true;
+                    } else {
+                        hud-timer.running = false;
+                    }
+                }
+                root.swiping = false;
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.swiping = false;
+            }
+        }
+        moved => {
+            if (self.pressed && abs(self.mouse-x - self.pressed-x) > 18px) {
+                root.swiping = true;
+            }
+        }
+    }
+
+    // Bottom-left monumental-minimalist Apple TV clock + subtle date.
+    if root.show-clock: Rectangle {
+        property <length> lift-y: (root.portrait && root.hud-amt > 0.01) ? 74px : 0px;
+        animate lift-y {
+            duration: root.still ? 0ms : 220ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+        x: root.portrait ? 36px : 44px;
+        y: parent.height - (root.clock-date != "" ? 124px : 104px) - self.lift-y;
+        width: 340px;
+        height: 100px;
+
+        Text {
+            x: 0;
+            y: 0;
+            text: root.clock-time;
+            font-family: "Inter Tnum";
+            font-size: 64px;
+            font-weight: 300;
+            letter-spacing: -1.5px;
+            color: #efe9df;
+            opacity: root.whisper-opacity;
+        }
+
+        if root.clock-date != "": Text {
+            x: 2px;
+            y: 72px;
+            width: 320px;
+            text: root.clock-date;
+            font-size: 16px;
+            font-weight: 400;
+            color: #efe9df;
+            opacity: root.whisper-opacity * 0.78;
+            overflow: elide;
+        }
+    }
+
+    // Bottom-right quiet caption & album whisper (zero URLs or technical badges).
+    if root.show-caption && (root.cur-caption != "" || root.cur-album != ""): Rectangle {
+        property <length> lift-y: (root.portrait && root.hud-amt > 0.01) ? 74px : 0px;
+        animate lift-y {
+            duration: (root.still || root.orient-snapping) ? 0ms : 220ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+        x: root.portrait ? parent.width - 36px - self.width : parent.width - 44px - self.width;
+        y: parent.height - 84px - self.lift-y;
+        width: root.portrait ? 340px : 380px;
+        height: 54px;
+
+        if root.cur-caption != "": Text {
+            x: 0;
+            y: root.cur-album != "" ? 0px : 14px;
+            width: parent.width;
+            text: root.cur-caption;
+            font-size: 18px;
+            font-weight: 500;
+            color: #efe9df;
+            opacity: root.whisper-opacity * 0.85;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+
+        if root.cur-album != "": Text {
+            x: 0;
+            y: root.cur-caption != "" ? 26px : 18px;
+            width: parent.width;
+            text: root.cur-album;
+            font-size: 14px;
+            font-weight: 400;
+            color: #a39b8f;
+            opacity: root.whisper-opacity * 0.75;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+    }
+
+    // Warm-gold "On This Day" memory badge (only when show-caption && active-memory-badge != "").
+    if root.show-caption && root.active-memory-badge != "": Rectangle {
+        property <length> lift-y: (root.portrait && root.hud-amt > 0.01) ? 74px : 0px;
+        animate lift-y {
+            duration: (root.still || root.orient-snapping) ? 0ms : 220ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+        x: root.portrait ? parent.width - 36px - self.width : parent.width - 44px - self.width;
+        y: parent.height - (root.cur-caption != "" ? 120px : root.cur-album != "" ? 102px : 62px) - self.lift-y;
+        width: mem-txt.preferred-width + 24px;
+        height: 28px;
+        border-radius: 14px;
+        background: #0e1016c8;
+        border-width: 1px;
+        border-color: Theme.accent.with-alpha(0.65);
+        opacity: root.whisper-opacity;
+
+        mem-txt := Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.active-memory-badge;
+            font-size: 14px;
+            font-weight: 500;
+            color: Theme.accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // Subtle paused pill whisper when paused and HUD is tucked away.
+    if root.paused && !root.hud-visible && root.open-progress > 0.6 && root.toast-message == "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 28px;
+        width: pause-badge.preferred-width + 28px;
+        height: 34px;
+        border-radius: 17px;
+        background: #0e1016cc;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        pause-badge := Text {
+            width: parent.width;
+            height: parent.height;
+            text: "Paused";
+            font-size: 14px;
+            font-weight: 500;
+            color: Theme.text-2;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // Sleek quiet top-center Hide / Undo toast pill (only visible when toast-message != "").
+    if root.toast-message != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 28px;
+        width: min(parent.width - 64px, toast-row.preferred-width);
+        height: 48px;
+        border-radius: 24px;
+        background: #0e1016e6;
+        border-width: 1px;
+        border-color: Theme.accent.with-alpha(0.6);
+        opacity: root.open-progress;
+
+        // Prevent accidental HUD toggle if the user taps near the pill text instead of Undo.
+        TouchArea {
+            enabled: root.active;
+        }
+
+        toast-row := HorizontalLayout {
+            padding-left: 20px;
+            padding-right: root.toast-undoable ? 8px : 20px;
+            spacing: 12px;
+            alignment: center;
+
+            Text {
+                height: 48px;
+                text: root.toast-message;
+                font-size: 16px;
+                font-weight: 500;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.toast-undoable: Rectangle {
+                width: max(68px, undo-lbl.preferred-width + 24px);
+                height: 48px;
+
+                Rectangle {
+                    x: 0;
+                    y: 7px;
+                    width: parent.width;
+                    height: 34px;
+                    border-radius: 17px;
+                    transform-scale: undo-hide-touch.pressed ? 0.95 : 1.0;
+                    background: undo-hide-touch.pressed ? #3b2d1a : Theme.accent-deep;
+                    border-width: 1.5px;
+                    border-color: Theme.accent;
+                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
+
+                    undo-lbl := Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Undo";
+                        font-size: 15px;
+                        font-weight: 500;
+                        color: Theme.accent;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    undo-hide-touch := TouchArea {
+                        enabled: root.active && root.toast-undoable;
+                        clicked => {
+                            Feedback.tap();
+                            root.undo-hide-clicked();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Floating obsidian glass pill HUD (4s auto-hide, safely above bottom edge).
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 96px + (1.0 - root.hud-amt) * 18px;
+        width: hud-row.preferred-width;
+        height: 60px;
+        border-radius: 30px;
+        background: #0e1016eb;
+        border-width: 1px;
+        border-color: #262420;
+        opacity: root.hud-amt;
+        visible: root.hud-amt > 0.01;
+
+        hud-row := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 6px;
+            alignment: center;
+
+            // Prev
+            Rectangle {
+                width: 44px;
+                height: 60px;
+                Rectangle {
+                    x: 0;
+                    y: 8px;
+                    width: 44px;
+                    height: 44px;
+                    border-radius: 22px;
+                    transform-scale: prev-touch.pressed ? 0.94 : 1.0;
+                    background: prev-touch.pressed ? Theme.surface-2 : transparent;
+                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
+                    Icon {
+                        x: 9px;
+                        y: 9px;
+                        width: 26px;
+                        height: 26px;
+                        source: Icons.skip-previous-36;
+                        color: Theme.text;
+                    }
+                    prev-touch := TouchArea {
+                        enabled: root.hud-amt > 0.5;
+                        clicked => {
+                            Feedback.tap();
+                            hud-timer.running = false;
+                            hud-timer.running = true;
+                            root.prev-clicked();
+                        }
+                    }
+                }
+            }
+
+            // Pause / Play
+            Rectangle {
+                width: 44px;
+                height: 60px;
+                Rectangle {
+                    x: 0;
+                    y: 8px;
+                    width: 44px;
+                    height: 44px;
+                    border-radius: 22px;
+                    transform-scale: pause-touch.pressed ? 0.94 : 1.0;
+                    background: pause-touch.pressed ? Theme.surface-2 : #171920;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
+                    Icon {
+                        x: 10px;
+                        y: 10px;
+                        width: 24px;
+                        height: 24px;
+                        source: root.paused ? Icons.play-28 : Icons.pause-28;
+                        color: Theme.text;
+                    }
+                    pause-touch := TouchArea {
+                        enabled: root.hud-amt > 0.5;
+                        clicked => {
+                            Feedback.tap();
+                            hud-timer.running = false;
+                            hud-timer.running = true;
+                            root.toggle-pause();
+                        }
+                    }
+                }
+            }
+
+            // Next
+            Rectangle {
+                width: 44px;
+                height: 60px;
+                Rectangle {
+                    x: 0;
+                    y: 8px;
+                    width: 44px;
+                    height: 44px;
+                    border-radius: 22px;
+                    transform-scale: next-touch.pressed ? 0.94 : 1.0;
+                    background: next-touch.pressed ? Theme.surface-2 : transparent;
+                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
+                    Icon {
+                        x: 9px;
+                        y: 9px;
+                        width: 26px;
+                        height: 26px;
+                        source: Icons.skip-next-36;
+                        color: Theme.text;
+                    }
+                    next-touch := TouchArea {
+                        enabled: root.hud-amt > 0.5;
+                        clicked => {
+                            Feedback.tap();
+                            hud-timer.running = false;
+                            hud-timer.running = true;
+                            root.next-clicked();
+                        }
+                    }
+                }
+            }
+
+            // Hairline divider
+            Rectangle {
+                width: 9px;
+                height: 60px;
+                Rectangle {
+                    x: 4px;
+                    y: 16px;
+                    width: 1px;
+                    height: 28px;
+                    background: Theme.line;
+                }
+            }
+
+            // Albums (opens setup)
+            Rectangle {
+                width: albums-lbl.preferred-width + 28px;
+                height: 60px;
+                Rectangle {
+                    x: 0;
+                    y: 8px;
+                    width: parent.width;
+                    height: 44px;
+                    border-radius: 22px;
+                    transform-scale: albums-touch.pressed ? 0.95 : 1.0;
+                    background: albums-touch.pressed ? Theme.surface-2 : transparent;
+                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
+                    albums-lbl := Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Albums";
+                        font-size: 18px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    albums-touch := TouchArea {
+                        enabled: root.hud-amt > 0.5;
+                        clicked => {
+                            Feedback.tap();
+                            hud-timer.running = false;
+                            root.hud-visible = false;
+                            root.open-setup();
+                        }
+                    }
+                }
+            }
+
+            // Hide current photo
+            Rectangle {
+                width: hide-lbl.preferred-width + 28px;
+                height: 60px;
+                Rectangle {
+                    x: 0;
+                    y: 8px;
+                    width: parent.width;
+                    height: 44px;
+                    border-radius: 22px;
+                    transform-scale: hide-touch.pressed ? 0.95 : 1.0;
+                    background: hide-touch.pressed ? Theme.surface-2 : transparent;
+                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
+                    hide-lbl := Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Hide";
+                        font-size: 18px;
+                        font-weight: 500;
+                        color: Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    hide-touch := TouchArea {
+                        enabled: root.hud-amt > 0.5;
+                        clicked => {
+                            Feedback.tap();
+                            hud-timer.running = false;
+                            hud-timer.running = true;
+                            root.hide-current();
+                        }
+                    }
+                }
+            }
+
+            // Warm-gold-ring Clock button (exits screensaver)
+            Rectangle {
+                width: clock-lbl.preferred-width + 32px;
+                height: 60px;
+                Rectangle {
+                    x: 0;
+                    y: 8px;
+                    width: parent.width;
+                    height: 44px;
+                    border-radius: 22px;
+                    transform-scale: exit-touch.pressed ? 0.95 : 1.0;
+                    background: exit-touch.pressed ? #3b2d1a : Theme.accent-deep;
+                    border-width: 1.5px;
+                    border-color: Theme.accent;
+                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
+                    clock-lbl := Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Clock";
+                        font-size: 18px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    exit-touch := TouchArea {
+                        enabled: root.hud-amt > 0.5;
+                        clicked => {
+                            Feedback.back();
+                            hud-timer.running = false;
+                            root.hud-visible = false;
+                            root.exit-clicked();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Flexible Mint segmented control supporting 2..5 segments in strict 20px Settings typography.
+component ScreensaverSegmentBar inherits Rectangle {
+    in property <[string]> options: [];
+    in property <int> selected: 0;
+    in property <bool> still: false;
+    in property <bool> enabled-touch: true;
+    callback picked(int);
+
+    property <int> count: max(1, root.options.length);
+    property <length> seg-w: (root.width - 6px - (root.count - 1) * 4px) / root.count;
+
+    height: 46px;
+    border-radius: 15px;
+    background: #090b10;
+    border-width: 1px;
+    border-color: #1e1c19;
+
+    for item[i] in root.options: Rectangle {
+        x: 3px + i * (root.seg-w + 4px);
+        y: 3px;
+        width: root.seg-w;
+        height: root.height - 6px;
+        border-radius: 12px;
+        transform-scale: seg-touch.pressed ? 0.96 : 1.0;
+        background: seg-touch.pressed ? Theme.surface-2 : root.selected == i ? Theme.accent-deep : transparent;
+        border-width: root.selected == i ? 1.5px : 0px;
+        border-color: Theme.accent.with-alpha(0.8);
+
+        animate transform-scale {
+            duration: root.still ? 0ms : 140ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+        animate background { duration: root.still ? 0ms : 160ms; easing: ease-out; }
+        animate border-color { duration: root.still ? 0ms : 160ms; easing: ease-out; }
+
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: item;
+            font-size: 20px;
+            font-weight: root.selected == i ? 500 : 400;
+            color: root.selected == i ? Theme.text : Theme.text-2;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        seg-touch := TouchArea {
+            enabled: root.enabled-touch;
+            clicked => {
+                Feedback.tap();
+                root.picked(i);
+            }
+        }
+    }
+}
+
+component ScreensaverHiddenRow inherits Rectangle {
+    in property <int> hidden-count: 0;
+    in property <bool> still: false;
+    in property <bool> enabled-touch: true;
+    callback restore-clicked();
+
+    height: 68px;
+    border-radius: 18px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    Text {
+        x: 20px;
+        y: 12px;
+        width: parent.width - 172px;
+        text: "Hidden photos (" + root.hidden-count + ")";
+        font-size: 18px;
+        font-weight: 500;
+        color: Theme.text;
+        overflow: elide;
+    }
+
+    Text {
+        x: 20px;
+        y: 38px;
+        width: parent.width - 172px;
+        text: "Excluded from screen saver";
+        font-size: 14px;
+        color: Theme.text-3;
+        overflow: elide;
+    }
+
+    Rectangle {
+        x: parent.width - 16px - self.width;
+        y: 14px;
+        width: max(116px, restore-txt.preferred-width + 32px);
+        height: 40px;
+        border-radius: 20px;
+        transform-scale: restore-hidden-touch.pressed ? 0.96 : 1.0;
+        background: restore-hidden-touch.pressed ? Theme.surface-2 : #171920;
+        border-width: 1px;
+        border-color: Theme.line;
+        animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+
+        restore-txt := Text {
+            width: parent.width;
+            height: parent.height;
+            text: "Restore All";
+            font-size: 16px;
+            font-weight: 500;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        restore-hidden-touch := TouchArea {
+            enabled: root.enabled-touch;
+            clicked => {
+                Feedback.tap();
+                root.restore-clicked();
+            }
+        }
+    }
+}
+
+export component QuackScreensaverSetupOverlay inherits Rectangle {
+    in-out property <bool> open: false;
+    in-out property <bool> enabled: false;
+    in-out property <int> slide-seconds: 18;
+    in-out property <int> idle-seconds: 60;
+    in-out property <string> style: "memories";
+    in-out property <string> mix-mode: "alternate";
+    in-out property <bool> on-this-day: true;
+    in property <[ScreensaverAlbumRow]> albums: [];
+    in property <int> hidden-count: 0;
+    in property <bool> syncing: false;
+    in-out property <bool> qr-open: false;
+    in property <image> qr-image;
+    in property <string> qr-status: "Waiting for link from phone…";
+    in property <bool> still: false;
+    in property <bool> orient-snapping: false;
+
+    callback enabled-changed(bool);
+    callback slide-seconds-changed(int);
+    callback idle-seconds-changed(int);
+    callback style-changed(string);
+    callback mix-mode-changed(string);
+    callback on-this-day-changed(bool);
+    callback album-toggled(string);
+    callback album-removed(string);
+    callback restore-hidden();
+    callback start-qr-link();
+    callback stop-qr-link();
+    callback sync-now();
+    callback preview-clicked();
+    callback close-clicked();
+
+    property <bool> portrait: root.width < root.height;
+    property <length> pad-x: root.portrait ? 40px : 64px;
+    property <length> col-w: root.portrait ? root.width - 80px : 560px;
+    property <length> hidden-extra-h: root.hidden-count > 0 ? 78px : 0px;
+    property <float> open-amt: root.open ? 1.0 : 0.0;
+    animate open-amt {
+        duration: (root.still || root.orient-snapping) ? 0ms : 240ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    property <bool> body-touch: root.open && !root.qr-open;
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    visible: root.open-amt > 0.01;
+
+    // Solid obsidian backdrop fades without multiplying child opacity over underlying screens.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+        opacity: root.open-amt;
+    }
+
+    TouchArea {
+        enabled: root.open;
+    }
+
+    // Content sheet glides up cleanly on open.
+    Rectangle {
+        x: 0;
+        y: (1.0 - root.open-amt) * 18px;
+        width: parent.width;
+        height: parent.height;
+
+        // Top bar: Back arrow, centered title, single warm-gold-ring Preview pill.
+        QuackCornerButton {
+            x: 22px;
+            y: 18px;
+            icon: QuackIcons.arrow-left;
+            still: root.still;
+            enabled-touch: root.body-touch;
+            clicked => {
+                Feedback.back();
+                root.open = false;
+                root.close-clicked();
+            }
+        }
+
+        Text {
+            x: 112px;
+            y: 26px;
+            width: parent.width - 224px;
+            height: 48px;
+            text: "Screen Saver";
+            font-size: 32px;
+            font-weight: 400;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            x: parent.width - 28px - self.width;
+            y: 24px;
+            width: max(124px, preview-txt.preferred-width + 40px);
+            height: 44px;
+            border-radius: 22px;
+            transform-scale: preview-touch.pressed ? 0.96 : 1.0;
+            background: preview-touch.pressed ? #3b2d1a : Theme.accent-deep;
+            border-width: 1.5px;
+            border-color: Theme.accent;
+
+            animate transform-scale {
+                duration: root.still ? 0ms : 140ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+
+            preview-txt := Text {
+                width: parent.width;
+                height: parent.height;
+                text: "Preview";
+                font-size: 20px;
+                font-weight: 500;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            preview-touch := TouchArea {
+                enabled: root.body-touch;
+                clicked => {
+                    Feedback.tap();
+                    root.open = false;
+                    root.preview-clicked();
+                }
+            }
+        }
+
+        // Responsive 2-column (Landscape) / 1-column scrollable Flickable (Portrait) body.
+        Flickable {
+            x: 0;
+            y: 96px;
+            width: parent.width;
+            height: parent.height - 112px;
+            content-width: parent.width;
+            content-height: root.portrait
+                ? max(self.height, 758px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
+                : self.height;
+
+            // ---- Left / Top Section: Playback & Timing ----
+            Rectangle {
+                x: root.pad-x;
+                y: 0;
+                width: root.col-w;
+                height: 678px;
+
+                // 1. Enable Screen Saver toggle card
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 100px;
+                    border-radius: 24px;
+                    background: enable-touch.pressed ? Theme.surface-2 : Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.line;
+
+                    enable-touch := TouchArea {
+                        enabled: root.body-touch;
+                        clicked => {
+                            Feedback.tap();
+                            root.enabled = !root.enabled;
+                            root.enabled-changed(root.enabled);
+                        }
+                    }
+
+                    Text {
+                        x: 24px;
+                        y: 24px;
+                        width: parent.width - 116px;
+                        text: "Enable Screen Saver";
+                        font-size: 20px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text {
+                        x: 24px;
+                        y: 56px;
+                        width: parent.width - 116px;
+                        text: "Starts when idle · Always off in Sleep";
+                        font-size: 14px;
+                        color: Theme.text-3;
+                        overflow: elide;
+                    }
+
+                    QuackToggleSwitch {
+                        x: parent.width - 24px - 56px;
+                        y: (parent.height - 32px) / 2;
+                        checked: root.enabled;
+                        enabled: root.body-touch;
+                        still: root.still;
+                        toggled(en) => {
+                            root.enabled = en;
+                            root.enabled-changed(en);
+                        }
+                    }
+                }
+
+                // 2. Slide Time (10s · 18s · 30s · 60s)
+                Rectangle {
+                    x: 0;
+                    y: 114px;
+                    width: parent.width;
+                    height: 104px;
+                    border-radius: 24px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.line;
+
+                    Text {
+                        x: 24px;
+                        y: 14px;
+                        text: "SLIDE TIME";
+                        font-size: 14px;
+                        font-weight: 500;
+                        letter-spacing: 1.4px;
+                        color: Theme.text-3;
+                    }
+                    ScreensaverSegmentBar {
+                        x: 18px;
+                        y: 44px;
+                        width: parent.width - 36px;
+                        options: ["10s", "18s", "30s", "60s"];
+                        selected: root.slide-seconds <= 10 ? 0
+                            : root.slide-seconds <= 18 ? 1
+                            : root.slide-seconds <= 30 ? 2 : 3;
+                        still: root.still;
+                        enabled-touch: root.body-touch;
+                        picked(i) => {
+                            root.slide-seconds = i == 0 ? 10 : i == 1 ? 18 : i == 2 ? 30 : 60;
+                            root.slide-seconds-changed(root.slide-seconds);
+                        }
+                    }
+                }
+
+                // 3. Start After (30s · 1m · 2m · 5m · Manual)
+                Rectangle {
+                    x: 0;
+                    y: 232px;
+                    width: parent.width;
+                    height: 104px;
+                    border-radius: 24px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.line;
+
+                    Text {
+                        x: 24px;
+                        y: 14px;
+                        text: "START AFTER";
+                        font-size: 14px;
+                        font-weight: 500;
+                        letter-spacing: 1.4px;
+                        color: Theme.text-3;
+                    }
+                    ScreensaverSegmentBar {
+                        x: 18px;
+                        y: 44px;
+                        width: parent.width - 36px;
+                        options: ["30s", "1m", "2m", "5m", "Manual"];
+                        selected: root.idle-seconds <= 0 ? 4
+                            : root.idle-seconds <= 30 ? 0
+                            : root.idle-seconds <= 60 ? 1
+                            : root.idle-seconds <= 120 ? 2 : 3;
+                        still: root.still;
+                        enabled-touch: root.body-touch;
+                        picked(i) => {
+                            root.idle-seconds = i == 0 ? 30
+                                : i == 1 ? 60
+                                : i == 2 ? 120
+                                : i == 3 ? 300 : 0;
+                            root.idle-seconds-changed(root.idle-seconds);
+                        }
+                    }
+                }
+
+                // 4. Style (Memories · Diptych · Classic)
+                Rectangle {
+                    x: 0;
+                    y: 350px;
+                    width: parent.width;
+                    height: 104px;
+                    border-radius: 24px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.line;
+
+                    Text {
+                        x: 24px;
+                        y: 14px;
+                        text: "STYLE";
+                        font-size: 14px;
+                        font-weight: 500;
+                        letter-spacing: 1.4px;
+                        color: Theme.text-3;
+                    }
+                    ScreensaverSegmentBar {
+                        x: 18px;
+                        y: 44px;
+                        width: parent.width - 36px;
+                        options: ["Memories", "Diptych", "Classic"];
+                        selected: root.style == "diptych" ? 1 : root.style == "classic" ? 2 : 0;
+                        still: root.still;
+                        enabled-touch: root.body-touch;
+                        picked(i) => {
+                            root.style = i == 1 ? "diptych" : i == 2 ? "classic" : "memories";
+                            root.style-changed(root.style);
+                        }
+                    }
+                }
+
+                // 5. Multi-Album Order (Alternate · Shuffle)
+                Rectangle {
+                    x: 0;
+                    y: 468px;
+                    width: parent.width;
+                    height: 104px;
+                    border-radius: 24px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.line;
+
+                    Text {
+                        x: 24px;
+                        y: 14px;
+                        text: "MULTI-ALBUM ORDER";
+                        font-size: 14px;
+                        font-weight: 500;
+                        letter-spacing: 1.4px;
+                        color: Theme.text-3;
+                    }
+                    ScreensaverSegmentBar {
+                        x: 18px;
+                        y: 44px;
+                        width: parent.width - 36px;
+                        options: ["Alternate", "Shuffle"];
+                        selected: root.mix-mode == "shuffle" ? 1 : 0;
+                        still: root.still;
+                        enabled-touch: root.body-touch;
+                        picked(i) => {
+                            root.mix-mode = i == 1 ? "shuffle" : "alternate";
+                            root.mix-mode-changed(root.mix-mode);
+                        }
+                    }
+                }
+
+                // 6. On This Day priority toggle card
+                Rectangle {
+                    x: 0;
+                    y: 586px;
+                    width: parent.width;
+                    height: 92px;
+                    border-radius: 24px;
+                    background: on-this-day-touch.pressed ? Theme.surface-2 : Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.line;
+
+                    on-this-day-touch := TouchArea {
+                        enabled: root.body-touch;
+                        clicked => {
+                            Feedback.tap();
+                            root.on-this-day = !root.on-this-day;
+                            root.on-this-day-changed(root.on-this-day);
+                        }
+                    }
+
+                    Text {
+                        x: 24px;
+                        y: 20px;
+                        width: parent.width - 116px;
+                        text: "On This Day";
+                        font-size: 20px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text {
+                        x: 24px;
+                        y: 52px;
+                        width: parent.width - 116px;
+                        text: "Prioritize memories from today in past years";
+                        font-size: 14px;
+                        color: Theme.text-3;
+                        overflow: elide;
+                    }
+
+                    QuackToggleSwitch {
+                        x: parent.width - 24px - 56px;
+                        y: (parent.height - 32px) / 2;
+                        checked: root.on-this-day;
+                        enabled: root.body-touch;
+                        still: root.still;
+                        toggled(en) => {
+                            root.on-this-day = en;
+                            root.on-this-day-changed(en);
+                        }
+                    }
+                }
+            }
+
+            // ---- Right / Bottom Section: Albums ----
+            Rectangle {
+                x: root.portrait ? root.pad-x : root.pad-x + root.col-w + 32px;
+                y: root.portrait ? 702px : 0px;
+                width: root.col-w;
+                height: root.portrait
+                    ? (56px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
+                    : parent.height;
+
+                // Header row: ALBUMS eyebrow + quiet Sync & + Add iCloud pills
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 44px;
+
+                    Text {
+                        x: 6px;
+                        y: 13px;
+                        text: "ALBUMS";
+                        font-size: 14px;
+                        font-weight: 500;
+                        letter-spacing: 1.4px;
+                        color: Theme.text-3;
+                    }
+
+                    // + Add iCloud pill
+                    add-btn := Rectangle {
+                        x: parent.width - self.width;
+                        y: 0;
+                        width: add-txt.preferred-width + 32px;
+                        height: 44px;
+                        border-radius: 22px;
+                        transform-scale: add-touch.pressed ? 0.96 : 1.0;
+                        background: add-touch.pressed ? Theme.surface-2 : Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+
+                        add-txt := Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "+ Add Album";
+                            font-size: 20px;
+                            font-weight: 500;
+                            color: Theme.text;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        add-touch := TouchArea {
+                            enabled: root.body-touch;
+                            clicked => {
+                                Feedback.tap();
+                                root.start-qr-link();
+                            }
+                        }
+                    }
+
+                    // Sync pill
+                    Rectangle {
+                        x: add-btn.x - 10px - self.width;
+                        y: 0;
+                        width: sync-txt.preferred-width + 32px;
+                        height: 44px;
+                        border-radius: 22px;
+                        transform-scale: sync-touch.pressed ? 0.96 : 1.0;
+                        background: sync-touch.pressed ? Theme.surface-2 : Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+
+                        sync-txt := Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: root.syncing ? "Syncing…" : "Sync";
+                            font-size: 20px;
+                            font-weight: 400;
+                            color: root.syncing ? Theme.accent : Theme.text-2;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        sync-touch := TouchArea {
+                            enabled: root.body-touch && !root.syncing;
+                            clicked => {
+                                Feedback.tap();
+                                root.sync-now();
+                            }
+                        }
+                    }
+                }
+
+                // Empty state when no albums are configured
+                if root.albums.length == 0: Rectangle {
+                    x: 0;
+                    y: 56px;
+                    width: parent.width;
+                    height: 224px;
+                    border-radius: 24px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.line;
+
+                    Text {
+                        x: 28px;
+                        y: 42px;
+                        width: parent.width - 56px;
+                        text: "Add a photo album to get started";
+                        font-size: 20px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        x: 28px;
+                        y: 86px;
+                        width: parent.width - 56px;
+                        text: "Supports iCloud, Google Photos bridges & photo feeds";
+                        font-size: 14px;
+                        color: Theme.text-3;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: 138px;
+                        width: empty-add-txt.preferred-width + 40px;
+                        height: 44px;
+                        border-radius: 22px;
+                        transform-scale: empty-add-touch.pressed ? 0.96 : 1.0;
+                        background: empty-add-touch.pressed ? Theme.surface-2 : #171920;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+
+                        empty-add-txt := Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "+ Add Album";
+                            font-size: 20px;
+                            font-weight: 500;
+                            color: Theme.text;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        empty-add-touch := TouchArea {
+                            enabled: root.body-touch;
+                            clicked => {
+                                Feedback.tap();
+                                root.start-qr-link();
+                            }
+                        }
+                    }
+                }
+
+                if root.albums.length == 0 && root.hidden-count > 0: ScreensaverHiddenRow {
+                    x: 0;
+                    y: 294px;
+                    width: parent.width;
+                    hidden-count: root.hidden-count;
+                    still: root.still;
+                    enabled-touch: root.body-touch;
+                    restore-clicked => { root.restore-hidden(); }
+                }
+
+                // Scrollable album list (in Landscape; in Portrait outer Flickable handles scroll)
+                if root.albums.length > 0 && !root.portrait: Flickable {
+                    x: 0;
+                    y: 56px;
+                    width: parent.width;
+                    height: parent.height - 64px;
+                    content-width: parent.width;
+                    content-height: max(self.height, root.albums.length * 78px + root.hidden-extra-h);
+
+                    for album[i] in root.albums: Rectangle {
+                        x: 0;
+                        y: i * 78px;
+                        width: parent.width;
+                        height: 68px;
+                        border-radius: 18px;
+                        background: row-touch.pressed ? Theme.surface-2 : Theme.surface;
+                        border-width: 1px;
+                        border-color: album.selected ? Theme.accent.with-alpha(0.55) : Theme.line;
+
+                        row-touch := TouchArea {
+                            enabled: root.body-touch;
+                            clicked => {
+                                Feedback.tap();
+                                root.album-toggled(album.id);
+                            }
+                        }
+
+                        // Checkmark circle
+                        Rectangle {
+                            x: 18px;
+                            y: 20px;
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 14px;
+                            background: album.selected ? Theme.accent : transparent;
+                            border-width: album.selected ? 0px : 1.5px;
+                            border-color: #3a3d4a;
+
+                            if album.selected: Icon {
+                                x: 6px;
+                                y: 6px;
+                                width: 16px;
+                                height: 16px;
+                                source: QuackIcons.check-small;
+                                color: Theme.on-accent;
+                            }
+                        }
+
+                        Text {
+                            x: 60px;
+                            y: 12px;
+                            width: parent.width - (album.removable ? 124px : 80px);
+                            text: album.label;
+                            font-size: 20px;
+                            font-weight: 500;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            x: 60px;
+                            y: 40px;
+                            width: parent.width - (album.removable ? 124px : 80px);
+                            text: album.status != ""
+                                ? (album.photo-count + " photos · " + album.status)
+                                : (album.photo-count + " photos");
+                            font-size: 14px;
+                            color: Theme.text-3;
+                            overflow: elide;
+                        }
+
+                        if album.removable: Rectangle {
+                            x: parent.width - 56px;
+                            y: 12px;
+                            width: 44px;
+                            height: 44px;
+                            border-radius: 22px;
+                            background: rm-touch.pressed ? Theme.surface-2 : transparent;
+
+                            Icon {
+                                x: 11px;
+                                y: 11px;
+                                width: 22px;
+                                height: 22px;
+                                source: Icons.close-36;
+                                color: Theme.text-3;
+                            }
+
+                            rm-touch := TouchArea {
+                                enabled: root.body-touch;
+                                clicked => {
+                                    Feedback.tap();
+                                    root.album-removed(album.id);
+                                }
+                            }
+                        }
+                    }
+
+                    if root.hidden-count > 0: ScreensaverHiddenRow {
+                        x: 0;
+                        y: root.albums.length * 78px;
+                        width: parent.width;
+                        hidden-count: root.hidden-count;
+                        still: root.still;
+                        enabled-touch: root.body-touch;
+                        restore-clicked => { root.restore-hidden(); }
+                    }
+                }
+
+                // Portrait inline album rows inside the outer Flickable
+                if root.albums.length > 0 && root.portrait: Rectangle {
+                    x: 0;
+                    y: 56px;
+                    width: parent.width;
+                    height: root.albums.length * 78px + root.hidden-extra-h;
+
+                    for album[i] in root.albums: Rectangle {
+                        x: 0;
+                        y: i * 78px;
+                        width: parent.width;
+                        height: 68px;
+                        border-radius: 18px;
+                        background: p-row-touch.pressed ? Theme.surface-2 : Theme.surface;
+                        border-width: 1px;
+                        border-color: album.selected ? Theme.accent.with-alpha(0.55) : Theme.line;
+
+                        p-row-touch := TouchArea {
+                            enabled: root.body-touch;
+                            clicked => {
+                                Feedback.tap();
+                                root.album-toggled(album.id);
+                            }
+                        }
+
+                        Rectangle {
+                            x: 18px;
+                            y: 20px;
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 14px;
+                            background: album.selected ? Theme.accent : transparent;
+                            border-width: album.selected ? 0px : 1.5px;
+                            border-color: #3a3d4a;
+
+                            if album.selected: Icon {
+                                x: 6px;
+                                y: 6px;
+                                width: 16px;
+                                height: 16px;
+                                source: QuackIcons.check-small;
+                                color: Theme.on-accent;
+                            }
+                        }
+
+                        Text {
+                            x: 60px;
+                            y: 12px;
+                            width: parent.width - (album.removable ? 124px : 80px);
+                            text: album.label;
+                            font-size: 20px;
+                            font-weight: 500;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            x: 60px;
+                            y: 40px;
+                            width: parent.width - (album.removable ? 124px : 80px);
+                            text: album.status != ""
+                                ? (album.photo-count + " photos · " + album.status)
+                                : (album.photo-count + " photos");
+                            font-size: 14px;
+                            color: Theme.text-3;
+                            overflow: elide;
+                        }
+
+                        if album.removable: Rectangle {
+                            x: parent.width - 56px;
+                            y: 12px;
+                            width: 44px;
+                            height: 44px;
+                            border-radius: 22px;
+                            background: p-rm-touch.pressed ? Theme.surface-2 : transparent;
+
+                            Icon {
+                                x: 11px;
+                                y: 11px;
+                                width: 22px;
+                                height: 22px;
+                                source: Icons.close-36;
+                                color: Theme.text-3;
+                            }
+
+                            p-rm-touch := TouchArea {
+                                enabled: root.body-touch;
+                                clicked => {
+                                    Feedback.tap();
+                                    root.album-removed(album.id);
+                                }
+                            }
+                        }
+                    }
+
+                    if root.hidden-count > 0: ScreensaverHiddenRow {
+                        x: 0;
+                        y: root.albums.length * 78px;
+                        width: parent.width;
+                        hidden-count: root.hidden-count;
+                        still: root.still;
+                        enabled-touch: root.body-touch;
+                        restore-clicked => { root.restore-hidden(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Zero-Typing Phone QR Link Sheet ----
+    if root.qr-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #000000d9;
+
+        TouchArea {
+            clicked => {
+                Feedback.back();
+                root.qr-open = false;
+                root.stop-qr-link();
+            }
+        }
+
+        Rectangle {
+            property <length> card-w: root.portrait ? min(660px, parent.width - 64px) : 760px;
+            property <length> card-h: root.portrait ? 632px : 408px;
+            x: (parent.width - self.card-w) / 2;
+            y: (parent.height - self.card-h) / 2;
+            width: self.card-w;
+            height: self.card-h;
+            border-radius: 28px;
+            background: #0e1016;
+            border-width: 1.5px;
+            border-color: Theme.accent.with-alpha(0.55);
+
+            TouchArea { }
+
+            Text {
+                x: 32px;
+                y: 26px;
+                width: parent.width - 64px;
+                text: "Link Photo Album";
+                font-size: 26px;
+                font-weight: 500;
+                color: Theme.text;
+            }
+
+            // 220x220 white-padded QR plate
+            Rectangle {
+                x: root.portrait ? (parent.width - 220px) / 2 : 36px;
+                y: 86px;
+                width: 220px;
+                height: 220px;
+                border-radius: 20px;
+                background: root.qr-image.width > 0 ? #ffffff : #11141c;
+                border-width: 1px;
+                border-color: Theme.line;
+                clip: true;
+
+                if root.qr-image.width > 0: Image {
+                    x: 12px;
+                    y: 12px;
+                    width: 196px;
+                    height: 196px;
+                    source: root.qr-image;
+                    image-fit: contain;
+                }
+
+                if root.qr-image.width == 0: Icon {
+                    x: 82px;
+                    y: 82px;
+                    width: 56px;
+                    height: 56px;
+                    source: Icons.qrcode-28;
+                    color: Theme.accent;
+                }
+            }
+
+            // 3 concise household steps + status + Done button
+            Rectangle {
+                x: root.portrait ? 36px : 284px;
+                y: root.portrait ? 332px : 86px;
+                width: root.portrait ? parent.width - 72px : parent.width - 320px;
+                height: root.portrait ? 276px : 296px;
+
+                // Step 1
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 52px;
+                    Rectangle {
+                        x: 0;
+                        y: 4px;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: Theme.accent-deep;
+                        border-width: 1px;
+                        border-color: Theme.accent.with-alpha(0.7);
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "1";
+                            font-size: 14px;
+                            font-weight: 500;
+                            color: Theme.accent;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        x: 42px;
+                        y: 4px;
+                        width: parent.width - 42px;
+                        text: "Copy a shared album link (iCloud, Google Photos, or feed)";
+                        font-size: 20px;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Step 2
+                Rectangle {
+                    x: 0;
+                    y: 62px;
+                    width: parent.width;
+                    height: 58px;
+                    Rectangle {
+                        x: 0;
+                        y: 4px;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: Theme.accent-deep;
+                        border-width: 1px;
+                        border-color: Theme.accent.with-alpha(0.7);
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "2";
+                            font-size: 14px;
+                            font-weight: 500;
+                            color: Theme.accent;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        x: 42px;
+                        y: 4px;
+                        width: parent.width - 42px;
+                        text: "Scan this QR code on your phone over Wi-Fi";
+                        font-size: 20px;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Step 3
+                Rectangle {
+                    x: 0;
+                    y: 128px;
+                    width: parent.width;
+                    height: 68px;
+                    Rectangle {
+                        x: 0;
+                        y: 4px;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: Theme.accent-deep;
+                        border-width: 1px;
+                        border-color: Theme.accent.with-alpha(0.7);
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "3";
+                            font-size: 14px;
+                            font-weight: 500;
+                            color: Theme.accent;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        x: 42px;
+                        y: 4px;
+                        width: parent.width - 42px;
+                        text: "Pick the provider, name it, and paste the link";
+                        font-size: 20px;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Live status line
+                Text {
+                    x: 0;
+                    y: parent.height - 86px;
+                    width: parent.width;
+                    text: root.qr-status;
+                    font-size: 14px;
+                    color: Theme.text-3;
+                    overflow: elide;
+                }
+
+                // Done button
+                Rectangle {
+                    x: root.portrait ? (parent.width - 144px) / 2 : parent.width - 144px;
+                    y: parent.height - 46px;
+                    width: 144px;
+                    height: 44px;
+                    border-radius: 22px;
+                    transform-scale: done-touch.pressed ? 0.96 : 1.0;
+                    background: done-touch.pressed ? Theme.surface-2 : #171920;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Done";
+                        font-size: 20px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    done-touch := TouchArea {
+                        clicked => {
+                            Feedback.back();
+                            root.qr-open = false;
+                            root.stop-qr-link();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

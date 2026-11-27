@@ -5,7 +5,7 @@
 //! frame-paced touch/evdev agitation, off-UI-thread screenshot/filmstrip encoding,
 //! and silent voice/AudioTap verification.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -100,6 +100,7 @@ where
 
     let mut elements = Vec::new();
     let mut refs = HashMap::new();
+    let mut seen = HashSet::new();
     let mut warnings = Vec::new();
     let mut next_ref = 1usize;
 
@@ -140,7 +141,7 @@ where
         if !has_semantics && (type_name == "Rectangle" || type_name == "Empty" || id.ends_with("::root")) {
             continue;
         }
-        if elements.len() >= 240 {
+        if elements.len() >= 600 {
             break;
         }
 
@@ -161,6 +162,20 @@ where
         }
 
         let handle = format!("@e{next_ref}");
+        let dedupe_key = (
+            id.clone(),
+            type_name.clone(),
+            role.clone(),
+            label.clone(),
+            value.clone(),
+            (pos.x * 10.0).round() as i32,
+            (pos.y * 10.0).round() as i32,
+            (sz.width * 10.0).round() as i32,
+            (sz.height * 10.0).round() as i32,
+        );
+        if !seen.insert(dedupe_key) {
+            continue;
+        }
         next_ref += 1;
         let rect = [pos.x, pos.y, sz.width, sz.height];
         refs.insert(handle.clone(), rect);

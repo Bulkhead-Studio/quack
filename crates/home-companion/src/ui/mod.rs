@@ -399,6 +399,34 @@ pub struct WakeEnrollView {
     pub wave: Vec<f32>,
 }
 
+/// One album row in the Screen Saver setup sheet (`QuackScreensaverSetupOverlay`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScreensaverAlbumView {
+    pub id: String,
+    pub label: String,
+    pub photo_count: i32,
+    pub selected: bool,
+    pub status: String,
+    pub removable: bool,
+}
+
+/// One decoded slide slot (single full-bleed or Smart Diptych) in `QuackScreensaverOverlay`.
+#[derive(Debug, Clone, Default)]
+pub struct ScreensaverSlideSlotView {
+    pub image: Image,
+    pub image_secondary: Image,
+    pub diptych: bool,
+    pub caption: String,
+    pub album_label: String,
+    pub memory_badge: String,
+    pub start_scale: f32,
+    pub end_scale: f32,
+    pub start_x: f32,
+    pub end_x: f32,
+    pub start_y: f32,
+    pub end_y: f32,
+}
+
 /// The setters, getters and callbacks of `CompanionWindow` the body uses, with plain Rust
 /// types.
 pub trait Screen: Sized + 'static + webview::CasaScreen {
@@ -824,6 +852,63 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_wake_enroll_rerecord_clicked(&self, f: impl Fn() + 'static);
     fn on_wake_enroll_save_clicked(&self, f: impl Fn() + 'static);
     fn on_wake_enroll_cancel_clicked(&self, f: impl Fn() + 'static);
+
+    // ---- Project Quack Photo Screen Saver ----
+    fn get_control_dragging(&self) -> bool;
+    fn get_clock_editor_open(&self) -> bool;
+    fn get_mirror_active(&self) -> bool;
+    fn set_screensaver_active(&self, active: bool);
+    fn get_quack_screensaver_active(&self) -> bool;
+    fn set_screensaver_paused(&self, paused: bool);
+    fn get_quack_screensaver_paused(&self) -> bool;
+    #[allow(clippy::too_many_arguments)]
+    fn set_screensaver_settings(
+        &self,
+        enabled: bool,
+        summary: &str,
+        show_clock: bool,
+        show_caption: bool,
+        style: &str,
+        slide_seconds: i32,
+        idle_seconds: i32,
+        mix_mode: &str,
+        on_this_day: bool,
+        slide_ms: i32,
+    );
+    fn set_screensaver_setup_open(&self, open: bool);
+    fn get_quack_screensaver_setup_open(&self) -> bool;
+    fn set_screensaver_slot(&self, slot_index: i32, slot: &ScreensaverSlideSlotView);
+    fn set_screensaver_active_slot(&self, slot_index: i32);
+    fn set_screensaver_slide_gen(&self, slide_gen: i32);
+    fn set_screensaver_transition_ms(&self, ms: i32);
+    fn clear_screensaver_slots(&self);
+    fn set_screensaver_albums(&self, albums: &[ScreensaverAlbumView]);
+    fn set_screensaver_hidden_count(&self, count: i32);
+    fn set_screensaver_syncing(&self, syncing: bool);
+    fn set_screensaver_toast(&self, msg: &str, undoable: bool);
+    fn set_screensaver_qr(&self, open: bool, image: Option<Image>, status: &str);
+    fn get_quack_screensaver_qr_open(&self) -> bool;
+    fn on_quack_screensaver_exit(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_next(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_prev(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_toggle_pause(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_hide_current(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_undo_hide(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_restore_hidden(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_enabled_changed(&self, f: impl Fn(bool) + 'static);
+    fn on_quack_screensaver_open_setup(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_slide_seconds_changed(&self, f: impl Fn(i32) + 'static);
+    fn on_quack_screensaver_idle_seconds_changed(&self, f: impl Fn(i32) + 'static);
+    fn on_quack_screensaver_style_changed(&self, f: impl Fn(String) + 'static);
+    fn on_quack_screensaver_mix_mode_changed(&self, f: impl Fn(String) + 'static);
+    fn on_quack_screensaver_on_this_day_changed(&self, f: impl Fn(bool) + 'static);
+    fn on_quack_screensaver_album_toggled(&self, f: impl Fn(String) + 'static);
+    fn on_quack_screensaver_album_removed(&self, f: impl Fn(String) + 'static);
+    fn on_quack_screensaver_start_qr_link(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_stop_qr_link(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_sync_now(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_preview(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_setup_closed(&self, f: impl Fn() + 'static);
 }
 
 /// A fact on the "Ricordi" page.
@@ -1036,6 +1121,27 @@ macro_rules! impl_screen {
                     obj.insert("timer_count".into(), serde_json::json!(
                         self.get_timer_rows().row_count() + self.get_quack_timer_rows().row_count()
                     ));
+                    let active_slot_obj = if self.get_quack_screensaver_active_slot() == 0 {
+                        self.get_quack_screensaver_slot_a()
+                    } else {
+                        self.get_quack_screensaver_slot_b()
+                    };
+                    obj.insert("screensaver_active".into(), serde_json::json!(self.get_quack_screensaver_active()));
+                    obj.insert("screensaver_paused".into(), serde_json::json!(self.get_quack_screensaver_paused()));
+                    obj.insert("screensaver_enabled".into(), serde_json::json!(self.get_quack_screensaver_enabled()));
+                    obj.insert("screensaver_setup_open".into(), serde_json::json!(self.get_quack_screensaver_setup_open()));
+                    obj.insert("screensaver_style".into(), serde_json::json!(self.get_quack_screensaver_style().as_str()));
+                    obj.insert("screensaver_slide_gen".into(), serde_json::json!(self.get_quack_screensaver_slide_gen()));
+                    obj.insert("screensaver_transition_ms".into(), serde_json::json!(self.get_quack_screensaver_transition_ms()));
+                    obj.insert("screensaver_album_count".into(), serde_json::json!(self.get_quack_screensaver_albums().row_count()));
+                    obj.insert("screensaver_hidden_count".into(), serde_json::json!(self.get_quack_screensaver_hidden_count()));
+                    obj.insert("screensaver_qr_open".into(), serde_json::json!(self.get_quack_screensaver_qr_open()));
+                    obj.insert("screensaver_summary".into(), serde_json::json!(self.get_quack_screensaver_summary().as_str()));
+                    obj.insert("screensaver_on_this_day".into(), serde_json::json!(self.get_quack_screensaver_on_this_day()));
+                    obj.insert("screensaver_toast".into(), serde_json::json!(self.get_quack_screensaver_toast().as_str()));
+                    obj.insert("screensaver_toast_undoable".into(), serde_json::json!(self.get_quack_screensaver_toast_undoable()));
+                    obj.insert("screensaver_memory_badge".into(), serde_json::json!(active_slot_obj.memory_badge.as_str()));
+                    obj.insert("screensaver_subtitle".into(), serde_json::json!(active_slot_obj.album_label.as_str()));
                 }
                 snap
             }
@@ -2951,6 +3057,188 @@ macro_rules! impl_screen {
             }
             fn on_wake_enroll_cancel_clicked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_wake_enroll_cancel_clicked(self, f)
+            }
+            fn get_control_dragging(&self) -> bool {
+                $m::CompanionWindow::get_control_dragging(self)
+            }
+            fn get_clock_editor_open(&self) -> bool {
+                $m::CompanionWindow::get_clock_editor_open(self)
+            }
+            fn get_mirror_active(&self) -> bool {
+                $m::CompanionWindow::get_mirror_active(self)
+            }
+            fn set_screensaver_active(&self, active: bool) {
+                $m::CompanionWindow::set_quack_screensaver_active(self, active)
+            }
+            fn get_quack_screensaver_active(&self) -> bool {
+                $m::CompanionWindow::get_quack_screensaver_active(self)
+            }
+            fn set_screensaver_paused(&self, paused: bool) {
+                $m::CompanionWindow::set_quack_screensaver_paused(self, paused)
+            }
+            fn get_quack_screensaver_paused(&self) -> bool {
+                $m::CompanionWindow::get_quack_screensaver_paused(self)
+            }
+            fn set_screensaver_settings(
+                &self,
+                enabled: bool,
+                summary: &str,
+                show_clock: bool,
+                show_caption: bool,
+                style: &str,
+                slide_seconds: i32,
+                idle_seconds: i32,
+                mix_mode: &str,
+                on_this_day: bool,
+                slide_ms: i32,
+            ) {
+                $m::CompanionWindow::set_quack_screensaver_enabled(self, enabled);
+                $m::CompanionWindow::set_quack_screensaver_summary(self, summary.into());
+                $m::CompanionWindow::set_quack_screensaver_show_clock(self, show_clock);
+                $m::CompanionWindow::set_quack_screensaver_show_caption(self, show_caption);
+                $m::CompanionWindow::set_quack_screensaver_style(self, style.into());
+                $m::CompanionWindow::set_quack_screensaver_slide_seconds(self, slide_seconds);
+                $m::CompanionWindow::set_quack_screensaver_idle_seconds(self, idle_seconds);
+                $m::CompanionWindow::set_quack_screensaver_mix_mode(self, mix_mode.into());
+                $m::CompanionWindow::set_quack_screensaver_on_this_day(self, on_this_day);
+                $m::CompanionWindow::set_quack_screensaver_slide_ms(self, slide_ms);
+            }
+            fn set_screensaver_setup_open(&self, open: bool) {
+                $m::CompanionWindow::set_quack_screensaver_setup_open(self, open)
+            }
+            fn get_quack_screensaver_setup_open(&self) -> bool {
+                $m::CompanionWindow::get_quack_screensaver_setup_open(self)
+            }
+            fn set_screensaver_slot(&self, slot_index: i32, slot: &ScreensaverSlideSlotView) {
+                let s = $m::ScreensaverSlideSlot {
+                    image: slot.image.clone(),
+                    image_secondary: slot.image_secondary.clone(),
+                    diptych: slot.diptych,
+                    caption: slot.caption.as_str().into(),
+                    album_label: slot.album_label.as_str().into(),
+                    memory_badge: slot.memory_badge.as_str().into(),
+                    start_scale: slot.start_scale,
+                    end_scale: slot.end_scale,
+                    start_x: slot.start_x,
+                    end_x: slot.end_x,
+                    start_y: slot.start_y,
+                    end_y: slot.end_y,
+                };
+                if slot_index == 0 {
+                    $m::CompanionWindow::set_quack_screensaver_slot_a(self, s);
+                } else {
+                    $m::CompanionWindow::set_quack_screensaver_slot_b(self, s);
+                }
+            }
+            fn set_screensaver_active_slot(&self, slot_index: i32) {
+                $m::CompanionWindow::set_quack_screensaver_active_slot(self, slot_index)
+            }
+            fn set_screensaver_slide_gen(&self, slide_gen: i32) {
+                $m::CompanionWindow::set_quack_screensaver_slide_gen(self, slide_gen)
+            }
+            fn set_screensaver_transition_ms(&self, ms: i32) {
+                $m::CompanionWindow::set_quack_screensaver_transition_ms(self, ms)
+            }
+            fn clear_screensaver_slots(&self) {
+                $m::CompanionWindow::set_quack_screensaver_slot_a(self, $m::ScreensaverSlideSlot::default());
+                $m::CompanionWindow::set_quack_screensaver_slot_b(self, $m::ScreensaverSlideSlot::default());
+            }
+            fn set_screensaver_albums(&self, albums: &[ScreensaverAlbumView]) {
+                let rows: Vec<$m::ScreensaverAlbumRow> = albums
+                    .iter()
+                    .map(|a| $m::ScreensaverAlbumRow {
+                        id: a.id.as_str().into(),
+                        label: a.label.as_str().into(),
+                        photo_count: a.photo_count,
+                        selected: a.selected,
+                        status: a.status.as_str().into(),
+                        removable: a.removable,
+                    })
+                    .collect();
+                $m::CompanionWindow::set_quack_screensaver_albums(self, model!(rows));
+            }
+            fn set_screensaver_hidden_count(&self, count: i32) {
+                $m::CompanionWindow::set_quack_screensaver_hidden_count(self, count)
+            }
+            fn set_screensaver_syncing(&self, syncing: bool) {
+                $m::CompanionWindow::set_quack_screensaver_syncing(self, syncing)
+            }
+            fn set_screensaver_toast(&self, msg: &str, undoable: bool) {
+                $m::CompanionWindow::set_quack_screensaver_toast(self, msg.into());
+                $m::CompanionWindow::set_quack_screensaver_toast_undoable(self, undoable);
+            }
+            fn set_screensaver_qr(&self, open: bool, image: Option<Image>, status: &str) {
+                if let Some(img) = image {
+                    $m::CompanionWindow::set_quack_screensaver_qr_image(self, img);
+                }
+                $m::CompanionWindow::set_quack_screensaver_qr_status(self, status.into());
+                $m::CompanionWindow::set_quack_screensaver_qr_open(self, open);
+            }
+            fn get_quack_screensaver_qr_open(&self) -> bool {
+                $m::CompanionWindow::get_quack_screensaver_qr_open(self)
+            }
+            fn on_quack_screensaver_exit(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_exit(self, f)
+            }
+            fn on_quack_screensaver_next(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_next(self, f)
+            }
+            fn on_quack_screensaver_prev(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_prev(self, f)
+            }
+            fn on_quack_screensaver_toggle_pause(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_toggle_pause(self, f)
+            }
+            fn on_quack_screensaver_hide_current(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_hide_current(self, f)
+            }
+            fn on_quack_screensaver_undo_hide(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_undo_hide(self, f)
+            }
+            fn on_quack_screensaver_restore_hidden(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_restore_hidden(self, f)
+            }
+            fn on_quack_screensaver_enabled_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_enabled_changed(self, f)
+            }
+            fn on_quack_screensaver_open_setup(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_open_setup(self, f)
+            }
+            fn on_quack_screensaver_slide_seconds_changed(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_slide_seconds_changed(self, f)
+            }
+            fn on_quack_screensaver_idle_seconds_changed(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_idle_seconds_changed(self, f)
+            }
+            fn on_quack_screensaver_style_changed(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_style_changed(self, move |s| f(s.into()))
+            }
+            fn on_quack_screensaver_mix_mode_changed(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_mix_mode_changed(self, move |s| f(s.into()))
+            }
+            fn on_quack_screensaver_on_this_day_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_on_this_day_changed(self, f)
+            }
+            fn on_quack_screensaver_album_toggled(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_album_toggled(self, move |s| f(s.into()))
+            }
+            fn on_quack_screensaver_album_removed(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_album_removed(self, move |s| f(s.into()))
+            }
+            fn on_quack_screensaver_start_qr_link(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_start_qr_link(self, f)
+            }
+            fn on_quack_screensaver_stop_qr_link(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_stop_qr_link(self, f)
+            }
+            fn on_quack_screensaver_sync_now(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_sync_now(self, f)
+            }
+            fn on_quack_screensaver_preview(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_preview(self, f)
+            }
+            fn on_quack_screensaver_setup_closed(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_setup_closed(self, f)
             }
         }
     };

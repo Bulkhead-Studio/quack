@@ -784,7 +784,7 @@ def run_workflows(
         finally:
             if unit01 and ssh_ctx is not None and name in {
                 "clock-and-tray", "character-stage", "home", "sounds", "airplay-video",
-                "youtube", "timers", "cameras", "voice-and-portrait",
+                "youtube", "timers", "cameras", "voice-and-portrait", "screensaver-and-setup",
                 "unit01-kms-character-latency", "unit01-frame-cpu",
             }:
                 try:
@@ -912,6 +912,7 @@ def run_workflows(
     settings_before = None
     test_sound_active = False
     test_camera_open = False
+    test_screensaver_active = False
     try:
         # Keep a private in-memory baseline so the lease's built-in restore can be checked.
         settings_before = client.call("settings.get").get("settings")
@@ -1065,6 +1066,27 @@ def run_workflows(
             else:
                 check("02-bottom-up-apps-swipe", True, "bottom-up swipe opened Apps launcher")
             grab("05-apps-grid", annotate=True, expect_non_black=0.01)
+            apps_tree = client.call("qa.ui_tree")
+            photos_el = next(
+                (el for el in apps_tree.get("elements", [])
+                 if el.get("label") == "Photos" and el.get("role") == "Button"),
+                None,
+            )
+            photos_bounds = photos_el.get("bounds") if photos_el else None
+            photos_in_viewport = (
+                isinstance(photos_bounds, list)
+                and len(photos_bounds) == 4
+                and photos_bounds[0] >= 0
+                and photos_bounds[1] >= 0
+                and photos_bounds[0] + photos_bounds[2] <= 1280
+                and photos_bounds[1] + photos_bounds[3] <= 800
+            )
+            apps_warnings = apps_tree.get("warnings", [])
+            check(
+                "02-apps-grid-photos-tile",
+                photos_el is not None and photos_in_viewport and len(apps_warnings) == 0,
+                f"photos={photos_bounds} warnings={apps_warnings}",
+            )
 
             verify_touch_entry("02-settings-semantic-launcher-tap", "Apps → Settings",
                                lambda: tap_grid_tile("Settings", "quack-settings"), "settings", "quack-settings")
@@ -1821,6 +1843,392 @@ def run_workflows(
             client.call("display.orientation_set", mode="landscape")
             client.call("qa.wait_for", portrait=False, timeout_ms=4000)
 
+        # ---- 10. Photo Screen Saver & Zero-Typing QR Setup -----------------------------
+        with collect_workflow("screensaver-and-setup"):
+            test_screensaver_active = True
+            client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+            client.call("display.orientation_set", mode="landscape")
+            client.call("focus.set", mode="off")
+            client.call("qa.wait_for", portrait=False, focus_mode="off", timeout_ms=4000)
+            reset_clock()
+
+            client.call("app.open", app="settings")
+            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            time.sleep(0.25)
+
+            settings_tree = client.call("qa.ui_tree")
+            ss_card = (
+                next(
+                    (el for el in settings_tree.get("elements", [])
+                     if "configure-touch" in el.get("id", "")
+                     or "screensaver-card-touch" in el.get("id", "")),
+                    None,
+                )
+                or next(
+                    (el for el in settings_tree.get("elements", [])
+                     if el.get("label") in ("Screen Saver", "Configure", "SCREEN SAVER")),
+                    None,
+                )
+            )
+            if ss_card is not None:
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=ss_card["ref"], settle_ms=300)
+            else:
+                # Balanced 4x2 Landscape Settings layout: Row 4 Left card spans x=82..626, y=458..562.
+                client.call("qa.act", action="tap", dispatch=dispatch, x=354, y=510, settle_ms=300)
+
+            setup_snap = client.call("qa.wait_for", screensaver_setup_open=True, timeout_ms=3000)["snapshot"]
+            grab("21-screensaver-setup", annotate=True, expect_non_black=0.02)
+            min_albums = 2 if not unit01 else 0
+            on_this_day_ok = (
+                isinstance(setup_snap.get("screensaver_on_this_day"), bool)
+                if unit01
+                else (setup_snap.get("screensaver_on_this_day") is True)
+            )
+            check(
+                "10-screensaver-setup",
+                setup_snap.get("screensaver_setup_open") is True
+                and setup_snap.get("screensaver_album_count", 0) >= min_albums
+                and on_this_day_ok,
+                f"setup_open={setup_snap.get('screensaver_setup_open')} albums={setup_snap.get('screensaver_album_count')} on_this_day={setup_snap.get('screensaver_on_this_day')}",
+            )
+
+            setup_tree = client.call("qa.ui_tree")
+            add_btn = (
+                next(
+                    (el for el in setup_tree.get("elements", [])
+                     if "add-touch" in el.get("id", "") and "empty-add-touch" not in el.get("id", "")),
+                    None,
+                )
+                or next(
+                    (el for el in setup_tree.get("elements", [])
+                     if el.get("label") in ("+ Add Album", "+ Add iCloud")),
+                    None,
+                )
+            )
+            if add_btn is None:
+                raise RuntimeError("'+ Add Album' button not found in qa.ui_tree")
+            client.call("qa.act", action="tap", dispatch=dispatch, ref=add_btn["ref"], settle_ms=300)
+
+            qr_snap = client.call("qa.wait_for", screensaver_qr_open=True, timeout_ms=3000)["snapshot"]
+            grab("22-screensaver-qr-setup", annotate=True, expect_non_black=0.05)
+            check(
+                "10-screensaver-qr-open",
+                qr_snap.get("screensaver_qr_open") is True,
+                f"qr_open={qr_snap.get('screensaver_qr_open')}",
+            )
+
+            qr_tree = client.call("qa.ui_tree")
+            done_btn = (
+                next(
+                    (el for el in qr_tree.get("elements", [])
+                     if "done-touch" in el.get("id", "")),
+                    None,
+                )
+                or next(
+                    (el for el in qr_tree.get("elements", [])
+                     if el.get("label") == "Done"),
+                    None,
+                )
+            )
+            if done_btn is None:
+                raise RuntimeError("QR modal 'Done' button not found in qa.ui_tree")
+            client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=260)
+            qr_closed = client.call("qa.wait_for", screensaver_qr_open=False, timeout_ms=3000)["snapshot"]
+            check(
+                "10-screensaver-qr-close",
+                qr_closed.get("screensaver_qr_open") is False,
+                f"qr_open={qr_closed.get('screensaver_qr_open')}",
+            )
+
+            if not unit01 or qr_closed.get("screensaver_album_count", 0) > 0:
+                setup_tree = client.call("qa.ui_tree")
+                diptych_el = next(
+                    (el for el in setup_tree.get("elements", []) if el.get("label") == "Diptych"),
+                    None,
+                )
+                if diptych_el is not None:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=diptych_el["ref"], settle_ms=200)
+                else:
+                    client.call("settings.patch", screensaver_style="diptych")
+
+                preview_el = (
+                    next(
+                        (el for el in setup_tree.get("elements", [])
+                         if "preview-touch" in el.get("id", "")),
+                        None,
+                    )
+                    or next(
+                        (el for el in setup_tree.get("elements", [])
+                         if el.get("label") == "Preview"),
+                        None,
+                    )
+                )
+                if preview_el is None:
+                    raise RuntimeError("'Preview' button not found in qa.ui_tree")
+
+                seen_memory_badges = []
+
+                def _screensaver_transitions():
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=preview_el["ref"], settle_ms=100)
+                    first_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)["snapshot"]
+                    if first_snap.get("screensaver_memory_badge"):
+                        seen_memory_badges.append(first_snap["screensaver_memory_badge"])
+                    time.sleep(0.75)
+                    snap_pre_swipe = client.call("qa.snapshot")
+                    if snap_pre_swipe.get("screensaver_memory_badge"):
+                        seen_memory_badges.append(snap_pre_swipe["screensaver_memory_badge"])
+                    client.call(
+                        "qa.act",
+                        action="swipe",
+                        dispatch=dispatch,
+                        points=[[980, 400], [260, 400]],
+                        duration_ms=220,
+                        settle_ms=900,
+                    )
+                    snap_post_swipe = client.call("qa.snapshot")
+                    if snap_post_swipe.get("screensaver_memory_badge"):
+                        seen_memory_badges.append(snap_post_swipe["screensaver_memory_badge"])
+                    client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
+                    hud_tree = client.call("qa.ui_tree")
+                    clock_btn = (
+                        next(
+                            (el for el in hud_tree.get("elements", [])
+                             if "exit-touch" in el.get("id", "")),
+                            None,
+                        )
+                        or next(
+                            (el for el in hud_tree.get("elements", [])
+                             if el.get("label") == "Clock" and el.get("bounds", [0, 0, 0, 0])[1] > 600),
+                            None,
+                        )
+                    )
+                    if clock_btn is not None:
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=clock_btn["ref"], settle_ms=420)
+                    else:
+                        client.call("screensaver.stop")
+                        time.sleep(0.42)
+
+                film_ss = record_clip(
+                    "06-screensaver-transitions",
+                    "06 · Screensaver Enter, Crossfade & Exit",
+                    _screensaver_transitions,
+                    fps=12,
+                    max_frames=36,
+                )
+                exited_snap = client.call("qa.wait_for", screensaver_active=False, timeout_ms=3000)["snapshot"]
+                check(
+                    "10-screensaver-transitions-clip",
+                    int(film_ss.get("frame_count", 0)) >= 2
+                    and film_ss.get("black_frames") == 0
+                    and float(film_ss.get("max_ui_tick_ms", 0.0)) < 16.6
+                    and exited_snap.get("screensaver_active") is False,
+                    f"frames={film_ss.get('frame_count')} tick={film_ss.get('max_ui_tick_ms')}ms exited={not exited_snap.get('screensaver_active')}",
+                )
+
+                client.call("screensaver.start", style="diptych")
+                client.call("qa.wait_for", screensaver_active=True, timeout_ms=4000)
+                time.sleep(0.75)
+                ss_land, _ = grab("23-screensaver-active-landscape", annotate=False, expect_non_black=0.20)
+                land_subtitle = str(ss_land.get("screensaver_subtitle", ""))
+                if ss_land.get("screensaver_memory_badge"):
+                    seen_memory_badges.append(ss_land["screensaver_memory_badge"])
+                if not unit01 and not any("years ago today" in b for b in seen_memory_badges):
+                    prev_gen = int(ss_land.get("screensaver_slide_gen", 0))
+                    for _ in range(8):
+                        client.call("screensaver.next")
+                        client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)
+                        time.sleep(0.25)
+                        probe = client.call("qa.snapshot")
+                        if int(probe.get("screensaver_slide_gen", 0)) == prev_gen:
+                            time.sleep(0.25)
+                            probe = client.call("qa.snapshot")
+                        prev_gen = int(probe.get("screensaver_slide_gen", 0))
+                        if probe.get("screensaver_memory_badge"):
+                            seen_memory_badges.append(probe["screensaver_memory_badge"])
+                        if any("years ago today" in b for b in seen_memory_badges):
+                            break
+                has_year_in_subtitle = bool(re.search(r"\b(?:19|20)\d{2}\b", land_subtitle))
+                has_years_ago_badge = any("years ago today" in b for b in seen_memory_badges)
+                check(
+                    "10-screensaver-active-landscape",
+                    ss_land.get("screensaver_active") is True
+                    and int(ss_land.get("screensaver_slide_gen", 0)) >= 1
+                    and has_year_in_subtitle
+                    and (unit01 or has_years_ago_badge),
+                    (
+                        f"active={ss_land.get('screensaver_active')} "
+                        f"slide_gen={ss_land.get('screensaver_slide_gen')} "
+                        f"subtitle={land_subtitle!r} badges={seen_memory_badges}"
+                    ),
+                )
+
+                client.call("display.orientation_set", mode="portrait")
+                client.call("qa.wait_for", portrait=True, timeout_ms=4000)
+                time.sleep(0.45)
+                ss_port, _ = grab(
+                    "24-screensaver-portrait",
+                    annotate=False,
+                    expect_non_black=0.20,
+                    expected_size=(800, 1280),
+                )
+                check(
+                    "10-screensaver-portrait",
+                    ss_port.get("portrait") is True and ss_port.get("screensaver_active") is True,
+                    f"portrait={ss_port.get('portrait')} active={ss_port.get('screensaver_active')}",
+                )
+
+                client.call("focus.set", mode="sleep")
+                client.call("qa.wait_for", focus_mode="sleep", screensaver_active=False, timeout_ms=3000)
+                time.sleep(0.45)
+                ss_sleep = client.call("qa.snapshot")
+                check(
+                    "10-screensaver-sleep-suppressed",
+                    ss_sleep.get("screensaver_active") is False,
+                    f"active_in_sleep={ss_sleep.get('screensaver_active')}",
+                )
+
+                client.call("focus.set", mode="off")
+                client.call("display.orientation_set", mode="landscape")
+                client.call("screensaver.stop")
+                client.call("qa.wait_for", focus_mode="off", portrait=False, screensaver_active=False, timeout_ms=4000)
+                reset_clock()
+
+                # 1-Tap Manual Start from Apps Grid
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[640, 782], [640, 360]], duration_ms=260, settle_ms=360)
+                if client.call("qa.snapshot")["page"] != "apps":
+                    client.call("app.open", app="apps")
+                    client.call("qa.wait_for", page="apps", timeout_ms=3000)
+                apps_tree = client.call("qa.ui_tree")
+                photos_tile = next(
+                    (el for el in apps_tree.get("elements", [])
+                     if el.get("label") == "Photos" and el.get("role") == "Button"),
+                    None,
+                )
+                if photos_tile is None:
+                    raise RuntimeError("Apps grid has no visible Photos button")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=photos_tile["ref"], settle_ms=200)
+                photos_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=4000)["snapshot"]
+                check(
+                    "10-photos-app-1tap-start",
+                    photos_snap.get("screensaver_active") is True,
+                    f"active={photos_snap.get('screensaver_active')} page={photos_snap.get('page')}",
+                )
+
+                # Back & Forward Scroll + Fast Scrub (320ms)
+                gen_start = int(photos_snap.get("screensaver_slide_gen", 0))
+                client.call(
+                    "qa.act",
+                    action="swipe",
+                    dispatch=dispatch,
+                    points=[[980, 400], [260, 400]],
+                    duration_ms=220,
+                    settle_ms=450,
+                )
+                deadline = time.monotonic() + 3.0
+                fwd_snap = client.call("qa.snapshot")
+                while int(fwd_snap.get("screensaver_slide_gen", 0)) <= gen_start and time.monotonic() < deadline:
+                    time.sleep(0.08)
+                    fwd_snap = client.call("qa.snapshot")
+                gen_fwd = int(fwd_snap.get("screensaver_slide_gen", 0))
+
+                client.call(
+                    "qa.act",
+                    action="swipe",
+                    dispatch=dispatch,
+                    points=[[260, 400], [980, 400]],
+                    duration_ms=220,
+                    settle_ms=450,
+                )
+                deadline = time.monotonic() + 3.0
+                back_snap = client.call("qa.snapshot")
+                while int(back_snap.get("screensaver_slide_gen", 0)) <= gen_fwd and time.monotonic() < deadline:
+                    time.sleep(0.08)
+                    back_snap = client.call("qa.snapshot")
+                gen_back = int(back_snap.get("screensaver_slide_gen", 0))
+                check(
+                    "10-screensaver-manual-scrub",
+                    back_snap.get("screensaver_transition_ms") == 320
+                    and gen_fwd > gen_start
+                    and gen_back > gen_fwd,
+                    f"transition_ms={back_snap.get('screensaver_transition_ms')} gen={gen_start}->{gen_fwd}->{gen_back}",
+                )
+
+                # Hide -> Undo Toast -> Undo
+                before_hidden = int(back_snap.get("screensaver_hidden_count", 0))
+                hide_res = client.call("photos", action="hide")
+                hidden_snap = client.call(
+                    "qa.wait_for",
+                    screensaver_hidden_count=before_hidden + 1,
+                    screensaver_toast="Photo hidden",
+                    timeout_ms=3000,
+                )["snapshot"]
+                toast_tree = client.call("qa.ui_tree")
+                undo_btn = (
+                    next(
+                        (el for el in toast_tree.get("elements", [])
+                         if "undo-hide-touch" in el.get("id", "")),
+                        None,
+                    )
+                    or next(
+                        (el for el in toast_tree.get("elements", [])
+                         if el.get("label") == "Undo"),
+                        None,
+                    )
+                )
+                if undo_btn is None:
+                    raise RuntimeError("Screensaver 'Undo' toast button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=undo_btn["ref"], settle_ms=300)
+                restored_snap = client.call("qa.wait_for", screensaver_hidden_count=before_hidden, timeout_ms=3000)["snapshot"]
+                check(
+                    "10-screensaver-hide-and-undo",
+                    hide_res.get("ok") is True
+                    and hidden_snap.get("screensaver_hidden_count") == before_hidden + 1
+                    and hidden_snap.get("screensaver_toast") == "Photo hidden"
+                    and hidden_snap.get("screensaver_toast_undoable") is True
+                    and restored_snap.get("screensaver_hidden_count") == before_hidden,
+                    (
+                        f"hidden={hidden_snap.get('screensaver_hidden_count')} "
+                        f"toast={hidden_snap.get('screensaver_toast')!r} "
+                        f"restored_hidden={restored_snap.get('screensaver_hidden_count')}"
+                    ),
+                )
+
+                # Consolidated photos voice tool fuzzy album match
+                if not unit01:
+                    fuzzy_res = client.call("photos", action="start", album="land")
+                    fuzzy_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)["snapshot"]
+                    check(
+                        "10-photos-voice-fuzzy-album",
+                        fuzzy_res.get("ok") is True and fuzzy_snap.get("screensaver_active") is True,
+                        f"ok={fuzzy_res.get('ok')} matched={fuzzy_res.get('matched_album')!r} active={fuzzy_snap.get('screensaver_active')}",
+                    )
+
+                client.call("focus.set", mode="off")
+                client.call("display.orientation_set", mode="landscape")
+                client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
+                client.call("screensaver.stop")
+                if not unit01:
+                    client.call("screensaver.restore_hidden")
+                    client.call("screensaver.set_albums", album_ids=[])
+                client.call("app.open", app="clock")
+                client.call("qa.wait_for", page="home", screensaver_active=False, timeout_ms=3000)
+            else:
+                if qr_closed.get("screensaver_setup_open"):
+                    client.call("qa.act", action="tap", dispatch=dispatch, x=50, y=46, settle_ms=260)
+                    closed_setup = client.call("qa.wait_for", screensaver_setup_open=False, timeout_ms=3000)["snapshot"]
+                    check(
+                        "10-screensaver-setup-close",
+                        closed_setup.get("screensaver_setup_open") is False,
+                        f"setup_open={closed_setup.get('screensaver_setup_open')}",
+                    )
+                skip(
+                    "10-screensaver-slide-transitions",
+                    "Unit 01 has 0 configured screensaver albums (demo-photo slide transitions skipped)",
+                )
+                client.call("app.open", app="clock")
+                client.call("qa.wait_for", page="home", timeout_ms=3000)
+
         if unit01:
             with collect_workflow("unit01-kms-character-latency"):
                 reset_clock()
@@ -2170,6 +2578,8 @@ def run_workflows(
                 cleanup_calls.append(("media.stop", {}))
             if test_camera_open:
                 cleanup_calls.append(("cameras.close", {}))
+            if test_screensaver_active:
+                cleanup_calls.append(("screensaver.stop", {}))
             for cleanup_tool, cleanup_args in cleanup_calls:
                 try:
                     client.call(cleanup_tool, **cleanup_args)
@@ -2183,6 +2593,9 @@ def run_workflows(
                         "volume", "brightness", "clock_face", "launcher", "active_character_id",
                         "character_visible", "presence_auto_sync", "custom_family_group", "muted",
                         "rtl_enabled", "clock_scale",
+                        "screensaver_enabled", "screensaver_idle_seconds", "screensaver_slide_seconds",
+                        "screensaver_style", "screensaver_album_mix", "screensaver_show_clock",
+                        "screensaver_show_caption", "screensaver_on_this_day",
                     )
                     if key in settings_before
                 }
@@ -2216,6 +2629,13 @@ def run_workflows(
                         "volume", "brightness", "night_mode", "focus_mode", "clock_face",
                         "launcher", "active_character_id", "character_visible", "presence_auto_sync",
                         "custom_family_group", "muted", "active_app", "orientation_mode",
+                    ) + tuple(
+                        key for key in (
+                            "screensaver_enabled", "screensaver_idle_seconds", "screensaver_slide_seconds",
+                            "screensaver_style", "screensaver_album_mix", "screensaver_show_clock",
+                            "screensaver_show_caption", "screensaver_on_this_day",
+                        )
+                        if key in settings_before
                     )
                     if stage_fixtures:
                         keys += ("character_order", "character_heights_cm")
@@ -2257,6 +2677,7 @@ def run_workflows(
     expected_clips = {"01-control-tray-swipe", expected_home_clip, "03-sounds-dice-swap", "05-portrait-flip"}
     if not unit01:
         expected_clips.add("04-airplay-live-video")
+        expected_clips.add("06-screensaver-transitions")
     present_clips = {clip.get("id") for clip in recorded_clips}
     missing_clips = sorted(expected_clips - present_clips)
     if missing_clips:

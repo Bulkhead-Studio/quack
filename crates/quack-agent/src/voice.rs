@@ -1563,12 +1563,17 @@ mod tests {
             "sounds_pin",
             "timer_set",
             "media_stop",
+            "photos",
         ] {
             assert!(
                 names.contains(&required),
                 "voice_tool_definitions missing '{required}'; got: {names:?}"
             );
         }
+        assert!(
+            !names.iter().any(|n| n.starts_with("screensaver_")),
+            "granular screensaver_* tools must be hidden from FamilyVoice: {names:?}"
+        );
         assert!(!names.contains(&"agent_turn"));
         assert!(!names.contains(&"device_diagnostics"));
         assert!(!names.contains(&"device_snapshot"));
@@ -1629,6 +1634,22 @@ mod tests {
         assert!(cn.ok, "{:?}", cn.output);
         assert_eq!(cn.tool, "calendar.next");
         assert_eq!(cn.output["linked"], false);
+
+        // Photos facade tool fuzzy-matches demo albums cleanly for FamilyVoice.
+        let mut cfg_photos = QuackRuntimeConfig::new(dir.path().join("with_photos"));
+        cfg_photos.screensaver_demo_fixtures = true;
+        let rt_photos = QuackRuntime::new(cfg_photos).unwrap();
+        let ph = rt_photos
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "photos",
+                json!({ "action": "start", "album": "land" }),
+            )
+            .await;
+        assert!(ph.ok, "{:?}", ph.output);
+        assert_eq!(ph.tool, "photos");
+        assert_eq!(ph.output["matched_album"], "Landscapes");
+        assert_eq!(ph.output["slide"]["primary"]["album_id"], "demo-landscapes");
 
         // 2. With HA configured: home_* tools are included, agent_turn still omitted.
         let mut cfg_ha = QuackRuntimeConfig::new(dir.path().join("with_ha"));

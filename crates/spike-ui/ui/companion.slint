@@ -38,6 +38,11 @@ import {
     WakeWordRow, WakePresetRow, QuackWakeWordsPage, QuackWakeEnrollOverlay
 } from "design/quack-components.slint";
 export { SoundPackTile, CharacterTile, JobCardRow, HomeTileRow, HomeSceneRow, YouTubeVideoRow, WakeWordRow, WakePresetRow } from "design/quack-components.slint";
+import {
+    ScreensaverAlbumRow, ScreensaverSlideSlot,
+    QuackScreensaverOverlay, QuackScreensaverSetupOverlay
+} from "design/quack-screensaver.slint";
+export { ScreensaverAlbumRow, ScreensaverSlideSlot } from "design/quack-screensaver.slint";
 import { ScrollFade, MusicBar, CornerClock,
     Icon, BareButton, PrimaryButton, PillButton, InfoCard, TimerCard, NowPlayingCard, PageHeader,
     Tile, SectionTitle, Row, Group, TimerLine, AlarmLine, ChatUser, ChatCharacter, ChatSeparator,
@@ -808,6 +813,54 @@ export component CompanionWindow inherits Window {
     in-out property <bool> clock-24h: true;
     callback clock-show-date-changed(bool);
     callback clock-24h-changed(bool);
+    // v0 Photo Screen Saver (Apple TV-caliber Ken Burns + iCloud Shared Albums).
+    in property <bool> quack-screensaver-active: false;
+    in-out property <bool> quack-screensaver-paused: false;
+    in-out property <bool> quack-screensaver-enabled: false;
+    in property <string> quack-screensaver-summary: "Off";
+    in-out property <bool> quack-screensaver-setup-open: false;
+    in-out property <bool> quack-screensaver-show-clock: true;
+    in-out property <bool> quack-screensaver-show-caption: true;
+    in-out property <string> quack-screensaver-style: "memories";
+    in-out property <int> quack-screensaver-slide-seconds: 18;
+    in-out property <int> quack-screensaver-idle-seconds: 60;
+    in-out property <string> quack-screensaver-mix-mode: "alternate";
+    in-out property <bool> quack-screensaver-on-this-day: true;
+    in property <int> quack-screensaver-slide-ms: 18000;
+    in property <int> quack-screensaver-transition-ms: 1400;
+    in property <int> quack-screensaver-active-slot: 0;
+    in property <int> quack-screensaver-slide-gen: 0;
+    in property <ScreensaverSlideSlot> quack-screensaver-slot-a;
+    in property <ScreensaverSlideSlot> quack-screensaver-slot-b;
+    in property <[ScreensaverAlbumRow]> quack-screensaver-albums: [];
+    in property <int> quack-screensaver-hidden-count: 0;
+    in property <bool> quack-screensaver-syncing: false;
+    in property <string> quack-screensaver-toast: "";
+    in property <bool> quack-screensaver-toast-undoable: false;
+    in-out property <bool> quack-screensaver-qr-open: false;
+    in property <image> quack-screensaver-qr-image;
+    in property <string> quack-screensaver-qr-status: "Waiting for link from phone…";
+    callback quack-screensaver-exit();
+    callback quack-screensaver-next();
+    callback quack-screensaver-prev();
+    callback quack-screensaver-toggle-pause();
+    callback quack-screensaver-hide-current();
+    callback quack-screensaver-undo-hide();
+    callback quack-screensaver-restore-hidden();
+    callback quack-screensaver-enabled-changed(bool);
+    callback quack-screensaver-open-setup();
+    callback quack-screensaver-slide-seconds-changed(int);
+    callback quack-screensaver-idle-seconds-changed(int);
+    callback quack-screensaver-style-changed(string);
+    callback quack-screensaver-mix-mode-changed(string);
+    callback quack-screensaver-on-this-day-changed(bool);
+    callback quack-screensaver-album-toggled(string);
+    callback quack-screensaver-album-removed(string);
+    callback quack-screensaver-start-qr-link();
+    callback quack-screensaver-stop-qr-link();
+    callback quack-screensaver-sync-now();
+    callback quack-screensaver-preview();
+    callback quack-screensaver-setup-closed();
     // Camera live streaming green dot (invisible when false) & 2-second shutter toast pill (Wave 2 camera_ui.rs).
     in property <[FamilySprite]> family-sprites: [];
     in-out property <string> stage-tap-pending: "";
@@ -1418,6 +1471,7 @@ export component CompanionWindow inherits Window {
         || root.norm-page == "airplay" || root.norm-page == "quack-settings" || root.norm-page == "wake-words");
     property <bool> can-swipe-back: !CasaBridge.visible && !root.control-open && !root.clock-editor-open
         && !root.wake-enroll-open && !root.home-control-sheet.open
+        && !root.quack-screensaver-setup-open && !root.quack-screensaver-active
         && root.page != "mirror" && !root.starting && !root.ringing
         && (root.sounds-title != "" || (root.desk && root.norm-page != "home"));
 
@@ -2383,6 +2437,8 @@ export component CompanionWindow inherits Window {
                     root.page = "youtube";
                 } else if (id == "airplay") {
                     root.page = "airplay";
+                } else if (id == "photos") {
+                    root.page = "home";
                 } else if (id == "sounds") {
                     root.sounds-clicked();
                 }
@@ -2723,6 +2779,15 @@ export component CompanionWindow inherits Window {
             camera-allow: root.camera-allow;
             camera-status: root.camera-privacy-status;
             camera-allow-changed(allow) => { root.camera-allow-changed(allow); }
+            screensaver-enabled <=> root.quack-screensaver-enabled;
+            screensaver-summary: root.quack-screensaver-summary;
+            screensaver-enabled-changed(en) => {
+                root.quack-screensaver-enabled-changed(en);
+            }
+            open-screensaver-setup => {
+                root.quack-screensaver-setup-open = true;
+                root.quack-screensaver-open-setup();
+            }
             orientation-mode: root.orientation-mode;
             orientation-sensor-available: root.orientation-sensor-available;
             orientation-mode-changed(mode) => { root.orientation-mode-changed(mode); }
@@ -6025,12 +6090,60 @@ export component CompanionWindow inherits Window {
         }
     }
 
+    // ---- Apple TV-caliber Photo Screen Saver overlay (right before Control Tray, hidden in Sleep/Voice/Ringing/Setup) ----
+    screensaver-overlay := QuackScreensaverOverlay {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        active: root.quack-screensaver-active && !root.is-night && root.desk;
+        paused: root.quack-screensaver-paused;
+        still: root.is-night || root.still;
+        orient-snapping: root.orient-snapping;
+        clock-time: root.display-clock;
+        clock-date: root.clock-show-date ? root.date : "";
+        show-clock: root.quack-screensaver-show-clock;
+        show-caption: root.quack-screensaver-show-caption;
+        style: root.quack-screensaver-style;
+        slide-ms: root.quack-screensaver-slide-ms;
+        transition-ms: root.quack-screensaver-transition-ms;
+        active-slot: root.quack-screensaver-active-slot;
+        slide-gen: root.quack-screensaver-slide-gen;
+        slot-a: root.quack-screensaver-slot-a;
+        slot-b: root.quack-screensaver-slot-b;
+        toast-message: root.quack-screensaver-toast;
+        toast-undoable: root.quack-screensaver-toast-undoable;
+        exit-clicked => {
+            root.quack-screensaver-exit();
+        }
+        next-clicked => {
+            root.quack-screensaver-next();
+        }
+        prev-clicked => {
+            root.quack-screensaver-prev();
+        }
+        toggle-pause => {
+            root.quack-screensaver-paused = !root.quack-screensaver-paused;
+            root.quack-screensaver-toggle-pause();
+        }
+        hide-current => {
+            root.quack-screensaver-hide-current();
+        }
+        undo-hide-clicked => {
+            root.quack-screensaver-undo-hide();
+        }
+        open-setup => {
+            root.quack-screensaver-setup-open = true;
+            root.quack-screensaver-open-setup();
+        }
+    }
+
     // ---- Live finger-tracking Control & Notification Tray:
     // Full-width top-edge pull-down (0..1280px, 68px hot zone past ThinkSmart's 25px bezel deadzone;
     // bezel 0..18px over corners so corner buttons stay 100% tappable).
     // Stays mounted while `!root.control-open || root.control-dragging`, emits `control-refresh()`
     // during drag (never setting `control-open = true` mid-drag), and commits on `up` at peak > 64px.
-    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && root.page != "mirror": TouchArea {
+    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && !root.quack-screensaver-setup-open && root.page != "mirror": TouchArea {
         x: 0px;
         y: 0px;
         width: root.width;
@@ -6073,7 +6186,7 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && root.page != "mirror": TouchArea {
+    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && !root.quack-screensaver-setup-open && !(screensaver-overlay.active && root.quack-screensaver-toast != "") && root.page != "mirror": TouchArea {
         x: root.norm-page == "home" ? 0px : 92px;
         y: 0px;
         // Leave the Wake Words header action tappable below the full-width bezel gesture.
@@ -6484,6 +6597,73 @@ export component CompanionWindow inherits Window {
         }
         use-24h-changed(v) => {
             root.clock-24h-changed(v);
+        }
+    }
+
+    // ---- Photo Screen Saver Setup & Zero-Typing iCloud QR Link overlay ----
+    if root.quack-screensaver-setup-open: QuackScreensaverSetupOverlay {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        open <=> root.quack-screensaver-setup-open;
+        enabled <=> root.quack-screensaver-enabled;
+        slide-seconds <=> root.quack-screensaver-slide-seconds;
+        idle-seconds <=> root.quack-screensaver-idle-seconds;
+        style <=> root.quack-screensaver-style;
+        mix-mode <=> root.quack-screensaver-mix-mode;
+        on-this-day <=> root.quack-screensaver-on-this-day;
+        albums: root.quack-screensaver-albums;
+        hidden-count: root.quack-screensaver-hidden-count;
+        syncing: root.quack-screensaver-syncing;
+        qr-open <=> root.quack-screensaver-qr-open;
+        qr-image: root.quack-screensaver-qr-image;
+        qr-status: root.quack-screensaver-qr-status;
+        still: root.is-night || root.still;
+        orient-snapping: root.orient-snapping;
+        enabled-changed(en) => {
+            root.quack-screensaver-enabled-changed(en);
+        }
+        slide-seconds-changed(sec) => {
+            root.quack-screensaver-slide-seconds-changed(sec);
+        }
+        idle-seconds-changed(sec) => {
+            root.quack-screensaver-idle-seconds-changed(sec);
+        }
+        style-changed(s) => {
+            root.quack-screensaver-style-changed(s);
+        }
+        mix-mode-changed(m) => {
+            root.quack-screensaver-mix-mode-changed(m);
+        }
+        on-this-day-changed(en) => {
+            root.quack-screensaver-on-this-day-changed(en);
+        }
+        album-toggled(id) => {
+            root.quack-screensaver-album-toggled(id);
+        }
+        album-removed(id) => {
+            root.quack-screensaver-album-removed(id);
+        }
+        restore-hidden => {
+            root.quack-screensaver-restore-hidden();
+        }
+        start-qr-link => {
+            root.quack-screensaver-start-qr-link();
+        }
+        stop-qr-link => {
+            root.quack-screensaver-stop-qr-link();
+        }
+        sync-now => {
+            root.quack-screensaver-sync-now();
+        }
+        preview-clicked => {
+            root.quack-screensaver-setup-open = false;
+            root.quack-screensaver-preview();
+        }
+        close-clicked => {
+            root.quack-screensaver-setup-open = false;
+            root.quack-screensaver-setup-closed();
         }
     }
 

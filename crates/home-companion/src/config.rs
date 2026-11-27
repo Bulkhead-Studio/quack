@@ -122,6 +122,9 @@ pub struct QuackCfg {
     pub go2rtc: Option<quack_agent::cameras::Go2RtcConfig>,
     /// Declarative multi-source music providers, default player & default account (`[quack.music]`).
     pub music: quack_agent::music::MusicConfig,
+    /// Declarative multi-source Photo Screen Saver (`[quack.screensaver]`).
+    #[serde(default)]
+    pub screensaver: quack_agent::screensaver::ScreensaverConfig,
     /// Optional advisory decision sources (`[quack.decisions]`).
     pub decisions: quack_agent::decisions::DecisionsConfig,
     /// Declarative board orientation & accelerometer profile (`[quack.orientation]`, ADR 0013/0017).
@@ -194,6 +197,7 @@ impl Default for QuackCfg {
             cameras: quack_agent::cameras::CamerasConfig::default(),
             go2rtc: None,
             music: quack_agent::music::MusicConfig::default(),
+            screensaver: quack_agent::screensaver::ScreensaverConfig::default(),
             decisions: quack_agent::decisions::DecisionsConfig::default(),
             orientation: crate::ui::orientation::BoardOrientationProfile::default(),
             wake: QuackWakeCfg::default(),
@@ -1443,5 +1447,70 @@ mod tests {
         let agent_loc = c_loc.quack.locale.to_agent_locale();
         assert_eq!(agent_loc.ui_language, "he");
         assert_eq!(agent_loc.spoken_languages, vec!["en", "he", "ru"]);
+    }
+
+    #[test]
+    fn quack_screensaver_config_optional_and_explicit_sources() {
+        let d = tmp("screensaver");
+        let p_legacy = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\n",
+        );
+        let (c_legacy, _) = load(Some(&p_legacy), false).unwrap();
+        assert_eq!(
+            c_legacy.quack.screensaver,
+            quack_agent::screensaver::ScreensaverConfig::default()
+        );
+
+        let p_full = write(
+            &d,
+            r#"
+version = 1
+[quack]
+enabled = true
+
+[quack.screensaver]
+enabled = true
+idle_seconds = 90
+slide_seconds = 30
+style = "diptych"
+album_mix = "shuffle"
+show_clock = false
+show_caption = true
+cache_budget_mib = 128
+respect_sleep_focus = true
+
+[[quack.screensaver.sources]]
+type = "icloud_shared_album"
+id = "family"
+label = "Family"
+token = "${IC}"
+enabled = true
+priority = 10
+poll_minutes = 15
+
+[[quack.screensaver.sources]]
+type = "local_folder"
+id = "local-snaps"
+label = "Local Snaps"
+path = "/tmp/photos"
+enabled = true
+priority = 20
+"#,
+        );
+        let (c_full, _) = load(Some(&p_full), false).unwrap();
+        let ss = &c_full.quack.screensaver;
+        assert!(ss.enabled);
+        assert_eq!(ss.idle_seconds, 90);
+        assert_eq!(ss.slide_seconds, 30);
+        assert_eq!(ss.style, "diptych");
+        assert_eq!(ss.album_mix, "shuffle");
+        assert!(!ss.show_clock);
+        assert!(ss.show_caption);
+        assert_eq!(ss.cache_budget_mib, 128);
+        assert!(ss.respect_sleep_focus);
+        assert_eq!(ss.sources.len(), 2);
+        assert_eq!(ss.sources[0].id(), "family");
+        assert_eq!(ss.sources[1].id(), "local-snaps");
     }
 }

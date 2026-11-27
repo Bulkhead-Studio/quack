@@ -1,0 +1,1245 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+//! Off-UI-thread Photo Screen Saver decoding, Ken Burns slot swapping, idle entry,
+//! Sleep suppression, periodic background album sync, and zero-typing QR phone link.
+
+use std::collections::HashSet;
+use std::net::UdpSocket;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use image::imageops::FilterType;
+use quack_agent::screensaver::{
+    AlbumSummary, DEFAULT_POLL_MINUTES, ScreensaverService, ScreensaverSourceConfig,
+    SlidePresentation, format_slide_subtitle,
+};
+use quack_agent::state::FocusMode;
+use serde_json::json;
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use tokio::sync::mpsc;
+
+use crate::core::Phase;
+use crate::quack_bridge::QuackApplianceController;
+use crate::ui::{Screen, ScreensaverAlbumView, ScreensaverSlideSlotView};
+
+const SINGLE_MAX_EDGE: u32 = 1440;
+const DIPTYCH_MAX_EDGE: u32 = 960;
+const QR_IMAGE_SIZE: usize = 220;
+const EXIT_CLEANUP_DELAY: Duration = Duration::from_millis(450);
+const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlideKey {
+    layout: String,
+    primary_guid: String,
+    primary_preset: usize,
+    secondary_guid: Option<String>,
+    secondary_preset: Option<usize>,
+}
+
+impl SlideKey {
+    fn from_presentation(pres: &SlidePresentation) -> Self {
+        Self {
+            layout: pres.layout.clone(),
+            primary_guid: pres.primary.guid.clone(),
+            primary_preset: pres.primary.motion.preset_index,
+            secondary_guid: pres.secondary.as_ref().map(|s| s.guid.clone()),
+            secondary_preset: pres.secondary.as_ref().map(|s| s.motion.preset_index),
+        }
+    }
+}
+
+pub struct DecodedSlide {
+    pub key: SlideKey,
+    pub presentation: SlidePresentation,
+    pub primary: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    pub secondary: Option<SharedPixelBuffer<Rgba8Pixel>>,
+}
+
+pub enum ScreensaverWorkerMsg {
+    SlideReady(DecodedSlide),
+    SlideEmpty {
+        activate: bool,
+    },
+    QrReady {
+        session_id: String,
+        qr: SharedPixelBuffer<Rgba8Pixel>,
+    },
+    QrFailed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectedScreensaverSettings {
+    revision: u64,
+    enabled: bool,
+    summary: String,
+    show_clock: bool,
+    show_caption: bool,
+    style: String,
+    slide_seconds: u32,
+    idle_seconds: u32,
+    album_mix: String,
+    on_this_day: bool,
+}
+
+pub struct ScreensaverUiState {
+    tx: mpsc::UnboundedSender<ScreensaverWorkerMsg>,
+    rx: mpsc::UnboundedReceiver<ScreensaverWorkerMsg>,
+    decode_in_flight: bool,
+    last_requested_slide_key: Option<SlideKey>,
+    active: bool,
+    paused: bool,
+    active_slot: i32,
+    slide_gen: i32,
+    slide_started_at: Instant,
+    exited_at: Option<Instant>,
+    slots_cleared: bool,
+    started_on_page: Option<String>,
+    started_active_app: Option<String>,
+    last_activity_seq: u64,
+    last_activity_at: Instant,
+    last_focus_mode: Option<FocusMode>,
+    last_projected_settings: Option<ProjectedScreensaverSettings>,
+    last_projected_albums: Option<Vec<ScreensaverAlbumView>>,
+    last_projected_syncing: Option<bool>,
+    last_service_poll: Instant,
+    active_qr_session_id: Option<String>,
+    qr_album_count_at_start: usize,
+    qr_stop_requested: Arc<AtomicBool>,
+    style_changed_since_preview: Arc<AtomicBool>,
+    manual_scrub_flag: Arc<AtomicBool>,
+    undo_toast_flag: Arc<AtomicBool>,
+    has_playable_photos: bool,
+    last_hidden_count: usize,
+    toast_until: Option<Instant>,
+}
+
+impl ScreensaverUiState {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        Self {
+            tx,
+            rx,
+            decode_in_flight: false,
+            last_requested_slide_key: None,
+            active: false,
+            paused: false,
+            active_slot: 0,
+            slide_gen: 0,
+            slide_started_at: now,
+            exited_at: None,
+            slots_cleared: true,
+            started_on_page: None,
+            started_active_app: None,
+            last_activity_seq: crate::ui::screen::user_activity_seq(),
+            last_activity_at: now,
+            last_focus_mode: None,
+            last_projected_settings: None,
+            last_projected_albums: None,
+            last_projected_syncing: None,
+            last_service_poll: now - SERVICE_POLL_INTERVAL,
+            active_qr_session_id: None,
+            qr_album_count_at_start: 0,
+            qr_stop_requested: Arc::new(AtomicBool::new(false)),
+            style_changed_since_preview: Arc::new(AtomicBool::new(false)),
+            manual_scrub_flag: Arc::new(AtomicBool::new(false)),
+            undo_toast_flag: Arc::new(AtomicBool::new(false)),
+            has_playable_photos: false,
+            last_hidden_count: 0,
+            toast_until: None,
+        }
+    }
+
+    pub fn worker_tx(&self) -> mpsc::UnboundedSender<ScreensaverWorkerMsg> {
+        self.tx.clone()
+    }
+
+    pub fn qr_stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.qr_stop_requested)
+    }
+
+    pub fn style_dirty_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.style_changed_since_preview)
+    }
+
+    pub fn manual_scrub_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.manual_scrub_flag)
+    }
+
+    pub fn undo_toast_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.undo_toast_flag)
+    }
+
+    pub fn has_playable_photos(&self) -> bool {
+        self.has_playable_photos
+    }
+
+    fn deactivate(&mut self, screen: &impl Screen) {
+        if self.active {
+            self.active = false;
+            self.paused = false;
+            self.exited_at = Some(Instant::now());
+            self.slots_cleared = false;
+            self.last_requested_slide_key = None;
+            self.started_on_page = None;
+            self.started_active_app = None;
+            self.toast_until = None;
+            self.undo_toast_flag.store(false, Ordering::Release);
+            screen.set_screensaver_toast("", false);
+            screen.set_screensaver_active(false);
+            screen.set_screensaver_paused(false);
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        controller: &Arc<QuackApplianceController>,
+        screen: &impl Screen,
+        phase: Phase,
+        portrait: bool,
+        dirty: bool,
+    ) {
+        let settings = controller.runtime().ctx.settings.get();
+        let page = screen.get_page();
+        let setup_open = screen.get_quack_screensaver_setup_open();
+        let control_open = screen.get_control_open();
+        let jobs_open = screen.get_jobs_sheet_open();
+        let dialog_open = !screen.get_dialog().is_empty();
+        let clock_editor_open = screen.get_clock_editor_open();
+        let voice_active = controller.is_voice_speaking();
+        let video_keeps_awake = screen.get_mirror_active()
+            || crate::ui::webview::visible()
+            || crate::ui::webview::youtube_visible()
+            || matches!(page.as_str(), "cameras" | "youtube" | "quack-youtube");
+        let sound_playing = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .is_some_and(|s| s.playing);
+
+        let activity_seq = crate::ui::screen::user_activity_seq();
+        let activity_changed = activity_seq != self.last_activity_seq;
+        if activity_changed {
+            self.last_activity_seq = activity_seq;
+        }
+        let focus_changed = self.last_focus_mode != Some(settings.focus_mode);
+        if focus_changed {
+            self.last_focus_mode = Some(settings.focus_mode);
+        }
+
+        if activity_changed
+            || focus_changed
+            || phase != Phase::Home
+            || page != "home"
+            || setup_open
+            || control_open
+            || jobs_open
+            || dialog_open
+            || clock_editor_open
+            || voice_active
+            || video_keeps_awake
+            || sound_playing
+        {
+            self.last_activity_at = Instant::now();
+        }
+
+        let page_switched = self
+            .started_on_page
+            .as_deref()
+            .is_some_and(|start_page| start_page != page);
+        let app_switched = self
+            .started_active_app
+            .as_deref()
+            .is_some_and(|start_app| start_app != settings.active_app);
+        let suppressed_now = settings.focus_mode == FocusMode::Sleep
+            || phase != Phase::Home
+            || setup_open
+            || control_open
+            || voice_active
+            || video_keeps_awake
+            || sound_playing;
+
+        if self.active && (suppressed_now || page_switched || app_switched) {
+            controller.runtime().ctx.screensaver.stop();
+            self.deactivate(screen);
+            self.last_activity_at = Instant::now();
+        }
+
+        // 1. Drain completed off-UI-thread slide decodes and QR code renders.
+        let mut cached_status: Option<serde_json::Value> = None;
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                ScreensaverWorkerMsg::SlideReady(decoded) => {
+                    self.decode_in_flight = false;
+                    let still_suppressed = settings.focus_mode == FocusMode::Sleep
+                        || phase != Phase::Home
+                        || screen.get_quack_screensaver_setup_open()
+                        || screen.get_control_open()
+                        || controller.is_voice_speaking();
+                    if still_suppressed {
+                        continue;
+                    }
+                    let status = cached_status.get_or_insert_with(|| {
+                        controller.runtime().ctx.screensaver.status_json(&settings)
+                    });
+                    if status["active"].as_bool() != Some(true) {
+                        continue;
+                    }
+                    let target_slot = if !self.active {
+                        0
+                    } else {
+                        1 - self.active_slot
+                    };
+                    let slot_view = slide_slot_from_decoded(decoded.presentation, decoded.primary, decoded.secondary);
+                    screen.set_screensaver_slot(target_slot, &slot_view);
+                    self.active_slot = target_slot;
+                    self.slide_gen = self.slide_gen.wrapping_add(1);
+                    if self.manual_scrub_flag.swap(false, Ordering::AcqRel) {
+                        screen.set_screensaver_transition_ms(320);
+                    }
+                    screen.set_screensaver_active_slot(self.active_slot);
+                    screen.set_screensaver_slide_gen(self.slide_gen);
+                    self.last_requested_slide_key = Some(decoded.key);
+                    self.slide_started_at = Instant::now();
+                    if !self.active {
+                        self.active = true;
+                        self.exited_at = None;
+                        self.slots_cleared = false;
+                        self.started_on_page = Some(screen.get_page());
+                        self.started_active_app = Some(settings.active_app.clone());
+                        screen.set_screensaver_active(true);
+                    }
+                }
+                ScreensaverWorkerMsg::SlideEmpty { activate } => {
+                    self.decode_in_flight = false;
+                    if activate && !self.active && !suppressed_now {
+                        self.active = true;
+                        self.exited_at = None;
+                        self.slots_cleared = false;
+                        self.started_on_page = Some(screen.get_page());
+                        self.started_active_app = Some(settings.active_app.clone());
+                        self.slide_started_at = Instant::now();
+                        screen.set_screensaver_active(true);
+                    }
+                }
+                ScreensaverWorkerMsg::QrReady { session_id, qr } => {
+                    self.qr_stop_requested.store(false, Ordering::Release);
+                    self.active_qr_session_id = Some(session_id);
+                    self.qr_album_count_at_start = self
+                        .last_projected_albums
+                        .as_ref()
+                        .map_or(0, Vec::len);
+                    screen.set_screensaver_qr(
+                        true,
+                        Some(Image::from_rgba8(qr)),
+                        "Waiting for link from phone…",
+                    );
+                }
+                ScreensaverWorkerMsg::QrFailed(err) => {
+                    self.active_qr_session_id = None;
+                    screen.set_screensaver_qr(true, None, &format!("QR link unavailable: {err}"));
+                }
+            }
+        }
+
+        // 2. Periodically (or when dirty) project ScreensaverService & settings to Slint.
+        let qr_watching = self.active_qr_session_id.is_some();
+        if dirty || qr_watching || self.last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL {
+            self.last_service_poll = Instant::now();
+            self.sync_from_service(
+                controller,
+                screen,
+                &settings,
+                portrait,
+                suppressed_now,
+                cached_status,
+            );
+        }
+
+        // 3. Automatic slide cadence while active & unpaused.
+        let slide_secs = settings.screensaver_slide_seconds.max(5);
+        if self.active
+            && !self.paused
+            && !self.decode_in_flight
+            && self.slide_started_at.elapsed() >= Duration::from_secs(u64::from(slide_secs))
+        {
+            self.dispatch_next_slide(
+                controller,
+                screen,
+                portrait,
+                settings.screensaver_style.clone(),
+            );
+        }
+
+        // 4. Expire Hide / Undo toast once its timeout elapses.
+        if self.toast_until.is_some_and(|until| Instant::now() >= until) {
+            self.toast_until = None;
+            screen.set_screensaver_toast("", false);
+        }
+
+        // 5. Automatic idle entry on the Clock page (never in Sleep focus).
+        let on_clock_page = page == "home"
+            && !setup_open
+            && !control_open
+            && !jobs_open
+            && !dialog_open
+            && !clock_editor_open;
+        if !self.active
+            && !self.decode_in_flight
+            && settings.screensaver_enabled
+            && settings.screensaver_idle_seconds > 0
+            && phase == Phase::Home
+            && on_clock_page
+            && settings.focus_mode != FocusMode::Sleep
+            && !voice_active
+            && !video_keeps_awake
+            && !sound_playing
+            && self.last_activity_at.elapsed()
+                >= Duration::from_secs(u64::from(settings.screensaver_idle_seconds))
+        {
+            self.dispatch_start(
+                controller,
+                screen,
+                portrait,
+                settings.screensaver_style.clone(),
+                settings.screensaver_album_mix.clone(),
+                settings.screensaver_on_this_day,
+            );
+        }
+
+        // 6. Free ~8 MiB RGBA textures 450 ms after the exit transition finishes.
+        if !self.active
+            && !self.slots_cleared
+            && self
+                .exited_at
+                .is_some_and(|at| at.elapsed() >= EXIT_CLEANUP_DELAY)
+        {
+            screen.clear_screensaver_slots();
+            self.slots_cleared = true;
+        }
+    }
+
+    fn sync_from_service(
+        &mut self,
+        controller: &Arc<QuackApplianceController>,
+        screen: &impl Screen,
+        settings: &quack_agent::state::DeviceSettings,
+        portrait: bool,
+        suppressed_now: bool,
+        cached_status: Option<serde_json::Value>,
+    ) {
+        let svc = &controller.runtime().ctx.screensaver;
+        let status = cached_status.unwrap_or_else(|| svc.status_json(settings));
+        let svc_active = status["active"].as_bool().unwrap_or(false);
+        let svc_paused = status["paused"].as_bool().unwrap_or(false);
+        let hidden_count = status["hidden_count"].as_u64().unwrap_or(0) as usize;
+        screen.set_screensaver_hidden_count(hidden_count as i32);
+        if svc_active {
+            if hidden_count > self.last_hidden_count {
+                self.undo_toast_flag.store(false, Ordering::Release);
+                screen.set_screensaver_toast("Photo hidden", true);
+                self.toast_until = Some(Instant::now() + Duration::from_secs(5));
+            } else if hidden_count < self.last_hidden_count
+                || self.undo_toast_flag.swap(false, Ordering::AcqRel)
+            {
+                self.undo_toast_flag.store(false, Ordering::Release);
+                screen.set_screensaver_toast("Photo restored", false);
+                self.toast_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+        } else {
+            self.undo_toast_flag.store(false, Ordering::Release);
+            if self.toast_until.take().is_some() {
+                screen.set_screensaver_toast("", false);
+            }
+        }
+        self.last_hidden_count = hidden_count;
+
+        let effective_style = status["style"]
+            .as_str()
+            .unwrap_or(&settings.screensaver_style)
+            .to_string();
+        let selected_ids: Vec<String> = serde_json::from_value(status["selected_albums"].clone())
+            .unwrap_or_default();
+        let albums: Vec<AlbumSummary> =
+            serde_json::from_value(status["albums"].clone()).unwrap_or_default();
+        self.has_playable_photos = albums.iter().any(|a| a.enabled && a.photo_count > 0);
+        let current_slide: Option<SlidePresentation> =
+            serde_json::from_value(status["current_slide"].clone()).ok();
+
+        let syncing = controller.screensaver_syncing();
+        if self.last_projected_syncing != Some(syncing) {
+            self.last_projected_syncing = Some(syncing);
+            screen.set_screensaver_syncing(syncing);
+        }
+
+        let static_ids: HashSet<&str> = svc.config().sources.iter().map(|s| s.id()).collect();
+        let album_views: Vec<ScreensaverAlbumView> = albums
+            .iter()
+            .map(|a| {
+                let selected = a.enabled
+                    && (selected_ids.is_empty() || selected_ids.iter().any(|id| id == &a.id));
+                let row_status = if syncing && a.enabled {
+                    "Syncing".to_string()
+                } else if a.last_error.is_some() {
+                    "Sync issue".to_string()
+                } else if a.last_sync_epoch.is_none() && a.photo_count == 0 {
+                    "Waiting to sync".to_string()
+                } else if a.cached_count < a.photo_count {
+                    format!("{} ready", a.cached_count)
+                } else {
+                    "Ready".to_string()
+                };
+                let removable = !static_ids.contains(a.id.as_str())
+                    && a.id != "demo-landscapes"
+                    && a.id != "demo-portraits";
+                ScreensaverAlbumView {
+                    id: a.id.clone(),
+                    label: a.label.clone(),
+                    photo_count: a.photo_count as i32,
+                    selected,
+                    status: row_status,
+                    removable,
+                }
+            })
+            .collect();
+        if self.last_projected_albums.as_ref() != Some(&album_views) {
+            self.last_projected_albums = Some(album_views.clone());
+            screen.set_screensaver_albums(&album_views);
+        }
+
+        let summary = format_screensaver_summary(
+            settings.screensaver_enabled,
+            settings.screensaver_slide_seconds,
+            &settings.screensaver_album_mix,
+            &albums,
+            &selected_ids,
+        );
+        let projected = ProjectedScreensaverSettings {
+            revision: settings.revision,
+            enabled: settings.screensaver_enabled,
+            summary: summary.clone(),
+            show_clock: settings.screensaver_show_clock,
+            show_caption: settings.screensaver_show_caption,
+            style: effective_style.clone(),
+            slide_seconds: settings.screensaver_slide_seconds,
+            idle_seconds: settings.screensaver_idle_seconds,
+            album_mix: settings.screensaver_album_mix.clone(),
+            on_this_day: settings.screensaver_on_this_day,
+        };
+        if self.last_projected_settings.as_ref() != Some(&projected) {
+            if self
+                .last_projected_settings
+                .as_ref()
+                .is_none_or(|p| p.on_this_day != settings.screensaver_on_this_day)
+                && svc.on_this_day_priority() != settings.screensaver_on_this_day
+            {
+                let svc_bg = Arc::clone(svc);
+                let dirty_bg = controller.ui_dirty_flag();
+                let otd = settings.screensaver_on_this_day;
+                let mix = settings.screensaver_album_mix.clone();
+                controller.tokio_handle().spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        svc_bg.set_on_this_day_priority(otd, &mix)
+                    })
+                    .await;
+                    dirty_bg.store(true, Ordering::Release);
+                });
+            }
+            self.last_projected_settings = Some(projected);
+            let slide_ms = (settings.screensaver_slide_seconds.max(5) as i32) * 1000;
+            screen.set_screensaver_settings(
+                settings.screensaver_enabled,
+                &summary,
+                settings.screensaver_show_clock,
+                settings.screensaver_show_caption,
+                &effective_style,
+                settings.screensaver_slide_seconds as i32,
+                settings.screensaver_idle_seconds as i32,
+                &settings.screensaver_album_mix,
+                settings.screensaver_on_this_day,
+                slide_ms,
+            );
+        }
+
+        // Watch active QR link session for completion from phone.
+        if let Some(ref _sid) = self.active_qr_session_id
+            && status["qr_link"].is_null()
+        {
+            self.active_qr_session_id = None;
+            if self.qr_stop_requested.swap(false, Ordering::AcqRel) {
+                // User manually dismissed QR sheet.
+            } else if albums.len() > self.qr_album_count_at_start {
+                screen.set_screensaver_qr(false, None, "Album linked!");
+                controller.trigger_screensaver_sync();
+            } else {
+                screen.set_screensaver_qr(
+                    screen.get_quack_screensaver_qr_open(),
+                    None,
+                    "QR link expired · Tap + Add Album to try again",
+                );
+            }
+        }
+
+        if !svc_active && self.active {
+            self.deactivate(screen);
+            return;
+        }
+
+        if svc_active && !suppressed_now {
+            if svc_paused != self.paused {
+                self.paused = svc_paused;
+                screen.set_screensaver_paused(svc_paused);
+                if !svc_paused {
+                    self.slide_started_at = Instant::now();
+                }
+            }
+            if let Some(pres) = current_slide {
+                let key = SlideKey::from_presentation(&pres);
+                if Some(&key) != self.last_requested_slide_key.as_ref() && !self.decode_in_flight {
+                    self.decode_in_flight = true;
+                    self.last_requested_slide_key = Some(key);
+                    let svc = Arc::clone(&controller.runtime().ctx.screensaver);
+                    let tx = self.tx.clone();
+                    let dirty = controller.ui_dirty_flag();
+                    controller.tokio_handle().spawn(async move {
+                        let msg =
+                            hydrate_and_decode_slide(svc, pres, portrait, effective_style, false)
+                                .await;
+                        let _ = tx.send(msg);
+                        dirty.store(true, Ordering::Release);
+                    });
+                }
+            } else if !self.active && !self.decode_in_flight {
+                self.active = true;
+                self.exited_at = None;
+                self.slots_cleared = false;
+                self.started_on_page = Some(screen.get_page());
+                self.started_active_app = Some(settings.active_app.clone());
+                self.slide_started_at = Instant::now();
+                screen.set_screensaver_active(true);
+            }
+        }
+    }
+
+    fn dispatch_start(
+        &mut self,
+        controller: &Arc<QuackApplianceController>,
+        screen: &impl Screen,
+        portrait: bool,
+        style: String,
+        album_mix: String,
+        on_this_day: bool,
+    ) {
+        if !self.manual_scrub_flag.load(Ordering::Acquire) {
+            screen.set_screensaver_transition_ms(1400);
+        }
+        self.decode_in_flight = true;
+        let svc = Arc::clone(&controller.runtime().ctx.screensaver);
+        let tx = self.tx.clone();
+        let dirty = controller.ui_dirty_flag();
+        controller.tokio_handle().spawn(async move {
+            let start_svc = Arc::clone(&svc);
+            let style_for_start = style.clone();
+            let start_res = tokio::task::spawn_blocking(move || {
+                start_svc.start_with_on_this_day(
+                    None,
+                    None,
+                    portrait,
+                    &style_for_start,
+                    &album_mix,
+                    on_this_day,
+                )
+            })
+            .await;
+            let msg = match start_res {
+                Ok(Ok(Some(pres))) => {
+                    hydrate_and_decode_slide(svc, pres, portrait, style, true).await
+                }
+                Ok(Ok(None)) => ScreensaverWorkerMsg::SlideEmpty { activate: true },
+                Ok(Err(err)) => {
+                    log::warn!("screensaver auto-start failed: {err}");
+                    ScreensaverWorkerMsg::SlideEmpty { activate: false }
+                }
+                Err(err) => {
+                    log::warn!("screensaver auto-start task failed: {err}");
+                    ScreensaverWorkerMsg::SlideEmpty { activate: false }
+                }
+            };
+            let _ = tx.send(msg);
+            dirty.store(true, Ordering::Release);
+        });
+    }
+
+    fn dispatch_next_slide(
+        &mut self,
+        controller: &Arc<QuackApplianceController>,
+        screen: &impl Screen,
+        portrait: bool,
+        default_style: String,
+    ) {
+        self.manual_scrub_flag.store(false, Ordering::Release);
+        screen.set_screensaver_transition_ms(1400);
+        self.decode_in_flight = true;
+        let svc = Arc::clone(&controller.runtime().ctx.screensaver);
+        let tx = self.tx.clone();
+        let dirty = controller.ui_dirty_flag();
+        controller.tokio_handle().spawn(async move {
+            let next_svc = Arc::clone(&svc);
+            let style_for_next = default_style.clone();
+            let next_res = tokio::task::spawn_blocking(move || {
+                next_svc.next_slide(portrait, &style_for_next)
+            })
+            .await;
+            let msg = match next_res {
+                Ok(Some(pres)) => {
+                    hydrate_and_decode_slide(svc, pres, portrait, default_style, false).await
+                }
+                Ok(None) | Err(_) => ScreensaverWorkerMsg::SlideEmpty { activate: false },
+            };
+            let _ = tx.send(msg);
+            dirty.store(true, Ordering::Release);
+        });
+    }
+}
+
+async fn hydrate_and_decode_slide(
+    svc: Arc<ScreensaverService>,
+    pres: SlidePresentation,
+    portrait: bool,
+    style: String,
+    activate_on_empty: bool,
+) -> ScreensaverWorkerMsg {
+    let Some(hydrated) = svc.hydrate_slide(pres, portrait, &style).await else {
+        return ScreensaverWorkerMsg::SlideEmpty {
+            activate: activate_on_empty,
+        };
+    };
+    let key = SlideKey::from_presentation(&hydrated);
+    match tokio::task::spawn_blocking(move || {
+        let (primary, secondary) = decode_slide_off_thread(&hydrated);
+        (hydrated, primary, secondary)
+    })
+    .await
+    {
+        Ok((presentation, primary, secondary)) => ScreensaverWorkerMsg::SlideReady(DecodedSlide {
+            key,
+            presentation,
+            primary,
+            secondary,
+        }),
+        Err(_) => ScreensaverWorkerMsg::SlideEmpty {
+            activate: activate_on_empty,
+        },
+    }
+}
+
+pub fn wire_screensaver_callbacks(
+    screen: &impl Screen,
+    controller: Arc<QuackApplianceController>,
+    worker_tx: mpsc::UnboundedSender<ScreensaverWorkerMsg>,
+    qr_stop_flag: Arc<AtomicBool>,
+    style_dirty_flag: Arc<AtomicBool>,
+    manual_scrub_flag: Arc<AtomicBool>,
+    undo_toast_flag: Arc<AtomicBool>,
+) {
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_exit(move || {
+            c.invoke_touch("screensaver.stop", json!({}));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        let scrub = Arc::clone(&manual_scrub_flag);
+        screen.on_quack_screensaver_next(move || {
+            scrub.store(true, Ordering::Release);
+            c.invoke_touch("screensaver.next", json!({}));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        let scrub = Arc::clone(&manual_scrub_flag);
+        screen.on_quack_screensaver_prev(move || {
+            scrub.store(true, Ordering::Release);
+            c.invoke_touch("screensaver.prev", json!({}));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_toggle_pause(move || {
+            c.invoke_touch("screensaver.pause", json!({}));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        let scrub = Arc::clone(&manual_scrub_flag);
+        screen.on_quack_screensaver_hide_current(move || {
+            scrub.store(true, Ordering::Release);
+            c.invoke_touch("screensaver.hide_current", json!({}));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        let scrub = Arc::clone(&manual_scrub_flag);
+        let undo_toast = Arc::clone(&undo_toast_flag);
+        screen.on_quack_screensaver_undo_hide(move || {
+            scrub.store(true, Ordering::Release);
+            undo_toast.store(true, Ordering::Release);
+            c.invoke_touch("screensaver.unhide_last", json!({}));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_restore_hidden(move || {
+            c.invoke_touch("screensaver.restore_hidden", json!({}));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_enabled_changed(move |enabled| {
+            c.invoke_touch("settings.patch", json!({ "screensaver_enabled": enabled }));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_open_setup(move || {
+            c.invoke_touch("screensaver.stop", json!({}));
+            c.mark_ui_dirty();
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_slide_seconds_changed(move |secs| {
+            c.invoke_touch(
+                "settings.patch",
+                json!({ "screensaver_slide_seconds": secs.clamp(5, 300) }),
+            );
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_idle_seconds_changed(move |secs| {
+            c.invoke_touch(
+                "settings.patch",
+                json!({ "screensaver_idle_seconds": secs.clamp(0, 3600) }),
+            );
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        let style_dirty = Arc::clone(&style_dirty_flag);
+        screen.on_quack_screensaver_style_changed(move |style| {
+            style_dirty.store(true, Ordering::Release);
+            c.invoke_touch("settings.patch", json!({ "screensaver_style": style }));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_mix_mode_changed(move |mix| {
+            c.invoke_touch("settings.patch", json!({ "screensaver_album_mix": mix }));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        let style_dirty = Arc::clone(&style_dirty_flag);
+        screen.on_quack_screensaver_on_this_day_changed(move |enabled| {
+            style_dirty.store(true, Ordering::Release);
+            c.invoke_touch("settings.patch", json!({ "screensaver_on_this_day": enabled }));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_album_toggled(move |album_id| {
+            let svc = &c.runtime().ctx.screensaver;
+            let settings = c.runtime().ctx.settings.get();
+            let status = svc.status_json(&settings);
+            let albums: Vec<AlbumSummary> =
+                serde_json::from_value(status["albums"].clone()).unwrap_or_default();
+            let enabled_ids: Vec<String> = albums
+                .iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.id.clone())
+                .collect();
+            let current: Vec<String> =
+                serde_json::from_value(status["selected_albums"].clone()).unwrap_or_default();
+            let mut next_ids: Vec<String> = if current.is_empty() {
+                enabled_ids.clone()
+            } else {
+                current
+            };
+            if let Some(pos) = next_ids.iter().position(|id| id == &album_id) {
+                if next_ids.len() > 1 {
+                    next_ids.remove(pos);
+                }
+            } else if enabled_ids.iter().any(|id| id == &album_id) {
+                next_ids.push(album_id);
+            }
+            c.invoke_touch("screensaver.set_albums", json!({ "album_ids": next_ids }));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_album_removed(move |album_id| {
+            c.invoke_touch("screensaver.remove_album", json!({ "album_id": album_id }));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        let tx = worker_tx;
+        let stop_flag = Arc::clone(&qr_stop_flag);
+        screen.on_quack_screensaver_start_qr_link(move || {
+            stop_flag.store(false, Ordering::Release);
+            let svc = Arc::clone(&c.runtime().ctx.screensaver);
+            let tx = tx.clone();
+            let dirty = c.ui_dirty_flag();
+            c.tokio_handle().spawn(async move {
+                let ip = detect_lan_ipv4();
+                match svc.start_qr_link_session(Some(&ip)).await {
+                    Ok(session) => {
+                        let url = session.url.clone();
+                        let qr = tokio::task::spawn_blocking(move || {
+                            encode_qr_rgba(&url, QR_IMAGE_SIZE)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(qr) = qr {
+                            let _ = tx.send(ScreensaverWorkerMsg::QrReady {
+                                session_id: session.session_id,
+                                qr,
+                            });
+                        } else {
+                            let _ = tx.send(ScreensaverWorkerMsg::QrFailed(
+                                "failed to encode QR bitmap".into(),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(ScreensaverWorkerMsg::QrFailed(err.to_string()));
+                    }
+                }
+                dirty.store(true, Ordering::Release);
+            });
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        let stop_flag = Arc::clone(&qr_stop_flag);
+        screen.on_quack_screensaver_stop_qr_link(move || {
+            stop_flag.store(true, Ordering::Release);
+            c.runtime().ctx.screensaver.stop_qr_link_session();
+            c.mark_ui_dirty();
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_sync_now(move || {
+            c.trigger_screensaver_sync_via_tool();
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        let style_dirty = Arc::clone(&style_dirty_flag);
+        screen.on_quack_screensaver_preview(move || {
+            let need_next = style_dirty.swap(false, Ordering::AcqRel);
+            c.invoke_touch("screensaver.start", json!({}));
+            if need_next {
+                c.invoke_touch("screensaver.next", json!({}));
+            }
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        let stop_flag = Arc::clone(&qr_stop_flag);
+        screen.on_quack_screensaver_setup_closed(move || {
+            stop_flag.store(true, Ordering::Release);
+            c.runtime().ctx.screensaver.stop_qr_link_session();
+            c.mark_ui_dirty();
+        });
+    }
+}
+
+pub fn spawn_periodic_sync(
+    tokio_rt: &tokio::runtime::Runtime,
+    svc: Arc<ScreensaverService>,
+    syncing: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    ui_dirty: Arc<AtomicBool>,
+) {
+    tokio_rt.spawn(async move {
+        // Defer initial sync briefly so startup stays snappy.
+        tokio::select! {
+            _ = notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+        loop {
+            if !svc.all_sources().is_empty() {
+                syncing.store(true, Ordering::Release);
+                ui_dirty.store(true, Ordering::Release);
+                if let Err(err) = svc.sync_all().await {
+                    log::warn!("screensaver periodic sync failed: {err}");
+                }
+                syncing.store(false, Ordering::Release);
+                ui_dirty.store(true, Ordering::Release);
+            }
+            let poll_mins = min_poll_minutes(&svc.all_sources());
+            tokio::select! {
+                _ = notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(u64::from(poll_mins) * 60)) => {}
+            }
+        }
+    });
+}
+
+fn min_poll_minutes(sources: &[ScreensaverSourceConfig]) -> u32 {
+    sources
+        .iter()
+        .filter(|s| s.enabled())
+        .filter_map(|s| match s {
+            ScreensaverSourceConfig::IcloudSharedAlbum { poll_minutes, .. }
+            | ScreensaverSourceConfig::GooglePhotosSharedAlbum { poll_minutes, .. }
+            | ScreensaverSourceConfig::HttpPlugin { poll_minutes, .. } => {
+                Some((*poll_minutes).max(1))
+            }
+            ScreensaverSourceConfig::LocalFolder { .. } => None,
+        })
+        .min()
+        .unwrap_or(DEFAULT_POLL_MINUTES)
+}
+
+pub fn format_screensaver_summary(
+    enabled: bool,
+    slide_seconds: u32,
+    album_mix: &str,
+    albums: &[AlbumSummary],
+    selected_ids: &[String],
+) -> String {
+    if !enabled {
+        return match albums.len() {
+            0 => "Off".to_string(),
+            1 => "Off · 1 album".to_string(),
+            n => format!("Off · {n} albums"),
+        };
+    }
+    if albums.is_empty() {
+        return "Add a photo album".to_string();
+    }
+    let active: Vec<&AlbumSummary> = albums
+        .iter()
+        .filter(|a| a.enabled && (selected_ids.is_empty() || selected_ids.iter().any(|s| s == &a.id)))
+        .collect();
+    if active.is_empty() {
+        return "Add a photo album".to_string();
+    }
+    if active.len() == 1 {
+        return format!("{} · {}s", active[0].label, slide_seconds);
+    }
+    let mix_label = if album_mix.eq_ignore_ascii_case("shuffle") {
+        "Shuffle"
+    } else {
+        "Alternate"
+    };
+    format!("{} albums · {}s · {mix_label}", active.len(), slide_seconds)
+}
+
+fn slide_slot_from_decoded(
+    pres: SlidePresentation,
+    primary: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    secondary: Option<SharedPixelBuffer<Rgba8Pixel>>,
+) -> ScreensaverSlideSlotView {
+    let m = &pres.primary.motion;
+    let map_pan = |v: f32| ((0.5 - v) * 2.0).clamp(-1.0, 1.0);
+    let subtitle = format_slide_subtitle(
+        &pres.primary.location_label,
+        pres.primary.taken_at_epoch,
+        &pres.primary.album_label,
+    );
+    ScreensaverSlideSlotView {
+        image: primary.map(Image::from_rgba8).unwrap_or_default(),
+        image_secondary: secondary.map(Image::from_rgba8).unwrap_or_default(),
+        diptych: pres.layout == "diptych",
+        caption: pres.primary.caption,
+        album_label: subtitle,
+        memory_badge: pres.primary.memory_badge,
+        start_scale: m.start_scale,
+        end_scale: m.end_scale,
+        start_x: map_pan(m.start_x),
+        end_x: map_pan(m.end_x),
+        start_y: map_pan(m.start_y),
+        end_y: map_pan(m.end_y),
+    }
+}
+
+pub fn decode_slide_off_thread(
+    pres: &SlidePresentation,
+) -> (
+    Option<SharedPixelBuffer<Rgba8Pixel>>,
+    Option<SharedPixelBuffer<Rgba8Pixel>>,
+) {
+    let max_edge = if pres.layout == "diptych" {
+        DIPTYCH_MAX_EDGE
+    } else {
+        SINGLE_MAX_EDGE
+    };
+    let primary = decode_photo_path(&pres.primary.asset_path, max_edge);
+    let secondary = pres
+        .secondary
+        .as_ref()
+        .and_then(|sec| decode_photo_path(&sec.asset_path, max_edge));
+    (primary, secondary)
+}
+
+fn decode_photo_path(path: &Path, max_edge: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let resized = if img.width() > max_edge || img.height() > max_edge {
+        img.resize(max_edge, max_edge, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+        rgba.as_raw(),
+        width,
+        height,
+    ))
+}
+
+pub fn detect_lan_ipv4() -> String {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("1.1.1.1:80").is_ok()
+        && let Ok(addr) = sock.local_addr()
+    {
+        let ip = addr.ip();
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            return ip.to_string();
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+pub fn encode_qr_rgba(text: &str, target_size: usize) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+    let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
+    let side = qr.size().max(1) as usize;
+    let quiet = 2usize;
+    let total = side + quiet * 2;
+    let scale = (target_size / total).max(1);
+    let size = target_size.max(total * scale);
+    let off = (size - side * scale) / 2;
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(size as u32, size as u32);
+    let pixels = buf.make_mut_slice();
+    for px in pixels.iter_mut() {
+        *px = Rgba8Pixel {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+    }
+    for my in 0..side {
+        for mx in 0..side {
+            if qr.get_module(mx as i32, my as i32) {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = off + mx * scale + dx;
+                        let py = off + my * scale + dy;
+                        pixels[py * size + px] = Rgba8Pixel {
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                            a: 255,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_bitmap_is_220x220_white_bordered_and_contains_black_modules() {
+        let qr = encode_qr_rgba("http://192.0.2.50:43210/screensaver/link?s=0123456789abcdef", 220)
+            .expect("qr bitmap");
+        assert_eq!(qr.width(), 220);
+        assert_eq!(qr.height(), 220);
+        // Top-left corner must be pure white border.
+        assert_eq!(
+            qr.as_slice()[0],
+            Rgba8Pixel {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255
+            }
+        );
+        // Must contain dark modules.
+        assert!(qr.as_slice().iter().any(|&px| {
+            px == Rgba8Pixel {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255
+            }
+        }));
+    }
+
+    #[test]
+    fn summary_formatting_is_concise_and_secret_free() {
+        assert_eq!(
+            format_screensaver_summary(false, 18, "alternate", &[], &[]),
+            "Off"
+        );
+        let one = vec![AlbumSummary {
+            id: "fam".into(),
+            label: "Family Favorites".into(),
+            kind: "icloud_shared_album".into(),
+            enabled: true,
+            priority: 10,
+            photo_count: 12,
+            cached_count: 12,
+            last_sync_epoch: Some(1),
+            last_error: None,
+        }];
+        assert_eq!(
+            format_screensaver_summary(false, 18, "alternate", &one, &[]),
+            "Off · 1 album"
+        );
+        assert_eq!(
+            format_screensaver_summary(true, 18, "alternate", &one, &[]),
+            "Family Favorites · 18s"
+        );
+        assert_eq!(
+            format_screensaver_summary(true, 18, "alternate", &[], &[]),
+            "Add a photo album"
+        );
+        let two = vec![
+            one[0].clone(),
+            AlbumSummary {
+                id: "trips".into(),
+                label: "Trips".into(),
+                kind: "local_folder".into(),
+                enabled: true,
+                priority: 20,
+                photo_count: 8,
+                cached_count: 8,
+                last_sync_epoch: Some(1),
+                last_error: None,
+            },
+        ];
+        assert_eq!(
+            format_screensaver_summary(true, 30, "shuffle", &two, &[]),
+            "2 albums · 30s · Shuffle"
+        );
+    }
+}
