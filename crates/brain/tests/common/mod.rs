@@ -245,6 +245,95 @@ fn answer(f: &Fake, cmd: &Value) -> Result<Value, String> {
     )
 }
 
+fn ws_accept_response(req_bytes: &[u8]) -> String {
+    let req = String::from_utf8_lossy(req_bytes);
+    let key = req
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| val.trim())
+        })
+        .unwrap_or("");
+    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut input = Vec::with_capacity(key.len() + WS_GUID.len());
+    input.extend_from_slice(key.as_bytes());
+    input.extend_from_slice(WS_GUID.as_bytes());
+
+    let mut h0 = 0x6745_2301u32;
+    let mut h1 = 0xEFCD_AB89u32;
+    let mut h2 = 0x98BA_DCFEu32;
+    let mut h3 = 0x1032_5476u32;
+    let mut h4 = 0xC3D2_E1F0u32;
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(input.len() + 72);
+    msg.extend_from_slice(&input);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    let mut digest = [0u8; 20];
+    for (dst, val) in digest.chunks_exact_mut(4).zip([h0, h1, h2, h3, h4]) {
+        dst.copy_from_slice(&val.to_be_bytes());
+    }
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut accept = String::new();
+    for chunk in digest.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | (b[2] as u32);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                accept.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                accept.push('=');
+            }
+        }
+    }
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    )
+}
+
 /// A fake Home Assistant: any number of commands on each connection, answered in order.
 pub fn fake_ha(f: Fake) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -267,7 +356,8 @@ pub fn fake_ha(f: Fake) -> String {
                     }
                     req.extend_from_slice(&b[..n]);
                 }
-                let _ = s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+                let resp = ws_accept_response(&req);
+                let _ = s.write_all(resp.as_bytes());
                 ws_send(&mut s, &json!({"type": "auth_required"}));
                 if ws_read(&mut s).is_none() {
                     return;
