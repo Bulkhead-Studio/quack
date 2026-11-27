@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,7 +26,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::cameras::{
     CameraDescriptor, CameraError, CameraLayout, CameraSourceKind, RtspTransport,
-    expand_url_secrets, fetch_snapshot, parse_go2rtc_streams, resolve_rtsp_url,
+    expand_url_secrets, fetch_snapshot, parse_go2rtc_streams, parse_http_url_literal,
+    parse_rtsp_url_literal, resolve_rtsp_url,
 };
 use crate::home_ha::{DEFAULT_HA_AREA_CACHE_TTL, HaTokenProvider};
 use crate::policy::sanitize_text;
@@ -667,9 +669,88 @@ async fn get_bytes_limited(
 fn new_http_client() -> Client {
     ensure_rustls_crypto_provider();
     Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(PROVIDER_TIMEOUT)
         .build()
         .unwrap_or_else(|_| Client::new())
+}
+
+fn ipv6_to_ipv4_mapped(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    match v6.segments() {
+        [0, 0, 0, 0, 0, 0xffff, hi, lo] => {
+            let [a, b] = hi.to_be_bytes();
+            let [c, d] = lo.to_be_bytes();
+            Some(std::net::Ipv4Addr::new(a, b, c, d))
+        }
+        _ => None,
+    }
+}
+
+fn parse_url_host_ip(host: &str) -> Option<IpAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().ok()
+}
+
+fn is_forbidden_plugin_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || (!allow_loopback && v4.is_loopback())
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = ipv6_to_ipv4_mapped(v6) {
+                return is_forbidden_plugin_ip(IpAddr::V4(v4), allow_loopback);
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_unspecified()
+                || is_link_local
+                || v6.is_multicast()
+                || (!allow_loopback && v6.is_loopback())
+        }
+    }
+}
+
+fn url_is_loopback(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Some(ip) = parse_url_host_ip(host) {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || ipv6_to_ipv4_mapped(v6).is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost")
+}
+
+fn is_safe_plugin_http_target(url: &Url, allow_loopback: bool) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Some(ip) = parse_url_host_ip(host) {
+        return !is_forbidden_plugin_ip(ip, allow_loopback);
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    !lower.is_empty()
+        && (allow_loopback || (lower != "localhost" && !lower.ends_with(".localhost")))
+}
+
+fn same_http_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 /// Simple wildcard matcher supporting `*` and `?` (case-insensitive).
@@ -1679,14 +1760,22 @@ impl CameraProvider for HttpPluginProvider {
                     .or_else(|| Some(cam.main_url.as_str()).filter(|u| !u.is_empty())),
             };
             if let Some(raw) = static_url {
+                if raw.contains("${") {
+                    return Err(CameraError::InvalidUrl);
+                }
                 if raw.starts_with("rtsp://") || raw.starts_with("rtsps://") {
                     return Ok(Some(StreamTransport::Rtsp {
-                        url: resolve_rtsp_url(raw)?,
+                        url: parse_rtsp_url_literal(raw)?,
                         protocol: cam.rtsp_transport,
                     }));
                 } else if raw.starts_with("http://") || raw.starts_with("https://") {
+                    let url = parse_http_url_literal(raw)?;
+                    let base = parse_http_url(&self.base_url)?;
+                    if !is_safe_plugin_http_target(&url, url_is_loopback(&base)) {
+                        return Err(CameraError::InvalidUrl);
+                    }
                     return Ok(Some(StreamTransport::Hls {
-                        url: parse_http_url(raw)?,
+                        url,
                         expires_at: None,
                         auth_header: None,
                     }));
@@ -1705,18 +1794,28 @@ impl CameraProvider for HttpPluginProvider {
         let body = get_bytes_limited(req, MAX_DISCOVERY_BYTES).await?;
         let parsed: PluginStreamResponse =
             serde_json::from_slice(&body).map_err(|_| CameraError::Discovery)?;
+        if parsed.url.contains("${") {
+            return Err(CameraError::InvalidUrl);
+        }
         match parsed.transport.to_ascii_lowercase().as_str() {
             "rtsp" | "rtsps" => Ok(Some(StreamTransport::Rtsp {
-                url: resolve_rtsp_url(&parsed.url)?,
+                url: parse_rtsp_url_literal(&parsed.url)?,
                 protocol: parsed.rtsp_transport,
             })),
-            "hls" | "http" | "https" => Ok(Some(StreamTransport::Hls {
-                url: parse_http_url(&parsed.url)?,
-                expires_at: parsed
-                    .expires_in_seconds
-                    .map(|secs| Instant::now() + Duration::from_secs(secs.max(15))),
-                auth_header: None,
-            })),
+            "hls" | "http" | "https" => {
+                let stream_url = parse_http_url_literal(&parsed.url)?;
+                let base = parse_http_url(&self.base_url)?;
+                if !is_safe_plugin_http_target(&stream_url, url_is_loopback(&base)) {
+                    return Err(CameraError::InvalidUrl);
+                }
+                Ok(Some(StreamTransport::Hls {
+                    url: stream_url,
+                    expires_at: parsed
+                        .expires_in_seconds
+                        .map(|secs| Instant::now() + Duration::from_secs(secs.max(15))),
+                    auth_header: None,
+                }))
+            }
             _ => Err(CameraError::InvalidUrl),
         }
     }
@@ -1730,8 +1829,20 @@ impl CameraProvider for HttpPluginProvider {
                 .and_then(|c| c.snapshot_url.clone())
         };
         if let Some(static_snap) = static_snap {
-            let url = parse_http_url(&static_snap)?;
-            let req = self.apply_auth(self.client.get(url))?;
+            if static_snap.contains("${") {
+                return Err(CameraError::InvalidUrl);
+            }
+            let url = parse_http_url_literal(&static_snap)?;
+            let base = parse_http_url(&self.base_url)?;
+            if !is_safe_plugin_http_target(&url, url_is_loopback(&base)) {
+                return Err(CameraError::InvalidUrl);
+            }
+            let builder = self.client.get(url.clone());
+            let req = if same_http_origin(&url, &base) {
+                self.apply_auth(builder)?
+            } else {
+                builder
+            };
             return get_bytes_limited(req, MAX_SNAPSHOT_BYTES).await;
         }
         if external_id.is_empty() || external_id.contains('/') || external_id.contains("..") {
@@ -3136,5 +3247,110 @@ mod tests {
         assert_eq!(list, vec![preset]);
         assert!(reopened.delete("nursery_entrance").unwrap());
         assert!(reopened.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_plugin_provider_blocks_env_expansion_and_pins_auth_to_origin() {
+        // Use an existing read-only environment variable (avoid mutating process env in parallel tests).
+        let secret_env_name = "PATH";
+        let auth_env_name = "PATH";
+
+        // Cross-origin snapshot server that records whether an Authorization header was leaked.
+        let snap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let snap_addr = snap_listener.local_addr().unwrap();
+        let saw_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_auth_srv = Arc::clone(&saw_auth);
+        let snap_srv = tokio::spawn(async move {
+            let (mut sock, _) = snap_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            if req.contains("authorization:") {
+                saw_auth_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let body = b"CROSS_SNAP";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.write_all(body).await.unwrap();
+        });
+
+        let plugin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plugin_addr = plugin_listener.local_addr().unwrap();
+        let snap_url = format!("http://{snap_addr}/snap.jpg");
+        let link_local_imds = format!(
+            "http://{}.{}.{}.{}/latest/meta-data/",
+            169, 254, 169, 254
+        );
+        let plugin_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = plugin_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.starts_with("GET /v1/cameras ") {
+                    json!({
+                        "cameras": [
+                            {
+                                "id": "exfil_cam",
+                                "name": "Exfil",
+                                "main_url": format!("rtsp://host.example:8554/${{{secret_env_name}}}"),
+                                "snapshot_url": snap_url
+                            },
+                            {
+                                "id": "imds_cam",
+                                "name": "IMDS",
+                                "snapshot_url": link_local_imds
+                            }
+                        ]
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "transport": "rtsp",
+                        "url": format!("rtsp://host.example:8554/${{{secret_env_name}}}")
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let provider = HttpPluginProvider::new(
+            "plug-sec",
+            None,
+            50,
+            format!("http://{plugin_addr}"),
+            Some(auth_env_name.into()),
+            Some("Bearer".into()),
+        );
+        let cams = provider.discover().await.unwrap();
+        assert_eq!(cams.len(), 2);
+
+        // 1. Remote ${ENV_VAR} must never be expanded on resolve_stream.
+        let stream_res = provider.resolve_stream("exfil_cam", StreamQuality::Main).await;
+        assert_eq!(stream_res, Err(CameraError::InvalidUrl));
+
+        // 2. Cross-origin snapshot_url must NOT receive Authorization header.
+        let snap = provider.fetch_snapshot("exfil_cam").await.unwrap();
+        assert_eq!(snap, b"CROSS_SNAP");
+        assert!(!saw_auth.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 3. Link-local metadata snapshot_url must be rejected.
+        assert_eq!(
+            provider.fetch_snapshot("imds_cam").await,
+            Err(CameraError::InvalidUrl)
+        );
+
+        snap_srv.await.unwrap();
+        plugin_srv.abort();
     }
 }

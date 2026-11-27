@@ -36,6 +36,17 @@ use super::auth::{self, TokenError};
 
 const MAX_REQUEST: usize = 8 << 10;
 
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// What a link needs.
 #[derive(Debug, Clone)]
 pub struct LinkSetup {
@@ -286,7 +297,11 @@ impl Server {
                 let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
                 let outcome = match (get("state"), get("code"), get("error")) {
                     (_, _, Some(err)) => Err(Some(format!("Home Assistant: {err}"))),
-                    (Some(st), Some(code), None) if st == self.state && !code.is_empty() => {
+                    (Some(st), Some(code), None)
+                        if !self.state.is_empty()
+                            && constant_time_eq(st.as_bytes(), self.state.as_bytes())
+                            && !code.is_empty() =>
+                    {
                         self.finish(code).map_err(Some)
                     }
                     // An older code (a phone tab left from an earlier attempt, a code from before
@@ -509,5 +524,13 @@ mod tests {
         });
         assert!(closed);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes() {
+        assert!(constant_time_eq(b"state-123", b"state-123"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"state-123", b"state-124"));
+        assert!(!constant_time_eq(b"state-123", b"state-12"));
     }
 }

@@ -9,7 +9,7 @@ CONTAINER=${QUACK_SIM_CONTAINER:-quack-sim}
 PORT=${QUACK_SIM_PORT:-18765}
 CARGO_CACHE=${QUACK_CARGO_CACHE:-"$HOME/.cache/quack-cargo"}
 TARGET_CACHE=${QUACK_SIM_TARGET_CACHE:-${QUACK_TARGET_CACHE:-/tmp/quack-target-sim}}
-IPC_DIR=${QUACK_SIM_IPC_DIR:-/tmp/quack-sim-ipc}
+IPC_DIR=${QUACK_SIM_IPC_DIR:-${XDG_RUNTIME_DIR:-/tmp}/quack-sim-ipc-$UID}
 SIM_CHARACTERS=${QUACK_SIM_CHARACTERS:-}
 
 usage() {
@@ -85,8 +85,7 @@ start_sim() {
         exit 1
     fi
 
-    mkdir -p "$IPC_DIR/airplay"
-    chmod 0777 "$IPC_DIR" "$IPC_DIR/airplay"
+    install -d -m 0700 "$IPC_DIR" "$IPC_DIR/airplay"
     rm -f "$IPC_DIR/airplay/video.sock"
 
     local character_mount=()

@@ -482,19 +482,24 @@ fn handle_callback_connection(
         let _ = write_http_html(&mut stream, "404 Not Found", "Not found.");
         return false;
     };
-    let mut code = None;
-    let mut state = None;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "code" => code = Some(v.to_string()),
-                "state" => state = Some(v.to_string()),
-                _ => {}
-            }
-        }
-    }
+    let pairs = crate::ha::auth::query_pairs(query);
+    let get = |k: &str| {
+        pairs
+            .iter()
+            .find(|(name, _)| name == k)
+            .map(|(_, val)| val.clone())
+    };
+    let code = get("code");
+    let state = get("state");
     match (code, state) {
-        (Some(code), Some(state)) if !code.is_empty() && state == expected_state => {
+        (Some(code), Some(state))
+            if !expected_state.is_empty()
+                && !code.is_empty()
+                && crate::ha::link::constant_time_eq(
+                    state.as_bytes(),
+                    expected_state.as_bytes(),
+                ) =>
+        {
             let _ = tx.send(OAuthCallbackPayload { code, state });
             let _ = write_http_html(
                 &mut stream,
@@ -659,6 +664,50 @@ mod tests {
         let payload = srv.events.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(payload.code, "auth123");
         assert_eq!(payload.state, "state-xyz");
+
+        // Percent-encoded code & state are decoded before validation (fresh server since s2 completed).
+        let enc_srv = MusicLinkServer::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            "state-xyz".into(),
+        )
+        .unwrap();
+        let enc_addr = enc_srv
+            .callback_url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/music/callback")
+            .unwrap()
+            .to_string();
+        let mut s3 = TcpStream::connect(&enc_addr).unwrap();
+        s3.write_all(
+            b"GET /music/callback?code=auth%2F456&state=state%2Dxyz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp3 = String::new();
+        s3.read_to_string(&mut resp3).unwrap();
+        assert!(resp3.contains("200 OK"));
+        let payload3 = enc_srv.events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(payload3.code, "auth/456");
+        assert_eq!(payload3.state, "state-xyz");
+
+        // Empty expected_state must never validate.
+        let empty_srv =
+            MusicLinkServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, String::new()).unwrap();
+        let empty_addr = empty_srv
+            .callback_url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/music/callback")
+            .unwrap()
+            .to_string();
+        let mut s4 = TcpStream::connect(&empty_addr).unwrap();
+        s4.write_all(b"GET /music/callback?code=abc&state= HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp4 = String::new();
+        s4.read_to_string(&mut resp4).unwrap();
+        assert!(resp4.contains("400 Bad Request"));
+        assert!(empty_srv.try_recv().is_none());
     }
 
     #[test]

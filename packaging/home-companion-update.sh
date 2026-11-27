@@ -22,7 +22,8 @@ CONF=/etc/home-companion/home-companion.toml
 OPT=/opt/home-companion
 UNITS=/etc/systemd/system
 KEEP=/var/lib/home-companion-update/previous
-WORK=/var/tmp/home-companion-update
+ROOT_WORK_BASE=/var/lib/home-companion-update
+WORK=
 DEFAULT_REPO=m0s4ik/home-companion
 # The body must be up this long after the install, without systemd restarting it.
 SETTLE=60
@@ -33,12 +34,17 @@ STEP=starting
 BYTES=0
 TOTAL=0
 LEFT=0
+run_as_hc() {
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u home-companion -- "$@"
+    else
+        su -s /bin/sh home-companion -c 'exec "$@"' -- sh "$@"
+    fi
+}
 status() { # phase message
-    tmp=$STATUS.tmp
     printf 'phase=%s\nstep=%s\nversion=%s\nmessage=%s\nbytes=%s\ntotal=%s\nleft=%s\nat=%s\n' \
-        "$1" "$STEP" "$VERSION" "$2" "$BYTES" "$TOTAL" "$LEFT" "$(date +%s)" > "$tmp" &&
-        chown home-companion:home-companion "$tmp" 2>/dev/null
-    mv -f "$tmp" "$STATUS"
+        "$1" "$STEP" "$VERSION" "$2" "$BYTES" "$TOTAL" "$LEFT" "$(date +%s)" |
+        run_as_hc sh -c 'umask 027; tmp="$1.tmp"; rm -f -- "$tmp" && cat > "$tmp" && mv -f -- "$tmp" "$1"' _ "$STATUS"
 }
 step() { # phase: the step under way
     STEP=$1
@@ -48,15 +54,19 @@ step() { # phase: the step under way
 fail() {
     echo "home-companion-update: failed during $STEP: $1"
     status failed "$1"
-    rm -rf "$WORK"
+    [ -n "$WORK" ] && rm -rf -- "$WORK"
     exit 1
 }
 
 # ---------------------------------------------------------------- the request
+[ -d "$STATE" ] && [ ! -L "$STATE" ] || {
+    echo "home-companion-update: invalid state directory $STATE" >&2
+    exit 1
+}
 [ -f "$REQ" ] && [ ! -L "$REQ" ] || exit 0
 # "<tag> <sha256>"
-LINE=$(head -c 160 "$REQ" | head -n 1 | tr -d '\r')
-rm -f "$REQ"
+LINE=$(run_as_hc head -c 160 -- "$REQ" | head -n 1 | tr -d '\r')
+run_as_hc rm -f -- "$REQ"
 TAG=${LINE%% *}
 SHA=${LINE#* }
 case $TAG in
@@ -91,8 +101,8 @@ BASE=https://github.com/$REPO/releases/download/$TAG
 
 # ---------------------------------------------------------------- download and check
 step downloading
-rm -rf "$WORK"
-mkdir -m 700 "$WORK" || fail "cannot create $WORK"
+install -d -m 0700 -o root -g root "$ROOT_WORK_BASE" || fail "cannot create $ROOT_WORK_BASE"
+WORK=$(mktemp -d "$ROOT_WORK_BASE/work.XXXXXX") || fail "cannot create work dir in $ROOT_WORK_BASE"
 # Its size first, then the download in the background, the bytes written to the status every second.
 TOTAL=$(curl -fsSLI --max-time 30 "$BASE/$NAME.tar.gz" | tr -d '\r' |
     awk 'tolower($1) == "content-length:" { n = $2 } END { print n + 0 }')
@@ -113,7 +123,7 @@ GOT=$(sha256sum "$WORK/$NAME.tar.gz" | cut -d' ' -f1)
 awk -v h="$SHA" -v n="$NAME.tar.gz" 'tolower($1) == h && ($2 == n || $2 == "*" n) { f = 1 } END { exit !f }' \
     "$WORK/SHA256SUMS" ||
     fail "$NAME.tar.gz is not in SHA256SUMS with the confirmed SHA-256"
-tar -C "$WORK" -xzf "$WORK/$NAME.tar.gz" || fail "the bundle does not unpack"
+(umask 022 && tar --no-same-owner -C "$WORK" -xzf "$WORK/$NAME.tar.gz") || fail "the bundle does not unpack"
 [ -x "$WORK/$NAME/install.sh" ] || fail "no install.sh in the bundle"
 
 # ---------------------------------------------------------------- keep what runs now
@@ -138,14 +148,18 @@ restore() {
 
 # ---------------------------------------------------------------- install
 step installing
-if ! "$WORK/$NAME/install.sh" --yes > "$STATE/install.log" 2>&1; then
+INSTALL_LOG=$ROOT_WORK_BASE/install.log
+: > "$INSTALL_LOG"
+chmod 0600 "$INSTALL_LOG"
+if ! "$WORK/$NAME/install.sh" --yes > "$INSTALL_LOG" 2>&1; then
+    run_as_hc sh -c 'umask 027; rm -f -- "$1" && cat > "$1"' _ "$STATE/install.log" < "$INSTALL_LOG" || true
     restore
     echo "home-companion-update: install.sh failed, the version before is back"
     status rolled-back "install.sh failed (see $STATE/install.log)"
-    rm -rf "$WORK"
+    rm -rf -- "$WORK"
     exit 1
 fi
-chown home-companion:home-companion "$STATE/install.log" 2>/dev/null
+run_as_hc sh -c 'umask 027; rm -f -- "$1" && cat > "$1"' _ "$STATE/install.log" < "$INSTALL_LOG" || true
 
 # ---------------------------------------------------------------- does it stay up?
 step waiting
@@ -167,10 +181,10 @@ if [ "$stable" = no ]; then
     restore
     echo "home-companion-update: the new version did not stay up, the version before is back"
     status rolled-back "the new version did not stay up"
-    rm -rf "$WORK"
+    rm -rf -- "$WORK"
     exit 1
 fi
 STEP="done"
 status "done" ""
 echo "home-companion-update: done $VERSION"
-rm -rf "$WORK"
+rm -rf -- "$WORK"

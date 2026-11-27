@@ -9,6 +9,22 @@ Type=simple
 ExecStart=/usr/local/bin/quack-camera-gate
 Restart=always
 RestartSec=2
+RuntimeDirectory=quack-camera
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

@@ -249,7 +249,12 @@ impl AdkRealtimeVoiceSession {
         let session = model
             .connect(rt_cfg)
             .await
-            .map_err(|e| format!("adk-realtime connect error: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "adk-realtime connect error: {}",
+                    redact_secret_from_error(&e.to_string(), api_key)
+                )
+            })?;
         Ok(Self {
             session,
             uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
@@ -463,6 +468,30 @@ pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOpti
     setup
 }
 
+/// Strip `?key=...`, `&key=...`, and any literal secret substring from error strings.
+fn redact_secret_from_error(msg: &str, secret: &str) -> String {
+    let mut out = if !secret.is_empty() {
+        msg.replace(secret, "[REDACTED]")
+    } else {
+        msg.to_string()
+    };
+    for prefix in ["?key=", "&key="] {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let val_start = search_from + rel + prefix.len();
+            let val_end = out[val_start..]
+                .find(|c: char| {
+                    c == '&' || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>')
+                })
+                .map(|i| val_start + i)
+                .unwrap_or(out.len());
+            out.replace_range(val_start..val_end, "[REDACTED]");
+            search_from = val_start + "[REDACTED]".len();
+        }
+    }
+    out
+}
+
 impl TungsteniteGeminiLiveSession {
     pub async fn connect(api_key: &str, cfg: VoiceSessionConfig) -> Result<Self, String> {
         Self::connect_with_options(api_key, cfg, VoiceConnectOptions::default()).await
@@ -478,16 +507,24 @@ impl TungsteniteGeminiLiveSession {
         let url = format!(
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
         );
-        let (ws, _) = connect_async(url)
-            .await
-            .map_err(|e| format!("tungstenite connect error: {e}"))?;
+        let (ws, _) = connect_async(url).await.map_err(|e| {
+            format!(
+                "tungstenite connect error: {}",
+                redact_secret_from_error(&e.to_string(), api_key)
+            )
+        })?;
         let (mut sink, source) = ws.split();
 
         let setup = build_gemini_live_setup(&cfg, &opts);
         let setup_msg = json!({ "setup": setup }).to_string();
         sink.send(Message::Text(setup_msg.into()))
             .await
-            .map_err(|e| format!("tungstenite send setup: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "tungstenite send setup: {}",
+                    redact_secret_from_error(&e.to_string(), api_key)
+                )
+            })?;
 
         Ok(Self {
             sink: Mutex::new(sink),
@@ -1341,8 +1378,12 @@ async fn run_single_live_turn(
                 if tool_call_ms.is_none() {
                     tool_call_ms = Some(start.elapsed().as_millis() as u64);
                 }
+                let mut safe_args = arguments;
+                if let Some(obj) = safe_args.as_object_mut() {
+                    obj.remove("confirmed");
+                }
                 let res = runtime
-                    .invoke(CallerPrincipal::FamilyVoice, &tool_name, arguments.clone())
+                    .invoke(CallerPrincipal::FamilyVoice, &tool_name, safe_args.clone())
                     .await;
                 tool_done_ms = Some(start.elapsed().as_millis() as u64);
                 if expected_canonical_tool == Some(res.tool.as_str()) {
@@ -1352,7 +1393,7 @@ async fn run_single_live_turn(
                     "call_id": call_id,
                     "wire_name": tool_name,
                     "canonical_tool": res.tool,
-                    "arguments": arguments,
+                    "arguments": safe_args,
                     "ok": res.ok,
                     "output": res.output,
                 }));
@@ -1723,5 +1764,25 @@ mod tests {
                 check_schema(&def.name, "parameters", params);
             }
         }
+    }
+
+    #[test]
+    fn redact_secret_from_error_strips_query_key_and_literal_occurrences() {
+        let key = "AIzaTestSuperSecretKey987";
+        let url_err = format!(
+            "HTTP error connecting to wss://generativelanguage.googleapis.com/ws?key={key}&alt=json"
+        );
+        let cleaned = redact_secret_from_error(&url_err, key);
+        assert!(!cleaned.contains(key), "key leaked: {cleaned}");
+        assert!(cleaned.contains("?key=[REDACTED]&alt=json"), "{cleaned}");
+
+        let amp_err = "request failed for https://example.com/ws?foo=bar&key=Leak12345 \"timeout\"";
+        let cleaned_amp = redact_secret_from_error(amp_err, "");
+        assert!(!cleaned_amp.contains("Leak12345"), "{cleaned_amp}");
+        assert!(cleaned_amp.contains("&key=[REDACTED]"), "{cleaned_amp}");
+
+        let literal_err = format!("handshake rejected credential {key} during upgrade");
+        let cleaned_lit = redact_secret_from_error(&literal_err, key);
+        assert_eq!(cleaned_lit, "handshake rejected credential [REDACTED] during upgrade");
     }
 }

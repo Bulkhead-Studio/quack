@@ -1264,10 +1264,38 @@ impl QuackApplianceController {
     /// Start the inbound Streamable HTTP JSON-RPC 2.0 MCP server on `bind_addr`
     /// (supports `"127.0.0.1:0"` for ephemeral test ports) and return the bound `SocketAddr`.
     pub fn start_mcp_http(&self, bind_addr: &str) -> Result<SocketAddr, String> {
+        self.start_mcp_http_with_auth(bind_addr, Vec::new(), None)
+    }
+
+    /// Start the inbound Streamable HTTP JSON-RPC 2.0 MCP server on `bind_addr` with
+    /// optional peer IP allowlist and Bearer token authentication.
+    /// Non-loopback bind addresses fail closed unless `allow_ips` or `bearer_token` is set.
+    pub fn start_mcp_http_with_auth(
+        &self,
+        bind_addr: &str,
+        allow_ips: Vec<std::net::IpAddr>,
+        bearer_token: Option<String>,
+    ) -> Result<SocketAddr, String> {
+        let bearer_token = bearer_token.filter(|t| !t.trim().is_empty());
+        if let Ok(addr) = bind_addr.parse::<SocketAddr>()
+            && !addr.ip().is_loopback()
+            && allow_ips.is_empty()
+            && bearer_token.is_none()
+        {
+            return Err(format!(
+                "refusing non-loopback MCP HTTP bind {bind_addr:?} without allow_ips or bearer_token"
+            ));
+        }
+
         let (listener, local_addr) = self
             .tokio_rt
             .block_on(mcp_server::bind_http(bind_addr))
             .map_err(|e| format!("bind quack MCP HTTP on {bind_addr}: {e}"))?;
+        if !local_addr.ip().is_loopback() && allow_ips.is_empty() && bearer_token.is_none() {
+            return Err(format!(
+                "refusing non-loopback MCP HTTP bind {local_addr} without allow_ips or bearer_token"
+            ));
+        }
 
         let runtime = Arc::clone(&self.runtime);
         #[cfg(feature = "qa")]
@@ -1289,9 +1317,15 @@ impl QuackApplianceController {
         #[cfg(not(feature = "qa"))]
         let tool = None;
         let handle = self.tokio_rt.spawn(async move {
-            if let Err(e) = mcp_server::serve_http_with_loopback_tool(
-                runtime, CallerPrincipal::ExternalMcp, listener, Vec::new(), tool
-            ).await
+            if let Err(e) = mcp_server::serve_http_with_options(
+                runtime,
+                CallerPrincipal::ExternalMcp,
+                listener,
+                allow_ips,
+                bearer_token,
+                tool,
+            )
+            .await
             {
                 log::warn!(event = "quack_mcp_stopped", error = e.to_string().as_str(); "quack MCP HTTP stopped: {e}");
             }
@@ -3621,7 +3655,16 @@ impl QuackUiDriver {
                 let snap = self.qa_snapshot(screen);
                 let annotate = args["annotate"].as_bool().unwrap_or(false);
                 let include_b64 = args["include_base64"].as_bool().unwrap_or(false);
-                let save_path = args["path"].as_str().map(PathBuf::from);
+                let save_path = match args["path"].as_str() {
+                    Some(raw) => match validate_qa_output_path(Path::new(raw), &self.controller.state_dir) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
                 let mark = if annotate { self.qa.last_touch } else { None };
                 self.controller.tokio_rt.spawn_blocking(move || {
                     let res = crate::quack_qa::encode_owned_png_with_stats(
@@ -3686,11 +3729,20 @@ impl QuackUiDriver {
                         let _ = reply.send(Ok(json!({ "recording": true, "fps": fps, "max_frames": max_frames })));
                     }
                     "stop" => {
+                        let save_dir = match args["save_dir"].as_str() {
+                            Some(raw) => match validate_qa_output_path(Path::new(raw), &self.controller.state_dir) {
+                                Ok(p) => Some(p),
+                                Err(e) => {
+                                    let _ = reply.send(Err(e));
+                                    return;
+                                }
+                            },
+                            None => None,
+                        };
                         let Some(rec) = self.qa.recording.take() else {
                             let _ = reply.send(Err("no active qa.record session".into()));
                             return;
                         };
-                        let save_dir = args["save_dir"].as_str().map(PathBuf::from);
                         let include_b64 = args["include_base64"].as_bool().unwrap_or(false);
                         let include_frames_b64 = args["include_frames_base64"].as_bool().unwrap_or(false);
                         let thumb_width = args["thumb_width"].as_u64().unwrap_or(320).clamp(160, 640) as u32;
@@ -3730,7 +3782,16 @@ impl QuackUiDriver {
                             let _ = reply.send(Err("missing path for qa.audio_tap save_wav".into()));
                             return;
                         };
-                        let path = PathBuf::from(path_str);
+                        let path = match validate_qa_output_path(
+                            Path::new(path_str),
+                            &self.controller.state_dir,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                                return;
+                            }
+                        };
                         let max_frames = args["max_frames"].as_u64().unwrap_or(0) as usize;
                         let include_b64 = args["include_base64"].as_bool().unwrap_or(false);
                         let player = self.player.clone();
@@ -3829,7 +3890,9 @@ impl QuackUiDriver {
                         let position_ms = args["position_ms"].as_u64().unwrap_or(14_000);
                         let lyrics_open = args["lyrics_open"].as_bool().unwrap_or(true);
 
-                        let cover_path = PathBuf::from("/tmp/quack-qa-cover.png");
+                        let cover_dir = &self.controller.state_dir;
+                        let _ = std::fs::create_dir_all(cover_dir);
+                        let cover_path = cover_dir.join("quack-qa-cover.png");
                         let cover_img = {
                             let (cw, ch) = (240u32, 240u32);
                             let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(cw, ch);
@@ -3842,13 +3905,24 @@ impl QuackUiDriver {
                                     pixels[(y * cw + x) as usize] = slint::Rgba8Pixel { r, g, b, a: 255 };
                                 }
                             }
-                            let _ = image::save_buffer(
-                                &cover_path,
-                                buf.as_bytes(),
-                                cw,
-                                ch,
-                                image::ColorType::Rgba8,
-                            );
+                            if let Ok(file) = {
+                                let mut opts = std::fs::OpenOptions::new();
+                                opts.create(true).write(true).truncate(true);
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::OpenOptionsExt;
+                                    opts.mode(0o600);
+                                }
+                                opts.open(&cover_path)
+                            } {
+                                use image::ImageEncoder;
+                                let _ = image::codecs::png::PngEncoder::new(file).write_image(
+                                    buf.as_bytes(),
+                                    cw,
+                                    ch,
+                                    image::ExtendedColorType::Rgba8,
+                                );
+                            }
                             Image::from_rgba8(buf)
                         };
 
@@ -5831,8 +5905,31 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
 // The two supported stances share a 1280px physical edge. Keep enough artwork
 // for it without retaining the source-sized RGBA in Slint and the GPU.
 const SOUND_ARTWORK_BOUNDS: (u32, u32) = (1280, 1280);
+const MAX_DECODE_IMAGE_DIM: u32 = 12_000;
+const MAX_DECODE_IMAGE_PIXELS: u64 = 64_000_000;
+
+fn image_dimensions_allowed(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_DECODE_IMAGE_DIM
+        && height <= MAX_DECODE_IMAGE_DIM
+        && u64::from(width) * u64::from(height) <= MAX_DECODE_IMAGE_PIXELS
+}
 
 fn decode_pack_image(path: &Path, (width, height): (u32, u32)) -> Option<DecodedRgba> {
+    let (img_w, img_h) = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if !image_dimensions_allowed(img_w, img_h) {
+        log::warn!(
+            "rejecting oversized or empty pack image {} ({img_w}x{img_h})",
+            path.display()
+        );
+        return None;
+    }
     let image = image::open(path).ok()?;
     let rgba = if image.width() > width || image.height() > height {
         image.thumbnail(width, height).into_rgba8()
@@ -5848,6 +5945,15 @@ fn decode_pack_image(path: &Path, (width, height): (u32, u32)) -> Option<Decoded
 }
 
 fn decode_image_bytes(bytes: &[u8], bounds: Option<(u32, u32)>) -> Option<DecodedRgba> {
+    let (img_w, img_h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if !image_dimensions_allowed(img_w, img_h) {
+        log::warn!("rejecting oversized or empty image bytes ({img_w}x{img_h})");
+        return None;
+    }
     let image = image::load_from_memory(bytes).ok()?;
     let rgba = match bounds {
         Some((width, height)) => image.thumbnail(width, height).to_rgba8(),
@@ -6655,5 +6761,167 @@ path = "duck-2.wav"
             "Photo restored"
         );
         assert!(!prepared.screen.get_quack_screensaver_toast_undoable());
+    }
+
+    #[test]
+    fn decode_image_bytes_rejects_oversized_png_ihdr_without_allocating() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let crc = crc32fast::hash(&ihdr);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc.to_be_bytes());
+        let idat = [b'I', b'D', b'A', b'T', 0x78, 0x9C];
+        let idat_crc = crc32fast::hash(&idat);
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&idat);
+        png.extend_from_slice(&idat_crc.to_be_bytes());
+        let iend_crc = crc32fast::hash(b"IEND");
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&iend_crc.to_be_bytes());
+
+        assert!(super::decode_image_bytes(&png, None).is_none());
+        assert!(super::decode_image_bytes(&png, Some((320, 320))).is_none());
+
+        // Valid small PNG still decodes cleanly.
+        let mut valid_png = Vec::new();
+        let small = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        {
+            use image::ImageEncoder;
+            image::codecs::png::PngEncoder::new(&mut valid_png)
+                .write_image(small.as_raw(), 2, 2, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+        let decoded = super::decode_image_bytes(&valid_png, None).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+    }
+}
+
+#[cfg(any(test, feature = "qa"))]
+fn validate_qa_output_path(path: &Path, state_dir: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("QA output path must not be empty".into());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "QA output path {} must not contain '..'",
+            path.display()
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(format!(
+            "QA output path {} must be absolute",
+            path.display()
+        ));
+    }
+    if path.is_symlink() {
+        return Err(format!(
+            "QA output path {} must not be a symlink",
+            path.display()
+        ));
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(canon) = std::fs::canonicalize(std::env::temp_dir()) {
+        allowed_roots.push(canon);
+    }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+        && let Ok(canon) = std::fs::canonicalize(PathBuf::from(runtime_dir))
+    {
+        allowed_roots.push(canon);
+    }
+    if let Ok(canon) = std::fs::canonicalize(state_dir) {
+        allowed_roots.push(canon);
+    }
+    if allowed_roots.is_empty() {
+        return Err("no valid QA output root directories exist".into());
+    }
+
+    let mut existing_ancestor: Option<&Path> = None;
+    for anc in path.ancestors() {
+        if std::fs::symlink_metadata(anc).is_ok() {
+            existing_ancestor = Some(anc);
+            break;
+        }
+    }
+    let Some(ancestor) = existing_ancestor else {
+        return Err(format!(
+            "QA output path {} has no existing ancestor",
+            path.display()
+        ));
+    };
+    let canon_ancestor = std::fs::canonicalize(ancestor).map_err(|e| {
+        format!(
+            "cannot resolve QA output path ancestor {}: {e}",
+            ancestor.display()
+        )
+    })?;
+    if !allowed_roots
+        .iter()
+        .any(|root| canon_ancestor.starts_with(root))
+    {
+        return Err(format!(
+            "QA output path {} is outside allowed scratch/state directories",
+            path.display()
+        ));
+    }
+
+    let suffix = path.strip_prefix(ancestor).map_err(|_| {
+        format!(
+            "QA output path {} failed ancestor prefix check",
+            path.display()
+        )
+    })?;
+    Ok(canon_ancestor.join(suffix))
+}
+
+#[cfg(test)]
+mod qa_path_tests {
+    use super::*;
+
+    struct ScratchDir(PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validate_qa_output_path_accepts_trusted_roots_and_rejects_escapes() {
+        let base = std::env::temp_dir().join(format!("quack-qa-path-test-{}", std::process::id()));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _guard = ScratchDir(base.clone());
+
+        let tap_wav = std::env::temp_dir().join("quack-qa-duck-tap.wav");
+        assert!(validate_qa_output_path(&tap_wav, &state_dir).is_ok());
+        if std::env::temp_dir() == Path::new("/tmp") {
+            assert!(validate_qa_output_path(Path::new("/tmp/quack-qa-duck-tap.wav"), &state_dir).is_ok());
+        }
+        assert!(validate_qa_output_path(&state_dir.join("shot.png"), &state_dir).is_ok());
+
+        assert!(validate_qa_output_path(Path::new("/etc/passwd"), &state_dir).is_err());
+        assert!(validate_qa_output_path(Path::new("/tmp/../etc/passwd"), &state_dir).is_err());
+        assert!(validate_qa_output_path(Path::new("relative.png"), &state_dir).is_err());
+        assert!(validate_qa_output_path(Path::new(""), &state_dir).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_in_tmp = base.join("etc-link");
+            std::os::unix::fs::symlink("/etc", &link_in_tmp).unwrap();
+            assert!(validate_qa_output_path(&link_in_tmp, &state_dir).is_err());
+            assert!(validate_qa_output_path(&link_in_tmp.join("passwd"), &state_dir).is_err());
+        }
     }
 }

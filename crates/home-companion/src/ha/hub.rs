@@ -729,7 +729,7 @@ mod tests {
             let n = s.read(&mut c).unwrap();
             buf.extend_from_slice(&c[..n]);
         }
-        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+        s.write_all(super::super::ws::accept_response_for_request(&buf).as_bytes())
             .unwrap();
         let mut buf = Vec::new();
         send(&mut s, &json!({"type": "auth_required"}));

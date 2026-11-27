@@ -32,7 +32,7 @@ use crate::character::{CharacterCatalog, RgbHex, parse_character_pack};
 use crate::jobs::{JobRegistry, JobStatus};
 use crate::session::SessionManager;
 use crate::sounds_pipeline::{
-    CreateJobState, ReadyPromptDecision, encode_solid_png,
+    CreateJobState, ReadyPromptDecision, check_image_header_bounds, encode_solid_png,
 };
 
 pub const REQUIRED_CHARACTER_POSES: &[&str] = &[
@@ -182,6 +182,14 @@ impl CharacterKitProvider for SkillCommandCharacterKitProvider {
         &self,
         req: &CharacterKitRequest,
     ) -> Result<GeneratedCharacterKit, String> {
+        if req.id.is_empty()
+            || !req
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!("invalid character id '{}'", req.id));
+        }
         let script = self.skill_dir.join("scripts").join("generate_kit.py");
         if !script.is_file() {
             return Err(format!(
@@ -545,6 +553,7 @@ impl CharacterPipeline {
         let idle_bytes = tokio::fs::read(poses_dir.join("idle.png"))
             .await
             .map_err(|e| format!("read staged idle.png: {e}"))?;
+        check_image_header_bounds(&idle_bytes, "staged idle.png")?;
         let idle_img = image::load_from_memory(&idle_bytes)
             .map_err(|e| format!("decode staged idle.png: {e}"))?;
         let thumb_rgb = idle_img
@@ -688,6 +697,7 @@ pub fn validate_staged_character_pack(dir: &Path, expected_id: &str) -> Result<(
             return Err(format!("missing required pose poses/{stem}.png"));
         }
         let bytes = std::fs::read(&p).map_err(|e| format!("read poses/{stem}.png: {e}"))?;
+        check_image_header_bounds(&bytes, &format!("poses/{stem}.png"))?;
         let img = image::load_from_memory(&bytes)
             .map_err(|e| format!("invalid PNG poses/{stem}.png: {e}"))?;
         let wh = (img.width(), img.height());
@@ -712,6 +722,7 @@ pub fn validate_staged_character_pack(dir: &Path, expected_id: &str) -> Result<(
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("png") {
                 let bytes = std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+                check_image_header_bounds(&bytes, &p.display().to_string())?;
                 let img = image::load_from_memory(&bytes)
                     .map_err(|e| format!("invalid PNG {}: {e}", p.display()))?;
                 if img.width() == 0 || img.height() == 0 {
@@ -865,5 +876,41 @@ mod tests {
             .unwrap().parse().unwrap();
         assert_eq!(manifest["presence"]["role"].as_str(), Some("pet"));
         assert_eq!(manifest["presence"]["height_cm"].as_integer(), Some(110));
+    }
+
+    #[tokio::test]
+    async fn staged_character_pack_rejects_oversized_png_and_traversal_id() {
+        let dir = tempdir().unwrap();
+        let char_dir = dir.path().join("bombchar");
+        let poses_dir = char_dir.join("poses");
+        std::fs::create_dir_all(&poses_dir).unwrap();
+        std::fs::write(
+            char_dir.join("character.toml"),
+            "format = 1\nid = \"bombchar\"\nname = \"Bomb\"\ncrop = [0,0,128,128]\nmouth = [10,10,20,20]\n[colors]\nbackground = \"#03050d\"\n",
+        )
+        .unwrap();
+        let bomb_png = crate::sounds_pipeline::encode_png_header_only(20_000, 20_000);
+        for stem in REQUIRED_CHARACTER_POSES {
+            std::fs::write(poses_dir.join(format!("{stem}.png")), &bomb_png).unwrap();
+        }
+        let err = validate_staged_character_pack(&char_dir, "bombchar").unwrap_err();
+        assert!(
+            err.contains("exceed safe bounds"),
+            "expected pre-decode dimension rejection, got: {err}"
+        );
+
+        let provider = SkillCommandCharacterKitProvider {
+            skill_dir: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+        };
+        let bad_req = CharacterKitRequest {
+            id: "../escape".into(),
+            name: "Escape".into(),
+            prompt: None,
+            background: "#03050d".into(),
+            presence: None,
+        };
+        let err = provider.generate_kit(&bad_req).await.unwrap_err();
+        assert!(err.contains("invalid character id"), "got: {err}");
     }
 }

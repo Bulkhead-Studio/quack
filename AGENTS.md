@@ -52,6 +52,46 @@ For model-driven choices, document the facts and actions supplied, the fallback,
 representative outcomes and failures. Rust owns permissions, explicit user choices, state transitions,
 resource and time bounds, execution, readback, and cancellation.
 
+## Cybersecurity & Privacy (First-Class Priority)
+
+This runs as an **always-on in-home appliance with a live microphone, camera, AI voice/agentic tools,
+smart-home control, Bluetooth radio, and API credentials**. Cybersecurity and household privacy are
+first-class engineering priorities on every change—see **[SECURITY.md](SECURITY.md)** for the full
+threat model, 5-layer defense-in-depth architecture, and contributor checklist:
+
+- **Deterministic Rust guardrails over untrusted AI/voice input:** Treat LLM tool arguments, voice
+  transcripts, external metadata, and plugin responses as untrusted. Enforce `CallerPrincipal`
+  restrictions, `Gate::Never` security domains (`lock.*`, `alarm_control_panel.*`, `security.*`,
+  `camera.*`, door/garage keywords), and family-safe checks in `QuackPolicyPlugin::before_tool_call`
+  (never rely solely on hiding tools from `list_tools()`). Strip model-supplied `"confirmed"` fields
+  on `FamilyVoice` calls so the model can never self-confirm `Gate::Confirm` actions.
+- **No SSRF, secret expansion, or DNS rebinding:** Never expand `${ENV_VAR}` placeholders on URLs
+  returned by remote plugins (`expand_url_secrets` is for trusted local TOML config only). Pin
+  `Authorization`/`Bearer` headers strictly to the configured provider origin, disable or validate
+  every redirect hop, and reject loopback/link-local/unspecified/multicast SSRF targets. Bind
+  local MCP/control listeners to loopback unless explicitly protected by `mcp_allow_ips` or
+  `mcp_bearer_token_env` (fail-closed on non-loopback), reject browser `Origin` headers and
+  unexpected `Host` headers (`403`), cap headers/I/O timeouts/concurrency, and constrain `qa.*`
+  file output paths to `/tmp`, `$XDG_RUNTIME_DIR`, or `<state_dir>`.
+- **Least privilege, sandboxing & fail-closed privacy gates:** Keep `nftables` default-drop and
+  systemd services sandboxed (`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=yes`,
+  `PrivateTmp=yes`, `UMask=0077`, `RestrictNamespaces=yes`, `SystemCallArchitectures=native`). Root
+  scripts (such as `packaging/home-companion-update.sh`) must never write, follow symlinks, or
+  `chown` inside directories owned by unprivileged users—drop privileges (`runuser`) or stage
+  strictly in `0700 root:root` dirs and unpack archives with `--no-same-owner`. Camera privacy gates
+  (`SW_CAMERA_LENS_COVER`, `quack-camera-demand`, `camera-disabled`) must **fail closed** whenever
+  state is missing or unreadable.
+- **Secret redaction & 2 GB RAM parser safety:** Create secret/config files under `umask 077`
+  (`0600` files), use OS CSPRNG (`/dev/urandom`) and constant-time comparison for OAuth `state`/tokens,
+  verify `Sec-WebSocket-Accept`, redact credentials and `?key=` query params from `Debug`, logs,
+  traces, and errors, and keep verbatim spoken transcripts out of `INFO` logs. Check image header
+  dimensions (`ImageReader::into_dimensions()`, `<= 12000 px`, `<= 64 MP`) before pixel decode,
+  enforce canonical path containment inside pack/staging dirs, and reject control characters
+  (`\r`, `\n`, `\0`) in subprocess/header arguments.
+- **Security tests required:** Every new listener, outbound fetcher, plugin, tool, privileged
+  script, or parser must ship with security regression tests alongside `./tools/check-spdx.sh` and
+  `./tools/check-private.sh`.
+
 ## Map
 
 | Crate | What |

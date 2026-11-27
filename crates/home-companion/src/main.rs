@@ -682,16 +682,67 @@ fn go<S: Screen>(
                     controller.start_spotify_connect(cfg, player.clone());
                 }
                 if !cfg.quack.mcp_bind.is_empty() {
-                    match controller.start_mcp_http(&cfg.quack.mcp_bind) {
-                        Ok(addr) => {
-                            log::info!(
-                                event = "quack_mcp_listening",
-                                addr = addr.to_string().as_str();
-                                "Project Quack MCP HTTP server listening on {addr}"
-                            );
+                    let mut allow_ips = Vec::with_capacity(cfg.quack.mcp_allow_ips.len());
+                    let mut mcp_cfg_err: Option<String> = None;
+                    for raw in &cfg.quack.mcp_allow_ips {
+                        match raw.parse::<std::net::IpAddr>() {
+                            Ok(ip) => allow_ips.push(ip),
+                            Err(e) => {
+                                mcp_cfg_err = Some(format!(
+                                    "invalid quack.mcp_allow_ips entry {raw:?}: {e}"
+                                ));
+                                break;
+                            }
                         }
-                        Err(e) => {
-                            log::error!(event = "quack_mcp_error"; "Project Quack MCP HTTP failed: {e}");
+                    }
+                    let bearer_token = if mcp_cfg_err.is_some() {
+                        None
+                    } else {
+                        let env_name = cfg.quack.mcp_bearer_token_env.trim();
+                        if env_name.is_empty() {
+                            None
+                        } else {
+                            match std::env::var(env_name) {
+                                Ok(val) if !val.trim().is_empty() => Some(val),
+                                Ok(_) => {
+                                    mcp_cfg_err = Some(format!(
+                                        "quack.mcp_bearer_token_env {env_name:?} is set but empty"
+                                    ));
+                                    None
+                                }
+                                Err(e) => {
+                                    mcp_cfg_err = Some(format!(
+                                        "quack.mcp_bearer_token_env {env_name:?} could not be read: {e}"
+                                    ));
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    if let Some(err) = mcp_cfg_err {
+                        log::error!(
+                            event = "quack_mcp_error";
+                            "Project Quack MCP HTTP not started: {err}"
+                        );
+                    } else {
+                        match controller.start_mcp_http_with_auth(
+                            &cfg.quack.mcp_bind,
+                            allow_ips,
+                            bearer_token,
+                        ) {
+                            Ok(addr) => {
+                                log::info!(
+                                    event = "quack_mcp_listening",
+                                    addr = addr.to_string().as_str();
+                                    "Project Quack MCP HTTP server listening on {addr}"
+                                );
+                            }
+                            Err(e) => {
+                                log::error!(
+                                    event = "quack_mcp_error";
+                                    "Project Quack MCP HTTP failed: {e}"
+                                );
+                            }
                         }
                     }
                 }

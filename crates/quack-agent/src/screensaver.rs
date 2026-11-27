@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Cursor;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2363,6 +2363,107 @@ struct PluginManifestResponse {
     photos: Vec<PluginPhotoEntry>,
 }
 
+fn ipv6_to_ipv4_mapped(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
+    match v6.segments() {
+        [0, 0, 0, 0, 0, 0xffff, hi, lo] => {
+            let [a, b] = hi.to_be_bytes();
+            let [c, d] = lo.to_be_bytes();
+            Some(Ipv4Addr::new(a, b, c, d))
+        }
+        _ => None,
+    }
+}
+
+fn parse_url_host_ip(host: &str) -> Option<IpAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().ok()
+}
+
+fn is_forbidden_plugin_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || (!allow_loopback && v4.is_loopback())
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = ipv6_to_ipv4_mapped(v6) {
+                return is_forbidden_plugin_ip(IpAddr::V4(v4), allow_loopback);
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_unspecified()
+                || is_link_local
+                || v6.is_multicast()
+                || (!allow_loopback && v6.is_loopback())
+        }
+    }
+}
+
+fn url_is_loopback(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Some(ip) = parse_url_host_ip(host) {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || ipv6_to_ipv4_mapped(v6).is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost")
+}
+
+fn same_http_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn validate_plugin_url(url: &Url, allow_loopback: bool) -> Result<(), ScreensaverError> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ScreensaverError::InvalidSource(
+            "http_plugin URL must use http or https".into(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ScreensaverError::InvalidSource(
+            "http_plugin URL must not embed credentials".into(),
+        ));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(ScreensaverError::InvalidSource(
+            "http_plugin URL missing host".into(),
+        ));
+    };
+    if let Some(ip) = parse_url_host_ip(host) {
+        if is_forbidden_plugin_ip(ip, allow_loopback) {
+            return Err(ScreensaverError::InvalidSource(
+                "http_plugin URL host IP is not permitted".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || (!allow_loopback && (lower == "localhost" || lower.ends_with(".localhost")))
+    {
+        return Err(ScreensaverError::InvalidSource(
+            "http_plugin URL host is not permitted".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Open ADR 0015 HTTP plugin contract (`GET {endpoint}/v1/photos`).
 pub struct HttpPluginPhotoProvider {
     id: String,
@@ -2400,11 +2501,7 @@ impl HttpPluginPhotoProvider {
         let ep = endpoint.into();
         let url = Url::parse(ep.trim())
             .map_err(|_| ScreensaverError::InvalidSource("invalid http plugin endpoint".into()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(ScreensaverError::InvalidSource(
-                "http plugin endpoint must use http or https".into(),
-            ));
-        }
+        validate_plugin_url(&url, true)?;
         Ok(Self {
             id: id.into(),
             label: label.into(),
@@ -2521,19 +2618,19 @@ impl PhotoProvider for HttpPluginPhotoProvider {
         asset: &PhotoAsset,
         max_bytes: usize,
     ) -> Result<Vec<u8>, ScreensaverError> {
+        let endpoint_url = Url::parse(&self.endpoint)
+            .map_err(|_| ScreensaverError::InvalidSource("invalid plugin endpoint".into()))?;
+        let endpoint_is_loopback = url_is_loopback(&endpoint_url);
         let raw_url = asset
             .plugin_url
             .as_deref()
             .ok_or_else(|| ScreensaverError::InvalidSource("plugin asset missing url".into()))?;
         let url = Url::parse(raw_url)
             .map_err(|_| ScreensaverError::InvalidSource("invalid plugin asset url".into()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(ScreensaverError::InvalidSource(
-                "plugin asset url must use http or https".into(),
-            ));
-        }
+        validate_plugin_url(&url, endpoint_is_loopback)?;
+        let same_origin = same_http_origin(&url, &endpoint_url);
         let mut req = self.asset_client.get(url);
-        if let Some(tok) = self.resolve_bearer()? {
+        if same_origin && let Some(tok) = self.resolve_bearer()? {
             req = req.bearer_auth(tok);
         }
         let resp = req
@@ -4805,11 +4902,7 @@ impl ScreensaverService {
             "http_plugin" | "plugin" => {
                 let parsed = Url::parse(url_or_token.trim())
                     .map_err(|_| ScreensaverError::InvalidSource("invalid endpoint url".into()))?;
-                if !matches!(parsed.scheme(), "http" | "https") {
-                    return Err(ScreensaverError::InvalidSource(
-                        "http_plugin requires http or https endpoint".into(),
-                    ));
-                }
+                validate_plugin_url(&parsed, true)?;
                 ScreensaverSourceConfig::HttpPlugin {
                     id: id.clone(),
                     label: clean_label,
@@ -6440,7 +6533,8 @@ async fn handle_qr_http_connection(
             return false;
         }
 
-        // Security: LAN QR link form only allows remote online providers (never arbitrary local filesystem paths).
+        // Security: LAN QR link form only allows remote online providers (never arbitrary local filesystem paths),
+        // and never permits http_plugin URLs pointing at loopback/link-local/unspecified targets.
         let safe_kind = match kind.to_ascii_lowercase().as_str() {
             "icloud" | "icloud_shared_album" => "icloud_shared_album",
             "google_photos" | "google_photos_shared_album" => "google_photos_shared_album",
@@ -6452,6 +6546,15 @@ async fn handle_qr_http_connection(
                 return false;
             }
         };
+        if infer_album_kind(&url_or_token, Some(safe_kind)) == "http_plugin" {
+            let parsed = Url::parse(url_or_token.trim())
+                .map_err(|_| ScreensaverError::InvalidSource("invalid endpoint url".into()));
+            if let Err(err) = parsed.and_then(|u| validate_plugin_url(&u, false)) {
+                let html = qr_form_html(expected_nonce, Some(&err.to_string()));
+                write_http_response(&mut stream, 400, "Bad Request", "text/html; charset=utf-8", &html).await;
+                return false;
+            }
+        }
 
         match svc.add_album(&label, &url_or_token, Some(safe_kind)) {
             Ok(summary) => {
@@ -7899,6 +8002,88 @@ mod tests {
         assert_eq!(manifest.assets.len(), 2);
         assert_eq!(manifest.assets[0].location_label, "Kyoto, Japan");
         assert_eq!(manifest.assets[1].location_label, "");
+    }
+
+    #[tokio::test]
+    async fn http_plugin_provider_pins_bearer_to_origin_and_blocks_ssrf() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cross_port = listener.local_addr().unwrap().port();
+        let saw_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_auth_srv = Arc::clone(&saw_auth);
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            if req.contains("authorization:") {
+                saw_auth_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let body = b"IMG";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+        });
+
+        let make_asset = |url: String| PhotoAsset {
+            guid: "g1".into(),
+            checksum: "c1".into(),
+            caption: String::new(),
+            taken_at_epoch: 0,
+            width: 100,
+            height: 100,
+            media_type: "image".into(),
+            location_label: String::new(),
+            derivative_id: None,
+            local_path: None,
+            plugin_url: Some(url),
+            people: Vec::new(),
+        };
+
+        // 1. Cross-origin fetch must NOT receive Bearer token.
+        let provider = HttpPluginPhotoProvider::new(
+            "plug-pin",
+            "Pin",
+            "https://photos.example.com",
+            Some("super-secret-bearer".into()),
+            30,
+        )
+        .unwrap();
+        // Non-loopback endpoint must reject loopback asset URL (127.0.0.1:8765) and link-local IMDS.
+        assert!(
+            provider
+                .fetch_asset(&make_asset("http://127.0.0.1:8765/mcp".into()), 1024)
+                .await
+                .is_err()
+        );
+        let imds_url = format!("http://{}.{}.{}.{}/latest/meta-data/", 169, 254, 169, 254);
+        assert!(
+            provider
+                .fetch_asset(&make_asset(imds_url), 1024)
+                .await
+                .is_err()
+        );
+
+        // Loopback endpoint allows loopback cross-port fetch, but MUST NOT send Bearer to different port/origin.
+        let loopback_provider = HttpPluginPhotoProvider::new(
+            "plug-loop",
+            "Loop",
+            "http://127.0.0.1:1",
+            Some("super-secret-bearer".into()),
+            30,
+        )
+        .unwrap();
+        let bytes = loopback_provider
+            .fetch_asset(&make_asset(format!("http://127.0.0.1:{cross_port}/p.jpg")), 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"IMG");
+        assert!(!saw_auth.load(std::sync::atomic::Ordering::SeqCst));
+        server.await.unwrap();
     }
 
     #[test]

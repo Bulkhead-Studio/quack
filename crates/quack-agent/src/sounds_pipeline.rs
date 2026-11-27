@@ -747,6 +747,14 @@ impl SoundsPipeline {
     /// Atomically re-hydrate an evicted Pack from the configured archive back into the
     /// 112 MiB hot cache (verifying manifest + SHA-256 + enforcing LRU budget before swap).
     pub async fn rehydrate_from_archive(&self, canonical_id: &str) -> Result<PackManifest, String> {
+        if canonical_id.trim().is_empty()
+            || canonical_id.contains('/')
+            || canonical_id.contains('\\')
+            || canonical_id.contains("..")
+            || Path::new(canonical_id).is_absolute()
+        {
+            return Err(format!("invalid canonical pack id '{canonical_id}'"));
+        }
         let rec = self
             .pack_index
             .get(canonical_id)?
@@ -1570,8 +1578,67 @@ impl SoundsPipeline {
     }
 }
 
+pub const MAX_IMAGE_DIMENSION: u32 = 12_000;
+pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+
+/// Inspect encoded image header dimensions before decoding full pixels to block decompression bombs.
+pub(crate) fn check_image_header_bounds(bytes: &[u8], label: &str) -> Result<(u32, u32), String> {
+    if bytes.is_empty() {
+        return Err(format!("invalid or undecodable {label}: empty image payload"));
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("unrecognized {label} header: {e}"))?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| format!("invalid {label} header: {e}"))?;
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIMENSION
+        || height > MAX_IMAGE_DIMENSION
+        || (u64::from(width) * u64::from(height)) > MAX_IMAGE_PIXELS
+    {
+        return Err(format!(
+            "{label} dimensions {width}x{height} exceed safe bounds"
+        ));
+    }
+    Ok((width, height))
+}
+
+fn resolve_safe_stage_path(stage_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err("staged asset path must not be empty".into());
+    }
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!("staged asset path '{rel}' escapes stage directory"));
+    }
+    let canonical_stage = std::fs::canonicalize(stage_dir)
+        .map_err(|e| format!("canonicalize stage dir: {e}"))?;
+    let candidate = stage_dir.join(rel_path);
+    let canonical_target = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("resolve staged asset '{rel}': {e}"))?;
+    if !canonical_target.starts_with(&canonical_stage) {
+        return Err(format!(
+            "staged asset path '{rel}' escapes stage directory via symlink"
+        ));
+    }
+    Ok(canonical_target)
+}
+
 /// Validate decoded image dimensions: MUST be landscape >= 1280x800 and 16:10-compatible.
 pub fn validate_visual_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
+    check_image_header_bounds(bytes, "visual asset")?;
     let img = image::load_from_memory(bytes)
         .map_err(|e| format!("invalid or undecodable image asset: {e}"))?;
     let w = img.width();
@@ -1601,6 +1668,7 @@ pub fn validate_and_compact_visual_with_thumb(
 ) -> Result<(u32, u32, Vec<u8>, String, String, Vec<u8>), String> {
     let format = image::guess_format(bytes)
         .map_err(|e| format!("unknown image format: {e}"))?;
+    check_image_header_bounds(bytes, "visual asset")?;
     let img = image::load_from_memory(bytes)
         .map_err(|e| format!("invalid or undecodable image asset: {e}"))?;
     let w = img.width();
@@ -1797,10 +1865,14 @@ pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
     if manifest.schema_version != 1 || manifest.id.is_empty() || manifest.subject.is_empty() {
         return Err("invalid pack manifest schema".into());
     }
-    let visual_bytes = std::fs::read(stage_dir.join(&manifest.visual_file))
+    let visual_path = resolve_safe_stage_path(stage_dir, &manifest.visual_file)
         .map_err(|e| format!("read staged visual: {e}"))?;
-    let audio_bytes = std::fs::read(stage_dir.join(&manifest.audio_file))
+    let audio_path = resolve_safe_stage_path(stage_dir, &manifest.audio_file)
         .map_err(|e| format!("read staged audio: {e}"))?;
+    let visual_bytes =
+        std::fs::read(&visual_path).map_err(|e| format!("read staged visual: {e}"))?;
+    let audio_bytes =
+        std::fs::read(&audio_path).map_err(|e| format!("read staged audio: {e}"))?;
     if sha256_hex(&visual_bytes) != manifest.visual_sha256 {
         return Err("visual SHA-256 checksum mismatch".into());
     }
@@ -1808,13 +1880,15 @@ pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
         return Err("audio SHA-256 checksum mismatch".into());
     }
     if let Some(ref tf) = manifest.thumb_file {
-        let tb = std::fs::read(stage_dir.join(tf))
+        let thumb_path = resolve_safe_stage_path(stage_dir, tf)
             .map_err(|e| format!("read staged thumb: {e}"))?;
+        let tb = std::fs::read(&thumb_path).map_err(|e| format!("read staged thumb: {e}"))?;
         if let Some(ref expected_sha) = manifest.thumb_sha256
             && sha256_hex(&tb) != *expected_sha
         {
             return Err("thumbnail SHA-256 checksum mismatch".into());
         }
+        check_image_header_bounds(&tb, "staged thumbnail")?;
         let timg = image::load_from_memory(&tb)
             .map_err(|e| format!("invalid staged thumbnail: {e}"))?;
         if timg.width() != THUMB_WIDTH || timg.height() != THUMB_HEIGHT {
@@ -2270,4 +2344,106 @@ mod tests {
         assert_eq!(entry.images.len(), 2);
         assert_eq!(entry.title_for_lang("ru"), "Кот");
     }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    pub(crate) fn encode_png_header_only(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(45);
+        out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB, no compression/filter/interlace
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32_ieee(&ihdr).to_be_bytes());
+        let idat = [b'I', b'D', b'A', b'T', 0x78, 0x9C];
+        out.extend_from_slice(&2u32.to_be_bytes());
+        out.extend_from_slice(&idat);
+        out.extend_from_slice(&crc32_ieee(&idat).to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&crc32_ieee(b"IEND").to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn verify_staged_pack_rejects_traversal_and_absolute_paths() {
+        let dir = tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let visual = encode_solid_jpeg(1280, 800, [10, 20, 30], 82).unwrap();
+        let audio = encode_minimal_ogg_opus_fixture(48_000, 1, 64);
+        std::fs::write(dir.path().join("escape.png"), &visual).unwrap();
+        std::fs::write(stage.join("audio.ogg"), &audio).unwrap();
+        std::fs::write(stage.join("visual.jpg"), &visual).unwrap();
+
+        let base_manifest = |visual_file: &str, audio_file: &str| PackManifest {
+            schema_version: 1,
+            id: "test-pack".into(),
+            subject: "test".into(),
+            title: "Test".into(),
+            qualifier: None,
+            generated: true,
+            pinned: false,
+            visual_file: visual_file.into(),
+            thumb_file: None,
+            audio_file: audio_file.into(),
+            visual_format: "jpeg".into(),
+            audio_format: "opus".into(),
+            visual_sha256: sha256_hex(&visual),
+            thumb_sha256: None,
+            thumb_bytes: 0,
+            audio_sha256: sha256_hex(&audio),
+            width: 1280,
+            height: 800,
+            sample_rate: 48_000,
+            channels: 1,
+            duration_ms: 100,
+            provenance_visual: "test".into(),
+            provenance_audio: "test".into(),
+            total_bytes: 0,
+            last_used_unix: 0,
+        };
+
+        std::fs::write(
+            stage.join("manifest.json"),
+            serde_json::to_vec(&base_manifest("../escape.png", "audio.ogg")).unwrap(),
+        )
+        .unwrap();
+        let err = verify_staged_pack(&stage).unwrap_err();
+        assert!(err.contains("escapes stage directory"), "got: {err}");
+
+        std::fs::write(
+            stage.join("manifest.json"),
+            serde_json::to_vec(&base_manifest("visual.jpg", "/etc/hosts")).unwrap(),
+        )
+        .unwrap();
+        let err = verify_staged_pack(&stage).unwrap_err();
+        assert!(err.contains("escapes stage directory"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_visual_bytes_rejects_oversized_png_header_before_decode() {
+        let bomb = encode_png_header_only(20_000, 20_000);
+        let err = validate_visual_bytes(&bomb).unwrap_err();
+        assert!(
+            err.contains("exceed safe bounds"),
+            "expected pre-decode dimension rejection, got: {err}"
+        );
+    }
 }
+
+#[cfg(test)]
+pub(crate) use tests::encode_png_header_only;

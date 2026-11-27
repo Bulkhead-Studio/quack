@@ -127,6 +127,40 @@ struct FixScreenInfo {
     reserved: [u16; 2],
 }
 
+fn checked_fb_layout(var: &VarScreenInfo, fix: &FixScreenInfo) -> Result<(usize, usize), String> {
+    let line_length = usize::try_from(fix.line_length)
+        .map_err(|_| "framebuffer line_length overflows usize".to_string())?;
+    let yoffset = usize::try_from(var.yoffset)
+        .map_err(|_| "framebuffer yoffset overflows usize".to_string())?;
+    let xoffset = usize::try_from(var.xoffset)
+        .map_err(|_| "framebuffer xoffset overflows usize".to_string())?;
+    let yres = usize::try_from(var.yres)
+        .map_err(|_| "framebuffer yres overflows usize".to_string())?;
+    let smem_len = usize::try_from(fix.smem_len)
+        .map_err(|_| "framebuffer smem_len overflows usize".to_string())?;
+
+    let y_bytes = yoffset
+        .checked_mul(line_length)
+        .ok_or_else(|| "framebuffer yoffset * line_length overflows usize".to_string())?;
+    let x_bytes = xoffset
+        .checked_mul(4)
+        .ok_or_else(|| "framebuffer xoffset * 4 overflows usize".to_string())?;
+    let offset = y_bytes
+        .checked_add(x_bytes)
+        .ok_or_else(|| "framebuffer offset overflows usize".to_string())?;
+    let frame_bytes = line_length
+        .checked_mul(yres)
+        .ok_or_else(|| "framebuffer line_length * yres overflows usize".to_string())?;
+    let need = offset
+        .checked_add(frame_bytes)
+        .ok_or_else(|| "framebuffer mapped length overflows usize".to_string())?;
+    let len = smem_len.max(need);
+    if need > len {
+        return Err("framebuffer pixel region exceeds mapped length".to_string());
+    }
+    Ok((offset, len))
+}
+
 /// The mapped framebuffer.
 pub struct Framebuffer {
     map: MmapMut,
@@ -178,9 +212,8 @@ impl Framebuffer {
         let id = String::from_utf8_lossy(&fix.id)
             .trim_end_matches('\0')
             .to_string();
-        let offset = (var.yoffset * fix.line_length + var.xoffset * 4) as usize;
-        let need = offset + (fix.line_length * var.yres) as usize;
-        let len = (fix.smem_len as usize).max(need);
+        let (offset, len) = checked_fb_layout(&var, &fix)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         let info = format!(
             "fbdev '{id}' {}x{} {} bpp, line {} bytes",
             var.xres, var.yres, var.bits_per_pixel, fix.line_length
@@ -188,6 +221,19 @@ impl Framebuffer {
         // SAFETY: the mapping is shared with the device; we are its only writer.
         let map = unsafe { MmapOptions::new().len(len).map_mut(&file) }
             .map_err(|e| format!("cannot mmap {} ({len} bytes): {e}", path.display()))?;
+        let frame_bytes = (fix.line_length as usize)
+            .checked_mul(var.yres as usize)
+            .ok_or_else(|| format!("{}: framebuffer frame_bytes overflows usize", path.display()))?;
+        let end = offset
+            .checked_add(frame_bytes)
+            .ok_or_else(|| format!("{}: framebuffer end overflows usize", path.display()))?;
+        if end > map.len() {
+            return Err(format!(
+                "{}: mapped framebuffer ({} bytes) smaller than pixel region ({end} bytes)",
+                path.display(),
+                map.len()
+            ));
+        }
         Ok(Framebuffer {
             map,
             offset,
@@ -204,8 +250,15 @@ impl Framebuffer {
     }
 
     fn pixels(&mut self) -> &mut [Bgrx] {
-        let n = (self.line_length * self.yres) as usize;
-        as_pixels(&mut self.map[self.offset..self.offset + n])
+        let n = (self.line_length as usize)
+            .checked_mul(self.yres as usize)
+            .expect("framebuffer pixel byte count overflow");
+        let end = self
+            .offset
+            .checked_add(n)
+            .filter(|&end| end <= self.map.len())
+            .expect("framebuffer pixel slice exceeds mmap length");
+        as_pixels(&mut self.map[self.offset..end])
     }
 }
 
@@ -481,5 +534,24 @@ mod tests {
         assert_eq!((o.width, o.height), (SCREEN_H, SCREEN_W));
         let o = Output::new(None, 0);
         assert_eq!(o.window_size(), PhysicalSize::new(SCREEN_W, SCREEN_H));
+    }
+
+    #[test]
+    fn checked_fb_layout_rejects_overflow_and_computes_valid_bounds() {
+        let mut var = VarScreenInfo::default();
+        var.yres = 800;
+        var.yoffset = 10;
+        var.xoffset = 4;
+        // SAFETY: POD struct for test.
+        let mut fix: FixScreenInfo = unsafe { std::mem::zeroed() };
+        fix.line_length = 1280 * 4;
+        fix.smem_len = 0;
+        let (offset, len) = checked_fb_layout(&var, &fix).unwrap();
+        assert_eq!(offset, 10 * 1280 * 4 + 16);
+        assert_eq!(len, offset + 1280 * 4 * 800);
+
+        var.yoffset = u32::MAX;
+        fix.line_length = u32::MAX;
+        assert!(checked_fb_layout(&var, &fix).is_err());
     }
 }

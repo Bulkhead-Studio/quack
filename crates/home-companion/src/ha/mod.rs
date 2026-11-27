@@ -537,7 +537,7 @@ mod tests {
         }
         let req = String::from_utf8_lossy(&buf).to_string();
         assert!(req.starts_with("GET /api/websocket HTTP/1.1"), "{req}");
-        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+        s.write_all(ws::accept_response_for_request(&buf).as_bytes())
             .unwrap();
         let mut buf = Vec::new();
         send(
@@ -653,7 +653,7 @@ mod tests {
             let n = s.read(&mut c).unwrap();
             buf.extend_from_slice(&c[..n]);
         }
-        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+        s.write_all(ws::accept_response_for_request(&buf).as_bytes())
             .unwrap();
         send(&mut s, r#"{"type":"auth_required"}"#);
         let mut buf = Vec::new();

@@ -2,17 +2,25 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 set -euo pipefail
+umask 022
 STREAM="${1:-main}"
+case "$STREAM" in
+  main|sub) ;;
+  *)
+    echo "quack-camera-demand: invalid stream" >&2
+    exit 1
+    ;;
+esac
 REFDIR="/run/quack-camera/refs"
 SHUTTER_FILE="/run/quack-camera/shutter"
 if [ -e /var/lib/home-companion/camera-disabled ]; then
   exit 0
 fi
 
-mkdir -p "$REFDIR"
+install -d -m 0755 "$REFDIR"
 
-if [ -f "$SHUTTER_FILE" ] && [ "$(cat "$SHUTTER_FILE")" != "open" ]; then
-  echo "quack-camera-demand: privacy shutter is closed" >&2
+if [ "$(cat "$SHUTTER_FILE" 2>/dev/null || true)" != "open" ]; then
+  echo "quack-camera-demand: privacy shutter is not confirmed open" >&2
   exit 1
 fi
 
@@ -32,7 +40,7 @@ while true; do
   if [ -e /var/lib/home-companion/camera-disabled ]; then
     exit 0
   fi
-  if [ -f "$SHUTTER_FILE" ] && [ "$(cat "$SHUTTER_FILE")" != "open" ]; then
+  if [ "$(cat "$SHUTTER_FILE" 2>/dev/null || true)" != "open" ]; then
     exit 0
   fi
   sleep 1

@@ -96,6 +96,10 @@ pub struct QuackCfg {
     pub api_key_env: String,
     /// Inbound Streamable HTTP MCP server bind address (`127.0.0.1:8765` by default).
     pub mcp_bind: String,
+    /// Optional allowlist of client IP addresses permitted to connect to inbound MCP HTTP.
+    pub mcp_allow_ips: Vec<String>,
+    /// Optional environment variable holding a bearer token required for inbound MCP HTTP.
+    pub mcp_bearer_token_env: String,
     /// Directory containing installed Character Packs ("" -> parent of `character.dir` or `characters/`).
     pub characters_dir: String,
     /// Directory holding local Sound Packs ("" -> `<state_dir>/packs`).
@@ -184,6 +188,8 @@ impl Default for QuackCfg {
             model: "models/gemini-2.5-flash-native-audio-latest".into(),
             api_key_env: "GEMINI_API_KEY".into(),
             mcp_bind: "127.0.0.1:8765".into(),
+            mcp_allow_ips: Vec::new(),
+            mcp_bearer_token_env: String::new(),
             characters_dir: String::new(),
             packs_dir: String::new(),
             archive_dir: String::new(),
@@ -990,11 +996,33 @@ impl Config {
             &self.quack.youtube_viewer,
             &["wpe_tv", "cattube", "mpv_ytdlp"],
         )?;
+        for ip in &self.quack.mcp_allow_ips {
+            ip.parse::<std::net::IpAddr>()
+                .map_err(|e| format!("quack.mcp_allow_ips entry {ip:?}: {e}"))?;
+        }
+        if !self.quack.mcp_bearer_token_env.is_empty() {
+            let bytes = self.quack.mcp_bearer_token_env.as_bytes();
+            if bytes[0].is_ascii_digit()
+                || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                return Err(format!(
+                    "quack.mcp_bearer_token_env = {:?}: expected ASCII alphanumeric or '_' and not starting with a digit",
+                    self.quack.mcp_bearer_token_env
+                ));
+            }
+        }
         if !self.quack.mcp_bind.is_empty() {
-            self.quack
+            let addr = self
+                .quack
                 .mcp_bind
                 .parse::<std::net::SocketAddr>()
                 .map_err(|e| format!("quack.mcp_bind = {:?}: {e}", self.quack.mcp_bind))?;
+            if !addr.ip().is_loopback()
+                && self.quack.mcp_allow_ips.is_empty()
+                && self.quack.mcp_bearer_token_env.trim().is_empty()
+            {
+                return Err("non-loopback quack.mcp_bind requires quack.mcp_allow_ips or quack.mcp_bearer_token_env".into());
+            }
         }
         if !self.quack.calendar_ics_url.is_empty()
             && !self.quack.calendar_ics_url.starts_with("http://")
@@ -1512,5 +1540,46 @@ priority = 20
         assert_eq!(ss.sources.len(), 2);
         assert_eq!(ss.sources[0].id(), "family");
         assert_eq!(ss.sources[1].id(), "local-snaps");
+    }
+
+    #[test]
+    fn quack_mcp_non_loopback_requires_allow_ips_or_bearer_token_env() {
+        let d = tmp("mcp-auth");
+
+        let p_reject = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\nmcp_bind = \"0.0.0.0:8765\"\n",
+        );
+        let err = load(Some(&p_reject), false).unwrap_err();
+        assert!(
+            err.contains("non-loopback quack.mcp_bind requires quack.mcp_allow_ips or quack.mcp_bearer_token_env"),
+            "unexpected error: {err}"
+        );
+
+        let p_allow_ip = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\nmcp_bind = \"0.0.0.0:8765\"\nmcp_allow_ips = [\"192.0.2.50\"]\n",
+        );
+        let (c_ip, _) = load(Some(&p_allow_ip), false).unwrap();
+        assert_eq!(c_ip.quack.mcp_allow_ips, vec!["192.0.2.50".to_string()]);
+
+        let p_bearer = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\nmcp_bind = \"0.0.0.0:8765\"\nmcp_bearer_token_env = \"QUACK_MCP_TOKEN\"\n",
+        );
+        let (c_bearer, _) = load(Some(&p_bearer), false).unwrap();
+        assert_eq!(c_bearer.quack.mcp_bearer_token_env, "QUACK_MCP_TOKEN");
+
+        let p_bad_ip = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\nmcp_allow_ips = [\"not-an-ip\"]\n",
+        );
+        assert!(load(Some(&p_bad_ip), false).is_err());
+
+        let p_bad_env = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\nmcp_bearer_token_env = \"1BAD_ENV\"\n",
+        );
+        assert!(load(Some(&p_bad_env), false).is_err());
     }
 }

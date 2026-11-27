@@ -771,8 +771,19 @@ fn software_size(layout: CameraLayout) -> (u32, u32) {
     }
 }
 
-fn gst_value(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+fn has_control_chars(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0') || c.is_control())
+}
+
+fn gst_value(text: &str) -> Result<String, CameraError> {
+    if has_control_chars(text) {
+        return Err(CameraError::InvalidUrl);
+    }
+    Ok(format!(
+        "\"{}\"",
+        text.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
 }
 
 /// Build arguments for gst-launch. Keep the resulting arguments out of diagnostic output.
@@ -842,7 +853,7 @@ pub fn pipeline_args_for_transport(
             .into_iter()
             .map(str::to_string)
             .collect();
-            args.insert(4, format!("location={}", gst_value(url.as_str())));
+            args.insert(4, format!("location={}", gst_value(url.as_str())?));
             if backend == VideoBackend::DmaBuf {
                 args.extend(
                     [
@@ -864,7 +875,7 @@ pub fn pipeline_args_for_transport(
                     .map(str::to_string),
                 );
                 let path = socket_path.to_str().ok_or(CameraError::InvalidUrl)?;
-                args.push(format!("socket-path={}", gst_value(path)));
+                args.push(format!("socket-path={}", gst_value(path)?));
             } else {
                 let (width, height) = software_size(layout);
                 args.extend(
@@ -930,7 +941,7 @@ pub fn pipeline_args_for_transport(
             let mut args: Vec<String> = vec![
                 "-q".into(),
                 "souphttpsrc".into(),
-                format!("location={}", gst_value(url.as_str())),
+                format!("location={}", gst_value(url.as_str())?),
                 "!".into(),
                 "hlsdemux".into(),
                 "!".into(),
@@ -1048,7 +1059,7 @@ pub fn ffmpeg_hls_args(
     has_audio: bool,
     layout: CameraLayout,
 ) -> Result<Vec<String>, CameraError> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    if has_control_chars(url) || !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(CameraError::InvalidUrl);
     }
     let (width, height) = software_size(layout);
@@ -1064,6 +1075,9 @@ pub fn ffmpeg_hls_args(
         "2".into(),
     ];
     if let Some(auth) = auth_header.map(str::trim).filter(|s| !s.is_empty()) {
+        if has_control_chars(auth) {
+            return Err(CameraError::InvalidUrl);
+        }
         args.push("-headers".into());
         args.push(format!("Authorization: {auth}\r\n"));
     }
@@ -1651,6 +1665,30 @@ mod tests {
         assert!(args.iter().any(|a| a == "pipe:3"));
         assert!(args.iter().any(|a| a == "0:a:0?"));
         assert!(args.iter().any(|a| a.contains("scale=960:540")));
+    }
+
+    #[test]
+    fn ffmpeg_hls_args_rejects_crlf_and_control_char_injection() {
+        let url = "http://ha.example:8123/api/hls/signed/master_playlist.m3u8";
+        for bad_auth in [
+            "Bearer abc\r\nX-Injected: 1",
+            "Bearer abc\nX-Injected: 1",
+            "Bearer abc\rX-Injected: 1",
+            "Bearer abc\0",
+        ] {
+            let err = ffmpeg_hls_args(url, Some(bad_auth), false, CameraLayout::OneUp)
+                .unwrap_err();
+            assert!(matches!(err, CameraError::InvalidUrl), "auth={bad_auth:?}");
+        }
+        for bad_url in [
+            "http://ha.example:8123/playlist.m3u8\r\n-f",
+            "http://ha.example:8123/playlist.m3u8\0",
+        ] {
+            let err = ffmpeg_hls_args(bad_url, None, false, CameraLayout::OneUp).unwrap_err();
+            assert!(matches!(err, CameraError::InvalidUrl), "url={bad_url:?}");
+        }
+        assert!(gst_value("rtsp://camera.example/main\r\nfoo").is_err());
+        assert!(gst_value("rtsp://camera.example/main\0foo").is_err());
     }
 
     #[test]

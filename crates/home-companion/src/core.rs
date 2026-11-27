@@ -2974,7 +2974,13 @@ impl Core {
         };
         c.transcript_at = Some(Instant::now());
         c.heard = text.clone();
-        log::info!(event = "transcript", text = text.as_str(); "heard: {text}");
+        log::info!(
+            event = "transcript",
+            chars = text.chars().count();
+            "heard ({} chars)",
+            text.chars().count()
+        );
+        log::debug!(event = "transcript", text = text.as_str(); "heard: {text}");
         let (id, answering, swallowed) = (c.id, c.answering, c.policy.swallows());
         self.start_turn(id, &text, answering);
         if swallowed {
@@ -3001,7 +3007,22 @@ impl Core {
         let Some(r) = self.run.clone() else { return };
         match m {
             Message::Transcript(t) => {
-                log::info!(event = "previous_run", conversation = r.conv, text = t.text.as_str(); "transcript of conversation {}'s run: {}", r.conv, t.text);
+                log::info!(
+                    event = "previous_run",
+                    conversation = r.conv,
+                    chars = t.text.chars().count();
+                    "transcript of conversation {}'s run ({} chars)",
+                    r.conv,
+                    t.text.chars().count()
+                );
+                log::debug!(
+                    event = "previous_run",
+                    conversation = r.conv,
+                    text = t.text.as_str();
+                    "transcript of conversation {}'s run: {}",
+                    r.conv,
+                    t.text
+                );
                 self.start_turn(r.conv, &t.text, r.answering);
             }
             Message::Synthesize(s) => {

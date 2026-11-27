@@ -409,6 +409,7 @@ tools/release/build-bundle.sh 0.3.1                 # the release bundle
 ```
 
 Contributing, with or without a coding assistant: [AGENTS.md](AGENTS.md).
+Security architecture, threat model and vulnerability reporting: [SECURITY.md](SECURITY.md).
 The design: [docs/design.md](docs/design.md) and the screen: [docs/ui.md](docs/ui.md).
 
 ## Licences and credits

@@ -114,6 +114,118 @@ impl fmt::Debug for VisualBackend {
     }
 }
 
+fn build_cloud_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    ensure_rustls_crypto_provider();
+    let allow_local_http = cfg!(test);
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.error("too many HTTP redirects");
+        }
+        if let Err(msg) = validate_cloud_url(attempt.url(), allow_local_http) {
+            return attempt.error(msg);
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(policy)
+        .user_agent(QUACK_MEDIA_USER_AGENT)
+        .build()
+        .map_err(|e| format!("init cloud HTTP client: {e}"))
+}
+
+fn ipv6_to_ipv4_mapped(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    match v6.segments() {
+        [0, 0, 0, 0, 0, 0xffff, hi, lo] => {
+            let [a, b] = hi.to_be_bytes();
+            let [c, d] = lo.to_be_bytes();
+            Some(std::net::Ipv4Addr::new(a, b, c, d))
+        }
+        _ => None,
+    }
+}
+
+fn parse_url_host_ip(host: &str) -> Option<std::net::IpAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>().ok()
+}
+
+fn is_forbidden_cloud_ip(ip: std::net::IpAddr, allow_local_http: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+            v4.is_unspecified()
+                || oct[0] == 0
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_private()
+                || is_cgnat
+                || (!allow_local_http && v4.is_loopback())
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = ipv6_to_ipv4_mapped(v6) {
+                return is_forbidden_cloud_ip(std::net::IpAddr::V4(v4), allow_local_http);
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            v6.is_unspecified()
+                || is_link_local
+                || is_ula
+                || v6.is_multicast()
+                || (!allow_local_http && v6.is_loopback())
+        }
+    }
+}
+
+fn validate_cloud_url(url: &reqwest::Url, allow_local_http: bool) -> Result<(), String> {
+    let scheme_ok = if allow_local_http {
+        matches!(url.scheme(), "http" | "https")
+    } else {
+        url.scheme() == "https"
+    };
+    if !scheme_ok {
+        return Err(format!("disallowed cloud download URL scheme '{}'", url.scheme()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("cloud download URL must not embed credentials".into());
+    }
+    let Some(host) = url.host_str() else {
+        return Err("cloud download URL missing host".into());
+    };
+    if let Some(ip) = parse_url_host_ip(host) {
+        if is_forbidden_cloud_ip(ip, allow_local_http) {
+            return Err("cloud download URL points to a forbidden IP address".into());
+        }
+        return Ok(());
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err("cloud download URL has an empty host".into());
+    }
+    if !allow_local_http
+        && (lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal"))
+    {
+        return Err("cloud download URL points to a local/internal host".into());
+    }
+    Ok(())
+}
+
+/// Validate a JSON-extracted cloud media download URL against SSRF targets.
+pub fn validate_cloud_download_url(raw: &str, allow_local_http: bool) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|e| format!("invalid cloud download URL: {e}"))?;
+    validate_cloud_url(&url, allow_local_http)?;
+    Ok(url)
+}
+
 /// Bounded cloud HTTP visual provider (15 s timeout, 10 MiB body cap, cancellation check).
 #[derive(Debug)]
 pub struct HttpVisualProvider {
@@ -130,11 +242,7 @@ impl HttpVisualProvider {
         max_bytes: Option<usize>,
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<Self, String> {
-        ensure_rustls_crypto_provider();
-        let client = reqwest::Client::builder()
-            .timeout(timeout.unwrap_or(DEFAULT_CLOUD_MEDIA_TIMEOUT))
-            .user_agent(QUACK_MEDIA_USER_AGENT)
-            .build()
+        let client = build_cloud_http_client(timeout.unwrap_or(DEFAULT_CLOUD_MEDIA_TIMEOUT))
             .map_err(|e| format!("init HttpVisualProvider client: {e}"))?;
         Ok(Self {
             backend,
@@ -545,11 +653,7 @@ impl HttpAudioProvider {
         max_bytes: Option<usize>,
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<Self, String> {
-        ensure_rustls_crypto_provider();
-        let client = reqwest::Client::builder()
-            .timeout(timeout.unwrap_or(DEFAULT_CLOUD_MEDIA_TIMEOUT))
-            .user_agent(QUACK_MEDIA_USER_AGENT)
-            .build()
+        let client = build_cloud_http_client(timeout.unwrap_or(DEFAULT_CLOUD_MEDIA_TIMEOUT))
             .map_err(|e| format!("init HttpAudioProvider client: {e}"))?;
         Ok(Self {
             backend,
@@ -940,8 +1044,9 @@ async fn extract_image_bytes_from_json(
         .or_else(|| v.get("url"))
         .and_then(Value::as_str)
     {
+        let validated = validate_cloud_download_url(url, cfg!(test))?;
         let resp = client
-            .get(url)
+            .get(validated)
             .send()
             .await
             .map_err(|e| format!("visual download error: {e}"))?;
@@ -978,8 +1083,9 @@ async fn extract_audio_bytes_from_json(
         .or_else(|| v.get("url"))
         .and_then(Value::as_str)
     {
+        let validated = validate_cloud_download_url(url, cfg!(test))?;
         let resp = client
-            .get(url)
+            .get(validated)
             .send()
             .await
             .map_err(|e| format!("audio download error: {e}"))?;
@@ -1640,5 +1746,36 @@ mod tests {
         ]);
         let a_asset = achain.fetch_audio("cat", None).await.unwrap();
         assert_eq!(a_asset.provenance, "elevenlabs-sfx");
+    }
+
+    #[test]
+    fn validate_cloud_download_url_blocks_ssrf_and_allows_public_https() {
+        let imds_url = format!("http://{}.{}.{}.{}/latest", 169, 254, 169, 254);
+        let rfc1918_url = format!("http://{}.{}.1.10/x", 192, 168);
+        let rfc1918_10_url = format!("https://{}.0.0.5/internal", 10);
+        let mapped_imds_url = format!("https://[::ffff:{}.{}.{}.{}]/mapped", 169, 254, 169, 254);
+        let mdns_url = format!("https://{}.local/image.png", "printer");
+        for bad in [
+            "http://127.0.0.1:8765/mcp",
+            imds_url.as_str(),
+            rfc1918_url.as_str(),
+            "file:///etc/passwd",
+            "https://localhost:8443/secret",
+            rfc1918_10_url.as_str(),
+            "https://[::1]/loopback",
+            "https://[fe80::1]/link-local",
+            mapped_imds_url.as_str(),
+            mdns_url.as_str(),
+        ] {
+            assert!(
+                validate_cloud_download_url(bad, false).is_err(),
+                "expected SSRF rejection for {bad}"
+            );
+        }
+        assert!(validate_cloud_download_url("https://cdn.example.com/image.png", false).is_ok());
+        // Test-mode allowance permits loopback HTTP mocks while still blocking IMDS/RFC1918/file.
+        assert!(validate_cloud_download_url("http://127.0.0.1:8080/mock.png", true).is_ok());
+        assert!(validate_cloud_download_url(&imds_url, true).is_err());
+        assert!(validate_cloud_download_url("file:///etc/passwd", true).is_err());
     }
 }

@@ -980,7 +980,12 @@ fn expand_with(
 }
 
 pub fn resolve_rtsp_url(template: &str) -> Result<Url, CameraError> {
-    let url = Url::parse(&expand_url_secrets(template)?).map_err(|_| CameraError::InvalidUrl)?;
+    parse_rtsp_url_literal(&expand_url_secrets(template)?)
+}
+
+/// Parse an RTSP/RTSPS URL directly without `${ENV_VAR}` expansion (safe for untrusted plugin output).
+pub fn parse_rtsp_url_literal(raw: &str) -> Result<Url, CameraError> {
+    let url = Url::parse(raw).map_err(|_| CameraError::InvalidUrl)?;
     if !matches!(url.scheme(), "rtsp" | "rtsps") || url.host().is_none() || url.fragment().is_some()
     {
         return Err(CameraError::InvalidUrl);
@@ -988,12 +993,17 @@ pub fn resolve_rtsp_url(template: &str) -> Result<Url, CameraError> {
     Ok(url)
 }
 
-fn http_url(template: &str) -> Result<Url, CameraError> {
-    let url = Url::parse(&expand_url_secrets(template)?).map_err(|_| CameraError::InvalidUrl)?;
+/// Parse an HTTP/HTTPS URL directly without `${ENV_VAR}` expansion (safe for untrusted plugin output).
+pub fn parse_http_url_literal(raw: &str) -> Result<Url, CameraError> {
+    let url = Url::parse(raw).map_err(|_| CameraError::InvalidUrl)?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
         return Err(CameraError::InvalidUrl);
     }
     Ok(url)
+}
+
+fn http_url(template: &str) -> Result<Url, CameraError> {
+    parse_http_url_literal(&expand_url_secrets(template)?)
 }
 
 #[async_trait]

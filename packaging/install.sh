@@ -505,14 +505,17 @@ fill() {
     lang_set='' url_set=''
     [ -n "$LANGUAGE" ] || lang_set='#'
     [ -n "$HA_URL" ] || url_set='#'
-    sed -e "s|@ALLOWED@|$allowed|g" -e "s|@LANG_SET@|$lang_set|g" -e "s|@URL_SET@|$url_set|g" \
-        -e "s|@LANGUAGE@|${LANGUAGE:-en}|g" -e "s|@HA_URL@|${HA_URL:-http://192.0.2.10:8123}|g" \
-        -e "s|@NAME@|$DEVICE_NAME|g" \
-        -e "s|@REFLEXES@|$(toml_bool "$REFLEXES")|g" -e "s|@WEB@|$(toml_bool "${WEB:-no}")|g" \
-        -e "s|@AIRPLAY@|$(toml_bool "${AIRPLAY:-no}")|g" "$1" >"$2.new"
-    chown "root:$3" "$2.new"
-    chmod 0640 "$2.new"
-    mv -f "$2.new" "$2"
+    (
+        umask 077
+        sed -e "s|@ALLOWED@|$allowed|g" -e "s|@LANG_SET@|$lang_set|g" -e "s|@URL_SET@|$url_set|g" \
+            -e "s|@LANGUAGE@|${LANGUAGE:-en}|g" -e "s|@HA_URL@|${HA_URL:-http://192.0.2.10:8123}|g" \
+            -e "s|@NAME@|$DEVICE_NAME|g" \
+            -e "s|@REFLEXES@|$(toml_bool "$REFLEXES")|g" -e "s|@WEB@|$(toml_bool "${WEB:-no}")|g" \
+            -e "s|@AIRPLAY@|$(toml_bool "${AIRPLAY:-no}")|g" "$1" >"$2.new"
+        chown "root:$3" "$2.new"
+        chmod 0640 "$2.new"
+        mv -f "$2.new" "$2"
+    )
 }
 say "configuration in $ETC"
 run install -d -m 0755 "$ETC"
@@ -618,9 +621,12 @@ if [ "$BTPROXY" = yes ]; then
         if [ -n "$DRY" ]; then
             printf '    + write /etc/btproxy/config.json (name "%s", friendly-name "%s")\n' "$_bt_slug" "$_bt_friendly"
         else
-            install -d -m 0700 /etc/btproxy
-            printf '{\n  "name": "%s",\n  "friendly-name": "%s"\n}\n' "$_bt_slug" "$_bt_friendly" > /etc/btproxy/config.json
-            chmod 600 /etc/btproxy/config.json
+            (
+                umask 077
+                install -d -m 0700 /etc/btproxy
+                printf '{\n  "name": "%s",\n  "friendly-name": "%s"\n}\n' "$_bt_slug" "$_bt_friendly" > /etc/btproxy/config.json
+                chmod 600 /etc/btproxy/config.json
+            )
         fi
     else
         note "btproxy: /etc/btproxy/config.json kept"
@@ -662,7 +668,7 @@ if [ "$CAMERA" = yes ]; then
         else
             cat > /etc/apt/sources.list.d/debian-backports.sources << 'EOF'
 Types: deb
-URIs: http://deb.debian.org/debian
+URIs: https://deb.debian.org/debian
 Suites: trixie-backports
 Components: main
 Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
@@ -699,7 +705,7 @@ EOF
             rm -rf "$_mtx_tgz" "$_mtx_dir"
             die "mediamtx $MEDIAMTX_VERSION SHA-256 verification failed"
         }
-        tar -xzf "$_mtx_tgz" -C "$_mtx_dir" mediamtx
+        tar --no-same-owner --no-same-permissions -xzf "$_mtx_tgz" -C "$_mtx_dir" mediamtx
         install -m 0755 "$_mtx_dir/mediamtx" /usr/local/bin/mediamtx
         rm -rf "$_mtx_tgz" "$_mtx_dir"
     fi
@@ -750,10 +756,13 @@ EOF
         if [ -n "$DRY" ]; then
             printf '    + generate /etc/mediamtx/credentials.env and /etc/mediamtx/mediamtx.yml\n'
         else
-            install -d -m 0755 /etc/mediamtx
-            _rtsp_pass=$(python3 -c 'import secrets, string; print("".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16)))')
-            printf 'RTSP_USER=quack\nRTSP_PASS=%s\n' "$_rtsp_pass" > /etc/mediamtx/credentials.env
-            chmod 0600 /etc/mediamtx/credentials.env
+            (
+                umask 077
+                install -d -m 0750 /etc/mediamtx
+                _rtsp_pass=$(python3 -c 'import secrets, string; print("".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16)))')
+                printf 'RTSP_USER=quack\nRTSP_PASS=%s\n' "$_rtsp_pass" > /etc/mediamtx/credentials.env
+                chmod 0600 /etc/mediamtx/credentials.env
+            )
         fi
     else
         note "camera: /etc/mediamtx/credentials.env kept"
@@ -762,9 +771,11 @@ EOF
         if [ -n "$DRY" ]; then
             printf '    + write /etc/mediamtx/mediamtx.yml\n'
         else
-            # shellcheck disable=SC1091
-            . /etc/mediamtx/credentials.env
-            cat > /etc/mediamtx/mediamtx.yml << EOF
+            (
+                umask 077
+                # shellcheck disable=SC1091
+                . /etc/mediamtx/credentials.env
+                cat > /etc/mediamtx/mediamtx.yml << EOF
 logLevel: info
 logDestinations: [stdout]
 
@@ -811,7 +822,8 @@ paths:
     runOnDemandStartTimeout: 12s
     runOnDemandCloseAfter: 10s
 EOF
-            chmod 0640 /etc/mediamtx/mediamtx.yml
+                chmod 0600 /etc/mediamtx/mediamtx.yml
+            )
         fi
     else
         note "camera: /etc/mediamtx/mediamtx.yml kept"

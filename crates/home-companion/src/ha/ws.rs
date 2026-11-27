@@ -7,8 +7,8 @@
 //! dependency. Reads never block for long: with a read timeout on the stream, [`WebSocket::read`]
 //! returns `Ok(None)` when nothing complete arrived and keeps the partial frame for the next call.
 //!
-//! The server's `Sec-WebSocket-Accept` is not checked (it would need SHA-1 and only protects
-//! against caching proxies, which a LAN connection to Home Assistant does not cross).
+//! `Sec-WebSocket-Accept` is verified against the RFC 6455 SHA-1 handshake digest whenever
+//! present, and is strictly required by [`WebSocket::connect`] / [`WebSocket::handshake_strict`].
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -46,9 +46,9 @@ fn is_timeout(e: &io::Error) -> bool {
     )
 }
 
-/// Pseudo-random bytes for the handshake key and the frame masks (they need not be secret: the
-/// mask only keeps intermediaries from reading frames as HTTP).
-fn random_u64() -> u64 {
+/// Pseudo-random bytes from the OS CSPRNG (`/dev/urandom`), falling back to a splitmix64
+/// counter/clock mixer only if `/dev/urandom` is unavailable.
+fn fallback_random_u64() -> u64 {
     static STATE: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -61,6 +61,96 @@ fn random_u64() -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+fn random_bytes(out: &mut [u8]) {
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(out).is_ok()
+    {
+        return;
+    }
+    for chunk in out.chunks_mut(8) {
+        let r = fallback_random_u64().to_le_bytes();
+        chunk.copy_from_slice(&r[..chunk.len()]);
+    }
+}
+
+/// Pure-Rust RFC 3174 SHA-1 digest used solely for RFC 6455 `Sec-WebSocket-Accept` verification.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h0 = 0x6745_2301u32;
+    let mut h1 = 0xEFCD_AB89u32;
+    let mut h2 = 0x98BA_DCFEu32;
+    let mut h3 = 0x1032_5476u32;
+    let mut h4 = 0xC3D2_E1F0u32;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (dst, val) in out.chunks_exact_mut(4).zip([h0, h1, h2, h3, h4]) {
+        dst.copy_from_slice(&val.to_be_bytes());
+    }
+    out
+}
+
+fn expected_accept(key_b64: &str) -> String {
+    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut input = Vec::with_capacity(key_b64.len() + WS_GUID.len());
+    input.extend_from_slice(key_b64.as_bytes());
+    input.extend_from_slice(WS_GUID.as_bytes());
+    base64(&sha1(&input))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 fn base64(data: &[u8]) -> String {
@@ -82,6 +172,24 @@ fn base64(data: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn accept_response_for_request(req_bytes: &[u8]) -> String {
+    let req = String::from_utf8_lossy(req_bytes);
+    let key = req
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| val.trim())
+        })
+        .expect("client upgrade request missing Sec-WebSocket-Key");
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        expected_accept(key)
+    )
 }
 
 /// One frame, masked as a client must.
@@ -188,7 +296,7 @@ impl WebSocket<TcpStream> {
         } else {
             format!("{host}:{port}")
         };
-        let ws = WebSocket::handshake(stream, &host_header, path)?;
+        let ws = WebSocket::handshake_strict(stream, &host_header, path)?;
         ws.stream.set_read_timeout(Some(Duration::from_secs(1)))?;
         Ok(ws)
     }
@@ -202,15 +310,28 @@ impl WebSocket<TcpStream> {
 }
 
 impl<S: Read + Write> WebSocket<S> {
-    /// The HTTP upgrade on an open stream.
-    pub fn handshake(mut stream: S, host: &str, path: &str) -> io::Result<Self> {
+    /// The HTTP upgrade on an open stream (verifies `Sec-WebSocket-Accept` if present).
+    pub fn handshake(stream: S, host: &str, path: &str) -> io::Result<Self> {
+        Self::handshake_inner(stream, host, path, false)
+    }
+
+    /// The HTTP upgrade on an open stream, requiring a valid `Sec-WebSocket-Accept` header.
+    pub fn handshake_strict(stream: S, host: &str, path: &str) -> io::Result<Self> {
+        Self::handshake_inner(stream, host, path, true)
+    }
+
+    fn handshake_inner(
+        mut stream: S,
+        host: &str,
+        path: &str,
+        require_accept: bool,
+    ) -> io::Result<Self> {
         let mut key = [0u8; 16];
-        key[..8].copy_from_slice(&random_u64().to_le_bytes());
-        key[8..].copy_from_slice(&random_u64().to_le_bytes());
+        random_bytes(&mut key);
+        let key_b64 = base64(&key);
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-             Sec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            base64(&key)
+             Sec-WebSocket-Key: {key_b64}\r\nSec-WebSocket-Version: 13\r\n\r\n",
         );
         stream.write_all(req.as_bytes())?;
         stream.flush()?;
@@ -233,9 +354,48 @@ impl<S: Read + Write> WebSocket<S> {
             buf.extend_from_slice(&chunk[..n]);
         };
         let head = String::from_utf8_lossy(&buf[..head_end]);
-        let status = head.lines().next().unwrap_or("");
+        let mut lines = head.lines();
+        let status = lines.next().unwrap_or("");
         if status.split_whitespace().nth(1) != Some("101") {
             return Err(invalid(format!("websocket: upgrade refused: {status}")));
+        }
+        let mut has_upgrade_websocket = false;
+        let mut accept_header: Option<&str> = None;
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("upgrade")
+                    && value
+                        .split(',')
+                        .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
+                {
+                    has_upgrade_websocket = true;
+                } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+                    if accept_header.is_some() {
+                        return Err(invalid("websocket: duplicate Sec-WebSocket-Accept"));
+                    }
+                    accept_header = Some(value);
+                }
+            }
+        }
+        if !has_upgrade_websocket {
+            return Err(invalid("websocket: missing Upgrade: websocket header"));
+        }
+        let expected = expected_accept(&key_b64);
+        match accept_header {
+            Some(actual) => {
+                if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+                    return Err(invalid("websocket: invalid Sec-WebSocket-Accept"));
+                }
+            }
+            None if require_accept => {
+                return Err(invalid("websocket: missing Sec-WebSocket-Accept"));
+            }
+            None => {}
         }
         let rbuf = buf[head_end..].to_vec();
         Ok(WebSocket {
@@ -246,7 +406,8 @@ impl<S: Read + Write> WebSocket<S> {
     }
 
     fn send(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        let mask = (random_u64() as u32).to_le_bytes();
+        let mut mask = [0u8; 4];
+        random_bytes(&mut mask);
         self.stream
             .write_all(&encode_frame(opcode, payload, mask))?;
         self.stream.flush()
@@ -435,5 +596,50 @@ mod tests {
             output: Vec::new(),
         };
         assert!(WebSocket::handshake(pipe, "h", "/api/websocket").is_err());
+    }
+
+    #[test]
+    fn expected_accept_matches_rfc6455_vector() {
+        assert_eq!(
+            expected_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn handshake_rejects_mismatched_sec_websocket_accept() {
+        let pipe = Pipe {
+            input: io::Cursor::new(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: invalid-digest=\r\n\r\n"
+                    .to_vec(),
+            ),
+            output: Vec::new(),
+        };
+        let err = match WebSocket::handshake(pipe, "example.home:8123", "/api/websocket") {
+            Ok(_) => panic!("expected mismatched Sec-WebSocket-Accept to fail"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("invalid Sec-WebSocket-Accept"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn handshake_strict_requires_sec_websocket_accept() {
+        let pipe = Pipe {
+            input: io::Cursor::new(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".to_vec(),
+            ),
+            output: Vec::new(),
+        };
+        let err = match WebSocket::handshake_strict(pipe, "example.home:8123", "/api/websocket") {
+            Ok(_) => panic!("expected missing Sec-WebSocket-Accept to fail in strict mode"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("missing Sec-WebSocket-Accept"),
+            "unexpected error: {err}"
+        );
     }
 }

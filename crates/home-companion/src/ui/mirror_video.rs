@@ -122,6 +122,12 @@ struct Message {
     fds: Vec<OwnedFd>,
 }
 
+fn scm_rights_fd_count(cmsg_len: usize, header_len: usize) -> usize {
+    cmsg_len
+        .checked_sub(header_len)
+        .map_or(0, |payload_bytes| payload_bytes / std::mem::size_of::<RawFd>())
+}
+
 /// Reads one message if one is waiting (never blocks for the first byte).
 fn receive(sock: &mut UnixStream) -> std::io::Result<Option<Message>> {
     let fd = sock.as_raw_fd();
@@ -155,9 +161,12 @@ fn receive(sock: &mut UnixStream) -> std::io::Result<Option<Message>> {
             while !c.is_null() {
                 if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
                     let data = libc::CMSG_DATA(c) as *const RawFd;
-                    let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / 4;
+                    let count = scm_rights_fd_count(
+                        (*c).cmsg_len as usize,
+                        libc::CMSG_LEN(0) as usize,
+                    );
                     for i in 0..count {
-                        fds.push(OwnedFd::from_raw_fd(*data.add(i)));
+                        fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
                     }
                 }
                 c = libc::CMSG_NXTHDR(&msg, c);
@@ -1328,5 +1337,14 @@ mod tests {
             planes: vec![(0, 4), (8, 4)],
         };
         assert!(cpu::convert(&bad_layout, &fds, 4, 2, YuvRange::Narrow).is_none());
+    }
+
+    #[test]
+    fn scm_rights_fd_count_guards_underflow() {
+        let hdr = unsafe { libc::CMSG_LEN(0) as usize };
+        assert_eq!(scm_rights_fd_count(0, hdr), 0);
+        assert_eq!(scm_rights_fd_count(hdr.saturating_sub(1), hdr), 0);
+        assert_eq!(scm_rights_fd_count(hdr, hdr), 0);
+        assert_eq!(scm_rights_fd_count(hdr + 8, hdr), 2);
     }
 }

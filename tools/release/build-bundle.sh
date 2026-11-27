@@ -126,9 +126,10 @@ printf 'version=%s\ncommit=%s%s\nbuilt=%s\nweb_helper=%s\n' "$VERSION" "$COMMIT"
     "$WEB_FROM" | sed "s|$ROOT/||; s|$HOME|~|" >"$STAGE/VERSION"
 
 # Nothing private in the bundle's text files
-if grep -rIl -E '192\.168\.|10\.100\.' "$STAGE" >/dev/null; then
-    echo "private-looking addresses in:" >&2
-    grep -rIl -E '192\.168\.|10\.100\.' "$STAGE" >&2
+priv_re='192\.168\.|10\.100\.|\b172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+|\b169\.254\.|\bAIza[0-9A-Za-z_-]{35}\b|BEGIN [A-Z ]*PRIVATE KEY|rtsp://[^/[:space:]:@]+:[^/${[:space:]@][^/[:space:]@]*@'
+if grep -rIl -E "$priv_re" "$STAGE" >/dev/null; then
+    echo "private-looking addresses or secrets in:" >&2
+    grep -rIl -E "$priv_re" "$STAGE" >&2
     exit 1
 fi
 

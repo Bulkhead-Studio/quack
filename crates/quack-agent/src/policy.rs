@@ -418,18 +418,26 @@ impl EnhancedPlugin for QuackPolicyPlugin {
         let tool_name = tool.name();
 
         // 1. Principal restrictions (never widen grants from prompt or room strings).
-        if matches!(
+        let denied_for_principal = (matches!(
             tool_name,
             "agent.turn" | "device.diagnostics" | "device.snapshot"
-        ) && !principal.is_maintainer()
-        {
+        ) && !principal.is_maintainer())
+            || (principal == CallerPrincipal::FamilyVoice
+                && matches!(
+                    tool_name,
+                    "screensaver.add_album"
+                        | "screensaver.remove_album"
+                        | "screensaver.set_albums"
+                        | "screensaver.sync_now"
+                ));
+        if denied_for_principal {
             self.traces.record_policy_denial();
             return Err(AdkError::new(
                 ErrorComponent::Guardrail,
                 ErrorCategory::Forbidden,
                 "quack.policy.principal_denied",
                 format!(
-                    "tool '{tool_name}' is restricted to maintainer callers (denied for {})",
+                    "tool '{tool_name}' is restricted for principal {}",
                     principal.as_str()
                 ),
             ));
@@ -818,5 +826,56 @@ mod tests {
             check_family_safe_args(&json!({"subject": "monster", "qualifier": "gory slaughter"}))
                 .is_err()
         );
+    }
+
+    struct DummyPolicyTool(&'static str);
+
+    #[async_trait]
+    impl Tool for DummyPolicyTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn description(&self) -> &str {
+            "dummy policy test tool"
+        }
+
+        async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> AdkResult<Value> {
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    #[tokio::test]
+    async fn family_voice_denied_screensaver_tools_while_touch_ui_and_external_mcp_allowed() {
+        let safety = Arc::new(Mutex::new(SafetyConfig::default()));
+        let traces = Arc::new(TraceStore::default());
+        let mgr = build_policy_manager(safety, traces.clone());
+
+        for tool_name in ["screensaver.add_album", "screensaver.remove_album"] {
+            let tool: Arc<dyn Tool> = Arc::new(DummyPolicyTool(tool_name));
+            let args = json!({ "label": "Trip", "url_or_token": "https://example.com" });
+            let voice_ctx: Arc<dyn CallbackContext> = Arc::new(QuackToolContext::new(
+                CallerPrincipal::FamilyVoice,
+                tool_name,
+                args.clone(),
+            ));
+            let err = mgr
+                .run_before_tool_call(tool.clone(), args.clone(), voice_ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(err.category, ErrorCategory::Forbidden);
+            assert_eq!(err.code, "quack.policy.principal_denied");
+
+            for allowed in [CallerPrincipal::TouchUi, CallerPrincipal::ExternalMcp] {
+                let ok_ctx: Arc<dyn CallbackContext> =
+                    Arc::new(QuackToolContext::new(allowed, tool_name, args.clone()));
+                let res = mgr
+                    .run_before_tool_call(tool.clone(), args.clone(), ok_ctx)
+                    .await
+                    .unwrap();
+                assert!(matches!(res, BeforeToolCallResult::Continue(_)));
+            }
+        }
+        assert_eq!(traces.counters().policy_denials, 2);
     }
 }

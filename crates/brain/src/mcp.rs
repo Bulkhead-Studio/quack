@@ -15,6 +15,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -22,6 +23,9 @@ use serde_json::{Value, json};
 use crate::agent::Brain;
 
 const MAX_BODY: usize = 1 << 20;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_LINES: usize = 64;
+const MAX_CONNS: usize = 16;
 
 /// Protocol versions we speak (the newest first); the client's is echoed when we know it.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -88,30 +92,77 @@ pub fn answer(brain: &Brain, msg: &Value) -> Option<Value> {
 
 struct Request {
     method: String,
+    has_origin: bool,
+    host: Option<String>,
     body: Vec<u8>,
 }
 
+fn read_header_line(
+    r: &mut BufReader<TcpStream>,
+    buf: &mut String,
+    remaining_bytes: &mut usize,
+) -> std::io::Result<usize> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let avail = r.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(total);
+        }
+        let newline_pos = avail.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(avail.len(), |pos| pos + 1);
+        if take > *remaining_bytes {
+            return Err(std::io::Error::other("headers too large"));
+        }
+        let chunk = std::str::from_utf8(&avail[..take])
+            .map_err(|_| std::io::Error::other("invalid utf-8 in headers"))?;
+        buf.push_str(chunk);
+        r.consume(take);
+        *remaining_bytes -= take;
+        total += take;
+        if newline_pos.is_some() {
+            return Ok(total);
+        }
+    }
+}
+
 fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>> {
+    let mut remaining_header_bytes = MAX_HEADER_BYTES;
     let mut line = String::new();
-    if r.read_line(&mut line)? == 0 {
+    if read_header_line(r, &mut line, &mut remaining_header_bytes)? == 0 {
         return Ok(None);
     }
     let method = line.split_whitespace().next().unwrap_or("").to_string();
     let mut len = 0usize;
     let mut chunked = false;
+    let mut has_origin = false;
+    let mut host: Option<String> = None;
+    let mut header_lines = 0usize;
     loop {
-        line.clear();
-        if r.read_line(&mut line)? == 0 {
+        if read_header_line(r, &mut line, &mut remaining_header_bytes)? == 0 {
             return Ok(None);
         }
         let l = line.trim_end();
         if l.is_empty() {
             break;
         }
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            return Err(std::io::Error::other("too many headers"));
+        }
         if let Some((k, v)) = l.split_once(':') {
             match k.trim().to_ascii_lowercase().as_str() {
                 "content-length" => len = v.trim().parse().unwrap_or(0),
                 "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
+                "origin" => has_origin = true,
+                "host" => {
+                    if host.is_some() {
+                        // Duplicate Host headers are ambiguous; mark invalid so loopback check rejects.
+                        host = Some(String::new());
+                    } else {
+                        host = Some(v.trim().to_string());
+                    }
+                }
                 _ => {}
             }
         }
@@ -141,7 +192,41 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>
         body.resize(len, 0);
         r.read_exact(&mut body)?;
     }
-    Ok(Some(Request { method, body }))
+    Ok(Some(Request {
+        method,
+        has_origin,
+        host,
+        body,
+    }))
+}
+
+fn is_valid_loopback_host(raw_host: &str) -> bool {
+    let h = raw_host.trim();
+    let host_only = if let Some(rest) = h.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let after = &rest[end + 1..];
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        &h[..=end + 1]
+    } else if let Some((name, port)) = h.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        name
+    } else {
+        h
+    };
+    host_only.eq_ignore_ascii_case("localhost")
+        || host_only == "127.0.0.1"
+        || host_only == "[::1]"
 }
 
 fn respond(w: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
@@ -161,11 +246,23 @@ fn respond(w: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
 fn serve(brain: &Brain, stream: TcpStream) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let local_is_loopback = stream
+        .local_addr()
+        .is_ok_and(|addr| addr.ip().is_loopback());
     let mut w = stream.try_clone()?;
     let mut r = BufReader::new(stream);
     let Some(req) = read_request(&mut r)? else {
         return Ok(());
     };
+    if req.has_origin {
+        return respond(&mut w, "403 Forbidden", "");
+    }
+    if local_is_loopback
+        && let Some(ref host) = req.host
+        && !is_valid_loopback_host(host)
+    {
+        return respond(&mut w, "403 Forbidden", "");
+    }
     if req.method != "POST" {
         // No server-to-client stream: the client goes on with POSTs only.
         return respond(&mut w, "405 Method Not Allowed", "");
@@ -191,20 +288,55 @@ fn serve(brain: &Brain, stream: TcpStream) -> std::io::Result<()> {
     }
 }
 
-/// Serves until the process ends; one thread per connection, only from `allow`.
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn(active: &Arc<AtomicUsize>) -> Option<ConnGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CONNS {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ConnGuard(Arc::clone(active))),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn is_peer_allowed(peer: Option<IpAddr>, allow: &[IpAddr], learned: &[IpAddr]) -> bool {
+    let Some(p) = peer else {
+        return false;
+    };
+    if allow.is_empty() && learned.is_empty() {
+        return p.is_loopback();
+    }
+    allow.contains(&p) || learned.contains(&p)
+}
+
+/// Serves until the process ends; one thread per connection (bounded to `MAX_CONNS`), only from `allow`.
 pub fn run(brain: Arc<Brain>, listener: TcpListener, allow: Vec<IpAddr>) {
+    let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
         let peer = stream.peer_addr().map(|a| a.ip()).ok();
-        let ok = peer.is_some_and(|p| {
-            allow.is_empty() || allow.contains(&p) || brain.learned_allow().contains(&p)
-        });
-        if !ok {
+        let learned = brain.learned_allow();
+        if !is_peer_allowed(peer, &allow, &learned) {
             log::warn!(event = "brain_refused"; "MCP connection from {peer:?} refused");
             continue;
         }
+        let Some(guard) = try_acquire_conn(&active) else {
+            log::warn!(event = "brain_busy"; "MCP connection from {peer:?} dropped (concurrency cap {MAX_CONNS})");
+            continue;
+        };
         let b = brain.clone();
         std::thread::spawn(move || {
+            let _guard = guard;
             if let Err(e) = serve(&b, stream) {
                 log::debug!("MCP connection: {e}");
             }
@@ -310,5 +442,121 @@ mod tests {
         .unwrap();
         assert_eq!(r["error"]["code"], -32601);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn send_raw_http(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn rejects_origin_and_dns_rebinding_host_on_loopback() {
+        let dir = std::env::temp_dir().join(format!(
+            "home-companion-brain-mcp-security-{}",
+            std::process::id()
+        ));
+        let mut cfg = crate::config::Config::default();
+        cfg.memory.dir = dir.display().to_string();
+        let brain = Arc::new(Brain::new(cfg).unwrap());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b = Arc::clone(&brain);
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = serve(&b, stream);
+            }
+        });
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        // 1. Origin header must be rejected with 403 Forbidden.
+        let resp_origin = send_raw_http(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: localhost:{}\r\nOrigin: https://evil.example\r\nContent-Length: {}\r\n\r\n{}",
+                addr.port(),
+                body.len(),
+                body
+            ),
+        );
+        assert!(
+            resp_origin.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403 for Origin header, got: {resp_origin:?}"
+        );
+
+        // 2. Non-loopback Host header on loopback socket (DNS rebinding) must be rejected with 403.
+        let resp_rebind = send_raw_http(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: evil.example:{}\r\nContent-Length: {}\r\n\r\n{}",
+                addr.port(),
+                body.len(),
+                body
+            ),
+        );
+        assert!(
+            resp_rebind.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403 for rebinding Host, got: {resp_rebind:?}"
+        );
+
+        // 3. Valid loopback Host (`127.0.0.1:<port>`) without Origin succeeds.
+        let resp_ok = send_raw_http(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n{}",
+                addr.port(),
+                body.len(),
+                body
+            ),
+        );
+        assert!(
+            resp_ok.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK for valid loopback Host, got: {resp_ok:?}"
+        );
+
+        // 4. Valid IPv6 loopback Host (`[::1]:<port>`) without Origin succeeds.
+        let resp_v6_ok = send_raw_http(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: [::1]:{}\r\nContent-Length: {}\r\n\r\n{}",
+                addr.port(),
+                body.len(),
+                body
+            ),
+        );
+        assert!(
+            resp_v6_ok.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK for [::1] Host, got: {resp_v6_ok:?}"
+        );
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn peer_allowlist_and_conn_cap_enforced() {
+        let v4_loop: IpAddr = "127.0.0.1".parse().unwrap();
+        let v4_lan: IpAddr = "192.0.2.50".parse().unwrap();
+        assert!(is_peer_allowed(Some(v4_loop), &[], &[]));
+        assert!(!is_peer_allowed(Some(v4_lan), &[], &[]));
+        assert!(is_peer_allowed(Some(v4_lan), &[v4_lan], &[]));
+        assert!(!is_peer_allowed(None, &[], &[]));
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONNS {
+            guards.push(try_acquire_conn(&active).expect("slot available"));
+        }
+        assert!(try_acquire_conn(&active).is_none());
+        drop(guards.pop());
+        assert!(try_acquire_conn(&active).is_some());
     }
 }

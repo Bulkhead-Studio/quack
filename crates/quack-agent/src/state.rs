@@ -619,7 +619,26 @@ impl SettingsStore {
     fn persist(&self, settings: &PersistedSettings) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| format!("write settings tmp: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("open settings tmp: {e}"))?;
+            file.write_all(&bytes)
+                .map_err(|e| format!("write settings tmp: {e}"))?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod settings tmp: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, &bytes).map_err(|e| format!("write settings tmp: {e}"))?;
+        }
         std::fs::rename(&tmp, &self.path).map_err(|e| format!("rename settings: {e}"))?;
         Ok(())
     }
@@ -1378,14 +1397,7 @@ impl SoundPackEntry {
             .map(String::from)
             .ok_or_else(|| format!("invalid pack directory name '{}'", dir.display()))?;
 
-        let resolve_rel = |p: &str| -> String {
-            let path = Path::new(p);
-            if path.is_absolute() {
-                p.to_string()
-            } else {
-                dir.join(path).display().to_string()
-            }
-        };
+        let resolve_rel = |p: &str| -> Option<String> { resolve_contained_pack_file(dir, p) };
 
         // 1. Prefer Sound Pack v2 `pack.toml`.
         let toml_path = dir.join("pack.toml");
@@ -1416,27 +1428,23 @@ impl SoundPackEntry {
             let top_thumb = parsed
                 .thumb
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(resolve_rel)
-                .filter(|p| Path::new(p).is_file());
+                .and_then(resolve_rel);
 
             let mut images: Vec<SoundImage> = parsed
                 .images
                 .into_iter()
                 .enumerate()
-                .map(|(idx, mut img)| {
+                .filter_map(|(idx, mut img)| {
                     if img.id.trim().is_empty() {
                         img.id = format!("{id}-img-{}", idx + 1);
                     }
-                    img.path = resolve_rel(&img.path);
+                    img.path = resolve_rel(&img.path)?;
                     img.thumb_path = img
                         .thumb_path
-                        .map(|tp| resolve_rel(&tp))
+                        .and_then(|tp| resolve_rel(&tp))
                         .or_else(|| (idx == 0).then(|| top_thumb.clone()).flatten());
-                    img
+                    Some(img)
                 })
-                .filter(|img| Path::new(&img.path).is_file())
                 .collect();
             if images.is_empty() {
                 images = discover_disk_images(dir, &id, parsed.generated);
@@ -1450,14 +1458,13 @@ impl SoundPackEntry {
                 .takes
                 .into_iter()
                 .enumerate()
-                .map(|(idx, mut take)| {
+                .filter_map(|(idx, mut take)| {
                     if take.id.trim().is_empty() {
                         take.id = format!("{id}-take-{}", idx + 1);
                     }
-                    take.path = resolve_rel(&take.path);
-                    take
+                    take.path = resolve_rel(&take.path)?;
+                    Some(take)
                 })
-                .filter(|take| Path::new(&take.path).is_file())
                 .collect();
             if takes.is_empty() {
                 takes = discover_disk_takes(dir, &id, parsed.generated);
@@ -1534,18 +1541,15 @@ impl SoundPackEntry {
         if let Some(vf) = meta
             .as_ref()
             .and_then(|m| m.get("visual_file").and_then(Value::as_str))
+            && let Some(vp) = resolve_rel(vf)
         {
-            let vp = resolve_rel(vf);
-            if Path::new(&vp).is_file() {
-                let mut img = SoundImage::new(format!("{id}-img-1"), vp);
-                img.generated = generated;
-                img.thumb_path = meta
-                    .as_ref()
-                    .and_then(|m| m.get("thumb_file").and_then(Value::as_str))
-                    .map(&resolve_rel)
-                    .filter(|p| Path::new(p).is_file());
-                images.push(img);
-            }
+            let mut img = SoundImage::new(format!("{id}-img-1"), vp);
+            img.generated = generated;
+            img.thumb_path = meta
+                .as_ref()
+                .and_then(|m| m.get("thumb_file").and_then(Value::as_str))
+                .and_then(resolve_rel);
+            images.push(img);
         }
         for disk_img in discover_disk_images(dir, &id, generated) {
             if !images.iter().any(|i| i.path == disk_img.path) {
@@ -1561,13 +1565,11 @@ impl SoundPackEntry {
         if let Some(af) = meta
             .as_ref()
             .and_then(|m| m.get("audio_file").and_then(Value::as_str))
+            && let Some(ap) = resolve_rel(af)
         {
-            let ap = resolve_rel(af);
-            if Path::new(&ap).is_file() {
-                let mut t = SoundTake::new(format!("{id}-take-1"), ap);
-                t.generated = generated;
-                takes.push(t);
-            }
+            let mut t = SoundTake::new(format!("{id}-take-1"), ap);
+            t.generated = generated;
+            takes.push(t);
         }
         for disk_take in discover_disk_takes(dir, &id, generated) {
             if !takes.iter().any(|t| t.path == disk_take.path) {
@@ -1593,14 +1595,55 @@ impl SoundPackEntry {
     }
 }
 
+fn is_contained_pack_file(canonical_dir: &Path, candidate: &Path) -> bool {
+    if !candidate.is_file() {
+        return false;
+    }
+    let Ok(canonical_file) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    canonical_file.starts_with(canonical_dir)
+}
+
+/// Resolve a relative asset path inside `dir`, rejecting empty strings, absolute paths,
+/// parent traversal (`..`), and symlinks whose canonical target escapes `dir`.
+fn resolve_contained_pack_file(dir: &Path, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    let canonical_dir = std::fs::canonicalize(dir).ok()?;
+    let candidate = dir.join(rel);
+    if !is_contained_pack_file(&canonical_dir, &candidate) {
+        return None;
+    }
+    Some(candidate.display().to_string())
+}
+
 fn has_any_audio_file_in_dir(dir: &Path) -> bool {
+    let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
     let check_dir = |d: &Path| -> bool {
         let Ok(rd) = std::fs::read_dir(d) else {
             return false;
         };
         rd.flatten().any(|e| {
             let p = e.path();
-            p.is_file()
+            is_contained_pack_file(&canonical_dir, &p)
                 && p.extension()
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| {
@@ -1614,10 +1657,13 @@ fn has_any_audio_file_in_dir(dir: &Path) -> bool {
 }
 
 fn discover_disk_images(dir: &Path, id: &str, generated: bool) -> Vec<SoundImage> {
+    let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
+        return Vec::new();
+    };
     let mut paths = Vec::new();
     for name in ["visual.webp", "visual.jpg", "visual.jpeg", "visual.png"] {
         let p = dir.join(name);
-        if p.is_file() {
+        if is_contained_pack_file(&canonical_dir, &p) {
             paths.push(p);
         }
     }
@@ -1627,7 +1673,7 @@ fn discover_disk_images(dir: &Path, id: &str, generated: bool) -> Vec<SoundImage
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
-                    p.is_file()
+                    is_contained_pack_file(&canonical_dir, p)
                         && p.file_name()
                             .and_then(|n| n.to_str())
                             .is_some_and(|n| !n.starts_with("thumb.") && !n.starts_with('.'))
@@ -1650,7 +1696,7 @@ fn discover_disk_images(dir: &Path, id: &str, generated: bool) -> Vec<SoundImage
     let thumb = ["thumb.jpg", "thumb.webp", "thumb.png"]
         .into_iter()
         .map(|n| dir.join(n))
-        .find(|p| p.is_file())
+        .find(|p| is_contained_pack_file(&canonical_dir, p))
         .map(|p| p.display().to_string());
     paths
         .into_iter()
@@ -1665,6 +1711,9 @@ fn discover_disk_images(dir: &Path, id: &str, generated: bool) -> Vec<SoundImage
 }
 
 fn discover_disk_takes(dir: &Path, id: &str, generated: bool) -> Vec<SoundTake> {
+    let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
+        return Vec::new();
+    };
     let mut paths = Vec::new();
     for sub in [dir.to_path_buf(), dir.join("takes")] {
         if let Ok(rd) = std::fs::read_dir(&sub) {
@@ -1672,7 +1721,7 @@ fn discover_disk_takes(dir: &Path, id: &str, generated: bool) -> Vec<SoundTake> 
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
-                    p.is_file()
+                    is_contained_pack_file(&canonical_dir, p)
                         && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
                             ext.eq_ignore_ascii_case("wav")
                                 || ext.eq_ignore_ascii_case("ogg")
@@ -3186,5 +3235,99 @@ image_id = "duck-img-2"
         assert_eq!(cov.attributes["current_position"], 0);
         let cov = mock.set_entity("cover.living_room_shutter", "stop", &json!({})).unwrap();
         assert_eq!(cov.state, "closed");
+    }
+
+    #[test]
+    fn sound_pack_from_dir_rejects_traversal_absolute_and_escaping_symlink() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_img = outside.join("secret.png");
+        let outside_wav = outside.join("secret.wav");
+        std::fs::write(&outside_img, b"secret-png").unwrap();
+        std::fs::write(&outside_wav, b"secret-wav").unwrap();
+
+        // 1. Relative parent traversal (`../secret.png`) in pack.toml
+        let pack_rel = dir.path().join("pack-rel");
+        std::fs::create_dir_all(&pack_rel).unwrap();
+        std::fs::write(pack_rel.join("take.wav"), b"wav").unwrap();
+        std::fs::write(
+            pack_rel.join("pack.toml"),
+            r#"
+schema_version = 2
+id = "pack-rel"
+subject = "pack rel"
+[[images]]
+id = "img-1"
+path = "../outside/secret.png"
+[[takes]]
+id = "take-1"
+path = "take.wav"
+"#,
+        )
+        .unwrap();
+        assert!(SoundPackEntry::from_pack_dir(&pack_rel).is_err());
+
+        // 2. Absolute path (`/etc/passwd`) in manifest.json
+        let pack_abs = dir.path().join("pack-abs");
+        std::fs::create_dir_all(&pack_abs).unwrap();
+        std::fs::write(pack_abs.join("take.wav"), b"wav").unwrap();
+        std::fs::write(
+            pack_abs.join("manifest.json"),
+            serde_json::json!({
+                "id": "pack-abs",
+                "subject": "pack abs",
+                "visual_file": "/etc/passwd",
+                "audio_file": "take.wav",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(SoundPackEntry::from_pack_dir(&pack_abs).is_err());
+
+        // 3. Symlink inside pack_dir pointing outside pack_dir
+        #[cfg(unix)]
+        {
+            let pack_sym = dir.path().join("pack-sym");
+            std::fs::create_dir_all(&pack_sym).unwrap();
+            std::fs::write(pack_sym.join("take.wav"), b"wav").unwrap();
+            std::os::unix::fs::symlink(&outside_img, pack_sym.join("visual.png")).unwrap();
+            std::fs::write(
+                pack_sym.join("pack.toml"),
+                r#"
+schema_version = 2
+id = "pack-sym"
+subject = "pack sym"
+[[images]]
+id = "img-1"
+path = "visual.png"
+[[takes]]
+id = "take-1"
+path = "take.wav"
+"#,
+            )
+            .unwrap();
+            assert!(SoundPackEntry::from_pack_dir(&pack_sym).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_json_persisted_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        store
+            .patch(SettingsPatch {
+                volume: Some(42),
+                ..Default::default()
+            })
+            .unwrap();
+        let mode = std::fs::metadata(dir.path().join("settings.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "settings.json must be mode 0600, got {mode:o}");
     }
 }

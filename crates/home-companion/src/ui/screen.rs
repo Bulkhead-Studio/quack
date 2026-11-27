@@ -6925,6 +6925,20 @@ fn photo_caption(stem: &str) -> String {
 /// by path, and every cover is written to the same file. At most 320 px (the page shows 304).
 fn load_cover(path: &std::path::Path) -> Option<Image> {
     let bytes = std::fs::read(path).ok()?;
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| log::warn!("cover {}: {e}", path.display()))
+        .ok()?
+        .into_dimensions()
+        .map_err(|e| log::warn!("cover {}: {e}", path.display()))
+        .ok()?;
+    if w == 0 || h == 0 || w > 12_000 || h > 12_000 || u64::from(w) * u64::from(h) > 64_000_000 {
+        log::warn!(
+            "cover {}: rejecting oversized or empty image ({w}x{h})",
+            path.display()
+        );
+        return None;
+    }
     let img = image::load_from_memory(&bytes)
         .map_err(|e| log::warn!("cover {}: {e}", path.display()))
         .ok()?;
