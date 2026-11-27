@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Quack Companion</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+      <div>
+        <h1 id="unit-name">Quack</h1>
+        <p id="unit-subtitle" class="muted small">Local Companion</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="btn-switch-unit" class="btn btn-ghost hidden" type="button">Switch Unit</button>
+      <button id="btn-refresh" class="btn btn-ghost hidden" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="pairing-gate" class="card gate-card">
+      <div class="gate-badge">Household Pairing</div>
+      <h2 id="pair-heading">Connect to <span id="pair-unit-name">Quack</span></h2>
+      <p class="muted" id="pair-description">
+        Pair directly over your local Wi-Fi. No cloud account required.
+      </p>
+
+      <div id="pair-idle">
+        <div class="field">
+          <label for="pair-device-name">This device name</label>
+          <input id="pair-device-name" type="text" maxlength="48" placeholder="My Phone">
+        </div>
+        <button id="btn-pair-request" class="btn btn-primary btn-block" type="button">
+          Pair with <span id="pair-btn-name">Quack</span>
+        </button>
+
+        <details class="manual-pair">
+          <summary class="muted small">Have a QR pairing code?</summary>
+          <div class="row gap-sm mt-sm">
+            <input id="manual-pair-code" type="text" placeholder="Paste code" autocomplete="off">
+            <button id="btn-manual-claim" class="btn btn-secondary" type="button">Claim</button>
+          </div>
+        </details>
+      </div>
+
+      <div id="pair-pending" class="hidden">
+        <p class="muted small">Confirm this code on the display screen:</p>
+        <div id="pair-code-display" class="pair-code">--- ---</div>
+        <p class="muted small" id="pair-countdown">Waiting for tap approval...</p>
+        <button id="btn-pair-cancel" class="btn btn-ghost btn-block mt-sm" type="button">Cancel</button>
+      </div>
+
+      <p id="pair-error" class="error-text hidden" role="alert"></p>
+    </section>
+
+    <div id="app-main" class="hidden">
+      <section id="tab-home" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h2>Focus</h2>
+            <span class="pill" id="focus-badge">Off</span>
+          </div>
+          <div class="segmented" id="focus-controls">
+            <button class="seg-btn" data-focus="off" type="button">Off</button>
+            <button class="seg-btn" data-focus="do_not_disturb" type="button">Do Not Disturb</button>
+            <button class="seg-btn" data-focus="sleep" type="button">Sleep</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Display &amp; Audio</h2>
+            <button id="btn-mute" class="btn btn-ghost btn-sm" type="button">Mute</button>
+          </div>
+          <div class="slider-group">
+            <label for="range-volume">Volume <span id="val-volume" class="gold">50%</span></label>
+            <input id="range-volume" type="range" min="0" max="100" value="50">
+          </div>
+          <div class="slider-group">
+            <label for="range-brightness">Brightness <span id="val-brightness" class="gold">75%</span></label>
+            <input id="range-brightness" type="range" min="5" max="100" value="75">
+          </div>
+          <div class="mt-md">
+            <span class="label-text">Orientation</span>
+            <div class="segmented mt-xs" id="orientation-controls">
+              <button class="seg-btn" data-orient="auto" type="button">Auto</button>
+              <button class="seg-btn" data-orient="landscape" type="button">Landscape</button>
+              <button class="seg-btn" data-orient="portrait" type="button">Portrait</button>
+            </div>
+          </div>
+          <div class="mt-md">
+            <span class="label-text">Clock Face</span>
+            <div class="segmented mt-xs" id="clock-controls">
+              <button class="seg-btn" data-clock="flip" type="button">Flip</button>
+              <button class="seg-btn" data-clock="minimal" type="button">Minimal</button>
+              <button class="seg-btn" data-clock="analog" type="button">Analog</button>
+              <button class="seg-btn" data-clock="night" type="button">Night</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Timers</h2>
+            <div class="row gap-xs">
+              <button class="btn btn-secondary btn-sm" data-timer-secs="60" type="button">+1m</button>
+              <button class="btn btn-secondary btn-sm" data-timer-secs="300" type="button">+5m</button>
+              <button class="btn btn-secondary btn-sm" data-timer-secs="600" type="button">+10m</button>
+            </div>
+          </div>
+          <div id="timers-list" class="stack-sm">
+            <p class="muted small">No active timers.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-photos" class="tab-panel hidden">
+        <div id="ios-photokit-bar" class="card hidden">
+          <div class="card-head">
+            <h2>iPhone Photo Library</h2>
+            <span class="pill pill-gold">iOS Native</span>
+          </div>
+          <p class="muted small">Sync an Apple Photos album straight to this display with delta de-duplication.</p>
+          <div class="row gap-sm mt-sm">
+            <button id="btn-ios-album" class="btn btn-primary" type="button">Sync iPhone Photos (PhotoKit)</button>
+            <button id="btn-ios-picks" class="btn btn-secondary" type="button">Pick Photos</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Upload Photos</h2>
+            <span class="muted small">EXIF &amp; GPS stripped on device</span>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="photo-album-slug">Album slug</label>
+              <input id="photo-album-slug" type="text" value="family-favorites" maxlength="48" pattern="[a-z0-9_-]+">
+            </div>
+            <div class="field">
+              <label for="photo-album-label">Display name</label>
+              <input id="photo-album-label" type="text" value="Family Favorites" maxlength="64">
+            </div>
+          </div>
+          <div class="row gap-sm mt-sm">
+            <label class="btn btn-primary file-btn" for="photo-file-input">Choose Photos</label>
+            <input id="photo-file-input" type="file" accept="image/*" multiple class="sr-only">
+            <button id="btn-screensaver-start" class="btn btn-secondary" type="button">Show Frame</button>
+            <button id="btn-screensaver-next" class="btn btn-ghost" type="button">Next</button>
+            <button id="btn-screensaver-stop" class="btn btn-ghost" type="button">Stop</button>
+          </div>
+          <div id="upload-progress" class="muted small mt-sm hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Synced Photos</h2>
+            <button id="btn-refresh-synced" class="btn btn-ghost btn-sm" type="button">Reload</button>
+          </div>
+          <div id="synced-photos-list" class="stack-sm">
+            <p class="muted small">No synced photos in this album yet.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Screensaver Albums</h2>
+            <button id="btn-sync-albums" class="btn btn-ghost btn-sm" type="button">Sync All</button>
+          </div>
+          <div id="albums-list" class="stack-sm"></div>
+          <form id="form-add-album" class="mt-md stack-sm">
+            <span class="label-text">Link iCloud or Google Photos Shared Album</span>
+            <input id="shared-album-label" type="text" placeholder="Album title" maxlength="64" required>
+            <div class="row gap-sm">
+              <input id="shared-album-url" type="url" placeholder="https://www.icloud.com/sharedalbum/..." required>
+              <button class="btn btn-secondary" type="submit">Add</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <section id="tab-stage" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h2>Companion Stage</h2>
+            <label class="switch">
+              <input id="toggle-char-visible" type="checkbox">
+              <span>Show Character</span>
+            </label>
+          </div>
+          <div id="characters-grid" class="char-grid mt-sm"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Sounds Library</h2>
+            <button id="btn-sounds-close" class="btn btn-ghost btn-sm" type="button">Stop Sound</button>
+          </div>
+          <div class="row gap-sm">
+            <input id="sounds-query" type="search" placeholder="Search sounds (duck, rain, train)...">
+            <button id="btn-sounds-search" class="btn btn-secondary" type="button">Find</button>
+          </div>
+          <div id="sounds-list" class="stack-sm mt-sm"></div>
+        </div>
+      </section>
+
+      <section id="tab-accounts" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h2>AI Providers</h2>
+            <span class="muted small">Keys stay on your unit</span>
+          </div>
+          <div id="auth-providers-list" class="stack-sm"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Music &amp; Wake Words</h2>
+          </div>
+          <div id="music-wake-summary" class="stack-sm"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Paired Devices</h2>
+          </div>
+          <div id="paired-devices-list" class="stack-sm"></div>
+        </div>
+      </section>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </main>
+
+  <nav id="tab-bar" class="tabbar hidden" aria-label="Primary">
+    <button class="tab-btn active" data-tab="home" type="button">Home</button>
+    <button class="tab-btn" data-tab="photos" type="button">Photos</button>
+    <button class="tab-btn" data-tab="stage" type="button">Stage</button>
+    <button class="tab-btn" data-tab="accounts" type="button">Accounts</button>
+  </nav>
+</body>
+</html>

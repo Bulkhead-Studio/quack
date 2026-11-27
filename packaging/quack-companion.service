@@ -1,0 +1,13 @@
+<?xml version="1.0" standalone="no"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Andrea Mattera -->
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="yes">%h</name>
+  <service>
+    <type>_quack._tcp</type>
+    <port>8080</port>
+    <txt-record>v=1</txt-record>
+    <txt-record>path=/</txt-record>
+  </service>
+</service-group>

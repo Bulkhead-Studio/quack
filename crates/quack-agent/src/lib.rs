@@ -13,6 +13,7 @@ pub mod cameras_providers;
 pub mod character;
 pub mod character_pipeline;
 pub mod cloud_media;
+pub mod companion;
 pub mod decisions;
 pub mod eval;
 pub mod home_ha;
@@ -41,6 +42,10 @@ pub use character_pipeline::{
 pub use cloud_media::{
     AudioBackend, DEFAULT_CLOUD_MEDIA_TIMEOUT, HttpAudioProvider, HttpVisualProvider,
     MAX_AUDIO_BODY_BYTES, MAX_VISUAL_BODY_BYTES, VisualBackend,
+};
+pub use companion::{
+    CompanionConfig, CompanionServerHandle, CompanionUiSnapshot, PairedDeviceSummary,
+    PendingPairRequest, mdns_fqdn, start_companion_server,
 };
 pub use home_ha::{DEFAULT_HA_TIMEOUT, HttpHomeAssistantAdapter};
 pub use jobs::{JobListResponse, JobRecord, JobRegistry, JobStatus};

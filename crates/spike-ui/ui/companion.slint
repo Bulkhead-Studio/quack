@@ -43,6 +43,7 @@ import {
     QuackScreensaverOverlay, QuackScreensaverSetupOverlay
 } from "design/quack-screensaver.slint";
 export { ScreensaverAlbumRow, ScreensaverSlideSlot } from "design/quack-screensaver.slint";
+import { QuackCompanionOverlay, QuackCompanionPairBanner } from "design/quack-companion.slint";
 import { ScrollFade, MusicBar, CornerClock,
     Icon, BareButton, PrimaryButton, PillButton, InfoCard, TimerCard, NowPlayingCard, PageHeader,
     Tile, SectionTitle, Row, Group, TimerLine, AlarmLine, ChatUser, ChatCharacter, ChatSeparator,
@@ -861,6 +862,21 @@ export component CompanionWindow inherits Window {
     callback quack-screensaver-sync-now();
     callback quack-screensaver-preview();
     callback quack-screensaver-setup-closed();
+    // Local Web Companion (Phone Companion QR pairing & approval).
+    in-out property <bool> quack-companion-open: false;
+    in-out property <image> quack-companion-qr-image;
+    in-out property <string> quack-companion-address: "";
+    in-out property <string> quack-companion-status: "Scan with your phone to pair";
+    in-out property <int> quack-companion-paired-count: 0;
+    in-out property <bool> quack-companion-pending-open: false;
+    in-out property <string> quack-companion-pending-device: "";
+    in-out property <string> quack-companion-pending-code: "";
+    callback quack-companion-open-requested();
+    callback quack-companion-close-requested();
+    callback quack-companion-rotate-code();
+    callback quack-companion-approve-pairing();
+    callback quack-companion-deny-pairing();
+    callback quack-companion-unpair-all();
     // Camera live streaming green dot (invisible when false) & 2-second shutter toast pill (Wave 2 camera_ui.rs).
     in property <[FamilySprite]> family-sprites: [];
     in-out property <string> stage-tap-pending: "";
@@ -1471,7 +1487,7 @@ export component CompanionWindow inherits Window {
         || root.norm-page == "airplay" || root.norm-page == "quack-settings" || root.norm-page == "wake-words");
     property <bool> can-swipe-back: !CasaBridge.visible && !root.control-open && !root.clock-editor-open
         && !root.wake-enroll-open && !root.home-control-sheet.open
-        && !root.quack-screensaver-setup-open && !root.quack-screensaver-active
+        && !root.quack-screensaver-setup-open && !root.quack-companion-open && !root.quack-screensaver-active
         && root.page != "mirror" && !root.starting && !root.ringing
         && (root.sounds-title != "" || (root.desk && root.norm-page != "home"));
 
@@ -2787,6 +2803,11 @@ export component CompanionWindow inherits Window {
             open-screensaver-setup => {
                 root.quack-screensaver-setup-open = true;
                 root.quack-screensaver-open-setup();
+            }
+            companion-paired-count: root.quack-companion-paired-count;
+            companion-pending-approval: root.quack-companion-pending-open;
+            open-companion => {
+                root.quack-companion-open-requested();
             }
             orientation-mode: root.orientation-mode;
             orientation-sensor-available: root.orientation-sensor-available;
@@ -6143,7 +6164,7 @@ export component CompanionWindow inherits Window {
     // bezel 0..18px over corners so corner buttons stay 100% tappable).
     // Stays mounted while `!root.control-open || root.control-dragging`, emits `control-refresh()`
     // during drag (never setting `control-open = true` mid-drag), and commits on `up` at peak > 64px.
-    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && !root.quack-screensaver-setup-open && root.page != "mirror": TouchArea {
+    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && !root.quack-screensaver-setup-open && !root.quack-companion-open && root.page != "mirror": TouchArea {
         x: 0px;
         y: 0px;
         width: root.width;
@@ -6186,12 +6207,13 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && !root.quack-screensaver-setup-open && !(screensaver-overlay.active && root.quack-screensaver-toast != "") && root.page != "mirror": TouchArea {
+    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && !root.quack-screensaver-setup-open && !root.quack-companion-open && !(screensaver-overlay.active && root.quack-screensaver-toast != "") && root.page != "mirror": TouchArea {
         x: root.norm-page == "home" ? 0px : 92px;
         y: 0px;
-        // Leave the Wake Words header action tappable below the full-width bezel gesture.
+        // Leave the Wake Words & Settings header actions tappable below the full-width bezel gesture.
         width: root.norm-page == "home" ? (root.width - 92px)
             : root.norm-page == "wake-words" ? max(0px, wake-words-view.record-button-x - self.x)
+            : (root.norm-page == "quack-settings" || root.norm-page == "settings") ? max(0px, (root.portrait ? root.width - 170px : root.width - 280px) - self.x)
             : (root.width - 184px);
         height: 68px;
         pointer-event(ev) => {
@@ -6232,6 +6254,21 @@ export component CompanionWindow inherits Window {
             }
         }
     }
+    // ---- Phone Companion tap-to-approve banner (hidden during Sleep focus or when overlay is open) ----
+    if root.quack-companion-pending-open && !root.quack-companion-open && root.quack-focus-mode != "sleep": QuackCompanionPairBanner {
+        x: (root.width - self.width) / 2;
+        y: 78px;
+        still: root.is-night || root.still;
+        pending-device-name: root.quack-companion-pending-device;
+        pending-code: root.quack-companion-pending-code;
+        approve-pairing => {
+            root.quack-companion-approve-pairing();
+        }
+        deny-pairing => {
+            root.quack-companion-deny-pairing();
+        }
+    }
+
     // Live dim scrim behind the Control Tray (tapping outside closes and resets drag state).
     Rectangle {
         property <float> open-amt: clamp((root.height + control.y) / root.height, 0.0, 1.0);
@@ -6664,6 +6701,38 @@ export component CompanionWindow inherits Window {
         close-clicked => {
             root.quack-screensaver-setup-open = false;
             root.quack-screensaver-setup-closed();
+        }
+    }
+
+    // ---- Local Web Companion (Phone Companion QR & Pairing) overlay ----
+    if root.quack-companion-open: QuackCompanionOverlay {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        still: root.is-night || root.still;
+        qr-image: root.quack-companion-qr-image;
+        friendly-address: root.quack-companion-address;
+        status-text: root.quack-companion-status;
+        paired-count: root.quack-companion-paired-count;
+        pending-approval: root.quack-companion-pending-open;
+        pending-device-name: root.quack-companion-pending-device;
+        pending-code: root.quack-companion-pending-code;
+        close => {
+            root.quack-companion-open = false;
+            root.quack-companion-close-requested();
+        }
+        rotate-code => {
+            root.quack-companion-rotate-code();
+        }
+        approve-pairing => {
+            root.quack-companion-approve-pairing();
+        }
+        deny-pairing => {
+            root.quack-companion-deny-pairing();
+        }
+        unpair-all => {
+            root.quack-companion-unpair-all();
         }
     }
 

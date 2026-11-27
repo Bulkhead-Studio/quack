@@ -24,6 +24,7 @@ WEB_MESA_DROPIN=$UNITS/home-companion-web.service.d/mesa-gmem.conf
 MESA_GMEM_FIXED=26.3.0-2
 UDEV_RULE=/etc/udev/rules.d/99-home-companion-backlight.rules
 NFT_FILE=/etc/nftables.d/home-companion.nft
+AVAHI_SERVICE=/etc/avahi/services/quack-companion.service
 BTPROXY_NFT_FILE=/etc/nftables.d/btproxy.nft
 BTPROXY_LIMITS_DROPIN=$UNITS/btproxy.service.d/limits.conf
 BTPROXY_VERSION=0.7.4
@@ -181,7 +182,7 @@ if [ -n "$UNINSTALL" ]; then
         have_unit "$u.service" && run systemctl disable --now "$u.service"
     done
     have_unit home-companion-update.path && run systemctl disable --now home-companion-update.path
-    for f in "$UNITS/home-companion.service" "$UNITS/home-companion-web.service" "$UNITS/home-companion-brain.service" "$UNITS/home-companion-update.service" "$UNITS/home-companion-update.path" "$UDEV_RULE" "$WEB_MESA_DROPIN" "$BTPROXY_LIMITS_DROPIN"; do
+    for f in "$UNITS/home-companion.service" "$UNITS/home-companion-web.service" "$UNITS/home-companion-brain.service" "$UNITS/home-companion-update.service" "$UNITS/home-companion-update.path" "$UDEV_RULE" "$WEB_MESA_DROPIN" "$BTPROXY_LIMITS_DROPIN" "$AVAHI_SERVICE"; do
         [ -e "$f" ] && run rm -f "$f"
     done
     [ -d "$UNITS/home-companion.service.wants" ] && run rm -rf "$UNITS/home-companion.service.wants"
@@ -564,6 +565,9 @@ fi
 put "$HERE/packaging/99-home-companion-backlight.rules" "$UDEV_RULE" 0644
 run udevadm control --reload
 run udevadm trigger -s backlight
+if [ -f "$HERE/packaging/quack-companion.service" ] && [ -d /etc/avahi/services ]; then
+    put "$HERE/packaging/quack-companion.service" "$AVAHI_SERVICE" 0644
+fi
 if [ -d /etc/nftables.d ] && grep -qs 'nftables.d' /etc/nftables.conf; then
     if [ -e "$NFT_FILE" ] && cmp -s "$HERE/packaging/home-companion.nft" "$NFT_FILE"; then
         note "firewall: $NFT_FILE unchanged"

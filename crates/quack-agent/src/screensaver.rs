@@ -2076,22 +2076,22 @@ impl PhotoProvider for GooglePhotosSharedAlbumProvider {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct LocalPhotoMeta {
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct LocalPhotoMeta {
     #[serde(default)]
-    location: Option<String>,
+    pub(crate) location: Option<String>,
     #[serde(default)]
-    location_label: Option<String>,
+    pub(crate) location_label: Option<String>,
     #[serde(default)]
-    city: Option<String>,
+    pub(crate) city: Option<String>,
     #[serde(default)]
-    country: Option<String>,
+    pub(crate) country: Option<String>,
     #[serde(default)]
-    taken_at_epoch: Option<i64>,
+    pub(crate) taken_at_epoch: Option<i64>,
     #[serde(default)]
-    caption: Option<String>,
+    pub(crate) caption: Option<String>,
     #[serde(default)]
-    people: Vec<String>,
+    pub(crate) people: Vec<String>,
 }
 
 fn resolve_meta_location(
@@ -4932,6 +4932,56 @@ impl ScreensaverService {
             .into_iter()
             .find(|a| a.id == id)
             .ok_or(ScreensaverError::AlbumNotFound(id))
+    }
+
+    pub(crate) fn ensure_companion_local_album(
+        &self,
+        id: &str,
+        label: &str,
+        path: PathBuf,
+    ) -> Result<AlbumSummary, ScreensaverError> {
+        let clean_label = sanitize_text(label, 64).trim().to_string();
+        let label = if clean_label.is_empty() {
+            id.to_string()
+        } else {
+            clean_label
+        };
+        if !path.is_dir() {
+            return Err(ScreensaverError::InvalidSource(
+                "companion album folder must exist".into(),
+            ));
+        }
+        {
+            let mut dyn_albs = self.dynamic_albums.lock().unwrap();
+            let needs_update = !dyn_albs.iter().any(|existing| {
+                matches!(
+                    existing,
+                    ScreensaverSourceConfig::LocalFolder {
+                        id: eid,
+                        label: elabel,
+                        path: epath,
+                        enabled: true,
+                        ..
+                    } if eid == id && elabel == &label && epath == &path
+                )
+            });
+            if needs_update {
+                dyn_albs.retain(|a| a.id() != id);
+                dyn_albs.push(ScreensaverSourceConfig::LocalFolder {
+                    id: id.to_string(),
+                    label,
+                    path,
+                    enabled: true,
+                    priority: default_priority_local(),
+                });
+                save_dynamic_albums(&self.albums_file, &dyn_albs)?;
+            }
+        }
+        self.sync_album_metadata_rows()?;
+        self.list_albums()?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| ScreensaverError::AlbumNotFound(id.to_string()))
     }
 
     pub fn remove_album(&self, album_id: &str) -> Result<bool, ScreensaverError> {

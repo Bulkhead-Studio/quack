@@ -4418,6 +4418,9 @@ export component QuackSettingsPage inherits Rectangle {
     in property <string> screensaver-summary: "Off";
     callback screensaver-enabled-changed(bool);
     callback open-screensaver-setup();
+    in property <int> companion-paired-count: 0;
+    in property <bool> companion-pending-approval: false;
+    callback open-companion();
     // Kept for backward compatibility; settings.undo is voice/MCP-only (no persistent top-right button).
     in property <bool> can-undo: true;
     in property <bool> still: false;
@@ -4464,6 +4467,67 @@ export component QuackSettingsPage inherits Rectangle {
         color: Theme.text;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+
+    Rectangle {
+        x: parent.width - 22px - self.width;
+        y: 22px;
+        width: companion-row.preferred-width;
+        height: 48px;
+        border-radius: 24px;
+        transform-scale: companion-touch.pressed ? 0.96 : 1.0;
+        background: companion-touch.pressed ? #3b2d1a : (root.companion-pending-approval ? Theme.accent-deep : #0e1016);
+        border-width: root.companion-pending-approval ? 1.5px : 1px;
+        border-color: root.companion-pending-approval ? Theme.accent : Theme.accent.with-alpha(0.55);
+
+        animate transform-scale {
+            duration: root.still ? 0ms : 140ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        companion-row := HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            alignment: center;
+
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    width: 18px;
+                    height: 18px;
+                    source: Icons.qrcode-28;
+                    color: Theme.accent;
+                }
+            }
+
+            Text {
+                text: root.portrait ? "Phone" : "Phone Companion";
+                font-size: 16px;
+                font-weight: 500;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+
+            if root.companion-pending-approval || root.companion-paired-count > 0: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: root.companion-pending-approval ? #d4ab63 : #6ec49c;
+                }
+            }
+        }
+
+        companion-touch := TouchArea {
+            accessible-role: button;
+            accessible-label: "Phone Companion";
+            clicked => {
+                Feedback.tap();
+                root.open-companion();
+            }
+        }
     }
 
     // ---- Left / Upper column: Clock Face, Focus, Orientation (y=104..444) ----
