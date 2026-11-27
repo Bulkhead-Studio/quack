@@ -134,6 +134,10 @@ pub struct QuackApplianceController {
     screensaver_sync_notify: Arc<tokio::sync::Notify>,
     screensaver_syncing: Arc<AtomicBool>,
     photos_setup_requested: Arc<AtomicBool>,
+    companion_server: Mutex<Option<quack_agent::companion::CompanionServerHandle>>,
+    companion_avahi: Mutex<Option<crate::companion_ui::AvahiPublisher>>,
+    companion_mdns_hostname: Mutex<String>,
+    companion_dirty: Arc<AtomicBool>,
     #[cfg(feature = "qa")]
     qa_tx: tokio::sync::mpsc::Sender<crate::quack_qa::Request>,
     #[cfg(feature = "qa")]
@@ -315,6 +319,10 @@ impl QuackApplianceController {
             screensaver_sync_notify: Arc::new(tokio::sync::Notify::new()),
             screensaver_syncing: Arc::new(AtomicBool::new(false)),
             photos_setup_requested,
+            companion_server: Mutex::new(None),
+            companion_avahi: Mutex::new(None),
+            companion_mdns_hostname: Mutex::new(crate::companion_ui::CompanionUiState::detect_hostname()),
+            companion_dirty: Arc::new(AtomicBool::new(false)),
             mcp_server: Mutex::new(None),
             active_lyrics: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
@@ -1348,6 +1356,76 @@ impl QuackApplianceController {
         if let Some((_, handle)) = self.mcp_server.lock().unwrap().take() {
             handle.abort();
         }
+    }
+
+    /// Start the embedded Local Web Companion HTTP server (`Phone Companion`) and optional Avahi mDNS publisher.
+    pub fn start_companion_server(&self, cfg: &Config) -> Result<SocketAddr, String> {
+        let friendly_name = {
+            let custom = cfg.quack.companion_name.trim();
+            if !custom.is_empty() {
+                custom.to_string()
+            } else {
+                let sat = cfg.satellite.name.trim();
+                if !sat.is_empty() {
+                    sat.to_string()
+                } else {
+                    "Quack".to_string()
+                }
+            }
+        };
+        let mdns_hostname = crate::companion_ui::CompanionUiState::detect_hostname();
+        let companion_cfg = quack_agent::companion::CompanionConfig {
+            bind_addr: cfg.quack.companion_bind.clone(),
+            friendly_name: friendly_name.clone(),
+            mdns_hostname: mdns_hostname.clone(),
+            state_dir: cfg.state_dir(),
+            ui_dirty: Some(Arc::clone(&self.companion_dirty)),
+        };
+        let handle = self.tokio_rt.block_on(
+            quack_agent::companion::start_companion_server(Arc::clone(&self.runtime), companion_cfg),
+        )?;
+        let local_addr = handle.local_addr();
+        let avahi = if !local_addr.ip().is_loopback() {
+            Some(crate::companion_ui::AvahiPublisher::spawn(
+                &friendly_name,
+                local_addr.port(),
+                &mdns_hostname,
+            ))
+        } else {
+            None
+        };
+        *self.companion_mdns_hostname.lock().unwrap() = mdns_hostname;
+        *self.companion_avahi.lock().unwrap() = avahi;
+        if let Some(prev) = self.companion_server.lock().unwrap().replace(handle) {
+            prev.shutdown();
+        }
+        self.companion_dirty.store(true, Ordering::Release);
+        self.mark_ui_dirty();
+        Ok(local_addr)
+    }
+
+    pub fn companion_handle(&self) -> Option<quack_agent::companion::CompanionServerHandle> {
+        self.companion_server.lock().unwrap().clone()
+    }
+
+    pub fn companion_port(&self) -> Option<u16> {
+        self.companion_server
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|h| h.local_addr().port())
+    }
+
+    pub fn companion_dirty_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.companion_dirty)
+    }
+
+    pub fn companion_mdns_hostname(&self) -> String {
+        self.companion_mdns_hostname.lock().unwrap().clone()
+    }
+
+    pub fn take_companion_avahi(&self) -> Option<crate::companion_ui::AvahiPublisher> {
+        self.companion_avahi.lock().unwrap().take()
     }
 
     /// Execute one direct voice turn bypassing Wyoming and Alfred's blocking Vosk `crates/reflex`
@@ -2783,6 +2861,7 @@ pub struct QuackUiDriver {
     last_portrait: bool,
     initialized: bool,
     screensaver: screensaver_ui::ScreensaverUiState,
+    companion: Arc<Mutex<crate::companion_ui::CompanionUiState>>,
     #[cfg(feature = "qa")]
     qa: QaDriverState,
 }
@@ -2802,6 +2881,13 @@ impl QuackUiDriver {
         let stage_director = controller.stage_animations
             .then(|| StageDirector::new(min, max))
             .and_then(|result| result.map_err(|err| log::warn!("stage director: {err}")).ok());
+        let companion = Arc::new(Mutex::new(crate::companion_ui::CompanionUiState::new(
+            controller.companion_handle(),
+            controller.take_companion_avahi(),
+            controller.companion_mdns_hostname(),
+            controller.companion_dirty_flag(),
+            controller.tokio_handle(),
+        )));
         Self {
             controller,
             switcher,
@@ -2862,6 +2948,7 @@ impl QuackUiDriver {
             last_portrait: false,
             initialized: false,
             screensaver: screensaver_ui::ScreensaverUiState::new(),
+            companion,
             #[cfg(feature = "qa")]
             qa: QaDriverState::default(),
         }
@@ -2932,6 +3019,7 @@ impl QuackUiDriver {
             self.screensaver.manual_scrub_flag(),
             self.screensaver.undo_toast_flag(),
         );
+        crate::companion_ui::CompanionUiState::wire_callbacks(&self.companion, screen);
     }
 
     /// Apply manual brightness to the backlight in the same callback as the drag.
@@ -2962,6 +3050,7 @@ impl QuackUiDriver {
             self.last_portrait,
             true,
         );
+        self.companion.lock().unwrap().poll(screen);
         self.initialized = true;
         self.last_sync = Instant::now();
     }
@@ -3118,6 +3207,7 @@ impl QuackUiDriver {
         }
         self.screensaver
             .poll(&self.controller, screen, phase, portrait, dirty);
+        self.companion.lock().unwrap().poll(screen);
         self.poll_stage_motion(screen);
         self.play_sound_when_quiet();
         // The queue also holds notifications emitted before the driver subscribed.
@@ -3216,6 +3306,7 @@ impl QuackUiDriver {
         value["music_active"] = json!(self.quack_music_active);
         value["sounds_take_id"] = json!(self.controller.runtime.ctx.sounds.active().map(|s| s.take_id));
         value["spoken_languages"] = json!(self.controller.runtime.ctx.locale().spoken_languages);
+        value["companion_port"] = json!(self.controller.companion_port().unwrap_or(0));
         value
     }
 
@@ -3278,6 +3369,8 @@ impl QuackUiDriver {
         self.invoke_qa_restore("media.stop", json!({}));
         self.invoke_qa_restore("screensaver.stop", json!({}));
         self.controller.runtime().ctx.screensaver.stop_qr_link_session();
+        screen.set_companion_open(false);
+        self.companion.lock().unwrap().clear_qr_pairing();
         self.prepare_sound();
         screen.clear_sounds_fullbleed();
         let s = &lease.saved_settings;
@@ -3598,6 +3691,14 @@ impl QuackUiDriver {
                     obj.insert(
                         "screensaver_qr_open".into(),
                         json!(screen.get_quack_screensaver_qr_open()),
+                    );
+                    obj.insert(
+                        "companion_open".into(),
+                        json!(screen.get_quack_companion_open()),
+                    );
+                    obj.insert(
+                        "companion_port".into(),
+                        json!(self.controller.companion_port().unwrap_or(0)),
                     );
                 }
                 let _ = reply.send(Ok(tree));

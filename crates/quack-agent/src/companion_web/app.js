@@ -76,15 +76,22 @@
     if (!clean) return;
     $("pair-error").classList.add("hidden");
     try {
-      await apiFetch("/api/pair/claim", {
+      const headers = { "Content-Type": "application/json" };
+      if (window.QuackNative) {
+        headers["X-Quack-Client"] = "ios-native";
+      }
+      const res = await apiFetch("/api/pair/claim", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           code: clean,
           device_name: $("pair-device-name").value.trim() || defaultDeviceName(),
           client_kind: window.QuackNative ? "ios" : "web",
         }),
       });
+      if (res && res.token && window.QuackNative) {
+        await window.QuackNative.storeBearerToken?.(res.token);
+      }
       await loadAppState();
       showToast("Paired with " + ((state.info && state.info.name) || "Quack"));
     } catch (err) {
@@ -128,12 +135,19 @@
       const rem = Math.max(0, expiresAt - now);
       $("pair-countdown").textContent = "Tap Allow on the display (" + rem + "s)";
       try {
+        const headers = {};
+        if (window.QuackNative) {
+          headers["X-Quack-Client"] = "ios-native";
+        }
         const res = await apiFetch(
           "/api/pair/status?id=" + encodeURIComponent(id) + "&poll=" + encodeURIComponent(pollToken),
-          { method: "GET" }
+          { method: "GET", headers }
         );
         if (res.status === "approved") {
           stopPairPoll();
+          if (res.token && window.QuackNative) {
+            await window.QuackNative.storeBearerToken?.(res.token);
+          }
           $("pair-pending").classList.add("hidden");
           $("pair-idle").classList.remove("hidden");
           await loadAppState();

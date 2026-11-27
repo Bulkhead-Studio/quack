@@ -173,6 +173,8 @@ enabled = false
 [quack]
 enabled = true
 mcp_bind = "127.0.0.1:${QUACK_SIM_PORT}"
+companion_enabled = true
+companion_bind = "127.0.0.1:0"
 packs_dir = "/tmp/sim-state/packs"
 characters_dir = "/tmp/sim-chars"
 

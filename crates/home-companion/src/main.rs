@@ -746,6 +746,23 @@ fn go<S: Screen>(
                         }
                     }
                 }
+                if cfg.quack.companion_enabled && !cfg.quack.companion_bind.is_empty() {
+                    match controller.start_companion_server(cfg) {
+                        Ok(addr) => {
+                            log::info!(
+                                event = "quack_companion_listening",
+                                addr = addr.to_string().as_str();
+                                "Local Web Companion listening on {addr}"
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                event = "quack_companion_error";
+                                "Local Web Companion failed to start: {e}"
+                            );
+                        }
+                    }
+                }
                 log::info!(
                     event = "quack_direct_voice_active",
                     model = cfg.quack.model.as_str(),

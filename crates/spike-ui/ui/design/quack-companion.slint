@@ -25,7 +25,7 @@ export component QuackCompanionOverlay inherits Rectangle {
     callback unpair-all();
 
     property <bool> portrait: root.width < root.height;
-    property <length> card-w: root.portrait ? min(680px, parent.width - 64px) : 820px;
+    property <length> card-w: root.portrait ? min(680px, root.width - 64px) : 820px;
     property <length> card-h: root.portrait ? 690px : 460px;
 
     width: 100%;
@@ -542,7 +542,7 @@ export component QuackCompanionPairBanner inherits Rectangle {
     callback approve-pairing();
     callback deny-pairing();
 
-    width: min(720px, parent.width - 48px);
+    width: 720px;
     height: 84px;
     border-radius: 24px;
     background: #0e1016f2;

@@ -1124,11 +1124,19 @@ async fn dispatch_request(
     // 1. Static PWA assets (no auth required)
     if req.method == "GET" || req.method == "HEAD" {
         let mut static_resp = match req.path.as_str() {
-            "/" | "/index.html" => Some(HttpResponse::static_asset(
-                "text/html; charset=utf-8",
-                INDEX_HTML.as_bytes(),
-                true,
-            )),
+            "/" | "/index.html" => {
+                let mut resp = HttpResponse::static_asset(
+                    "text/html; charset=utf-8",
+                    INDEX_HTML.as_bytes(),
+                    true,
+                );
+                if let Some(bearer) = extract_bearer_token(&req.headers)
+                    && state.authenticate_token(&bearer).is_some()
+                {
+                    resp.set_cookie = Some(build_session_cookie(&bearer));
+                }
+                Some(resp)
+            }
             "/app.css" => Some(HttpResponse::static_asset(
                 "text/css; charset=utf-8",
                 APP_CSS.as_bytes(),
@@ -2370,15 +2378,21 @@ async fn handle_auth_oauth_exchange(state: &Arc<CompanionState>, req: &ParsedReq
     )
 }
 
-fn extract_auth_token(headers: &[(String, String)]) -> Option<String> {
-    if let Some((_, auth)) = headers.iter().find(|(k, _)| k == "authorization") {
-        let trimmed = auth.trim();
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            let tok = trimmed[7..].trim();
-            if !tok.is_empty() {
-                return Some(tok.to_string());
-            }
+fn extract_bearer_token(headers: &[(String, String)]) -> Option<String> {
+    let (_, auth) = headers.iter().find(|(k, _)| k == "authorization")?;
+    let trimmed = auth.trim();
+    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        let tok = trimmed[7..].trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
         }
+    }
+    None
+}
+
+fn extract_auth_token(headers: &[(String, String)]) -> Option<String> {
+    if let Some(tok) = extract_bearer_token(headers) {
+        return Some(tok);
     }
     for (k, v) in headers {
         if k == "cookie" {
@@ -3294,6 +3308,55 @@ mod tests {
             .unwrap();
         assert!(oauth_start["authorize_url"].as_str().unwrap().starts_with("https://openrouter.ai/auth"));
         assert!(!oauth_start["state"].as_str().unwrap().is_empty());
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn static_index_sets_cookie_only_for_valid_bearer_header() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+        let tok = pair_via_qr(&handle, &client).await;
+
+        // Unauthenticated GET / must NOT set a cookie.
+        let unauth = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(unauth.status().as_u16(), 200);
+        assert!(unauth.headers().get("set-cookie").is_none());
+
+        // Invalid Bearer on GET / must NOT set a cookie.
+        let invalid_tok = ["invalid", "tok"].join("-");
+        let invalid = client
+            .get(format!("{base}/"))
+            .header("Authorization", format!("Bearer {invalid_tok}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status().as_u16(), 200);
+        assert!(invalid.headers().get("set-cookie").is_none());
+
+        // Valid Bearer on GET / and GET /index.html sets quack_companion cookie.
+        for path in ["/", "/index.html"] {
+            let valid = client
+                .get(format!("{base}{path}"))
+                .header("Authorization", format!("Bearer {tok}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(valid.status().as_u16(), 200);
+            let set_cookie = valid
+                .headers()
+                .get("set-cookie")
+                .expect("Set-Cookie header expected for valid Bearer")
+                .to_str()
+                .unwrap();
+            assert!(set_cookie.contains(&format!("quack_companion={tok}")));
+            assert!(set_cookie.contains("HttpOnly"));
+            assert!(set_cookie.contains("SameSite=Strict"));
+            assert!(set_cookie.contains("Path=/"));
+            assert!(set_cookie.contains("Max-Age=2592000"));
+        }
 
         handle.shutdown();
     }

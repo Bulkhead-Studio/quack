@@ -909,6 +909,27 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_screensaver_sync_now(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_preview(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_setup_closed(&self, f: impl Fn() + 'static);
+
+    // ---- Project Quack Local Web Companion ----
+    fn clone_handle(&self) -> Self;
+    fn set_companion_open(&self, open: bool);
+    fn get_quack_companion_open(&self) -> bool;
+    fn set_companion_snapshot(
+        &self,
+        address: &str,
+        status: &str,
+        paired_count: i32,
+        pending_open: bool,
+        pending_device: &str,
+        pending_code: &str,
+    );
+    fn set_companion_qr(&self, image: Option<Image>);
+    fn on_quack_companion_open_requested(&self, f: impl Fn() + 'static);
+    fn on_quack_companion_close_requested(&self, f: impl Fn() + 'static);
+    fn on_quack_companion_rotate_code(&self, f: impl Fn() + 'static);
+    fn on_quack_companion_approve_pairing(&self, f: impl Fn() + 'static);
+    fn on_quack_companion_deny_pairing(&self, f: impl Fn() + 'static);
+    fn on_quack_companion_unpair_all(&self, f: impl Fn() + 'static);
 }
 
 /// A fact on the "Ricordi" page.
@@ -1142,6 +1163,13 @@ macro_rules! impl_screen {
                     obj.insert("screensaver_toast_undoable".into(), serde_json::json!(self.get_quack_screensaver_toast_undoable()));
                     obj.insert("screensaver_memory_badge".into(), serde_json::json!(active_slot_obj.memory_badge.as_str()));
                     obj.insert("screensaver_subtitle".into(), serde_json::json!(active_slot_obj.album_label.as_str()));
+                    obj.insert("companion_open".into(), serde_json::json!(self.get_quack_companion_open()));
+                    obj.insert("companion_qr_ready".into(), serde_json::json!(self.get_quack_companion_qr_image().size().width > 0));
+                    obj.insert("companion_address".into(), serde_json::json!(self.get_quack_companion_address().as_str()));
+                    obj.insert("companion_paired_count".into(), serde_json::json!(self.get_quack_companion_paired_count()));
+                    obj.insert("companion_pending_open".into(), serde_json::json!(self.get_quack_companion_pending_open()));
+                    obj.insert("companion_pending_code".into(), serde_json::json!(self.get_quack_companion_pending_code().as_str()));
+                    obj.insert("companion_pending_device".into(), serde_json::json!(self.get_quack_companion_pending_device().as_str()));
                 }
                 snap
             }
@@ -3239,6 +3267,52 @@ macro_rules! impl_screen {
             }
             fn on_quack_screensaver_setup_closed(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_screensaver_setup_closed(self, f)
+            }
+            fn clone_handle(&self) -> Self {
+                self.clone_strong()
+            }
+            fn set_companion_open(&self, open: bool) {
+                $m::CompanionWindow::set_quack_companion_open(self, open)
+            }
+            fn get_quack_companion_open(&self) -> bool {
+                $m::CompanionWindow::get_quack_companion_open(self)
+            }
+            fn set_companion_snapshot(
+                &self,
+                address: &str,
+                status: &str,
+                paired_count: i32,
+                pending_open: bool,
+                pending_device: &str,
+                pending_code: &str,
+            ) {
+                $m::CompanionWindow::set_quack_companion_address(self, address.into());
+                $m::CompanionWindow::set_quack_companion_status(self, status.into());
+                $m::CompanionWindow::set_quack_companion_paired_count(self, paired_count);
+                $m::CompanionWindow::set_quack_companion_pending_open(self, pending_open);
+                $m::CompanionWindow::set_quack_companion_pending_device(self, pending_device.into());
+                $m::CompanionWindow::set_quack_companion_pending_code(self, pending_code.into());
+            }
+            fn set_companion_qr(&self, image: Option<Image>) {
+                $m::CompanionWindow::set_quack_companion_qr_image(self, image.unwrap_or_default())
+            }
+            fn on_quack_companion_open_requested(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_companion_open_requested(self, f)
+            }
+            fn on_quack_companion_close_requested(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_companion_close_requested(self, f)
+            }
+            fn on_quack_companion_rotate_code(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_companion_rotate_code(self, f)
+            }
+            fn on_quack_companion_approve_pairing(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_companion_approve_pairing(self, f)
+            }
+            fn on_quack_companion_deny_pairing(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_companion_deny_pairing(self, f)
+            }
+            fn on_quack_companion_unpair_all(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_companion_unpair_all(self, f)
             }
         }
     };

@@ -6258,6 +6258,7 @@ export component CompanionWindow inherits Window {
     if root.quack-companion-pending-open && !root.quack-companion-open && root.quack-focus-mode != "sleep": QuackCompanionPairBanner {
         x: (root.width - self.width) / 2;
         y: 78px;
+        width: min(720px, root.width - 48px);
         still: root.is-night || root.still;
         pending-device-name: root.quack-companion-pending-device;
         pending-code: root.quack-companion-pending-code;

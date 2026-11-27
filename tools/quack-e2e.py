@@ -16,6 +16,7 @@ is explicitly passed (and permitted by the device's quiet-hours interlock).
 import argparse
 import base64
 import contextlib
+import http.client
 import io
 import json
 import math
@@ -2226,6 +2227,319 @@ def run_workflows(
                     "10-screensaver-slide-transitions",
                     "Unit 01 has 0 configured screensaver albums (demo-photo slide transitions skipped)",
                 )
+                client.call("app.open", app="clock")
+                client.call("qa.wait_for", page="home", timeout_ms=3000)
+
+        # ---- 10b. Local Web Companion & Pairing --------------------------------------------
+        with collect_workflow("companion-and-pairing"):
+            def find_ui_el(id_sub: str, labels: tuple[str, ...]):
+                tree = client.call("qa.ui_tree")
+                elems = tree.get("elements", [])
+                return (
+                    next((el for el in elems if id_sub in el.get("id", "")), None)
+                    or next((el for el in elems if el.get("label") in labels), None)
+                )
+
+            def companion_http(port: int, method: str, path: str, body=None, headers=None, host_header=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    if host_header is not None:
+                        conn.putrequest(method, path, skip_host=True)
+                        conn.putheader("Host", host_header)
+                    else:
+                        conn.putrequest(method, path)
+                    raw_body = b""
+                    if body is not None:
+                        raw_body = body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode("utf-8")
+                        conn.putheader("Content-Length", str(len(raw_body)))
+                    for hk, hv in (headers or {}).items():
+                        conn.putheader(hk, hv)
+                    conn.endheaders(raw_body if body is not None else None)
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                    return resp.status, resp_headers, data
+                finally:
+                    conn.close()
+
+            client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+            client.call("display.orientation_set", mode="landscape")
+            client.call("focus.set", mode="off")
+            client.call("qa.wait_for", portrait=False, focus_mode="off", timeout_ms=4000)
+            reset_clock()
+
+            client.call("app.open", app="settings")
+            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            time.sleep(0.25)
+
+            comp_btn = find_ui_el("companion-touch", ("Phone Companion", "Phone"))
+            if comp_btn is None:
+                raise RuntimeError("'Phone Companion' button not found in qa.ui_tree")
+            client.call("qa.act", action="tap", dispatch=dispatch, ref=comp_btn["ref"], settle_ms=300)
+
+            comp_snap = client.call(
+                "qa.wait_for", companion_open=True, companion_qr_ready=True, timeout_ms=4000
+            )["snapshot"]
+            comp_port = int(comp_snap.get("companion_port", 0) or 0)
+            comp_addr = str(comp_snap.get("companion_address", "")).strip()
+            grab("23-companion-qr", annotate=True, expect_non_black=0.05)
+            check(
+                "10b-companion-qr-open",
+                comp_snap.get("companion_open") is True
+                and comp_snap.get("companion_qr_ready") is True
+                and comp_port > 0
+                and bool(comp_addr),
+                f"open={comp_snap.get('companion_open')} qr={comp_snap.get('companion_qr_ready')} port={comp_port} addr={comp_addr!r}",
+            )
+
+            if unit01:
+                done_btn = find_ui_el("done-touch", ("Done",))
+                if done_btn is None:
+                    raise RuntimeError("Companion 'Done' button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=260)
+                closed_comp = client.call("qa.wait_for", companion_open=False, timeout_ms=3000)["snapshot"]
+                check(
+                    "10b-companion-close",
+                    closed_comp.get("companion_open") is False,
+                    f"open={closed_comp.get('companion_open')}",
+                )
+                client.call("app.open", app="clock")
+                client.call("qa.wait_for", page="home", timeout_ms=3000)
+            else:
+                st_idx, _, body_idx = companion_http(comp_port, "GET", "/")
+                st_man, _, _ = companion_http(comp_port, "GET", "/manifest.json")
+                st_info, _, body_info = companion_http(comp_port, "GET", "/api/info")
+                info_json = json.loads(body_info.decode("utf-8"))
+                st_unauth, _, _ = companion_http(comp_port, "GET", "/api/state")
+                st_rebind, _, _ = companion_http(
+                    comp_port, "GET", "/api/info", host_header="evil.example.com"
+                )
+                check(
+                    "10b-companion-http-gates",
+                    st_idx == 200
+                    and "Quack" in body_idx.decode("utf-8", errors="replace")
+                    and st_man == 200
+                    and st_info == 200
+                    and info_json.get("paired") is False
+                    and st_unauth == 401
+                    and st_rebind == 403,
+                    f"idx={st_idx} man={st_man} info={st_info} paired={info_json.get('paired')} unauth={st_unauth} rebind={st_rebind}",
+                )
+
+                st_req, _, body_req = companion_http(
+                    comp_port,
+                    "POST",
+                    "/api/pair/request",
+                    body={"device_name": "E2E iPhone", "client_kind": "ios"},
+                    headers={"Content-Type": "application/json"},
+                )
+                req_json = json.loads(body_req.decode("utf-8"))
+                req_id = req_json["request_id"]
+                poll_tok = req_json["poll_token"]
+                verif_code = req_json["verification_code"]
+                check(
+                    "10b-companion-pair-request",
+                    st_req == 200 and len(verif_code.replace(" ", "")) == 6,
+                    f"status={st_req} code={verif_code!r}",
+                )
+
+                pend_snap = client.call(
+                    "qa.wait_for",
+                    companion_pending_open=True,
+                    companion_pending_code=verif_code,
+                    timeout_ms=4000,
+                )["snapshot"]
+                grab("24-companion-approve", annotate=True, expect_non_black=0.05)
+                check(
+                    "10b-companion-pending-ui",
+                    pend_snap.get("companion_pending_open") is True
+                    and pend_snap.get("companion_pending_code") == verif_code
+                    and pend_snap.get("companion_pending_device") == "E2E iPhone",
+                    f"device={pend_snap.get('companion_pending_device')!r} code={pend_snap.get('companion_pending_code')!r}",
+                )
+
+                approve_btn = find_ui_el("approve-touch", ("Approve Pairing", "Approve"))
+                if approve_btn is None:
+                    raise RuntimeError("'Approve Pairing' button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=approve_btn["ref"], settle_ms=300)
+
+                st_poll, hdr_poll, body_poll = companion_http(
+                    comp_port, "GET", f"/api/pair/status?id={req_id}&poll={poll_tok}"
+                )
+                poll_json = json.loads(body_poll.decode("utf-8"))
+                set_cookie = hdr_poll.get("set-cookie", "")
+                cookie_pair = set_cookie.split(";", 1)[0].strip()
+                paired_snap = client.call("qa.wait_for", companion_paired_count=1, timeout_ms=4000)["snapshot"]
+                check(
+                    "10b-companion-paired-cookie",
+                    st_poll == 200
+                    and poll_json.get("status") == "approved"
+                    and cookie_pair.startswith("quack_companion=")
+                    and paired_snap.get("companion_paired_count") == 1,
+                    f"poll={st_poll} status={poll_json.get('status')!r} cookie={bool(cookie_pair)} count={paired_snap.get('companion_paired_count')}",
+                )
+
+                auth_headers = {"Cookie": cookie_pair}
+                st_state, _, body_state = companion_http(
+                    comp_port, "GET", "/api/state", headers=auth_headers
+                )
+                state_json = json.loads(body_state.decode("utf-8"))
+                st_tool_ok, _, _ = companion_http(
+                    comp_port,
+                    "POST",
+                    "/api/tool",
+                    body={"tool": "settings.get", "args": {}},
+                    headers={**auth_headers, "Content-Type": "application/json"},
+                )
+                st_tool_block, _, _ = companion_http(
+                    comp_port,
+                    "POST",
+                    "/api/tool",
+                    body={"tool": "agent.turn", "args": {}},
+                    headers={**auth_headers, "Content-Type": "application/json"},
+                )
+                check(
+                    "10b-companion-api-and-allowlist",
+                    st_state == 200
+                    and "settings" in state_json
+                    and "focus" in state_json
+                    and st_tool_ok == 200
+                    and st_tool_block == 403,
+                    f"state={st_state} ok_tool={st_tool_ok} blocked_tool={st_tool_block}",
+                )
+
+                png_buf = io.BytesIO()
+                Image.new("RGB", (16, 16), (48, 128, 210)).save(png_buf, format="PNG")
+                st_up, _, _ = companion_http(
+                    comp_port,
+                    "POST",
+                    "/api/photos/upload",
+                    body=png_buf.getvalue(),
+                    headers={
+                        **auth_headers,
+                        "Content-Type": "image/png",
+                        "X-Quack-Album": "e2e-trip",
+                        "X-Quack-Album-Label": "E2E Trip",
+                        "X-Quack-Asset-Id": "asset-001",
+                    },
+                )
+                st_sync, _, body_sync = companion_http(
+                    comp_port, "GET", "/api/photos/synced?album=e2e-trip", headers=auth_headers
+                )
+                sync_json = json.loads(body_sync.decode("utf-8"))
+                st_del, _, _ = companion_http(
+                    comp_port,
+                    "DELETE",
+                    "/api/photos/upload?album=e2e-trip&asset_id=asset-001",
+                    headers=auth_headers,
+                )
+                try:
+                    client.call("screensaver.remove_album", album_id="companion_e2e-trip")
+                except Exception:
+                    pass
+                check(
+                    "10b-companion-photo-sync-and-delete",
+                    st_up == 200
+                    and st_sync == 200
+                    and any(a.get("asset_id") == "asset-001" for a in sync_json.get("assets", []))
+                    and st_del == 200,
+                    f"up={st_up} sync={st_sync} del={st_del}",
+                )
+
+                demo_secret = "demo-test-value-only-123456"
+                try:
+                    st_auth_set, _, _ = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/auth/provider",
+                        body={"provider": "gemini", "api_key": demo_secret},
+                        headers={**auth_headers, "Content-Type": "application/json"},
+                    )
+                    st_auth_get, _, body_auth_get = companion_http(
+                        comp_port, "GET", "/api/auth/status", headers=auth_headers
+                    )
+                    raw_auth_get = body_auth_get.decode("utf-8")
+                    auth_json = json.loads(raw_auth_get)
+                    gem = next(
+                        (p for p in auth_json.get("providers", []) if p.get("id") == "gemini"),
+                        {},
+                    )
+                    check(
+                        "10b-companion-ai-auth-redacted",
+                        st_auth_set == 200
+                        and st_auth_get == 200
+                        and gem.get("configured") is True
+                        and demo_secret not in raw_auth_get,
+                        f"set={st_auth_set} get={st_auth_get} configured={gem.get('configured')}",
+                    )
+                finally:
+                    companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/auth/provider",
+                        body={"provider": "gemini", "disconnect": True},
+                        headers={**auth_headers, "Content-Type": "application/json"},
+                    )
+
+                unpair_btn = find_ui_el("unpair-touch", ("Unpair All",))
+                if unpair_btn is None:
+                    raise RuntimeError("'Unpair All' button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=unpair_btn["ref"], settle_ms=300)
+                unpaired_snap = client.call("qa.wait_for", companion_paired_count=0, timeout_ms=4000)["snapshot"]
+                st_revoked, _, _ = companion_http(
+                    comp_port, "GET", "/api/state", headers=auth_headers
+                )
+                check(
+                    "10b-companion-unpair-all",
+                    unpaired_snap.get("companion_paired_count") == 0 and st_revoked == 401,
+                    f"count={unpaired_snap.get('companion_paired_count')} revoked_state={st_revoked}",
+                )
+
+                done_btn = find_ui_el("done-touch", ("Done",))
+                if done_btn is None:
+                    raise RuntimeError("Companion 'Done' button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=260)
+                closed_comp = client.call("qa.wait_for", companion_open=False, timeout_ms=3000)["snapshot"]
+                check(
+                    "10b-companion-close-landscape",
+                    closed_comp.get("companion_open") is False,
+                    f"open={closed_comp.get('companion_open')}",
+                )
+
+                # Portrait Phone Companion layout verification.
+                client.call("display.orientation_set", mode="portrait")
+                client.call("qa.wait_for", portrait=True, viewport_width=800, viewport_height=1280, timeout_ms=4000)
+                client.call("app.open", app="settings")
+                client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                time.sleep(0.25)
+
+                p_comp_btn = find_ui_el("companion-touch", ("Phone Companion", "Phone"))
+                if p_comp_btn is None:
+                    raise RuntimeError("Portrait 'Phone Companion' button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=p_comp_btn["ref"], settle_ms=300)
+                p_comp_snap = client.call(
+                    "qa.wait_for", companion_open=True, companion_qr_ready=True, timeout_ms=4000
+                )["snapshot"]
+                grab("25-portrait-companion", annotate=True, expected_size=(800, 1280), expect_non_black=0.05)
+                check(
+                    "10b-portrait-companion-open",
+                    p_comp_snap.get("companion_open") is True and p_comp_snap.get("companion_qr_ready") is True,
+                    f"open={p_comp_snap.get('companion_open')} qr={p_comp_snap.get('companion_qr_ready')}",
+                )
+
+                p_done_btn = find_ui_el("done-touch", ("Done",))
+                if p_done_btn is None:
+                    raise RuntimeError("Portrait Companion 'Done' button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=p_done_btn["ref"], settle_ms=260)
+                p_closed = client.call("qa.wait_for", companion_open=False, timeout_ms=3000)["snapshot"]
+                check(
+                    "10b-portrait-companion-close",
+                    p_closed.get("companion_open") is False,
+                    f"open={p_closed.get('companion_open')}",
+                )
+
+                client.call("display.orientation_set", mode="landscape")
+                client.call("qa.wait_for", portrait=False, timeout_ms=4000)
                 client.call("app.open", app="clock")
                 client.call("qa.wait_for", page="home", timeout_ms=3000)
 

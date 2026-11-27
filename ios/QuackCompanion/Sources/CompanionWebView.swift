@@ -739,6 +739,20 @@ private struct QuackWKWebView: UIViewRepresentable {
             request.setValue("ios-native", forHTTPHeaderField: "X-Quack-Client")
             if let token, !token.isEmpty {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                if let host = url.host,
+                   let cookie = HTTPCookie(properties: [
+                       .name: "quack_companion",
+                       .value: token,
+                       .domain: host,
+                       .path: "/",
+                   ]) {
+                    webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) {
+                        Task { @MainActor in
+                            webView.load(request)
+                        }
+                    }
+                    return
+                }
             }
             webView.load(request)
         }

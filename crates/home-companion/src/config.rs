@@ -135,6 +135,12 @@ pub struct QuackCfg {
     pub orientation: crate::ui::orientation::BoardOrientationProfile,
     /// Declarative pluggable multi-slot wake-word configuration (`[quack.wake]` + `[[quack.wake.models]]`).
     pub wake: QuackWakeCfg,
+    /// Enable the embedded Local Web Companion HTTP server (`Phone Companion`).
+    pub companion_enabled: bool,
+    /// Local Web Companion HTTP bind address (`"0.0.0.0:8080"` by default; empty disables).
+    pub companion_bind: String,
+    /// Friendly display name advertised by Local Web Companion (`""` -> system hostname or `"Quack"`).
+    pub companion_name: String,
 }
 
 /// Declarative pluggable wake-word settings (`[quack.wake]`, ADR 0018).
@@ -207,6 +213,9 @@ impl Default for QuackCfg {
             decisions: quack_agent::decisions::DecisionsConfig::default(),
             orientation: crate::ui::orientation::BoardOrientationProfile::default(),
             wake: QuackWakeCfg::default(),
+            companion_enabled: true,
+            companion_bind: "0.0.0.0:8080".into(),
+            companion_name: String::new(),
         }
     }
 }
@@ -1071,6 +1080,28 @@ impl Config {
                 ));
             }
         }
+        if self.quack.enabled
+            && self.quack.companion_enabled
+            && !self.quack.companion_bind.is_empty()
+        {
+            self.quack
+                .companion_bind
+                .parse::<std::net::SocketAddr>()
+                .map_err(|e| {
+                    format!(
+                        "quack.companion_bind = {:?}: {e}",
+                        self.quack.companion_bind
+                    )
+                })?;
+        }
+        if self
+            .quack
+            .companion_name
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+        {
+            return Err("quack.companion_name must not contain control characters".into());
+        }
         Ok(())
     }
 
@@ -1581,5 +1612,44 @@ priority = 20
             "version = 1\n[quack]\nenabled = true\nmcp_bearer_token_env = \"1BAD_ENV\"\n",
         );
         assert!(load(Some(&p_bad_env), false).is_err());
+    }
+
+    #[test]
+    fn quack_companion_defaults_and_validation() {
+        let def = Config::default();
+        assert!(def.quack.companion_enabled);
+        assert_eq!(def.quack.companion_bind, "0.0.0.0:8080");
+        assert!(def.quack.companion_name.is_empty());
+
+        let d = tmp("companion-cfg");
+        let p_ok = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\ncompanion_enabled = true\ncompanion_bind = \"127.0.0.1:0\"\ncompanion_name = \"Kitchen\"\n",
+        );
+        let (c_ok, _) = load(Some(&p_ok), false).unwrap();
+        assert!(c_ok.quack.companion_enabled);
+        assert_eq!(c_ok.quack.companion_bind, "127.0.0.1:0");
+        assert_eq!(c_ok.quack.companion_name, "Kitchen");
+
+        // Empty bind disables companion cleanly without error.
+        let p_empty = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\ncompanion_bind = \"\"\n",
+        );
+        assert!(load(Some(&p_empty), false).is_ok());
+
+        // Invalid SocketAddr fails when enabled.
+        let p_bad_bind = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\ncompanion_enabled = true\ncompanion_bind = \"not-a-socket\"\n",
+        );
+        assert!(load(Some(&p_bad_bind), false).is_err());
+
+        // Control chars in companion_name rejected.
+        let p_bad_name = write(
+            &d,
+            "version = 1\n[quack]\nenabled = true\ncompanion_name = \"Kitchen\\nEvil\"\n",
+        );
+        assert!(load(Some(&p_bad_name), false).is_err());
     }
 }

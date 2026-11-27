@@ -11,6 +11,7 @@ pub mod args;
 pub mod brain_link;
 pub mod camera_ui;
 pub mod cameras;
+pub mod companion_ui;
 pub mod dial;
 pub mod config;
 pub mod conversation;

@@ -5,11 +5,12 @@
 //! Sleep suppression, periodic background album sync, and zero-typing QR phone link.
 
 use std::collections::HashSet;
-use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use crate::companion_ui::{QR_IMAGE_SIZE, detect_lan_ipv4, encode_qr_rgba};
 
 use image::imageops::FilterType;
 use quack_agent::screensaver::{
@@ -27,7 +28,6 @@ use crate::ui::{Screen, ScreensaverAlbumView, ScreensaverSlideSlotView};
 
 const SINGLE_MAX_EDGE: u32 = 1440;
 const DIPTYCH_MAX_EDGE: u32 = 960;
-const QR_IMAGE_SIZE: usize = 220;
 const EXIT_CLEANUP_DELAY: Duration = Duration::from_millis(450);
 const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -1109,58 +1109,6 @@ fn decode_photo_path(path: &Path, max_edge: u32) -> Option<SharedPixelBuffer<Rgb
         width,
         height,
     ))
-}
-
-pub fn detect_lan_ipv4() -> String {
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-        && sock.connect("1.1.1.1:80").is_ok()
-        && let Ok(addr) = sock.local_addr()
-    {
-        let ip = addr.ip();
-        if !ip.is_loopback() && !ip.is_unspecified() {
-            return ip.to_string();
-        }
-    }
-    "127.0.0.1".to_string()
-}
-
-pub fn encode_qr_rgba(text: &str, target_size: usize) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
-    let side = qr.size().max(1) as usize;
-    let quiet = 2usize;
-    let total = side + quiet * 2;
-    let scale = (target_size / total).max(1);
-    let size = target_size.max(total * scale);
-    let off = (size - side * scale) / 2;
-    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(size as u32, size as u32);
-    let pixels = buf.make_mut_slice();
-    for px in pixels.iter_mut() {
-        *px = Rgba8Pixel {
-            r: 255,
-            g: 255,
-            b: 255,
-            a: 255,
-        };
-    }
-    for my in 0..side {
-        for mx in 0..side {
-            if qr.get_module(mx as i32, my as i32) {
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        let px = off + mx * scale + dx;
-                        let py = off + my * scale + dy;
-                        pixels[py * size + px] = Rgba8Pixel {
-                            r: 0,
-                            g: 0,
-                            b: 0,
-                            a: 255,
-                        };
-                    }
-                }
-            }
-        }
-    }
-    Some(buf)
 }
 
 #[cfg(test)]
