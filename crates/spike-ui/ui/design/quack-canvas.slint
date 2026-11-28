@@ -1,0 +1,954 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+// Mint obsidian-and-gold Play Library & Interactive Canvas Stage (Tier 0/1/2 + WPE DMA-BUF).
+// Supports live WPE WebKit frames when `has-wpe-frame` is true AND full native Mint interactive
+// rendering of `choice_quiz`, `memory_grid`, `spotlight_story`, and `creative_html` when false.
+
+import { Theme, Type } from "tokens.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, Feedback } from "components.slint";
+import { QuackCornerButton } from "quack-components.slint";
+
+export struct CanvasLibraryCard {
+    id: string,
+    title: string,
+    subtitle: string,
+    tier: string,
+    badge: string,
+    pinned: bool,
+    builtin: bool,
+}
+
+export struct CanvasOptionItem {
+    id: string,
+    label: string,
+    sublabel: string,
+    emoji: string,
+    selected: bool,
+    state: string, // "idle" | "correct" | "wrong" | "matched" | "revealed" | "hidden"
+}
+
+component PlayActionPill inherits Rectangle {
+    in property <string> label: "";
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> primary: false;
+    in property <bool> still: false;
+    callback clicked();
+
+    min-width: 54px;
+    height: 54px;
+    border-radius: 27px;
+    transform-scale: touch.pressed ? 0.96 : 1.0;
+    background: root.primary
+        ? (touch.pressed ? #342919 : Theme.accent-deep)
+        : (touch.pressed ? Theme.surface-2 : Theme.surface);
+    border-width: 1.5px;
+    border-color: root.primary ? Theme.accent : Theme.line;
+
+    animate transform-scale {
+        duration: root.still ? 0ms : 140ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    HorizontalLayout {
+        padding-left: root.label == "" ? 16px : 18px;
+        padding-right: root.label == "" ? 16px : 18px;
+        spacing: 8px;
+        alignment: center;
+
+        if root.has-icon: Rectangle {
+            width: 22px;
+            height: 54px;
+
+            Icon {
+                x: 0px;
+                y: 16px;
+                width: 22px;
+                height: 22px;
+                source: root.icon;
+                color: root.primary ? Theme.accent : Theme.text;
+            }
+        }
+
+        if root.label != "": Text {
+            text: root.label;
+            font-size: 20px;
+            font-weight: 500;
+            color: root.primary ? Theme.accent : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+export component QuackPlayLibrary inherits Rectangle {
+    in property <[CanvasLibraryCard]> cards: [];
+    in property <bool> portrait: false;
+    in property <bool> still: false;
+    in property <bool> sleep-locked: false;
+
+    callback back();
+    callback open-pack(string);
+    callback toggle-pin(string);
+
+    property <length> pad-x: root.portrait ? 28px : 44px;
+    property <int> grid-cols: root.portrait ? 2 : 3;
+    property <length> card-gap: 20px;
+    property <length> grid-w: max(320px, root.width - root.pad-x * 2);
+    property <length> card-w: (self.grid-w - (self.grid-cols - 1) * self.card-gap) / self.grid-cols;
+    property <length> card-h: root.portrait ? 188px : 176px;
+    property <int> row-count: max(1, ceil(root.cards.length / self.grid-cols));
+
+    background: #000000;
+    clip: true;
+
+    // Top bar: Back corner button + centered "Play" title.
+    QuackCornerButton {
+        x: 24px;
+        y: 20px;
+        icon: QuackIcons.arrow-left;
+        still: root.still;
+        clicked => {
+            Feedback.back();
+            root.back();
+        }
+    }
+
+    Text {
+        x: 100px;
+        y: 26px;
+        width: parent.width - 200px;
+        height: 52px;
+        text: "Play";
+        font-size: Type.page;
+        font-weight: 600;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.sleep-locked: Rectangle {
+        x: root.pad-x;
+        y: 160px;
+        width: root.grid-w;
+        height: 220px;
+        border-radius: 26px;
+        background: Theme.surface;
+        border-width: 1.5px;
+        border-color: Theme.line;
+
+        VerticalLayout {
+            padding: 32px;
+            spacing: 12px;
+            alignment: center;
+
+            Text {
+                text: "Sleep Focus Active";
+                font-size: Type.body;
+                font-weight: 600;
+                color: Theme.accent;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: "Games and interactive canvases rest during Sleep focus.";
+                font-size: Type.reading;
+                color: Theme.text-2;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if !root.sleep-locked: Flickable {
+        x: root.pad-x;
+        y: 104px;
+        width: root.grid-w;
+        height: max(200px, parent.height - 128px);
+        content-width: self.width;
+        content-height: max(self.height, root.row-count * (root.card-h + root.card-gap) + 24px);
+
+        for card[i] in root.cards: Rectangle {
+            x: mod(i, root.grid-cols) * (root.card-w + root.card-gap);
+            y: floor(i / root.grid-cols) * (root.card-h + root.card-gap);
+            width: root.card-w;
+            height: root.card-h;
+            border-radius: 24px;
+            transform-scale: card-touch.pressed ? 0.96 : 1.0;
+            background: card-touch.pressed ? Theme.surface-2 : Theme.surface;
+            border-width: card.builtin ? 1.5px : 1px;
+            border-color: card.builtin ? Theme.accent.with-alpha(0.55) : Theme.line;
+
+            animate transform-scale {
+                duration: root.still ? 0ms : 140ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+
+            // Tier / Offline pill badge (top-left).
+            Rectangle {
+                x: 20px;
+                y: 20px;
+                width: max(84px, badge-txt.preferred-width + 24px);
+                height: 32px;
+                border-radius: 16px;
+                background: card.builtin ? Theme.accent-deep : #151720;
+                border-width: 1px;
+                border-color: card.builtin ? Theme.accent.with-alpha(0.65) : Theme.line;
+
+                badge-txt := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: card.badge != "" ? card.badge : card.tier;
+                    font-size: 15px;
+                    font-weight: 500;
+                    color: card.builtin ? Theme.accent : Theme.text-2;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Card tap area (behind pin toggle).
+            card-touch := TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                clicked => {
+                    Feedback.tap();
+                    root.open-pack(card.id);
+                }
+            }
+
+            // Pin button (top-right, only interactive for saved packs).
+            if !card.builtin: Rectangle {
+                x: parent.width - 58px;
+                y: 12px;
+                width: 46px;
+                height: 46px;
+                border-radius: 23px;
+                background: pin-touch.pressed ? Theme.surface-2 : transparent;
+
+                Icon {
+                    x: 11px;
+                    y: 11px;
+                    width: 24px;
+                    height: 24px;
+                    source: card.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
+                    color: card.pinned ? Theme.accent : Theme.text-3;
+                }
+
+                pin-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.toggle-pin(card.id);
+                    }
+                }
+            }
+
+            // Title & subtitle.
+            Text {
+                x: 20px;
+                y: 68px;
+                width: parent.width - 40px;
+                text: card.title;
+                font-size: 26px;
+                font-weight: 600;
+                color: Theme.text;
+                overflow: elide;
+            }
+
+            Text {
+                x: 20px;
+                y: 106px;
+                width: parent.width - 40px;
+                height: 52px;
+                text: card.subtitle;
+                font-size: 19px;
+                color: Theme.text-2;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component QuackCanvasStage inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <string> tier: "";
+    in property <string> template-kind: "";
+    in property <string> prompt: "";
+    in property <string> story-body: "";
+    in property <string> feedback: "";
+    in property <string> hint-text: "";
+    in property <bool> hint-shown: false;
+    in property <bool> has-audio: false;
+    in property <int> score: 0;
+    in property <int> round-index: 0;
+    in property <int> total-rounds: 0;
+    in property <bool> completed: false;
+    in property <bool> pinned: false;
+    in property <bool> rtl: false;
+    in property <bool> portrait: false;
+    in property <bool> still: false;
+    in property <bool> has-wpe-frame: false;
+    in property <image> wpe-frame;
+    in property <image> character-avatar;
+    in property <bool> has-character-avatar: false;
+    in property <[CanvasOptionItem]> options: [];
+
+    callback close();
+    callback save-pack();
+    callback interact(string, string);
+
+    property <length> pad-x: root.portrait ? 24px : 36px;
+    property <length> content-w: max(320px, root.width - root.pad-x * 2);
+    property <int> quiz-cols: (!root.portrait && (root.options.length == 3 || root.options.length >= 5)) ? 3 : 2;
+    property <int> mem-cols: root.portrait ? 2 : (root.options.length > 6 ? 4 : 3);
+    property <length> opt-gap: 16px;
+
+    background: #000000;
+    clip: true;
+
+    // ---- Mode A: Live GPU DMA-BUF WPE WebKit Canvas Frame ----
+    if root.has-wpe-frame: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+
+        Image {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            source: root.wpe-frame;
+            image-fit: fill;
+        }
+
+        QuackCornerButton {
+            x: 20px;
+            y: 20px;
+            icon: QuackIcons.arrow-left;
+            glass: true;
+            still: root.still;
+            clicked => {
+                Feedback.back();
+                root.close();
+            }
+        }
+
+        QuackCornerButton {
+            x: parent.width - 84px;
+            y: 20px;
+            icon: root.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
+            active: root.pinned;
+            glass: true;
+            still: root.still;
+            clicked => {
+                root.save-pack();
+            }
+        }
+    }
+
+    // ---- Mode B: Native Mint Interactive Fallback (Headless Simulator Parity) ----
+    if !root.has-wpe-frame: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+
+        // Top Bar (height 88px).
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 88px;
+
+            QuackCornerButton {
+                x: 20px;
+                y: 12px;
+                icon: QuackIcons.arrow-left;
+                still: root.still;
+                clicked => {
+                    Feedback.back();
+                    root.close();
+                }
+            }
+
+            // Title & Stars badge.
+            Text {
+                x: 96px;
+                y: 12px;
+                width: max(180px, parent.width - 420px);
+                height: 38px;
+                text: root.title;
+                font-size: 30px;
+                font-weight: 600;
+                color: Theme.text;
+                horizontal-alignment: root.rtl ? right : left;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.total-rounds > 0: Text {
+                x: 96px;
+                y: 50px;
+                width: max(180px, parent.width - 420px);
+                height: 28px;
+                text: "★ " + root.score + " / " + root.total-rounds;
+                font-family: "Inter Tnum";
+                font-size: 20px;
+                font-weight: 500;
+                color: Theme.accent;
+                horizontal-alignment: root.rtl ? right : left;
+                vertical-alignment: center;
+            }
+
+            // Right utility actions: Replay Sound, Hint, Save/Pin.
+            HorizontalLayout {
+                x: max(280px, parent.width - 308px);
+                y: 16px;
+                width: 288px;
+                height: 56px;
+                spacing: 10px;
+                alignment: end;
+
+                if root.has-audio && !root.completed: PlayActionPill {
+                    icon: QuackIcons.replay;
+                    has-icon: true;
+                    primary: true;
+                    still: root.still;
+                    clicked => {
+                        root.interact("replay_sound", "");
+                    }
+                }
+
+                if !root.completed && (root.template-kind == "choice_quiz" || root.template-kind == "memory_grid"): PlayActionPill {
+                    icon: QuackIcons.sparkle;
+                    has-icon: true;
+                    still: root.still;
+                    clicked => {
+                        root.interact(root.template-kind == "memory_grid" ? "hint_pair" : "show_hint", "");
+                    }
+                }
+
+                if root.tier != "error": QuackCornerButton {
+                    icon: root.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
+                    active: root.pinned;
+                    still: root.still;
+                    clicked => {
+                        root.save-pack();
+                    }
+                }
+            }
+        }
+
+        // 1. Calm Error Card.
+        if root.tier == "error": Rectangle {
+            x: root.pad-x;
+            y: 120px;
+            width: root.content-w;
+            height: max(260px, parent.height - 168px);
+            border-radius: 26px;
+            background: Theme.surface;
+            border-width: 1.5px;
+            border-color: Theme.danger;
+
+            VerticalLayout {
+                padding: 36px;
+                spacing: 18px;
+                alignment: center;
+
+                Text {
+                    text: root.title != "" ? root.title : "Canvas Unavailable";
+                    font-size: Type.page;
+                    font-weight: 600;
+                    color: Theme.danger;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.feedback != "" ? root.feedback : "Tap Back to pick another activity.";
+                    font-size: Type.reading;
+                    color: Theme.text-2;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    PlayActionPill {
+                        label: "Back to Play";
+                        primary: true;
+                        still: root.still;
+                        clicked => {
+                            root.close();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Completion Celebration Card.
+        if root.completed && root.tier != "error": Rectangle {
+            x: root.pad-x;
+            y: 112px;
+            width: root.content-w;
+            height: max(300px, parent.height - 152px);
+            border-radius: 28px;
+            background: Theme.surface;
+            border-width: 2px;
+            border-color: Theme.accent;
+
+            VerticalLayout {
+                padding: 36px;
+                spacing: 20px;
+                alignment: center;
+
+                Text {
+                    text: "★ " + (root.feedback != "" ? root.feedback : "All Done!");
+                    font-size: Type.title;
+                    font-weight: 600;
+                    color: Theme.accent;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                if root.total-rounds > 0: Text {
+                    text: root.score + " / " + root.total-rounds + " stars";
+                    font-size: Type.page;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 18px;
+                    alignment: center;
+
+                    PlayActionPill {
+                        label: "Play Again";
+                        primary: true;
+                        still: root.still;
+                        clicked => {
+                            root.interact("restart", "");
+                        }
+                    }
+
+                    PlayActionPill {
+                        label: "Done";
+                        still: root.still;
+                        clicked => {
+                            root.close();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Choice Quiz Stage (kid-sized >= 120px cards).
+        if !root.completed && root.tier != "error" && root.template-kind == "choice_quiz": Rectangle {
+            x: root.pad-x;
+            y: 100px;
+            width: root.content-w;
+            height: max(360px, parent.height - 124px);
+
+            // Prompt banner + optional stage avatar.
+            prompt-banner := Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: max(132px, banner-text.preferred-height + 32px);
+                border-radius: 24px;
+                background: Theme.surface;
+                border-width: 1.5px;
+                border-color: Theme.line;
+
+                if root.has-character-avatar: Rectangle {
+                    x: root.rtl ? parent.width - 104px : 18px;
+                    y: (parent.height - self.height) / 2;
+                    width: 86px;
+                    height: 86px;
+                    border-radius: 20px;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    clip: true;
+
+                    Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.character-avatar;
+                        image-fit: cover;
+                    }
+                }
+
+                banner-text := VerticalLayout {
+                    x: root.has-character-avatar ? (root.rtl ? 22px : 122px) : 24px;
+                    y: 0px;
+                    width: parent.width - (root.has-character-avatar ? 144px : 48px);
+                    height: parent.height;
+                    padding-top: 16px;
+                    padding-bottom: 16px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    Text {
+                        width: parent.width;
+                        text: root.prompt;
+                        font-size: 28px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        horizontal-alignment: root.rtl ? right : left;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        width: parent.width;
+                        text: root.feedback != "" ? root.feedback : (root.hint-shown ? root.hint-text : root.subtitle);
+                        font-size: 20px;
+                        color: root.feedback != "" ? Theme.accent : Theme.text-2;
+                        horizontal-alignment: root.rtl ? right : left;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Choice Cards Grid.
+            Rectangle {
+                x: 0px;
+                y: prompt-banner.height + 16px;
+                width: parent.width;
+                height: max(252px, parent.height - (prompt-banner.height + 16px));
+
+                property <int> rows: max(1, ceil(root.options.length / root.quiz-cols));
+                property <length> cell-w: (self.width - (root.quiz-cols - 1) * root.opt-gap) / root.quiz-cols;
+                property <length> cell-h: max(124px, (self.height - (self.rows - 1) * root.opt-gap) / self.rows);
+
+                for opt[i] in root.options: Rectangle {
+                    x: mod(i, root.quiz-cols) * (parent.cell-w + root.opt-gap);
+                    y: floor(i / root.quiz-cols) * (parent.cell-h + root.opt-gap);
+                    width: parent.cell-w;
+                    height: parent.cell-h;
+                    border-radius: 26px;
+                    transform-scale: opt-touch.pressed ? 0.96 : 1.0;
+                    background: opt.state == "correct" ? #152414
+                        : opt.state == "wrong" ? #2b1510
+                        : (opt-touch.pressed ? Theme.surface-2 : Theme.surface);
+                    border-width: 2px;
+                    border-color: opt.state == "correct" ? Theme.ok
+                        : opt.state == "wrong" ? Theme.danger
+                        : opt.selected ? Theme.accent
+                        : Theme.line;
+
+                    animate transform-scale {
+                        duration: root.still ? 0ms : 140ms;
+                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                    }
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 8px;
+                        alignment: center;
+
+                        if opt.emoji != "": Text {
+                            text: opt.emoji;
+                            font-size: 40px;
+                            color: Theme.accent;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: opt.label;
+                            font-size: 30px;
+                            font-weight: 600;
+                            color: Theme.text;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        if opt.sublabel != "": Text {
+                            text: opt.sublabel;
+                            font-size: 18px;
+                            color: Theme.text-2;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    opt-touch := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.interact("select_answer", opt.id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Memory Grid Stage (kid-sized >= 120px flip cards).
+        if !root.completed && root.tier != "error" && root.template-kind == "memory_grid": Rectangle {
+            x: root.pad-x;
+            y: 100px;
+            width: root.content-w;
+            height: max(360px, parent.height - 124px);
+
+            property <int> rows: max(1, ceil(root.options.length / root.mem-cols));
+            property <length> cell-w: (self.width - (root.mem-cols - 1) * root.opt-gap) / root.mem-cols;
+            property <length> cell-h: max(124px, (self.height - 44px - (self.rows - 1) * root.opt-gap) / self.rows);
+
+            Text {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 32px;
+                text: root.feedback != "" ? root.feedback : root.subtitle;
+                font-size: 21px;
+                color: root.feedback != "" ? Theme.accent : Theme.text-2;
+                horizontal-alignment: root.rtl ? right : left;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            for card[i] in root.options: Rectangle {
+                x: mod(i, root.mem-cols) * (parent.cell-w + root.opt-gap);
+                y: 44px + floor(i / root.mem-cols) * (parent.cell-h + root.opt-gap);
+                width: parent.cell-w;
+                height: parent.cell-h;
+                border-radius: 22px;
+                transform-scale: mem-touch.pressed ? 0.96 : 1.0;
+                background: card.state == "matched" ? #152414
+                    : card.state == "revealed" ? Theme.surface-2
+                    : (mem-touch.pressed ? Theme.surface-2 : Theme.surface);
+                border-width: 2px;
+                border-color: card.state == "matched" ? Theme.ok
+                    : card.state == "revealed" ? Theme.accent
+                    : Theme.line;
+
+                animate transform-scale {
+                    duration: root.still ? 0ms : 140ms;
+                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                }
+
+                if card.state == "hidden": Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "✦";
+                    font-size: 38px;
+                    color: Theme.accent;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                if card.state != "hidden": VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+                    alignment: center;
+
+                    if card.emoji != "": Text {
+                        text: card.emoji;
+                        font-size: 36px;
+                        color: Theme.accent;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: card.label;
+                        font-size: 24px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                mem-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.interact("flip_card", card.id);
+                    }
+                }
+            }
+        }
+
+        // 5. Spotlight Story Stage.
+        if !root.completed && root.tier != "error" && root.template-kind == "spotlight_story": Rectangle {
+            x: root.pad-x;
+            y: 100px;
+            width: root.content-w;
+            height: max(360px, parent.height - 124px);
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: max(220px, parent.height - 156px);
+                border-radius: 26px;
+                background: Theme.surface;
+                border-width: 1.5px;
+                border-color: Theme.line;
+
+                VerticalLayout {
+                    padding: 28px;
+                    spacing: 14px;
+                    alignment: center;
+
+                    Text {
+                        text: root.prompt;
+                        font-size: Type.page;
+                        font-weight: 600;
+                        color: Theme.accent;
+                        horizontal-alignment: root.rtl ? right : left;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.story-body;
+                        font-size: 26px;
+                        color: Theme.text;
+                        horizontal-alignment: root.rtl ? right : left;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 0px;
+                y: parent.height - 136px;
+                width: parent.width;
+                height: 136px;
+
+                property <int> btn-count: max(1, root.options.length);
+                property <length> btn-w: (self.width - (self.btn-count - 1) * root.opt-gap) / self.btn-count;
+
+                for ch[i] in root.options: Rectangle {
+                    x: i * (parent.btn-w + root.opt-gap);
+                    y: 0px;
+                    width: parent.btn-w;
+                    height: 128px;
+                    border-radius: 26px;
+                    transform-scale: st-touch.pressed ? 0.96 : 1.0;
+                    background: i == 0
+                        ? (st-touch.pressed ? #342919 : Theme.accent-deep)
+                        : (st-touch.pressed ? Theme.surface-2 : Theme.surface);
+                    border-width: 2px;
+                    border-color: i == 0 ? Theme.accent : Theme.line;
+
+                    animate transform-scale {
+                        duration: root.still ? 0ms : 140ms;
+                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                    }
+
+                    Text {
+                        x: 18px;
+                        width: parent.width - 36px;
+                        height: parent.height;
+                        text: (ch.emoji != "" ? ch.emoji + " " : "") + ch.label;
+                        font-size: 24px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    st-touch := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.interact("choose_branch", ch.id);
+                        }
+                    }
+                }
+
+                if root.options.length == 0: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 128px;
+                    border-radius: 26px;
+                    background: adv-touch.pressed ? #342919 : Theme.accent-deep;
+                    border-width: 2px;
+                    border-color: Theme.accent;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Continue";
+                        font-size: 26px;
+                        font-weight: 600;
+                        color: Theme.accent;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    adv-touch := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.interact("advance", "");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Creative HTML Native Fallback (when WPE DMA-BUF is unavailable in simulator).
+        if !root.completed && root.tier != "error" && root.template-kind == "": Rectangle {
+            x: root.pad-x;
+            y: 104px;
+            width: root.content-w;
+            height: max(300px, parent.height - 136px);
+            border-radius: 26px;
+            background: Theme.surface;
+            border-width: 1.5px;
+            border-color: Theme.accent.with-alpha(0.5);
+
+            VerticalLayout {
+                padding: 32px;
+                spacing: 18px;
+                alignment: center;
+
+                Text {
+                    text: root.title;
+                    font-size: Type.page;
+                    font-weight: 600;
+                    color: Theme.accent;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.subtitle != "" ? root.subtitle : root.prompt;
+                    font-size: Type.reading;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                if root.options.length > 0: HorizontalLayout {
+                    spacing: 14px;
+                    alignment: center;
+
+                    for cmd in root.options: PlayActionPill {
+                        label: cmd.label;
+                        primary: true;
+                        still: root.still;
+                        clicked => {
+                            root.interact(cmd.id, "");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

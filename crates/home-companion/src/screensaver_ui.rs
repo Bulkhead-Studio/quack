@@ -221,6 +221,7 @@ impl ScreensaverUiState {
             .sounds
             .active()
             .is_some_and(|s| s.playing);
+        let canvas_active = controller.runtime().ctx.canvas.snapshot().active;
 
         let activity_seq = crate::ui::screen::user_activity_seq();
         let activity_changed = activity_seq != self.last_activity_seq;
@@ -244,6 +245,7 @@ impl ScreensaverUiState {
             || voice_active
             || video_keeps_awake
             || sound_playing
+            || canvas_active
         {
             self.last_activity_at = Instant::now();
         }
@@ -262,7 +264,8 @@ impl ScreensaverUiState {
             || control_open
             || voice_active
             || video_keeps_awake
-            || sound_playing;
+            || sound_playing
+            || canvas_active;
 
         if self.active && (suppressed_now || page_switched || app_switched) {
             controller.runtime().ctx.screensaver.stop();
@@ -280,7 +283,8 @@ impl ScreensaverUiState {
                         || phase != Phase::Home
                         || screen.get_quack_screensaver_setup_open()
                         || screen.get_control_open()
-                        || controller.is_voice_speaking();
+                        || controller.is_voice_speaking()
+                        || controller.runtime().ctx.canvas.snapshot().active;
                     if still_suppressed {
                         continue;
                     }
@@ -399,6 +403,7 @@ impl ScreensaverUiState {
             && !voice_active
             && !video_keeps_awake
             && !sound_playing
+            && !canvas_active
             && self.last_activity_at.elapsed()
                 >= Duration::from_secs(u64::from(settings.screensaver_idle_seconds))
         {

@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use quack_agent::eval::run_golden_eval;
+use quack_agent::eval::{run_facade_ab_eval, run_golden_eval};
 use quack_agent::mcp_server::{bind_http, serve_http, serve_stdio};
 use quack_agent::policy::CallerPrincipal;
 use quack_agent::state::MockHomeAdapter;
@@ -61,7 +61,7 @@ USAGE:
   quackctl tool <name> [json_args] [--principal maintainer|family|touch|mcp] [--mock-home]
   quackctl prompt preview [--query <hint>] [--mock-home]
   quackctl trace [--limit <N>]
-  quackctl eval
+  quackctl eval [--compare-facade]
   quackctl mcp-stdio [--principal mcp|maintainer] [--mock-home]
   quackctl mcp-http [--bind 127.0.0.1:0] [--principal mcp|maintainer] [--mock-home]
   quackctl cameras <sources|list|test <id>|presets [list|save|delete]> [--config <path>]
@@ -181,17 +181,36 @@ async fn run_cli() -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&res.output).unwrap());
             Ok(())
         }
-        "eval" => match run_golden_eval().await {
-            Ok(report) => {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-                if report.failed == 0 {
-                    Ok(())
-                } else {
-                    Err(format!("{} golden eval case(s) failed", report.failed))
+        "eval" => {
+            if has_flag(&args, "--compare-facade") {
+                match run_facade_ab_eval().await {
+                    Ok(report) => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                        if report.failed == 0 && report.policy_parity_ok {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{} facade A/B eval case(s) failed (policy_parity_ok={})",
+                                report.failed, report.policy_parity_ok
+                            ))
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                match run_golden_eval().await {
+                    Ok(report) => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                        if report.failed == 0 {
+                            Ok(())
+                        } else {
+                            Err(format!("{} golden eval case(s) failed", report.failed))
+                        }
+                    }
+                    Err(e) => Err(e),
                 }
             }
-            Err(e) => Err(e),
-        },
+        }
         "mcp-stdio" => {
             let mcp_principal = parse_flag(&args, "--principal")
                 .and_then(|s| CallerPrincipal::parse_cli(&s))

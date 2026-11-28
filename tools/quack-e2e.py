@@ -2807,6 +2807,168 @@ def run_workflows(
                 client.call("app.open", app="clock")
                 client.call("qa.wait_for", page="home", timeout_ms=3000)
 
+        with collect_workflow("play-and-canvas"):
+            reset_clock()
+            client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=320)
+            client.call("qa.wait_for", page="apps", timeout_ms=3000)
+            apps_tree = client.call("qa.ui_tree")
+            play_tile = next(
+                (el for el in apps_tree.get("elements", [])
+                 if el.get("label") == "Play" and el.get("role") == "Button"),
+                None,
+            )
+            play_overflow = [w for w in apps_tree.get("warnings", []) if "overflow" in str(w).lower()]
+            check(
+                "10d-apps-grid-play-tile",
+                play_tile is not None and not play_overflow,
+                f"found={play_tile is not None} overflow={len(play_overflow)}",
+            )
+            if play_tile is None:
+                raise RuntimeError("Apps grid has no visible Play button")
+
+            client.call("qa.act", action="tap", dispatch=dispatch, ref=play_tile["ref"], settle_ms=320)
+            play_snap = client.call("qa.wait_for", page="play", timeout_ms=3500)["snapshot"]
+            deadline = time.monotonic() + 3.0
+            while int(play_snap.get("play_cards_count", 0)) < 3 and time.monotonic() < deadline:
+                time.sleep(0.1)
+                play_snap = client.call("qa.snapshot")
+            grab("29-play-library", annotate=True, expect_non_black=0.05)
+            check(
+                "10d-play-library-loaded",
+                play_snap.get("page") == "play" and int(play_snap.get("play_cards_count", 0)) >= 3,
+                f"page={play_snap.get('page')} cards={play_snap.get('play_cards_count')}",
+            )
+
+            client.call("qa.audio_tap", action="clear")
+
+            def _play_canvas_journey():
+                play_tree = client.call("qa.ui_tree")
+                quiz_card = next(
+                    (el for el in play_tree.get("elements", [])
+                     if "Guess" in str(el.get("label", "")) or str(el.get("id", "")).endswith("card-touch")),
+                    None,
+                )
+                if quiz_card is not None:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=quiz_card["ref"], settle_ms=320)
+                else:
+                    client.call("canvas.show", pack_id="builtin-guess-sound")
+                quiz_snap = client.call(
+                    "qa.wait_for",
+                    canvas_active=True,
+                    canvas_template_kind="choice_quiz",
+                    timeout_ms=4000,
+                )["snapshot"]
+                grab("30-canvas-choice-quiz", annotate=True, expect_non_black=0.05)
+
+                round_before = int(quiz_snap.get("canvas_round_id", 0))
+                quiz_tree = client.call("qa.ui_tree")
+                opt_btns = [
+                    el for el in quiz_tree.get("elements", [])
+                    if str(el.get("id", "")).endswith("opt-touch")
+                ]
+                if not opt_btns:
+                    raise RuntimeError("Choice Quiz has no visible opt-touch answer buttons")
+                after_tap = quiz_snap
+                for btn in opt_btns:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=btn["ref"], settle_ms=220)
+                    after_tap = client.call("qa.snapshot")
+                    if int(after_tap.get("canvas_round_id", 0)) > round_before:
+                        break
+                tap_stats = client.call("qa.audio_tap", action="status")
+                check(
+                    "10d-canvas-quiz-touch-and-sfx",
+                    after_tap.get("canvas_active") is True
+                    and int(after_tap.get("canvas_round_id", 0)) > round_before
+                    and int(after_tap.get("canvas_score", 0)) >= 1
+                    and int(tap_stats.get("nonzero_frames", 0)) > 0,
+                    f"round={round_before}->{after_tap.get('canvas_round_id')} score={after_tap.get('canvas_score')} sfx_frames={tap_stats.get('nonzero_frames')}",
+                )
+
+                # Voice/tool steering via canvas.interact.
+                hint_res = client.call("canvas.interact", command="show_hint", args={})
+                time.sleep(0.2)
+                after_hint = client.call("qa.snapshot")
+                check(
+                    "10d-canvas-voice-interact",
+                    bool(hint_res.get("ok", True))
+                    and int(after_hint.get("canvas_round_id", 0)) >= int(after_tap.get("canvas_round_id", 0)),
+                    f"round={after_hint.get('canvas_round_id')} score={after_hint.get('canvas_score')}",
+                )
+
+                # Open Tier-0 Sound Memory Grid, flip two cards, and verify Portrait layout.
+                client.call("canvas.show", pack_id="builtin-sound-memory")
+                client.call(
+                    "qa.wait_for",
+                    canvas_active=True,
+                    canvas_template_kind="memory_grid",
+                    timeout_ms=4000,
+                )
+                mem_tree = client.call("qa.ui_tree")
+                mem_cards = [
+                    el for el in mem_tree.get("elements", [])
+                    if str(el.get("id", "")).endswith("mem-touch")
+                ]
+                for card_el in mem_cards[:2]:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=card_el["ref"], settle_ms=180)
+                grab("31-canvas-memory-grid", annotate=True, expect_non_black=0.05)
+
+                client.call("display.orientation_set", mode="portrait")
+                port_canvas = client.call(
+                    "qa.wait_for",
+                    portrait=True,
+                    viewport_width=800,
+                    viewport_height=1280,
+                    canvas_active=True,
+                    settled=True,
+                    timeout_ms=5000,
+                )["snapshot"]
+                time.sleep(0.35)
+                grab("32-portrait-canvas-memory", annotate=True, expected_size=(800, 1280), expect_non_black=0.05)
+                check(
+                    "10d-canvas-portrait-layout",
+                    port_canvas.get("portrait") is True and port_canvas.get("canvas_active") is True,
+                    f"portrait={port_canvas.get('portrait')} kind={port_canvas.get('canvas_template_kind')}",
+                )
+
+            record_clip(
+                "07-play-canvas-interactive",
+                "Play Library -> Choice Quiz -> Memory Grid -> Portrait",
+                _play_canvas_journey,
+                fps=12,
+                max_frames=36,
+                filmstrip_name="play-canvas-filmstrip.png",
+            )
+
+            # FocusMode::Sleep immediately suppresses Canvas & guarantees wpe_active == False.
+            client.call("focus.set", mode="sleep")
+            sleep_canvas = client.call(
+                "qa.wait_for",
+                focus_mode="sleep",
+                canvas_active=False,
+                canvas_wpe_active=False,
+                timeout_ms=4000,
+            )["snapshot"]
+            sleep_blocked = False
+            try:
+                res = client.call("canvas.show", pack_id="builtin-guess-sound")
+                sleep_blocked = res.get("ok") is False or bool(res.get("error"))
+            except Exception:
+                sleep_blocked = True
+            still_closed = client.call("qa.snapshot")
+            check(
+                "10d-canvas-sleep-suppression-and-idle-teardown",
+                sleep_canvas.get("canvas_active") is False
+                and sleep_canvas.get("canvas_wpe_active") is False
+                and sleep_blocked
+                and still_closed.get("canvas_active") is False,
+                f"active={still_closed.get('canvas_active')} wpe_active={still_closed.get('canvas_wpe_active')} blocked={sleep_blocked}",
+            )
+
+            client.call("focus.set", mode="off")
+            client.call("display.orientation_set", mode="landscape")
+            client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
+            reset_clock()
+
         if unit01:
             with collect_workflow("unit01-kms-character-latency"):
                 reset_clock()
@@ -3252,7 +3414,10 @@ def run_workflows(
     sheet = build_contact_sheet(out_dir, captures)
     motion_info = {"motion_video": None, "clips": []}
     expected_home_clip = "02-home-readonly-stability" if unit01 else "02-home-switch-noblink"
-    expected_clips = {"01-control-tray-swipe", expected_home_clip, "03-sounds-dice-swap", "05-portrait-flip"}
+    expected_clips = {
+        "01-control-tray-swipe", expected_home_clip, "03-sounds-dice-swap",
+        "05-portrait-flip", "07-play-canvas-interactive",
+    }
     if not unit01:
         expected_clips.add("04-airplay-live-video")
         expected_clips.add("06-screensaver-transitions")

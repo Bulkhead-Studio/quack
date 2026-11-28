@@ -142,5 +142,139 @@ int main(void)
         printf("FAIL eof n=%zd\n", n);
         failures++;
     }
+    close(sv[1]);
+
+    // Protocol v3 Canvas messages: byte-for-byte parity with Rust `golden` + malformed rejections.
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) {
+        perror("socketpair v3");
+        return 1;
+    }
+
+    // 20: resize
+    struct hcw_resize rs = { 0 };
+    hcw_header_init(&rs.h, HCW_RESIZE, sizeof rs);
+    rs.width = 800;
+    rs.height = 1280;
+    rs.scale_milli = 1000;
+    expect_hex("resize", &rs, "14000000140000002003000000050000e8030000");
+    if (hcw_send_resize(sv[0], 0, 800, 1000) == 0 || hcw_send_resize(sv[0], 800, 0, 1000) == 0) {
+        printf("FAIL resize accepted zero dimensions\n");
+        failures++;
+    }
+    if (hcw_send_resize(sv[0], 800, 1280, 1000)) {
+        perror("send resize");
+        return 1;
+    }
+
+    // 21: canvas-load
+    if (hcw_send_canvas_load(sv[0], &b, 0, "quack-asset://canvas/", "<p>hi</p>") == 0
+        || hcw_send_canvas_load(sv[0], &b, 3, "quack-asset://canvas/", "<p>hi</p>") == 0) {
+        printf("FAIL canvas-load accepted invalid flags\n");
+        failures++;
+    }
+    if (hcw_send_canvas_load(sv[0], &b, HCW_CANVAS_LOAD_INLINE_HTML, "quack-asset://canvas/", "<p>hi</p>")) {
+        perror("send canvas-load");
+        return 1;
+    }
+    expect_hex("canvas_load", b.data,
+               "1500000038000000010000001500000009000000717561636b2d61737365743a2f2f63616e7661732f000000"
+               "3c703e68693c2f703e000000");
+
+    // 22: canvas-command
+    if (hcw_send_canvas_command(sv[0], &b, "{\"command\":\"next\",\"round_id\":1}")) {
+        perror("send canvas-command");
+        return 1;
+    }
+    expect_hex("canvas_command", b.data,
+               "160000002c0000001f0000007b22636f6d6d616e64223a226e657874222c22726f756e645f6964223a317d00");
+
+    // 23: canvas-event
+    if (hcw_send_canvas_event(sv[0], &b, "{\"kind\":\"sfx\",\"cue\":\"pop\"}")) {
+        perror("send canvas-event");
+        return 1;
+    }
+    expect_hex("canvas_event", b.data,
+               "17000000280000001a0000007b226b696e64223a22736678222c22637565223a22706f70227d0000");
+
+    // 24: canvas-close
+    struct hcw_header cl = { 0 };
+    hcw_header_init(&cl, HCW_CANVAS_CLOSE, sizeof cl);
+    expect_hex("canvas_close", &cl, "1800000008000000");
+    if (hcw_send_canvas_close(sv[0])) {
+        perror("send canvas-close");
+        return 1;
+    }
+
+    // Receive and validate all 5 v3 packets over socketpair.
+    n = hcw_recv(sv[1], buf, sizeof buf, fds, &nfds);
+    if (n != (ssize_t)sizeof rs || ((struct hcw_header *)buf)->type != HCW_RESIZE) {
+        printf("FAIL resize recv n=%zd\n", n);
+        failures++;
+    }
+    n = hcw_recv(sv[1], buf, sizeof buf, fds, &nfds);
+    const char *base_out = NULL, *cont_out = NULL;
+    const struct hcw_canvas_load *clm = (const struct hcw_canvas_load *)buf;
+    if (n != 56 || clm->h.type != HCW_CANVAS_LOAD || hcw_canvas_load_parts(clm, &base_out, &cont_out) != 0
+        || clm->base_url_len != 21 || memcmp(base_out, "quack-asset://canvas/", 21) != 0
+        || clm->content_len != 9 || memcmp(cont_out, "<p>hi</p>", 9) != 0) {
+        printf("FAIL canvas-load recv/parse n=%zd\n", n);
+        failures++;
+    }
+    n = hcw_recv(sv[1], buf, sizeof buf, fds, &nfds);
+    const struct hcw_canvas_json *cmdm = (const struct hcw_canvas_json *)buf;
+    const char *cmd_str = hcw_canvas_json_str(cmdm);
+    if (n != 44 || cmdm->h.type != HCW_CANVAS_COMMAND || !cmd_str || cmdm->json_len != 31
+        || memcmp(cmd_str, "{\"command\":\"next\",\"round_id\":1}", 31) != 0) {
+        printf("FAIL canvas-command recv/parse n=%zd\n", n);
+        failures++;
+    }
+    n = hcw_recv(sv[1], buf, sizeof buf, fds, &nfds);
+    const struct hcw_canvas_json *evm = (const struct hcw_canvas_json *)buf;
+    const char *ev_str = hcw_canvas_json_str(evm);
+    if (n != 40 || evm->h.type != HCW_CANVAS_EVENT || !ev_str || evm->json_len != 26
+        || memcmp(ev_str, "{\"kind\":\"sfx\",\"cue\":\"pop\"}", 26) != 0) {
+        printf("FAIL canvas-event recv/parse n=%zd\n", n);
+        failures++;
+    }
+    n = hcw_recv(sv[1], buf, sizeof buf, fds, &nfds);
+    if (n != 8 || ((struct hcw_header *)buf)->type != HCW_CANVAS_CLOSE) {
+        printf("FAIL canvas-close recv n=%zd\n", n);
+        failures++;
+    }
+
+    // Malformed/oversize boundary checks on C parsers & builders.
+    {
+        struct hcw_canvas_load bad = { 0 };
+        hcw_header_init(&bad.h, HCW_CANVAS_LOAD, sizeof bad);
+        bad.flags = HCW_CANVAS_LOAD_INLINE_HTML;
+        bad.base_url_len = 0xffffffffu;
+        bad.content_len = 4;
+        if (hcw_canvas_load_parts(&bad, &base_out, &cont_out) == 0) {
+            printf("FAIL canvas_load_parts accepted overflowed base_url_len\n");
+            failures++;
+        }
+        bad.base_url_len = 0;
+        bad.flags = 3;
+        if (hcw_canvas_load_parts(&bad, &base_out, &cont_out) == 0) {
+            printf("FAIL canvas_load_parts accepted bad flags=3\n");
+            failures++;
+        }
+        struct hcw_canvas_json badj = { 0 };
+        hcw_header_init(&badj.h, HCW_CANVAS_EVENT, sizeof badj);
+        badj.json_len = 16;
+        if (hcw_canvas_json_str(&badj) != NULL) {
+            printf("FAIL canvas_json_str accepted truncated payload\n");
+            failures++;
+        }
+        static char huge[HCW_MAX_MESSAGE + 16];
+        memset(huge, 'a', sizeof huge - 1);
+        huge[sizeof huge - 1] = 0;
+        if (hcw_send_canvas_command(sv[0], &b, huge) == 0 || hcw_send_canvas_event(sv[0], &b, huge) == 0) {
+            printf("FAIL canvas json builders accepted oversize payload\n");
+            failures++;
+        }
+    }
+    close(sv[0]);
+    close(sv[1]);
     return failures ? 1 : 0;
 }

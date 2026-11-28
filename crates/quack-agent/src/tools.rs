@@ -25,6 +25,11 @@ use chrono::{Local, Utc};
 use serde_json::{Value, json};
 
 use crate::calendar_ical::CalendarService;
+use crate::canvas::{
+    CanvasGenerator, CanvasPackIndex, CanvasService, CanvasVoiceSink, CreativeCanvasRequest,
+    CreativeRepairRequest, FastPackGenerationRequest, FixtureCanvasGenerator, canvas_tools,
+};
+use crate::canvas_templates::{CreativeCanvasPayload, FastPackPayload, TemplateKind, validate_fast_pack};
 use crate::character::CharacterCatalog;
 use crate::character_pipeline::{
     CharacterKitProvider, CharacterPipeline, FixtureCharacterKitProvider,
@@ -50,7 +55,10 @@ use crate::state::{
     SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore, WakeToolBackend, available_apps,
     normalize_lang_tag, normalize_wake_sensitivity,
 };
+use crate::system2::{System2Config, System2Error, System2Request, System2Role, System2Router};
 use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
+use crate::voice_facade::resolve_voice_facade_call;
+use crate::voice_inbox::VoiceInbox;
 
 /// Max age of the cached Home entity listing reused by [`QuackRuntime::prompt_preview`].
 pub const HOME_PROMPT_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -69,6 +77,9 @@ pub struct RuntimeContext {
     pub characters: Arc<CharacterCatalog>,
     pub character_pipeline: Arc<CharacterPipeline>,
     pub jobs: Arc<JobRegistry>,
+    pub system2: Arc<System2Router>,
+    pub voice_inbox: Arc<VoiceInbox>,
+    pub canvas: Arc<CanvasService>,
     pub youtube: Arc<YouTubeService>,
     pub music: Arc<MusicService>,
     pub calendar: Arc<CalendarService>,
@@ -466,6 +477,8 @@ pub struct QuackRuntimeConfig {
     pub character_provider: Option<Arc<dyn CharacterKitProvider>>,
     pub unit_name: Option<String>,
     pub allow_loopback_link_http: bool,
+    pub system2_config: System2Config,
+    pub canvas_dir: Option<PathBuf>,
 }
 
 impl QuackRuntimeConfig {
@@ -494,8 +507,140 @@ impl QuackRuntimeConfig {
             character_provider: None,
             unit_name: None,
             allow_loopback_link_http: false,
+            system2_config: System2Config::default(),
+            canvas_dir: None,
         }
     }
+}
+
+struct System2CanvasGenerator {
+    router: Arc<System2Router>,
+    fallback: FixtureCanvasGenerator,
+}
+
+#[async_trait]
+impl CanvasGenerator for System2CanvasGenerator {
+    async fn generate_fast_pack(&self, req: FastPackGenerationRequest) -> Result<FastPackPayload, String> {
+        let kind_label = req
+            .template_kind
+            .map(TemplateKind::as_str)
+            .unwrap_or("choice_quiz");
+        let s2 = System2Request::new(
+            System2Role::FastTemplate,
+            format!(
+                "Generate a family-safe {} JSON pack for brief: {} (lang={}, age_band={})",
+                kind_label, req.brief, req.lang, req.age_band
+            ),
+        )
+        .with_lang(req.lang.clone());
+        match self.router.generate(&s2).await {
+            Ok(resp) => {
+                let raw = resp.json.as_ref().map(|v| v.to_string()).unwrap_or(resp.text);
+                if let Ok(payload) = serde_json::from_str::<FastPackPayload>(&raw)
+                    && validate_fast_pack(&payload).is_ok()
+                {
+                    return Ok(payload);
+                }
+                self.fallback.generate_fast_pack(req).await
+            }
+            Err(System2Error::NoProviderForRole(_)) => self.fallback.generate_fast_pack(req).await,
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn generate_creative_canvas(
+        &self,
+        req: CreativeCanvasRequest,
+    ) -> Result<CreativeCanvasPayload, String> {
+        let mut s2 = System2Request::new(
+            System2Role::CreativeCanvas,
+            format!(
+                "Generate a self-contained offline Mint HTML/SVG/JS interactive canvas for brief: {} (lang={})",
+                req.brief, req.lang
+            ),
+        )
+        .with_lang(req.lang.clone());
+        if let Some(ref prior) = req.current_html {
+            s2 = s2.with_prior_html(prior.clone());
+        }
+        match self.router.generate(&s2).await {
+            Ok(resp) => {
+                if let Some(ref v) = resp.json
+                    && let Ok(payload) = serde_json::from_value::<CreativeCanvasPayload>(v.clone())
+                {
+                    return Ok(payload);
+                }
+                if let Ok(payload) = serde_json::from_str::<CreativeCanvasPayload>(&resp.text) {
+                    return Ok(payload);
+                }
+                Ok(CreativeCanvasPayload {
+                    title: req.brief.chars().take(64).collect(),
+                    narration_summary: format!("Created interactive canvas for {}.", req.brief),
+                    lang: req.lang.clone(),
+                    commands: Vec::new(),
+                    html: resp.text,
+                })
+            }
+            Err(System2Error::NoProviderForRole(_)) => {
+                self.fallback.generate_creative_canvas(req).await
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn repair_creative_canvas(
+        &self,
+        req: CreativeRepairRequest,
+    ) -> Result<CreativeCanvasPayload, String> {
+        let s2 = System2Request::new(
+            System2Role::Repair,
+            format!("Repair broken canvas HTML for brief: {}", req.brief),
+        )
+        .with_lang(req.lang.clone())
+        .with_prior_html(req.broken_html.clone())
+        .with_error_context(req.error_message.clone());
+        match self.router.generate(&s2).await {
+            Ok(resp) => {
+                if let Some(ref v) = resp.json
+                    && let Ok(payload) = serde_json::from_value::<CreativeCanvasPayload>(v.clone())
+                {
+                    return Ok(payload);
+                }
+                if let Ok(payload) = serde_json::from_str::<CreativeCanvasPayload>(&resp.text) {
+                    return Ok(payload);
+                }
+                Ok(CreativeCanvasPayload {
+                    title: req.brief.chars().take(64).collect(),
+                    narration_summary: "Repaired interactive canvas.".into(),
+                    lang: req.lang.clone(),
+                    commands: Vec::new(),
+                    html: resp.text,
+                })
+            }
+            Err(System2Error::NoProviderForRole(_)) => {
+                self.fallback.repair_creative_canvas(req).await
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+}
+
+struct VoiceInboxCanvasSink {
+    inbox: Arc<VoiceInbox>,
+}
+
+impl CanvasVoiceSink for VoiceInboxCanvasSink {
+    fn on_canvas_state(&self, session_id: u64, round_id: u64, state: Value) {
+        self.inbox
+            .update_canvas_state(session_id.to_string(), round_id, state);
+    }
+
+    fn on_canvas_prompt(&self, session_id: u64, round_id: u64, text: String, payload: Value) {
+        self.inbox
+            .push_canvas_prompt(session_id.to_string(), round_id, text, payload);
+    }
+
+    fn on_canvas_sfx(&self, _cue: &str) {}
 }
 
 /// Result of one governed tool invocation.
@@ -635,6 +780,36 @@ impl QuackRuntime {
 
         let plugins = build_policy_manager(safety.clone(), traces.clone());
         let camera_aggregator = Arc::new(std::sync::RwLock::new(None));
+        let system2 = Arc::new(
+            System2Router::from_config(&cfg.system2_config)
+                .unwrap_or_else(|_| System2Router::with_providers(Vec::new(), 2, 25)),
+        );
+        let voice_inbox = Arc::new(VoiceInbox::new());
+        let canvas_packs_dir = cfg
+            .canvas_dir
+            .clone()
+            .unwrap_or_else(|| cfg.data_dir.join("canvas_packs"));
+        let canvas_index = Arc::new(CanvasPackIndex::open(
+            &cfg.data_dir.join("canvas_packs.db"),
+            canvas_packs_dir,
+        )?);
+        let canvas = Arc::new(CanvasService::new(
+            canvas_index,
+            Arc::clone(&pack_index),
+            Arc::clone(&jobs),
+        ));
+        canvas.set_generator(Arc::new(System2CanvasGenerator {
+            router: Arc::clone(&system2),
+            fallback: FixtureCanvasGenerator,
+        }));
+        canvas.set_voice_sink(Arc::new(VoiceInboxCanvasSink {
+            inbox: Arc::clone(&voice_inbox),
+        }));
+        {
+            let settings_reader = Arc::clone(&settings);
+            canvas.set_focus_reader(Arc::new(move || settings_reader.get().focus_mode));
+        }
+
         let runtime_ctx = Arc::new(RuntimeContext {
             data_dir: cfg.data_dir,
             settings,
@@ -645,6 +820,9 @@ impl QuackRuntime {
             characters,
             character_pipeline,
             jobs,
+            system2,
+            voice_inbox,
+            canvas,
             youtube,
             music,
             calendar,
@@ -680,6 +858,9 @@ impl QuackRuntime {
             Arc::clone(&runtime_ctx.cameras),
             Some(Arc::clone(&runtime_ctx.camera_aggregator)),
         ) {
+            tools.insert(tool.name().to_owned(), tool);
+        }
+        for tool in canvas_tools(Arc::clone(&runtime_ctx.canvas)) {
             tools.insert(tool.name().to_owned(), tool);
         }
 
@@ -753,9 +934,28 @@ impl QuackRuntime {
         let started = Instant::now();
         self.ctx.traces.record_tool_call();
 
-        let Some(tool) = self.resolve_tool(name) else {
+        let (resolved_name, resolved_args) = if principal == CallerPrincipal::FamilyVoice {
+            match resolve_voice_facade_call(name, args) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return ToolInvocationResult {
+                        tool: name.to_string(),
+                        ok: false,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        output: json!({
+                            "error": err,
+                            "code": "quack.tool.invalid_input",
+                        }),
+                    };
+                }
+            }
+        } else {
+            (name.to_string(), args)
+        };
+
+        let Some(tool) = self.resolve_tool(&resolved_name) else {
             return ToolInvocationResult {
-                tool: name.to_string(),
+                tool: resolved_name,
                 ok: false,
                 duration_ms: started.elapsed().as_millis() as u64,
                 output: json!({ "error": format!("unknown tool '{name}'") }),
@@ -763,12 +963,16 @@ impl QuackRuntime {
         };
 
         let canonical_name = tool.name().to_string();
-        let ctx = Arc::new(QuackToolContext::new(principal, &canonical_name, args.clone()));
+        let ctx = Arc::new(QuackToolContext::new(
+            principal,
+            &canonical_name,
+            resolved_args.clone(),
+        ));
         let cb_ctx: Arc<dyn CallbackContext> = ctx.clone();
 
         let final_args = match self
             .plugins
-            .run_before_tool_call(tool.clone(), args, cb_ctx.clone())
+            .run_before_tool_call(tool.clone(), resolved_args, cb_ctx.clone())
             .await
         {
             Ok(BeforeToolCallResult::Continue(a)) => a,
@@ -847,9 +1051,18 @@ impl QuackRuntime {
     }
 
     /// Assemble a live voice prompt without waiting for Home Assistant. On a cold cache, the
-    /// registered `home_list` tool can discover entity IDs during the turn.
+    /// registered `home_control(action="list")` tool can discover entity IDs during the turn.
     pub fn prompt_preview_cached(&self, query_hint: Option<&str>) -> String {
         self.assemble_prompt(query_hint, None, self.ctx.cached_home_entities())
+    }
+
+    /// Assemble a live voice prompt without blocking on Home Assistant, carrying an optional wake hint.
+    pub fn prompt_preview_cached_with_wake_hint(
+        &self,
+        query_hint: Option<&str>,
+        wake_language_hint: Option<&str>,
+    ) -> String {
+        self.assemble_prompt(query_hint, wake_language_hint, self.ctx.cached_home_entities())
     }
 
     fn assemble_prompt(
@@ -898,6 +1111,23 @@ impl QuackRuntime {
             .family_link
             .prompt_summary_line(Local::now().date_naive(), now_unix);
 
+        let active_canvas = {
+            let cs = self.ctx.canvas.snapshot();
+            if cs.active {
+                let cmds: Vec<&str> = cs.commands.iter().map(|c| c.name.as_str()).collect();
+                Some(format!(
+                    "{} (tier={}, round_id={}, score={}/{}, commands=[{}])",
+                    cs.title,
+                    cs.tier,
+                    cs.round_id,
+                    cs.score,
+                    cs.total_rounds,
+                    cmds.join(", ")
+                ))
+            } else {
+                None
+            }
+        };
         let snap = PromptContextSnapshot {
             local_time: Local::now().to_rfc3339(),
             active_app: settings.active_app,
@@ -914,6 +1144,7 @@ impl QuackRuntime {
             home_entities,
             photos_summary,
             family_summary,
+            active_canvas,
             locale: self.ctx.locale(),
             wake_language_hint: wake_language_hint.map(String::from),
         };
@@ -950,6 +1181,7 @@ impl QuackRuntime {
             "sounds_packs_count": self.ctx.sounds.list_packs().len(),
             "youtube": self.ctx.youtube.playback_state(),
             "screensaver": self.ctx.screensaver.compact_summary(&settings),
+            "canvas": self.ctx.canvas.snapshot().summary_json(),
             "active_jobs_count": jobs.active_count,
             "ready_jobs_count": jobs.ready_count,
             "jobs": jobs.jobs,
@@ -1382,6 +1614,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let screensaver_scheduler_dirty = patch.screensaver_on_this_day.is_some()
                         || patch.screensaver_album_mix.is_some();
                     let updated = c.settings.patch(patch).map_err(tool_err)?;
+                    if updated.focus_mode.is_sleep() {
+                        c.canvas.suppress_for_sleep();
+                    }
                     if screensaver_scheduler_dirty
                         && let Err(err) = c.screensaver.rebuild_scheduler_with_on_this_day(
                             &updated.screensaver_album_mix,
@@ -1487,6 +1722,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         focus_mode: Some(mode),
                         ..Default::default()
                     }).map_err(tool_err)?;
+                    if updated.focus_mode.is_sleep() {
+                        c.canvas.suppress_for_sleep();
+                    }
                     Ok(focus_status(updated.focus_mode))
                 }
             },
@@ -1722,7 +1960,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "app.open",
-            "Open a Quack App screen (clock, sounds, home, youtube, airplay, photos, settings, timers, characters, apps).",
+            "Open a Quack App screen (clock, sounds, home, youtube, airplay, photos, play, settings, timers, characters, apps, cameras).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -1739,6 +1977,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             allowed.join(", ")
                         )));
                     }
+                    let _ = c.canvas.close();
                     let mut screensaver_started = false;
                     if app == "cameras" {
                         c.cameras.lock().unwrap().open(None, None, None).map_err(|err| tool_err(err.to_string()))?;
@@ -1787,7 +2026,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "properties": {
                 "app": {
                     "type": "string",
-                    "enum": ["clock", "sounds", "home", "youtube", "airplay", "photos", "settings", "timers", "characters", "apps", "cameras"],
+                    "enum": ["clock", "sounds", "home", "youtube", "airplay", "photos", "play", "settings", "timers", "characters", "apps", "cameras"],
                     "description": "App identifier to open."
                 }
             },
@@ -1800,19 +2039,21 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "media.stop",
-            "Immediately stop active audio/Sounds and YouTube playback and fence stale turns (System 1 Stop).",
+            "Immediately stop active audio/Sounds, YouTube, and Canvas playback and fence stale turns (System 1 Stop).",
             move |_tctx, _args| {
                 let c = c.clone();
                 async move {
                     let stopped_sound = c.sounds.stop();
                     let stopped_youtube = c.youtube.stop();
                     let stopped_music = c.music.stop_local();
+                    let stopped_canvas = c.canvas.close();
                     let new_turn_id = c.sessions.barge_in();
                     Ok(json!({
                         "stopped": true,
                         "stopped_sound": stopped_sound,
                         "stopped_youtube": stopped_youtube,
                         "stopped_music": stopped_music,
+                        "stopped_canvas": stopped_canvas,
                         "active_sound_decoded_bytes": c.sounds.active_decoded_bytes(),
                         "new_turn_id": new_turn_id,
                     }))
@@ -6332,20 +6573,32 @@ mod tests {
 
     #[tokio::test]
     async fn empty_allowlist_exposes_safe_home_entities_and_tools_but_blocks_locks() {
-        use crate::voice::voice_tool_definitions;
+        use crate::voice::{granular_voice_tool_definitions, voice_tool_definitions};
         let dir = tempdir().unwrap();
         let mut cfg = QuackRuntimeConfig::new(dir.path());
         cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
         assert!(cfg.safety.allowed_ha_entities.is_empty());
         let rt = QuackRuntime::new(cfg).unwrap();
 
-        // Voice tool declarations include home_* even with no allowlist.
-        let names: Vec<String> = voice_tool_definitions(&rt)
+        // Slim Voice Facade exposes home_control even with no allowlist, while the
+        // granular surface retains all four home_* declarations for A/B comparison.
+        let facade_names: Vec<String> = voice_tool_definitions(&rt)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(
+            facade_names.contains(&"home_control".to_string()),
+            "missing home_control in voice facade: {facade_names:?}"
+        );
+        let granular_names: Vec<String> = granular_voice_tool_definitions(&rt)
             .into_iter()
             .map(|d| d.name)
             .collect();
         for required in ["home_set", "home_scene", "home_list", "home_get"] {
-            assert!(names.contains(&required.to_string()), "missing {required}: {names:?}");
+            assert!(
+                granular_names.contains(&required.to_string()),
+                "missing {required}: {granular_names:?}"
+            );
         }
 
         // Prompt lists the safe household entities, never locks/alarms/covers/valves.

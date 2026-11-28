@@ -25,6 +25,8 @@ import "../fixtures/fonts/NotoSansCyrillic-Bold-subset.ttf";
 import { FamilySprite, MintScene, MintDevice, MintControlSheet, MintRoom, MintPresence, QuackFamilyStage, QuackMintHomeApp } from "design/quack-home-presence.slint";
 import { QuackCamerasApp, CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
 export { CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
+import { CanvasLibraryCard, CanvasOptionItem, QuackPlayLibrary, QuackCanvasStage } from "design/quack-canvas.slint";
+export { CanvasLibraryCard, CanvasOptionItem } from "design/quack-canvas.slint";
 import { Theme, Grid } from "design/tokens.slint";
 import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
@@ -880,6 +882,35 @@ export component CompanionWindow inherits Window {
     callback quack-companion-approve-pairing();
     callback quack-companion-deny-pairing();
     callback quack-companion-unpair-all();
+    // Project Quack Play Library & Interactive Canvas Stage (ADR 0028).
+    in property <[CanvasLibraryCard]> quack-play-cards: [];
+    callback quack-play-open-pack(string);
+    callback quack-play-toggle-pin(string);
+    callback quack-play-back();
+
+    in property <bool> quack-canvas-active: false;
+    in property <string> quack-canvas-title: "";
+    in property <string> quack-canvas-subtitle: "";
+    in property <string> quack-canvas-tier: "";
+    in property <string> quack-canvas-template-kind: "";
+    in property <string> quack-canvas-prompt: "";
+    in property <string> quack-canvas-story-body: "";
+    in property <string> quack-canvas-feedback: "";
+    in property <string> quack-canvas-hint-text: "";
+    in property <bool> quack-canvas-hint-shown: false;
+    in property <bool> quack-canvas-has-audio: false;
+    in property <int> quack-canvas-score: 0;
+    in property <int> quack-canvas-round-index: 0;
+    in property <int> quack-canvas-total-rounds: 0;
+    in property <bool> quack-canvas-completed: false;
+    in property <bool> quack-canvas-pinned: false;
+    in property <bool> quack-canvas-rtl: false;
+    in property <bool> quack-canvas-has-wpe-frame: false;
+    in property <image> quack-canvas-wpe-frame;
+    in property <[CanvasOptionItem]> quack-canvas-options: [];
+    callback quack-canvas-close();
+    callback quack-canvas-save-pack();
+    callback quack-canvas-interact(string, string);
     // Camera live streaming green dot (invisible when false) & 2-second shutter toast pill (Wave 2 camera_ui.rs).
     in property <[FamilySprite]> family-sprites: [];
     in-out property <string> stage-tap-pending: "";
@@ -1483,14 +1514,17 @@ export component CompanionWindow inherits Window {
         : root.desk-page == "quack-home" ? "home-app"
         : root.desk-page == "quack-youtube" ? "youtube"
         : root.desk-page == "quack-airplay" ? "airplay"
+        : root.desk-page == "quack-play" ? "play"
         : root.desk-page;
     property <bool> is-quack-subscreen: root.desk && (root.norm-page == "apps"
         || root.norm-page == "sounds-library" || root.norm-page == "character-library"
         || root.norm-page == "home-app" || root.norm-page == "youtube" || root.norm-page == "cameras"
-        || root.norm-page == "airplay" || root.norm-page == "quack-settings" || root.norm-page == "wake-words");
+        || root.norm-page == "airplay" || root.norm-page == "quack-settings" || root.norm-page == "wake-words"
+        || root.norm-page == "play");
     property <bool> can-swipe-back: !CasaBridge.visible && !root.control-open && !root.clock-editor-open
         && !root.wake-enroll-open && !root.home-control-sheet.open
         && !root.quack-screensaver-setup-open && !root.quack-companion-open && !root.quack-screensaver-active
+        && !root.quack-canvas-active
         && root.page != "mirror" && !root.starting && !root.ringing
         && (root.sounds-title != "" || (root.desk && root.norm-page != "home"));
 
@@ -1553,6 +1587,9 @@ export component CompanionWindow inherits Window {
             root.page = "home";
         } else if (root.norm-page == "wake-words") {
             root.page = "quack-settings";
+        } else if (root.norm-page == "play") {
+            root.quack-play-back();
+            root.page = "apps";
         } else {
             root.page = "home";
         }
@@ -1571,7 +1608,8 @@ export component CompanionWindow inherits Window {
     property <bool> stage-allowed: !root.chat-page-shown && root.norm-page != "apps"
         && root.norm-page != "sounds-library" && root.norm-page != "character-library"
         && root.norm-page != "home-app" && root.norm-page != "youtube" && root.norm-page != "cameras"
-        && root.norm-page != "airplay" && root.norm-page != "quack-settings" && root.norm-page != "wake-words";
+        && root.norm-page != "airplay" && root.norm-page != "quack-settings" && root.norm-page != "wake-words"
+        && root.norm-page != "play" && !root.quack-canvas-active;
     property <bool> mood-stage-active: root.character-visible && root.norm-page == "home"
         && root.state == "home" && !root.conversation && root.family-sprites.length > 0;
     property <bool> gathering-active: root.mood-stage-active && root.family-sprites.length > 1;
@@ -2462,6 +2500,8 @@ export component CompanionWindow inherits Window {
                     root.page = "airplay";
                 } else if (id == "photos") {
                     root.page = "home";
+                } else if (id == "play") {
+                    root.page = "play";
                 } else if (id == "sounds") {
                     root.sounds-clicked();
                 }
@@ -2893,6 +2933,72 @@ export component CompanionWindow inherits Window {
             talk-clicked => { root.talk-clicked(); }
             apps-clicked => { root.page = "apps"; }
         }
+    }
+
+    // ---- Project Quack Play Library (pure #000000, character stage OFF, 60 fps transition).
+    play-library-page := Rectangle {
+        property <bool> active: root.desk && root.norm-page == "play";
+        x: self.active ? root.back-drag-x : 0px;
+        y: self.active ? 0px : 18px;
+        width: root.width;
+        height: root.height;
+        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.97;
+        visible: self.opacity > 0.01;
+        animate y { duration: (root.is-night || root.still) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        if play-library-page.active || play-library-page.visible: QuackPlayLibrary {
+            width: parent.width;
+            height: parent.height;
+            cards: root.quack-play-cards;
+            portrait: root.portrait;
+            still: root.is-night || root.still;
+            sleep-locked: root.quack-focus-mode == "sleep";
+            back => {
+                root.quack-play-back();
+                root.page = "apps";
+            }
+            open-pack(id) => {
+                root.quack-play-open-pack(id);
+            }
+            toggle-pin(id) => {
+                root.quack-play-toggle-pin(id);
+            }
+        }
+    }
+
+    // ---- Project Quack Interactive Canvas Stage (mounted below Voice Mode & Control Tray).
+    if root.quack-canvas-active: QuackCanvasStage {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        title: root.quack-canvas-title;
+        subtitle: root.quack-canvas-subtitle;
+        tier: root.quack-canvas-tier;
+        template-kind: root.quack-canvas-template-kind;
+        prompt: root.quack-canvas-prompt;
+        story-body: root.quack-canvas-story-body;
+        feedback: root.quack-canvas-feedback;
+        hint-text: root.quack-canvas-hint-text;
+        hint-shown: root.quack-canvas-hint-shown;
+        has-audio: root.quack-canvas-has-audio;
+        score: root.quack-canvas-score;
+        round-index: root.quack-canvas-round-index;
+        total-rounds: root.quack-canvas-total-rounds;
+        completed: root.quack-canvas-completed;
+        pinned: root.quack-canvas-pinned;
+        rtl: root.quack-canvas-rtl;
+        portrait: root.portrait;
+        still: root.is-night || root.still;
+        has-wpe-frame: root.quack-canvas-has-wpe-frame;
+        wpe-frame: root.quack-canvas-wpe-frame;
+        options: root.quack-canvas-options;
+        close => { root.quack-canvas-close(); }
+        save-pack => { root.quack-canvas-save-pack(); }
+        interact(cmd, arg) => { root.quack-canvas-interact(cmd, arg); }
     }
 
     // ---- Voice Mode: fluid 60 fps sound waves on the unified desk axis, crisp RTL/LTR utterance
@@ -6215,10 +6321,11 @@ export component CompanionWindow inherits Window {
         }
     }
     if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && !root.quack-screensaver-setup-open && !root.quack-companion-open && !(screensaver-overlay.active && root.quack-screensaver-toast != "") && root.page != "mirror": TouchArea {
-        x: root.norm-page == "home" ? 0px : 92px;
+        x: (root.norm-page == "home" && !root.quack-canvas-active) ? 0px : 92px;
         y: 0px;
-        // Leave the Wake Words & Settings header actions tappable below the full-width bezel gesture.
-        width: root.norm-page == "home" ? (root.width - 92px)
+        // Leave the Wake Words, Settings & Canvas Stage header actions tappable below the full-width bezel gesture.
+        width: root.quack-canvas-active ? max(0px, root.width - 320px - self.x)
+            : root.norm-page == "home" ? (root.width - 92px)
             : root.norm-page == "wake-words" ? max(0px, wake-words-view.record-button-x - self.x)
             : (root.norm-page == "quack-settings" || root.norm-page == "settings") ? max(0px, (root.portrait ? root.width - 170px : root.width - 280px) - self.x)
             : (root.width - 184px);

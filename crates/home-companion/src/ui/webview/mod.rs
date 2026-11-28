@@ -22,6 +22,7 @@
 //!
 //! The page is loaded at the helper's start, hidden, so "Casa" opens at once.
 
+pub mod canvas;
 pub mod controls;
 pub mod gesture;
 pub mod gl;

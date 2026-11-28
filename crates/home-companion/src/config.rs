@@ -131,6 +131,9 @@ pub struct QuackCfg {
     pub screensaver: quack_agent::screensaver::ScreensaverConfig,
     /// Optional advisory decision sources (`[quack.decisions]`).
     pub decisions: quack_agent::decisions::DecisionsConfig,
+    /// Declarative System-2 reasoning and Canvas providers (`[quack.system2]`).
+    #[serde(default)]
+    pub system2: quack_agent::system2::System2Config,
     /// Declarative board orientation & accelerometer profile (`[quack.orientation]`, ADR 0013/0017).
     pub orientation: crate::ui::orientation::BoardOrientationProfile,
     /// Declarative pluggable multi-slot wake-word configuration (`[quack.wake]` + `[[quack.wake.models]]`).
@@ -211,6 +214,7 @@ impl Default for QuackCfg {
             music: quack_agent::music::MusicConfig::default(),
             screensaver: quack_agent::screensaver::ScreensaverConfig::default(),
             decisions: quack_agent::decisions::DecisionsConfig::default(),
+            system2: quack_agent::system2::System2Config::default(),
             orientation: crate::ui::orientation::BoardOrientationProfile::default(),
             wake: QuackWakeCfg::default(),
             companion_enabled: true,

@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+const JOB_EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// Lifecycle state of a unified background job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +64,28 @@ pub struct JobRecord {
     pub updated_at_ms: u64,
 }
 
+/// Broadcast lifecycle event emitted whenever a job transitions state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum JobEvent {
+    Registered(JobRecord),
+    StageUpdated(JobRecord),
+    Ready(JobRecord),
+    Failed(JobRecord),
+    Cancelled(JobRecord),
+}
+
+impl JobEvent {
+    pub fn record(&self) -> &JobRecord {
+        match self {
+            Self::Registered(r)
+            | Self::StageUpdated(r)
+            | Self::Ready(r)
+            | Self::Failed(r)
+            | Self::Cancelled(r) => r,
+        }
+    }
+}
+
 /// Payload returned by `jobs.list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobListResponse {
@@ -75,14 +100,29 @@ struct JobEntry {
 }
 
 /// Unified thread-safe registry for all async background tasks.
-#[derive(Default)]
 pub struct JobRegistry {
     entries: Mutex<HashMap<String, JobEntry>>,
+    events: broadcast::Sender<JobEvent>,
+}
+
+impl Default for JobRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl JobRegistry {
     pub fn new() -> Self {
-        Self::default()
+        let (events, _) = broadcast::channel(JOB_EVENT_CHANNEL_CAPACITY);
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            events,
+        }
+    }
+
+    /// Subscribe to broadcast job lifecycle events.
+    pub fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
+        self.events.subscribe()
     }
 
     /// Register a new background job and return its shared cancellation flag.
@@ -111,13 +151,17 @@ impl JobRegistry {
             created_at_ms: now,
             updated_at_ms: now,
         };
-        self.entries.lock().unwrap().insert(
-            job_id,
-            JobEntry {
-                record,
-                cancel_flag: cancel_flag.clone(),
-            },
-        );
+        {
+            let mut map = self.entries.lock().unwrap();
+            map.insert(
+                job_id,
+                JobEntry {
+                    record: record.clone(),
+                    cancel_flag: cancel_flag.clone(),
+                },
+            );
+        }
+        let _ = self.events.send(JobEvent::Registered(record));
         cancel_flag
     }
 
@@ -130,66 +174,88 @@ impl JobRegistry {
         stage: impl Into<String>,
         progress: f32,
     ) {
-        let mut map = self.entries.lock().unwrap();
-        if let Some(entry) = map.get_mut(job_id) {
-            if entry.record.status.is_terminal() || entry.cancel_flag.load(Ordering::SeqCst) {
-                return;
-            }
-            entry.record.status = status;
-            entry.record.stage = stage.into();
-            entry.record.progress = progress.clamp(0.0, 1.0);
-            entry.record.updated_at_ms = now_ms();
+        let emitted = {
+            let mut map = self.entries.lock().unwrap();
+            map.get_mut(job_id).and_then(|entry| {
+                if entry.record.status.is_terminal() || entry.cancel_flag.load(Ordering::SeqCst) {
+                    return None;
+                }
+                entry.record.status = status;
+                entry.record.stage = stage.into();
+                entry.record.progress = progress.clamp(0.0, 1.0);
+                entry.record.updated_at_ms = now_ms();
+                Some(entry.record.clone())
+            })
+        };
+        if let Some(record) = emitted {
+            let _ = self.events.send(JobEvent::StageUpdated(record));
         }
     }
 
     /// Transition an active job to `Ready` with its `result_ref`.
     pub fn mark_ready(&self, job_id: &str, result_ref: impl Into<String>) {
-        let mut map = self.entries.lock().unwrap();
-        if let Some(entry) = map.get_mut(job_id) {
-            if entry.record.status.is_terminal() || entry.cancel_flag.load(Ordering::SeqCst) {
-                return;
-            }
-            entry.record.status = JobStatus::Ready;
-            entry.record.stage = "Ready".to_string();
-            entry.record.progress = 1.0;
-            entry.record.result_ref = Some(result_ref.into());
-            entry.record.error = None;
-            entry.record.updated_at_ms = now_ms();
+        let emitted = {
+            let mut map = self.entries.lock().unwrap();
+            map.get_mut(job_id).and_then(|entry| {
+                if entry.record.status.is_terminal() || entry.cancel_flag.load(Ordering::SeqCst) {
+                    return None;
+                }
+                entry.record.status = JobStatus::Ready;
+                entry.record.stage = "Ready".to_string();
+                entry.record.progress = 1.0;
+                entry.record.result_ref = Some(result_ref.into());
+                entry.record.error = None;
+                entry.record.updated_at_ms = now_ms();
+                Some(entry.record.clone())
+            })
+        };
+        if let Some(record) = emitted {
+            let _ = self.events.send(JobEvent::Ready(record));
         }
     }
 
     /// Transition an active job to `Failed` with error detail.
     pub fn mark_failed(&self, job_id: &str, error: impl Into<String>) {
-        let mut map = self.entries.lock().unwrap();
-        if let Some(entry) = map.get_mut(job_id) {
-            if entry.record.status.is_terminal() || entry.cancel_flag.load(Ordering::SeqCst) {
-                return;
-            }
-            entry.record.status = JobStatus::Failed;
-            entry.record.stage = "Failed".to_string();
-            entry.record.error = Some(error.into());
-            entry.record.updated_at_ms = now_ms();
+        let emitted = {
+            let mut map = self.entries.lock().unwrap();
+            map.get_mut(job_id).and_then(|entry| {
+                if entry.record.status.is_terminal() || entry.cancel_flag.load(Ordering::SeqCst) {
+                    return None;
+                }
+                entry.record.status = JobStatus::Failed;
+                entry.record.stage = "Failed".to_string();
+                entry.record.error = Some(error.into());
+                entry.record.updated_at_ms = now_ms();
+                Some(entry.record.clone())
+            })
+        };
+        if let Some(record) = emitted {
+            let _ = self.events.send(JobEvent::Failed(record));
         }
     }
 
     /// Signal cancellation for a queued or running job. Refuses already-terminal jobs cleanly.
     pub fn cancel(&self, job_id: &str) -> Result<JobRecord, String> {
-        let mut map = self.entries.lock().unwrap();
-        let Some(entry) = map.get_mut(job_id) else {
-            return Err(format!("job '{job_id}' not found"));
+        let record = {
+            let mut map = self.entries.lock().unwrap();
+            let Some(entry) = map.get_mut(job_id) else {
+                return Err(format!("job '{job_id}' not found"));
+            };
+            if entry.record.status.is_terminal() {
+                return Err(format!(
+                    "job '{job_id}' is already terminal ({:?}) and cannot be cancelled",
+                    entry.record.status
+                ));
+            }
+            entry.cancel_flag.store(true, Ordering::SeqCst);
+            entry.record.status = JobStatus::Cancelled;
+            entry.record.stage = "Cancelled".to_string();
+            entry.record.error = Some("cancelled".to_string());
+            entry.record.updated_at_ms = now_ms();
+            entry.record.clone()
         };
-        if entry.record.status.is_terminal() {
-            return Err(format!(
-                "job '{job_id}' is already terminal ({:?}) and cannot be cancelled",
-                entry.record.status
-            ));
-        }
-        entry.cancel_flag.store(true, Ordering::SeqCst);
-        entry.record.status = JobStatus::Cancelled;
-        entry.record.stage = "Cancelled".to_string();
-        entry.record.error = Some("cancelled".to_string());
-        entry.record.updated_at_ms = now_ms();
-        Ok(entry.record.clone())
+        let _ = self.events.send(JobEvent::Cancelled(record.clone()));
+        Ok(record)
     }
 
     pub fn is_cancelled(&self, job_id: &str) -> bool {
@@ -324,5 +390,71 @@ mod tests {
         assert_eq!(list.active_count, 1);
         assert_eq!(list.jobs[0].job_id, "job-2");
         assert_eq!(list.jobs[1].job_id, "job-1");
+    }
+
+    #[test]
+    fn subscriber_receives_lifecycle_events_and_no_spurious_post_terminal_events() {
+        let reg = JobRegistry::new();
+        let mut rx = reg.subscribe();
+
+        reg.register(
+            "job-a",
+            "sounds.create",
+            "Creating rain",
+            "Queued",
+            0.0,
+            10,
+        );
+        reg.update_stage("job-a", JobStatus::Running, "Synthesizing", 0.5);
+        reg.mark_ready("job-a", "sounds/rain-1");
+
+        // Post-terminal mutations must be no-ops with zero emitted events.
+        reg.update_stage("job-a", JobStatus::Running, "Late update", 0.8);
+        reg.mark_failed("job-a", "late error");
+        reg.mark_ready("job-a", "late-ref");
+
+        reg.register(
+            "job-b",
+            "character.create",
+            "Creating owl",
+            "Queued",
+            0.0,
+            11,
+        );
+        reg.cancel("job-b").unwrap();
+
+        // Post-cancel mutations must also emit zero events.
+        reg.update_stage("job-b", JobStatus::Running, "After cancel", 0.3);
+        reg.mark_ready("job-b", "should-not-emit");
+        reg.mark_failed("job-b", "should-not-emit");
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+
+        assert_eq!(events.len(), 5);
+        assert!(matches!(
+            &events[0],
+            JobEvent::Registered(r) if r.job_id == "job-a" && r.status == JobStatus::Queued
+        ));
+        assert!(matches!(
+            &events[1],
+            JobEvent::StageUpdated(r) if r.job_id == "job-a" && r.status == JobStatus::Running && r.stage == "Synthesizing"
+        ));
+        assert!(matches!(
+            &events[2],
+            JobEvent::Ready(r) if r.job_id == "job-a" && r.status == JobStatus::Ready && r.result_ref.as_deref() == Some("sounds/rain-1")
+        ));
+        assert!(matches!(
+            &events[3],
+            JobEvent::Registered(r) if r.job_id == "job-b" && r.status == JobStatus::Queued
+        ));
+        assert!(matches!(
+            &events[4],
+            JobEvent::Cancelled(r) if r.job_id == "job-b" && r.status == JobStatus::Cancelled
+        ));
+        assert_eq!(events[2].record().turn_id, 10);
+        assert_eq!(events[4].record().turn_id, 11);
     }
 }

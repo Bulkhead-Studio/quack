@@ -520,10 +520,15 @@ impl EnhancedPlugin for QuackPolicyPlugin {
             }
         }
 
-        // 3. Family-safe household guardrail on media creation/search/playback arguments.
+        // 3. Family-safe household guardrail on media & canvas creation/search/playback arguments.
         if matches!(
             tool_name,
-            "sounds.play" | "sounds.create" | "sounds.search" | "character.create"
+            "sounds.play"
+                | "sounds.create"
+                | "sounds.search"
+                | "character.create"
+                | "canvas.show"
+                | "canvas.save"
         ) {
             if let Err(category) = check_family_safe_args(&clean_args) {
                 self.traces.record_policy_denial();

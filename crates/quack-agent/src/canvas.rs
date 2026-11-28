@@ -1,0 +1,3148 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Interactive Canvas service, durable SQLite FTS5 `CanvasPackIndex`, deterministic game state,
+//! monotonic `round_id` fencing, bounded 1-shot auto-heal, and canonical `canvas.*` tools.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use adk_core::{AdkError, ErrorCategory, ErrorComponent, Tool, async_trait};
+use adk_tool::FunctionTool;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::backup::write_file_atomic_durable;
+use crate::canvas_templates::{
+    CanvasCommandSpec, ChoiceOption, ChoiceQuizPack, CreativeCanvasPayload, FastPackPayload,
+    MAX_CANVAS_HTML_BYTES, MemoryGridPack, MemoryPair, QuizRound,
+    TemplateKind, build_default_story_pack, build_sounds_memory_pack, build_sounds_quiz_pack,
+    is_safe_slug, normalize_canvas_lang, render_mint_error_card_html, render_template_html,
+    sanitize_and_wrap_creative_html, validate_audio_cue, validate_fast_pack,
+};
+use crate::jobs::{JobRegistry, JobStatus};
+use crate::pack_index::{PackIndex, PackSearchHit};
+use crate::policy::{check_family_safe, sanitize_text};
+use crate::state::FocusMode;
+
+/// Built-in Tier 0 offline game pack IDs.
+pub const BUILTIN_GUESS_SOUND_ID: &str = "builtin-guess-sound";
+pub const BUILTIN_SOUND_MEMORY_ID: &str = "builtin-sound-memory";
+pub const BUILTIN_DUCK_STORY_ID: &str = "builtin-duck-story";
+
+/// Maximum concurrent background Canvas generation/repair jobs.
+pub const MAX_CONCURRENT_CANVAS_JOBS: usize = 2;
+
+/// Default hard timeout for System-2 Canvas generation/repair passes.
+pub const DEFAULT_CANVAS_JOB_TIMEOUT: Duration = Duration::from_secs(25);
+
+const CANVAS_INDEX_SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL;
+CREATE TABLE IF NOT EXISTS canvas_packs (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    template_kind TEXT NOT NULL DEFAULT '',
+    lang TEXT NOT NULL DEFAULT 'en',
+    tags TEXT NOT NULL DEFAULT '',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    local_path TEXT NOT NULL,
+    last_played_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS canvas_packs_fts USING fts5(
+    id,
+    title,
+    tags,
+    lang,
+    template_kind,
+    content='canvas_packs',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS canvas_packs_ai AFTER INSERT ON canvas_packs BEGIN
+    INSERT INTO canvas_packs_fts(rowid, id, title, tags, lang, template_kind)
+    VALUES (new.rowid, new.id, new.title, new.tags, new.lang, new.template_kind);
+END;
+CREATE TRIGGER IF NOT EXISTS canvas_packs_ad AFTER DELETE ON canvas_packs BEGIN
+    INSERT INTO canvas_packs_fts(canvas_packs_fts, rowid, id, title, tags, lang, template_kind)
+    VALUES ('delete', old.rowid, old.id, old.title, old.tags, old.lang, old.template_kind);
+END;
+CREATE TRIGGER IF NOT EXISTS canvas_packs_au AFTER UPDATE ON canvas_packs BEGIN
+    INSERT INTO canvas_packs_fts(canvas_packs_fts, rowid, id, title, tags, lang, template_kind)
+    VALUES ('delete', old.rowid, old.id, old.title, old.tags, old.lang, old.template_kind);
+    INSERT INTO canvas_packs_fts(rowid, id, title, tags, lang, template_kind)
+    VALUES (new.rowid, new.id, new.title, new.tags, new.lang, new.template_kind);
+END;
+";
+
+/// Stored row in `canvas_packs.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasPackRecord {
+    pub id: String,
+    pub title: String,
+    pub tier: String,
+    pub template_kind: String,
+    pub lang: String,
+    pub tags: String,
+    pub pinned: bool,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub local_path: String,
+    pub last_played_at: u64,
+    pub created_at: u64,
+}
+
+/// FTS5 search response for saved Canvas Packs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanvasPackSearchResponse {
+    pub query: String,
+    pub query_us: u64,
+    pub matches: Vec<CanvasPackRecord>,
+}
+
+/// Durable SQLite FTS5 index + path-contained file store for offline Canvas Packs.
+pub struct CanvasPackIndex {
+    db: Mutex<Connection>,
+    packs_dir: PathBuf,
+}
+
+impl CanvasPackIndex {
+    pub fn open(db_path: &Path, packs_dir: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create canvas db dir: {e}"))?;
+        }
+        ensure_packs_dir(&packs_dir)?;
+        let conn = Connection::open(db_path).map_err(|e| format!("open canvas_packs.db: {e}"))?;
+        Self::from_connection(conn, packs_dir)
+    }
+
+    pub fn open_in_memory(packs_dir: PathBuf) -> Result<Self, String> {
+        ensure_packs_dir(&packs_dir)?;
+        let conn = Connection::open_in_memory().map_err(|e| format!("open in-mem canvas db: {e}"))?;
+        Self::from_connection(conn, packs_dir)
+    }
+
+    fn from_connection(conn: Connection, packs_dir: PathBuf) -> Result<Self, String> {
+        conn.execute_batch(CANVAS_INDEX_SCHEMA)
+            .map_err(|e| format!("init canvas_packs schema: {e}"))?;
+        Ok(Self {
+            db: Mutex::new(conn),
+            packs_dir,
+        })
+    }
+
+    pub fn packs_dir(&self) -> &Path {
+        &self.packs_dir
+    }
+
+    /// Resolve a pack filename cleanly inside `self.packs_dir`, rejecting traversal or symlink escapes.
+    pub fn resolve_contained_path(&self, filename: &str) -> Result<PathBuf, String> {
+        let rel = Path::new(filename);
+        if rel.is_absolute() {
+            return Err("pack path must be relative".into());
+        }
+        let mut comp_count = 0usize;
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(_) => comp_count += 1,
+                _ => return Err("pack path contains disallowed traversal component".into()),
+            }
+        }
+        if comp_count != 1 {
+            return Err("pack path must be a single filename inside canvas_packs_dir".into());
+        }
+
+        let canonical_root = fs::canonicalize(&self.packs_dir)
+            .map_err(|e| format!("canonicalize canvas_packs_dir: {e}"))?;
+        let candidate = canonical_root.join(rel);
+
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                return Err("symlinked canvas pack file rejected".into());
+            }
+            let canonical_target = fs::canonicalize(&candidate)
+                .map_err(|e| format!("canonicalize pack file: {e}"))?;
+            if !canonical_target.starts_with(&canonical_root) {
+                return Err("canvas pack escapes canonical root".into());
+            }
+        }
+        Ok(candidate)
+    }
+
+    /// Atomically write HTML (and optional structured JSON sidecar) and upsert its FTS5 row.
+    pub fn save_pack(
+        &self,
+        id: &str,
+        title: &str,
+        tier: &str,
+        template_kind: Option<TemplateKind>,
+        lang: &str,
+        tags: &str,
+        pinned: bool,
+        html: &str,
+        payload: Option<&FastPackPayload>,
+    ) -> Result<CanvasPackRecord, String> {
+        if !is_safe_slug(id, 64) {
+            return Err(format!("invalid canvas pack id '{id}'"));
+        }
+        if html.is_empty() || html.len() > MAX_CANVAS_HTML_BYTES {
+            return Err("canvas pack html is empty or exceeds 128 KiB cap".into());
+        }
+        let clean_title = sanitize_text(title, 120);
+        if clean_title.trim().is_empty() {
+            return Err("canvas pack title must not be empty".into());
+        }
+        if let Err(cat) = check_family_safe(&clean_title) {
+            return Err(format!("quack.policy.family_unsafe: title blocked ({cat})"));
+        }
+        let clean_tags = sanitize_text(tags, 240);
+        if !clean_tags.is_empty() {
+            if let Err(cat) = check_family_safe(&clean_tags) {
+                return Err(format!("quack.policy.family_unsafe: tags blocked ({cat})"));
+            }
+        }
+
+        let rel_html = format!("{id}.html");
+        let html_path = self.resolve_contained_path(&rel_html)?;
+        write_file_atomic_durable(&html_path, html.as_bytes(), 0o600)
+            .map_err(|e| format!("write canvas pack html: {e}"))?;
+
+        if let Some(pack_payload) = payload {
+            let rel_json = format!("{id}.json");
+            let json_path = self.resolve_contained_path(&rel_json)?;
+            let json_bytes = serde_json::to_vec_pretty(pack_payload)
+                .map_err(|e| format!("serialize canvas pack payload: {e}"))?;
+            write_file_atomic_durable(&json_path, &json_bytes, 0o600)
+                .map_err(|e| format!("write canvas pack payload: {e}"))?;
+        }
+
+        let now = now_unix_secs();
+        let sha256 = sha256_hex(html.as_bytes());
+        let existing_created = self
+            .get(id)?
+            .map(|r| r.created_at)
+            .filter(|&c| c > 0)
+            .unwrap_or(now);
+
+        let record = CanvasPackRecord {
+            id: id.to_string(),
+            title: clean_title,
+            tier: tier.to_string(),
+            template_kind: template_kind.map(|k| k.as_str().to_string()).unwrap_or_default(),
+            lang: normalize_canvas_lang(lang).to_string(),
+            tags: clean_tags,
+            pinned,
+            size_bytes: html.len() as u64,
+            sha256,
+            local_path: rel_html,
+            last_played_at: now,
+            created_at: existing_created,
+        };
+
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO canvas_packs (
+                id, title, tier, template_kind, lang, tags, pinned, size_bytes,
+                sha256, local_path, last_played_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                tier = excluded.tier,
+                template_kind = excluded.template_kind,
+                lang = excluded.lang,
+                tags = excluded.tags,
+                pinned = excluded.pinned,
+                size_bytes = excluded.size_bytes,
+                sha256 = excluded.sha256,
+                local_path = excluded.local_path,
+                last_played_at = excluded.last_played_at",
+            params![
+                record.id,
+                record.title,
+                record.tier,
+                record.template_kind,
+                record.lang,
+                record.tags,
+                i64::from(record.pinned),
+                record.size_bytes as i64,
+                record.sha256,
+                record.local_path,
+                record.last_played_at as i64,
+                record.created_at as i64,
+            ],
+        )
+        .map_err(|e| format!("upsert canvas pack '{id}': {e}"))?;
+
+        Ok(record)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<CanvasPackRecord>, String> {
+        let db = self.db.lock().unwrap();
+        db.query_row(
+            "SELECT id, title, tier, template_kind, lang, tags, pinned, size_bytes,
+                    sha256, local_path, last_played_at, created_at
+             FROM canvas_packs WHERE id = ?1",
+            params![id],
+            row_to_canvas_record,
+        )
+        .optional()
+        .map_err(|e| format!("get canvas pack '{id}': {e}"))
+    }
+
+    pub fn load_pack_html(&self, id: &str) -> Result<(CanvasPackRecord, String), String> {
+        let rec = self
+            .get(id)?
+            .ok_or_else(|| format!("canvas pack '{id}' not found"))?;
+        let path = self.resolve_contained_path(&rec.local_path)?;
+        let bytes = fs::read(&path).map_err(|e| format!("read canvas pack html '{id}': {e}"))?;
+        if bytes.len() > MAX_CANVAS_HTML_BYTES {
+            return Err("stored canvas pack exceeds 128 KiB cap".into());
+        }
+        let html = String::from_utf8(bytes).map_err(|_| "stored canvas pack is not UTF-8".to_string())?;
+        Ok((rec, html))
+    }
+
+    pub fn load_pack_payload(&self, id: &str) -> Result<Option<FastPackPayload>, String> {
+        if !is_safe_slug(id, 64) {
+            return Err(format!("invalid canvas pack id '{id}'"));
+        }
+        let path = self.resolve_contained_path(&format!("{id}.json"))?;
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| format!("read canvas pack payload: {e}"))?;
+        let payload: FastPackPayload =
+            serde_json::from_str(&raw).map_err(|e| format!("parse canvas pack payload: {e}"))?;
+        validate_fast_pack(&payload)?;
+        Ok(Some(payload))
+    }
+
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<CanvasPackRecord, String> {
+        let changed = {
+            let db = self.db.lock().unwrap();
+            db.execute(
+                "UPDATE canvas_packs SET pinned = ?2 WHERE id = ?1",
+                params![id, i64::from(pinned)],
+            )
+            .map_err(|e| format!("set_pinned canvas pack '{id}': {e}"))?
+        };
+        if changed == 0 {
+            return Err(format!("canvas pack '{id}' not found"));
+        }
+        self.get(id)?
+            .ok_or_else(|| format!("canvas pack '{id}' missing after pin update"))
+    }
+
+    pub fn mark_played(&self, id: &str) -> Result<(), String> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "UPDATE canvas_packs SET last_played_at = ?2 WHERE id = ?1",
+            params![id, now_unix_secs() as i64],
+        )
+        .map_err(|e| format!("mark_played canvas pack '{id}': {e}"))?;
+        Ok(())
+    }
+
+    pub fn list(&self, limit: usize) -> Result<Vec<CanvasPackRecord>, String> {
+        let limit = limit.clamp(1, 200) as i64;
+        let db = self.db.lock().unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT id, title, tier, template_kind, lang, tags, pinned, size_bytes,
+                        sha256, local_path, last_played_at, created_at
+                 FROM canvas_packs
+                 ORDER BY pinned DESC, last_played_at DESC, id ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("list canvas packs prepare: {e}"))?;
+        stmt.query_map(params![limit], row_to_canvas_record)
+            .map_err(|e| format!("list canvas packs query: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("list canvas packs collect: {e}"))
+    }
+
+    /// Fast (<2 ms) SQLite FTS5 keyword search across EN/HE/RU saved Canvas Packs.
+    pub fn search(&self, query: &str, limit: usize) -> Result<CanvasPackSearchResponse, String> {
+        let start = Instant::now();
+        let trimmed = query.trim();
+        if trimmed.is_empty() || trimmed == "*" {
+            let matches = self.list(limit)?;
+            return Ok(CanvasPackSearchResponse {
+                query: query.to_string(),
+                query_us: start.elapsed().as_micros() as u64,
+                matches,
+            });
+        }
+
+        let limit = limit.clamp(1, 50) as i64;
+        let Some((and_q, or_q)) = build_canvas_fts_query(trimmed) else {
+            let matches = self.list(limit as usize)?;
+            return Ok(CanvasPackSearchResponse {
+                query: query.to_string(),
+                query_us: start.elapsed().as_micros() as u64,
+                matches,
+            });
+        };
+
+        let db = self.db.lock().unwrap();
+        let sql = "SELECT p.id, p.title, p.tier, p.template_kind, p.lang, p.tags, p.pinned,
+                          p.size_bytes, p.sha256, p.local_path, p.last_played_at, p.created_at
+                   FROM canvas_packs_fts
+                   JOIN canvas_packs p ON p.rowid = canvas_packs_fts.rowid
+                   WHERE canvas_packs_fts MATCH ?1
+                   ORDER BY bm25(canvas_packs_fts) - (CASE WHEN p.pinned = 1 THEN 0.4 ELSE 0.0 END)
+                   LIMIT ?2";
+        let mut stmt = db
+            .prepare_cached(sql)
+            .map_err(|e| format!("prepare canvas_packs_fts: {e}"))?;
+
+        let mut matches = stmt
+            .query_map(params![and_q, limit], row_to_canvas_record)
+            .map_err(|e| format!("run canvas_packs_fts AND: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("read canvas_packs_fts AND: {e}"))?;
+
+        if matches.is_empty() && or_q != and_q {
+            matches = stmt
+                .query_map(params![or_q, limit], row_to_canvas_record)
+                .map_err(|e| format!("run canvas_packs_fts OR: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read canvas_packs_fts OR: {e}"))?;
+        }
+
+        Ok(CanvasPackSearchResponse {
+            query: query.to_string(),
+            query_us: start.elapsed().as_micros() as u64,
+            matches,
+        })
+    }
+
+    pub fn delete(&self, id: &str) -> Result<bool, String> {
+        let existing = self.get(id)?;
+        let rows = {
+            let db = self.db.lock().unwrap();
+            db.execute("DELETE FROM canvas_packs WHERE id = ?1", params![id])
+                .map_err(|e| format!("delete canvas pack '{id}': {e}"))?
+        };
+        if let Some(rec) = existing {
+            if let Ok(p) = self.resolve_contained_path(&rec.local_path) {
+                let _ = fs::remove_file(p);
+            }
+            if let Ok(jp) = self.resolve_contained_path(&format!("{id}.json")) {
+                let _ = fs::remove_file(jp);
+            }
+        }
+        Ok(rows > 0)
+    }
+}
+
+fn ensure_packs_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create canvas_packs_dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn row_to_canvas_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<CanvasPackRecord> {
+    Ok(CanvasPackRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        tier: row.get(2)?,
+        template_kind: row.get(3)?,
+        lang: row.get(4)?,
+        tags: row.get(5)?,
+        pinned: row.get::<_, i64>(6)? != 0,
+        size_bytes: row.get::<_, i64>(7)?.max(0) as u64,
+        sha256: row.get(8)?,
+        local_path: row.get(9)?,
+        last_played_at: row.get::<_, i64>(10)?.max(0) as u64,
+        created_at: row.get::<_, i64>(11)?.max(0) as u64,
+    })
+}
+
+fn build_canvas_fts_query(raw: &str) -> Option<(String, String)> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .take(8)
+        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    Some((tokens.join(" AND "), tokens.join(" OR ")))
+}
+
+// ---- Narrow Decoupled Traits (Wired by Orchestrator to System2 & VoiceInbox) ----
+
+#[derive(Debug, Clone)]
+pub struct FastPackGenerationRequest {
+    pub brief: String,
+    pub template_kind: Option<TemplateKind>,
+    pub lang: String,
+    pub age_band: String,
+    pub character_id: Option<String>,
+    pub available_sounds: Vec<PackSearchHit>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreativeCanvasRequest {
+    pub brief: String,
+    pub lang: String,
+    pub character_id: Option<String>,
+    pub current_html: Option<String>,
+    pub update_current: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreativeRepairRequest {
+    pub brief: String,
+    pub title: String,
+    pub lang: String,
+    pub broken_html: String,
+    pub error_message: String,
+}
+
+/// Narrow async generator trait decoupling `CanvasService` from System-2 backends.
+#[async_trait]
+pub trait CanvasGenerator: Send + Sync {
+    async fn generate_fast_pack(
+        &self,
+        req: FastPackGenerationRequest,
+    ) -> Result<FastPackPayload, String>;
+
+    async fn generate_creative_canvas(
+        &self,
+        req: CreativeCanvasRequest,
+    ) -> Result<CreativeCanvasPayload, String>;
+
+    async fn repair_creative_canvas(
+        &self,
+        req: CreativeRepairRequest,
+    ) -> Result<CreativeCanvasPayload, String>;
+}
+
+/// Deterministic offline fixture generator used in unit tests and zero-cloud demo runs.
+pub struct FixtureCanvasGenerator;
+
+#[async_trait]
+impl CanvasGenerator for FixtureCanvasGenerator {
+    async fn generate_fast_pack(
+        &self,
+        req: FastPackGenerationRequest,
+    ) -> Result<FastPackPayload, String> {
+        let lang = normalize_canvas_lang(&req.lang);
+        let kind = req.template_kind.unwrap_or_else(|| {
+            let lower = req.brief.to_ascii_lowercase();
+            if lower.contains("memory") || lower.contains("match") || lower.contains("זיכרון") {
+                TemplateKind::MemoryGrid
+            } else if lower.contains("story") || lower.contains("סיפור") || lower.contains("сказк") {
+                TemplateKind::SpotlightStory
+            } else {
+                TemplateKind::ChoiceQuiz
+            }
+        });
+        let clean_title = sanitize_text(&req.brief, 72);
+        match kind {
+            TemplateKind::ChoiceQuiz => Ok(FastPackPayload::ChoiceQuiz(ChoiceQuizPack {
+                title: if clean_title.is_empty() {
+                    "Fun Explorer Quiz".into()
+                } else {
+                    clean_title
+                },
+                subtitle: match lang {
+                    "he" => "בחרו את התשובה הנכונה!".into(),
+                    "ru" => "Выбери правильный ответ!".into(),
+                    _ => "Tap the best answer!".into(),
+                },
+                lang: lang.to_string(),
+                age_band: req.age_band,
+                host_mode: "co_host".into(),
+                character_id: req.character_id.or_else(|| Some("alfred".into())),
+                rounds: vec![
+                    QuizRound {
+                        id: "r1".into(),
+                        prompt: match lang {
+                            "he" => "איזה כוכב לכת ידוע ככוכב האדום?".into(),
+                            "ru" => "Какую планету называют Красной планетой?".into(),
+                            _ => "Which planet is known as the Red Planet?".into(),
+                        },
+                        hint: match lang {
+                            "he" => "השם שלו מתחיל במ׳!".into(),
+                            "ru" => "Оно начинается на букву М!".into(),
+                            _ => "It starts with the letter M!".into(),
+                        },
+                        audio_cue: None,
+                        image_uri: None,
+                        choices: vec![
+                            ChoiceOption {
+                                id: "mars".into(),
+                                label: match lang {
+                                    "he" => "מאדים".into(),
+                                    "ru" => "Марс".into(),
+                                    _ => "Mars".into(),
+                                },
+                                sublabel: String::new(),
+                                emoji: "🔴".into(),
+                                image_uri: None,
+                                audio_cue: None,
+                            },
+                            ChoiceOption {
+                                id: "saturn".into(),
+                                label: match lang {
+                                    "he" => "שבתאי".into(),
+                                    "ru" => "Сатурн".into(),
+                                    _ => "Saturn".into(),
+                                },
+                                sublabel: String::new(),
+                                emoji: "🪐".into(),
+                                image_uri: None,
+                                audio_cue: None,
+                            },
+                            ChoiceOption {
+                                id: "earth".into(),
+                                label: match lang {
+                                    "he" => "כדור הארץ".into(),
+                                    "ru" => "Земля".into(),
+                                    _ => "Earth".into(),
+                                },
+                                sublabel: String::new(),
+                                emoji: "🌍".into(),
+                                image_uri: None,
+                                audio_cue: None,
+                            },
+                        ],
+                        correct_choice_id: "mars".into(),
+                    },
+                    QuizRound {
+                        id: "r2".into(),
+                        prompt: match lang {
+                            "he" => "מה מאיר את כדור הארץ ביום?".into(),
+                            "ru" => "Что светит на небе днём?".into(),
+                            _ => "What bright star lights our daytime sky?".into(),
+                        },
+                        hint: match lang {
+                            "he" => "היא חמה וזהובה!".into(),
+                            "ru" => "Оно тёплое и золотое!".into(),
+                            _ => "It is warm and golden!".into(),
+                        },
+                        audio_cue: None,
+                        image_uri: None,
+                        choices: vec![
+                            ChoiceOption {
+                                id: "sun".into(),
+                                label: match lang {
+                                    "he" => "השמש".into(),
+                                    "ru" => "Солнце".into(),
+                                    _ => "The Sun".into(),
+                                },
+                                sublabel: String::new(),
+                                emoji: "☀️".into(),
+                                image_uri: None,
+                                audio_cue: None,
+                            },
+                            ChoiceOption {
+                                id: "moon".into(),
+                                label: match lang {
+                                    "he" => "הירח".into(),
+                                    "ru" => "Луна".into(),
+                                    _ => "The Moon".into(),
+                                },
+                                sublabel: String::new(),
+                                emoji: "🌙".into(),
+                                image_uri: None,
+                                audio_cue: None,
+                            },
+                        ],
+                        correct_choice_id: "sun".into(),
+                    },
+                ],
+            })),
+            TemplateKind::MemoryGrid => Ok(FastPackPayload::MemoryGrid(MemoryGridPack {
+                title: if clean_title.is_empty() {
+                    "Space Memory".into()
+                } else {
+                    clean_title
+                },
+                subtitle: "Find the matching pairs!".into(),
+                lang: lang.to_string(),
+                age_band: req.age_band,
+                host_mode: "sfx_only".into(),
+                character_id: req.character_id.or_else(|| Some("alfred".into())),
+                pairs: vec![
+                    MemoryPair {
+                        id: "rocket".into(),
+                        label: "Rocket".into(),
+                        emoji: "🚀".into(),
+                        image_uri: None,
+                        audio_cue: None,
+                    },
+                    MemoryPair {
+                        id: "planet".into(),
+                        label: "Planet".into(),
+                        emoji: "🪐".into(),
+                        image_uri: None,
+                        audio_cue: None,
+                    },
+                    MemoryPair {
+                        id: "star".into(),
+                        label: "Star".into(),
+                        emoji: "⭐".into(),
+                        image_uri: None,
+                        audio_cue: None,
+                    },
+                ],
+            })),
+            TemplateKind::SpotlightStory => {
+                let mut story = build_default_story_pack(lang);
+                if let FastPackPayload::SpotlightStory(ref mut s) = story {
+                    if !clean_title.is_empty() {
+                        s.title = clean_title;
+                    }
+                    s.character_id = req.character_id.or_else(|| Some("alfred".into()));
+                }
+                Ok(story)
+            }
+        }
+    }
+
+    async fn generate_creative_canvas(
+        &self,
+        req: CreativeCanvasRequest,
+    ) -> Result<CreativeCanvasPayload, String> {
+        let lang = normalize_canvas_lang(&req.lang);
+        let title = sanitize_text(&req.brief, 80);
+        let display_title = if title.is_empty() {
+            "Interactive Explorer".to_string()
+        } else {
+            title
+        };
+        let html = format!(
+            "<div class=\"q-app\">\
+             <div class=\"q-topbar\"><div class=\"q-title-group\"><h1 class=\"q-title\">{t}</h1></div></div>\
+             <div class=\"q-finish-card\">\
+               <div style=\"font-size:72px\">✨</div>\
+               <p class=\"q-finish-sub\" id=\"status\">Tap to explore!</p>\
+               <button class=\"q-pill-btn primary\" onclick=\"window.quack.sfx('cheer');window.quack.emit('prompt',{{text:'Explored {t}'}})\">Explore</button>\
+             </div>\
+             <script>window.quack.onCommand(function(m){{var el=document.getElementById('status');if(el)el.textContent='Action: '+m.command;}});</script>\
+             </div>",
+            t = crate::canvas_templates::escape_html_text(&display_title)
+        );
+        Ok(CreativeCanvasPayload {
+            title: display_title.clone(),
+            narration_summary: format!("Opened interactive visual for {display_title}."),
+            lang: lang.to_string(),
+            commands: vec![
+                CanvasCommandSpec {
+                    name: "highlight".into(),
+                    description: "Highlight the main visual element.".into(),
+                    args: Some(json!({ "target": "string" })),
+                },
+                CanvasCommandSpec {
+                    name: "restart".into(),
+                    description: "Reset the interactive scene.".into(),
+                    args: None,
+                },
+            ],
+            html,
+        })
+    }
+
+    async fn repair_creative_canvas(
+        &self,
+        req: CreativeRepairRequest,
+    ) -> Result<CreativeCanvasPayload, String> {
+        self.generate_creative_canvas(CreativeCanvasRequest {
+            brief: if req.title.is_empty() {
+                req.brief
+            } else {
+                req.title
+            },
+            lang: req.lang,
+            character_id: None,
+            current_html: None,
+            update_current: false,
+        })
+        .await
+    }
+}
+
+/// Narrow voice/audio callback sink decoupling `CanvasService` from `VoiceInbox` & `MixBus`.
+pub trait CanvasVoiceSink: Send + Sync {
+    fn on_canvas_state(&self, session_id: u64, round_id: u64, state: Value);
+    fn on_canvas_prompt(&self, session_id: u64, round_id: u64, text: String, payload: Value);
+    fn on_canvas_sfx(&self, cue: &str);
+}
+
+/// Default no-op sink for headless/offline mode before `VoiceInbox` is wired.
+pub struct NoopCanvasVoiceSink;
+
+impl CanvasVoiceSink for NoopCanvasVoiceSink {
+    fn on_canvas_state(&self, _session_id: u64, _round_id: u64, _state: Value) {}
+    fn on_canvas_prompt(&self, _session_id: u64, _round_id: u64, _text: String, _payload: Value) {}
+    fn on_canvas_sfx(&self, _cue: &str) {}
+}
+
+/// Recording sink useful for unit tests and simulator verification.
+#[derive(Default)]
+pub struct RecordingCanvasVoiceSink {
+    pub states: Mutex<Vec<(u64, u64, Value)>>,
+    pub prompts: Mutex<Vec<(u64, u64, String, Value)>>,
+    pub sfx: Mutex<Vec<String>>,
+}
+
+impl CanvasVoiceSink for RecordingCanvasVoiceSink {
+    fn on_canvas_state(&self, session_id: u64, round_id: u64, state: Value) {
+        self.states.lock().unwrap().push((session_id, round_id, state));
+    }
+
+    fn on_canvas_prompt(&self, session_id: u64, round_id: u64, text: String, payload: Value) {
+        self.prompts
+            .lock()
+            .unwrap()
+            .push((session_id, round_id, text, payload));
+    }
+
+    fn on_canvas_sfx(&self, cue: &str) {
+        self.sfx.lock().unwrap().push(cue.to_string());
+    }
+}
+
+// ---- Canvas Library DTO, Session Snapshot & Deterministic Game State ----
+
+/// Library card projected into `QuackPlayLibrary` and returned by `canvas.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanvasLibraryItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub tier: String,
+    pub template_kind: String,
+    pub lang: String,
+    pub badge: String,
+    pub pinned: bool,
+    pub builtin: bool,
+}
+
+/// Live UI/session snapshot projected directly into `QuackCanvasStage` in Slint & WPE.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanvasSessionSnapshot {
+    pub active: bool,
+    pub session_id: u64,
+    pub round_id: u64,
+    pub tier: String,
+    pub title: String,
+    pub subtitle: String,
+    pub lang: String,
+    pub rtl: bool,
+    pub template_kind: Option<TemplateKind>,
+    pub pack_id: Option<String>,
+    pub pinned: bool,
+    pub html: String,
+    pub payload: Option<FastPackPayload>,
+    pub commands: Vec<CanvasCommandSpec>,
+    pub score: u32,
+    pub total_rounds: u32,
+    pub round_index: u32,
+    pub feedback: String,
+    pub completed: bool,
+    pub repair_attempted: bool,
+    pub latest_ui_state: Value,
+    pub pending_sfx: Vec<String>,
+    pub memory_revealed: Vec<usize>,
+    pub memory_matched: Vec<usize>,
+    pub hint_shown: bool,
+}
+
+impl Default for CanvasSessionSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            session_id: 0,
+            round_id: 0,
+            tier: String::new(),
+            title: String::new(),
+            subtitle: String::new(),
+            lang: "en".into(),
+            rtl: false,
+            template_kind: None,
+            pack_id: None,
+            pinned: false,
+            html: String::new(),
+            payload: None,
+            commands: Vec::new(),
+            score: 0,
+            total_rounds: 0,
+            round_index: 0,
+            feedback: String::new(),
+            completed: false,
+            repair_attempted: false,
+            latest_ui_state: Value::Null,
+            pending_sfx: Vec::new(),
+            memory_revealed: Vec::new(),
+            memory_matched: Vec::new(),
+            hint_shown: false,
+        }
+    }
+}
+
+impl CanvasSessionSnapshot {
+    /// Compact JSON summary (omitting raw multi-KB HTML) for voice & tool responses.
+    pub fn summary_json(&self) -> Value {
+        json!({
+            "active": self.active,
+            "session_id": self.session_id,
+            "round_id": self.round_id,
+            "tier": self.tier,
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "lang": self.lang,
+            "rtl": self.rtl,
+            "template_kind": self.template_kind,
+            "pack_id": self.pack_id,
+            "pinned": self.pinned,
+            "html_bytes": self.html.len(),
+            "commands": self.commands,
+            "score": self.score,
+            "total_rounds": self.total_rounds,
+            "round_index": self.round_index,
+            "feedback": self.feedback,
+            "completed": self.completed,
+            "repair_attempted": self.repair_attempted,
+            "hint_shown": self.hint_shown,
+            "memory_matched_count": self.memory_matched.len(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MemoryCardSlot {
+    pair_id: String,
+    label: String,
+    audio_cue: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct CanvasSessionInner {
+    next_session_id: u64,
+    snapshot: CanvasSessionSnapshot,
+    memory_deck: Vec<MemoryCardSlot>,
+    story_scene_id: String,
+    last_brief: String,
+    narration_summary: String,
+}
+
+/// Request options for `CanvasService::show` / `canvas.show`.
+#[derive(Debug, Clone, Default)]
+pub struct CanvasShowRequest {
+    pub pack_id: Option<String>,
+    pub brief: Option<String>,
+    pub template_kind: Option<TemplateKind>,
+    pub lang: Option<String>,
+    pub age_band: Option<String>,
+    pub character_id: Option<String>,
+    pub creative: bool,
+    pub update_current: bool,
+    pub force_new: bool,
+    pub wait: bool,
+}
+
+/// Core interactive Canvas + Two-Speed Mini-Games service.
+pub struct CanvasService {
+    pack_index: Arc<CanvasPackIndex>,
+    sounds_index: Arc<PackIndex>,
+    jobs: Arc<JobRegistry>,
+    focus_mode: Mutex<FocusMode>,
+    focus_reader: RwLock<Option<Arc<dyn Fn() -> FocusMode + Send + Sync>>>,
+    generator: RwLock<Arc<dyn CanvasGenerator>>,
+    voice_sink: RwLock<Arc<dyn CanvasVoiceSink>>,
+    generation_timeout: Duration,
+    inner: Mutex<CanvasSessionInner>,
+}
+
+impl CanvasService {
+    pub fn new(
+        pack_index: Arc<CanvasPackIndex>,
+        sounds_index: Arc<PackIndex>,
+        jobs: Arc<JobRegistry>,
+    ) -> Self {
+        Self {
+            pack_index,
+            sounds_index,
+            jobs,
+            focus_mode: Mutex::new(FocusMode::Off),
+            focus_reader: RwLock::new(None),
+            generator: RwLock::new(Arc::new(FixtureCanvasGenerator)),
+            voice_sink: RwLock::new(Arc::new(NoopCanvasVoiceSink)),
+            generation_timeout: DEFAULT_CANVAS_JOB_TIMEOUT,
+            inner: Mutex::new(CanvasSessionInner::default()),
+        }
+    }
+
+    pub fn pack_index(&self) -> &Arc<CanvasPackIndex> {
+        &self.pack_index
+    }
+
+    pub fn set_generator(&self, generator: Arc<dyn CanvasGenerator>) {
+        *self.generator.write().unwrap() = generator;
+    }
+
+    pub fn set_voice_sink(&self, sink: Arc<dyn CanvasVoiceSink>) {
+        *self.voice_sink.write().unwrap() = sink;
+    }
+
+    pub fn set_focus_reader(&self, reader: Arc<dyn Fn() -> FocusMode + Send + Sync>) {
+        *self.focus_reader.write().unwrap() = Some(reader);
+    }
+
+    pub fn set_focus_mode(&self, mode: FocusMode) {
+        *self.focus_mode.lock().unwrap() = mode;
+        if mode == FocusMode::Sleep {
+            self.suppress_for_sleep();
+        }
+    }
+
+    pub fn current_focus_mode(&self) -> FocusMode {
+        if let Some(ref reader) = *self.focus_reader.read().unwrap() {
+            return reader();
+        }
+        *self.focus_mode.lock().unwrap()
+    }
+
+    /// Close any active session and cancel pending canvas jobs when `FocusMode::Sleep` engages.
+    pub fn suppress_for_sleep(&self) -> bool {
+        let was_active = self.snapshot().active;
+        self.close();
+        was_active
+    }
+
+    pub fn snapshot(&self) -> CanvasSessionSnapshot {
+        self.inner.lock().unwrap().snapshot.clone()
+    }
+
+    /// Drain queued SFX cues so the audio mixer plays each cue once.
+    pub fn take_pending_sfx(&self) -> Vec<String> {
+        let mut inner = self.inner.lock().unwrap();
+        std::mem::take(&mut inner.snapshot.pending_sfx)
+    }
+
+    /// Deterministic memory deck card order for headless Slint fallback projection.
+    pub fn memory_deck_cards(&self) -> Vec<(usize, String, String)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .memory_deck
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, c.pair_id.clone(), c.label.clone()))
+            .collect()
+    }
+
+    /// List Tier 0 built-in games plus saved/pinned FTS5 Canvas Packs.
+    pub fn list_library(
+        &self,
+        query: Option<&str>,
+        lang: &str,
+        limit: usize,
+    ) -> Result<Vec<CanvasLibraryItem>, String> {
+        let lang = normalize_canvas_lang(lang);
+        let q = query.map(str::trim).unwrap_or("");
+        let mut items = Vec::new();
+
+        let builtins = builtin_library_items(lang);
+        if q.is_empty() || q == "*" {
+            items.extend(builtins);
+        } else {
+            let q_lower = q.to_lowercase();
+            for b in builtins {
+                if b.id.to_lowercase().contains(&q_lower)
+                    || b.title.to_lowercase().contains(&q_lower)
+                    || b.subtitle.to_lowercase().contains(&q_lower)
+                    || b.template_kind.to_lowercase().contains(&q_lower)
+                {
+                    items.push(b);
+                }
+            }
+        }
+
+        let saved = if q.is_empty() || q == "*" {
+            self.pack_index.list(limit)?
+        } else {
+            self.pack_index.search(q, limit)?.matches
+        };
+
+        for rec in saved {
+            let badge = match rec.tier.as_str() {
+                "fast_pack" => "Pack",
+                "creative_html" => "Canvas",
+                _ => "Saved",
+            };
+            items.push(CanvasLibraryItem {
+                id: rec.id,
+                title: rec.title,
+                subtitle: if rec.tags.is_empty() {
+                    rec.template_kind.replace('_', " ")
+                } else {
+                    rec.tags
+                },
+                tier: rec.tier,
+                template_kind: rec.template_kind,
+                lang: rec.lang,
+                badge: badge.to_string(),
+                pinned: rec.pinned,
+                builtin: false,
+            });
+        }
+
+        Ok(items)
+    }
+
+    /// Open a built-in Tier 0 game or saved offline Canvas Pack synchronously in `<50 ms`.
+    pub fn open_builtin_or_pack(
+        &self,
+        pack_id: &str,
+        lang: &str,
+        character_id: Option<&str>,
+    ) -> Result<CanvasSessionSnapshot, String> {
+        self.ensure_not_sleep()?;
+        let lang = normalize_canvas_lang(lang);
+        let char_id = character_id.filter(|c| is_safe_slug(c, 48)).map(str::to_string);
+
+        if matches!(
+            pack_id,
+            BUILTIN_GUESS_SOUND_ID | BUILTIN_SOUND_MEMORY_ID | BUILTIN_DUCK_STORY_ID
+        ) {
+            let sound_hits = self.sounds_index.list_library(12).unwrap_or_default();
+            let mut payload = match pack_id {
+                BUILTIN_GUESS_SOUND_ID => build_sounds_quiz_pack(&sound_hits, lang),
+                BUILTIN_SOUND_MEMORY_ID => build_sounds_memory_pack(&sound_hits, lang),
+                BUILTIN_DUCK_STORY_ID => build_default_story_pack(lang),
+                _ => unreachable!(),
+            };
+            if char_id.is_some() {
+                payload.set_character_id(char_id);
+            }
+            let html = render_template_html(&payload)?;
+            return Ok(self.activate_fast_pack(
+                payload,
+                html,
+                "builtin_template",
+                Some(pack_id.to_string()),
+                true,
+                pack_id.to_string(),
+            ));
+        }
+
+        let (rec, html) = self.pack_index.load_pack_html(pack_id)?;
+        let _ = self.pack_index.mark_played(pack_id);
+        if let Some(payload) = self.pack_index.load_pack_payload(pack_id)? {
+            return Ok(self.activate_fast_pack(
+                payload,
+                html,
+                &rec.tier,
+                Some(rec.id),
+                rec.pinned,
+                rec.title,
+            ));
+        }
+
+        Ok(self.activate_creative_html(
+            CreativeCanvasPayload {
+                title: rec.title.clone(),
+                narration_summary: format!("Opened saved canvas {}.", rec.title),
+                lang: rec.lang,
+                commands: Vec::new(),
+                html: String::new(),
+            },
+            html,
+            Some(rec.id),
+            rec.pinned,
+            rec.title,
+        ))
+    }
+
+    /// Show a Tier 0/cached pack synchronously or start an async Tier 1/2 generation job.
+    pub async fn show(self: &Arc<Self>, req: CanvasShowRequest) -> Result<Value, String> {
+        self.ensure_not_sleep()?;
+        let lang = normalize_canvas_lang(req.lang.as_deref().unwrap_or("en")).to_string();
+
+        if let Some(ref pid) = req.pack_id {
+            let snap = self.open_builtin_or_pack(pid, &lang, req.character_id.as_deref())?;
+            return Ok(json!({
+                "status": "shown",
+                "cached": true,
+                "session": snap.summary_json(),
+            }));
+        }
+
+        let brief = req
+            .brief
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| "canvas.show requires either pack_id or non-empty brief".to_string())?
+            .to_string();
+
+        if let Err(cat) = check_family_safe(&brief) {
+            return Err(format!(
+                "quack.policy.family_unsafe: brief blocked by family-safe policy ({cat})"
+            ));
+        }
+
+        // Fast Tier 0 or FTS5 cache hit when not forcing regeneration or editing current canvas.
+        if !req.force_new && !req.update_current {
+            if let Some(builtin_id) = match_builtin_shortcut(&brief) {
+                let snap =
+                    self.open_builtin_or_pack(builtin_id, &lang, req.character_id.as_deref())?;
+                return Ok(json!({
+                    "status": "shown",
+                    "cached": true,
+                    "session": snap.summary_json(),
+                }));
+            }
+            if req.template_kind.is_none() && !req.creative {
+                if let Ok(found) = self.pack_index.search(&brief, 1) {
+                    if let Some(top) = found.matches.first() {
+                        if top.title.eq_ignore_ascii_case(&brief)
+                            || top.id.eq_ignore_ascii_case(&brief)
+                        {
+                            let snap = self.open_builtin_or_pack(
+                                &top.id,
+                                &lang,
+                                req.character_id.as_deref(),
+                            )?;
+                            return Ok(json!({
+                                "status": "shown",
+                                "cached": true,
+                                "session": snap.summary_json(),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.check_job_concurrency_cap()?;
+
+        let job_id = format!("canvas-{}", uuid::Uuid::new_v4().simple());
+        let tier = if req.creative {
+            "creative_html"
+        } else {
+            "fast_pack"
+        };
+        let label = sanitize_text(&brief, 64);
+        let cancel_flag = self.jobs.register(
+            job_id.clone(),
+            "canvas.generate",
+            label.clone(),
+            "Generating",
+            0.15,
+            0,
+        );
+
+        let svc = Arc::clone(self);
+        let job_id_bg = job_id.clone();
+        let brief_bg = brief.clone();
+        let lang_bg = lang.clone();
+        let age_band = req.age_band.unwrap_or_else(|| "early".to_string());
+        let char_id = req.character_id.clone();
+        let template_kind = req.template_kind;
+        let creative = req.creative;
+        let update_current = req.update_current;
+
+        let handle = tokio::spawn(async move {
+            svc.jobs
+                .update_stage(&job_id_bg, JobStatus::Running, "Building canvas", 0.45);
+            let generator = svc.generator.read().unwrap().clone();
+            let timeout = svc.generation_timeout;
+
+            let outcome: Result<CanvasSessionSnapshot, String> = if creative {
+                let current_html = if update_current {
+                    let s = svc.snapshot();
+                    if s.active && !s.html.is_empty() {
+                        Some(s.html)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let gen_res = tokio::time::timeout(
+                    timeout,
+                    generator.generate_creative_canvas(CreativeCanvasRequest {
+                        brief: brief_bg.clone(),
+                        lang: lang_bg.clone(),
+                        character_id: char_id,
+                        current_html,
+                        update_current,
+                    }),
+                )
+                .await
+                .map_err(|_| "canvas generation timed out".to_string())
+                .and_then(|r| r);
+
+                gen_res.and_then(|creative_payload| {
+                    if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err("cancelled".into());
+                    }
+                    if svc.current_focus_mode() == FocusMode::Sleep {
+                        return Err("quack.focus.sleep_locked".into());
+                    }
+                    let wrapped = sanitize_and_wrap_creative_html(&creative_payload)?;
+                    let summary = creative_payload.narration_summary.clone();
+                    let title = creative_payload.title.clone();
+                    let snap = svc.activate_creative_html(
+                        creative_payload,
+                        wrapped,
+                        None,
+                        false,
+                        brief_bg.clone(),
+                    );
+                    let sink = svc.voice_sink.read().unwrap().clone();
+                    sink.on_canvas_prompt(
+                        snap.session_id,
+                        snap.round_id,
+                        if summary.is_empty() {
+                            format!("Canvas ready: {title}")
+                        } else {
+                            format!("Canvas ready: {title}. {summary}")
+                        },
+                        snap.summary_json(),
+                    );
+                    Ok(snap)
+                })
+            } else {
+                let sounds = svc.sounds_index.list_library(12).unwrap_or_default();
+                let gen_res = tokio::time::timeout(
+                    timeout,
+                    generator.generate_fast_pack(FastPackGenerationRequest {
+                        brief: brief_bg.clone(),
+                        template_kind,
+                        lang: lang_bg.clone(),
+                        age_band,
+                        character_id: char_id,
+                        available_sounds: sounds,
+                    }),
+                )
+                .await
+                .map_err(|_| "canvas generation timed out".to_string())
+                .and_then(|r| r);
+
+                gen_res.and_then(|pack_payload| {
+                    if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err("cancelled".into());
+                    }
+                    if svc.current_focus_mode() == FocusMode::Sleep {
+                        return Err("quack.focus.sleep_locked".into());
+                    }
+                    let html = render_template_html(&pack_payload)?;
+                    let title = pack_payload.title().to_string();
+                    let snap = svc.activate_fast_pack(
+                        pack_payload,
+                        html,
+                        "fast_pack",
+                        None,
+                        false,
+                        brief_bg.clone(),
+                    );
+                    let sink = svc.voice_sink.read().unwrap().clone();
+                    sink.on_canvas_prompt(
+                        snap.session_id,
+                        snap.round_id,
+                        format!("Activity ready: {title}."),
+                        snap.summary_json(),
+                    );
+                    Ok(snap)
+                })
+            };
+
+            match outcome {
+                Ok(snap) => {
+                    svc.jobs.mark_ready(&job_id_bg, snap.title.clone());
+                    Ok(snap)
+                }
+                Err(err) => {
+                    if !cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        svc.jobs.mark_failed(&job_id_bg, err.clone());
+                    }
+                    Err(err)
+                }
+            }
+        });
+
+        if req.wait {
+            let snap = handle
+                .await
+                .map_err(|e| format!("canvas job join error: {e}"))??;
+            return Ok(json!({
+                "status": "shown",
+                "job_id": job_id,
+                "tier": tier,
+                "session": snap.summary_json(),
+            }));
+        }
+
+        Ok(json!({
+            "status": "started",
+            "job_id": job_id,
+            "tier": tier,
+            "eta_secs": if creative { 5 } else { 2 },
+            "hint": "Tell the user you are building it; a system update will arrive when ready."
+        }))
+    }
+
+    /// Deterministically execute a live interaction command against the active Canvas session
+    /// with strict monotonic `round_id` fencing.
+    pub fn interact(
+        &self,
+        command: &str,
+        args: Value,
+        round_id: Option<u64>,
+    ) -> Result<Value, String> {
+        let cmd = command.trim().to_ascii_lowercase();
+        if cmd.is_empty() {
+            return Err("canvas.interact requires a non-empty command".into());
+        }
+        if cmd == "close" {
+            return Ok(self.close());
+        }
+
+        let sink = self.voice_sink.read().unwrap().clone();
+        let mut prompt_event: Option<(u64, u64, String, Value)> = None;
+        let mut state_event: Option<(u64, u64, Value)> = None;
+        let mut sfx_events: Vec<String> = Vec::new();
+
+        let result_json = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.snapshot.active {
+                return Err("no active canvas session".into());
+            }
+            if let Some(rid) = round_id {
+                if rid != inner.snapshot.round_id {
+                    return Ok(json!({
+                        "status": "stale_round",
+                        "expected_round_id": inner.snapshot.round_id,
+                        "received_round_id": rid,
+                    }));
+                }
+            }
+
+            let session_id = inner.snapshot.session_id;
+            let payload_opt = inner.snapshot.payload.clone();
+
+            match payload_opt {
+                Some(FastPackPayload::ChoiceQuiz(quiz)) => {
+                    let r_idx = inner.snapshot.round_index as usize;
+                    match cmd.as_str() {
+                        "select_answer" => {
+                            if inner.snapshot.completed || r_idx >= quiz.rounds.len() {
+                                return Ok(json!({
+                                    "status": "already_completed",
+                                    "session": inner.snapshot.summary_json(),
+                                }));
+                            }
+                            let round = &quiz.rounds[r_idx];
+                            let chosen = resolve_choice(&round.choices, &args)
+                                .ok_or_else(|| "choice not found in current round".to_string())?;
+                            if chosen.id == round.correct_choice_id {
+                                inner.snapshot.score += 1;
+                                inner.snapshot.round_id += 1;
+                                inner.snapshot.hint_shown = false;
+                                let is_last = r_idx + 1 >= quiz.rounds.len();
+                                let cue = if is_last { "win" } else { "correct" };
+                                inner.snapshot.pending_sfx.push(cue.into());
+                                sfx_events.push(cue.into());
+                                if is_last {
+                                    inner.snapshot.completed = true;
+                                    inner.snapshot.feedback = localized_done_feedback(&quiz.lang);
+                                } else {
+                                    inner.snapshot.round_index += 1;
+                                    inner.snapshot.feedback =
+                                        localized_correct_feedback(&quiz.lang);
+                                    if let Some(ref next_cue) =
+                                        quiz.rounds[r_idx + 1].audio_cue
+                                    {
+                                        inner.snapshot.pending_sfx.push(next_cue.clone());
+                                        sfx_events.push(next_cue.clone());
+                                    }
+                                }
+                                let snap_summary = inner.snapshot.summary_json();
+                                inner.snapshot.latest_ui_state = json!({
+                                    "action": "select_answer",
+                                    "correct": true,
+                                    "choice_id": chosen.id,
+                                    "score": inner.snapshot.score,
+                                    "completed": inner.snapshot.completed,
+                                });
+                                if quiz.host_mode != "sfx_only" {
+                                    prompt_event = Some((
+                                        session_id,
+                                        inner.snapshot.round_id,
+                                        format!(
+                                            "{} is right! Score {} of {}.",
+                                            chosen.label,
+                                            inner.snapshot.score,
+                                            inner.snapshot.total_rounds
+                                        ),
+                                        snap_summary.clone(),
+                                    ));
+                                } else {
+                                    state_event = Some((
+                                        session_id,
+                                        inner.snapshot.round_id,
+                                        inner.snapshot.latest_ui_state.clone(),
+                                    ));
+                                }
+                                json!({
+                                    "status": "correct",
+                                    "choice_id": chosen.id,
+                                    "session": snap_summary,
+                                })
+                            } else {
+                                inner.snapshot.pending_sfx.push("wrong".into());
+                                sfx_events.push("wrong".into());
+                                inner.snapshot.feedback = localized_retry_feedback(&quiz.lang);
+                                inner.snapshot.latest_ui_state = json!({
+                                    "action": "select_answer",
+                                    "correct": false,
+                                    "choice_id": chosen.id,
+                                });
+                                state_event = Some((
+                                    session_id,
+                                    inner.snapshot.round_id,
+                                    inner.snapshot.latest_ui_state.clone(),
+                                ));
+                                json!({
+                                    "status": "try_again",
+                                    "choice_id": chosen.id,
+                                    "session": inner.snapshot.summary_json(),
+                                })
+                            }
+                        }
+                        "next_round" | "next" | "advance" => {
+                            inner.snapshot.round_id += 1;
+                            inner.snapshot.hint_shown = false;
+                            if r_idx + 1 >= quiz.rounds.len() {
+                                inner.snapshot.completed = true;
+                            } else {
+                                inner.snapshot.round_index += 1;
+                                inner.snapshot.feedback.clear();
+                            }
+                            json!({ "status": "advanced", "session": inner.snapshot.summary_json() })
+                        }
+                        "show_hint" => {
+                            if let Some(round) = quiz.rounds.get(r_idx) {
+                                inner.snapshot.hint_shown = true;
+                                inner.snapshot.feedback = round.hint.clone();
+                                inner.snapshot.pending_sfx.push("tap".into());
+                                sfx_events.push("tap".into());
+                                if quiz.host_mode != "sfx_only" {
+                                    prompt_event = Some((
+                                        session_id,
+                                        inner.snapshot.round_id,
+                                        format!("Player asked for a hint: {}", round.hint),
+                                        inner.snapshot.summary_json(),
+                                    ));
+                                }
+                            }
+                            json!({ "status": "hint_shown", "session": inner.snapshot.summary_json() })
+                        }
+                        "replay_sound" => {
+                            let cue = quiz
+                                .rounds
+                                .get(r_idx)
+                                .and_then(|r| r.audio_cue.clone())
+                                .unwrap_or_else(|| "tap".into());
+                            inner.snapshot.pending_sfx.push(cue.clone());
+                            sfx_events.push(cue.clone());
+                            json!({ "status": "replayed", "cue": cue, "session": inner.snapshot.summary_json() })
+                        }
+                        "restart" => {
+                            inner.snapshot.round_id += 1;
+                            inner.snapshot.round_index = 0;
+                            inner.snapshot.score = 0;
+                            inner.snapshot.completed = false;
+                            inner.snapshot.hint_shown = false;
+                            inner.snapshot.feedback.clear();
+                            inner.snapshot.pending_sfx.push("whoosh".into());
+                            sfx_events.push("whoosh".into());
+                            json!({ "status": "restarted", "session": inner.snapshot.summary_json() })
+                        }
+                        _ => return Err(format!("unsupported choice_quiz command '{cmd}'")),
+                    }
+                }
+                Some(FastPackPayload::MemoryGrid(mem)) => match cmd.as_str() {
+                    "flip_card" => {
+                        if inner.snapshot.completed {
+                            return Ok(json!({
+                                "status": "already_completed",
+                                "session": inner.snapshot.summary_json(),
+                            }));
+                        }
+                        // Clear any previous mismatched 2-card reveal before starting the next pair.
+                        if inner.snapshot.memory_revealed.len() >= 2 {
+                            inner.snapshot.memory_revealed.clear();
+                        }
+                        let deck_len = inner.memory_deck.len();
+                        let card_idx = if let Some(idx) = args.get("index").and_then(Value::as_u64) {
+                            idx as usize
+                        } else if let Some(id_str) = args.get("id").and_then(Value::as_str) {
+                            if let Ok(parsed_idx) = id_str.parse::<usize>() {
+                                parsed_idx
+                            } else {
+                                inner
+                                    .memory_deck
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(i, c)| {
+                                        c.pair_id == id_str
+                                            && !inner.snapshot.memory_matched.contains(i)
+                                            && !inner.snapshot.memory_revealed.contains(i)
+                                    })
+                                    .map(|(i, _)| i)
+                                    .ok_or_else(|| "no unrevealed card matches id".to_string())?
+                            }
+                        } else {
+                            return Err("flip_card requires index or id".into());
+                        };
+
+                        if card_idx >= deck_len {
+                            return Err("card index out of bounds".into());
+                        }
+                        if inner.snapshot.memory_matched.contains(&card_idx)
+                            || inner.snapshot.memory_revealed.contains(&card_idx)
+                        {
+                            return Ok(json!({
+                                "status": "already_open",
+                                "index": card_idx,
+                                "session": inner.snapshot.summary_json(),
+                            }));
+                        }
+
+                        inner.snapshot.memory_revealed.push(card_idx);
+                        inner.snapshot.pending_sfx.push("flip".into());
+                        sfx_events.push("flip".into());
+                        if let Some(cue) = inner.memory_deck[card_idx].audio_cue.clone() {
+                            inner.snapshot.pending_sfx.push(cue.clone());
+                            sfx_events.push(cue);
+                        }
+
+                        let mut status = "flipped";
+                        if inner.snapshot.memory_revealed.len() == 2 {
+                            let a = inner.snapshot.memory_revealed[0];
+                            let b = inner.snapshot.memory_revealed[1];
+                            if inner.memory_deck[a].pair_id == inner.memory_deck[b].pair_id {
+                                inner.snapshot.memory_matched.push(a);
+                                inner.snapshot.memory_matched.push(b);
+                                inner.snapshot.memory_revealed.clear();
+                                inner.snapshot.score += 1;
+                                inner.snapshot.round_id += 1;
+                                inner.snapshot.round_index = inner.snapshot.score;
+                                let label = inner.memory_deck[a].label.clone();
+                                if inner.snapshot.memory_matched.len() >= deck_len {
+                                    inner.snapshot.completed = true;
+                                    inner.snapshot.feedback = localized_done_feedback(&mem.lang);
+                                    inner.snapshot.pending_sfx.push("win".into());
+                                    sfx_events.push("win".into());
+                                    status = "completed";
+                                    prompt_event = Some((
+                                        session_id,
+                                        inner.snapshot.round_id,
+                                        format!("Memory game won! Found all {} pairs.", mem.pairs.len()),
+                                        inner.snapshot.summary_json(),
+                                    ));
+                                } else {
+                                    inner.snapshot.feedback = localized_correct_feedback(&mem.lang);
+                                    inner.snapshot.pending_sfx.push("correct".into());
+                                    sfx_events.push("correct".into());
+                                    status = "matched";
+                                    if mem.host_mode != "sfx_only" {
+                                        prompt_event = Some((
+                                            session_id,
+                                            inner.snapshot.round_id,
+                                            format!("Matched pair: {label}!"),
+                                            inner.snapshot.summary_json(),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                inner.snapshot.feedback = localized_retry_feedback(&mem.lang);
+                                inner.snapshot.pending_sfx.push("wrong".into());
+                                sfx_events.push("wrong".into());
+                                status = "mismatch";
+                            }
+                        }
+
+                        inner.snapshot.latest_ui_state = json!({
+                            "action": "flip_card",
+                            "index": card_idx,
+                            "status": status,
+                            "matched_pairs": inner.snapshot.score,
+                        });
+                        if prompt_event.is_none() {
+                            state_event = Some((
+                                session_id,
+                                inner.snapshot.round_id,
+                                inner.snapshot.latest_ui_state.clone(),
+                            ));
+                        }
+                        json!({
+                            "status": status,
+                            "index": card_idx,
+                            "session": inner.snapshot.summary_json(),
+                        })
+                    }
+                    "hint_pair" => {
+                        let mut first_unmatched: Option<(usize, usize, String)> = None;
+                        for i in 0..inner.memory_deck.len() {
+                            if inner.snapshot.memory_matched.contains(&i) {
+                                continue;
+                            }
+                            for j in (i + 1)..inner.memory_deck.len() {
+                                if !inner.snapshot.memory_matched.contains(&j)
+                                    && inner.memory_deck[i].pair_id == inner.memory_deck[j].pair_id
+                                {
+                                    first_unmatched =
+                                        Some((i, j, inner.memory_deck[i].label.clone()));
+                                    break;
+                                }
+                            }
+                            if first_unmatched.is_some() {
+                                break;
+                            }
+                        }
+                        inner.snapshot.hint_shown = true;
+                        inner.snapshot.pending_sfx.push("tap".into());
+                        sfx_events.push("tap".into());
+                        if let Some((a, b, label)) = first_unmatched {
+                            inner.snapshot.feedback = format!("Try matching {label}!");
+                            json!({
+                                "status": "hint_pair",
+                                "indices": [a, b],
+                                "label": label,
+                                "session": inner.snapshot.summary_json(),
+                            })
+                        } else {
+                            json!({ "status": "no_pairs_left", "session": inner.snapshot.summary_json() })
+                        }
+                    }
+                    "restart" => {
+                        inner.snapshot.round_id += 1;
+                        inner.snapshot.score = 0;
+                        inner.snapshot.round_index = 0;
+                        inner.snapshot.completed = false;
+                        inner.snapshot.hint_shown = false;
+                        inner.snapshot.feedback.clear();
+                        inner.snapshot.memory_revealed.clear();
+                        inner.snapshot.memory_matched.clear();
+                        inner.memory_deck = build_memory_deck(&mem.pairs, inner.snapshot.round_id);
+                        inner.snapshot.pending_sfx.push("whoosh".into());
+                        sfx_events.push("whoosh".into());
+                        json!({ "status": "restarted", "session": inner.snapshot.summary_json() })
+                    }
+                    _ => return Err(format!("unsupported memory_grid command '{cmd}'")),
+                },
+                Some(FastPackPayload::SpotlightStory(story)) => {
+                    let s_idx = story
+                        .scenes
+                        .iter()
+                        .position(|s| s.id == inner.story_scene_id)
+                        .unwrap_or(0);
+                    match cmd.as_str() {
+                        "choose_branch" => {
+                            let scene = story
+                                .scenes
+                                .get(s_idx)
+                                .ok_or_else(|| "story scene missing".to_string())?;
+                            let chosen = if let Some(cid) = args
+                                .get("choice_id")
+                                .or_else(|| args.get("id"))
+                                .and_then(Value::as_str)
+                            {
+                                scene.choices.iter().find(|c| c.id == cid)
+                            } else if let Some(idx) = args.get("index").and_then(Value::as_u64) {
+                                scene.choices.get(idx as usize)
+                            } else {
+                                None
+                            }
+                            .ok_or_else(|| "story choice not found".to_string())?;
+
+                            inner.snapshot.round_id += 1;
+                            inner.snapshot.score += 1;
+                            let next_idx = chosen
+                                .next_scene_id
+                                .as_deref()
+                                .and_then(|nid| story.scenes.iter().position(|s| s.id == nid))
+                                .or_else(|| {
+                                    (s_idx + 1 < story.scenes.len()).then_some(s_idx + 1)
+                                });
+                            if let Some(nidx) = next_idx {
+                                inner.story_scene_id = story.scenes[nidx].id.clone();
+                                inner.snapshot.round_index = nidx as u32;
+                                inner.snapshot.completed = false;
+                                inner.snapshot.feedback = story.scenes[nidx].heading.clone();
+                                inner.snapshot.pending_sfx.push("whoosh".into());
+                                sfx_events.push("whoosh".into());
+                            } else {
+                                inner.snapshot.completed = true;
+                                inner.snapshot.pending_sfx.push("win".into());
+                                sfx_events.push("win".into());
+                            }
+                            let heading = story
+                                .scenes
+                                .iter()
+                                .find(|s| s.id == inner.story_scene_id)
+                                .map(|s| s.heading.clone())
+                                .unwrap_or_default();
+                            prompt_event = Some((
+                                session_id,
+                                inner.snapshot.round_id,
+                                format!("Story branch chosen: {}. Scene: {heading}", chosen.label),
+                                inner.snapshot.summary_json(),
+                            ));
+                            json!({
+                                "status": "branched",
+                                "choice_id": chosen.id,
+                                "scene_id": inner.story_scene_id,
+                                "session": inner.snapshot.summary_json(),
+                            })
+                        }
+                        "advance" => {
+                            inner.snapshot.round_id += 1;
+                            if s_idx + 1 < story.scenes.len() {
+                                inner.story_scene_id = story.scenes[s_idx + 1].id.clone();
+                                inner.snapshot.round_index = (s_idx + 1) as u32;
+                                inner.snapshot.pending_sfx.push("whoosh".into());
+                                sfx_events.push("whoosh".into());
+                            } else {
+                                inner.snapshot.completed = true;
+                                inner.snapshot.pending_sfx.push("win".into());
+                                sfx_events.push("win".into());
+                            }
+                            json!({
+                                "status": "advanced",
+                                "scene_id": inner.story_scene_id,
+                                "session": inner.snapshot.summary_json(),
+                            })
+                        }
+                        "restart" => {
+                            inner.snapshot.round_id += 1;
+                            inner.snapshot.score = 0;
+                            inner.snapshot.round_index = 0;
+                            inner.snapshot.completed = false;
+                            inner.snapshot.feedback.clear();
+                            if let Some(first) = story.scenes.first() {
+                                inner.story_scene_id = first.id.clone();
+                            }
+                            inner.snapshot.pending_sfx.push("whoosh".into());
+                            sfx_events.push("whoosh".into());
+                            json!({ "status": "restarted", "session": inner.snapshot.summary_json() })
+                        }
+                        _ => return Err(format!("unsupported spotlight_story command '{cmd}'")),
+                    }
+                }
+                None => {
+                    // Tier 2 creative HTML command passthrough.
+                    inner.snapshot.round_id += 1;
+                    inner.snapshot.latest_ui_state = json!({
+                        "last_command": cmd,
+                        "args": args,
+                    });
+                    state_event = Some((
+                        session_id,
+                        inner.snapshot.round_id,
+                        inner.snapshot.latest_ui_state.clone(),
+                    ));
+                    json!({
+                        "status": "dispatched",
+                        "command": cmd,
+                        "args": args,
+                        "round_id": inner.snapshot.round_id,
+                        "session": inner.snapshot.summary_json(),
+                    })
+                }
+            }
+        };
+
+        for cue in sfx_events {
+            sink.on_canvas_sfx(&cue);
+        }
+        if let Some((sid, rid, st)) = state_event {
+            sink.on_canvas_state(sid, rid, st);
+        }
+        if let Some((sid, rid, text, payload)) = prompt_event {
+            sink.on_canvas_prompt(sid, rid, text, payload);
+        }
+
+        Ok(result_json)
+    }
+
+    /// Handle an incoming `window.quack.emit(mode, payload)` message from WPE WebKit.
+    pub fn handle_bridge_event(
+        &self,
+        mode: &str,
+        round_id: Option<u64>,
+        text: Option<&str>,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let sink = self.voice_sink.read().unwrap().clone();
+        let (session_id, current_round_id) = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.snapshot.active {
+                return Ok(json!({ "status": "ignored_inactive" }));
+            }
+            if let Some(rid) = round_id {
+                if rid != inner.snapshot.round_id {
+                    return Ok(json!({
+                        "status": "stale_round",
+                        "expected_round_id": inner.snapshot.round_id,
+                        "received_round_id": rid,
+                    }));
+                }
+            }
+            inner.snapshot.latest_ui_state = payload.clone();
+            (inner.snapshot.session_id, inner.snapshot.round_id)
+        };
+
+        if mode == "prompt" {
+            let clean = sanitize_text(text.unwrap_or(""), 320);
+            if !clean.is_empty() {
+                if let Err(cat) = check_family_safe(&clean) {
+                    return Err(format!(
+                        "quack.policy.family_unsafe: bridge prompt blocked ({cat})"
+                    ));
+                }
+            }
+            sink.on_canvas_prompt(session_id, current_round_id, clean, payload);
+            Ok(json!({ "status": "prompt_forwarded", "round_id": current_round_id }))
+        } else {
+            sink.on_canvas_state(session_id, current_round_id, payload);
+            Ok(json!({ "status": "state_recorded", "round_id": current_round_id }))
+        }
+    }
+
+    /// Handle an incoming `window.quack.sfx(cue)` cue from WPE WebKit.
+    pub fn handle_bridge_sfx(&self, cue: &str) -> Result<(), String> {
+        validate_audio_cue(cue)?;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.snapshot.active {
+                inner.snapshot.pending_sfx.push(cue.trim().to_string());
+            }
+        }
+        let sink = self.voice_sink.read().unwrap().clone();
+        sink.on_canvas_sfx(cue.trim());
+        Ok(())
+    }
+
+    /// Report WPE WebKit `window.onerror` / `1500 ms` non-empty-paint health telemetry.
+    /// Enforces bounded **1-shot auto-heal**: repairs at most once, then renders a calm Mint error card.
+    pub async fn report_health(
+        self: &Arc<Self>,
+        ok: bool,
+        error: Option<&str>,
+        wait: bool,
+    ) -> Result<Value, String> {
+        if ok {
+            return Ok(json!({ "status": "healthy" }));
+        }
+        let err_msg = sanitize_text(error.unwrap_or("render_error"), 200);
+
+        let repair_ctx = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.snapshot.active {
+                return Ok(json!({ "status": "ignored_inactive" }));
+            }
+            let can_repair =
+                !inner.snapshot.repair_attempted && inner.snapshot.tier == "creative_html";
+            if !can_repair {
+                inner.snapshot.repair_attempted = true;
+                inner.snapshot.tier = "error".into();
+                inner.snapshot.feedback = err_msg.clone();
+                inner.snapshot.html = render_mint_error_card_html(
+                    &inner.snapshot.title,
+                    "This canvas ran into a hiccup. Tap Back to choose another activity.",
+                    &inner.snapshot.lang,
+                );
+                return Ok(json!({
+                    "status": "fallback_error_card",
+                    "repair_attempted": true,
+                    "error": err_msg,
+                }));
+            }
+            inner.snapshot.repair_attempted = true;
+            (
+                inner.snapshot.session_id,
+                inner.last_brief.clone(),
+                inner.snapshot.title.clone(),
+                inner.snapshot.lang.clone(),
+                inner.snapshot.html.clone(),
+            )
+        };
+
+        let (session_id, brief, title, lang, broken_html) = repair_ctx;
+        let job_id = format!("canvas-repair-{}", uuid::Uuid::new_v4().simple());
+        let cancel_flag = self.jobs.register(
+            job_id.clone(),
+            "canvas.repair",
+            format!("Repair {title}"),
+            "Repairing canvas",
+            0.3,
+            0,
+        );
+
+        let svc = Arc::clone(self);
+        let job_id_bg = job_id.clone();
+        let err_bg = err_msg.clone();
+        let handle = tokio::spawn(async move {
+            let generator = svc.generator.read().unwrap().clone();
+            let timeout = svc.generation_timeout;
+            let res = tokio::time::timeout(
+                timeout,
+                generator.repair_creative_canvas(CreativeRepairRequest {
+                    brief,
+                    title: title.clone(),
+                    lang: lang.clone(),
+                    broken_html,
+                    error_message: err_bg,
+                }),
+            )
+            .await
+            .map_err(|_| "repair timed out".to_string())
+            .and_then(|r| r)
+            .and_then(|repaired| {
+                if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("cancelled".into());
+                }
+                let wrapped = sanitize_and_wrap_creative_html(&repaired)?;
+                Ok((repaired, wrapped))
+            });
+
+            match res {
+                Ok((repaired, wrapped)) => {
+                    let mut inner = svc.inner.lock().unwrap();
+                    if inner.snapshot.active && inner.snapshot.session_id == session_id {
+                        inner.snapshot.html = wrapped;
+                        inner.snapshot.commands = repaired.commands;
+                        inner.snapshot.round_id += 1;
+                        inner.snapshot.feedback.clear();
+                    }
+                    svc.jobs.mark_ready(&job_id_bg, title);
+                    Ok(json!({ "status": "repaired", "repair_attempted": true }))
+                }
+                Err(err) => {
+                    {
+                        let mut inner = svc.inner.lock().unwrap();
+                        if inner.snapshot.active && inner.snapshot.session_id == session_id {
+                            inner.snapshot.tier = "error".into();
+                            inner.snapshot.feedback = err.clone();
+                            inner.snapshot.html = render_mint_error_card_html(
+                                &inner.snapshot.title,
+                                "This canvas could not load cleanly. Tap Back to try another one.",
+                                &inner.snapshot.lang,
+                            );
+                        }
+                    }
+                    svc.jobs.mark_failed(&job_id_bg, err.clone());
+                    Ok(json!({
+                        "status": "fallback_error_card",
+                        "repair_attempted": true,
+                        "error": err,
+                    }))
+                }
+            }
+        });
+
+        if wait {
+            return handle
+                .await
+                .map_err(|e| format!("canvas repair join error: {e}"))?;
+        }
+        Ok(json!({
+            "status": "repair_started",
+            "job_id": job_id,
+            "repair_attempted": true,
+        }))
+    }
+
+    /// Save (and optionally pin) the active Canvas session into `CanvasPackIndex`.
+    pub fn save_active_pack(
+        &self,
+        title_override: Option<&str>,
+        pinned: Option<bool>,
+        tags: Option<&str>,
+    ) -> Result<CanvasPackRecord, String> {
+        let (pack_id, title, tier, template_kind, lang, mut html, mut payload, current_pinned) = {
+            let inner = self.inner.lock().unwrap();
+            if !inner.snapshot.active || inner.snapshot.html.is_empty() {
+                return Err("no active canvas session to save".into());
+            }
+            if inner.snapshot.tier == "error" {
+                return Err("cannot save an error canvas card".into());
+            }
+            let title = title_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&inner.snapshot.title)
+                .to_string();
+            let id = inner
+                .snapshot
+                .pack_id
+                .clone()
+                .filter(|p| !p.starts_with("builtin-"))
+                .unwrap_or_else(|| slugify_pack_id(&title));
+            (
+                id,
+                title,
+                if inner.snapshot.tier == "builtin_template" {
+                    "fast_pack".to_string()
+                } else {
+                    inner.snapshot.tier.clone()
+                },
+                inner.snapshot.template_kind,
+                inner.snapshot.lang.clone(),
+                inner.snapshot.html.clone(),
+                inner.snapshot.payload.clone(),
+                inner.snapshot.pinned,
+            )
+        };
+
+        if let Some(ref mut p) = payload {
+            if p.title() != title {
+                p.set_title(title.clone());
+                if let Ok(rendered) = render_template_html(p) {
+                    html = rendered;
+                }
+            }
+        }
+
+        let pin = pinned.unwrap_or(current_pinned || true);
+        let tag_str = tags.unwrap_or("");
+        let record = self.pack_index.save_pack(
+            &pack_id,
+            &title,
+            &tier,
+            template_kind,
+            &lang,
+            tag_str,
+            pin,
+            &html,
+            payload.as_ref(),
+        )?;
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.snapshot.active {
+                inner.snapshot.pack_id = Some(record.id.clone());
+                inner.snapshot.pinned = record.pinned;
+                inner.snapshot.title = record.title.clone();
+            }
+        }
+        Ok(record)
+    }
+
+    pub fn toggle_pin(&self, pack_id: &str, pinned: bool) -> Result<CanvasPackRecord, String> {
+        let rec = self.pack_index.set_pinned(pack_id, pinned)?;
+        let mut inner = self.inner.lock().unwrap();
+        if inner.snapshot.pack_id.as_deref() == Some(pack_id) {
+            inner.snapshot.pinned = rec.pinned;
+        }
+        Ok(rec)
+    }
+
+    /// Close the active Canvas stage, cancel pending Canvas jobs, and free HTML/payload buffers (`0 MiB` idle).
+    pub fn close(&self) -> Value {
+        let active_jobs = self.jobs.list(None, None).jobs;
+        for job in active_jobs {
+            if job.status.is_active() && job.kind.starts_with("canvas.") {
+                let _ = self.jobs.cancel(&job.job_id);
+            }
+        }
+
+        let mut inner = self.inner.lock().unwrap();
+        let was_active = inner.snapshot.active;
+        let prev_title = inner.snapshot.title.clone();
+        inner.snapshot = CanvasSessionSnapshot::default();
+        inner.memory_deck.clear();
+        inner.story_scene_id.clear();
+        inner.last_brief.clear();
+        inner.narration_summary.clear();
+
+        json!({
+            "closed": true,
+            "was_active": was_active,
+            "previous_title": prev_title,
+        })
+    }
+
+    fn ensure_not_sleep(&self) -> Result<(), String> {
+        if self.current_focus_mode() == FocusMode::Sleep {
+            return Err(
+                "quack.focus.sleep_locked: Play and Canvas are paused during Sleep focus"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn check_job_concurrency_cap(&self) -> Result<(), String> {
+        let active_canvas_jobs = self
+            .jobs
+            .list(None, None)
+            .jobs
+            .into_iter()
+            .filter(|j| j.status.is_active() && j.kind.starts_with("canvas."))
+            .count();
+        if active_canvas_jobs >= MAX_CONCURRENT_CANVAS_JOBS {
+            return Err(format!(
+                "quack.canvas.busy: at most {MAX_CONCURRENT_CANVAS_JOBS} concurrent canvas jobs allowed"
+            ));
+        }
+        Ok(())
+    }
+
+    fn activate_fast_pack(
+        &self,
+        payload: FastPackPayload,
+        html: String,
+        tier: &str,
+        pack_id: Option<String>,
+        pinned: bool,
+        brief: String,
+    ) -> CanvasSessionSnapshot {
+        let sink = self.voice_sink.read().unwrap().clone();
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.next_session_id += 1;
+            let session_id = inner.next_session_id;
+            let lang = payload.lang().to_string();
+            let rtl = lang == "he";
+            let commands = payload.default_commands();
+            let total_rounds = payload.total_steps();
+
+            let mut pending_sfx = vec!["whoosh".to_string()];
+            inner.memory_deck.clear();
+            inner.story_scene_id.clear();
+
+            match &payload {
+                FastPackPayload::ChoiceQuiz(q) => {
+                    if let Some(cue) = q.rounds.first().and_then(|r| r.audio_cue.clone()) {
+                        pending_sfx.push(cue);
+                    }
+                }
+                FastPackPayload::MemoryGrid(m) => {
+                    inner.memory_deck = build_memory_deck(&m.pairs, session_id);
+                }
+                FastPackPayload::SpotlightStory(s) => {
+                    if let Some(first) = s.scenes.first() {
+                        inner.story_scene_id = first.id.clone();
+                        if let Some(ref cue) = first.audio_cue {
+                            pending_sfx.push(cue.clone());
+                        }
+                    }
+                }
+            }
+
+            inner.last_brief = brief;
+            inner.narration_summary = format!("Started {}.", payload.title());
+            inner.snapshot = CanvasSessionSnapshot {
+                active: true,
+                session_id,
+                round_id: 1,
+                tier: tier.to_string(),
+                title: payload.title().to_string(),
+                subtitle: payload.subtitle().to_string(),
+                lang,
+                rtl,
+                template_kind: Some(payload.template_kind()),
+                pack_id,
+                pinned,
+                html,
+                payload: Some(payload),
+                commands,
+                score: 0,
+                total_rounds,
+                round_index: 0,
+                feedback: String::new(),
+                completed: false,
+                repair_attempted: false,
+                latest_ui_state: json!({ "action": "opened" }),
+                pending_sfx,
+                memory_revealed: Vec::new(),
+                memory_matched: Vec::new(),
+                hint_shown: false,
+            };
+            inner.snapshot.clone()
+        };
+
+        for cue in &snap.pending_sfx {
+            sink.on_canvas_sfx(cue);
+        }
+        sink.on_canvas_state(snap.session_id, snap.round_id, snap.latest_ui_state.clone());
+        snap
+    }
+
+    fn activate_creative_html(
+        &self,
+        creative: CreativeCanvasPayload,
+        wrapped_html: String,
+        pack_id: Option<String>,
+        pinned: bool,
+        brief: String,
+    ) -> CanvasSessionSnapshot {
+        let sink = self.voice_sink.read().unwrap().clone();
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.next_session_id += 1;
+            let session_id = inner.next_session_id;
+            let lang = normalize_canvas_lang(&creative.lang).to_string();
+            let rtl = lang == "he";
+            inner.memory_deck.clear();
+            inner.story_scene_id.clear();
+            inner.last_brief = brief;
+            inner.narration_summary = creative.narration_summary.clone();
+            inner.snapshot = CanvasSessionSnapshot {
+                active: true,
+                session_id,
+                round_id: 1,
+                tier: "creative_html".to_string(),
+                title: creative.title,
+                subtitle: creative.narration_summary,
+                lang,
+                rtl,
+                template_kind: None,
+                pack_id,
+                pinned,
+                html: wrapped_html,
+                payload: None,
+                commands: creative.commands,
+                score: 0,
+                total_rounds: 0,
+                round_index: 0,
+                feedback: String::new(),
+                completed: false,
+                repair_attempted: false,
+                latest_ui_state: json!({ "action": "opened" }),
+                pending_sfx: vec!["whoosh".to_string()],
+                memory_revealed: Vec::new(),
+                memory_matched: Vec::new(),
+                hint_shown: false,
+            };
+            inner.snapshot.clone()
+        };
+
+        sink.on_canvas_sfx("whoosh");
+        sink.on_canvas_state(snap.session_id, snap.round_id, snap.latest_ui_state.clone());
+        snap
+    }
+}
+
+fn builtin_library_items(lang: &str) -> Vec<CanvasLibraryItem> {
+    match lang {
+        "he" => vec![
+            CanvasLibraryItem {
+                id: BUILTIN_GUESS_SOUND_ID.into(),
+                title: "נחשו את הקול".into(),
+                subtitle: "חידון צלילים ותמונות".into(),
+                tier: "builtin_template".into(),
+                template_kind: "choice_quiz".into(),
+                lang: "he".into(),
+                badge: "לא מקוון".into(),
+                pinned: true,
+                builtin: true,
+            },
+            CanvasLibraryItem {
+                id: BUILTIN_SOUND_MEMORY_ID.into(),
+                title: "זיכרון קולות".into(),
+                subtitle: "מצאו זוגות של תמונות וקולות".into(),
+                tier: "builtin_template".into(),
+                template_kind: "memory_grid".into(),
+                lang: "he".into(),
+                badge: "לא מקוון".into(),
+                pinned: true,
+                builtin: true,
+            },
+            CanvasLibraryItem {
+                id: BUILTIN_DUCK_STORY_ID.into(),
+                title: "הרפתקת הברווזון".into(),
+                subtitle: "סיפור אינטראקטיבי עם בחירות".into(),
+                tier: "builtin_template".into(),
+                template_kind: "spotlight_story".into(),
+                lang: "he".into(),
+                badge: "סיפור".into(),
+                pinned: true,
+                builtin: true,
+            },
+        ],
+        "ru" => vec![
+            CanvasLibraryItem {
+                id: BUILTIN_GUESS_SOUND_ID.into(),
+                title: "Угадай звук".into(),
+                subtitle: "Викторина со звуками и картинками".into(),
+                tier: "builtin_template".into(),
+                template_kind: "choice_quiz".into(),
+                lang: "ru".into(),
+                badge: "Офлайн".into(),
+                pinned: true,
+                builtin: true,
+            },
+            CanvasLibraryItem {
+                id: BUILTIN_SOUND_MEMORY_ID.into(),
+                title: "Звуковая память".into(),
+                subtitle: "Найди парные карточки".into(),
+                tier: "builtin_template".into(),
+                template_kind: "memory_grid".into(),
+                lang: "ru".into(),
+                badge: "Офлайн".into(),
+                pinned: true,
+                builtin: true,
+            },
+            CanvasLibraryItem {
+                id: BUILTIN_DUCK_STORY_ID.into(),
+                title: "Приключение утёнка".into(),
+                subtitle: "Интерактивная сказка с выбором".into(),
+                tier: "builtin_template".into(),
+                template_kind: "spotlight_story".into(),
+                lang: "ru".into(),
+                badge: "Сказка".into(),
+                pinned: true,
+                builtin: true,
+            },
+        ],
+        _ => vec![
+            CanvasLibraryItem {
+                id: BUILTIN_GUESS_SOUND_ID.into(),
+                title: "Guess the Sound".into(),
+                subtitle: "Listen and match the picture".into(),
+                tier: "builtin_template".into(),
+                template_kind: "choice_quiz".into(),
+                lang: "en".into(),
+                badge: "Offline".into(),
+                pinned: true,
+                builtin: true,
+            },
+            CanvasLibraryItem {
+                id: BUILTIN_SOUND_MEMORY_ID.into(),
+                title: "Sound Memory".into(),
+                subtitle: "Flip cards and find pairs".into(),
+                tier: "builtin_template".into(),
+                template_kind: "memory_grid".into(),
+                lang: "en".into(),
+                badge: "Offline".into(),
+                pinned: true,
+                builtin: true,
+            },
+            CanvasLibraryItem {
+                id: BUILTIN_DUCK_STORY_ID.into(),
+                title: "Little Duck's Story".into(),
+                subtitle: "Interactive choose-your-path tale".into(),
+                tier: "builtin_template".into(),
+                template_kind: "spotlight_story".into(),
+                lang: "en".into(),
+                badge: "Story".into(),
+                pinned: true,
+                builtin: true,
+            },
+        ],
+    }
+}
+
+fn match_builtin_shortcut(brief: &str) -> Option<&'static str> {
+    let lower = brief.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "guess the sound" | "sound quiz" | "animal sound quiz" | "נחשו את הקול" | "угадай звук"
+    ) {
+        return Some(BUILTIN_GUESS_SOUND_ID);
+    }
+    if matches!(
+        lower.as_str(),
+        "sound memory" | "memory game" | "זיכרון קולות" | "звуковая память"
+    ) {
+        return Some(BUILTIN_SOUND_MEMORY_ID);
+    }
+    if matches!(
+        lower.as_str(),
+        "duck story"
+            | "little duck story"
+            | "the little duck's adventure"
+            | "הרפתקת הברווזון"
+            | "приключение утёнка"
+    ) {
+        return Some(BUILTIN_DUCK_STORY_ID);
+    }
+    None
+}
+
+fn build_memory_deck(pairs: &[MemoryPair], seed: u64) -> Vec<MemoryCardSlot> {
+    let mut deck = Vec::with_capacity(pairs.len() * 2);
+    for pair in pairs {
+        for _ in 0..2 {
+            deck.push(MemoryCardSlot {
+                pair_id: pair.id.clone(),
+                label: pair.label.clone(),
+                audio_cue: pair.audio_cue.clone(),
+            });
+        }
+    }
+    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(17);
+    for j in (1..deck.len()).rev() {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let k = ((s >> 33) as usize) % (j + 1);
+        deck.swap(j, k);
+    }
+    deck
+}
+
+fn resolve_choice<'a>(choices: &'a [ChoiceOption], args: &Value) -> Option<&'a ChoiceOption> {
+    if let Some(id) = args
+        .get("id")
+        .or_else(|| args.get("choice_id"))
+        .and_then(Value::as_str)
+    {
+        if let Some(found) = choices.iter().find(|c| c.id.eq_ignore_ascii_case(id)) {
+            return Some(found);
+        }
+        if let Some(found) = choices.iter().find(|c| c.label.eq_ignore_ascii_case(id)) {
+            return Some(found);
+        }
+    }
+    if let Some(idx) = args.get("index").and_then(Value::as_u64) {
+        return choices.get(idx as usize);
+    }
+    None
+}
+
+fn localized_correct_feedback(lang: &str) -> String {
+    match lang {
+        "he" => "כל הכבוד!".into(),
+        "ru" => "Молодец!".into(),
+        _ => "Great job!".into(),
+    }
+}
+
+fn localized_retry_feedback(lang: &str) -> String {
+    match lang {
+        "he" => "כמעט! נסו עוד אחד.".into(),
+        "ru" => "Почти! Попробуй ещё раз.".into(),
+        _ => "Nice try! Pick another one.".into(),
+    }
+}
+
+fn localized_done_feedback(lang: &str) -> String {
+    match lang {
+        "he" => "כל הכבוד! סיימתם!".into(),
+        "ru" => "Ура! Всё готово!".into(),
+        _ => "All done! Awesome job!".into(),
+    }
+}
+
+fn slugify_pack_id(title: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let base = if trimmed.is_empty() { "pack" } else { trimmed };
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    format!("{base}-{suffix}")
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn canvas_tool_err(msg: impl Into<String>) -> AdkError {
+    let text = msg.into();
+    let (category, code) = if text.contains("quack.focus.sleep_locked") {
+        (ErrorCategory::Forbidden, "quack.focus.sleep_locked")
+    } else if text.contains("quack.policy.family_unsafe") {
+        (ErrorCategory::Forbidden, "quack.policy.family_unsafe")
+    } else if text.contains("not found") {
+        (ErrorCategory::NotFound, "quack.canvas.not_found")
+    } else {
+        (ErrorCategory::InvalidInput, "quack.canvas.invalid_input")
+    };
+    AdkError::new(ErrorComponent::Tool, category, code, text)
+}
+
+struct CanvasSchemaTool {
+    inner: FunctionTool,
+    schema: Value,
+}
+
+#[async_trait]
+impl Tool for CanvasSchemaTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+    fn parameters_schema(&self) -> Option<Value> {
+        Some(self.schema.clone())
+    }
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+    fn is_concurrency_safe(&self) -> bool {
+        self.inner.is_concurrency_safe()
+    }
+    async fn execute(
+        &self,
+        ctx: Arc<dyn adk_core::ToolContext>,
+        args: Value,
+    ) -> adk_core::Result<Value> {
+        self.inner.execute(ctx, args).await
+    }
+}
+
+trait CanvasFunctionToolSchemaExt {
+    fn with_parameters_schema_value(self, schema: Value) -> CanvasSchemaTool;
+}
+
+impl CanvasFunctionToolSchemaExt for FunctionTool {
+    fn with_parameters_schema_value(self, schema: Value) -> CanvasSchemaTool {
+        CanvasSchemaTool { inner: self, schema }
+    }
+}
+
+/// Build the 5 canonical `canvas.*` tools (`canvas.list`, `canvas.show`, `canvas.interact`,
+/// `canvas.save`, `canvas.close`) ready for `QuackRuntime` registration.
+pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(5);
+
+    // 1. canvas.list
+    {
+        let svc = Arc::clone(&service);
+        tools.push(Arc::new(
+            FunctionTool::new(
+                "canvas.list",
+                "List built-in offline mini-games and saved Canvas Packs (supports EN/HE/RU FTS5 search).",
+                move |_tctx, args| {
+                    let svc = Arc::clone(&svc);
+                    async move {
+                        let query = args.get("query").and_then(Value::as_str);
+                        let lang = args.get("lang").and_then(Value::as_str).unwrap_or("en");
+                        let limit = args
+                            .get("limit")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(24)
+                            .clamp(1, 100) as usize;
+                        let items = svc
+                            .list_library(query, lang, limit)
+                            .map_err(canvas_tool_err)?;
+                        Ok(json!({
+                            "items": items,
+                            "active": svc.snapshot().active,
+                        }))
+                    }
+                },
+            )
+            .with_read_only(true)
+            .with_concurrency_safe(true)
+            .with_parameters_schema_value(json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional FTS5 search query across EN/HE/RU packs." },
+                    "lang": { "type": "string", "enum": ["en", "he", "ru"], "description": "Preferred UI language." },
+                    "limit": { "type": "integer", "description": "Max saved packs to return (1-100)." }
+                }
+            })),
+        ));
+    }
+
+    // 2. canvas.show
+    {
+        let svc = Arc::clone(&service);
+        tools.push(Arc::new(
+            FunctionTool::new(
+                "canvas.show",
+                "Open a built-in mini-game or saved Canvas Pack immediately, or generate a new Fast-Path quiz/memory/story Pack or Creative HTML Canvas.",
+                move |_tctx, args| {
+                    let svc = Arc::clone(&svc);
+                    async move {
+                        let template_kind = args
+                            .get("template_kind")
+                            .or_else(|| args.get("template"))
+                            .and_then(Value::as_str)
+                            .map(|s| {
+                                TemplateKind::parse(s).ok_or_else(|| {
+                                    canvas_tool_err(format!("unknown template_kind '{s}'"))
+                                })
+                            })
+                            .transpose()?;
+                        let req = CanvasShowRequest {
+                            pack_id: args
+                                .get("pack_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            brief: args
+                                .get("brief")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            template_kind,
+                            lang: args.get("lang").and_then(Value::as_str).map(str::to_string),
+                            age_band: args
+                                .get("age_band")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            character_id: args
+                                .get("character_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            creative: args
+                                .get("creative")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            update_current: args
+                                .get("update_current")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            force_new: args
+                                .get("force_new")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            wait: args.get("wait").and_then(Value::as_bool).unwrap_or(false),
+                        };
+                        svc.show(req).await.map_err(canvas_tool_err)
+                    }
+                },
+            )
+            .with_parameters_schema_value(json!({
+                "type": "object",
+                "properties": {
+                    "pack_id": { "type": "string", "description": "Built-in ID (builtin-guess-sound, builtin-sound-memory, builtin-duck-story) or saved pack ID." },
+                    "brief": { "type": "string", "description": "Topic or creative brief when generating a new activity or canvas." },
+                    "template_kind": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"], "description": "Fast-Path template kind." },
+                    "lang": { "type": "string", "enum": ["en", "he", "ru"], "description": "Activity language." },
+                    "age_band": { "type": "string", "enum": ["toddler", "early", "older"], "description": "Kid difficulty level." },
+                    "creative": { "type": "boolean", "description": "Use Tier 2 Creative HTML generation instead of a Fast-Path template." },
+                    "update_current": { "type": "boolean", "description": "Modify the currently displayed Creative HTML canvas." },
+                    "force_new": { "type": "boolean", "description": "Bypass FTS5 cache and generate a fresh pack." },
+                    "wait": { "type": "boolean", "description": "Wait synchronously for generation completion (CLI/tests)." }
+                }
+            })),
+        ));
+    }
+
+    // 3. canvas.interact
+    {
+        let svc = Arc::clone(&service);
+        tools.push(Arc::new(
+            FunctionTool::new(
+                "canvas.interact",
+                "Send an interactive command to the active Canvas or mini-game with monotonic round_id fencing.",
+                move |_tctx, args| {
+                    let svc = Arc::clone(&svc);
+                    async move {
+                        let command = args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| canvas_tool_err("canvas.interact requires command"))?;
+                        let round_id = args.get("round_id").and_then(Value::as_u64);
+                        let cmd_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                        svc.interact(command, cmd_args, round_id)
+                            .map_err(canvas_tool_err)
+                    }
+                },
+            )
+            .with_parameters_schema_value(json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Command name (e.g. select_answer, next_round, show_hint, replay_sound, flip_card, hint_pair, choose_branch, advance, restart)." },
+                    "round_id": { "type": "integer", "description": "Optional monotonic round_id for stale-turn fencing." },
+                    "args": {
+                        "type": "object",
+                        "description": "Optional command parameters.",
+                        "properties": {
+                            "id": { "type": "string", "description": "Option or card ID." },
+                            "choice_id": { "type": "string", "description": "Quiz or story choice ID." },
+                            "index": { "type": "integer", "description": "Zero-based option or card index." },
+                            "target": { "type": "string", "description": "Optional target element or group." },
+                            "value": { "type": "string", "description": "Optional parameter value." },
+                            "label": { "type": "string", "description": "Optional label hint." }
+                        }
+                    }
+                },
+                "required": ["command"]
+            })),
+        ));
+    }
+
+    // 4. canvas.save
+    {
+        let svc = Arc::clone(&service);
+        tools.push(Arc::new(
+            FunctionTool::new(
+                "canvas.save",
+                "Save or pin the active Canvas as an offline SQLite FTS5 Canvas Pack, or toggle pin on an existing pack.",
+                move |_tctx, args| {
+                    let svc = Arc::clone(&svc);
+                    async move {
+                        let pinned = args.get("pinned").and_then(Value::as_bool);
+                        if let Some(pid) = args.get("pack_id").and_then(Value::as_str) {
+                            let rec = svc
+                                .toggle_pin(pid, pinned.unwrap_or(true))
+                                .map_err(canvas_tool_err)?;
+                            return Ok(json!({ "saved": true, "pack": rec }));
+                        }
+                        let title = args.get("title").and_then(Value::as_str);
+                        let tags = args.get("tags").and_then(Value::as_str);
+                        let rec = svc
+                            .save_active_pack(title, pinned, tags)
+                            .map_err(canvas_tool_err)?;
+                        Ok(json!({ "saved": true, "pack": rec }))
+                    }
+                },
+            )
+            .with_parameters_schema_value(json!({
+                "type": "object",
+                "properties": {
+                    "pack_id": { "type": "string", "description": "Optional existing saved pack ID to pin or unpin." },
+                    "title": { "type": "string", "description": "Optional title override when saving the active canvas." },
+                    "tags": { "type": "string", "description": "Optional searchable tags (EN/HE/RU)." },
+                    "pinned": { "type": "boolean", "description": "Pin state (defaults to true)." }
+                }
+            })),
+        ));
+    }
+
+    // 5. canvas.close
+    {
+        let svc = Arc::clone(&service);
+        tools.push(Arc::new(
+            FunctionTool::new(
+                "canvas.close",
+                "Close the active Canvas stage, cancel pending generation jobs, and free idle memory.",
+                move |_tctx, _args| {
+                    let svc = Arc::clone(&svc);
+                    async move { Ok(svc.close()) }
+                },
+            )
+            .with_parameters_schema_value(json!({
+                "type": "object",
+                "properties": {}
+            })),
+        ));
+    }
+
+    tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{CallerPrincipal, QuackToolContext};
+
+    fn make_service() -> (tempfile::TempDir, Arc<CanvasService>, Arc<RecordingCanvasVoiceSink>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("canvas_packs.db");
+        let packs_dir = dir.path().join("canvas_packs");
+        let index = Arc::new(CanvasPackIndex::open(&db_path, packs_dir).unwrap());
+        let sounds = Arc::new(PackIndex::open_in_memory().unwrap());
+        let jobs = Arc::new(JobRegistry::new());
+        let svc = Arc::new(CanvasService::new(index, sounds, jobs));
+        let sink = Arc::new(RecordingCanvasVoiceSink::default());
+        svc.set_voice_sink(sink.clone());
+        (dir, svc, sink)
+    }
+
+    #[test]
+    fn tier0_sounds_quiz_and_memory_and_story_playthrough_with_round_fencing() {
+        let (_dir, svc, sink) = make_service();
+        let lib = svc.list_library(None, "en", 20).unwrap();
+        assert!(lib.iter().any(|i| i.id == BUILTIN_GUESS_SOUND_ID));
+        assert!(lib.iter().any(|i| i.id == BUILTIN_SOUND_MEMORY_ID));
+        assert!(lib.iter().any(|i| i.id == BUILTIN_DUCK_STORY_ID));
+
+        // Play through Guess the Sound deterministically.
+        let snap = svc
+            .open_builtin_or_pack(BUILTIN_GUESS_SOUND_ID, "en", Some("alfred"))
+            .unwrap();
+        assert!(snap.active);
+        assert_eq!(snap.round_id, 1);
+        assert!(snap.html.contains("quack-asset://sounds/"));
+
+        // Stale round_id is fenced and rejected cleanly.
+        let stale = svc
+            .interact("select_answer", json!({ "index": 0 }), Some(999))
+            .unwrap();
+        assert_eq!(stale["status"], "stale_round");
+        assert_eq!(svc.snapshot().score, 0);
+
+        // Answer every round correctly using payload truth.
+        let total = snap.total_rounds;
+        for _ in 0..total {
+            let cur = svc.snapshot();
+            let round = match cur.payload.as_ref().unwrap() {
+                FastPackPayload::ChoiceQuiz(q) => q.rounds[cur.round_index as usize].clone(),
+                _ => unreachable!(),
+            };
+            let res = svc
+                .interact(
+                    "select_answer",
+                    json!({ "id": round.correct_choice_id }),
+                    Some(cur.round_id),
+                )
+                .unwrap();
+            assert_eq!(res["status"], "correct");
+        }
+        assert!(svc.snapshot().completed);
+        assert_eq!(svc.snapshot().score, total);
+        assert!(!sink.prompts.lock().unwrap().is_empty());
+
+        // Play through Sound Memory (SfxOnly flips produce zero prompt spam until win).
+        sink.prompts.lock().unwrap().clear();
+        let mem_snap = svc
+            .open_builtin_or_pack(BUILTIN_SOUND_MEMORY_ID, "en", None)
+            .unwrap();
+        assert!(mem_snap.active);
+        let deck = svc.memory_deck_cards();
+        assert_eq!(deck.len() % 2, 0);
+        let mut matched_pairs = std::collections::HashSet::new();
+        for (i, pid, _) in &deck {
+            if matched_pairs.contains(pid) {
+                continue;
+            }
+            let partner = deck
+                .iter()
+                .find(|(j, p2, _)| j != i && p2 == pid)
+                .unwrap()
+                .0;
+            let _ = svc.interact("flip_card", json!({ "index": *i }), None).unwrap();
+            let res = svc
+                .interact("flip_card", json!({ "index": partner }), None)
+                .unwrap();
+            assert!(matches!(
+                res["status"].as_str(),
+                Some("matched") | Some("completed")
+            ));
+            matched_pairs.insert(pid.clone());
+        }
+        assert!(svc.snapshot().completed);
+        assert_eq!(sink.prompts.lock().unwrap().len(), 1); // Only on win!
+
+        // Story branching.
+        let story = svc
+            .open_builtin_or_pack(BUILTIN_DUCK_STORY_ID, "he", None)
+            .unwrap();
+        assert!(story.rtl);
+        let branch = svc
+            .interact("choose_branch", json!({ "choice_id": "pond" }), Some(1))
+            .unwrap();
+        assert_eq!(branch["status"], "branched");
+        assert_eq!(branch["scene_id"], "pond");
+    }
+
+    #[tokio::test]
+    async fn sleep_focus_lockout_and_family_safe_rejection() {
+        let (_dir, svc, _sink) = make_service();
+        let _ = svc
+            .open_builtin_or_pack(BUILTIN_GUESS_SOUND_ID, "en", None)
+            .unwrap();
+        assert!(svc.snapshot().active);
+
+        // Engaging Sleep closes active session and locks new launches.
+        svc.set_focus_mode(FocusMode::Sleep);
+        assert!(!svc.snapshot().active);
+        assert!(svc.snapshot().html.is_empty());
+
+        let err = svc
+            .open_builtin_or_pack(BUILTIN_GUESS_SOUND_ID, "en", None)
+            .unwrap_err();
+        assert!(err.contains("quack.focus.sleep_locked"));
+
+        let show_err = svc
+            .show(CanvasShowRequest {
+                brief: Some("space quiz".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(show_err.contains("quack.focus.sleep_locked"));
+
+        // Wake back up and verify unsafe brief is rejected before job creation.
+        svc.set_focus_mode(FocusMode::Off);
+        let unsafe_err = svc
+            .show(CanvasShowRequest {
+                brief: Some("a game about graphic violence and murder".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(unsafe_err.contains("quack.policy.family_unsafe"));
+    }
+
+    #[tokio::test]
+    async fn bounded_one_shot_auto_heal_never_loops() {
+        let (_dir, svc, _sink) = make_service();
+        let shown = svc
+            .show(CanvasShowRequest {
+                brief: Some("volcano simulation".into()),
+                creative: true,
+                wait: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(shown["status"], "shown");
+        assert!(!svc.snapshot().repair_attempted);
+
+        // First error triggers 1-shot repair pass and succeeds.
+        let r1 = svc
+            .report_health(false, Some("ReferenceError: x is not defined"), true)
+            .await
+            .unwrap();
+        assert_eq!(r1["status"], "repaired");
+        assert!(svc.snapshot().repair_attempted);
+        assert_eq!(svc.snapshot().tier, "creative_html");
+
+        // Second error NEVER loops — drops cleanly into Mint fallback error card.
+        let r2 = svc
+            .report_health(false, Some("empty_paint"), true)
+            .await
+            .unwrap();
+        assert_eq!(r2["status"], "fallback_error_card");
+        assert_eq!(svc.snapshot().tier, "error");
+        assert!(svc.snapshot().html.contains("default-src 'none'"));
+    }
+
+    #[tokio::test]
+    async fn fts5_save_search_pin_reload_and_path_traversal_rejection() {
+        let (dir, svc, _sink) = make_service();
+        let _ = svc
+            .show(CanvasShowRequest {
+                brief: Some("Solar System Quiz".into()),
+                lang: Some("he".into()),
+                wait: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let saved = svc
+            .save_active_pack(Some("חידון חלל"), Some(true), Some("space planets כוכבים"))
+            .unwrap();
+        assert!(saved.pinned);
+        assert_eq!(saved.lang, "he");
+
+        // FTS5 multilingual search finds it cleanly.
+        let found = svc.pack_index().search("כוכבים", 10).unwrap();
+        assert_eq!(found.matches.len(), 1);
+        assert_eq!(found.matches[0].id, saved.id);
+
+        // Reload saved pack offline.
+        svc.close();
+        assert!(!svc.snapshot().active);
+        let reloaded = svc.open_builtin_or_pack(&saved.id, "he", None).unwrap();
+        assert!(reloaded.active);
+        assert_eq!(reloaded.title, "חידון חלל");
+        assert!(reloaded.rtl);
+
+        // Path traversal & symlink escapes are strictly rejected.
+        assert!(svc.pack_index().resolve_contained_path("../escape.html").is_err());
+        assert!(svc.pack_index().resolve_contained_path("/etc/passwd").is_err());
+        assert!(svc.pack_index().resolve_contained_path("sub/a.html").is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.html");
+            fs::write(&outside, "secret").unwrap();
+            let link_path = svc.pack_index().packs_dir().join("evil-link.html");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+            assert!(svc.pack_index().resolve_contained_path("evil-link.html").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn all_five_canonical_canvas_tools_work_end_to_end() {
+        let (_dir, svc, _sink) = make_service();
+        let tools = canvas_tools(Arc::clone(&svc));
+        assert_eq!(tools.len(), 5);
+        let find = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name() == name)
+                .cloned()
+                .expect(name)
+        };
+
+        let ctx = |name: &str, args: Value| -> Arc<dyn adk_core::ToolContext> {
+            Arc::new(QuackToolContext::new(CallerPrincipal::TouchUi, name, args))
+        };
+
+        // 1. canvas.list
+        let list_res = find("canvas.list")
+            .execute(ctx("canvas.list", json!({})), json!({}))
+            .await
+            .unwrap();
+        assert!(list_res["items"].as_array().unwrap().len() >= 3);
+
+        // 2. canvas.show (fast-path async with wait=true)
+        let show_args = json!({ "brief": "Planet Quiz", "template_kind": "choice_quiz", "wait": true });
+        let show_res = find("canvas.show")
+            .execute(ctx("canvas.show", show_args.clone()), show_args)
+            .await
+            .unwrap();
+        assert_eq!(show_res["status"], "shown");
+
+        // 3. canvas.interact
+        let interact_args = json!({ "command": "select_answer", "round_id": 1, "args": { "id": "mars" } });
+        let interact_res = find("canvas.interact")
+            .execute(ctx("canvas.interact", interact_args.clone()), interact_args)
+            .await
+            .unwrap();
+        assert_eq!(interact_res["status"], "correct");
+
+        // 4. canvas.save
+        let save_args = json!({ "title": "My Planet Quiz", "pinned": true, "tags": "space" });
+        let save_res = find("canvas.save")
+            .execute(ctx("canvas.save", save_args.clone()), save_args)
+            .await
+            .unwrap();
+        assert_eq!(save_res["saved"], true);
+
+        // 5. canvas.close
+        let close_res = find("canvas.close")
+            .execute(ctx("canvas.close", json!({})), json!({}))
+            .await
+            .unwrap();
+        assert_eq!(close_res["closed"], true);
+        assert!(!svc.snapshot().active);
+    }
+}

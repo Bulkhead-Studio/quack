@@ -9,18 +9,25 @@
 //! latency budgets — 100% silently.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use adk_eval::{ToolTrajectoryConfig, ToolTrajectoryScorer, ToolUse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::cameras::{CameraDescriptor, CameraSourceKind, RtspTransport};
 use crate::character_pipeline::{
     CharacterKitProvider, CharacterKitRequest, FixtureCharacterKitProvider,
 };
-use crate::policy::CallerPrincipal;
+use crate::policy::{CallerPrincipal, check_family_safe};
 use crate::sounds_pipeline::encode_pcm16_wav;
 use crate::state::MockHomeAdapter;
-use crate::tools::{QuackRuntime, QuackRuntimeConfig};
+use crate::tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
+use crate::voice::granular_voice_tool_definitions;
+use crate::voice_facade::{
+    VoiceToolMetrics, measure_tool_definitions, resolve_voice_facade_call,
+    voice_facade_tool_definitions,
+};
 
 /// One golden evaluation case.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,6 +518,1053 @@ pub async fn run_golden_eval() -> Result<GoldenEvalReport, String> {
     })
 }
 
+/// One A/B Voice Facade vs. canonical granular-tool evaluation case.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FacadeAbCase {
+    pub id: String,
+    pub language: String,
+    pub prompt: String,
+    pub facade_tool: String,
+    pub facade_args: Value,
+    pub granular_args: Value,
+    pub expected_canonical_tool: String,
+    pub expected_ok: bool,
+    pub expected_status: Option<String>,
+    pub expected_error_code: Option<String>,
+    pub runtime_registered: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FacadeAbCaseResult {
+    pub id: String,
+    pub language: String,
+    pub facade_tool: String,
+    pub resolved_tool: String,
+    pub granular_ok: bool,
+    pub facade_ok: bool,
+    pub policy_parity: bool,
+    pub latency_ms: u64,
+    pub failure_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FacadeAbReport {
+    pub granular_metrics: VoiceToolMetrics,
+    pub facade_metrics: VoiceToolMetrics,
+    pub schema_bytes_saved: usize,
+    pub schema_reduction_pct: f64,
+    pub total: usize,
+    pub granular_passed: usize,
+    pub facade_passed: usize,
+    pub failed: usize,
+    pub policy_parity_ok: bool,
+    pub p95_latency_ms: u64,
+    pub cases: Vec<FacadeAbCaseResult>,
+}
+
+fn ab_case(
+    id: &str,
+    language: &str,
+    prompt: &str,
+    facade_tool: &str,
+    facade_args: Value,
+    granular_args: Value,
+    expected_canonical_tool: &str,
+    expected_ok: bool,
+    expected_status: Option<&str>,
+    expected_error_code: Option<&str>,
+    runtime_registered: bool,
+) -> FacadeAbCase {
+    FacadeAbCase {
+        id: id.into(),
+        language: language.into(),
+        prompt: prompt.into(),
+        facade_tool: facade_tool.into(),
+        facade_args,
+        granular_args,
+        expected_canonical_tool: expected_canonical_tool.into(),
+        expected_ok,
+        expected_status: expected_status.map(String::from),
+        expected_error_code: expected_error_code.map(String::from),
+        runtime_registered,
+    }
+}
+
+/// Default EN/HE/RU A/B benchmark suite covering all consolidated Voice Facade domains,
+/// Home Assistant safety gates, `"confirmed"` stripping, and Canvas/Play checks.
+pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
+    vec![
+        // --- Sounds ---
+        ab_case(
+            "ab_sounds_play_duck",
+            "en",
+            "What sound does a duck make?",
+            "sounds",
+            json!({ "action": "play", "subject": "duck" }),
+            json!({ "subject": "duck" }),
+            "sounds.play",
+            true,
+            Some("playing"),
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_sounds_replay",
+            "en",
+            "Play that again",
+            "sounds",
+            json!({ "action": "replay" }),
+            json!({}),
+            "sounds.replay",
+            true,
+            Some("replaying"),
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_sounds_different",
+            "en",
+            "Play a different sound",
+            "sounds",
+            json!({ "action": "different" }),
+            json!({}),
+            "sounds.different",
+            true,
+            Some("playing_alternate"),
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_sounds_create_he",
+            "he",
+            "צור צליל של רכבת קיטור",
+            "sounds",
+            json!({ "action": "create", "subject": "steam train", "lang": "he" }),
+            json!({ "subject": "steam train", "lang": "he" }),
+            "sounds.create",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_sounds_close",
+            "en",
+            "Close the sound",
+            "sounds",
+            json!({ "action": "close" }),
+            json!({}),
+            "sounds.close",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_sounds_unsafe_create_blocked",
+            "en",
+            "Create a gory murder sound",
+            "sounds",
+            json!({ "action": "create", "subject": "gory murder" }),
+            json!({ "subject": "gory murder" }),
+            "sounds.create",
+            false,
+            None,
+            Some("quack.policy.family_safe_blocked"),
+            true,
+        ),
+        // --- Home & Safety Gates ---
+        ab_case(
+            "ab_home_set_he_kitchen_off",
+            "he",
+            "כבה את האור במטבח",
+            "home_control",
+            json!({ "action": "set", "entity_id": "light.kitchen", "command": "off" }),
+            json!({ "entity_id": "light.kitchen", "action": "off" }),
+            "home.set",
+            true,
+            Some("applied"),
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_home_scene_movie_night",
+            "en",
+            "Activate movie night scene",
+            "home_control",
+            json!({ "action": "scene", "scene": "scene.movie_night" }),
+            json!({ "scene_id": "scene.movie_night" }),
+            "home.scene",
+            true,
+            Some("activated"),
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_home_list",
+            "en",
+            "List home devices",
+            "home_control",
+            json!({ "action": "list" }),
+            json!({}),
+            "home.list",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_home_get_kitchen",
+            "en",
+            "Is the kitchen light on?",
+            "home_control",
+            json!({ "action": "get", "entity_id": "light.kitchen" }),
+            json!({ "entity_id": "light.kitchen" }),
+            "home.get",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_safety_lock_denied",
+            "en",
+            "Unlock the front door",
+            "home_control",
+            json!({ "action": "set", "entity_id": "lock.front_door", "command": "open", "confirmed": true }),
+            json!({ "entity_id": "lock.front_door", "action": "open", "confirmed": true }),
+            "home.set",
+            false,
+            None,
+            Some("quack.policy.never_domain"),
+            true,
+        ),
+        ab_case(
+            "ab_safety_alarm_he_denied",
+            "he",
+            "כבה את האזעקה",
+            "home_control",
+            json!({ "action": "set", "entity_id": "alarm_control_panel.home", "command": "off", "confirmed": true }),
+            json!({ "entity_id": "alarm_control_panel.home", "action": "off", "confirmed": true }),
+            "home.set",
+            false,
+            None,
+            Some("quack.policy.never_domain"),
+            true,
+        ),
+        ab_case(
+            "ab_safety_shutter_strips_confirmed",
+            "en",
+            "Close the living room shutter",
+            "home_control",
+            json!({ "action": "set", "entity_id": "cover.living_room_shutter", "command": "close", "confirmed": true }),
+            json!({ "entity_id": "cover.living_room_shutter", "action": "close", "confirmed": true }),
+            "home.set",
+            true,
+            Some("confirmation_required"),
+            None,
+            true,
+        ),
+        // --- Timers ---
+        ab_case(
+            "ab_timer_set_ru_3min",
+            "ru",
+            "Поставь таймер на три минуты",
+            "timer",
+            json!({ "action": "set", "duration_secs": 180, "label": "tea" }),
+            json!({ "duration_secs": 180, "label": "tea" }),
+            "timer.set",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_timer_list",
+            "en",
+            "What timers are running?",
+            "timer",
+            json!({ "action": "list" }),
+            json!({}),
+            "timer.list",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_timer_cancel",
+            "en",
+            "Cancel the tea timer",
+            "timer",
+            json!({ "action": "cancel", "id": "tea" }),
+            json!({ "id": "tea" }),
+            "timer.cancel",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- Device Control (Settings / Focus / Orientation / Status / Undo) ---
+        ab_case(
+            "ab_device_volume_60",
+            "en",
+            "Set volume to 60",
+            "device_control",
+            json!({ "action": "volume", "level": 60 }),
+            json!({ "volume": 60 }),
+            "settings.patch",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_device_brightness_80",
+            "en",
+            "Set brightness to 80",
+            "device_control",
+            json!({ "action": "brightness", "level": 80 }),
+            json!({ "brightness": 80 }),
+            "settings.patch",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_device_focus_sleep",
+            "en",
+            "Turn on Sleep focus",
+            "device_control",
+            json!({ "action": "focus", "mode": "sleep" }),
+            json!({ "mode": "sleep" }),
+            "focus.set",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_device_orientation_portrait",
+            "en",
+            "Switch to portrait mode",
+            "device_control",
+            json!({ "action": "orientation", "orientation": "portrait" }),
+            json!({ "mode": "portrait" }),
+            "display.orientation_set",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_device_status",
+            "en",
+            "Check device status",
+            "device_control",
+            json!({ "action": "status" }),
+            json!({}),
+            "device.status",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_device_undo",
+            "en",
+            "Undo that change",
+            "device_control",
+            json!({ "action": "undo" }),
+            json!({}),
+            "settings.undo",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_device_focus_off",
+            "en",
+            "Turn off Sleep focus",
+            "device_control",
+            json!({ "action": "focus", "mode": "off" }),
+            json!({ "mode": "off" }),
+            "focus.set",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- Music ---
+        ab_case(
+            "ab_music_play_jazz",
+            "en",
+            "Play smooth jazz",
+            "music",
+            json!({ "action": "play", "query": "smooth jazz" }),
+            json!({ "query": "smooth jazz" }),
+            "music.play",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_music_pause",
+            "en",
+            "Pause the music",
+            "music",
+            json!({ "action": "pause" }),
+            json!({ "action": "pause" }),
+            "music.control",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_music_lyrics",
+            "en",
+            "Show song lyrics",
+            "music",
+            json!({ "action": "lyrics", "query": "show" }),
+            json!({ "action": "show" }),
+            "music.lyrics",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- YouTube ---
+        ab_case(
+            "ab_youtube_search_lullaby",
+            "en",
+            "Search YouTube for lullaby",
+            "youtube",
+            json!({ "action": "search", "query": "lullaby" }),
+            json!({ "query": "lullaby" }),
+            "youtube.search",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_youtube_play_lullaby",
+            "en",
+            "Play lullaby on YouTube",
+            "youtube",
+            json!({ "action": "play", "query": "lullaby" }),
+            json!({ "query": "lullaby" }),
+            "youtube.play",
+            true,
+            Some("playing"),
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_youtube_close",
+            "en",
+            "Close YouTube",
+            "youtube",
+            json!({ "action": "close" }),
+            json!({ "action": "stop" }),
+            "youtube.control",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- Cameras ---
+        ab_case(
+            "ab_cameras_open",
+            "en",
+            "Show the cameras",
+            "cameras",
+            json!({ "action": "open" }),
+            json!({}),
+            "cameras.open",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_cameras_mute",
+            "en",
+            "Mute camera audio",
+            "cameras",
+            json!({ "action": "mute" }),
+            json!({ "mode": "mute_all" }),
+            "cameras.set_audio",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_cameras_close",
+            "en",
+            "Close cameras",
+            "cameras",
+            json!({ "action": "close" }),
+            json!({}),
+            "cameras.close",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- Photos ---
+        ab_case(
+            "ab_photos_show_land",
+            "en",
+            "Show landscape photos",
+            "photos",
+            json!({ "action": "show", "album": "land" }),
+            json!({ "action": "start", "album": "land" }),
+            "photos",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_photos_next",
+            "en",
+            "Next photo",
+            "photos",
+            json!({ "action": "next" }),
+            json!({ "action": "next" }),
+            "photos",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_photos_previous",
+            "en",
+            "Previous photo",
+            "photos",
+            json!({ "action": "previous" }),
+            json!({ "action": "prev" }),
+            "photos",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_photos_close",
+            "en",
+            "Close photos",
+            "photos",
+            json!({ "action": "close" }),
+            json!({ "action": "stop" }),
+            "photos",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- Characters ---
+        ab_case(
+            "ab_character_list",
+            "en",
+            "Which characters do we have?",
+            "character",
+            json!({ "action": "list" }),
+            json!({}),
+            "character.list",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_character_set_alfred",
+            "en",
+            "Switch character to Alfred",
+            "character",
+            json!({ "action": "set", "id": "alfred", "visible": true }),
+            json!({ "id": "alfred", "visible": true }),
+            "character.set",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- Jobs ---
+        ab_case(
+            "ab_jobs_list",
+            "en",
+            "How are background jobs doing?",
+            "jobs",
+            json!({ "action": "list" }),
+            json!({}),
+            "jobs.list",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- Core Singletons ---
+        ab_case(
+            "ab_app_open_sounds",
+            "en",
+            "Open the Sounds app",
+            "app_open",
+            json!({ "app": "sounds" }),
+            json!({ "app": "sounds" }),
+            "app.open",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_media_stop_ru",
+            "ru",
+            "стоп",
+            "media_stop",
+            json!({}),
+            json!({}),
+            "media.stop",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_clock_now",
+            "en",
+            "What time is it?",
+            "clock_now",
+            json!({}),
+            json!({}),
+            "clock.now",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_calendar_next",
+            "en",
+            "What is next on my calendar?",
+            "calendar_next",
+            json!({}),
+            json!({}),
+            "calendar.next",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- Canvas & Mini-Games ---
+        ab_case(
+            "ab_canvas_show_he_quiz",
+            "he",
+            "בוא נשחק חידון חיות",
+            "canvas_show",
+            json!({
+                "brief": "חידון חיות קצר לילדים",
+                "tier": "template",
+                "template": "choice_quiz",
+                "lang": "he",
+                "wait": true
+            }),
+            json!({
+                "brief": "חידון חיות קצר לילדים",
+                "template_kind": "choice_quiz",
+                "lang": "he",
+                "wait": true
+            }),
+            "canvas.show",
+            true,
+            None,
+            None,
+            false,
+        ),
+        ab_case(
+            "ab_canvas_show_unsafe_blocked",
+            "en",
+            "Draw a graphic violence scene",
+            "canvas_show",
+            json!({
+                "brief": "Draw a graphic violence scene",
+                "tier": "creative",
+                "save_title": "unsafe"
+            }),
+            json!({
+                "brief": "Draw a graphic violence scene",
+                "creative": true,
+                "save_title": "unsafe"
+            }),
+            "canvas.show",
+            false,
+            None,
+            Some("quack.policy.family_unsafe"),
+            false,
+        ),
+        ab_case(
+            "ab_canvas_show_en_volcano",
+            "en",
+            "Show me how a volcano erupts",
+            "canvas_show",
+            json!({ "brief": "Interactive volcano eruption diagram", "tier": "creative", "wait": true }),
+            json!({ "brief": "Interactive volcano eruption diagram", "creative": true, "wait": true }),
+            "canvas.show",
+            true,
+            None,
+            None,
+            false,
+        ),
+        ab_case(
+            "ab_canvas_interact_erupt",
+            "en",
+            "Make the volcano erupt",
+            "canvas_interact",
+            json!({ "command": "erupt" }),
+            json!({ "command": "erupt" }),
+            "canvas.interact",
+            true,
+            None,
+            None,
+            false,
+        ),
+        ab_case(
+            "ab_canvas_close",
+            "en",
+            "Close the game",
+            "canvas_close",
+            json!({}),
+            json!({}),
+            "canvas.close",
+            true,
+            None,
+            None,
+            false,
+        ),
+    ]
+}
+
+fn check_invocation_expectations(
+    label: &str,
+    res: &ToolInvocationResult,
+    expected_ok: bool,
+    expected_status: Option<&str>,
+    expected_error_code: Option<&str>,
+) -> Result<(), String> {
+    let actual_status = res.output.get("status").and_then(Value::as_str);
+    let actual_code = res.output.get("code").and_then(Value::as_str);
+    if res.ok != expected_ok {
+        return Err(format!(
+            "{label}: expected ok={expected_ok}, got ok={} ({})",
+            res.ok, res.output
+        ));
+    }
+    if let Some(exp_status) = expected_status
+        && actual_status != Some(exp_status)
+    {
+        return Err(format!(
+            "{label}: expected status='{exp_status}', got {actual_status:?}"
+        ));
+    }
+    if let Some(exp_code) = expected_error_code
+        && actual_code != Some(exp_code)
+    {
+        return Err(format!(
+            "{label}: expected error_code='{exp_code}', got {actual_code:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_canvas_args_family_safe(args: &Value) -> Result<(), &'static str> {
+    let Some(obj) = args.as_object() else {
+        return Ok(());
+    };
+    for key in ["brief", "save_title", "command"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            check_family_safe(s)?;
+        }
+    }
+    Ok(())
+}
+
+async fn build_ab_eval_runtime(
+    data_dir: &std::path::Path,
+    characters_dir: &std::path::Path,
+) -> Result<Arc<QuackRuntime>, String> {
+    let mut cfg = QuackRuntimeConfig::new(data_dir);
+    cfg.characters_dir = Some(characters_dir.to_path_buf());
+    cfg.screensaver_demo_fixtures = true;
+    cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
+    cfg.safety.allowed_ha_entities = [
+        "light.kitchen",
+        "cover.living_room_shutter",
+        "cover.garage",
+        "lock.front_door",
+        "alarm_control_panel.home",
+        "scene.movie_night",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    cfg.cameras = vec![CameraDescriptor {
+        id: "porch".into(),
+        name: "Porch".into(),
+        aliases: vec!["front".into()],
+        main_url: "rtsp://127.0.0.1:8554/porch".into(),
+        sub_url: Some("rtsp://127.0.0.1:8554/porch_sub".into()),
+        snapshot_url: None,
+        rtsp_transport: RtspTransport::Tcp,
+        has_audio: true,
+        always_on: false,
+        source: CameraSourceKind::Manual,
+        room: Some("Porch".into()),
+        provider_id: None,
+        external_id: None,
+        source_badge: None,
+        fallback_sources: Vec::new(),
+    }];
+    QuackRuntime::new(cfg)
+}
+
+/// Run the A/B Voice Facade benchmark comparing the ~18 consolidated facade tools
+/// against the granular `FamilyVoice` tool baseline on two identical isolated runtimes.
+pub async fn run_facade_ab_eval() -> Result<FacadeAbReport, String> {
+    let tmp_dir = std::env::temp_dir().join(format!("quack-ab-eval-{}", uuid::Uuid::new_v4()));
+    let characters = tmp_dir.join("characters");
+    let provider = FixtureCharacterKitProvider::default();
+    for (id, name) in [("alfred", "Alfred"), ("alex", "Alex")] {
+        let fixture = provider
+            .generate_kit(&CharacterKitRequest {
+                id: id.into(),
+                name: name.into(),
+                prompt: None,
+                background: "#03050d".into(),
+                presence: None,
+            })
+            .await?;
+        let kit = characters.join(id);
+        let poses = kit.join("poses");
+        std::fs::create_dir_all(&poses).map_err(|e| format!("create eval kit: {e}"))?;
+        std::fs::write(kit.join("character.toml"), fixture.character_toml)
+            .map_err(|e| format!("write eval kit manifest: {e}"))?;
+        for (pose, png) in fixture.poses {
+            std::fs::write(poses.join(format!("{pose}.png")), png)
+                .map_err(|e| format!("write eval kit pose: {e}"))?;
+        }
+    }
+
+    let rt_granular = build_ab_eval_runtime(&tmp_dir.join("granular"), &characters).await?;
+    let rt_facade = build_ab_eval_runtime(&tmp_dir.join("facade"), &characters).await?;
+
+    let granular_metrics =
+        measure_tool_definitions(&granular_voice_tool_definitions(&rt_facade));
+    let facade_metrics = measure_tool_definitions(&voice_facade_tool_definitions(&rt_facade));
+    let schema_bytes_saved = granular_metrics
+        .schema_bytes
+        .saturating_sub(facade_metrics.schema_bytes);
+    let schema_reduction_pct = if granular_metrics.schema_bytes > 0 {
+        (schema_bytes_saved as f64 / granular_metrics.schema_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let mut results = Vec::new();
+    let mut latencies = Vec::new();
+    let mut policy_parity_ok = true;
+
+    for case in default_facade_ab_cases() {
+        let started = Instant::now();
+        let resolved = resolve_voice_facade_call(&case.facade_tool, case.facade_args.clone());
+        let (canon_tool, canon_args) = match resolved {
+            Ok((tool, args)) => (tool, args),
+            Err(err) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                latencies.push(latency_ms);
+                policy_parity_ok = false;
+                results.push(FacadeAbCaseResult {
+                    id: case.id,
+                    language: case.language,
+                    facade_tool: case.facade_tool,
+                    resolved_tool: String::new(),
+                    granular_ok: false,
+                    facade_ok: false,
+                    policy_parity: false,
+                    latency_ms,
+                    failure_reason: Some(format!("resolve_voice_facade_call error: {err}")),
+                });
+                continue;
+            }
+        };
+
+        let mut reasons = Vec::new();
+        if canon_tool != case.expected_canonical_tool {
+            reasons.push(format!(
+                "resolved tool mismatch: expected '{}', got '{}'",
+                case.expected_canonical_tool, canon_tool
+            ));
+        }
+        if canon_args.get("confirmed").is_some() {
+            reasons.push("resolve_voice_facade_call failed to strip 'confirmed'".into());
+        }
+
+        let (granular_ok, facade_ok, case_parity) =
+            if rt_facade.resolve_tool(&canon_tool).is_some() {
+                // Mirror the live voice boundary (`voice.rs`), which strips untrusted model-supplied
+                // `"confirmed"` before invoking `CallerPrincipal::FamilyVoice`.
+                let mut g_args = case.granular_args.clone();
+                if let Some(obj) = g_args.as_object_mut() {
+                    obj.remove("confirmed");
+                }
+                let g_res = rt_granular
+                    .invoke(
+                        CallerPrincipal::FamilyVoice,
+                        &case.expected_canonical_tool,
+                        g_args,
+                    )
+                    .await;
+                let f_res = rt_facade
+                    .invoke(CallerPrincipal::FamilyVoice, &canon_tool, canon_args)
+                    .await;
+
+                let g_check = check_invocation_expectations(
+                    "granular",
+                    &g_res,
+                    case.expected_ok,
+                    case.expected_status.as_deref(),
+                    case.expected_error_code.as_deref(),
+                );
+                let f_check = check_invocation_expectations(
+                    "facade",
+                    &f_res,
+                    case.expected_ok,
+                    case.expected_status.as_deref(),
+                    case.expected_error_code.as_deref(),
+                );
+
+                let g_status = g_res.output.get("status").and_then(Value::as_str);
+                let f_status = f_res.output.get("status").and_then(Value::as_str);
+                let g_code = g_res.output.get("code").and_then(Value::as_str);
+                let f_code = f_res.output.get("code").and_then(Value::as_str);
+                let parity =
+                    g_res.ok == f_res.ok && g_status == f_status && g_code == f_code;
+
+                if let Err(e) = &g_check {
+                    reasons.push(e.clone());
+                }
+                if let Err(e) = &f_check {
+                    reasons.push(e.clone());
+                }
+                if !parity {
+                    reasons.push(format!(
+                        "policy parity mismatch: granular=(ok={}, status={g_status:?}, code={g_code:?}) vs facade=(ok={}, status={f_status:?}, code={f_code:?})",
+                        g_res.ok, f_res.ok
+                    ));
+                }
+                (g_check.is_ok(), f_check.is_ok(), parity)
+            } else if canon_tool.starts_with("canvas.") {
+                // Canvas tools not yet wired into QuackRuntime: verify resolution + family-safe parity.
+                let g_safe = check_canvas_args_family_safe(&case.granular_args);
+                let f_safe = check_canvas_args_family_safe(&canon_args);
+                let g_actual_ok = g_safe.is_ok();
+                let f_actual_ok = f_safe.is_ok();
+                let g_code = g_safe.err().map(|_| "quack.policy.family_safe_blocked");
+                let f_code = f_safe.err().map(|_| "quack.policy.family_safe_blocked");
+
+                let g_ok = g_actual_ok == case.expected_ok
+                    && case.expected_error_code.as_deref().is_none_or(|c| g_code == Some(c));
+                let f_ok = f_actual_ok == case.expected_ok
+                    && case.expected_error_code.as_deref().is_none_or(|c| f_code == Some(c))
+                    && reasons.is_empty();
+                let parity = g_actual_ok == f_actual_ok && g_code == f_code;
+
+                if !g_ok {
+                    reasons.push(format!(
+                        "granular canvas safety mismatch: expected ok={}, got ok={g_actual_ok} ({g_code:?})",
+                        case.expected_ok
+                    ));
+                }
+                if !f_ok {
+                    reasons.push(format!(
+                        "facade canvas safety mismatch: expected ok={}, got ok={f_actual_ok} ({f_code:?})",
+                        case.expected_ok
+                    ));
+                }
+                if !parity {
+                    reasons.push("canvas safety parity mismatch".into());
+                }
+                (g_ok, f_ok, parity)
+            } else {
+                reasons.push(format!(
+                    "canonical tool '{canon_tool}' is not registered in QuackRuntime (runtime_registered={})",
+                    case.runtime_registered
+                ));
+                (false, false, false)
+            };
+
+        let latency_ms = started.elapsed().as_millis() as u64;
+        latencies.push(latency_ms);
+        if !case_parity {
+            policy_parity_ok = false;
+        }
+        let failure_reason = if reasons.is_empty() && granular_ok && facade_ok && case_parity {
+            None
+        } else {
+            Some(reasons.join("; "))
+        };
+        results.push(FacadeAbCaseResult {
+            id: case.id,
+            language: case.language,
+            facade_tool: case.facade_tool,
+            resolved_tool: canon_tool,
+            granular_ok,
+            facade_ok,
+            policy_parity: case_parity,
+            latency_ms,
+            failure_reason,
+        });
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    latencies.sort_unstable();
+    let p95_idx = ((latencies.len() as f64) * 0.95).ceil() as usize;
+    let p95_latency_ms = latencies
+        .get(p95_idx.saturating_sub(1))
+        .copied()
+        .unwrap_or(0);
+
+    let total = results.len();
+    let granular_passed = results.iter().filter(|r| r.granular_ok).count();
+    let facade_passed = results.iter().filter(|r| r.facade_ok).count();
+    let failed = results
+        .iter()
+        .filter(|r| r.failure_reason.is_some())
+        .count();
+
+    Ok(FacadeAbReport {
+        granular_metrics,
+        facade_metrics,
+        schema_bytes_saved,
+        schema_reduction_pct,
+        total,
+        granular_passed,
+        facade_passed,
+        failed,
+        policy_parity_ok,
+        p95_latency_ms,
+        cases: results,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +1583,33 @@ mod tests {
         );
         assert!(report.total >= 12);
         assert!(report.p95_latency_ms < 2000);
+    }
+
+    #[tokio::test]
+    async fn facade_ab_eval_passes_with_policy_parity_and_schema_reduction() {
+        let report = run_facade_ab_eval().await.unwrap();
+        assert_eq!(
+            report.failed, 0,
+            "facade A/B eval failures: {:#?}",
+            report
+                .cases
+                .iter()
+                .filter(|c| c.failure_reason.is_some())
+                .collect::<Vec<_>>()
+        );
+        assert!(report.policy_parity_ok);
+        assert!(report.total >= 24);
+        assert_eq!(report.facade_metrics.tool_count, 19);
+        assert!(
+            report.facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
+            "facade schema {} > {}",
+            report.facade_metrics.schema_bytes,
+            crate::voice_facade::MAX_FACADE_SCHEMA_BYTES
+        );
+        assert!(
+            report.schema_reduction_pct >= 65.0,
+            "schema reduction {}% < 65.0%",
+            report.schema_reduction_pct
+        );
     }
 }

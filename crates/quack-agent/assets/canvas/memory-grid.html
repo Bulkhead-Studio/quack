@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="{{LANG}}" dir="{{DIR}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+  <title>{{TITLE}}</title>
+  <style>{{BASE_CSS}}
+    .q-mem-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      gap: 14px;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .q-mem-grid.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    @media (max-width: 900px), (orientation: portrait) {
+      .q-mem-grid.cols-4 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    html[data-orientation="portrait"] .q-mem-grid.cols-4 {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .q-mem-card {
+      appearance: none;
+      min-width: 120px;
+      min-height: 120px;
+      width: 100%;
+      height: 100%;
+      border-radius: var(--radius);
+      border: 2px solid var(--hairline);
+      background: var(--surface);
+      color: var(--fg);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px;
+      font-family: inherit;
+      cursor: pointer;
+      transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, background 180ms ease;
+    }
+    .q-mem-card:active { transform: scale(0.95); }
+    .q-mem-card.hidden-face {
+      background: linear-gradient(180deg, #12151f 0%, #0b0d13 100%);
+    }
+    .q-mem-card.revealed {
+      background: var(--surface-hi);
+      border-color: var(--gold);
+    }
+    .q-mem-card.matched {
+      background: var(--sage-deep);
+      border-color: var(--sage);
+    }
+    .q-mem-card.hinted {
+      border-color: var(--gold);
+      box-shadow: 0 0 0 3px rgba(212, 171, 99, 0.35);
+    }
+    .q-mem-back {
+      font-size: 36px;
+      color: var(--gold);
+      opacity: 0.7;
+    }
+    .q-mem-thumb {
+      width: 92px;
+      height: 66px;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #06080f;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .q-mem-thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .q-mem-emoji { font-size: 46px; line-height: 1; }
+    .q-mem-label { font-size: 20px; font-weight: 600; text-align: center; }
+  </style>
+</head>
+<body>
+  <div id="app" class="q-app"></div>
+  <script>{{BRIDGE_JS}}</script>
+  <script>
+    window.__QUACK_PACK__ = {{PACK_JSON}};
+  </script>
+  <script>
+    (function () {
+      var pack = window.__QUACK_PACK__ || {
+        title: "Sound Memory",
+        subtitle: "Find the matching pairs!",
+        lang: "en",
+        host_mode: "sfx_only",
+        pairs: []
+      };
+      var lang = (pack.lang || "en").toLowerCase();
+      var I18N = {
+        en: {
+          pairs: function (m, t) { return m + " / " + t; },
+          restart: "New Game",
+          doneTitle: "All Pairs Found!",
+          doneSub: function (moves) { return "Completed in " + moves + " moves!"; }
+        },
+        he: {
+          pairs: function (m, t) { return m + " / " + t; },
+          restart: "משחק חדש",
+          doneTitle: "מצאתם את כל הזוגות!",
+          doneSub: function (moves) { return "הצלחתם ב-" + moves + " מהלכים!"; }
+        },
+        ru: {
+          pairs: function (m, t) { return m + " / " + t; },
+          restart: "Новая игра",
+          doneTitle: "Все пары найдены!",
+          doneSub: function (moves) { return "Сделано за " + moves + " ходов!"; }
+        }
+      };
+      var t = I18N[lang] || I18N.en;
+
+      function buildDeck(pairs, seed) {
+        var deck = [];
+        for (var i = 0; i < pairs.length; i++) {
+          deck.push({ slot: i * 2, pair: pairs[i] });
+          deck.push({ slot: i * 2 + 1, pair: pairs[i] });
+        }
+        var s = seed || 17;
+        for (var j = deck.length - 1; j > 0; j--) {
+          s = (s * 1103515245 + 12345) & 0x7fffffff;
+          var k = s % (j + 1);
+          var tmp = deck[j];
+          deck[j] = deck[k];
+          deck[k] = tmp;
+        }
+        return deck;
+      }
+
+      var state = {
+        seed: 17,
+        roundId: 1,
+        deck: buildDeck(pack.pairs || [], 17),
+        revealed: [],
+        matched: {},
+        hinted: {},
+        moves: 0,
+        matchedPairs: 0,
+        completed: false,
+        busy: false
+      };
+
+      var root = document.getElementById("app");
+
+      function emitState(action) {
+        window.quack.emit("state", {
+          template: "memory_grid",
+          action: action,
+          round_id: state.roundId,
+          moves: state.moves,
+          matched_pairs: state.matchedPairs,
+          total_pairs: (pack.pairs || []).length,
+          completed: state.completed
+        });
+      }
+
+      function flipCard(idx) {
+        if (state.busy || state.completed) return;
+        if (idx < 0 || idx >= state.deck.length) return;
+        if (state.matched[idx] || state.revealed.indexOf(idx) >= 0) return;
+
+        state.hinted = {};
+        state.revealed.push(idx);
+        var card = state.deck[idx];
+        window.quack.sfx("flip");
+        if (card.pair.audio_cue) {
+          window.quack.sfx(card.pair.audio_cue);
+        }
+        emitState("flip");
+        render();
+
+        if (state.revealed.length === 2) {
+          state.moves += 1;
+          var a = state.revealed[0];
+          var b = state.revealed[1];
+          if (state.deck[a].pair.id === state.deck[b].pair.id) {
+            state.matched[a] = true;
+            state.matched[b] = true;
+            state.revealed = [];
+            state.matchedPairs += 1;
+            state.roundId += 1;
+            var total = (pack.pairs || []).length;
+            if (state.matchedPairs >= total) {
+              state.completed = true;
+              window.quack.sfx("win");
+              window.quack.emit("prompt", {
+                template: "memory_grid",
+                action: "game_won",
+                round_id: state.roundId,
+                moves: state.moves,
+                text: "Memory game won! Found all " + total + " pairs in " + state.moves + " moves."
+              });
+            } else {
+              window.quack.sfx("correct");
+              if (pack.host_mode !== "sfx_only") {
+                window.quack.emit("prompt", {
+                  template: "memory_grid",
+                  action: "pair_matched",
+                  round_id: state.roundId,
+                  pair_id: state.deck[a].pair.id,
+                  text: "Matched pair: " + state.deck[a].pair.label + "!"
+                });
+              } else {
+                emitState("pair_matched");
+              }
+            }
+            render();
+          } else {
+            state.busy = true;
+            setTimeout(function () {
+              state.revealed = [];
+              state.busy = false;
+              render();
+            }, 720);
+          }
+        }
+      }
+
+      function hintPair() {
+        var seen = {};
+        for (var i = 0; i < state.deck.length; i++) {
+          if (state.matched[i]) continue;
+          var id = state.deck[i].pair.id;
+          if (typeof seen[id] === "number") {
+            state.hinted = {};
+            state.hinted[seen[id]] = true;
+            state.hinted[i] = true;
+            window.quack.sfx("tap");
+            render();
+            setTimeout(function () { state.hinted = {}; render(); }, 1100);
+            return;
+          }
+          seen[id] = i;
+        }
+      }
+
+      function restart() {
+        state.seed += 13;
+        state.roundId += 1;
+        state.deck = buildDeck(pack.pairs || [], state.seed);
+        state.revealed = [];
+        state.matched = {};
+        state.hinted = {};
+        state.moves = 0;
+        state.matchedPairs = 0;
+        state.completed = false;
+        state.busy = false;
+        window.quack.sfx("whoosh");
+        render();
+        emitState("restarted");
+      }
+
+      function render() {
+        root.innerHTML = "";
+        var total = (pack.pairs || []).length;
+
+        var top = document.createElement("div");
+        top.className = "q-topbar";
+        var tg = document.createElement("div");
+        tg.className = "q-title-group";
+        var h1 = document.createElement("h1");
+        h1.className = "q-title";
+        h1.textContent = pack.title || "";
+        tg.appendChild(h1);
+        if (pack.subtitle) {
+          var sub = document.createElement("p");
+          sub.className = "q-subtitle";
+          sub.textContent = pack.subtitle;
+          tg.appendChild(sub);
+        }
+        top.appendChild(tg);
+
+        var actions = document.createElement("div");
+        actions.className = "q-actions";
+        var stars = document.createElement("div");
+        stars.className = "q-stars";
+        stars.textContent = "★ " + t.pairs(state.matchedPairs, total);
+        actions.appendChild(stars);
+
+        var restartBtn = document.createElement("button");
+        restartBtn.type = "button";
+        restartBtn.className = "q-pill-btn";
+        restartBtn.textContent = "↻ " + t.restart;
+        restartBtn.onclick = restart;
+        actions.appendChild(restartBtn);
+        top.appendChild(actions);
+        root.appendChild(top);
+
+        var stage = document.createElement("div");
+        stage.className = "q-stage";
+
+        if (state.completed) {
+          var fin = document.createElement("div");
+          fin.className = "q-finish-card";
+          var ft = document.createElement("h2");
+          ft.className = "q-finish-title";
+          ft.textContent = "★ " + t.doneTitle;
+          fin.appendChild(ft);
+          var fs = document.createElement("p");
+          fs.className = "q-finish-sub";
+          fs.textContent = t.doneSub(state.moves);
+          fin.appendChild(fs);
+          var fa = document.createElement("div");
+          fa.className = "q-finish-actions";
+          var again = document.createElement("button");
+          again.type = "button";
+          again.className = "q-pill-btn primary";
+          again.textContent = t.restart;
+          again.onclick = restart;
+          fa.appendChild(again);
+          fin.appendChild(fa);
+          stage.appendChild(fin);
+          root.appendChild(stage);
+          return;
+        }
+
+        var grid = document.createElement("div");
+        grid.className = "q-mem-grid" + (state.deck.length > 6 ? " cols-4" : "");
+        state.deck.forEach(function (card, idx) {
+          var isMatched = !!state.matched[idx];
+          var isRevealed = isMatched || state.revealed.indexOf(idx) >= 0;
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "q-mem-card "
+            + (isMatched ? "matched" : isRevealed ? "revealed" : "hidden-face")
+            + (state.hinted[idx] ? " hinted" : "");
+          btn.dataset.index = String(idx);
+
+          if (!isRevealed) {
+            var back = document.createElement("span");
+            back.className = "q-mem-back";
+            back.textContent = "✦";
+            btn.appendChild(back);
+          } else {
+            if (card.pair.image_uri) {
+              var th = document.createElement("div");
+              th.className = "q-mem-thumb";
+              var im = document.createElement("img");
+              im.src = card.pair.image_uri;
+              im.alt = card.pair.label;
+              im.onerror = function () {
+                th.innerHTML = '<span class="q-mem-emoji">' + (card.pair.emoji || "✨") + "</span>";
+              };
+              th.appendChild(im);
+              btn.appendChild(th);
+            } else {
+              var em = document.createElement("span");
+              em.className = "q-mem-emoji";
+              em.textContent = card.pair.emoji || "✨";
+              btn.appendChild(em);
+            }
+            var lbl = document.createElement("span");
+            lbl.className = "q-mem-label";
+            lbl.textContent = card.pair.label;
+            btn.appendChild(lbl);
+          }
+          btn.onclick = function () { flipCard(idx); };
+          grid.appendChild(btn);
+        });
+
+        stage.appendChild(grid);
+        root.appendChild(stage);
+      }
+
+      window.quack.onCommand(function (msg) {
+        if (typeof msg.round_id === "number" && msg.round_id !== state.roundId) return;
+        var cmd = msg.command || "";
+        var args = msg.args || {};
+        if (cmd === "flip_card") {
+          if (typeof args.index === "number") {
+            flipCard(args.index);
+          } else if (args.id) {
+            for (var i = 0; i < state.deck.length; i++) {
+              if (state.deck[i].pair.id === args.id && !state.matched[i] && state.revealed.indexOf(i) < 0) {
+                flipCard(i);
+                break;
+              }
+            }
+          }
+        } else if (cmd === "hint_pair") {
+          hintPair();
+        } else if (cmd === "restart") {
+          restart();
+        }
+      });
+
+      render();
+      emitState("ready");
+    })();
+  </script>
+</body>
+</html>

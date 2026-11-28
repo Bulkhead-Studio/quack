@@ -2671,6 +2671,7 @@ pub fn available_apps(home_configured: bool) -> Vec<&'static str> {
         "youtube",
         "airplay",
         "photos",
+        "play",
         "settings",
         "timers",
         "characters",

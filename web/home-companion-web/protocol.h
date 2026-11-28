@@ -22,43 +22,9 @@
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "protocol.h: the wire format is little-endian; add byte swapping for this host"
-static inline int hcw_send_confirm(int sock, struct hcw_builder *b, uint32_t id, uint32_t kind,
-                                    const char *path)
-{
-    struct hcw_confirm *c = (struct hcw_confirm *)hcw_build_begin(b, HCW_CONFIRM, sizeof *c);
-    c->id = id;
-    c->kind = kind;
-    c->path_len = (uint32_t)strlen(path);
-    if (hcw_build_bytes(b, path, c->path_len))
-        return -1;
-    return hcw_build_send(sock, b);
-}
-
-// Walks a received HCW_GUARD: calls fn(path, len, data) for each path (not NUL-terminated).
-// Returns the number of paths, or -1 if the lengths do not fit the message.
-static inline int hcw_guard_paths(const struct hcw_guard *m,
-                                   void (*fn)(const char *path, uint32_t len, void *data), void *data)
-{
-    if (m->h.length < sizeof *m)
-        return -1;
-    const uint8_t *p = (const uint8_t *)(m + 1), *end = (const uint8_t *)m + m->h.length;
-    for (uint32_t i = 0; i < m->n_paths; i++) {
-        uint32_t len;
-        if (end - p < 4)
-            return -1;
-        memcpy(&len, p, 4);
-        p += 4;
-        if ((uint64_t)HCW_PAD4((uint64_t)len) > (uint64_t)(end - p))
-            return -1;
-        fn((const char *)p, len, data);
-        p += HCW_PAD4(len);
-    }
-    return (int)m->n_paths;
-}
-
 #endif
 
-#define HCW_VERSION 2u // 2: pause, resume
+#define HCW_VERSION 3u // 2: pause, resume; 3: resize, canvas-*
 #define HCW_HEADER_SIZE 8u
 #define HCW_MAX_MESSAGE 65536u
 #define HCW_MAX_PLANES 4u
@@ -87,6 +53,11 @@ enum hcw_type {
     HCW_GUARD = 17,       // B, variable
     HCW_PAUSE = 18,       // B: stop the web process (the view is hidden for long); version 2
     HCW_RESUME = 19,      // B: let it run again (also on show and when the body goes)
+    HCW_RESIZE = 20,      // B: dynamically resize view + scale; version 3
+    HCW_CANVAS_LOAD = 21, // B, variable: load sandboxed Canvas HTML (inline or staged file); version 3
+    HCW_CANVAS_COMMAND = 22, // B, variable: live Voice -> Canvas JSON command; version 3
+    HCW_CANVAS_EVENT = 23,   // H, variable: Canvas -> Rust JSON event; version 3
+    HCW_CANVAS_CLOSE = 24,   // B: unload Canvas page and exit helper (0 MiB idle); version 3
 };
 
 struct hcw_header {
@@ -220,6 +191,31 @@ struct hcw_guard {
     uint32_t n_paths;
 };
 
+// Dynamic view resize (version 3). scale_milli == 0 keeps the current scale.
+struct hcw_resize {
+    struct hcw_header h;
+    uint32_t width;
+    uint32_t height;
+    uint32_t scale_milli;
+};
+
+#define HCW_CANVAS_LOAD_INLINE_HTML 1u
+#define HCW_CANVAS_LOAD_FILE_PATH   2u
+
+// Followed by base_url_len bytes (UTF-8, padded to 4), then content_len bytes (UTF-8, padded to 4).
+struct hcw_canvas_load {
+    struct hcw_header h;
+    uint32_t flags;
+    uint32_t base_url_len;
+    uint32_t content_len;
+};
+
+// Followed by json_len bytes (UTF-8), zero-padded to a multiple of 4 (HCW_CANVAS_COMMAND & HCW_CANVAS_EVENT).
+struct hcw_canvas_json {
+    struct hcw_header h;
+    uint32_t json_len;
+};
+
 _Static_assert(sizeof(struct hcw_header) == 8, "header");
 _Static_assert(sizeof(struct hcw_hello) == 8 + 16, "hello");
 _Static_assert(sizeof(struct hcw_frame) == 8 + 80, "frame");
@@ -235,6 +231,9 @@ _Static_assert(sizeof(struct hcw_state) == 8 + 16, "state");
 _Static_assert(sizeof(struct hcw_confirm) == 8 + 12, "confirm");
 _Static_assert(sizeof(struct hcw_confirm_result) == 8 + 8, "confirm_result");
 _Static_assert(sizeof(struct hcw_guard) == 8 + 4, "guard");
+_Static_assert(sizeof(struct hcw_resize) == 8 + 12, "resize");
+_Static_assert(sizeof(struct hcw_canvas_load) == 8 + 12, "canvas_load");
+_Static_assert(sizeof(struct hcw_canvas_json) == 8 + 4, "canvas_json");
 
 #define HCW_PAD4(n) (((n) + 3u) & ~3u)
 
@@ -430,6 +429,110 @@ static inline int hcw_guard_paths(const struct hcw_guard *m,
         p += HCW_PAD4(len);
     }
     return (int)m->n_paths;
+}
+
+static inline int hcw_send_resize(int sock, uint32_t width, uint32_t height, uint32_t scale_milli)
+{
+    if (width == 0 || height == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct hcw_resize r = { 0 };
+    hcw_header_init(&r.h, HCW_RESIZE, sizeof r);
+    r.width = width;
+    r.height = height;
+    r.scale_milli = scale_milli;
+    return hcw_send(sock, &r, NULL, 0);
+}
+
+static inline int hcw_send_canvas_load(int sock, struct hcw_builder *b, uint32_t flags,
+                                       const char *base_url, const char *content)
+{
+    if (flags != HCW_CANVAS_LOAD_INLINE_HTML && flags != HCW_CANVAS_LOAD_FILE_PATH) {
+        errno = EINVAL;
+        return -1;
+    }
+    const char *base = base_url ? base_url : "";
+    const char *body = content ? content : "";
+    size_t base_sz = strlen(base);
+    size_t body_sz = strlen(body);
+    if (base_sz > HCW_MAX_MESSAGE || body_sz > HCW_MAX_MESSAGE) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    struct hcw_canvas_load *c = (struct hcw_canvas_load *)hcw_build_begin(b, HCW_CANVAS_LOAD, sizeof *c);
+    c->flags = flags;
+    c->base_url_len = (uint32_t)base_sz;
+    c->content_len = (uint32_t)body_sz;
+    if (hcw_build_bytes(b, base, c->base_url_len) || hcw_build_bytes(b, body, c->content_len)) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    return hcw_build_send(sock, b);
+}
+
+// Validates and extracts pointers into a received HCW_CANVAS_LOAD (not NUL-terminated).
+// Returns 0 on success, or -1 if flags/lengths are invalid.
+static inline int hcw_canvas_load_parts(const struct hcw_canvas_load *m, const char **base_url,
+                                        const char **content)
+{
+    if (m->h.length < sizeof *m)
+        return -1;
+    if (m->flags != HCW_CANVAS_LOAD_INLINE_HTML && m->flags != HCW_CANVAS_LOAD_FILE_PATH)
+        return -1;
+    uint64_t avail = (uint64_t)(m->h.length - sizeof *m);
+    uint64_t p_base = HCW_PAD4((uint64_t)m->base_url_len);
+    uint64_t p_content = HCW_PAD4((uint64_t)m->content_len);
+    if (p_base > avail || p_content > avail - p_base)
+        return -1;
+    const uint8_t *p = (const uint8_t *)(m + 1);
+    *base_url = (const char *)p;
+    *content = (const char *)(p + p_base);
+    return 0;
+}
+
+static inline int hcw_send_canvas_json(int sock, struct hcw_builder *b, uint16_t type,
+                                       const char *json, size_t json_len)
+{
+    if (json_len > HCW_MAX_MESSAGE) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    struct hcw_canvas_json *m = (struct hcw_canvas_json *)hcw_build_begin(b, type, sizeof *m);
+    m->json_len = (uint32_t)json_len;
+    if (hcw_build_bytes(b, json, m->json_len)) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    return hcw_build_send(sock, b);
+}
+
+static inline int hcw_send_canvas_command(int sock, struct hcw_builder *b, const char *json)
+{
+    return hcw_send_canvas_json(sock, b, HCW_CANVAS_COMMAND, json ? json : "", json ? strlen(json) : 0);
+}
+
+static inline int hcw_send_canvas_event(int sock, struct hcw_builder *b, const char *json)
+{
+    return hcw_send_canvas_json(sock, b, HCW_CANVAS_EVENT, json ? json : "", json ? strlen(json) : 0);
+}
+
+// Validates and returns the UTF-8 JSON bytes of HCW_CANVAS_COMMAND or HCW_CANVAS_EVENT (not NUL-terminated).
+static inline const char *hcw_canvas_json_str(const struct hcw_canvas_json *m)
+{
+    if (m->h.length < sizeof *m)
+        return NULL;
+    uint64_t avail = (uint64_t)(m->h.length - sizeof *m);
+    if ((uint64_t)HCW_PAD4((uint64_t)m->json_len) > avail)
+        return NULL;
+    return (const char *)(m + 1);
+}
+
+static inline int hcw_send_canvas_close(int sock)
+{
+    struct hcw_header h = { 0 };
+    hcw_header_init(&h, HCW_CANVAS_CLOSE, sizeof h);
+    return hcw_send(sock, &h, NULL, 0);
 }
 
 #endif

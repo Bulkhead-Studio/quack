@@ -24,6 +24,28 @@ Keep spoken answers concise, warm, and natural. Never invent device states—use
 
 pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `character`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`).\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
+- When asked what sound an animal, vehicle, or object makes, call `sounds` with `action: \"play\"` and the English `subject` (e.g. `subject: \"duck\"`).\n\
+- When calling `sounds` (`action: \"play\"`), say only a brief 2–4 word lead-in (e.g., 'Here's a duck!') and NEVER imitate the sound yourself — the device will play the real sound right after you finish speaking.\n\
+- On `sounds` `cache_miss`, immediately call `sounds` with `action: \"create\"` and keep chatting warmly about the subject while it generates in the background.\n\
+- For \"again\" call `sounds(action=\"replay\")`; for \"a different one\" call `sounds(action=\"different\")`; to dismiss the sound screen call `sounds(action=\"close\")`.\n\
+- For interactive quizzes, kid mini-games, illustrated stories, or visual diagrams, call `canvas_show`. Once a canvas is open, steer it live in <50 ms with `canvas_interact` (`select_answer`, `next_round`, `show_hint`, `replay_sound`, `flip_card`, `choose_branch`, or custom commands listed in `# Live Device State`) and dismiss with `canvas_close` or `media_stop`.\n\
+- Call `conversation_end` ONLY when the user says goodbye, \"that's all\", or clearly finishes the conversation — otherwise stay ready for natural follow-up turns.\n\
+- When asked for a timer, call `timer` with `action: \"set\"` and `duration_secs`.\n\
+- For music requests, call `music` (`play`, `pause`, `resume`, `next`, `previous`, `stop`, `lyrics`). For YouTube call `youtube`. For cameras call `cameras`. For the photo screen saver call `photos`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if `home_control` is available), call `home_control` (`action: \"set\"` or `\"scene\"`) with the exact `entity_id` from the Home Integration list. Call `home_control(action=\"list\")` if unsure.\n\
+- For volume, brightness, Focus (`off`, `do_not_disturb`, `sleep`), orientation, or undo, call `device_control`.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep every reply, story, game, search, and generated image, canvas, or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
+- For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n";
+
+/// Earlier shipped defaults of `voice_rules.md`. A file still byte-identical to one of these was
+/// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
+const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+    "\
+- Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
 - Always call the matching tool right away instead of only describing the action. Use the exact declared tool names (`sounds_play`, `sounds_create`, `sounds_replay`, `sounds_different`, `sounds_close`, `home_set`, `home_scene`, `home_list`, `timer_set`, `clock_now`, `conversation_end`).\n\
 - When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
 - When asked what sound an animal, vehicle, or object makes, call `sounds_play` immediately with the English subject (e.g. `subject: \"duck\"`).\n\
@@ -38,11 +60,23 @@ pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
 - Keep every reply, story, search, and generated image or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
 - Keep replies brief (1-2 sentences) so audio feels snappy.\n\
-- For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n";
-
-/// Earlier shipped defaults of `voice_rules.md`. A file still byte-identical to one of these was
-/// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
-const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+- For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n",
+    "\
+- Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared tool names (`sounds_play`, `sounds_create`, `sounds_replay`, `sounds_different`, `sounds_close`, `home_set`, `home_scene`, `home_list`, `timer_set`, `clock_now`, `conversation_end`).\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
+- When asked what sound an animal, vehicle, or object makes, call `sounds_play` immediately with the English subject (e.g. `subject: \"duck\"`).\n\
+- When calling `sounds_play`, say only a brief 2–4 word lead-in (e.g., 'Here's a duck!') and NEVER imitate the sound yourself — the device will play the real sound right after you finish speaking.\n\
+- On `sounds_play` `cache_miss`, immediately call `sounds_create` with localized `titles` and `aliases` for the configured spoken languages, and keep chatting warmly about the subject while it generates in the background.\n\
+- For \"again\" call `sounds_replay`; for \"a different one\" call `sounds_different`; to dismiss the sound screen call `sounds_close`.\n\
+- Call `conversation_end` ONLY when the user says goodbye, \"that's all\", or clearly finishes the conversation — otherwise stay ready for natural follow-up turns.\n\
+- When asked for a timer, call `timer_set` with `duration_secs`.\n\
+- For music requests (\"play jazz\", \"play X on Spotify\", \"play X on YouTube Music\", \"play X on Apple Music\"), call `music_play` (omitting `provider` to use the household default player, or passing `provider` when named). For \"show lyrics\" / \"hide lyrics\", call `music_lyrics`. For \"pause\"/\"next\"/\"previous\"/\"stop\" music, call `music_control`. To change the default music player or switch/link accounts, call `music_set_default`, `music_account_switch`, or `music_account_link`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if Home tools are available), call `home_set` with the exact `entity_id` from the Home Integration list; for scenes call `home_scene`. Call `home_list` if unsure which entity is meant.\n\
+- For the photo screen saver (start, stop, next, back, pause, hide/undo photo, switch album/style, On This Day), call the single `photos` tool.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep every reply, story, search, and generated image or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n",
     "\
 - Speak naturally in English, Hebrew (עברית), or Russian (Русский), matching the user's language.\n\
 - When asked what sound an animal, vehicle, or object makes, call `sounds.play` immediately.\n\
@@ -257,6 +291,8 @@ pub struct PromptContextSnapshot {
     #[serde(default)]
     pub family_summary: Option<String>,
     #[serde(default)]
+    pub active_canvas: Option<String>,
+    #[serde(default)]
     pub locale: LocaleConfig,
     /// Optional ISO-639-1 spoken language hint from the triggering wake word (ADR 0018).
     #[serde(default)]
@@ -390,6 +426,9 @@ impl PromptAssembler {
         if let Some(ref family) = snapshot.family_summary {
             out.push_str(&format!("- Family: {}\n", sanitize_text(family, 240)));
         }
+        if let Some(ref canvas) = snapshot.active_canvas {
+            out.push_str(&format!("- active_canvas: {}\n", sanitize_text(canvas, 320)));
+        }
 
         out.push_str("\n# Local Sounds Packs\n");
         if snapshot.sounds_packs.is_empty() {
@@ -462,6 +501,7 @@ mod tests {
             home_entities: vec!["light.kitchen (Kitchen Light: off)".into()],
             photos_summary: Some("idle | albums=[Landscapes, Portraits] | on_this_day=2".into()),
             family_summary: Some("linked_units=1 | upcoming=[Alex's Birthday (Today)]".into()),
+            active_canvas: None,
             locale: LocaleConfig::default(),
             wake_language_hint: None,
         };
@@ -493,15 +533,13 @@ mod tests {
     #[test]
     fn default_voice_rules_use_wire_names_and_forbid_imitating_sounds() {
         for wire in [
-            "`sounds_play`",
-            "`sounds_create`",
-            "`sounds_replay`",
-            "`sounds_different`",
-            "`sounds_close`",
-            "`home_set`",
-            "`home_scene`",
-            "`home_list`",
-            "`timer_set`",
+            "`sounds`",
+            "`home_control`",
+            "`timer`",
+            "`device_control`",
+            "`canvas_show`",
+            "`canvas_interact`",
+            "`canvas_close`",
             "`clock_now`",
             "`conversation_end`",
             "`photos`",

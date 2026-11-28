@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="{{LANG}}" dir="{{DIR}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+  <title>{{TITLE}}</title>
+  <style>{{BASE_CSS}}</style>
+</head>
+<body>
+  <div id="app" class="q-app"></div>
+  <script>{{BRIDGE_JS}}</script>
+  <script>
+    window.__QUACK_PACK__ = {{PACK_JSON}};
+  </script>
+  <script>
+    (function () {
+      var pack = window.__QUACK_PACK__ || {
+        title: "Guess the Sound",
+        subtitle: "Listen and tap!",
+        lang: "en",
+        host_mode: "co_host",
+        character_id: "alfred",
+        rounds: []
+      };
+      var lang = (pack.lang || "en").toLowerCase();
+      var I18N = {
+        en: {
+          listen: "Listen",
+          hint: "Hint",
+          correct: "Great job!",
+          tryAgain: "Nice try! Pick another one.",
+          doneTitle: "All done!",
+          doneSub: function (s, t) { return "You earned " + s + " out of " + t + " stars!"; },
+          again: "Play Again",
+          stars: function (s, t) { return s + " / " + t; }
+        },
+        he: {
+          listen: "שמע שוב",
+          hint: "רמז",
+          correct: "כל הכבוד!",
+          tryAgain: "כמעט! נסו עוד אחד.",
+          doneTitle: "סיימנו!",
+          doneSub: function (s, t) { return "צברתם " + s + " מתוך " + t + " כוכבים!"; },
+          again: "שחקו שוב",
+          stars: function (s, t) { return s + " / " + t; }
+        },
+        ru: {
+          listen: "Послушать",
+          hint: "Подсказка",
+          correct: "Молодец!",
+          tryAgain: "Почти! Попробуй ещё раз.",
+          doneTitle: "Готово!",
+          doneSub: function (s, t) { return "Ты набрал " + s + " из " + t + " звёзд!"; },
+          again: "Сыграть ещё",
+          stars: function (s, t) { return s + " / " + t; }
+        }
+      };
+      var t = I18N[lang] || I18N.en;
+
+      var state = {
+        roundIdx: 0,
+        roundId: 1,
+        score: 0,
+        misses: 0,
+        locked: false,
+        completed: false,
+        feedback: "",
+        feedbackKind: "",
+        buddyMood: "idle",
+        wrongIds: {},
+        correctId: null
+      };
+
+      var root = document.getElementById("app");
+
+      function currentRound() {
+        return pack.rounds && pack.rounds[state.roundIdx] ? pack.rounds[state.roundIdx] : null;
+      }
+
+      function emitState(action, extra) {
+        var payload = Object.assign({
+          template: "choice_quiz",
+          action: action,
+          round_id: state.roundId,
+          round_index: state.roundIdx,
+          score: state.score,
+          total_rounds: (pack.rounds || []).length,
+          completed: state.completed
+        }, extra || {});
+        window.quack.emit("state", payload);
+      }
+
+      function emitPrompt(action, text, extra) {
+        if (pack.host_mode === "sfx_only") {
+          emitState(action, extra);
+          return;
+        }
+        var payload = Object.assign({
+          template: "choice_quiz",
+          action: action,
+          round_id: state.roundId,
+          round_index: state.roundIdx,
+          score: state.score,
+          total_rounds: (pack.rounds || []).length,
+          text: text
+        }, extra || {});
+        window.quack.emit("prompt", payload);
+      }
+
+      function playRoundAudio() {
+        var round = currentRound();
+        if (round && round.audio_cue) {
+          window.quack.sfx(round.audio_cue);
+        } else {
+          window.quack.sfx("tap");
+        }
+      }
+
+      function selectAnswer(choiceId) {
+        var round = currentRound();
+        if (!round || state.locked || state.completed) return;
+        var chosen = null;
+        for (var i = 0; i < round.choices.length; i++) {
+          if (round.choices[i].id === choiceId) { chosen = round.choices[i]; break; }
+        }
+        if (!chosen) return;
+
+        if (chosen.id === round.correct_choice_id) {
+          state.locked = true;
+          state.correctId = chosen.id;
+          state.score += 1;
+          state.buddyMood = "cheer";
+          state.feedback = t.correct;
+          state.feedbackKind = "ok";
+          var isLast = state.roundIdx + 1 >= pack.rounds.length;
+          window.quack.sfx(isLast ? "win" : "correct");
+          render();
+          emitPrompt("answer_correct", chosen.label + " is correct! Score " + state.score + " of " + pack.rounds.length + ".", {
+            choice_id: chosen.id,
+            label: chosen.label
+          });
+          setTimeout(function () {
+            advanceRound();
+          }, 950);
+        } else {
+          state.misses += 1;
+          state.wrongIds[chosen.id] = true;
+          state.buddyMood = "gentle";
+          state.feedback = (state.misses >= 2 && round.hint) ? round.hint : t.tryAgain;
+          state.feedbackKind = "warn";
+          window.quack.sfx("wrong");
+          render();
+          if (state.misses >= 2) {
+            emitPrompt("need_hint", "Player tried " + chosen.label + " and could use a gentle hint.", { choice_id: chosen.id });
+          } else {
+            emitState("answer_wrong", { choice_id: chosen.id, misses: state.misses });
+          }
+        }
+      }
+
+      function advanceRound() {
+        state.locked = false;
+        state.correctId = null;
+        state.wrongIds = {};
+        state.misses = 0;
+        state.feedback = "";
+        state.feedbackKind = "";
+        state.buddyMood = "idle";
+        state.roundId += 1;
+        if (state.roundIdx + 1 >= pack.rounds.length) {
+          state.completed = true;
+          render();
+          emitPrompt("quiz_completed", "Quiz finished with " + state.score + " out of " + pack.rounds.length + " stars!", {});
+        } else {
+          state.roundIdx += 1;
+          render();
+          emitState("round_started", { prompt: currentRound().prompt });
+          if (currentRound().audio_cue) {
+            window.quack.sfx(currentRound().audio_cue);
+          }
+        }
+      }
+
+      function showHint() {
+        var round = currentRound();
+        if (!round || state.completed) return;
+        state.feedback = round.hint || t.tryAgain;
+        state.feedbackKind = "";
+        state.buddyMood = "happy";
+        window.quack.sfx("tap");
+        render();
+        emitPrompt("hint", "Player asked for a hint on: " + round.prompt, { hint: round.hint || "" });
+      }
+
+      function restart() {
+        state.roundIdx = 0;
+        state.roundId += 1;
+        state.score = 0;
+        state.misses = 0;
+        state.locked = false;
+        state.completed = false;
+        state.feedback = "";
+        state.feedbackKind = "";
+        state.buddyMood = "idle";
+        state.wrongIds = {};
+        state.correctId = null;
+        window.quack.sfx("whoosh");
+        render();
+        emitState("restarted", {});
+      }
+
+      function makeBuddy() {
+        var box = document.createElement("div");
+        box.className = "q-buddy " + state.buddyMood;
+        var charId = pack.character_id || "alfred";
+        var img = document.createElement("img");
+        img.alt = "";
+        img.src = "quack-asset://characters/" + charId + "/poses/idle.png";
+        img.onerror = function () {
+          box.innerHTML = '<span class="q-buddy-fallback">' + (state.buddyMood === "cheer" ? "🌟" : "🦆") + "</span>";
+        };
+        box.appendChild(img);
+        return box;
+      }
+
+      function render() {
+        root.innerHTML = "";
+        var total = (pack.rounds || []).length;
+
+        var top = document.createElement("div");
+        top.className = "q-topbar";
+
+        var titleGroup = document.createElement("div");
+        titleGroup.className = "q-title-group";
+        var h1 = document.createElement("h1");
+        h1.className = "q-title";
+        h1.textContent = pack.title || "";
+        titleGroup.appendChild(h1);
+        if (pack.subtitle) {
+          var sub = document.createElement("p");
+          sub.className = "q-subtitle";
+          sub.textContent = pack.subtitle;
+          titleGroup.appendChild(sub);
+        }
+        top.appendChild(titleGroup);
+
+        var actions = document.createElement("div");
+        actions.className = "q-actions";
+
+        var stars = document.createElement("div");
+        stars.className = "q-stars";
+        stars.textContent = "★ " + t.stars(state.score, total);
+        actions.appendChild(stars);
+
+        var round = currentRound();
+        if (!state.completed && round && round.audio_cue) {
+          var listenBtn = document.createElement("button");
+          listenBtn.className = "q-pill-btn primary";
+          listenBtn.type = "button";
+          listenBtn.textContent = "🔊 " + t.listen;
+          listenBtn.onclick = playRoundAudio;
+          actions.appendChild(listenBtn);
+        }
+
+        if (!state.completed && round) {
+          var hintBtn = document.createElement("button");
+          hintBtn.className = "q-pill-btn";
+          hintBtn.type = "button";
+          hintBtn.textContent = "✦ " + t.hint;
+          hintBtn.onclick = showHint;
+          actions.appendChild(hintBtn);
+        }
+
+        top.appendChild(actions);
+        root.appendChild(top);
+
+        var stage = document.createElement("div");
+        stage.className = "q-stage";
+
+        if (state.completed || !round) {
+          var finish = document.createElement("div");
+          finish.className = "q-finish-card";
+          finish.appendChild(makeBuddy());
+          var ft = document.createElement("h2");
+          ft.className = "q-finish-title";
+          ft.textContent = "★ " + t.doneTitle;
+          finish.appendChild(ft);
+          var fs = document.createElement("p");
+          fs.className = "q-finish-sub";
+          fs.textContent = t.doneSub(state.score, total);
+          finish.appendChild(fs);
+          var fa = document.createElement("div");
+          fa.className = "q-finish-actions";
+          var againBtn = document.createElement("button");
+          againBtn.className = "q-pill-btn primary";
+          againBtn.type = "button";
+          againBtn.textContent = t.again;
+          againBtn.onclick = restart;
+          fa.appendChild(againBtn);
+          finish.appendChild(fa);
+          stage.appendChild(finish);
+          root.appendChild(stage);
+          return;
+        }
+
+        var promptRow = document.createElement("div");
+        promptRow.className = "q-prompt-row";
+        promptRow.appendChild(makeBuddy());
+        var copy = document.createElement("div");
+        copy.className = "q-prompt-copy";
+        var pText = document.createElement("p");
+        pText.className = "q-prompt-text";
+        pText.textContent = round.prompt;
+        copy.appendChild(pText);
+        var fb = document.createElement("p");
+        fb.className = "q-feedback " + state.feedbackKind;
+        fb.textContent = state.feedback || "";
+        copy.appendChild(fb);
+        promptRow.appendChild(copy);
+        stage.appendChild(promptRow);
+
+        var grid = document.createElement("div");
+        grid.className = "q-choice-grid" + (round.choices.length === 3 || round.choices.length >= 5 ? " cols-3" : "");
+
+        round.choices.forEach(function (ch) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "q-choice-card"
+            + (state.correctId === ch.id ? " correct" : "")
+            + (state.wrongIds[ch.id] ? " wrong" : "");
+          btn.dataset.choiceId = ch.id;
+
+          if (ch.image_uri) {
+            var media = document.createElement("div");
+            media.className = "q-choice-media";
+            var im = document.createElement("img");
+            im.src = ch.image_uri;
+            im.alt = ch.label;
+            im.onerror = function () {
+              media.innerHTML = '<span class="q-choice-emoji">' + (ch.emoji || "✨") + "</span>";
+            };
+            media.appendChild(im);
+            btn.appendChild(media);
+          } else if (ch.emoji) {
+            var em = document.createElement("span");
+            em.className = "q-choice-emoji";
+            em.textContent = ch.emoji;
+            btn.appendChild(em);
+          }
+
+          var lbl = document.createElement("span");
+          lbl.className = "q-choice-label";
+          lbl.textContent = ch.label;
+          btn.appendChild(lbl);
+
+          if (ch.sublabel) {
+            var subl = document.createElement("span");
+            subl.className = "q-choice-sub";
+            subl.textContent = ch.sublabel;
+            btn.appendChild(subl);
+          }
+
+          btn.onclick = function () { selectAnswer(ch.id); };
+          grid.appendChild(btn);
+        });
+
+        stage.appendChild(grid);
+        root.appendChild(stage);
+      }
+
+      window.quack.onCommand(function (msg) {
+        if (typeof msg.round_id === "number" && msg.round_id !== state.roundId) return;
+        var cmd = msg.command || "";
+        var args = msg.args || {};
+        if (cmd === "select_answer") {
+          var targetId = args.id || args.choice_id;
+          if (!targetId && typeof args.index === "number" && currentRound() && currentRound().choices[args.index]) {
+            targetId = currentRound().choices[args.index].id;
+          }
+          if (targetId) selectAnswer(String(targetId));
+        } else if (cmd === "next_round") {
+          advanceRound();
+        } else if (cmd === "show_hint") {
+          showHint();
+        } else if (cmd === "replay_sound") {
+          playRoundAudio();
+        } else if (cmd === "restart") {
+          restart();
+        }
+      });
+
+      render();
+      emitState("ready", {});
+    })();
+  </script>
+</body>
+</html>

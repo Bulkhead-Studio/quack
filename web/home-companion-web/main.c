@@ -11,15 +11,18 @@
 
 #define _GNU_SOURCE // accept4
 
+#include "canvas_harness.h"
 #include "hc-platform.h"
 #include "protocol.h"
 #include "snapshot.h"
 
+#include <ctype.h>
 #include <drm_fourcc.h>
 #include <fcntl.h>
 #include <gio/gunixinputstream.h>
 #include <glib-unix.h>
 #include <dirent.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
@@ -45,6 +48,10 @@ typedef struct {
     gboolean start_hidden;
     int memory_limit_mb;
     char *socket_path;
+    gboolean canvas_mode;
+    char *asset_sounds_dir;
+    char *asset_characters_dir;
+    char *asset_canvas_dir;
 
     // state
     gint64 t0;
@@ -467,6 +474,424 @@ static void apply_scale(double scale)
     say("scale %.2f from the body", app.scale);
 }
 
+// ------------------------------------------------------------------------------- Canvas Mode & quack-asset://
+
+static void set_state(enum hcw_load_state state, guint32 progress_milli, const char *message);
+
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F')
+        return 10 + (c - 'A');
+    return -1;
+}
+
+static gboolean has_control_chars(const char *s, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7f)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static const char *asset_mime_for_path(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    const char *dot = strrchr(slash ? slash + 1 : path, '.');
+    if (!dot || !dot[1])
+        return NULL;
+    char ext[16];
+    size_t i = 0;
+    for (const char *p = dot + 1; *p && i + 1 < sizeof ext; p++, i++)
+        ext[i] = (char)tolower((unsigned char)*p);
+    ext[i] = 0;
+    if (strcmp(ext, "png") == 0)
+        return "image/png";
+    if (strcmp(ext, "jpg") == 0 || strcmp(ext, "jpeg") == 0)
+        return "image/jpeg";
+    if (strcmp(ext, "webp") == 0)
+        return "image/webp";
+    if (strcmp(ext, "svg") == 0)
+        return "image/svg+xml";
+    if (strcmp(ext, "opus") == 0 || strcmp(ext, "ogg") == 0)
+        return "audio/ogg";
+    if (strcmp(ext, "wav") == 0)
+        return "audio/wav";
+    if (strcmp(ext, "json") == 0)
+        return "application/json";
+    if (strcmp(ext, "css") == 0)
+        return "text/css";
+    if (strcmp(ext, "js") == 0)
+        return "application/javascript";
+    return NULL;
+}
+
+// Strictly decodes `/`-separated relative path segments, rejecting traversal (`..`, `.`),
+// empty segments, backslashes, control chars, and encoded separators (`%2f`, `%5c`, `%00`).
+static gboolean decode_asset_relpath(const char *raw_rel, GString *out)
+{
+    if (!raw_rel || !*raw_rel)
+        return FALSE;
+    const char *p = raw_rel;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t slen = slash ? (size_t)(slash - p) : strlen(p);
+        if (slen == 0)
+            return FALSE;
+        GString *seg = g_string_sized_new(slen);
+        for (size_t i = 0; i < slen; i++) {
+            unsigned char ch = (unsigned char)p[i];
+            if (ch == '%') {
+                if (i + 2 >= slen) {
+                    g_string_free(seg, TRUE);
+                    return FALSE;
+                }
+                int hi = hex_nibble(p[i + 1]);
+                int lo = hex_nibble(p[i + 2]);
+                if (hi < 0 || lo < 0) {
+                    g_string_free(seg, TRUE);
+                    return FALSE;
+                }
+                unsigned char dec = (unsigned char)((hi << 4) | lo);
+                if (dec < 0x20 || dec == 0x7f || dec == '/' || dec == '\\') {
+                    g_string_free(seg, TRUE);
+                    return FALSE;
+                }
+                g_string_append_c(seg, (char)dec);
+                i += 2;
+            } else {
+                if (ch < 0x20 || ch == 0x7f || ch == '\\') {
+                    g_string_free(seg, TRUE);
+                    return FALSE;
+                }
+                g_string_append_c(seg, (char)ch);
+            }
+        }
+        if (seg->len == 0 || strcmp(seg->str, ".") == 0 || strcmp(seg->str, "..") == 0) {
+            g_string_free(seg, TRUE);
+            return FALSE;
+        }
+        if (out->len > 0)
+            g_string_append_c(out, '/');
+        g_string_append_len(out, seg->str, (gssize)seg->len);
+        g_string_free(seg, TRUE);
+        if (!slash)
+            break;
+        p = slash + 1;
+        if (!*p)
+            return FALSE; // trailing slash not a file
+    }
+    return out->len > 0;
+}
+
+// Canonicalizes `root_dir` and `candidate_path`, verifies strict containment under `canon_root/`,
+// opens with O_NOFOLLOW, enforces regular file + `max_bytes`, and returns a NUL-terminated buffer.
+static gboolean read_contained_file(const char *root_dir, const char *candidate_path, size_t max_bytes,
+                                    uint8_t **out_buf, size_t *out_len)
+{
+    if (!root_dir || !*root_dir || !candidate_path || !*candidate_path)
+        return FALSE;
+    char canon_root[PATH_MAX];
+    char resolved[PATH_MAX];
+    if (!realpath(root_dir, canon_root) || !realpath(candidate_path, resolved))
+        return FALSE;
+    size_t rlen = strlen(canon_root);
+    if (rlen <= 1 || strncmp(resolved, canon_root, rlen) != 0 || resolved[rlen] != '/')
+        return FALSE;
+    int fd = open(resolved, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return FALSE;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
+        close(fd);
+        return FALSE;
+    }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = g_malloc(sz + 1);
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t n = read(fd, buf + got, sz - got);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            g_free(buf);
+            close(fd);
+            return FALSE;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    buf[sz] = 0;
+    *out_buf = buf;
+    *out_len = sz;
+    return TRUE;
+}
+
+static void on_quack_asset_scheme(WebKitURISchemeRequest *request, gpointer data)
+{
+    (void)data;
+    const char *uri = webkit_uri_scheme_request_get_uri(request);
+    size_t ulen = uri ? strlen(uri) : 0;
+    if (!uri || !g_str_has_prefix(uri, "quack-asset://") || has_control_chars(uri, ulen)
+        || strchr(uri, '\\') || strchr(uri, '?') || strchr(uri, '#')) {
+        GError *err = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "invalid quack-asset URI");
+        webkit_uri_scheme_request_finish_error(request, err);
+        g_error_free(err);
+        return;
+    }
+    const char *rest = uri + strlen("quack-asset://");
+    const char *slash = strchr(rest, '/');
+    if (!slash || slash == rest || !slash[1]) {
+        GError *err = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "missing quack-asset host/path");
+        webkit_uri_scheme_request_finish_error(request, err);
+        g_error_free(err);
+        return;
+    }
+    size_t host_len = (size_t)(slash - rest);
+    const char *root_dir = NULL;
+    if (host_len == 6 && strncmp(rest, "sounds", 6) == 0)
+        root_dir = app.asset_sounds_dir;
+    else if (host_len == 10 && strncmp(rest, "characters", 10) == 0)
+        root_dir = app.asset_characters_dir;
+    else if (host_len == 6 && strncmp(rest, "canvas", 6) == 0)
+        root_dir = app.asset_canvas_dir;
+
+    GString *clean_rel = g_string_new(NULL);
+    const char *mime = NULL;
+    if (!root_dir || !decode_asset_relpath(slash + 1, clean_rel) || !(mime = asset_mime_for_path(clean_rel->str))) {
+        g_string_free(clean_rel, TRUE);
+        GError *err = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "disallowed quack-asset path");
+        webkit_uri_scheme_request_finish_error(request, err);
+        g_error_free(err);
+        return;
+    }
+
+    char *candidate = g_strdup_printf("%s/%s", root_dir, clean_rel->str);
+    g_string_free(clean_rel, TRUE);
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    gboolean ok = read_contained_file(root_dir, candidate, HCW_CANVAS_MAX_ASSET_BYTES, &buf, &len);
+    g_free(candidate);
+    if (!ok) {
+        GError *err = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "quack-asset unreadable or escaped root");
+        webkit_uri_scheme_request_finish_error(request, err);
+        g_error_free(err);
+        return;
+    }
+    GInputStream *stream = g_memory_input_stream_new_from_data(buf, (gssize)len, g_free);
+    webkit_uri_scheme_request_finish(request, stream, (gint64)len, mime);
+    g_object_unref(stream);
+}
+
+static const char *find_tag_close_ci(const char *html, const char *tag)
+{
+    size_t tlen = strlen(tag);
+    for (const char *p = html; *p; p++) {
+        if (*p == '<' && g_ascii_strncasecmp(p + 1, tag, tlen) == 0) {
+            char next = p[1 + tlen];
+            if (next == '>' || next == ' ' || next == '\t' || next == '\n' || next == '\r') {
+                const char *gt = strchr(p + 1 + tlen, '>');
+                if (gt)
+                    return gt + 1;
+            }
+        }
+    }
+    return NULL;
+}
+
+// Prepends strict offline CSP + Mint base CSS before any page script or style.
+static char *wrap_canvas_html(const char *raw_html)
+{
+    const char *after_head = find_tag_close_ci(raw_html, "head");
+    if (after_head) {
+        size_t prefix = (size_t)(after_head - raw_html);
+        GString *out = g_string_sized_new(strlen(raw_html) + sizeof hcw_canvas_csp_meta + sizeof hcw_canvas_base_css);
+        g_string_append_len(out, raw_html, (gssize)prefix);
+        g_string_append(out, hcw_canvas_csp_meta);
+        g_string_append(out, hcw_canvas_base_css);
+        g_string_append(out, after_head);
+        return g_string_free(out, FALSE);
+    }
+    const char *after_html = find_tag_close_ci(raw_html, "html");
+    if (after_html) {
+        size_t prefix = (size_t)(after_html - raw_html);
+        GString *out = g_string_sized_new(strlen(raw_html) + sizeof hcw_canvas_csp_meta + sizeof hcw_canvas_base_css + 32);
+        g_string_append_len(out, raw_html, (gssize)prefix);
+        g_string_append(out, "<head>");
+        g_string_append(out, hcw_canvas_csp_meta);
+        g_string_append(out, hcw_canvas_base_css);
+        g_string_append(out, "</head>");
+        g_string_append(out, after_html);
+        return g_string_free(out, FALSE);
+    }
+    return g_strdup_printf("<!DOCTYPE html><html><head>%s%s</head><body>%s</body></html>",
+                           hcw_canvas_csp_meta, hcw_canvas_base_css, raw_html);
+}
+
+static gboolean on_canvas_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision,
+                                        WebKitPolicyDecisionType type, gpointer data)
+{
+    (void)web_view;
+    (void)data;
+    if (!app.canvas_mode)
+        return FALSE;
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION
+        || type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        WebKitNavigationPolicyDecision *nav = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav);
+        WebKitURIRequest *req = action ? webkit_navigation_action_get_request(action) : NULL;
+        const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
+        if (!uri || (strcmp(uri, "about:blank") != 0 && !g_str_has_prefix(uri, "quack-asset://"))) {
+            say("canvas: blocked navigation to %s", uri ? uri : "(null)");
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void on_quack_message(WebKitUserContentManager *manager, JSCValue *value, gpointer data)
+{
+    (void)manager;
+    (void)data;
+    char *json = jsc_value_to_string(value);
+    if (!json)
+        return;
+    size_t len = strlen(json);
+    if (!body_connected()) {
+        g_free(json);
+        return;
+    }
+    if (len == 0 || len > HCW_MAX_MESSAGE - 64) {
+        say("canvas: dropped oversized/empty quack event (%zu bytes)", len);
+        g_free(json);
+        return;
+    }
+    if (hcw_send_canvas_event(app.conn_fd, &builder, json) < 0) {
+        char *why = g_strdup_printf("send canvas-event: %s", g_strerror(errno));
+        body_disconnect(why);
+        g_free(why);
+    }
+    g_free(json);
+}
+
+static void apply_resize(guint32 width, guint32 height, guint32 scale_milli)
+{
+    if (width < 64 || width > 4096 || height < 64 || height > 4096 || !app.view)
+        return;
+    WPEToplevel *toplevel = wpe_view_get_toplevel(WPE_VIEW(app.view));
+    if (!toplevel)
+        return;
+    app.width = (int)width;
+    app.height = (int)height;
+    if (scale_milli >= 500 && scale_milli <= 4000)
+        app.scale = scale_milli / 1000.0;
+    hc_toplevel_configure(HC_TOPLEVEL(toplevel), (int)(app.width / app.scale + 0.5),
+                           (int)(app.height / app.scale + 0.5), app.scale);
+    say("resize %dx%d at scale %.2f", app.width, app.height, app.scale);
+    if (app.canvas_mode) {
+        char *js = g_strdup_printf("window.quack && window.quack._setViewport(%d, %d);", app.width, app.height);
+        run_main_world(js);
+        g_free(js);
+    }
+}
+
+static void on_canvas_load(const struct hcw_canvas_load *m)
+{
+    if (!app.canvas_mode || !app.web_view) {
+        say("canvas-load ignored (not in --canvas mode)");
+        return;
+    }
+    const char *base_ptr = NULL, *cont_ptr = NULL;
+    if (hcw_canvas_load_parts(m, &base_ptr, &cont_ptr) != 0
+        || (m->base_url_len && memchr(base_ptr, 0, m->base_url_len) != NULL)
+        || (m->content_len && memchr(cont_ptr, 0, m->content_len) != NULL)) {
+        say("canvas-load: malformed packet");
+        set_state(HCW_STATE_ERROR, 0, "malformed canvas-load message");
+        return;
+    }
+    char *base_uri = m->base_url_len ? g_strndup(base_ptr, m->base_url_len) : g_strdup(HCW_CANVAS_DEFAULT_BASE_URL);
+    if (has_control_chars(base_uri, strlen(base_uri)) || !g_str_has_prefix(base_uri, "quack-asset://")) {
+        say("canvas-load: rejected base_url %s", base_uri);
+        g_free(base_uri);
+        set_state(HCW_STATE_ERROR, 0, "disallowed canvas base_url");
+        return;
+    }
+
+    char *raw_html = NULL;
+    if (m->flags == HCW_CANVAS_LOAD_INLINE_HTML) {
+        if (m->content_len == 0 || m->content_len > HCW_CANVAS_MAX_HTML_BYTES) {
+            say("canvas-load: invalid inline HTML size %u", m->content_len);
+            g_free(base_uri);
+            set_state(HCW_STATE_ERROR, 0, "invalid inline canvas HTML size");
+            return;
+        }
+        raw_html = g_strndup(cont_ptr, m->content_len);
+    } else if (m->flags == HCW_CANVAS_LOAD_FILE_PATH) {
+        char *path = g_strndup(cont_ptr, m->content_len);
+        if (has_control_chars(path, strlen(path)) || strstr(path, "..") || strchr(path, '\\')) {
+            say("canvas-load: rejected staged path");
+            g_free(path);
+            g_free(base_uri);
+            set_state(HCW_STATE_ERROR, 0, "disallowed staged canvas path");
+            return;
+        }
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        gboolean ok = read_contained_file(app.asset_canvas_dir, path, HCW_CANVAS_MAX_HTML_BYTES, &buf, &len);
+        g_free(path);
+        if (!ok || len == 0) {
+            say("canvas-load: failed to read staged file inside --asset-canvas-dir");
+            g_free(base_uri);
+            set_state(HCW_STATE_ERROR, 0, "unreadable staged canvas file");
+            return;
+        }
+        raw_html = (char *)buf;
+    } else {
+        g_free(base_uri);
+        return;
+    }
+
+    char *wrapped = wrap_canvas_html(raw_html);
+    g_free(raw_html);
+    app.ready = FALSE;
+    app.drawn_logged = FALSE;
+    say("canvas-load (%s, %zu bytes)", base_uri, strlen(wrapped));
+    webkit_web_view_load_html(app.web_view, wrapped, base_uri);
+    g_free(wrapped);
+    g_free(base_uri);
+}
+
+static void on_canvas_command(const struct hcw_canvas_json *m)
+{
+    if (!app.canvas_mode || !app.web_view)
+        return;
+    const char *json_ptr = hcw_canvas_json_str(m);
+    if (!json_ptr || m->json_len == 0 || memchr(json_ptr, 0, m->json_len) != NULL)
+        return;
+    char *copy = g_strndup(json_ptr, m->json_len);
+    char *lit = js_string(copy);
+    char *js = g_strdup_printf("window.quack && window.quack._dispatchCommand(JSON.parse(%s));", lit);
+    run_main_world(js);
+    g_free(js);
+    g_free(lit);
+    g_free(copy);
+}
+
+static void on_canvas_close(void)
+{
+    say("canvas-close");
+    if (app.web_view)
+        webkit_web_view_load_uri(app.web_view, "about:blank");
+    if (app.canvas_mode && app.loop)
+        g_main_loop_quit(app.loop);
+}
+
 static void send_state(void);
 
 static void set_state(enum hcw_load_state state, guint32 progress_milli, const char *message)
@@ -533,8 +958,14 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpoi
         app.ready = FALSE;
         set_state(HCW_STATE_LOADING, 0, NULL);
     }
-    if (event == WEBKIT_LOAD_FINISHED)
+    if (event == WEBKIT_LOAD_FINISHED) {
         app.retry_delay_s = 0;
+        if (app.canvas_mode) {
+            app.ready = TRUE;
+            app.drawn_logged = FALSE;
+            set_state(HCW_STATE_READY, 1000, NULL);
+        }
+    }
 }
 
 static void on_progress(WebKitWebView *web_view, GParamSpec *pspec, gpointer data)
@@ -999,7 +1430,9 @@ static void on_body_message(const void *buf, size_t len)
         if (m) {
             say("body hello: version %u, view %ux%u at scale %.2f", m->version, m->width, m->height,
                 m->scale_milli / 1000.0);
-            if (m->scale_milli)
+            if (app.canvas_mode && m->width && m->height)
+                apply_resize(m->width, m->height, m->scale_milli);
+            else if (m->scale_milli)
                 apply_scale(m->scale_milli / 1000.0);
         }
         break;
@@ -1078,6 +1511,27 @@ static void on_body_message(const void *buf, size_t len)
             on_guard(m);
         break;
     }
+    case HCW_RESIZE: {
+        const struct hcw_resize *m = BODY_MSG(struct hcw_resize);
+        if (m)
+            apply_resize(m->width, m->height, m->scale_milli);
+        break;
+    }
+    case HCW_CANVAS_LOAD: {
+        const struct hcw_canvas_load *m = BODY_MSG(struct hcw_canvas_load);
+        if (m)
+            on_canvas_load(m);
+        break;
+    }
+    case HCW_CANVAS_COMMAND: {
+        const struct hcw_canvas_json *m = BODY_MSG(struct hcw_canvas_json);
+        if (m)
+            on_canvas_command(m);
+        break;
+    }
+    case HCW_CANVAS_CLOSE:
+        on_canvas_close();
+        break;
     default:
         say("body: message type %u skipped", h->type);
         break;
@@ -1150,6 +1604,8 @@ static void body_disconnect(const char *why)
     app.pending_seq = 0;
     if (hc_view_has_pending_frame(app.view))
         schedule_local_frame_done();
+    if (app.canvas_mode && app.loop && strcmp(why, "a new body connected") != 0 && strcmp(why, "quitting") != 0)
+        g_main_loop_quit(app.loop);
 }
 
 static gboolean on_body_connect(int fd, GIOCondition condition, gpointer data)
@@ -1242,45 +1698,57 @@ static char *origin_of(const char *url)
 
 static gboolean create_web_view(GError **error)
 {
-    char *origin = origin_of(app.url);
-    if (!origin) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "not a URL: %s", app.url);
-        return FALSE;
-    }
-    GUri *uri = g_uri_parse(app.url, G_URI_FLAGS_NONE, NULL);
-    // URL patterns of user scripts match the host, not the port; the script checks the full origin.
-    char *pattern = g_strdup_printf("%s://%s/*", g_uri_get_scheme(uri), g_uri_get_host(uri));
-    g_uri_unref(uri);
-    const char *allow[] = {pattern, NULL};
-
     WebKitUserContentManager *ucm = webkit_user_content_manager_new();
-    g_signal_connect(ucm, "script-message-received::hc", G_CALLBACK(on_script_message), NULL);
-    webkit_user_content_manager_register_script_message_handler(ucm, "hc", "hc");
-    char *login = login_script(origin);
-    WebKitUserScript *script =
-        webkit_user_script_new_for_world(login, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-                                         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, "hc", allow, NULL);
-    webkit_user_content_manager_add_script(ucm, script);
-    webkit_user_script_unref(script);
-    memset(login, 0, strlen(login));
-    g_free(login);
-    script = webkit_user_script_new_for_world(ready_script, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-                                              WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, "hc", allow, NULL);
-    webkit_user_content_manager_add_script(ucm, script);
-    webkit_user_script_unref(script);
-    char *js_origin = js_string(origin);
-    char *guard = g_strdup_printf(guard_script_fmt, js_origin);
-    g_signal_connect(ucm, "script-message-received::hcGuard", G_CALLBACK(on_guard_message), NULL);
-    webkit_user_content_manager_register_script_message_handler(ucm, "hcGuard", NULL);
-    script = webkit_user_script_new(guard, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-                                    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, allow, NULL);
-    webkit_user_content_manager_add_script(ucm, script);
-    webkit_user_script_unref(script);
-    g_free(guard);
-    g_free(js_origin);
-    app.ucm = ucm;
-    g_free(pattern);
-    g_free(origin);
+    if (app.canvas_mode) {
+        g_signal_connect(ucm, "script-message-received::quack", G_CALLBACK(on_quack_message), NULL);
+        webkit_user_content_manager_register_script_message_handler(ucm, "quack", NULL);
+        WebKitUserScript *bridge =
+            webkit_user_script_new(hcw_canvas_bridge_js, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+                                   WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+        webkit_user_content_manager_add_script(ucm, bridge);
+        webkit_user_script_unref(bridge);
+        app.ucm = ucm;
+    } else {
+        char *origin = origin_of(app.url);
+        if (!origin) {
+            g_object_unref(ucm);
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "not a URL: %s", app.url);
+            return FALSE;
+        }
+        GUri *uri = g_uri_parse(app.url, G_URI_FLAGS_NONE, NULL);
+        // URL patterns of user scripts match the host, not the port; the script checks the full origin.
+        char *pattern = g_strdup_printf("%s://%s/*", g_uri_get_scheme(uri), g_uri_get_host(uri));
+        g_uri_unref(uri);
+        const char *allow[] = {pattern, NULL};
+
+        g_signal_connect(ucm, "script-message-received::hc", G_CALLBACK(on_script_message), NULL);
+        webkit_user_content_manager_register_script_message_handler(ucm, "hc", "hc");
+        char *login = login_script(origin);
+        WebKitUserScript *script =
+            webkit_user_script_new_for_world(login, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+                                             WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, "hc", allow, NULL);
+        webkit_user_content_manager_add_script(ucm, script);
+        webkit_user_script_unref(script);
+        memset(login, 0, strlen(login));
+        g_free(login);
+        script = webkit_user_script_new_for_world(ready_script, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+                                                  WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, "hc", allow, NULL);
+        webkit_user_content_manager_add_script(ucm, script);
+        webkit_user_script_unref(script);
+        char *js_origin = js_string(origin);
+        char *guard = g_strdup_printf(guard_script_fmt, js_origin);
+        g_signal_connect(ucm, "script-message-received::hcGuard", G_CALLBACK(on_guard_message), NULL);
+        webkit_user_content_manager_register_script_message_handler(ucm, "hcGuard", NULL);
+        script = webkit_user_script_new(guard, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+                                        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, allow, NULL);
+        webkit_user_content_manager_add_script(ucm, script);
+        webkit_user_script_unref(script);
+        g_free(guard);
+        g_free(js_origin);
+        app.ucm = ucm;
+        g_free(pattern);
+        g_free(origin);
+    }
 
     WebKitWebContext *context;
     if (app.memory_limit_mb > 0) {
@@ -1291,7 +1759,17 @@ static gboolean create_web_view(GError **error)
     } else
         context = webkit_web_context_new();
 
-    WebKitNetworkSession *session = webkit_network_session_new(app.data_dir, app.cache_dir);
+    if (app.canvas_mode) {
+        webkit_web_context_register_uri_scheme(context, "quack-asset", on_quack_asset_scheme, NULL, NULL);
+        WebKitSecurityManager *sec = webkit_web_context_get_security_manager(context);
+        if (sec) {
+            webkit_security_manager_register_uri_scheme_as_secure(sec, "quack-asset");
+            webkit_security_manager_register_uri_scheme_as_cors_enabled(sec, "quack-asset");
+        }
+    }
+
+    WebKitNetworkSession *session =
+        app.canvas_mode ? webkit_network_session_new_ephemeral() : webkit_network_session_new(app.data_dir, app.cache_dir);
     WebKitSettings *settings =
         webkit_settings_new_with_settings("enable-2d-canvas-acceleration", TRUE, "enable-webgl", TRUE,
                                           "enable-developer-extras", FALSE, NULL);
@@ -1332,9 +1810,11 @@ static gboolean create_web_view(GError **error)
     g_signal_connect(app.web_view, "notify::estimated-load-progress", G_CALLBACK(on_progress), NULL);
     g_signal_connect(app.web_view, "notify::title", G_CALLBACK(on_title), NULL);
     g_signal_connect(app.web_view, "show-option-menu", G_CALLBACK(on_show_option_menu), NULL);
-    say("web view %dx%d logical at scale %.2f (%dx%d pixels)%s", wpe_view_get_width(wpe_view),
+    if (app.canvas_mode)
+        g_signal_connect(app.web_view, "decide-policy", G_CALLBACK(on_canvas_decide_policy), NULL);
+    say("web view %dx%d logical at scale %.2f (%dx%d pixels)%s%s", wpe_view_get_width(wpe_view),
         wpe_view_get_height(wpe_view), wpe_view_get_scale(wpe_view), app.width, app.height,
-        app.start_hidden ? ", hidden" : "");
+        app.start_hidden ? ", hidden" : "", app.canvas_mode ? ", canvas-mode" : "");
     return TRUE;
 }
 
@@ -1353,7 +1833,10 @@ static void start(void)
         memset(app.token_json, 0, strlen(app.token_json));
         g_clear_pointer(&app.token_json, g_free);
     }
-    load(app.url);
+    if (app.canvas_mode)
+        webkit_web_view_load_uri(app.web_view, app.url ? app.url : "about:blank");
+    else
+        load(app.url);
     read_next_line();
 }
 
@@ -1390,6 +1873,10 @@ int main(int argc, char **argv)
         {"socket", 0, 0, G_OPTION_ARG_FILENAME, &app.socket_path, "Listen for the body on this Unix socket (SOCK_SEQPACKET)", "PATH"},
         {"png", 0, 0, G_OPTION_ARG_FILENAME, &app.png_path, "Save one frame as PNG once the dashboard is ready", "FILE"},
         {"png-delay", 0, 0, G_OPTION_ARG_DOUBLE, &app.png_delay, "Seconds after ready before --png (default 3)", "S"},
+        {"canvas", 0, 0, G_OPTION_ARG_NONE, &app.canvas_mode, "Run in on-demand sandboxed Canvas Mode (0 MiB idle on close)", NULL},
+        {"asset-sounds-dir", 0, 0, G_OPTION_ARG_FILENAME, &app.asset_sounds_dir, "Read-only root for quack-asset://sounds/", "DIR"},
+        {"asset-characters-dir", 0, 0, G_OPTION_ARG_FILENAME, &app.asset_characters_dir, "Read-only root for quack-asset://characters/", "DIR"},
+        {"asset-canvas-dir", 0, 0, G_OPTION_ARG_FILENAME, &app.asset_canvas_dir, "Read-only root for quack-asset://canvas/ and staged HTML", "DIR"},
         {NULL, 0, 0, 0, NULL, NULL, NULL},
     };
     GOptionContext *options = g_option_context_new("- Home Assistant in WPE WebKit, off screen, frames as dma-buf");
@@ -1400,10 +1887,12 @@ int main(int argc, char **argv)
         return 2;
     }
     g_option_context_free(options);
-    if (!app.url || !app.data_dir || !app.cache_dir) {
+    if (!app.canvas_mode && (!app.url || !app.data_dir || !app.cache_dir)) {
         g_printerr("home-companion-web: --url, --data-dir and --cache-dir are required\n");
         return 2;
     }
+    if (app.canvas_mode && !app.url)
+        app.url = g_strdup("about:blank");
     if (app.scale < 0.5 || app.scale > 4 || app.width < 64 || app.height < 64) {
         g_printerr("home-companion-web: bad size or scale\n");
         return 2;
@@ -1414,8 +1903,10 @@ int main(int argc, char **argv)
         app.render_node = g_strdup("/dev/dri/renderD128");
     // WPEDRMDevice wants a primary node name; it is never opened (the body is DRM master of the display).
     app.primary_node = g_strdup("/dev/dri/card0");
-    g_mkdir_with_parents(app.data_dir, 0700);
-    g_mkdir_with_parents(app.cache_dir, 0700);
+    if (app.data_dir)
+        g_mkdir_with_parents(app.data_dir, 0700);
+    if (app.cache_dir)
+        g_mkdir_with_parents(app.cache_dir, 0700);
 
     app.display = hc_display_new(app.render_node, app.primary_node, &error);
     if (!app.display) {

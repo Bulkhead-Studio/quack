@@ -18,7 +18,8 @@ pub use socket::{
 
 /// Protocol version, sent in `hello` by both sides.
 /// 2: `pause` and `resume`.
-pub const VERSION: u32 = 2;
+/// 3: `resize`, `canvas-load`, `canvas-command`, `canvas-event`, `canvas-close`.
+pub const VERSION: u32 = 3;
 /// Header size: type (u16), flags (u16), length of the whole message (u32).
 pub const HEADER_SIZE: usize = 8;
 /// Largest message, header included.
@@ -61,6 +62,11 @@ pub mod kind {
     pub const GUARD: u16 = 17;
     pub const PAUSE: u16 = 18;
     pub const RESUME: u16 = 19;
+    pub const RESIZE: u16 = 20;
+    pub const CANVAS_LOAD: u16 = 21;
+    pub const CANVAS_COMMAND: u16 = 22;
+    pub const CANVAS_EVENT: u16 = 23;
+    pub const CANVAS_CLOSE: u16 = 24;
 }
 
 /// Payload sizes of the fixed messages (header excluded).
@@ -80,12 +86,20 @@ pub mod size {
     pub const CONFIRM: usize = 12;
     pub const CONFIRM_RESULT: usize = 8;
     pub const GUARD: usize = 4;
+    pub const RESIZE: usize = 12;
+    pub const CANVAS_LOAD: usize = 12;
+    pub const CANVAS_COMMAND: usize = 4;
+    pub const CANVAS_EVENT: usize = 4;
 }
 
 /// `frame.flags`: the message carries one fd per plane (first time this buffer id is sent).
 pub const FRAME_FDS: u32 = 1;
 /// `presented.flags`: the frame was not shown.
 pub const PRESENTED_SKIPPED: u32 = 1;
+/// `canvas-load.flags`: `content` carries inline UTF-8 HTML.
+pub const CANVAS_LOAD_INLINE_HTML: u32 = 1;
+/// `canvas-load.flags`: `content` carries a canonical staged HTML file path under `--asset-canvas-dir`.
+pub const CANVAS_LOAD_FILE_PATH: u32 = 2;
 
 /// `hello`: sent by both sides right after connecting. The body states the view size and scale
 /// it wants; the helper answers with the ones it renders (frames may still differ in size
@@ -249,6 +263,40 @@ pub enum Message {
     Pause,
     /// body → helper (version 2): let it run again (`show` and the body going away do too).
     Resume,
+    /// body → helper (version 3): dynamically resize the view and optional device scale.
+    Resize(Resize),
+    /// body → helper (version 3): load sandboxed Canvas HTML (inline or canonical staged file).
+    CanvasLoad(CanvasLoad),
+    /// body → helper (version 3): live JSON command dispatched to `window.quack._dispatchCommand`.
+    CanvasCommand {
+        json: String,
+    },
+    /// helper → body (version 3): JSON event emitted by `window.quack` (`state`, `prompt`, `sfx`, `health`).
+    CanvasEvent {
+        json: String,
+    },
+    /// body → helper (version 3): unload Canvas page and exit the on-demand helper (`0 MiB` idle).
+    CanvasClose,
+}
+
+/// `resize` (body → helper, version 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resize {
+    pub width: u32,
+    pub height: u32,
+    /// Device scale × 1000 (`0` keeps the current scale).
+    pub scale_milli: u32,
+}
+
+/// `canvas-load` (body → helper, version 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasLoad {
+    /// Exactly one of `CANVAS_LOAD_INLINE_HTML` or `CANVAS_LOAD_FILE_PATH`.
+    pub flags: u32,
+    /// Base URL (`quack-asset://canvas/` when empty).
+    pub base_url: String,
+    /// Inline HTML (when `CANVAS_LOAD_INLINE_HTML`) or canonical file path (when `CANVAS_LOAD_FILE_PATH`).
+    pub content: String,
 }
 
 /// `confirm.kind`: a guarded (heavy) view.
@@ -371,6 +419,11 @@ impl Message {
             Message::Guard { .. } => GUARD,
             Message::Pause => PAUSE,
             Message::Resume => RESUME,
+            Message::Resize(_) => RESIZE,
+            Message::CanvasLoad(_) => CANVAS_LOAD,
+            Message::CanvasCommand { .. } => CANVAS_COMMAND,
+            Message::CanvasEvent { .. } => CANVAS_EVENT,
+            Message::CanvasClose => CANVAS_CLOSE,
         }
     }
 
@@ -429,7 +482,8 @@ impl Message {
             | Message::Reload
             | Message::Back
             | Message::Pause
-            | Message::Resume => {}
+            | Message::Resume
+            | Message::CanvasClose => {}
             Message::Touch(t) => {
                 w.u32(t.kind as u32);
                 w.i32(t.id);
@@ -483,6 +537,28 @@ impl Message {
                     w.u32(p.len() as u32);
                     w.bytes_padded(p.as_bytes());
                 }
+            }
+            Message::Resize(r) => {
+                if r.width == 0 || r.height == 0 {
+                    return Err(Error::Field("resize dimensions"));
+                }
+                w.u32(r.width);
+                w.u32(r.height);
+                w.u32(r.scale_milli);
+            }
+            Message::CanvasLoad(c) => {
+                if c.flags != CANVAS_LOAD_INLINE_HTML && c.flags != CANVAS_LOAD_FILE_PATH {
+                    return Err(Error::Field("canvas_load flags"));
+                }
+                w.u32(c.flags);
+                w.u32(c.base_url.len() as u32);
+                w.u32(c.content.len() as u32);
+                w.bytes_padded(c.base_url.as_bytes());
+                w.bytes_padded(c.content.as_bytes());
+            }
+            Message::CanvasCommand { json } | Message::CanvasEvent { json } => {
+                w.u32(json.len() as u32);
+                w.bytes_padded(json.as_bytes());
             }
         }
         let len = w.0.len();
@@ -695,6 +771,49 @@ impl Message {
             }
             kind::PAUSE => Message::Pause,
             kind::RESUME => Message::Resume,
+            kind::RESIZE => {
+                need(size::RESIZE)?;
+                let width = r.u32()?;
+                let height = r.u32()?;
+                let scale_milli = r.u32()?;
+                if width == 0 || height == 0 {
+                    return Err(Error::Field("resize dimensions"));
+                }
+                Message::Resize(Resize {
+                    width,
+                    height,
+                    scale_milli,
+                })
+            }
+            kind::CANVAS_LOAD => {
+                need(size::CANVAS_LOAD)?;
+                let flags = r.u32()?;
+                if flags != CANVAS_LOAD_INLINE_HTML && flags != CANVAS_LOAD_FILE_PATH {
+                    return Err(Error::Field("canvas_load flags"));
+                }
+                let base_len = r.u32()? as usize;
+                let content_len = r.u32()? as usize;
+                Message::CanvasLoad(CanvasLoad {
+                    flags,
+                    base_url: r.string(base_len)?,
+                    content: r.string(content_len)?,
+                })
+            }
+            kind::CANVAS_COMMAND => {
+                need(size::CANVAS_COMMAND)?;
+                let len = r.u32()? as usize;
+                Message::CanvasCommand {
+                    json: r.string(len)?,
+                }
+            }
+            kind::CANVAS_EVENT => {
+                need(size::CANVAS_EVENT)?;
+                let len = r.u32()? as usize;
+                Message::CanvasEvent {
+                    json: r.string(len)?,
+                }
+            }
+            kind::CANVAS_CLOSE => Message::CanvasClose,
             other => return Err(Error::UnknownType(other)),
         };
         if nfds != msg.fd_count() {
@@ -814,6 +933,28 @@ mod tests {
             Message::Guard { paths: vec![] },
             Message::Pause,
             Message::Resume,
+            Message::Resize(Resize {
+                width: 800,
+                height: 1280,
+                scale_milli: 1000,
+            }),
+            Message::CanvasLoad(CanvasLoad {
+                flags: CANVAS_LOAD_INLINE_HTML,
+                base_url: "quack-asset://canvas/".into(),
+                content: "<p>hi</p>".into(),
+            }),
+            Message::CanvasLoad(CanvasLoad {
+                flags: CANVAS_LOAD_FILE_PATH,
+                base_url: String::new(),
+                content: "/var/lib/home-companion/canvas/stage.html".into(),
+            }),
+            Message::CanvasCommand {
+                json: "{\"command\":\"next\",\"round_id\":1}".into(),
+            },
+            Message::CanvasEvent {
+                json: "{\"kind\":\"sfx\",\"cue\":\"pop\"}".into(),
+            },
+            Message::CanvasClose,
         ]
     }
 
@@ -844,6 +985,15 @@ mod tests {
                 size::CONFIRM_RESULT,
             ),
             (Message::Guard { paths: vec![] }, size::GUARD),
+            (
+                Message::Resize(Resize {
+                    width: 1280,
+                    height: 800,
+                    scale_milli: 1000,
+                }),
+                size::RESIZE,
+            ),
+            (Message::CanvasClose, 0),
         ];
         for (m, n) in sizes {
             assert_eq!(m.encode().unwrap().len(), HEADER_SIZE + n, "{m:?}");
@@ -884,6 +1034,98 @@ mod tests {
         b.extend_from_slice(&[1, 2, 3, 4]);
         b[4] = b.len() as u8;
         assert_eq!(Message::decode(&b, 0).unwrap(), Message::Drop { buffer: 5 });
+    }
+
+    #[test]
+    fn rejects_invalid_v3_canvas_messages() {
+        // Zero resize dimensions rejected on encode and decode.
+        assert!(matches!(
+            Message::Resize(Resize {
+                width: 0,
+                height: 800,
+                scale_milli: 1000,
+            })
+            .encode(),
+            Err(Error::Field("resize dimensions"))
+        ));
+        let mut bad_resize = Message::Resize(Resize {
+            width: 800,
+            height: 1280,
+            scale_milli: 1000,
+        })
+        .encode()
+        .unwrap();
+        bad_resize[12..16].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            Message::decode(&bad_resize, 0),
+            Err(Error::Field("resize dimensions"))
+        ));
+
+        // CanvasLoad requires exactly one of INLINE_HTML (1) or FILE_PATH (2).
+        for bad_flags in [0u32, 3, 4, u32::MAX] {
+            assert!(matches!(
+                Message::CanvasLoad(CanvasLoad {
+                    flags: bad_flags,
+                    base_url: "quack-asset://canvas/".into(),
+                    content: "<p>x</p>".into(),
+                })
+                .encode(),
+                Err(Error::Field("canvas_load flags"))
+            ));
+        }
+        let mut bad_flags_pkt = Message::CanvasLoad(CanvasLoad {
+            flags: CANVAS_LOAD_INLINE_HTML,
+            base_url: "quack-asset://canvas/".into(),
+            content: "<p>x</p>".into(),
+        })
+        .encode()
+        .unwrap();
+        bad_flags_pkt[8..12].copy_from_slice(&3u32.to_le_bytes());
+        assert!(matches!(
+            Message::decode(&bad_flags_pkt, 0),
+            Err(Error::Field("canvas_load flags"))
+        ));
+
+        // Truncated / overflowed string length inside CanvasLoad rejected.
+        let mut bad_len_pkt = Message::CanvasLoad(CanvasLoad {
+            flags: CANVAS_LOAD_INLINE_HTML,
+            base_url: "quack-asset://canvas/".into(),
+            content: "<p>x</p>".into(),
+        })
+        .encode()
+        .unwrap();
+        bad_len_pkt[16..20].copy_from_slice(&9999u32.to_le_bytes());
+        assert!(matches!(
+            Message::decode(&bad_len_pkt, 0),
+            Err(Error::Short(_))
+        ));
+
+        // Oversize CanvasCommand / CanvasEvent rejected.
+        let huge = "x".repeat(MAX_MESSAGE);
+        assert!(matches!(
+            Message::CanvasCommand { json: huge.clone() }.encode(),
+            Err(Error::TooLarge(_))
+        ));
+        assert!(matches!(
+            Message::CanvasEvent { json: huge }.encode(),
+            Err(Error::TooLarge(_))
+        ));
+
+        // Invalid UTF-8 in CanvasEvent rejected.
+        let mut bad_utf8 = Message::CanvasEvent {
+            json: "{\"a\":1}".into(),
+        }
+        .encode()
+        .unwrap();
+        bad_utf8[12] = 0xff;
+        assert!(matches!(
+            Message::decode(&bad_utf8, 0),
+            Err(Error::Field("utf-8"))
+        ));
+
+        // Unexpected fds on CanvasClose rejected.
+        let close = Message::CanvasClose.encode().unwrap();
+        assert!(matches!(Message::decode(&close, 1), Err(Error::Fds(1, 0))));
     }
 }
 
@@ -944,6 +1186,35 @@ mod golden {
                 }),
                 "0f0000002400000003000000000000000f0000002f64617368626f6172642d33642f3000",
             ),
+            (
+                Message::Resize(Resize {
+                    width: 800,
+                    height: 1280,
+                    scale_milli: 1000,
+                }),
+                "14000000140000002003000000050000e8030000",
+            ),
+            (
+                Message::CanvasLoad(CanvasLoad {
+                    flags: CANVAS_LOAD_INLINE_HTML,
+                    base_url: "quack-asset://canvas/".into(),
+                    content: "<p>hi</p>".into(),
+                }),
+                "1500000038000000010000001500000009000000717561636b2d61737365743a2f2f63616e7661732f0000003c703e68693c2f703e000000",
+            ),
+            (
+                Message::CanvasCommand {
+                    json: "{\"command\":\"next\",\"round_id\":1}".into(),
+                },
+                "160000002c0000001f0000007b22636f6d6d616e64223a226e657874222c22726f756e645f6964223a317d00",
+            ),
+            (
+                Message::CanvasEvent {
+                    json: "{\"kind\":\"sfx\",\"cue\":\"pop\"}".into(),
+                },
+                "17000000280000001a0000007b226b696e64223a22736678222c22637565223a22706f70227d0000",
+            ),
+            (Message::CanvasClose, "1800000008000000"),
         ]
     }
 

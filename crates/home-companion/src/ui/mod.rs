@@ -427,6 +427,54 @@ pub struct ScreensaverSlideSlotView {
     pub end_y: f32,
 }
 
+/// One Pack card in the Play Library (`QuackPlayLibrary`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CanvasLibraryCardView {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub tier: String,
+    pub badge: String,
+    pub pinned: bool,
+    pub builtin: bool,
+}
+
+/// One interactive option/card item on `QuackCanvasStage`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CanvasOptionItemView {
+    pub id: String,
+    pub label: String,
+    pub sublabel: String,
+    pub emoji: String,
+    pub selected: bool,
+    pub state: String,
+}
+
+/// Snapshot of the active Interactive Canvas Stage (`QuackCanvasStage`).
+#[derive(Debug, Clone, Default)]
+pub struct CanvasStageView {
+    pub active: bool,
+    pub title: String,
+    pub subtitle: String,
+    pub tier: String,
+    pub template_kind: String,
+    pub prompt: String,
+    pub story_body: String,
+    pub feedback: String,
+    pub hint_text: String,
+    pub hint_shown: bool,
+    pub has_audio: bool,
+    pub score: i32,
+    pub round_index: i32,
+    pub total_rounds: i32,
+    pub completed: bool,
+    pub pinned: bool,
+    pub rtl: bool,
+    pub has_wpe_frame: bool,
+    pub wpe_frame: Image,
+    pub options: Vec<CanvasOptionItemView>,
+}
+
 /// The setters, getters and callbacks of `CompanionWindow` the body uses, with plain Rust
 /// types.
 pub trait Screen: Sized + 'static + webview::CasaScreen {
@@ -933,6 +981,16 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_companion_approve_pairing(&self, f: impl Fn() + 'static);
     fn on_quack_companion_deny_pairing(&self, f: impl Fn() + 'static);
     fn on_quack_companion_unpair_all(&self, f: impl Fn() + 'static);
+
+    // ---- Project Quack Play Library & Interactive Canvas Stage ----
+    fn set_play_cards(&self, cards: &[CanvasLibraryCardView]);
+    fn set_canvas_stage(&self, stage: &CanvasStageView);
+    fn on_quack_play_open_pack(&self, f: impl Fn(String) + 'static);
+    fn on_quack_play_toggle_pin(&self, f: impl Fn(String) + 'static);
+    fn on_quack_play_back(&self, f: impl Fn() + 'static);
+    fn on_quack_canvas_close(&self, f: impl Fn() + 'static);
+    fn on_quack_canvas_save_pack(&self, f: impl Fn() + 'static);
+    fn on_quack_canvas_interact(&self, f: impl Fn(String, String) + 'static);
 }
 
 /// A fact on the "Ricordi" page.
@@ -1178,6 +1236,14 @@ macro_rules! impl_screen {
                     obj.insert("calendar_glance_kind".into(), serde_json::json!(self.get_calendar_glance_kind().as_str()));
                     obj.insert("calendar_glance_title".into(), serde_json::json!(self.get_calendar_glance_title().as_str()));
                     obj.insert("calendar_glance_when".into(), serde_json::json!(self.get_calendar_glance_when().as_str()));
+                    obj.insert("canvas_active".into(), serde_json::json!(self.get_quack_canvas_active()));
+                    obj.insert("canvas_title".into(), serde_json::json!(self.get_quack_canvas_title().as_str()));
+                    obj.insert("canvas_tier".into(), serde_json::json!(self.get_quack_canvas_tier().as_str()));
+                    obj.insert("canvas_template_kind".into(), serde_json::json!(self.get_quack_canvas_template_kind().as_str()));
+                    obj.insert("canvas_score".into(), serde_json::json!(self.get_quack_canvas_score()));
+                    obj.insert("canvas_total_rounds".into(), serde_json::json!(self.get_quack_canvas_total_rounds()));
+                    obj.insert("canvas_completed".into(), serde_json::json!(self.get_quack_canvas_completed()));
+                    obj.insert("play_cards_count".into(), serde_json::json!(self.get_quack_play_cards().row_count()));
                 }
                 snap
             }
@@ -3331,6 +3397,77 @@ macro_rules! impl_screen {
             }
             fn on_quack_companion_unpair_all(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_companion_unpair_all(self, f)
+            }
+            fn set_play_cards(&self, cards: &[CanvasLibraryCardView]) {
+                let rows: Vec<$m::CanvasLibraryCard> = cards
+                    .iter()
+                    .map(|c| $m::CanvasLibraryCard {
+                        id: c.id.as_str().into(),
+                        title: c.title.as_str().into(),
+                        subtitle: c.subtitle.as_str().into(),
+                        tier: c.tier.as_str().into(),
+                        badge: c.badge.as_str().into(),
+                        pinned: c.pinned,
+                        builtin: c.builtin,
+                    })
+                    .collect();
+                set_keyed_rows!(
+                    $m, self, CanvasLibraryCard, rows, get_quack_play_cards, set_quack_play_cards
+                );
+            }
+            fn set_canvas_stage(&self, stage: &CanvasStageView) {
+                $m::CompanionWindow::set_quack_canvas_active(self, stage.active);
+                $m::CompanionWindow::set_quack_canvas_title(self, stage.title.as_str().into());
+                $m::CompanionWindow::set_quack_canvas_subtitle(self, stage.subtitle.as_str().into());
+                $m::CompanionWindow::set_quack_canvas_tier(self, stage.tier.as_str().into());
+                $m::CompanionWindow::set_quack_canvas_template_kind(self, stage.template_kind.as_str().into());
+                $m::CompanionWindow::set_quack_canvas_prompt(self, stage.prompt.as_str().into());
+                $m::CompanionWindow::set_quack_canvas_story_body(self, stage.story_body.as_str().into());
+                $m::CompanionWindow::set_quack_canvas_feedback(self, stage.feedback.as_str().into());
+                $m::CompanionWindow::set_quack_canvas_hint_text(self, stage.hint_text.as_str().into());
+                $m::CompanionWindow::set_quack_canvas_hint_shown(self, stage.hint_shown);
+                $m::CompanionWindow::set_quack_canvas_has_audio(self, stage.has_audio);
+                $m::CompanionWindow::set_quack_canvas_score(self, stage.score);
+                $m::CompanionWindow::set_quack_canvas_round_index(self, stage.round_index);
+                $m::CompanionWindow::set_quack_canvas_total_rounds(self, stage.total_rounds);
+                $m::CompanionWindow::set_quack_canvas_completed(self, stage.completed);
+                $m::CompanionWindow::set_quack_canvas_pinned(self, stage.pinned);
+                $m::CompanionWindow::set_quack_canvas_rtl(self, stage.rtl);
+                $m::CompanionWindow::set_quack_canvas_has_wpe_frame(self, stage.has_wpe_frame);
+                $m::CompanionWindow::set_quack_canvas_wpe_frame(self, stage.wpe_frame.clone());
+                let rows: Vec<$m::CanvasOptionItem> = stage
+                    .options
+                    .iter()
+                    .map(|o| $m::CanvasOptionItem {
+                        id: o.id.as_str().into(),
+                        label: o.label.as_str().into(),
+                        sublabel: o.sublabel.as_str().into(),
+                        emoji: o.emoji.as_str().into(),
+                        selected: o.selected,
+                        state: o.state.as_str().into(),
+                    })
+                    .collect();
+                set_keyed_rows!(
+                    $m, self, CanvasOptionItem, rows, get_quack_canvas_options, set_quack_canvas_options
+                );
+            }
+            fn on_quack_play_open_pack(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_quack_play_open_pack(self, move |s| f(s.into()))
+            }
+            fn on_quack_play_toggle_pin(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_quack_play_toggle_pin(self, move |s| f(s.into()))
+            }
+            fn on_quack_play_back(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_play_back(self, f)
+            }
+            fn on_quack_canvas_close(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_canvas_close(self, f)
+            }
+            fn on_quack_canvas_save_pack(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_canvas_save_pack(self, f)
+            }
+            fn on_quack_canvas_interact(&self, f: impl Fn(String, String) + 'static) {
+                $m::CompanionWindow::on_quack_canvas_interact(self, move |cmd, arg| f(cmd.into(), arg.into()))
             }
         }
     };

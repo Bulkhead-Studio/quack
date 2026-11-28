@@ -11,6 +11,8 @@ pub mod backup;
 pub mod calendar_ical;
 pub mod cameras;
 pub mod cameras_providers;
+pub mod canvas;
+pub mod canvas_templates;
 pub mod character;
 pub mod character_pipeline;
 pub mod cloud_media;
@@ -30,13 +32,25 @@ pub mod screensaver;
 pub mod session;
 pub mod sounds_pipeline;
 pub mod state;
+pub mod system2;
 pub mod tools;
 pub mod trace;
 pub mod voice;
+pub mod voice_facade;
+pub mod voice_inbox;
 pub mod youtube;
 
 pub use backup::{BackupOptions, BackupStatus, ExportedBackup, RestoreSummary};
 pub use calendar_ical::{CalendarEvent, CalendarService, NextCalendarEvent, next_event, parse_ics};
+pub use canvas::{
+    BUILTIN_DUCK_STORY_ID, BUILTIN_GUESS_SOUND_ID, BUILTIN_SOUND_MEMORY_ID, CanvasGenerator,
+    CanvasLibraryItem, CanvasPackIndex, CanvasPackRecord, CanvasService, CanvasSessionSnapshot,
+    CanvasShowRequest, CanvasVoiceSink, FixtureCanvasGenerator, canvas_tools,
+};
+pub use canvas_templates::{
+    CANVAS_CSP, CanvasCommandSpec, CreativeCanvasPayload, FastPackPayload, MAX_CANVAS_HTML_BYTES,
+    TemplateKind, render_template_html, sanitize_and_wrap_creative_html, validate_fast_pack,
+};
 pub use character::{CharacterCatalog, CharacterListItem, CharacterPack, CharacterSwitchResult};
 pub use character_pipeline::{
     CharacterCreateJobRecord, CharacterKitProvider, CharacterKitRequest, CharacterPipeline,
@@ -58,7 +72,7 @@ pub use family_link::{
     UpcomingFamilyEvent,
 };
 pub use home_ha::{DEFAULT_HA_TIMEOUT, HttpHomeAssistantAdapter};
-pub use jobs::{JobListResponse, JobRecord, JobRegistry, JobStatus};
+pub use jobs::{JobEvent, JobListResponse, JobRecord, JobRegistry, JobStatus};
 pub use lyrics::{
     DEFAULT_LRCLIB_BASE_URL, DEFAULT_LYRICS_TIMEOUT, LyricLine, LyricWindow, SyncedLyrics,
     active_lyric_window, fetch_synced_lyrics, parse_lrc,
@@ -90,13 +104,22 @@ pub use state::{
     ClockFace, DeviceSettings, DisplayOrientationSnapshot, FocusMode, HomeAdapter, LauncherMode,
     MockHomeAdapter, OrientationMode,
 };
+pub use system2::{
+    System2Config, System2Error, System2Provider, System2Request, System2Response, System2Role,
+    System2Router, System2SourceConfig,
+};
 pub use tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
 pub use trace::{DiagnosticsSnapshot, TraceStore, TurnTrace};
 pub use voice::{
     AdkRealtimeVoiceSession, DEFAULT_GEMINI_LIVE_MODEL, LiveSpikeReport,
-    TungsteniteGeminiLiveSession, VoiceEvent, VoiceSession, VoiceSessionConfig, run_live_spike,
-    voice_tool_definitions,
+    TungsteniteGeminiLiveSession, VoiceEvent, VoiceSession, VoiceSessionConfig,
+    granular_voice_tool_definitions, run_live_spike, voice_tool_definitions,
 };
+pub use voice_facade::{
+    MAX_FACADE_SCHEMA_BYTES, VoiceToolMetrics, measure_tool_definitions, resolve_voice_facade_call,
+    voice_facade_tool_definitions,
+};
+pub use voice_inbox::{CanvasStateSnapshot, DEFAULT_PROMPT_DEBOUNCE, VoiceInbox, VoiceInboxEvent};
 pub use youtube::{
     FixtureYouTubeProvider, HttpInvidiousProvider, YOUTUBE_DEVICE_SCOPES, YOUTUBE_PAIR_URL,
     YOUTUBE_TV_URL,

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- SPDX-FileCopyrightText: 2026 Andrea Mattera -->
 
-# home-companion-web socket protocol (version 2)
+# home-companion-web socket protocol (version 3)
 
 The body (`home-companion`) and the web view helper (`home-companion-web`) talk over one Unix socket of type
 `SOCK_SEQPACKET` (`home-companion-web.sock`): the helper listens, the body connects. One message per packet;
@@ -59,7 +59,12 @@ H = helper → body, B = body → helper. Size = whole message.
 | 16 | `confirm-result` | B | 16 | u32 id, i32 accepted (1 open, 0 stay) |
 | 17 | `guard` | B | 12 + paths | u32 n_paths, then per path {u32 len, path} |
 | 18 | `pause` | B | 8 | (version 2) stop the web process while the view stays hidden; the network process runs, so the page's connections stay open |
-| 19 | `resume` | B | 8 | (version 2) let it run again; `show` and the body going away resume it too |
+| 19 | `resume` | B | 8 | (version 2) let it run again; `show` and the body going away do too |
+| 20 | `resize` | B | 20 | (version 3) u32 width, u32 height, u32 scale × 1000 — dynamically resize view (e.g. 1280×800 ↔ 800×1280) |
+| 21 | `canvas-load` | B | 20 + strings | (version 3) u32 flags (bit 0 = inline HTML, bit 1 = staged file path under `--asset-canvas-dir`), u32 base_url_len, u32 content_len, base_url, content |
+| 22 | `canvas-command` | B | 12 + json | (version 3) u32 json_len, json — live Voice → Canvas command (`window.quack._dispatchCommand`) |
+| 23 | `canvas-event` | H | 12 + json | (version 3) u32 json_len, json — bidirectional Canvas → Rust event (`state`, `prompt`, `sfx`, `health`) |
+| 24 | `canvas-close` | B | 8 | (version 3) unload Canvas page and exit helper cleanly (`0 MiB` idle RAM) |
 
 ### hello
 
@@ -129,6 +134,26 @@ time: a newer one replaces it. A hidden body answers 0 at once.
 
 The helper applies the body's `scale` (its own `--scale` until the body says otherwise): the view
 is laid out again at the new scale, the pixel size stays.
+
+### resize, canvas-load, canvas-command, canvas-event, canvas-close (version 3)
+
+Added in version 3 (types a version-2 peer skips). Used when `home-companion-web` runs in on-demand
+Canvas Mode (`--canvas`):
+
+- `resize` changes the view's pixel dimensions and optional device scale (`scale_milli = 0` keeps the
+  current scale) without restarting the helper, supporting dynamic `1280×800` ↔ `800×1280` rotation.
+  In Canvas Mode the helper notifies `window.quack._setViewport(width, height)`.
+- `canvas-load` loads sandboxed HTML with strict offline CSP and injected Mint CSS tokens +
+  `window.quack` bridge. Exactly one flag bit must be set: bit 0 (`1`, inline HTML) for payloads
+  fitting in one packet (≤ 48 KiB recommended) or bit 1 (`2`, canonical staged file path under
+  `--asset-canvas-dir`) for payloads up to 128 KiB. `base_url` defaults to `quack-asset://canvas/`
+  when empty and must use the `quack-asset://` scheme.
+- `canvas-command` delivers a UTF-8 JSON payload (`{"command":"...","args":{...},"round_id":1,"viewport":{...}}`)
+  to `window.quack._dispatchCommand(...)` for `<50 ms` live Voice → Canvas steering.
+- `canvas-event` delivers a UTF-8 JSON payload emitted by the page through
+  `window.webkit.messageHandlers.quack` (`state`, `prompt`, `sfx`, or `health`) back to the body.
+- `canvas-close` unloads the page (`about:blank`) and exits the on-demand Canvas helper cleanly so
+  idle RAM drops back to `0 MiB`.
 
 ## What the body accepts (measured)
 

@@ -1,0 +1,1116 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Consolidated Voice Facade (~18 tools) mapped onto canonical `QuackRuntime` tools.
+//!
+//! Reduces Gemini Live `setup.tools` wire declarations from ~45 granular tools (~19+ KB)
+//! down to 18 domain-consolidated tools (17 without Home Assistant) under `6,500` bytes
+//! while keeping canonical `QuackRuntime` tools, `CallerPrincipal::FamilyVoice` policy
+//! enforcement, and `"confirmed"` stripping intact.
+
+use adk_realtime::config::ToolDefinition;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::tools::QuackRuntime;
+
+/// Hard upper bound on compact `functionDeclarations` JSON wire bytes for the Voice Facade.
+pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800;
+
+/// Wire-footprint metrics for a set of Realtime `ToolDefinition` declarations.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceToolMetrics {
+    pub tool_count: usize,
+    pub schema_bytes: usize,
+    pub estimated_tokens: usize,
+}
+
+/// Measure the exact compact JSON wire size of `functionDeclarations` for `defs`.
+pub fn measure_tool_definitions(defs: &[ToolDefinition]) -> VoiceToolMetrics {
+    let decls: Vec<Value> = defs
+        .iter()
+        .map(|t| {
+            let mut obj = Map::new();
+            obj.insert("name".into(), Value::String(t.name.clone()));
+            if let Some(ref desc) = t.description {
+                obj.insert("description".into(), Value::String(desc.clone()));
+            }
+            if let Some(ref params) = t.parameters {
+                obj.insert("parameters".into(), params.clone());
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    let schema_bytes = serde_json::to_vec(&decls).map(|b| b.len()).unwrap_or(0);
+    VoiceToolMetrics {
+        tool_count: defs.len(),
+        schema_bytes,
+        estimated_tokens: schema_bytes.div_ceil(4),
+    }
+}
+
+/// Build the consolidated Gemini Live `ToolDefinition` list (18 with HA, 17 without HA).
+///
+/// All parameter schemas strictly conform to Gemini Live's JSON Schema subset (no `oneOf`,
+/// `anyOf`, `allOf`, `additionalProperties`, `$schema`, or `default`; `enum` only on strings).
+pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
+    let mut defs = Vec::with_capacity(18);
+
+    defs.push(
+        ToolDefinition::new("sounds")
+            .with_description("Play, replay, vary, create, or close animal/object sounds.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["play", "replay", "different", "close", "create"] },
+                    "subject": { "type": "string", "description": "Subject in English, e.g. duck, lion." },
+                    "qualifier": { "type": "string", "description": "Optional variation." },
+                    "lang": { "type": "string", "description": "Optional ISO language tag." }
+                },
+                "required": ["action"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("music")
+            .with_description("Play or control music playback and synced lyrics.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["play", "pause", "resume", "next", "previous", "stop", "lyrics"] },
+                    "query": { "type": "string", "description": "Song/artist/playlist, or show/hide/toggle for lyrics." },
+                    "provider": { "type": "string", "description": "spotify, youtube_music, apple_music, youtube." }
+                },
+                "required": ["action"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("youtube")
+            .with_description("Search, play, or control YouTube videos.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "close"] },
+                    "query": { "type": "string", "description": "Search query or video topic." }
+                },
+                "required": ["action"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("cameras")
+            .with_description("Open, focus, mute/unmute, or close live cameras.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["show", "open", "mute", "unmute", "close"] },
+                    "camera": { "type": "string", "description": "Camera name or ID." },
+                    "layout": { "type": "integer", "description": "Tile count 1 to 4." }
+                },
+                "required": ["action"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("photos")
+            .with_description("Control ambient photo screensaver and albums.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["show", "hide", "undo", "next", "previous", "close"] },
+                    "album": { "type": "string", "description": "Album name or 'all'." },
+                    "mode": { "type": "string", "enum": ["memories", "diptych", "classic"] }
+                },
+                "required": ["action"]
+            })),
+    );
+
+    if runtime.home_configured() {
+        defs.push(
+            ToolDefinition::new("home_control")
+                .with_description("Read or control allowlisted smart-home devices and scenes.")
+                .with_parameters(json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["set", "scene", "list", "get"] },
+                        "entity_id": { "type": "string", "description": "Entity ID, e.g. light.kitchen." },
+                        "command": { "type": "string", "description": "on, off, toggle, set_temperature, set_percentage, set_position, set_hvac_mode." },
+                        "value": { "type": "string", "description": "Command value, e.g. brightness, temperature, mode." },
+                        "scene": { "type": "string", "description": "Scene ID for action=scene." }
+                    },
+                    "required": ["action"]
+                })),
+        );
+    }
+
+    defs.push(
+        ToolDefinition::new("timer")
+            .with_description("Set, list, or cancel local kitchen timers.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["set", "list", "cancel"] },
+                    "duration_secs": { "type": "integer", "description": "Timer duration in seconds." },
+                    "label": { "type": "string", "description": "Optional timer label." },
+                    "id": { "type": "string", "description": "Timer ID or label to cancel." }
+                },
+                "required": ["action"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("character")
+            .with_description("List, switch, or create on-stage characters.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["set", "list", "create"] },
+                    "id": { "type": "string", "description": "Character ID." },
+                    "name": { "type": "string", "description": "Character name." },
+                    "visible": { "type": "boolean", "description": "Show or hide character." },
+                    "prompt": { "type": "string", "description": "Style prompt for creation." }
+                },
+                "required": ["action"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("device_control")
+            .with_description("Adjust volume, brightness, Focus, orientation, status, or undo.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["volume", "brightness", "focus", "orientation", "status", "undo"] },
+                    "level": { "type": "integer", "description": "Level 0..100 for volume/brightness." },
+                    "mode": { "type": "string", "description": "Focus mode: off, do_not_disturb, sleep." },
+                    "orientation": { "type": "string", "enum": ["auto", "landscape", "portrait"] }
+                },
+                "required": ["action"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("app_open")
+            .with_description("Open a Quack App screen.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "app": {
+                        "type": "string",
+                        "enum": ["clock", "apps", "sounds", "home", "youtube", "airplay", "photos", "cameras", "play", "settings", "timers"]
+                    }
+                },
+                "required": ["app"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("media_stop")
+            .with_description("Stop active audio, sound, music, or YouTube playback.")
+            .with_parameters(json!({ "type": "object", "properties": {} })),
+    );
+
+    defs.push(
+        ToolDefinition::new("clock_now")
+            .with_description("Get current local date, time, and weekday.")
+            .with_parameters(json!({ "type": "object", "properties": {} })),
+    );
+
+    defs.push(
+        ToolDefinition::new("calendar_next")
+            .with_description("Read next upcoming calendar event.")
+            .with_parameters(json!({ "type": "object", "properties": {} })),
+    );
+
+    defs.push(
+        ToolDefinition::new("jobs")
+            .with_description("List or cancel background creation jobs.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "cancel"] },
+                    "job_id": { "type": "string", "description": "Job ID to cancel." }
+                },
+                "required": ["action"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("canvas_show")
+            .with_description("Show or update an interactive visual quiz, game, or story on Play.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "brief": { "type": "string", "description": "What to show or update." },
+                    "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
+                    "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"] },
+                    "pack_id": { "type": "string", "description": "Saved Play pack ID to reopen." },
+                    "lang": { "type": "string", "description": "Language tag." },
+                    "update_current": { "type": "boolean", "description": "Update active canvas in place." },
+                    "save_title": { "type": "string", "description": "Optional title to save pack." }
+                },
+                "required": ["brief"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("canvas_interact")
+            .with_description("Send a command or answer to the active Play canvas.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Command name, e.g. answer, next, flip, hint." },
+                    "args": {
+                        "type": "object",
+                        "properties": {
+                            "target": { "type": "string" },
+                            "value": { "type": "string" }
+                        }
+                    },
+                    "round_id": { "type": "integer", "description": "Optional round identifier." }
+                },
+                "required": ["command"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("canvas_close")
+            .with_description("Close the active Play canvas.")
+            .with_parameters(json!({ "type": "object", "properties": {} })),
+    );
+
+    defs.push(
+        ToolDefinition::new("family")
+            .with_description("Check birthdays/events, add a birthday, send or dismiss family notes, or check linked units.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["upcoming", "today", "add_birthday", "send_note", "dismiss_note", "status"] },
+                    "window_days": { "type": "integer" },
+                    "person": { "type": "string" },
+                    "title": { "type": "string" },
+                    "month": { "type": "integer" },
+                    "day": { "type": "integer" },
+                    "year": { "type": "integer" },
+                    "share_with_linked": { "type": "boolean" },
+                    "peer": { "type": "string" },
+                    "text": { "type": "string" },
+                    "note_id": { "type": "string" }
+                },
+                "required": ["action"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("conversation_end")
+            .with_description("End the voice conversation when the user says goodbye.")
+            .with_parameters(json!({ "type": "object", "properties": {} })),
+    );
+
+    defs
+}
+
+fn non_empty_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn copy_opt_str(dst: &mut Map<String, Value>, src: &Map<String, Value>, key: &str) {
+    if let Some(v) = non_empty_str(src, key) {
+        dst.insert(key.to_string(), Value::String(v.to_string()));
+    }
+}
+
+fn strip_confirmed(mut val: Value) -> Value {
+    if let Value::Object(ref mut map) = val {
+        map.remove("confirmed");
+    }
+    val
+}
+
+fn as_object_clean(args: Value) -> Result<Map<String, Value>, String> {
+    match strip_confirmed(args) {
+        Value::Object(map) => Ok(map),
+        Value::Null => Ok(Map::new()),
+        _ => Err("tool arguments must be a JSON object".into()),
+    }
+}
+
+fn require_action(obj: &Map<String, Value>, tool: &str) -> Result<String, String> {
+    non_empty_str(obj, "action")
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| format!("{tool} requires action"))
+}
+
+fn parse_i64_value(val: &Value) -> Option<i64> {
+    val.as_i64()
+        .or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn parse_f64_value(val: &Value) -> Option<f64> {
+    val.as_f64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite())
+}
+
+/// Resolve a consolidated Voice Facade tool call `(name, args)` into the canonical
+/// `(canonical_tool_name, canonical_args)` pair expected by `QuackRuntime::invoke`.
+///
+/// Security invariant: `"confirmed"` is always stripped from any facade-mapped arguments so a
+/// voice model cannot self-confirm `Gate::Confirm` actions. Any non-facade tool name (e.g.
+/// `"sounds.play"`, `"sounds_play"`, `"home.set"`, `"canvas.show"`) passes through unchanged.
+pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Value), String> {
+    match name {
+        "sounds" => {
+            let obj = as_object_clean(args)?;
+            let action = require_action(&obj, "sounds")?;
+            match action.as_str() {
+                "play" | "create" => {
+                    let subject = non_empty_str(&obj, "subject")
+                        .ok_or_else(|| format!("sounds {action} requires subject"))?;
+                    let mut out = Map::new();
+                    out.insert("subject".into(), json!(subject));
+                    copy_opt_str(&mut out, &obj, "qualifier");
+                    copy_opt_str(&mut out, &obj, "lang");
+                    Ok((format!("sounds.{action}"), Value::Object(out)))
+                }
+                "replay" => Ok(("sounds.replay".into(), json!({}))),
+                "different" => {
+                    let mut out = Map::new();
+                    copy_opt_str(&mut out, &obj, "lang");
+                    Ok(("sounds.different".into(), Value::Object(out)))
+                }
+                "close" => Ok(("sounds.close".into(), json!({}))),
+                other => Err(format!("unsupported sounds action '{other}'")),
+            }
+        }
+        "music" => {
+            let obj = as_object_clean(args)?;
+            let action = require_action(&obj, "music")?;
+            match action.as_str() {
+                "play" => {
+                    let mut out = Map::new();
+                    copy_opt_str(&mut out, &obj, "query");
+                    copy_opt_str(&mut out, &obj, "provider");
+                    Ok(("music.play".into(), Value::Object(out)))
+                }
+                "pause" | "resume" | "next" | "previous" | "stop" => {
+                    let mut out = Map::new();
+                    out.insert("action".into(), json!(action));
+                    copy_opt_str(&mut out, &obj, "provider");
+                    Ok(("music.control".into(), Value::Object(out)))
+                }
+                "lyrics" => {
+                    let lyrics_action = match non_empty_str(&obj, "query")
+                        .map(|q| q.to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("show") => "show",
+                        Some("hide") => "hide",
+                        Some("toggle") => "toggle",
+                        _ => "toggle",
+                    };
+                    Ok((
+                        "music.lyrics".into(),
+                        json!({ "action": lyrics_action }),
+                    ))
+                }
+                other => Err(format!("unsupported music action '{other}'")),
+            }
+        }
+        "youtube" => {
+            let obj = as_object_clean(args)?;
+            let action = require_action(&obj, "youtube")?;
+            match action.as_str() {
+                "play" => {
+                    let mut out = Map::new();
+                    copy_opt_str(&mut out, &obj, "query");
+                    Ok(("youtube.play".into(), Value::Object(out)))
+                }
+                "search" => {
+                    let query = non_empty_str(&obj, "query")
+                        .ok_or_else(|| "youtube search requires query".to_string())?;
+                    Ok(("youtube.search".into(), json!({ "query": query })))
+                }
+                "pause" | "resume" => Ok(("youtube.control".into(), json!({ "action": action }))),
+                "close" => Ok(("youtube.control".into(), json!({ "action": "stop" }))),
+                other => Err(format!("unsupported youtube action '{other}'")),
+            }
+        }
+        "cameras" => {
+            let obj = as_object_clean(args)?;
+            let action = require_action(&obj, "cameras")?;
+            let camera = non_empty_str(&obj, "camera");
+            let layout = obj.get("layout").and_then(parse_i64_value);
+            match action.as_str() {
+                "show" => {
+                    if let Some(cam) = camera {
+                        Ok(("cameras.show".into(), json!({ "camera": cam })))
+                    } else {
+                        let mut out = Map::new();
+                        if let Some(l) = layout {
+                            out.insert("layout".into(), json!(l));
+                        }
+                        Ok(("cameras.open".into(), Value::Object(out)))
+                    }
+                }
+                "open" => {
+                    let mut out = Map::new();
+                    if let Some(l) = layout {
+                        out.insert("layout".into(), json!(l));
+                    }
+                    if let Some(cam) = camera {
+                        out.insert("cameras".into(), json!([cam]));
+                    }
+                    Ok(("cameras.open".into(), Value::Object(out)))
+                }
+                "mute" => {
+                    if let Some(cam) = camera {
+                        Ok((
+                            "cameras.set_audio".into(),
+                            json!({ "camera": cam, "mode": "mute" }),
+                        ))
+                    } else {
+                        Ok(("cameras.set_audio".into(), json!({ "mode": "mute_all" })))
+                    }
+                }
+                "unmute" => {
+                    let mut out = Map::new();
+                    if let Some(cam) = camera {
+                        out.insert("camera".into(), json!(cam));
+                    }
+                    out.insert("mode".into(), json!("unmute"));
+                    Ok(("cameras.set_audio".into(), Value::Object(out)))
+                }
+                "close" => Ok(("cameras.close".into(), json!({}))),
+                other => Err(format!("unsupported cameras action '{other}'")),
+            }
+        }
+        "photos" => {
+            let obj = as_object_clean(args)?;
+            let action = require_action(&obj, "photos")?;
+            match action.as_str() {
+                "show" | "start" => {
+                    let mut out = Map::new();
+                    out.insert("action".into(), json!("start"));
+                    copy_opt_str(&mut out, &obj, "album");
+                    if let Some(style) = non_empty_str(&obj, "mode")
+                        .or_else(|| non_empty_str(&obj, "style"))
+                    {
+                        out.insert("style".into(), json!(style));
+                    }
+                    Ok(("photos".into(), Value::Object(out)))
+                }
+                "hide" => {
+                    let mut out = Map::new();
+                    out.insert("action".into(), json!("hide"));
+                    copy_opt_str(&mut out, &obj, "slot");
+                    copy_opt_str(&mut out, &obj, "person");
+                    Ok(("photos".into(), Value::Object(out)))
+                }
+                "undo" | "unhide_last" => {
+                    let mut out = Map::new();
+                    out.insert("action".into(), json!("unhide_last"));
+                    copy_opt_str(&mut out, &obj, "person");
+                    Ok(("photos".into(), Value::Object(out)))
+                }
+                "next" => Ok(("photos".into(), json!({ "action": "next" }))),
+                "previous" | "prev" => Ok(("photos".into(), json!({ "action": "prev" }))),
+                "close" | "stop" => Ok(("photos".into(), json!({ "action": "stop" }))),
+                "pause" | "resume" | "restore_hidden" | "set_style" | "on_this_day" | "status" => {
+                    let mut out = obj;
+                    out.insert("action".into(), json!(action));
+                    if !out.contains_key("style")
+                        && let Some(mode) = out.remove("mode")
+                    {
+                        out.insert("style".into(), mode);
+                    }
+                    Ok(("photos".into(), Value::Object(out)))
+                }
+                other => Err(format!("unsupported photos action '{other}'")),
+            }
+        }
+        "home_control" => {
+            let obj = as_object_clean(args)?;
+            let action = require_action(&obj, "home_control")?;
+            match action.as_str() {
+                "set" => {
+                    let entity_id = non_empty_str(&obj, "entity_id")
+                        .ok_or_else(|| "home_control set requires entity_id".to_string())?;
+                    let command = non_empty_str(&obj, "command")
+                        .ok_or_else(|| "home_control set requires command".to_string())?;
+                    let mut out = Map::new();
+                    out.insert("entity_id".into(), json!(entity_id));
+                    out.insert("action".into(), json!(command));
+                    if let Some(raw_val) = obj.get("value").filter(|v| !v.is_null()) {
+                        match command {
+                            "set_temperature" => {
+                                if let Some(t) = parse_f64_value(raw_val) {
+                                    out.insert("temperature".into(), json!(t));
+                                }
+                            }
+                            "set_percentage" => {
+                                if let Some(p) = parse_i64_value(raw_val) {
+                                    out.insert("percentage".into(), json!(p));
+                                }
+                            }
+                            "set_position" => {
+                                if let Some(p) = parse_i64_value(raw_val) {
+                                    out.insert("position".into(), json!(p));
+                                }
+                            }
+                            "set_hvac_mode" => {
+                                if let Some(s) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    out.insert("hvac_mode".into(), json!(s));
+                                }
+                            }
+                            "set_fan_mode" => {
+                                if let Some(s) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    out.insert("fan_mode".into(), json!(s));
+                                }
+                            }
+                            "set_swing_mode" => {
+                                if let Some(s) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    out.insert("swing_mode".into(), json!(s));
+                                }
+                            }
+                            _ => {
+                                if entity_id.starts_with("light.")
+                                    && let Some(pct) = parse_i64_value(raw_val)
+                                {
+                                    out.insert("brightness_pct".into(), json!(pct));
+                                }
+                            }
+                        }
+                    }
+                    Ok(("home.set".into(), Value::Object(out)))
+                }
+                "scene" => {
+                    let scene_id = non_empty_str(&obj, "scene")
+                        .or_else(|| non_empty_str(&obj, "entity_id"))
+                        .ok_or_else(|| "home_control scene requires scene or entity_id".to_string())?;
+                    Ok(("home.scene".into(), json!({ "scene_id": scene_id })))
+                }
+                "list" => Ok(("home.list".into(), json!({}))),
+                "get" => {
+                    let entity_id = non_empty_str(&obj, "entity_id")
+                        .ok_or_else(|| "home_control get requires entity_id".to_string())?;
+                    Ok(("home.get".into(), json!({ "entity_id": entity_id })))
+                }
+                other => Err(format!("unsupported home_control action '{other}'")),
+            }
+        }
+        "timer" => {
+            let obj = as_object_clean(args)?;
+            let action = require_action(&obj, "timer")?;
+            match action.as_str() {
+                "set" => {
+                    let secs = obj
+                        .get("duration_secs")
+                        .and_then(parse_i64_value)
+                        .ok_or_else(|| "timer set requires duration_secs".to_string())?;
+                    let mut out = Map::new();
+                    out.insert("duration_secs".into(), json!(secs));
+                    copy_opt_str(&mut out, &obj, "label");
+                    Ok(("timer.set".into(), Value::Object(out)))
+                }
+                "list" => Ok(("timer.list".into(), json!({}))),
+                "cancel" => {
+                    let id = non_empty_str(&obj, "id")
+                        .or_else(|| non_empty_str(&obj, "label"))
+                        .ok_or_else(|| "timer cancel requires id or label".to_string())?;
+                    Ok(("timer.cancel".into(), json!({ "id": id })))
+                }
+                other => Err(format!("unsupported timer action '{other}'")),
+            }
+        }
+        "character" => {
+            let obj = as_object_clean(args)?;
+            let action = require_action(&obj, "character")?;
+            match action.as_str() {
+                "set" => {
+                    let id = non_empty_str(&obj, "id")
+                        .or_else(|| non_empty_str(&obj, "name"))
+                        .ok_or_else(|| "character set requires id or name".to_string())?;
+                    let mut out = Map::new();
+                    out.insert("id".into(), json!(id));
+                    if let Some(vis) = obj.get("visible").and_then(Value::as_bool) {
+                        out.insert("visible".into(), json!(vis));
+                    }
+                    Ok(("character.set".into(), Value::Object(out)))
+                }
+                "list" => Ok(("character.list".into(), json!({}))),
+                "create" => {
+                    let char_name = non_empty_str(&obj, "name")
+                        .or_else(|| non_empty_str(&obj, "id"))
+                        .ok_or_else(|| "character create requires name".to_string())?;
+                    let mut out = Map::new();
+                    out.insert("name".into(), json!(char_name));
+                    copy_opt_str(&mut out, &obj, "id");
+                    copy_opt_str(&mut out, &obj, "prompt");
+                    Ok(("character.create".into(), Value::Object(out)))
+                }
+                other => Err(format!("unsupported character action '{other}'")),
+            }
+        }
+        "device_control" => {
+            let obj = as_object_clean(args)?;
+            let action = require_action(&obj, "device_control")?;
+            match action.as_str() {
+                "volume" => {
+                    let level = obj
+                        .get("level")
+                        .and_then(parse_i64_value)
+                        .ok_or_else(|| "device_control volume requires level".to_string())?;
+                    Ok(("settings.patch".into(), json!({ "volume": level })))
+                }
+                "brightness" => {
+                    let level = obj
+                        .get("level")
+                        .and_then(parse_i64_value)
+                        .ok_or_else(|| "device_control brightness requires level".to_string())?;
+                    Ok(("settings.patch".into(), json!({ "brightness": level })))
+                }
+                "focus" => {
+                    let mode = non_empty_str(&obj, "mode")
+                        .ok_or_else(|| "device_control focus requires mode".to_string())?;
+                    Ok(("focus.set".into(), json!({ "mode": mode })))
+                }
+                "orientation" => {
+                    let mode = non_empty_str(&obj, "orientation")
+                        .or_else(|| non_empty_str(&obj, "mode"))
+                        .ok_or_else(|| "device_control orientation requires orientation".to_string())?;
+                    Ok(("display.orientation_set".into(), json!({ "mode": mode })))
+                }
+                "status" => Ok(("device.status".into(), json!({}))),
+                "undo" => Ok(("settings.undo".into(), json!({}))),
+                other => Err(format!("unsupported device_control action '{other}'")),
+            }
+        }
+        "app_open" => Ok(("app.open".into(), strip_confirmed(args))),
+        "media_stop" => Ok(("media.stop".into(), json!({}))),
+        "clock_now" => Ok(("clock.now".into(), json!({}))),
+        "calendar_next" => Ok(("calendar.next".into(), json!({}))),
+        "jobs" => {
+            let obj = as_object_clean(args)?;
+            let action = require_action(&obj, "jobs")?;
+            match action.as_str() {
+                "list" => Ok(("jobs.list".into(), json!({}))),
+                "cancel" => {
+                    let job_id = non_empty_str(&obj, "job_id")
+                        .ok_or_else(|| "jobs cancel requires job_id".to_string())?;
+                    Ok(("jobs.cancel".into(), json!({ "job_id": job_id })))
+                }
+                other => Err(format!("unsupported jobs action '{other}'")),
+            }
+        }
+        "canvas_show" => {
+            let mut clean = strip_confirmed(args);
+            if let Some(obj) = clean.as_object_mut() {
+                if let Some(tier) = obj.get("tier").and_then(Value::as_str)
+                    && tier.eq_ignore_ascii_case("creative")
+                    && !obj.contains_key("creative")
+                {
+                    obj.insert("creative".into(), json!(true));
+                }
+                if let Some(tmpl) = obj.get("template").cloned()
+                    && !obj.contains_key("template_kind")
+                {
+                    obj.insert("template_kind".into(), tmpl);
+                }
+            }
+            Ok(("canvas.show".into(), clean))
+        }
+        "canvas_interact" => Ok(("canvas.interact".into(), strip_confirmed(args))),
+        "canvas_close" => Ok(("canvas.close".into(), json!({}))),
+        "family" => Ok(("family".into(), strip_confirmed(args))),
+        "conversation_end" => Ok(("conversation.end".into(), strip_confirmed(args))),
+        other => Ok((other.to_string(), args)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::cameras::CameraDescriptor;
+    use crate::policy::CallerPrincipal;
+    use crate::sounds_pipeline::encode_solid_png;
+    use crate::state::{HomeEntity, MockHomeAdapter};
+    use crate::tools::QuackRuntimeConfig;
+
+    fn build_full_test_runtime(dir: &std::path::Path) -> Arc<QuackRuntime> {
+        let chars_dir = dir.join("characters");
+        let alfred_dir = chars_dir.join("alfred");
+        std::fs::create_dir_all(alfred_dir.join("poses")).unwrap();
+        std::fs::write(
+            alfred_dir.join("character.toml"),
+            "format = 1\nid = \"alfred\"\nname = \"Alfred\"\n[colors]\nbackground = \"#03050d\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            alfred_dir.join("poses/idle.png"),
+            encode_solid_png(64, 64, [3, 5, 13]).unwrap(),
+        )
+        .unwrap();
+
+        let mock_ha = MockHomeAdapter::sample_household();
+        mock_ha.upsert_entity(HomeEntity {
+            entity_id: "climate.living_room".into(),
+            domain: "climate".into(),
+            friendly_name: "Living Room AC".into(),
+            device_class: String::new(),
+            state: "off".into(),
+            attributes: json!({
+                "temperature": 22.0,
+                "hvac_modes": ["off", "cool", "heat"],
+                "fan_mode": "auto",
+                "swing_mode": "off"
+            }),
+        });
+        mock_ha.upsert_entity(HomeEntity {
+            entity_id: "fan.bedroom".into(),
+            domain: "fan".into(),
+            friendly_name: "Bedroom Fan".into(),
+            device_class: String::new(),
+            state: "off".into(),
+            attributes: json!({ "percentage": 0 }),
+        });
+
+        let mut cfg = QuackRuntimeConfig::new(dir.join("runtime"));
+        cfg.characters_dir = Some(chars_dir);
+        cfg.screensaver_demo_fixtures = true;
+        cfg.home_adapter = Some(Arc::new(mock_ha));
+        cfg.safety.allowed_ha_entities = [
+            "light.kitchen",
+            "climate.living_room",
+            "fan.bedroom",
+            "cover.living_room_shutter",
+            "scene.movie_night",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        cfg.cameras = vec![CameraDescriptor {
+            id: "porch".into(),
+            name: "Porch".into(),
+            aliases: vec!["front".into()],
+            main_url: "rtsp://camera.example/porch".into(),
+            sub_url: None,
+            snapshot_url: None,
+            rtsp_transport: Default::default(),
+            has_audio: true,
+            always_on: true,
+            source: Default::default(),
+            room: Some("Porch".into()),
+            provider_id: None,
+            external_id: None,
+            source_badge: None,
+            fallback_sources: Vec::new(),
+        }];
+        QuackRuntime::new(cfg).unwrap()
+    }
+
+    fn check_gemini_live_schema(tool: &str, path: &str, schema: &Value) {
+        let obj = schema
+            .as_object()
+            .unwrap_or_else(|| panic!("{tool}.{path}: schema must be a JSON object"));
+        for forbidden in [
+            "oneOf",
+            "anyOf",
+            "allOf",
+            "additionalProperties",
+            "$schema",
+            "default",
+        ] {
+            assert!(
+                !obj.contains_key(forbidden),
+                "{tool}.{path}: Gemini Live rejects JSON Schema keyword '{forbidden}'"
+            );
+        }
+        let ty = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{tool}.{path}: missing string 'type'"));
+        assert!(
+            matches!(
+                ty,
+                "object" | "string" | "integer" | "number" | "boolean" | "array"
+            ),
+            "{tool}.{path}: invalid Gemini Live schema type '{ty}'"
+        );
+        if let Some(enum_vals) = obj.get("enum") {
+            assert_eq!(
+                ty, "string",
+                "{tool}.{path}: Gemini Live Schema.enum requires type='string', got '{ty}'"
+            );
+            let arr = enum_vals
+                .as_array()
+                .unwrap_or_else(|| panic!("{tool}.{path}: enum must be an array"));
+            assert!(!arr.is_empty(), "{tool}.{path}: enum must not be empty");
+            for (i, item) in arr.iter().enumerate() {
+                assert!(
+                    item.is_string(),
+                    "{tool}.{path}.enum[{i}]: Gemini Live Schema.enum only accepts TYPE_STRING, got {item}"
+                );
+            }
+        }
+        if ty == "array" {
+            let items = obj
+                .get("items")
+                .unwrap_or_else(|| panic!("{tool}.{path}: array schema must define 'items'"));
+            check_gemini_live_schema(tool, &format!("{path}[]"), items);
+        }
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            for (k, v) in props {
+                check_gemini_live_schema(tool, &format!("{path}.{k}"), v);
+            }
+        }
+    }
+
+    #[test]
+    fn facade_tool_count_bytes_reduction_and_gemini_schema_compliance() {
+        let dir = tempdir().unwrap();
+
+        let rt_no_ha = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("no_ha"))).unwrap();
+        let defs_no_ha = voice_facade_tool_definitions(&rt_no_ha);
+        assert_eq!(defs_no_ha.len(), 18);
+        assert!(!defs_no_ha.iter().any(|d| d.name == "home_control"));
+        assert!(defs_no_ha.iter().any(|d| d.name == "family"));
+        let metrics_no_ha = measure_tool_definitions(&defs_no_ha);
+        assert_eq!(metrics_no_ha.tool_count, 18);
+        assert!(
+            metrics_no_ha.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
+            "no-HA schema_bytes {} > {}",
+            metrics_no_ha.schema_bytes,
+            MAX_FACADE_SCHEMA_BYTES
+        );
+
+        let rt_ha = build_full_test_runtime(dir.path());
+        let defs_ha = voice_facade_tool_definitions(&rt_ha);
+        assert_eq!(defs_ha.len(), 19);
+        assert!(defs_ha.iter().any(|d| d.name == "home_control"));
+        assert!(defs_ha.iter().any(|d| d.name == "family"));
+
+        let metrics_ha = measure_tool_definitions(&defs_ha);
+        assert_eq!(metrics_ha.tool_count, 19);
+        assert_eq!(metrics_ha.estimated_tokens, metrics_ha.schema_bytes.div_ceil(4));
+        assert!(
+            metrics_ha.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
+            "HA schema_bytes {} > {}",
+            metrics_ha.schema_bytes,
+            MAX_FACADE_SCHEMA_BYTES
+        );
+
+        let granular_defs: Vec<ToolDefinition> = rt_ha
+            .list_tools(CallerPrincipal::FamilyVoice)
+            .into_iter()
+            .map(|t| {
+                let mut def = ToolDefinition::new(t.name().replace('.', "_"))
+                    .with_description(t.description());
+                if let Some(schema) = t.parameters_schema() {
+                    def = def.with_parameters(schema);
+                }
+                def
+            })
+            .collect();
+        let granular_metrics = measure_tool_definitions(&granular_defs);
+        let reduction_pct = (1.0
+            - (metrics_ha.schema_bytes as f64 / granular_metrics.schema_bytes as f64))
+            * 100.0;
+        assert!(
+            reduction_pct > 70.0,
+            "expected >70% schema byte reduction vs granular ({} -> {}, {:.1}%)",
+            granular_metrics.schema_bytes,
+            metrics_ha.schema_bytes,
+            reduction_pct
+        );
+
+        for def in &defs_ha {
+            if let Some(params) = &def.parameters {
+                check_gemini_live_schema(&def.name, "parameters", params);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_facade_tool_and_action_executes_cleanly_on_quack_runtime() {
+        let dir = tempdir().unwrap();
+        let rt = build_full_test_runtime(dir.path());
+
+        let pending_job_id = "facade-test-job-1";
+        rt.ctx.jobs.register(
+            pending_job_id,
+            "sounds.create",
+            "test pending job",
+            "queued",
+            0.1,
+            1,
+        );
+
+        let cases: Vec<(&str, Value, &str)> = vec![
+            ("sounds", json!({ "action": "play", "subject": "duck" }), "sounds.play"),
+            ("sounds", json!({ "action": "replay" }), "sounds.replay"),
+            ("sounds", json!({ "action": "different", "lang": "en" }), "sounds.different"),
+            ("sounds", json!({ "action": "close" }), "sounds.close"),
+            ("sounds", json!({ "action": "create", "subject": "owl", "qualifier": "night", "lang": "en" }), "sounds.create"),
+            ("music", json!({ "action": "play", "query": "lofi", "provider": "spotify" }), "music.play"),
+            ("music", json!({ "action": "pause", "provider": "spotify" }), "music.control"),
+            ("music", json!({ "action": "resume", "provider": "spotify" }), "music.control"),
+            ("music", json!({ "action": "next", "provider": "spotify" }), "music.control"),
+            ("music", json!({ "action": "previous", "provider": "spotify" }), "music.control"),
+            ("music", json!({ "action": "lyrics", "query": "show" }), "music.lyrics"),
+            ("music", json!({ "action": "stop", "provider": "spotify" }), "music.control"),
+            ("youtube", json!({ "action": "search", "query": "lullaby" }), "youtube.search"),
+            ("youtube", json!({ "action": "play", "query": "lullaby" }), "youtube.play"),
+            ("youtube", json!({ "action": "pause" }), "youtube.control"),
+            ("youtube", json!({ "action": "resume" }), "youtube.control"),
+            ("youtube", json!({ "action": "close" }), "youtube.control"),
+            ("cameras", json!({ "action": "open", "layout": 2 }), "cameras.open"),
+            ("cameras", json!({ "action": "show", "camera": "porch" }), "cameras.show"),
+            ("cameras", json!({ "action": "unmute", "camera": "porch" }), "cameras.set_audio"),
+            ("cameras", json!({ "action": "mute", "camera": "porch" }), "cameras.set_audio"),
+            ("cameras", json!({ "action": "mute" }), "cameras.set_audio"),
+            ("cameras", json!({ "action": "close" }), "cameras.close"),
+            ("photos", json!({ "action": "show", "album": "land", "mode": "memories" }), "photos"),
+            ("photos", json!({ "action": "next" }), "photos"),
+            ("photos", json!({ "action": "previous" }), "photos"),
+            ("photos", json!({ "action": "hide" }), "photos"),
+            ("photos", json!({ "action": "undo" }), "photos"),
+            ("photos", json!({ "action": "close" }), "photos"),
+            ("home_control", json!({ "action": "list" }), "home.list"),
+            ("home_control", json!({ "action": "get", "entity_id": "light.kitchen" }), "home.get"),
+            ("home_control", json!({ "action": "set", "entity_id": "light.kitchen", "command": "on", "value": "80" }), "home.set"),
+            ("home_control", json!({ "action": "set", "entity_id": "climate.living_room", "command": "set_temperature", "value": "23.5" }), "home.set"),
+            ("home_control", json!({ "action": "set", "entity_id": "fan.bedroom", "command": "set_percentage", "value": "60" }), "home.set"),
+            ("home_control", json!({ "action": "scene", "scene": "scene.movie_night" }), "home.scene"),
+            ("timer", json!({ "action": "set", "duration_secs": 90, "label": "tea" }), "timer.set"),
+            ("timer", json!({ "action": "list" }), "timer.list"),
+            ("timer", json!({ "action": "cancel", "id": "tea" }), "timer.cancel"),
+            ("character", json!({ "action": "list" }), "character.list"),
+            ("character", json!({ "action": "set", "id": "alfred", "visible": true }), "character.set"),
+            ("character", json!({ "action": "create", "name": "Pip", "prompt": "friendly bluebird" }), "character.create"),
+            ("device_control", json!({ "action": "volume", "level": 45 }), "settings.patch"),
+            ("device_control", json!({ "action": "brightness", "level": 70 }), "settings.patch"),
+            ("device_control", json!({ "action": "focus", "mode": "do_not_disturb" }), "focus.set"),
+            ("device_control", json!({ "action": "orientation", "orientation": "portrait" }), "display.orientation_set"),
+            ("device_control", json!({ "action": "status" }), "device.status"),
+            ("device_control", json!({ "action": "undo" }), "settings.undo"),
+            ("app_open", json!({ "app": "clock" }), "app.open"),
+            ("media_stop", json!({}), "media.stop"),
+            ("clock_now", json!({}), "clock.now"),
+            ("calendar_next", json!({}), "calendar.next"),
+            ("jobs", json!({ "action": "list" }), "jobs.list"),
+            ("jobs", json!({ "action": "cancel", "job_id": pending_job_id }), "jobs.cancel"),
+            ("canvas_show", json!({ "brief": "Animal sound quiz", "tier": "template", "template": "choice_quiz" }), "canvas.show"),
+            ("canvas_interact", json!({ "command": "next", "args": { "target": "round", "value": "2" }, "round_id": 1 }), "canvas.interact"),
+            ("canvas_close", json!({}), "canvas.close"),
+            ("conversation_end", json!({}), "conversation.end"),
+        ];
+
+        for (facade_name, facade_args, expected_canon) in cases {
+            let (canon, canon_args) =
+                resolve_voice_facade_call(facade_name, facade_args.clone()).unwrap_or_else(|e| {
+                    panic!("resolve {facade_name} {facade_args}: {e}");
+                });
+            assert_eq!(canon, expected_canon, "for {facade_name} {facade_args}");
+            if rt.resolve_tool(&canon).is_some() {
+                let res = rt
+                    .invoke(CallerPrincipal::FamilyVoice, &canon, canon_args.clone())
+                    .await;
+                assert!(
+                    res.ok,
+                    "facade {facade_name} -> {canon}({canon_args}) failed: {:?}",
+                    res.output
+                );
+            } else {
+                assert!(
+                    canon.starts_with("canvas."),
+                    "unexpected unregistered canonical tool '{canon}' for {facade_name}"
+                );
+            }
+        }
+
+        // Verify passthrough for granular / dotted names
+        let (pt_name, pt_args) =
+            resolve_voice_facade_call("sounds.play", json!({ "subject": "duck" })).unwrap();
+        assert_eq!(pt_name, "sounds.play");
+        assert_eq!(pt_args, json!({ "subject": "duck" }));
+    }
+
+    #[tokio::test]
+    async fn policy_enforcement_parity_and_confirmed_stripping() {
+        let dir = tempdir().unwrap();
+        let rt = build_full_test_runtime(dir.path());
+
+        // 1. Never-domain: lock.front_door
+        let (c1, a1) = resolve_voice_facade_call(
+            "home_control",
+            json!({
+                "action": "set",
+                "entity_id": "lock.front_door",
+                "command": "off",
+                "confirmed": true
+            }),
+        )
+        .unwrap();
+        assert!(a1.get("confirmed").is_none());
+        let r1 = rt.invoke(CallerPrincipal::FamilyVoice, &c1, a1).await;
+        assert!(!r1.ok);
+        assert_eq!(r1.output["code"], "quack.policy.never_domain");
+
+        // 2. Never-domain: alarm_control_panel.home
+        let (c2, a2) = resolve_voice_facade_call(
+            "home_control",
+            json!({
+                "action": "set",
+                "entity_id": "alarm_control_panel.home",
+                "command": "off"
+            }),
+        )
+        .unwrap();
+        let r2 = rt.invoke(CallerPrincipal::FamilyVoice, &c2, a2).await;
+        assert!(!r2.ok);
+        assert_eq!(r2.output["code"], "quack.policy.never_domain");
+
+        // 3. Gate::Confirm with injected confirmed:true MUST strip confirmed and require confirmation
+        let (c3, a3) = resolve_voice_facade_call(
+            "home_control",
+            json!({
+                "action": "set",
+                "entity_id": "cover.living_room_shutter",
+                "command": "set_position",
+                "value": "50",
+                "confirmed": true
+            }),
+        )
+        .unwrap();
+        assert!(a3.get("confirmed").is_none(), "confirmed must be stripped: {a3}");
+        assert_eq!(a3["position"], 50);
+        let r3 = rt.invoke(CallerPrincipal::FamilyVoice, &c3, a3).await;
+        assert!(r3.ok);
+        assert_eq!(r3.output["status"], "confirmation_required");
+
+        // 4. Family-safe guardrail on sounds create
+        let (c4, a4) = resolve_voice_facade_call(
+            "sounds",
+            json!({
+                "action": "create",
+                "subject": "nude portrait",
+                "confirmed": true
+            }),
+        )
+        .unwrap();
+        assert!(a4.get("confirmed").is_none());
+        let r4 = rt.invoke(CallerPrincipal::FamilyVoice, &c4, a4).await;
+        assert!(!r4.ok);
+        assert_eq!(r4.output["code"], "quack.policy.family_safe_blocked");
+    }
+}

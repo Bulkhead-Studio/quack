@@ -1352,6 +1352,13 @@ export component QuackAppsLauncher inherits Rectangle {
 
                 GridAppTile {
                     still: root.still;
+                    icon: QuackIcons.dice;
+                    label: "Play";
+                    clicked => { root.app-opened("play"); }
+                }
+
+                GridAppTile {
+                    still: root.still;
                     icon: Icons.image-multiple-48;
                     label: "Photos";
                     clicked => { root.app-opened("photos"); }
@@ -1398,9 +1405,9 @@ export component QuackAppsLauncher inherits Rectangle {
                 }
                 if !root.ha-configured: GridAppTile {
                     still: root.still;
-                    icon: QuackIcons.youtube-play;
-                    label: "YouTube";
-                    clicked => { root.app-opened("youtube"); }
+                    icon: QuackIcons.dice;
+                    label: "Play";
+                    clicked => { root.app-opened("play"); }
                 }
             }
             HorizontalLayout {
@@ -1408,48 +1415,60 @@ export component QuackAppsLauncher inherits Rectangle {
                 alignment: center;
                 if root.ha-configured: GridAppTile {
                     still: root.still;
+                    icon: QuackIcons.dice;
+                    label: "Play";
+                    clicked => { root.app-opened("play"); }
+                }
+                GridAppTile {
+                    still: root.still;
                     icon: QuackIcons.youtube-play;
                     label: "YouTube";
                     clicked => { root.app-opened("youtube"); }
                 }
-                GridAppTile {
+                if !root.ha-configured: GridAppTile {
                     still: root.still;
                     icon: QuackIcons.airplay;
                     label: "AirPlay";
                     clicked => { root.app-opened("airplay"); }
                 }
-                if !root.ha-configured: GridAppTile {
-                    still: root.still;
-                    icon: Icons.image-multiple-48;
-                    label: "Photos";
-                    clicked => { root.app-opened("photos"); }
-                }
             }
             HorizontalLayout {
                 spacing: root.tile-gap;
                 alignment: center;
                 if root.ha-configured: GridAppTile {
                     still: root.still;
+                    icon: QuackIcons.airplay;
+                    label: "AirPlay";
+                    clicked => { root.app-opened("airplay"); }
+                }
+                GridAppTile {
+                    still: root.still;
                     icon: Icons.image-multiple-48;
                     label: "Photos";
                     clicked => { root.app-opened("photos"); }
                 }
-                if root.cameras-available: GridAppTile {
+                if !root.ha-configured && root.cameras-available: GridAppTile {
                     still: root.still;
                     icon: Icons.camera-44;
                     label: "Cameras";
                     clicked => { root.app-opened("cameras"); }
                 }
-                if !(root.ha-configured && root.cameras-available): GridAppTile {
+                if !root.ha-configured && !root.cameras-available: GridAppTile {
                     still: root.still;
                     icon: QuackIcons.settings-cog;
                     label: "Settings";
                     clicked => { root.app-opened("settings"); }
                 }
             }
-            if root.ha-configured && root.cameras-available: HorizontalLayout {
+            if root.ha-configured || root.cameras-available: HorizontalLayout {
                 spacing: root.tile-gap;
                 alignment: center;
+                if root.ha-configured && root.cameras-available: GridAppTile {
+                    still: root.still;
+                    icon: Icons.camera-44;
+                    label: "Cameras";
+                    clicked => { root.app-opened("cameras"); }
+                }
                 GridAppTile {
                     still: root.still;
                     icon: QuackIcons.settings-cog;

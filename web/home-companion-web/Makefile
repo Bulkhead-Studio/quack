@@ -14,7 +14,7 @@ OBJS := $(SRCS:.c=.o)
 home-companion-web: $(OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
-%.o: %.c hc-platform.h protocol.h snapshot.h
+%.o: %.c hc-platform.h protocol.h snapshot.h canvas_harness.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 clean:

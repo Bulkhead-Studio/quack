@@ -111,6 +111,9 @@ pub struct VoiceConnectOptions {
     pub resume_handle: Option<String>,
     /// Uplink batch size in ms for [`VoiceSession::send_pcm16_16k`] (0 = no batching).
     pub uplink_batch_ms: u32,
+    /// Gemini Live `generationConfig.thinkingConfig.thinkingBudget`. Defaults to `Some(0)` so
+    /// native-audio voice turns never stall on internal thinking; `None` omits `thinkingConfig`.
+    pub thinking_budget: Option<u32>,
 }
 
 impl Default for VoiceConnectOptions {
@@ -118,6 +121,7 @@ impl Default for VoiceConnectOptions {
         Self {
             resume_handle: None,
             uplink_batch_ms: DEFAULT_UPLINK_BATCH_MS,
+            thinking_budget: Some(0),
         }
     }
 }
@@ -131,6 +135,12 @@ impl VoiceConnectOptions {
 
     pub fn with_uplink_batch_ms(mut self, ms: u32) -> Self {
         self.uplink_batch_ms = ms;
+        self
+    }
+
+    /// Override `generationConfig.thinkingConfig.thinkingBudget` (`None` omits `thinkingConfig`).
+    pub fn with_thinking_budget(mut self, budget: Option<u32>) -> Self {
+        self.thinking_budget = budget;
         self
     }
 }
@@ -150,6 +160,10 @@ pub enum VoiceEvent {
         call_id: String,
         name: String,
         arguments: Value,
+    },
+    ToolCallCancelled(Vec<String>),
+    GoAway {
+        time_left_ms: Option<u64>,
     },
     Interrupted,
     TurnComplete,
@@ -422,7 +436,8 @@ pub struct TungsteniteGeminiLiveSession {
 }
 
 /// Gemini Live `BidiGenerateContent` `setup` payload for the raw WebSocket backend.
-/// Always requests session-resumption updates; resumes from `opts.resume_handle` when set.
+/// Always requests session-resumption updates and sliding-window context compression;
+/// resumes from `opts.resume_handle` when set.
 pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOptions) -> Value {
     let func_decls: Vec<Value> = cfg
         .tools
@@ -439,19 +454,25 @@ pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOpti
         })
         .collect();
 
+    let mut generation_config = json!({
+        "responseModalities": ["AUDIO"],
+        "speechConfig": {
+            "voiceConfig": {
+                "prebuiltVoiceConfig": { "voiceName": cfg.voice }
+            }
+        }
+    });
+    if let Some(budget) = opts.thinking_budget {
+        generation_config["thinkingConfig"] = json!({ "thinkingBudget": budget });
+    }
+
     let mut setup = json!({
         "model": cfg.model,
         "systemInstruction": {
             "parts": [{ "text": cfg.system_instruction }]
         },
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "speechConfig": {
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": { "voiceName": cfg.voice }
-                }
-            }
-        },
+        "generationConfig": generation_config,
+        "contextWindowCompression": { "slidingWindow": {} },
         "tools": [{ "functionDeclarations": func_decls }],
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
@@ -466,6 +487,29 @@ pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOpti
         });
     }
     setup
+}
+
+/// Parse Gemini Live `goAway.timeLeft` (e.g. `"120s"`, `"45.5s"`, `"500ms"`, or integer ms).
+fn parse_go_away_time_left_ms(value: &Value) -> Option<u64> {
+    if let Some(ms) = value.as_u64() {
+        return Some(ms);
+    }
+    if let Some(secs) = value.as_f64() {
+        return (secs >= 0.0).then(|| secs.round() as u64);
+    }
+    let raw = value.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(ms_str) = raw.strip_suffix("ms") {
+        let ms = ms_str.trim().parse::<f64>().ok()?;
+        return (ms >= 0.0).then(|| ms.round() as u64);
+    }
+    if let Some(sec_str) = raw.strip_suffix('s') {
+        let secs = sec_str.trim().parse::<f64>().ok()?;
+        return (secs >= 0.0).then(|| (secs * 1000.0).round() as u64);
+    }
+    raw.parse::<u64>().ok()
 }
 
 /// Strip `?key=...`, `&key=...`, and any literal secret substring from error strings.
@@ -645,6 +689,29 @@ impl TungsteniteGeminiLiveSession {
                 });
             }
         }
+        if let Some(ids) = v
+            .get("toolCallCancellation")
+            .and_then(|tc| tc.get("ids"))
+            .and_then(Value::as_array)
+        {
+            let cancelled: Vec<String> = ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !cancelled.is_empty() {
+                events.push(VoiceEvent::ToolCallCancelled(cancelled));
+            }
+        }
+        if let Some(ga) = v.get("goAway") {
+            let time_left_ms = ga
+                .get("timeLeft")
+                .or_else(|| ga.get("time_left"))
+                .and_then(parse_go_away_time_left_ms);
+            events.push(VoiceEvent::GoAway { time_left_ms });
+        }
         Ok(events)
     }
 }
@@ -652,7 +719,7 @@ impl TungsteniteGeminiLiveSession {
 #[async_trait]
 impl VoiceSession for TungsteniteGeminiLiveSession {
     fn backend_name(&self) -> &'static str {
-        "tungstenite-gemini-live-fallback"
+        "tungstenite-gemini-live"
     }
 
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
@@ -778,7 +845,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
 }
 
 // ---------------------------------------------------------------------------
-// Connect helper: primary `adk-realtime`, raw WebSocket fallback, optional resumption
+// Connect helper: primary `TungsteniteGeminiLiveSession`, `adk-realtime` fallback, optional resumption
 // ---------------------------------------------------------------------------
 
 /// A connected voice session plus how it was obtained.
@@ -788,7 +855,7 @@ pub struct ConnectedVoiceSession {
     pub backend: &'static str,
     /// Whether a resumption handle was offered in `setup` (the server may still start fresh).
     pub resumed: bool,
-    /// Why the primary `adk-realtime` backend was skipped, when the fallback is in use.
+    /// Why the primary `TungsteniteGeminiLiveSession` backend failed, when the fallback is in use.
     pub primary_error: Option<String>,
 }
 
@@ -797,8 +864,9 @@ fn resume_event(value: Option<&Value>) -> Option<VoiceEvent> {
     (!handle.trim().is_empty()).then(|| VoiceEvent::ResumeToken(handle.to_owned()))
 }
 
-/// Connect a Gemini Live session: `adk-realtime` first, then the raw `tokio-tungstenite`
-/// fallback, both with `opts` (uplink batching + optional resume handle).
+/// Connect a Gemini Live session: direct `TungsteniteGeminiLiveSession` first, then the
+/// `adk-realtime` fallback, both with `opts` (uplink batching, thinking budget, and optional
+/// resume handle).
 ///
 /// Warm/resumed turns: pass `VoiceConnectOptions::default().with_resume_handle(
 /// runtime.ctx.sessions.resume_token())` and store every [`VoiceEvent::ResumeToken`] with
@@ -811,7 +879,7 @@ pub async fn connect_voice_session(
 ) -> Result<ConnectedVoiceSession, String> {
     let resume_requested = opts.resume_handle.is_some();
     let mut resumed = resume_requested;
-    let primary = match AdkRealtimeVoiceSession::connect_with_options(
+    let primary = match TungsteniteGeminiLiveSession::connect_with_options(
         api_key,
         cfg.clone(),
         opts.clone(),
@@ -820,9 +888,9 @@ pub async fn connect_voice_session(
     {
         Ok(s) => Ok(s),
         Err(e) if resume_requested => {
-            tracing::warn!(error = %e, "voice connect with resume handle failed; retrying fresh");
+            tracing::warn!(error = %e, "direct voice connect with resume handle failed; retrying fresh");
             resumed = false;
-            AdkRealtimeVoiceSession::connect_with_options(
+            TungsteniteGeminiLiveSession::connect_with_options(
                 api_key,
                 cfg.clone(),
                 opts.clone().with_resume_handle(None),
@@ -839,10 +907,10 @@ pub async fn connect_voice_session(
             resumed,
             primary_error: None,
         }),
-        Err(adk_err) => {
-            tracing::warn!(error = %adk_err, "adk-realtime connect failed; falling back to direct Gemini Live WebSocket");
+        Err(ws_err) => {
+            tracing::warn!(error = %ws_err, "direct Gemini Live WebSocket failed; falling back to adk-realtime");
             resumed = resume_requested;
-            let fallback = match TungsteniteGeminiLiveSession::connect_with_options(
+            let fallback = match AdkRealtimeVoiceSession::connect_with_options(
                 api_key,
                 cfg.clone(),
                 opts.clone(),
@@ -850,9 +918,9 @@ pub async fn connect_voice_session(
             .await
             {
                 Err(e) if resume_requested => {
-                    tracing::warn!(error = %e, "direct voice connect with resume handle failed; retrying fresh");
+                    tracing::warn!(error = %e, "adk-realtime connect with resume handle failed; retrying fresh");
                     resumed = false;
-                    TungsteniteGeminiLiveSession::connect_with_options(
+                    AdkRealtimeVoiceSession::connect_with_options(
                         api_key,
                         cfg,
                         opts.with_resume_handle(None),
@@ -862,12 +930,12 @@ pub async fn connect_voice_session(
                 }
                 result => result,
             };
-            let s = fallback.map_err(|ws_err| format!("voice connect failed: {adk_err} / {ws_err}"))?;
+            let s = fallback.map_err(|adk_err| format!("voice connect failed: {ws_err} / {adk_err}"))?;
             Ok(ConnectedVoiceSession {
                 backend: s.backend_name(),
                 session: Arc::new(s),
                 resumed,
-                primary_error: Some(adk_err),
+                primary_error: Some(ws_err),
             })
         }
     }
@@ -979,12 +1047,10 @@ pub struct LiveSpikeReport {
     pub barge_in_passed: bool,
 }
 
-/// Build Gemini/OpenAI Realtime `ToolDefinition` declarations for EVERY tool permitted
+/// Build Gemini/OpenAI Realtime `ToolDefinition` declarations for EVERY granular tool permitted
 /// for `CallerPrincipal::FamilyVoice` in `runtime`, mapping dotted canonical tool names
-/// (e.g. `character.list` -> `character_list`, `sounds.search` -> `sounds_search`) so the
-/// live voice agent, inbound MCP server, `quackctl`, and UI all hit the exact same Rust
-/// Tool Registry handlers.
-pub fn voice_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
+/// (e.g. `character.list` -> `character_list`, `sounds.search` -> `sounds_search`).
+pub fn granular_voice_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
     runtime
         .list_tools(CallerPrincipal::FamilyVoice)
         .into_iter()
@@ -997,6 +1063,12 @@ pub fn voice_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
             def
         })
         .collect()
+}
+
+/// Build the consolidated ~18-tool `VoiceFacade` declarations for `CallerPrincipal::FamilyVoice`
+/// (`<= 6500` schema bytes, mapped onto canonical `QuackRuntime` tools by `voice_facade`).
+pub fn voice_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
+    crate::voice_facade::voice_facade_tool_definitions(runtime)
 }
 
 fn spike_tool_definitions() -> Vec<ToolDefinition> {
@@ -1110,7 +1182,7 @@ pub async fn run_live_spike(
             adk_blocker = Some(reason);
             // Fall back to TungsteniteGeminiLiveSession behind the SAME VoiceSession trait!
             match execute_four_checks_with_backend(
-                "tungstenite-gemini-live-fallback",
+                "tungstenite-gemini-live",
                 api_key,
                 session_cfg,
                 &runtime,
@@ -1124,7 +1196,7 @@ pub async fn run_live_spike(
             {
                 Ok((fb_turns, fb_dropped, fb_barge)) => (
                     false,
-                    "tungstenite-gemini-live-fallback".to_string(),
+                    "tungstenite-gemini-live".to_string(),
                     fb_turns,
                     fb_dropped,
                     fb_barge,
@@ -1135,7 +1207,7 @@ pub async fn run_live_spike(
         Err(err) => {
             adk_blocker = Some(err);
             let (fb_turns, fb_dropped, fb_barge) = execute_four_checks_with_backend(
-                "tungstenite-gemini-live-fallback",
+                "tungstenite-gemini-live",
                 api_key,
                 session_cfg,
                 &runtime,
@@ -1148,7 +1220,7 @@ pub async fn run_live_spike(
             .await?;
             (
                 false,
-                "tungstenite-gemini-live-fallback".to_string(),
+                "tungstenite-gemini-live".to_string(),
                 fb_turns,
                 fb_dropped,
                 fb_barge,
@@ -1511,12 +1583,18 @@ mod tests {
         };
         let fresh = build_gemini_live_setup(&cfg, &VoiceConnectOptions::default());
         assert_eq!(fresh["sessionResumption"], json!({}));
+        assert_eq!(fresh["contextWindowCompression"], json!({ "slidingWindow": {} }));
+        assert_eq!(fresh["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
         assert!(fresh.get("realtimeInputConfig").is_none());
         assert_eq!(fresh["tools"][0]["functionDeclarations"][0]["name"], "sounds_play");
 
-        let opts = VoiceConnectOptions::default().with_resume_handle(Some("handle-123".into()));
+        let opts = VoiceConnectOptions::default()
+            .with_resume_handle(Some("handle-123".into()))
+            .with_thinking_budget(None);
         let resumed = build_gemini_live_setup(&cfg, &opts);
         assert_eq!(resumed["sessionResumption"]["handle"], "handle-123");
+        assert_eq!(resumed["contextWindowCompression"], json!({ "slidingWindow": {} }));
+        assert!(resumed["generationConfig"].get("thinkingConfig").is_none());
 
         let blank = VoiceConnectOptions::default().with_resume_handle(Some("  ".into()));
         assert!(blank.resume_handle.is_none());
@@ -1533,11 +1611,67 @@ mod tests {
             events.as_slice(),
             [VoiceEvent::ResumeToken(handle), VoiceEvent::TurnComplete] if handle == "test-handle"
         ));
+        let fallback_tok = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"sessionResumptionUpdate":{"resumable":true,"resumptionToken":"legacy-tok"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            fallback_tok.as_slice(),
+            [VoiceEvent::ResumeToken(handle)] if handle == "legacy-tok"
+        ));
         let invalid = TungsteniteGeminiLiveSession::parse_frame(
             r#"{"sessionResumptionUpdate":{"resumable":false,"newHandle":""}}"#,
         )
         .unwrap();
         assert!(invalid.is_empty());
+    }
+
+    #[test]
+    fn direct_gemini_parses_tool_call_cancellation_and_go_away() {
+        let cancelled = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"toolCallCancellation":{"ids":["call-1","","call-2"]}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            cancelled.as_slice(),
+            [VoiceEvent::ToolCallCancelled(ids)] if ids == &vec!["call-1".to_string(), "call-2".to_string()]
+        ));
+
+        let go_away_secs = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"goAway":{"timeLeft":"120s"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            go_away_secs.as_slice(),
+            [VoiceEvent::GoAway { time_left_ms: Some(120_000) }]
+        ));
+
+        let go_away_frac = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"goAway":{"timeLeft":"1.5s"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            go_away_frac.as_slice(),
+            [VoiceEvent::GoAway { time_left_ms: Some(1_500) }]
+        ));
+
+        let go_away_ms = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"goAway":{"timeLeft":"500ms"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            go_away_ms.as_slice(),
+            [VoiceEvent::GoAway { time_left_ms: Some(500) }]
+        ));
+
+        let go_away_missing = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"goAway":{}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            go_away_missing.as_slice(),
+            [VoiceEvent::GoAway { time_left_ms: None }]
+        ));
     }
 
     #[test]
@@ -1580,12 +1714,56 @@ mod tests {
         )
         .unwrap();
 
-        // 1. No-HA runtime: includes character_list, character_set, sounds_search, sounds_play, sounds_pin;
-        //    omits agent_turn / device_diagnostics / device_snapshot AND all home_* tools.
+        // 1. No-HA runtime: facade exposes 18 consolidated tools (<= MAX_FACADE_SCHEMA_BYTES),
+        //    omitting home_control, agent_turn, device_diagnostics, device_snapshot, and screensaver_*.
         let mut cfg = QuackRuntimeConfig::new(dir.path().join("no_ha"));
         cfg.characters_dir = Some(chars_dir.clone());
         let rt_no_ha = QuackRuntime::new(cfg).unwrap();
-        let defs = voice_tool_definitions(&rt_no_ha);
+        let facade_defs = voice_tool_definitions(&rt_no_ha);
+        let facade_metrics = crate::voice_facade::measure_tool_definitions(&facade_defs);
+        assert_eq!(facade_metrics.tool_count, 18);
+        assert!(
+            facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
+            "facade schema too large: {} > {}",
+            facade_metrics.schema_bytes,
+            crate::voice_facade::MAX_FACADE_SCHEMA_BYTES
+        );
+        let facade_names: Vec<&str> = facade_defs.iter().map(|d| d.name.as_str()).collect();
+        for required in [
+            "sounds",
+            "music",
+            "youtube",
+            "cameras",
+            "photos",
+            "timer",
+            "character",
+            "device_control",
+            "app_open",
+            "media_stop",
+            "clock_now",
+            "calendar_next",
+            "jobs",
+            "canvas_show",
+            "canvas_interact",
+            "canvas_close",
+            "conversation_end",
+        ] {
+            assert!(
+                facade_names.contains(&required),
+                "voice_tool_definitions missing '{required}'; got: {facade_names:?}"
+            );
+        }
+        assert!(!facade_names.contains(&"home_control"));
+        assert!(!facade_names.contains(&"agent_turn"));
+        assert!(!facade_names.contains(&"device_diagnostics"));
+        assert!(!facade_names.contains(&"device_snapshot"));
+        assert!(
+            !facade_names.iter().any(|n| n.starts_with("screensaver_")),
+            "screensaver_* must be omitted from voice facade: {facade_names:?}"
+        );
+
+        // Granular tool generator preserves all legacy FamilyVoice granular tools.
+        let defs = granular_voice_tool_definitions(&rt_no_ha);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         for required in [
             "character_list",
@@ -1608,7 +1786,7 @@ mod tests {
         ] {
             assert!(
                 names.contains(&required),
-                "voice_tool_definitions missing '{required}'; got: {names:?}"
+                "granular_voice_tool_definitions missing '{required}'; got: {names:?}"
             );
         }
         assert!(
@@ -1692,16 +1870,30 @@ mod tests {
         assert_eq!(ph.output["matched_album"], "Landscapes");
         assert_eq!(ph.output["slide"]["primary"]["album_id"], "demo-landscapes");
 
-        // 2. With HA configured: home_* tools are included, agent_turn still omitted.
+        // 2. With HA configured: facade exposes 19 tools including `home_control` & `family`,
+        //    and granular generator exposes `home_set`, while `agent_turn` stays omitted.
         let mut cfg_ha = QuackRuntimeConfig::new(dir.path().join("with_ha"));
         cfg_ha.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
         let rt_ha = QuackRuntime::new(cfg_ha).unwrap();
-        let ha_names: Vec<String> = voice_tool_definitions(&rt_ha)
+        let ha_facade_defs = voice_tool_definitions(&rt_ha);
+        let ha_facade_metrics = crate::voice_facade::measure_tool_definitions(&ha_facade_defs);
+        assert_eq!(ha_facade_metrics.tool_count, 19);
+        assert!(
+            ha_facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
+            "HA facade schema too large: {} > {}",
+            ha_facade_metrics.schema_bytes,
+            crate::voice_facade::MAX_FACADE_SCHEMA_BYTES
+        );
+        let ha_facade_names: Vec<&str> = ha_facade_defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(ha_facade_names.contains(&"home_control"));
+        assert!(!ha_facade_names.contains(&"agent_turn"));
+
+        let ha_granular_names: Vec<String> = granular_voice_tool_definitions(&rt_ha)
             .into_iter()
             .map(|d| d.name)
             .collect();
-        assert!(ha_names.contains(&"home_set".to_string()));
-        assert!(!ha_names.contains(&"agent_turn".to_string()));
+        assert!(ha_granular_names.contains(&"home_set".to_string()));
+        assert!(!ha_granular_names.contains(&"agent_turn".to_string()));
     }
 
     #[test]
@@ -1757,11 +1949,15 @@ mod tests {
         let mut cfg = QuackRuntimeConfig::new(dir.path().join("schema_check"));
         cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
         let rt = QuackRuntime::new(cfg).unwrap();
-        let defs = voice_tool_definitions(&rt);
-        assert!(!defs.is_empty());
-        for def in &defs {
-            if let Some(params) = &def.parameters {
-                check_schema(&def.name, "parameters", params);
+        for defs in [
+            voice_tool_definitions(&rt),
+            granular_voice_tool_definitions(&rt),
+        ] {
+            assert!(!defs.is_empty());
+            for def in &defs {
+                if let Some(params) = &def.parameters {
+                    check_schema(&def.name, "parameters", params);
+                }
             }
         }
     }

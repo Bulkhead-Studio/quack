@@ -1,0 +1,1170 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+//! On-demand WPE WebKit Canvas Mode controller, canonical `quack-asset://` resolver,
+//! bidirectional `window.quack` event/command types, and headless simulator fallback (ADR 0028).
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Write;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::Value;
+use webview_proto::{self as proto, CanvasLoad, Hello, Message, Recv, Resize};
+
+/// Inline HTML threshold: payloads larger than 48 KiB are staged to a `0600` file under
+/// `canvas_dir` and transferred via `CANVAS_LOAD_FILE_PATH` so packets never exceed 64 KiB.
+pub const MAX_INLINE_HTML_BYTES: usize = 48 * 1024;
+/// Hard ceiling on Canvas HTML size (ADR 0028).
+pub const MAX_CANVAS_HTML_BYTES: usize = 128 * 1024;
+/// Hard ceiling on `quack-asset://` file size (8 MiB).
+pub const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
+/// Hard ceiling on incoming `CANVAS_EVENT` JSON payloads.
+pub const MAX_BRIDGE_EVENT_BYTES: usize = 32 * 1024;
+/// Hard ceiling on `window.quack.sfx(cue)` cue length.
+pub const MAX_SFX_CUE_LEN: usize = 64;
+/// Maximum retained command history entries for simulator / diagnostics inspection.
+pub const MAX_COMMAND_HISTORY: usize = 64;
+/// Default Canvas base URL (`quack-asset://` read-only sandbox).
+pub const DEFAULT_CANVAS_BASE_URL: &str = "quack-asset://canvas/";
+/// Default idle teardown delay once a Canvas session closes or stays idle.
+pub const DEFAULT_IDLE_TEARDOWN: Duration = Duration::from_secs(30);
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Read-only filesystem roots exposed through `quack-asset://<host>/<path>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasAssetRoots {
+    pub sounds_dir: PathBuf,
+    pub characters_dir: PathBuf,
+    pub canvas_dir: PathBuf,
+}
+
+/// Allowed `quack-asset://` extensions mapped to strict MIME types.
+/// Includes `.png`, `.webp`, and `.json` so Option 1B character rigs (`rig.json` + WebP layers)
+/// load directly without WPE changes.
+fn asset_mime_for_extension(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "opus" | "ogg" => Some("audio/ogg"),
+        "wav" => Some("audio/wav"),
+        "json" => Some("application/json"),
+        "css" => Some("text/css"),
+        "js" => Some("application/javascript"),
+        _ => None,
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decodes one path segment, rejecting invalid escapes, NUL/control bytes,
+/// and encoded path separators (`/` or `\`).
+fn decode_asset_segment(seg: &str) -> Result<String, String> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("malformed percent-encoding in quack-asset URI".into());
+            }
+            let hi = hex_val(bytes[i + 1])
+                .ok_or_else(|| "invalid hex escape in quack-asset URI".to_string())?;
+            let lo = hex_val(bytes[i + 2])
+                .ok_or_else(|| "invalid hex escape in quack-asset URI".to_string())?;
+            let decoded = (hi << 4) | lo;
+            if decoded < 0x20 || decoded == 0x7f || decoded == b'/' || decoded == b'\\' {
+                return Err("disallowed encoded byte in quack-asset path segment".into());
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if b < 0x20 || b == 0x7f || b == b'\\' {
+                return Err("disallowed character in quack-asset path segment".into());
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "non-UTF-8 path segment in quack-asset URI".into())
+}
+
+/// Resolves a read-only `quack-asset://<sounds|characters|canvas>/<rel_path>` URI to its
+/// canonical path and MIME type, blocking path traversal, percent-encoded traversal,
+/// symlink escapes outside the configured root, non-regular files, and disallowed extensions.
+pub fn resolve_quack_asset(
+    roots: &CanvasAssetRoots,
+    uri: &str,
+) -> Result<(PathBuf, &'static str), String> {
+    if uri.is_empty() || uri.chars().any(|c| c.is_control()) {
+        return Err("quack-asset URI is empty or contains control characters".into());
+    }
+    if uri.contains('\\') || uri.contains('?') || uri.contains('#') {
+        return Err("quack-asset URI contains disallowed delimiter".into());
+    }
+    let rest = uri
+        .strip_prefix("quack-asset://")
+        .ok_or_else(|| "URI must use quack-asset:// scheme".to_string())?;
+    let (host, raw_rel) = rest
+        .split_once('/')
+        .ok_or_else(|| "quack-asset URI missing path component".to_string())?;
+    if raw_rel.is_empty() {
+        return Err("quack-asset path is empty".into());
+    }
+
+    let root = match host {
+        "sounds" => &roots.sounds_dir,
+        "characters" => &roots.characters_dir,
+        "canvas" => &roots.canvas_dir,
+        _ => return Err(format!("unknown quack-asset host: {host}")),
+    };
+
+    let mut clean_rel = PathBuf::new();
+    for raw_seg in raw_rel.split('/') {
+        if raw_seg.is_empty() {
+            return Err("empty segment in quack-asset path".into());
+        }
+        let seg = decode_asset_segment(raw_seg)?;
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') {
+            return Err("path traversal rejected in quack-asset URI".into());
+        }
+        clean_rel.push(&seg);
+    }
+
+    let ext = clean_rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .ok_or_else(|| "quack-asset file must have an allowlisted extension".to_string())?;
+    let mime = asset_mime_for_extension(ext)
+        .ok_or_else(|| format!("disallowed quack-asset extension: .{ext}"))?;
+
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("failed to canonicalize asset root {}: {e}", root.display()))?;
+    let candidate = canon_root.join(&clean_rel);
+    let canon_path = fs::canonicalize(&candidate)
+        .map_err(|e| format!("asset not found ({}): {e}", clean_rel.display()))?;
+
+    if !canon_path.starts_with(&canon_root) || canon_path == canon_root {
+        return Err("symlink escape outside quack-asset root rejected".into());
+    }
+
+    let meta = fs::metadata(&canon_path)
+        .map_err(|e| format!("failed to stat asset {}: {e}", canon_path.display()))?;
+    if !meta.is_file() {
+        return Err("quack-asset target is not a regular file".into());
+    }
+    if meta.len() > MAX_ASSET_BYTES {
+        return Err(format!(
+            "quack-asset file exceeds {} byte cap ({} bytes)",
+            MAX_ASSET_BYTES,
+            meta.len()
+        ));
+    }
+
+    Ok((canon_path, mime))
+}
+
+/// Active Canvas viewport dimensions and orientation (`1280×800` landscape / `800×1280` portrait).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CanvasViewport {
+    pub width: u32,
+    pub height: u32,
+    pub orientation: &'static str,
+}
+
+impl CanvasViewport {
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            orientation: if width >= height {
+                "landscape"
+            } else {
+                "portrait"
+            },
+        }
+    }
+
+    pub const fn landscape() -> Self {
+        Self::new(1280, 800)
+    }
+
+    pub const fn portrait() -> Self {
+        Self::new(800, 1280)
+    }
+}
+
+impl Default for CanvasViewport {
+    fn default() -> Self {
+        Self::landscape()
+    }
+}
+
+/// Structured event received from the page's `window.quack` bridge via `CANVAS_EVENT`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CanvasBridgeEvent {
+    /// Silent state update (no voice latency or LLM tokens).
+    State {
+        round_id: Option<u64>,
+        payload: Value,
+    },
+    /// Conversational touch/interaction prompt destined for `VoiceInbox` (`350 ms` debounced).
+    Prompt {
+        round_id: Option<u64>,
+        text: Option<String>,
+        payload: Value,
+    },
+    /// Sound effect cue routed through Quack's single `MixBus` (`0 dB`-guarded in QA).
+    Sfx { cue: String },
+    /// Automatic JS runtime / `1500 ms` non-empty-paint health check (drives 1-shot auto-heal).
+    Health { ok: bool, error: Option<String> },
+}
+
+impl CanvasBridgeEvent {
+    /// Parses and validates a raw JSON string delivered over `Message::CanvasEvent`.
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() {
+            return Err("empty canvas event JSON".into());
+        }
+        if raw.len() > MAX_BRIDGE_EVENT_BYTES {
+            return Err(format!(
+                "canvas event exceeds {} byte cap ({} bytes)",
+                MAX_BRIDGE_EVENT_BYTES,
+                raw.len()
+            ));
+        }
+        if raw.bytes().any(|b| b == 0) {
+            return Err("canvas event contains NUL byte".into());
+        }
+
+        let v: Value =
+            serde_json::from_str(raw).map_err(|e| format!("invalid canvas event JSON: {e}"))?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "canvas event must be a JSON object".to_string())?;
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "canvas event missing string 'kind'".to_string())?;
+
+        match kind {
+            "state" => {
+                let round_id = parse_optional_round_id(obj.get("round_id"))?;
+                let payload = obj.get("payload").cloned().unwrap_or(Value::Null);
+                Ok(Self::State { round_id, payload })
+            }
+            "prompt" => {
+                let round_id = parse_optional_round_id(obj.get("round_id"))?;
+                let text = match obj.get("text") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => {
+                        if s.chars().any(|c| c == '\0') {
+                            return Err("prompt text contains NUL".into());
+                        }
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else if trimmed.len() > 2048 {
+                            return Err("prompt text exceeds 2048 byte limit".into());
+                        } else {
+                            Some(trimmed.to_string())
+                        }
+                    }
+                    Some(_) => return Err("prompt 'text' must be a string or null".into()),
+                };
+                let payload = obj.get("payload").cloned().unwrap_or(Value::Null);
+                if text.is_none() && payload.is_null() {
+                    return Err("prompt event must include text or non-null payload".into());
+                }
+                Ok(Self::Prompt {
+                    round_id,
+                    text,
+                    payload,
+                })
+            }
+            "sfx" => {
+                let cue = obj
+                    .get("cue")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "sfx event missing string 'cue'".to_string())?;
+                validate_sfx_cue(cue)?;
+                Ok(Self::Sfx {
+                    cue: cue.to_string(),
+                })
+            }
+            "health" => {
+                let ok = obj
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "health event missing bool 'ok'".to_string())?;
+                let error = match obj.get("error") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => {
+                        if s.chars().any(|c| c == '\0') {
+                            return Err("health error contains NUL".into());
+                        }
+                        let cleaned: String = s
+                            .chars()
+                            .filter(|c| !c.is_control() || *c == ' ')
+                            .take(512)
+                            .collect();
+                        if cleaned.is_empty() {
+                            None
+                        } else {
+                            Some(cleaned)
+                        }
+                    }
+                    Some(_) => return Err("health 'error' must be a string or null".into()),
+                };
+                Ok(Self::Health { ok, error })
+            }
+            other => Err(format!("unknown canvas event kind: {other}")),
+        }
+    }
+}
+
+fn parse_optional_round_id(v: Option<&Value>) -> Result<Option<u64>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| "round_id must be a non-negative integer".to_string()),
+        Some(_) => Err("round_id must be an integer or null".into()),
+    }
+}
+
+fn validate_sfx_cue(cue: &str) -> Result<(), String> {
+    if cue.is_empty() || cue.len() > MAX_SFX_CUE_LEN {
+        return Err(format!("sfx cue length must be 1..={MAX_SFX_CUE_LEN}"));
+    }
+    if !cue
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err("sfx cue contains disallowed characters".into());
+    }
+    Ok(())
+}
+
+/// Live Voice → Canvas command serialized for `Message::CanvasCommand`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CanvasBridgeCommand {
+    pub command: String,
+    pub args: Value,
+    pub round_id: u64,
+    pub viewport: CanvasViewport,
+}
+
+impl CanvasBridgeCommand {
+    pub fn to_json(&self) -> Result<String, String> {
+        if self.command.is_empty()
+            || self.command.len() > 128
+            || self.command.chars().any(|c| c.is_control())
+        {
+            return Err("invalid canvas command name".into());
+        }
+        let json = serde_json::to_string(self)
+            .map_err(|e| format!("failed to serialize canvas command: {e}"))?;
+        if json.len() > proto::MAX_MESSAGE - 64 {
+            return Err("serialized canvas command exceeds protocol packet budget".into());
+        }
+        Ok(json)
+    }
+}
+
+/// Execution backend for `CanvasWebController`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanvasBackendMode {
+    /// On-demand `home-companion-web --canvas` helper spawned only while active (`0 MiB` idle).
+    WpeOnDemand {
+        binary: PathBuf,
+        socket_path: PathBuf,
+        render_node: PathBuf,
+        memory_limit_mb: u32,
+    },
+    /// Headless simulator / non-GPU software mode (`wpe_active()` is always `false`).
+    HeadlessSoftware,
+}
+
+/// Configuration for `CanvasWebController`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasWebConfig {
+    pub mode: CanvasBackendMode,
+    pub roots: CanvasAssetRoots,
+    pub viewport: CanvasViewport,
+    pub scale_milli: u32,
+    pub idle_teardown: Duration,
+}
+
+impl CanvasWebConfig {
+    pub fn headless(roots: CanvasAssetRoots) -> Self {
+        Self {
+            mode: CanvasBackendMode::HeadlessSoftware,
+            roots,
+            viewport: CanvasViewport::landscape(),
+            scale_milli: 1000,
+            idle_teardown: DEFAULT_IDLE_TEARDOWN,
+        }
+    }
+}
+
+/// Manages the on-demand WPE WebKit Canvas Mode lifecycle, `0600` HTML staging for payloads
+/// `> 48 KiB` (up to `128 KiB`), dynamic `1280×800 ↔ 800×1280` resize, bidirectional bridge
+/// messages, and deterministic `0 MiB` idle teardown (or `HeadlessSoftware` fallback).
+pub struct CanvasWebController {
+    config: CanvasWebConfig,
+    viewport: CanvasViewport,
+    open: bool,
+    last_activity: Option<Instant>,
+    staged_file: Option<PathBuf>,
+    child: Option<Child>,
+    sock: Option<OwnedFd>,
+    events: VecDeque<CanvasBridgeEvent>,
+    command_history: Vec<CanvasBridgeCommand>,
+    last_loaded_html: Option<String>,
+    last_base_url: Option<String>,
+}
+
+impl CanvasWebController {
+    pub fn new(config: CanvasWebConfig) -> Self {
+        let viewport = config.viewport;
+        Self {
+            config,
+            viewport,
+            open: false,
+            last_activity: None,
+            staged_file: None,
+            child: None,
+            sock: None,
+            events: VecDeque::new(),
+            command_history: Vec::new(),
+            last_loaded_html: None,
+            last_base_url: None,
+        }
+    }
+
+    pub fn headless(roots: CanvasAssetRoots) -> Self {
+        Self::new(CanvasWebConfig::headless(roots))
+    }
+
+    /// True while a live WPE helper child or socket connection is resident.
+    /// Always `false` in `HeadlessSoftware` mode and after `close()` / idle teardown.
+    pub fn wpe_active(&self) -> bool {
+        self.child.is_some() || self.sock.is_some()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn viewport(&self) -> CanvasViewport {
+        self.viewport
+    }
+
+    pub fn staged_path(&self) -> Option<&Path> {
+        self.staged_file.as_deref()
+    }
+
+    pub fn last_loaded_html(&self) -> Option<&str> {
+        self.last_loaded_html.as_deref()
+    }
+
+    pub fn last_base_url(&self) -> Option<&str> {
+        self.last_base_url.as_deref()
+    }
+
+    pub fn command_history(&self) -> &[CanvasBridgeCommand] {
+        &self.command_history
+    }
+
+    pub fn roots(&self) -> &CanvasAssetRoots {
+        &self.config.roots
+    }
+
+    /// Opens or updates the Canvas with UTF-8 HTML (`<= 128 KiB`).
+    /// Payloads `> 48 KiB` are written atomically (`0600`) inside `roots.canvas_dir` and loaded
+    /// via `CANVAS_LOAD_FILE_PATH`.
+    pub fn open_html(&mut self, html: &str, base_url: Option<&str>) -> Result<(), String> {
+        if html.trim().is_empty() {
+            return Err("canvas HTML must not be empty".into());
+        }
+        if html.len() > MAX_CANVAS_HTML_BYTES {
+            return Err(format!(
+                "canvas HTML exceeds {} byte cap ({} bytes)",
+                MAX_CANVAS_HTML_BYTES,
+                html.len()
+            ));
+        }
+        if html.bytes().any(|b| b == 0) {
+            return Err("canvas HTML contains NUL byte".into());
+        }
+
+        let resolved_base = base_url.unwrap_or(DEFAULT_CANVAS_BASE_URL);
+        if resolved_base.chars().any(|c| c.is_control())
+            || !resolved_base.starts_with("quack-asset://")
+        {
+            return Err("canvas base_url must use quack-asset:// scheme without control chars".into());
+        }
+
+        let load_msg = if html.len() > MAX_INLINE_HTML_BYTES {
+            let staged = self.stage_html_file(html)?;
+            let canon = fs::canonicalize(&staged).unwrap_or_else(|_| staged.clone());
+            Message::CanvasLoad(CanvasLoad {
+                flags: proto::CANVAS_LOAD_FILE_PATH,
+                base_url: resolved_base.to_string(),
+                content: canon.to_string_lossy().into_owned(),
+            })
+        } else {
+            self.cleanup_staged_file();
+            Message::CanvasLoad(CanvasLoad {
+                flags: proto::CANVAS_LOAD_INLINE_HTML,
+                base_url: resolved_base.to_string(),
+                content: html.to_string(),
+            })
+        };
+
+        if matches!(self.config.mode, CanvasBackendMode::WpeOnDemand { .. }) && self.sock.is_none()
+        {
+            self.ensure_wpe_running()?;
+        }
+
+        if let Some(sock) = &self.sock {
+            proto::send(sock.as_fd(), &Message::Show, &[])
+                .map_err(|e| format!("failed to send Show to canvas helper: {e}"))?;
+            proto::send(sock.as_fd(), &load_msg, &[])
+                .map_err(|e| format!("failed to send CanvasLoad to canvas helper: {e}"))?;
+        }
+
+        self.open = true;
+        self.last_activity = Some(Instant::now());
+        self.last_base_url = Some(resolved_base.to_string());
+        if matches!(self.config.mode, CanvasBackendMode::HeadlessSoftware) {
+            self.last_loaded_html = Some(html.to_string());
+        }
+        Ok(())
+    }
+
+    /// Sends a live `<50 ms` JSON command to `window.quack._dispatchCommand`.
+    pub fn send_command(&mut self, cmd: CanvasBridgeCommand) -> Result<(), String> {
+        if !self.open {
+            return Err("cannot send canvas command while canvas is closed".into());
+        }
+        let json = cmd.to_json()?;
+        if let Some(sock) = &self.sock {
+            proto::send(sock.as_fd(), &Message::CanvasCommand { json }, &[])
+                .map_err(|e| format!("failed to send CanvasCommand: {e}"))?;
+        }
+        if self.command_history.len() >= MAX_COMMAND_HISTORY {
+            self.command_history.remove(0);
+        }
+        self.command_history.push(cmd);
+        self.last_activity = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Dynamically resizes the Canvas viewport (`1280×800` ↔ `800×1280`) without restarting WPE.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<CanvasViewport, String> {
+        if !(64..=4096).contains(&width) || !(64..=4096).contains(&height) {
+            return Err(format!(
+                "canvas resize dimensions out of bounds: {width}x{height}"
+            ));
+        }
+        let vp = CanvasViewport::new(width, height);
+        self.viewport = vp;
+        if let Some(sock) = &self.sock {
+            let msg = Message::Resize(Resize {
+                width,
+                height,
+                scale_milli: self.config.scale_milli,
+            });
+            proto::send(sock.as_fd(), &msg, &[])
+                .map_err(|e| format!("failed to send Resize to canvas helper: {e}"))?;
+        }
+        if self.open {
+            self.last_activity = Some(Instant::now());
+        }
+        Ok(vp)
+    }
+
+    /// Unloads the Canvas and terminates any on-demand WPE helper so idle RAM returns to `0 MiB`.
+    pub fn close(&mut self) {
+        if let Some(sock) = self.sock.take() {
+            let _ = proto::send(sock.as_fd(), &Message::CanvasClose, &[]);
+        }
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_millis(150);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        if let CanvasBackendMode::WpeOnDemand { socket_path, .. } = &self.config.mode {
+            let _ = fs::remove_file(socket_path);
+        }
+        self.cleanup_staged_file();
+        self.open = false;
+        self.last_loaded_html = None;
+        self.last_base_url = None;
+        self.last_activity = None;
+    }
+
+    /// Tears down an idle Canvas / WPE helper once `idle_teardown` has elapsed since last activity.
+    /// Returns `true` if teardown ran.
+    pub fn idle_teardown_if_due(&mut self, now: Instant) -> bool {
+        if self.config.idle_teardown.is_zero() || (!self.open && !self.wpe_active()) {
+            return false;
+        }
+        let Some(last) = self.last_activity else {
+            return false;
+        };
+        if now.saturating_duration_since(last) >= self.config.idle_teardown {
+            self.close();
+            return true;
+        }
+        false
+    }
+
+    /// Drains non-blocking `CANVAS_EVENT` packets from the WPE socket (if connected) and returns
+    /// all queued `CanvasBridgeEvent`s.
+    pub fn poll_events(&mut self) -> Vec<CanvasBridgeEvent> {
+        let mut disconnected = false;
+        if let Some(sock) = &self.sock {
+            loop {
+                match proto::recv(sock.as_fd()) {
+                    Ok(Recv::Message(Message::CanvasEvent { json }, _fds)) => {
+                        match CanvasBridgeEvent::from_json(&json) {
+                            Ok(ev) => {
+                                self.last_activity = Some(Instant::now());
+                                self.events.push_back(ev);
+                            }
+                            Err(e) => {
+                                log::warn!("canvas: dropped malformed bridge event: {e}");
+                            }
+                        }
+                    }
+                    Ok(Recv::Message(_other, _fds)) => {}
+                    Ok(Recv::Eof) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Err(proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        break;
+                    }
+                    Err(e) if e.is_unknown() => {
+                        log::debug!("canvas: unknown protocol message skipped: {e}");
+                    }
+                    Err(e) => {
+                        log::warn!("canvas: socket error ({e}); tearing down helper");
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.close();
+        }
+        self.events.drain(..).collect()
+    }
+
+    /// Queues a simulated `CanvasBridgeEvent` (for headless simulator & integration tests).
+    pub fn push_simulated_event(&mut self, event: CanvasBridgeEvent) {
+        self.last_activity = Some(Instant::now());
+        self.events.push_back(event);
+    }
+
+    #[cfg(test)]
+    fn attach_socket_for_test(&mut self, sock: OwnedFd) {
+        let _ = proto::set_nonblocking(sock.as_fd(), true);
+        self.sock = Some(sock);
+    }
+
+    fn stage_html_file(&mut self, html: &str) -> Result<PathBuf, String> {
+        self.cleanup_staged_file();
+        fs::create_dir_all(&self.config.roots.canvas_dir).map_err(|e| {
+            format!(
+                "failed to create canvas staging dir {}: {e}",
+                self.config.roots.canvas_dir.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                &self.config.roots.canvas_dir,
+                fs::Permissions::from_mode(0o700),
+            );
+        }
+
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .config
+            .roots
+            .canvas_dir
+            .join(format!("canvas-stage-{}-{seq}.html", std::process::id()));
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&path)
+            .map_err(|e| format!("failed to create staged canvas file {}: {e}", path.display()))?;
+        f.write_all(html.as_bytes())
+            .and_then(|_| f.flush())
+            .map_err(|e| format!("failed to write staged canvas file {}: {e}", path.display()))?;
+        self.staged_file = Some(path.clone());
+        Ok(path)
+    }
+
+    fn cleanup_staged_file(&mut self) {
+        if let Some(p) = self.staged_file.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    fn ensure_wpe_running(&mut self) -> Result<(), String> {
+        let (binary, socket_path, render_node, memory_limit_mb) = match &self.config.mode {
+            CanvasBackendMode::WpeOnDemand {
+                binary,
+                socket_path,
+                render_node,
+                memory_limit_mb,
+            } => (
+                binary.clone(),
+                socket_path.clone(),
+                render_node.clone(),
+                *memory_limit_mb,
+            ),
+            CanvasBackendMode::HeadlessSoftware => return Ok(()),
+        };
+
+        if let Some(parent) = socket_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::remove_file(&socket_path);
+
+        let scale_str = format!("{:.3}", f64::from(self.config.scale_milli) / 1000.0);
+        let mut cmd = Command::new(&binary);
+        cmd.arg("--canvas")
+            .arg("--socket")
+            .arg(&socket_path)
+            .arg("--width")
+            .arg(self.viewport.width.to_string())
+            .arg("--height")
+            .arg(self.viewport.height.to_string())
+            .arg("--scale")
+            .arg(scale_str)
+            .arg("--render-node")
+            .arg(&render_node)
+            .arg("--asset-sounds-dir")
+            .arg(&self.config.roots.sounds_dir)
+            .arg("--asset-characters-dir")
+            .arg(&self.config.roots.characters_dir)
+            .arg("--asset-canvas-dir")
+            .arg(&self.config.roots.canvas_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if memory_limit_mb > 0 {
+            cmd.arg("--memory-limit").arg(memory_limit_mb.to_string());
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn WPE canvas helper {}: {e}", binary.display()))?;
+        self.child = Some(child);
+
+        // Wait up to 3 s for the helper to bind its SEQPACKET socket.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let sock = loop {
+            match proto::connect_timeout(&socket_path, Duration::from_millis(250)) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() < deadline => {
+                    if let Some(c) = &mut self.child
+                        && let Ok(Some(status)) = c.try_wait()
+                    {
+                        self.close();
+                        return Err(format!(
+                            "WPE canvas helper exited early with status {status}"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    let _ = e;
+                }
+                Err(e) => {
+                    self.close();
+                    return Err(format!(
+                        "timed out connecting to WPE canvas helper socket {}: {e}",
+                        socket_path.display()
+                    ));
+                }
+            }
+        };
+
+        let hello = Hello {
+            version: proto::VERSION,
+            width: self.viewport.width,
+            height: self.viewport.height,
+            scale_milli: self.config.scale_milli,
+        };
+        if let Err(e) = proto::send(sock.as_fd(), &Message::Hello(hello), &[]) {
+            self.close();
+            return Err(format!("failed to send v3 Hello to canvas helper: {e}"));
+        }
+        if let Err(e) = proto::set_nonblocking(sock.as_fd(), true) {
+            self.close();
+            return Err(format!("failed to set canvas socket non-blocking: {e}"));
+        }
+        self.sock = Some(sock);
+        Ok(())
+    }
+}
+
+impl Drop for CanvasWebController {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_roots() -> (tempfile::TempDir, CanvasAssetRoots) {
+        let dir = tempfile::tempdir().unwrap();
+        let sounds_dir = dir.path().join("sounds");
+        let characters_dir = dir.path().join("characters");
+        let canvas_dir = dir.path().join("canvas");
+        fs::create_dir_all(sounds_dir.join("duck")).unwrap();
+        fs::create_dir_all(characters_dir.join("hero")).unwrap();
+        fs::create_dir_all(&canvas_dir).unwrap();
+        (
+            dir,
+            CanvasAssetRoots {
+                sounds_dir,
+                characters_dir,
+                canvas_dir,
+            },
+        )
+    }
+
+    #[test]
+    fn resolves_valid_assets_including_option_1b_rig_formats() {
+        let (_tmp, roots) = make_roots();
+        fs::write(roots.sounds_dir.join("duck/photo.webp"), b"RIFF").unwrap();
+        fs::write(roots.sounds_dir.join("duck/take1.opus"), b"OggS").unwrap();
+        fs::write(roots.characters_dir.join("hero/rig.json"), b"{}").unwrap();
+        fs::write(roots.characters_dir.join("hero/head.webp"), b"RIFF").unwrap();
+        fs::write(roots.characters_dir.join("hero/idle.png"), b"\x89PNG").unwrap();
+        fs::write(roots.canvas_dir.join("theme.css"), b"body{}").unwrap();
+
+        let (p1, m1) = resolve_quack_asset(&roots, "quack-asset://sounds/duck/photo.webp").unwrap();
+        assert_eq!(m1, "image/webp");
+        assert!(p1.ends_with("sounds/duck/photo.webp"));
+
+        let (_, m2) = resolve_quack_asset(&roots, "quack-asset://sounds/duck/take1.opus").unwrap();
+        assert_eq!(m2, "audio/ogg");
+
+        let (_, m3) =
+            resolve_quack_asset(&roots, "quack-asset://characters/hero/rig.json").unwrap();
+        assert_eq!(m3, "application/json");
+
+        let (_, m4) =
+            resolve_quack_asset(&roots, "quack-asset://characters/hero/head.webp").unwrap();
+        assert_eq!(m4, "image/webp");
+
+        let (_, m5) =
+            resolve_quack_asset(&roots, "quack-asset://characters/hero/idle.png").unwrap();
+        assert_eq!(m5, "image/png");
+
+        let (_, m6) = resolve_quack_asset(&roots, "quack-asset://canvas/theme.css").unwrap();
+        assert_eq!(m6, "text/css");
+    }
+
+    #[test]
+    fn blocks_traversal_encoded_escape_symlinks_bad_extensions_and_control_chars() {
+        let (tmp, roots) = make_roots();
+        let secret = tmp.path().join("outside.png");
+        fs::write(&secret, b"secret-png").unwrap();
+        fs::write(roots.canvas_dir.join("secrets.env"), b"API_KEY=1").unwrap();
+        fs::write(roots.canvas_dir.join("run.sh"), b"#!/bin/sh").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, roots.canvas_dir.join("escape.png")).unwrap();
+        }
+
+        let bad_uris = [
+            "http://example.com/a.png",
+            "file:///etc/passwd",
+            "quack-asset://unknown/a.png",
+            "quack-asset://sounds/",
+            "quack-asset://sounds/../outside.png",
+            "quack-asset://sounds/%2e%2e/outside.png",
+            "quack-asset://sounds/duck%2f..%2foutside.png",
+            "quack-asset://sounds/duck\\photo.png",
+            "quack-asset://canvas/secrets.env",
+            "quack-asset://canvas/run.sh",
+            "quack-asset://canvas/escape.png",
+            "quack-asset://canvas/a.png?foo=bar",
+            "quack-asset://canvas/a.png#frag",
+            "quack-asset://canvas/a\0.png",
+            "quack-asset://canvas/a\n.png",
+        ];
+
+        for uri in bad_uris {
+            assert!(
+                resolve_quack_asset(&roots, uri).is_err(),
+                "expected URI to be rejected: {uri:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_valid_bridge_events_and_rejects_malformed_ones() {
+        let state = CanvasBridgeEvent::from_json(
+            r#"{"kind":"state","round_id":3,"payload":{"score":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            state,
+            CanvasBridgeEvent::State {
+                round_id: Some(3),
+                payload: json!({"score": 2}),
+            }
+        );
+
+        let prompt = CanvasBridgeEvent::from_json(
+            r#"{"kind":"prompt","round_id":4,"text":"Mars tapped","payload":{"body":"mars"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            prompt,
+            CanvasBridgeEvent::Prompt {
+                round_id: Some(4),
+                text: Some("Mars tapped".into()),
+                payload: json!({"body": "mars"}),
+            }
+        );
+
+        let sfx = CanvasBridgeEvent::from_json(r#"{"kind":"sfx","cue":"chime_ok-1"}"#).unwrap();
+        assert_eq!(
+            sfx,
+            CanvasBridgeEvent::Sfx {
+                cue: "chime_ok-1".into()
+            }
+        );
+
+        let health =
+            CanvasBridgeEvent::from_json(r#"{"kind":"health","ok":false,"error":"TypeError"}"#)
+                .unwrap();
+        assert_eq!(
+            health,
+            CanvasBridgeEvent::Health {
+                ok: false,
+                error: Some("TypeError".into()),
+            }
+        );
+
+        // Reject invalid cues, unknown kinds, control chars, oversize events, and empty prompts.
+        assert!(CanvasBridgeEvent::from_json("").is_err());
+        assert!(CanvasBridgeEvent::from_json(r#"{"kind":"eval","code":"1"}"#).is_err());
+        assert!(CanvasBridgeEvent::from_json(r#"{"kind":"sfx","cue":"bad\ncue"}"#).is_err());
+        assert!(CanvasBridgeEvent::from_json(r#"{"kind":"sfx","cue":"../hack"}"#).is_err());
+        assert!(CanvasBridgeEvent::from_json(r#"{"kind":"prompt","text":"   "}"#).is_err());
+        assert!(CanvasBridgeEvent::from_json(&"x".repeat(MAX_BRIDGE_EVENT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn headless_lifecycle_resize_commands_and_128k_cap() {
+        let (_tmp, roots) = make_roots();
+        let mut ctrl = CanvasWebController::headless(roots);
+        assert!(!ctrl.wpe_active());
+        assert!(!ctrl.is_open());
+        assert_eq!(ctrl.viewport(), CanvasViewport::landscape());
+
+        // Rejects empty, NUL, bad base_url, and >128 KiB HTML.
+        assert!(ctrl.open_html("   ", None).is_err());
+        assert!(ctrl.open_html("<p>\0</p>", None).is_err());
+        assert!(ctrl.open_html("<p>hi</p>", Some("https://evil.example/")).is_err());
+        let over_cap = format!("<p>{}</p>", "a".repeat(MAX_CANVAS_HTML_BYTES));
+        assert!(ctrl.open_html(&over_cap, None).is_err());
+
+        // Opens inline HTML cleanly with wpe_active == false.
+        ctrl.open_html("<main><h1>Solar System</h1></main>", None)
+            .unwrap();
+        assert!(ctrl.is_open());
+        assert!(!ctrl.wpe_active());
+        assert!(ctrl.staged_path().is_none());
+
+        // Dynamic Landscape -> Portrait -> Landscape resize.
+        let vp = ctrl.resize(800, 1280).unwrap();
+        assert_eq!(vp, CanvasViewport::portrait());
+        assert!(ctrl.resize(0, 800).is_err());
+        assert!(ctrl.resize(800, 9999).is_err());
+
+        // Commands & simulated events round-trip cleanly.
+        ctrl.send_command(CanvasBridgeCommand {
+            command: "highlight".into(),
+            args: json!({"body": "mars"}),
+            round_id: 2,
+            viewport: vp,
+        })
+        .unwrap();
+        assert_eq!(ctrl.command_history().len(), 1);
+
+        ctrl.push_simulated_event(CanvasBridgeEvent::Health {
+            ok: true,
+            error: None,
+        });
+        assert_eq!(
+            ctrl.poll_events(),
+            vec![CanvasBridgeEvent::Health {
+                ok: true,
+                error: None
+            }]
+        );
+
+        // Idle teardown cleans up cleanly.
+        let future = Instant::now() + DEFAULT_IDLE_TEARDOWN + Duration::from_secs(1);
+        assert!(ctrl.idle_teardown_if_due(future));
+        assert!(!ctrl.is_open());
+        assert!(!ctrl.wpe_active());
+        assert!(ctrl
+            .send_command(CanvasBridgeCommand {
+                command: "noop".into(),
+                args: Value::Null,
+                round_id: 3,
+                viewport: vp,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn stages_large_html_0600_and_drives_real_seqpacket_wire_lifecycle() {
+        let (_tmp, roots) = make_roots();
+        let (body_sock, helper_sock) = proto::pair().unwrap();
+
+        let mut ctrl = CanvasWebController::headless(roots);
+        ctrl.attach_socket_for_test(body_sock);
+        assert!(ctrl.wpe_active());
+
+        // HTML > 48 KiB and <= 128 KiB stages into 0600 file and sends CANVAS_LOAD_FILE_PATH.
+        let large_html = format!("<div>{}</div>", "x".repeat(MAX_INLINE_HTML_BYTES + 2048));
+        ctrl.open_html(&large_html, None).unwrap();
+        let staged = ctrl.staged_path().expect("staged file expected").to_path_buf();
+        assert!(staged.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "staged HTML file must be 0600");
+        }
+
+        // Helper receives Show + CanvasLoad(FILE_PATH).
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(Message::Show, fds) => assert!(fds.is_empty()),
+            other => panic!("expected Show, got {other:?}"),
+        }
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(Message::CanvasLoad(load), _) => {
+                assert_eq!(load.flags, proto::CANVAS_LOAD_FILE_PATH);
+                assert_eq!(load.base_url, DEFAULT_CANVAS_BASE_URL);
+                assert_eq!(fs::read_to_string(&load.content).unwrap(), large_html);
+            }
+            other => panic!("expected CanvasLoad, got {other:?}"),
+        }
+
+        // Resize sends Message::Resize over the wire.
+        let vp = ctrl.resize(800, 1280).unwrap();
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(
+                Message::Resize(Resize {
+                    width: 800,
+                    height: 1280,
+                    scale_milli: 1000,
+                }),
+                fds,
+            ) => assert!(fds.is_empty()),
+            other => panic!("expected Resize(800x1280, 1000), got {other:?}"),
+        }
+
+        // Command sends Message::CanvasCommand over the wire.
+        ctrl.send_command(CanvasBridgeCommand {
+            command: "next_round".into(),
+            args: json!({"step": 2}),
+            round_id: 7,
+            viewport: vp,
+        })
+        .unwrap();
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(Message::CanvasCommand { json }, _) => {
+                let parsed: Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(parsed["command"], "next_round");
+                assert_eq!(parsed["round_id"], 7);
+                assert_eq!(parsed["viewport"]["orientation"], "portrait");
+            }
+            other => panic!("expected CanvasCommand, got {other:?}"),
+        }
+
+        // Helper sends CanvasEvent back; controller polls and parses it cleanly.
+        proto::send(
+            helper_sock.as_fd(),
+            &Message::CanvasEvent {
+                json: r#"{"kind":"prompt","round_id":7,"text":"Duck tapped","payload":{"id":"duck"}}"#.into(),
+            },
+            &[],
+        )
+        .unwrap();
+        let events = ctrl.poll_events();
+        assert_eq!(
+            events,
+            vec![CanvasBridgeEvent::Prompt {
+                round_id: Some(7),
+                text: Some("Duck tapped".into()),
+                payload: json!({"id": "duck"}),
+            }]
+        );
+
+        // Close sends Message::CanvasClose, tears down socket, removes staged file (0 MiB idle).
+        ctrl.close();
+        assert!(!ctrl.wpe_active());
+        assert!(!ctrl.is_open());
+        assert!(!staged.exists(), "staged HTML must be deleted on close");
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(Message::CanvasClose, fds) => assert!(fds.is_empty()),
+            other => panic!("expected CanvasClose, got {other:?}"),
+        }
+    }
+}
