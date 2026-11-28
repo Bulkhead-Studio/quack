@@ -44,14 +44,35 @@
 - **Local-first, pluggable core:** Timers, alarms, wake words, offline reflexes, Sound Packs, Photo Screen Saver, Phone Companion PWA, and encrypted backups run on the device. Voice models, cameras, music, calendars, and Home Assistant plug in through narrow Rust traits configured in private TOML with `${ENV_VAR}` secrets.
 - **Deterministic Rust guardrails:** Voice transcripts and AI tool calls are treated as untrusted input. Rust enforces caller principals, family-safe checks, and smart-home safety gates (`Gate::Never` on locks, alarms, doors, gates, and cameras; `Gate::Confirm` on covers and valves) before any action runs.
 
-```text
-  Linux Touchscreen Appliance (2 GB RAM budget)                 Optional Integrations
-  ┌────────────────────────────────────────────────────────┐    ┌─────────────────────────────┐
-  │  Slint UI (60 fps · 1280×800 / 800×1280)               │    │  Gemini Live / System-2     │
-  │  MixBus Audio · Wake Word · Offline Vosk Reflexes      │<-->│  Home Assistant (optional)  │
-  │  Quack Agent (18-tool Voice Facade · Policy · SQLite)  │    │  RTSP / go2rtc / HTTP NVR   │
-  │  On-Demand WPE Canvas (0 MiB idle) · AirPlay · btproxy │    │  Phone Companion (LAN/iOS)  │
-  └────────────────────────────────────────────────────────┘    └─────────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph device["Linux Touchscreen Appliance · 2 GB RAM"]
+        direction TB
+        agent("Quack Agent · 18 Tools<br/>Rust Gates · SQLite")
+        audio("MixBus · Wake · Reflexes<br/>100% Local Audio")
+        ui("Slint UI · 60 fps<br/>1280×800 / 800×1280")
+        media("WPE Canvas · Companion<br/>AirPlay · btproxy")
+    end
+
+    subgraph external["Optional Integrations"]
+        direction TB
+        voice("Gemini Live / System-2")
+        ha("Home Assistant")
+        cams("RTSP / go2rtc / HTTP NVR")
+        phone("Phone Companion<br/>LAN PWA · iOS")
+    end
+
+    agent <--> voice
+    agent <--> ha
+    ui <--> cams
+    media <--> phone
+
+    classDef core fill:#0e1016,stroke:#d4ab63,stroke-width:1.5px,color:#efe9df
+    classDef opt fill:#171920,stroke:#6ec49c,stroke-width:1.25px,color:#efe9df
+    class agent,audio,ui,media core
+    class voice,ha,cams,phone opt
+    style device fill:transparent,stroke:#8a8479,stroke-width:1.2px
+    style external fill:transparent,stroke:#8a8479,stroke-width:1.2px,stroke-dasharray:4 3
 ```
 
 ---
