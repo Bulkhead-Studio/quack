@@ -3994,6 +3994,8 @@ impl QuackUiDriver {
         self.controller.runtime().ctx.screensaver.stop_qr_link_session();
         screen.set_companion_open(false);
         screen.set_quack_presence_setup_open(false);
+        self.startup_welcome = None;
+        screen.set_startup_welcome(-1.0, 0.0);
         self.presence_ringing_override = None;
         self.qa_distance_override = None;
         {
@@ -4923,6 +4925,18 @@ impl QuackUiDriver {
                         let _ = reply.send(Err(format!("unknown qa.presence action '{other}'")));
                     }
                 }
+            }
+            "qa.startup_overlay" => {
+                let t = args["t"].as_f64().unwrap_or(0.65) as f32;
+                let rms = args["rms"].as_f64().unwrap_or(0.0) as f32;
+                self.startup_welcome = None;
+                screen.set_startup_welcome(t, rms);
+                let _ = reply.send(Ok(json!({
+                    "ok": true,
+                    "t": t,
+                    "rms": rms,
+                    "visible": (0.0..1.24).contains(&t),
+                })));
             }
             _ => {
                 let _ = reply.send(Err("unknown QA tool".to_string()));

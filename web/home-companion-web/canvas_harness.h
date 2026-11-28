@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 //
-// Injected Mint obsidian-and-gold base harness, strict offline CSP, and bidirectional
+// Injected Quiet Hardware obsidian-and-ivory base harness, strict offline CSP, and bidirectional
 // `window.quack` JS <-> Rust bridge for `home-companion-web --canvas` (ADR 0028).
 
 #ifndef HC_WEB_CANVAS_HARNESS_H
@@ -24,7 +24,7 @@ static const char hcw_canvas_csp_meta[] =
     "media-src 'self' data: quack-asset:; "
     "font-src 'self' data: quack-asset:\">";
 
-// Mint obsidian-and-gold base tokens, multilingual Noto stack, RTL & touch defaults.
+// Quiet Hardware obsidian-and-ivory base tokens, multilingual Noto stack, RTL & touch defaults.
 static const char hcw_canvas_base_css[] =
     "<style id=\"quack-mint-base\">"
     ":root{"

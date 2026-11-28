@@ -17,7 +17,7 @@ pub const MAX_CANVAS_HTML_BYTES: usize = 128 * 1024;
 /// Strict offline sandbox CSP enforced on every Canvas document (Tier 0, 1, and 2).
 pub const CANVAS_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: quack-asset:; media-src 'self' data: quack-asset:; font-src 'self' data: quack-asset:;";
 
-/// Shared Mint obsidian-and-gold stylesheet embedded into every Canvas document.
+/// Shared Quiet Hardware obsidian-and-ivory stylesheet embedded into every Canvas document.
 pub const QUACK_BASE_CSS: &str = include_str!("../assets/canvas/quack-base.css");
 
 /// Shared `window.quack` bidirectional bridge shim embedded into every Canvas document.

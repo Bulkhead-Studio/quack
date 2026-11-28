@@ -17,6 +17,7 @@ import argparse
 import base64
 import contextlib
 import http.client
+import importlib.util
 import io
 import json
 import math
@@ -169,6 +170,100 @@ def rgb_channel_stddevs(source) -> tuple[float, float, float]:
     """Return (R, G, B) standard deviations for an image."""
     stat = ImageStat.Stat(_to_rgb(source))
     return float(stat.stddev[0]), float(stat.stddev[1]), float(stat.stddev[2])
+
+
+LEGACY_GOLD_RGBS: tuple[tuple[int, int, int], ...] = (
+    (0xD4, 0xAB, 0x63),  # legacy #d4ab63
+    (0xDF, 0xB4, 0x6C),  # legacy #dfb46c (allowed only in amber preset / semantic art)
+)
+
+ACCENT_PRESET_RGBS: dict[str, tuple[int, int, int]] = {
+    "ivory": (0xEF, 0xE9, 0xDF),
+    "sage": (0x7C, 0xC4, 0xA0),
+    "glacier": (0x84, 0xB8, 0xE8),
+    "amber": (0xDF, 0xB4, 0x6C),
+    "terracotta": (0xE0, 0x86, 0x6C),
+}
+
+
+def count_matching_rgb_pixels(source, target_rgb: tuple[int, int, int], tol: int = 8) -> int:
+    """Count RGB pixels within +/- `tol` per channel of `target_rgb`."""
+    img = _to_rgb(source)
+    tr, tg, tb = target_rgb
+    data = img.tobytes()
+    matches = 0
+    for idx in range(0, len(data), 3):
+        if (
+            abs(data[idx] - tr) <= tol
+            and abs(data[idx + 1] - tg) <= tol
+            and abs(data[idx + 2] - tb) <= tol
+        ):
+            matches += 1
+    return matches
+
+
+def count_stray_legacy_gold_pixels(source, tol: int = 6) -> int:
+    """Count pixels matching legacy #d4ab63 or #dfb46c gold in default-ivory captures."""
+    img = _to_rgb(source)
+    data = img.tobytes()
+    matches = 0
+    for idx in range(0, len(data), 3):
+        r, g, b = data[idx], data[idx + 1], data[idx + 2]
+        for tr, tg, tb in LEGACY_GOLD_RGBS:
+            if abs(r - tr) <= tol and abs(g - tg) <= tol and abs(b - tb) <= tol:
+                matches += 1
+                break
+    return matches
+
+
+def measure_ivory_mark_box(source, y_max: int | None = None) -> dict | None:
+    """Measure bounding box and centroid of the bright Warm Ivory duck mark."""
+    img = _to_rgb(source)
+    w, h = img.size
+    limit_y = min(h, y_max) if y_max is not None else h
+    raw = img.crop((0, 0, w, limit_y)).tobytes()
+    min_x, min_y = w, limit_y
+    max_x, max_y = -1, -1
+    sum_x = 0
+    sum_y = 0
+    count = 0
+    for y in range(limit_y):
+        row_off = y * w * 3
+        for x in range(w):
+            i = row_off + x * 3
+            if raw[i] >= 180 and raw[i + 1] >= 170 and raw[i + 2] >= 160:
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+                sum_x += x
+                sum_y += y
+                count += 1
+    if count == 0:
+        return None
+    return {
+        "x": min_x,
+        "y": min_y,
+        "w": max_x - min_x + 1,
+        "h": max_y - min_y + 1,
+        "cx": sum_x / count,
+        "cy": sum_y / count,
+        "pixels": count,
+    }
+
+
+def _load_boot_splash_module():
+    splash_script = Path(__file__).resolve().parent / "build-boot-splash.py"
+    spec = importlib.util.spec_from_file_location("quack_build_boot_splash", splash_script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load {splash_script}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def collect_unit01_hw_snapshot(ssh_cmd_base: list[str], host: str) -> dict:
@@ -1062,16 +1157,105 @@ def run_workflows(
         # Normalize clean starting surface: Landscape Minimal Clock, Focus Off, Character Off.
         client.call("display.orientation_set", mode="landscape")
         client.call("focus.set", mode="off")
-        client.call("settings.patch", character_visible=False, clock_face="minimal", launcher="grid")
+        client.call("settings.patch", character_visible=False, clock_face="minimal", launcher="grid", accent="ivory")
         client.call("app.open", app="clock")
         client.call("qa.wait_for", page="home", portrait=False, character_visible=False,
                     stage_order=[], settled=True, timeout_ms=4000)
+
+        # ---- 0. QuackStartupOverlay & Boot-Splash Handoff Alignment (ADR 0033) ---------------
+        if not unit01:
+            with collect_workflow("startup-overlay-alignment"):
+                splash_mod = _load_boot_splash_module()
+                duck_path = Path(__file__).resolve().parent.parent / "brand/startup/rig/duck.webp"
+                duck = splash_mod.load_monolith_duck(duck_path)
+                for orientation, is_portrait, expected_size in (
+                    ("landscape", False, (1280, 800)),
+                    ("portrait", True, (800, 1280)),
+                ):
+                    client.call("display.orientation_set", mode=orientation)
+                    client.call(
+                        "qa.wait_for",
+                        page="home",
+                        portrait=is_portrait,
+                        viewport_width=expected_size[0],
+                        viewport_height=expected_size[1],
+                        settled=True,
+                        timeout_ms=4000,
+                    )
+                    try:
+                        client.call("qa.startup_overlay", t=0.65, rms=0.0)
+                        time.sleep(0.15)
+                        label = f"00-startup-overlay-{orientation}"
+                        _, _ = grab(label, annotate=False, expect_non_black=0.005, expected_size=expected_size)
+                    finally:
+                        client.call("qa.startup_overlay", t=-1.0, rms=0.0)
+                        time.sleep(0.08)
+
+                    # Round-trip build-boot-splash.py (splash-{orientation}.bin + fb0-{orientation}.bgrx.gz)
+                    upright = splash_mod.render_upright(duck, portrait=is_portrait)
+                    native = splash_mod.to_native_panel(upright, portrait=is_portrait)
+                    splash_blob = splash_mod.build_splash_payload(native)
+                    decoded_splash = splash_mod.decode_rle24_splash(splash_blob)
+                    fb0_raw = splash_mod.encode_fb0_bgrx(native)
+                    decoded_fb0 = splash_mod.decode_fb0_bgrx(
+                        fb0_raw, splash_mod.PANEL_W, splash_mod.PANEL_H
+                    )
+                    rot = splash_mod.native_rotation_for_orientation(portrait=is_portrait)
+                    inv = splash_mod._INV_TRANSPOSE[rot]
+                    ref_splash = decoded_splash if inv is None else decoded_splash.transpose(inv)
+                    ref_fb0 = decoded_fb0 if inv is None else decoded_fb0.transpose(inv)
+                    roundtrip_ok = ref_splash.tobytes() == upright.tobytes() == ref_fb0.tobytes()
+
+                    # Restrict below-mark crop above the "Quack" wordmark (cy + mark_sz * 0.52).
+                    ref_box = measure_ivory_mark_box(ref_splash)
+                    y_cut = (ref_box["y"] + ref_box["h"] + 12) if ref_box else None
+                    cap_box = measure_ivory_mark_box(out_dir / f"{label}.png", y_max=y_cut)
+                    dx = abs(cap_box["cx"] - ref_box["cx"]) if (cap_box and ref_box) else 999.0
+                    dy = abs(cap_box["cy"] - ref_box["cy"]) if (cap_box and ref_box) else 999.0
+                    dw = abs(cap_box["w"] - ref_box["w"]) if (cap_box and ref_box) else 999
+                    dh = abs(cap_box["h"] - ref_box["h"]) if (cap_box and ref_box) else 999
+                    check(
+                        f"00-startup-boot-alignment-{orientation}",
+                        roundtrip_ok and cap_box is not None and ref_box is not None
+                        and dx <= 4.0 and dy <= 4.0 and dw <= 8 and dh <= 8,
+                        f"roundtrip={roundtrip_ok} dx={dx:.2f}px dy={dy:.2f}px dw={dw}px dh={dh}px "
+                        f"cap={cap_box} ref={ref_box}",
+                    )
+                client.call("display.orientation_set", mode="landscape")
+                client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
 
         # ---- 1. Clock/Stage & Control Tray (including Sleep Focus pull-down regression) -------
         with collect_workflow("clock-and-tray"):
             snap, _ = grab("01-idle-flip-clock", annotate=False, expect_non_black=0.002)
             check("01-idle-clock", snap["page"] == "home" and not snap["character_visible"] and not snap["stage_order"],
                   f"page={snap['page']} visible={snap['character_visible']} cast_size={len(snap['stage_order'])}")
+
+            # Analog clock face capture (landscape idle).
+            client.call("settings.patch", clock_face="analog")
+            client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=3000)
+            time.sleep(0.15)
+            analog_snap, _ = grab("01b-analog-clock", annotate=False, expect_non_black=0.004)
+            analog_tree = client.call("qa.ui_tree")["elements"]
+            has_analog = any(el.get("type") == "QuackAnalogClock" for el in analog_tree)
+            check("01-analog-clock-face", analog_snap["page"] == "home" and has_analog,
+                  f"page={analog_snap['page']} analog_present={has_analog}")
+
+            # Portrait idle Flip Clock (HH over MM) capture.
+            client.call("settings.patch", clock_face="flip")
+            client.call("display.orientation_set", mode="portrait")
+            client.call("qa.wait_for", page="home", portrait=True, viewport_width=800, viewport_height=1280,
+                        settled=True, timeout_ms=4000)
+            time.sleep(0.15)
+            p_flip_snap, _ = grab("01c-portrait-flip-clock", annotate=False, expect_non_black=0.004,
+                                  expected_size=(800, 1280))
+            p_flip_tree = client.call("qa.ui_tree")["elements"]
+            has_flip = any(el.get("type") == "QuackFlipClock" for el in p_flip_tree)
+            check("01-portrait-flip-clock", p_flip_snap["page"] == "home" and p_flip_snap["portrait"] is True and has_flip,
+                  f"portrait={p_flip_snap['portrait']} flip_present={has_flip}")
+
+            client.call("display.orientation_set", mode="landscape")
+            client.call("settings.patch", clock_face="minimal")
+            client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
 
             client.call("settings.patch", character_visible=True, presence_auto_sync=False)
             client.call("qa.wait_for", character_ready=True, timeout_ms=4000)
@@ -1211,6 +1395,61 @@ def run_workflows(
                                lambda: tap_grid_tile("Settings", "quack-settings"), "settings", "quack-settings")
             time.sleep(0.32)
             grab("06-settings", annotate=True, expect_non_black=0.015)
+
+            # Anti-gold regression guard on default ivory non-semantic screens (ADR 0032).
+            anti_gold_targets = (
+                "01-idle-flip-clock",
+                "03-control-tray-open",
+                "05-apps-grid",
+                "06-settings",
+            )
+            gold_counts = {
+                name: count_stray_legacy_gold_pixels(out_dir / f"{name}.png")
+                for name in anti_gold_targets
+                if (out_dir / f"{name}.png").is_file()
+            }
+            check(
+                "02-anti-gold-regression-guard",
+                len(gold_counts) == len(anti_gold_targets) and all(v == 0 for v in gold_counts.values()),
+                f"stray_gold_pixels={gold_counts}",
+            )
+
+            # Curated accent presets visual round-trip (ivory -> sage -> glacier -> amber -> terracotta -> ivory).
+            if not unit01:
+                try:
+                    baseline_shot = client.call("qa.screenshot", annotate=False, include_base64=True)
+                    ivory_img = _to_rgb(base64.b64decode(baseline_shot["png_base64"]))
+                    preset_results = {}
+                    for preset, rgb in ACCENT_PRESET_RGBS.items():
+                        client.call("settings.patch", accent=preset)
+                        time.sleep(0.08)
+                        waited_acc = client.call("qa.wait_for", accent=preset, settled=True, timeout_ms=3000)["snapshot"]
+                        time.sleep(0.08)
+                        shot = client.call("qa.screenshot", annotate=False, include_base64=True)
+                        png_bytes = base64.b64decode(shot["png_base64"])
+                        if preset == "glacier":
+                            grab("06b-accent-glacier", annotate=False, expect_non_black=0.015)
+                        px_hits = count_matching_rgb_pixels(png_bytes, rgb, tol=8)
+                        diff_vs_ivory = mean_abs_pixel_diff(ivory_img, png_bytes)
+                        preset_results[preset] = {
+                            "snap": waited_acc.get("accent"),
+                            "px": px_hits,
+                            "diff": round(diff_vs_ivory, 3),
+                        }
+                    all_presets_ok = all(
+                        preset_results[p]["snap"] == p
+                        and preset_results[p]["px"] > 0
+                        and (p == "ivory" or preset_results[p]["diff"] > 0.01)
+                        for p in ACCENT_PRESET_RGBS
+                    )
+                finally:
+                    client.call("settings.patch", accent="ivory")
+                    restored_acc = client.call("qa.wait_for", accent="ivory", settled=True, timeout_ms=3000)["snapshot"]
+                check(
+                    "02-accent-presets-visual",
+                    all_presets_ok and restored_acc.get("accent") == "ivory",
+                    f"presets={preset_results} restored={restored_acc.get('accent')}",
+                )
 
             settings_tree = client.call("qa.ui_tree")
             check("02-settings-no-legacy-code", "482-910" not in json.dumps(settings_tree), "no legacy code in UI tree")
@@ -3704,7 +3943,7 @@ def run_workflows(
                 restore_patch = {
                     key: settings_before[key]
                     for key in (
-                        "volume", "brightness", "clock_face", "launcher", "active_character_id",
+                        "volume", "brightness", "clock_face", "accent", "launcher", "active_character_id",
                         "character_visible", "presence_auto_sync", "custom_family_group", "muted",
                         "rtl_enabled", "clock_scale",
                         "screensaver_enabled", "screensaver_idle_seconds", "screensaver_slide_seconds",
@@ -3743,7 +3982,7 @@ def run_workflows(
                 try:
                     restored = client.call("settings.get").get("settings", {})
                     keys = (
-                        "volume", "brightness", "night_mode", "focus_mode", "clock_face",
+                        "volume", "brightness", "night_mode", "focus_mode", "clock_face", "accent",
                         "launcher", "active_character_id", "character_visible", "presence_auto_sync",
                         "custom_family_group", "muted", "active_app", "orientation_mode",
                     ) + tuple(
@@ -3911,6 +4150,18 @@ def run_self_test() -> int:
     img2 = Image.new("RGB", (640, 400), (110, 120, 130))
     assert abs(mean_abs_pixel_diff(img1, img1)) < 1e-6
     assert abs(mean_abs_pixel_diff(img1, img2) - 100.0) < 1e-6
+
+    # Anti-gold, accent RGB matcher, and ivory mark bounding box self-tests.
+    ivory_only = Image.new("RGB", (64, 64), (0xEF, 0xE9, 0xDF))
+    assert count_stray_legacy_gold_pixels(ivory_only) == 0
+    assert count_matching_rgb_pixels(ivory_only, ACCENT_PRESET_RGBS["ivory"]) == 64 * 64
+    gold_img = Image.new("RGB", (64, 64), (0, 0, 0))
+    ImageDraw.Draw(gold_img).rectangle([10, 10, 19, 19], fill=(0xD4, 0xAB, 0x63))
+    assert count_stray_legacy_gold_pixels(gold_img) == 100
+    mark_img = Image.new("RGB", (100, 100), (0, 0, 0))
+    ImageDraw.Draw(mark_img).rectangle([20, 30, 59, 69], fill=(0xEF, 0xE9, 0xDF))
+    box = measure_ivory_mark_box(mark_img)
+    assert box is not None and box["w"] == 40 and box["h"] == 40 and abs(box["cx"] - 39.5) < 0.1
 
     with tempfile.TemporaryDirectory(prefix="quack-e2e-selftest-") as tmp:
         tmp_dir = Path(tmp)

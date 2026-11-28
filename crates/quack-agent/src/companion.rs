@@ -3,7 +3,7 @@
 
 //! Embedded Local Web Companion HTTP/1.1 Server & PWA (`crates/quack-agent`).
 //!
-//! Serves a self-contained obsidian-and-gold PWA on the local network with:
+//! Serves a self-contained Quiet Hardware obsidian-and-ivory PWA on the local network with:
 //! - Fail-closed authentication (`Cookie: quack_companion` `HttpOnly; SameSite=Strict` or
 //!   `Authorization: Bearer <token>`), storing only SHA-256 hashes of 256-bit `/dev/urandom`
 //!   tokens in `0600` `<state_dir>/companion-sessions.json`.

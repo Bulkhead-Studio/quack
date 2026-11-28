@@ -387,7 +387,6 @@ def build_startup_rig_json() -> str:
 def build_startup_welcome_html(tokens: dict) -> str:
     """Chime-only obsidian startup welcome powered by `QuackRigPlayer` v1 (`web/rig-player.js`)."""
     ivory = tokens["colors"]["ivory"]
-    gold = tokens["colors"]["gold"]
     wordmark = tokens["brand"]["wordmark"]
     return f"""<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->
@@ -401,7 +400,7 @@ def build_startup_welcome_html(tokens: dict) -> str:
     :root {{
       --bg: #000000;
       --ivory: {ivory};
-      --gold: {gold};
+      --accent: {ivory};
     }}
     *, *::before, *::after {{ box-sizing: border-box; }}
     html, body {{
