@@ -10,6 +10,7 @@ use std::f32::consts::{PI, TAU};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,9 @@ use crate::Rgb;
 pub const RIG_VERSION: u32 = 1;
 pub const RIG_MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const RIG_MAX_PART_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const RIG_MAX_CLIP_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const RIG_MAX_COMPRESSED_BYTES: usize = 6 * 1024 * 1024;
+pub const RIG_MAX_CLIP_FRAMES: u32 = 300;
 pub const RIG_MAX_PARTS: usize = 32;
 pub const RIG_MAX_BONES: usize = 32;
 pub const RIG_MAX_CLIPS: usize = 24;
@@ -88,6 +92,10 @@ pub struct RigClipSpec {
     pub duration: f32,
     #[serde(rename = "loop", default = "default_true")]
     pub looping: bool,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub pause_sec: f32,
     #[serde(default)]
     pub content_box: Option<[f32; 4]>,
     #[serde(default)]
@@ -200,9 +208,22 @@ struct DecodedPart {
 }
 
 #[derive(Clone, Debug)]
+struct LoadedClipFile {
+    width: u32,
+    height: u32,
+    is_animated: bool,
+    has_alpha: bool,
+    num_frames: u32,
+    loop_duration_ms: u64,
+    is_webp: bool,
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Clone, Debug)]
 pub struct LoadedRig {
     manifest: RigManifest,
     parts: BTreeMap<String, DecodedPart>,
+    clip_files: BTreeMap<String, LoadedClipFile>,
     bone_index: BTreeMap<String, usize>,
     topo_order: Vec<usize>,
     draw_order: Vec<usize>,
@@ -210,8 +231,8 @@ pub struct LoadedRig {
 }
 
 impl LoadedRig {
-    /// Loads and validates `kit_dir/rig.json` and decodes all part textures with strict
-    /// path-containment, header-dimension, and memory-budget enforcement.
+    /// Loads and validates `kit_dir/rig.json`, decodes part textures, and inspects
+    /// clip file headers with strict path-containment, dimension, and memory-budget enforcement.
     pub fn load(kit_dir: &Path) -> Result<Self, String> {
         let canon_kit = kit_dir
             .canonicalize()
@@ -241,7 +262,8 @@ impl LoadedRig {
 
         let (bone_index, topo_order, draw_order) = validate_manifest(&manifest)?;
 
-        let rig_dir_canon = if !manifest.parts.is_empty() {
+        let has_clip_files = manifest.clips.values().any(|c| c.file.is_some());
+        let rig_dir_canon = if !manifest.parts.is_empty() || has_clip_files {
             let rig_dir = canon_kit.join("rig");
             let canon = rig_dir
                 .canonicalize()
@@ -255,31 +277,59 @@ impl LoadedRig {
         };
 
         let mut parts = BTreeMap::new();
-        let mut decoded_bytes = 0usize;
+        let mut parts_decoded_bytes = 0usize;
         for (part_key, spec) in &manifest.parts {
             validate_part_rel_path(part_key, &spec.file)?;
             let rig_root = rig_dir_canon
                 .as_ref()
                 .ok_or_else(|| "missing rig/ directory".to_string())?;
-            let part_path = canon_kit.join(&spec.file);
-            let canon_part = part_path
-                .canonicalize()
-                .map_err(|e| format!("part '{part_key}' ({}): {e}", spec.file))?;
-            if !canon_part.starts_with(rig_root) {
-                return Err(format!(
-                    "part '{part_key}' ({}) escapes rig/ directory",
-                    spec.file
-                ));
-            }
-            let remaining = RIG_MAX_DECODED_BYTES.saturating_sub(decoded_bytes);
+            let canon_part = resolve_rig_subpath(part_key, &canon_kit, rig_root, &spec.file)?;
+            let remaining = RIG_MAX_DECODED_BYTES.saturating_sub(parts_decoded_bytes);
             let decoded = decode_part_file(part_key, &canon_part, &spec.file, remaining)?;
-            decoded_bytes += decoded.rgba.len();
+            parts_decoded_bytes += decoded.rgba.len();
             parts.insert(part_key.clone(), decoded);
         }
+
+        let mut clip_files = BTreeMap::new();
+        let mut total_clip_compressed = 0usize;
+        let mut max_clip_frame_rgba = 0usize;
+        for (clip_name, clip) in &manifest.clips {
+            let Some(rel) = &clip.file else {
+                continue;
+            };
+            if clip_files.contains_key(rel) {
+                continue;
+            }
+            let label = format!("clip:{clip_name}");
+            validate_part_rel_path(&label, rel)?;
+            let rig_root = rig_dir_canon
+                .as_ref()
+                .ok_or_else(|| "missing rig/ directory".to_string())?;
+            let canon_clip = resolve_rig_subpath(&label, &canon_kit, rig_root, rel)?;
+            let cf = load_clip_file_header(&label, &canon_clip, rel)?;
+            total_clip_compressed = total_clip_compressed
+                .checked_add(cf.bytes.len())
+                .ok_or_else(|| "clip compressed size overflow".to_string())?;
+            if total_clip_compressed > RIG_MAX_COMPRESSED_BYTES {
+                return Err(format!(
+                    "clip '{clip_name}' pushes total compressed size {total_clip_compressed} past limit {RIG_MAX_COMPRESSED_BYTES}"
+                ));
+            }
+            let frame_rgba = (cf.width as usize)
+                .saturating_mul(cf.height as usize)
+                .saturating_mul(4);
+            max_clip_frame_rgba = max_clip_frame_rgba.max(frame_rgba);
+            clip_files.insert(rel.clone(), cf);
+        }
+
+        let decoded_bytes = parts_decoded_bytes
+            .saturating_add(total_clip_compressed)
+            .saturating_add(max_clip_frame_rgba.saturating_mul(2));
 
         Ok(Self {
             manifest,
             parts,
+            clip_files,
             bone_index,
             topo_order,
             draw_order,
@@ -319,14 +369,39 @@ impl LoadedRig {
     }
 
     pub fn content_aspect(&self, clip_name: &str) -> f32 {
-        let [x0, y0, x1, y1] = self
-            .clip_or_fallback(clip_name)
-            .and_then(|(_, c)| c.content_box)
-            .unwrap_or(self.manifest.content_box);
+        if let Some((_, clip)) = self.clip_or_fallback(clip_name) {
+            if let Some([x0, y0, x1, y1]) = clip.content_box {
+                let w = (x1 - x0).max(1.0);
+                let h = (y1 - y0).max(1.0);
+                return w / h;
+            }
+            if let Some(rel) = &clip.file
+                && let Some(cf) = self.clip_files.get(rel)
+            {
+                return cf.width as f32 / cf.height.max(1) as f32;
+            }
+        }
+        let [x0, y0, x1, y1] = self.manifest.content_box;
         let w = (x1 - x0).max(1.0);
         let h = (y1 - y0).max(1.0);
         w / h
     }
+}
+
+fn resolve_rig_subpath(
+    label: &str,
+    canon_kit: &Path,
+    rig_root: &Path,
+    rel: &str,
+) -> Result<std::path::PathBuf, String> {
+    let target = canon_kit.join(rel);
+    let canon = target
+        .canonicalize()
+        .map_err(|e| format!("{label} ({rel}): {e}"))?;
+    if !canon.starts_with(rig_root) {
+        return Err(format!("{label} ({rel}) escapes rig/ directory"));
+    }
+    Ok(canon)
 }
 
 fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
@@ -405,6 +480,155 @@ fn validate_part_dims(
     Ok(())
 }
 
+fn decode_png_bytes(label: &str, bytes: &[u8], remaining_budget: usize) -> Result<DecodedPart, String> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("{label} png header: {e}"))?;
+    let (w, h) = (reader.info().width, reader.info().height);
+    validate_part_dims(label, w, h, remaining_budget)?;
+    let out_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| format!("{label} png size overflow"))?;
+    if out_size > RIG_MAX_DECODED_BYTES {
+        return Err(format!("{label} png output exceeds budget"));
+    }
+    let mut raw = vec![0u8; out_size];
+    let info = reader
+        .next_frame(&mut raw)
+        .map_err(|e| format!("{label} png decode: {e}"))?;
+    let ch = info.color_type.samples();
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h as usize {
+        let row = &raw[y * info.line_size..];
+        for x in 0..w as usize {
+            let p = &row[x * ch..];
+            let d = (y * w as usize + x) * 4;
+            match ch {
+                4 => rgba[d..d + 4].copy_from_slice(&p[..4]),
+                3 => {
+                    rgba[d] = p[0];
+                    rgba[d + 1] = p[1];
+                    rgba[d + 2] = p[2];
+                    rgba[d + 3] = 255;
+                }
+                2 => {
+                    rgba[d] = p[0];
+                    rgba[d + 1] = p[0];
+                    rgba[d + 2] = p[0];
+                    rgba[d + 3] = p[1];
+                }
+                _ => {
+                    rgba[d] = p[0];
+                    rgba[d + 1] = p[0];
+                    rgba[d + 2] = p[0];
+                    rgba[d + 3] = 255;
+                }
+            }
+        }
+    }
+    Ok(DecodedPart {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+fn expand_webp_pixels(raw: Vec<u8>, w: u32, h: u32, has_alpha: bool) -> Vec<u8> {
+    if has_alpha {
+        raw
+    } else {
+        let mut expanded = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for rgb in raw.chunks_exact(3) {
+            expanded.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        expanded
+    }
+}
+
+fn copy_webp_into_rgba(dst: &mut [u8], src: &[u8], has_alpha: bool) {
+    if has_alpha {
+        dst.copy_from_slice(src);
+    } else {
+        for (rgb, rgba) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+            rgba[0] = rgb[0];
+            rgba[1] = rgb[1];
+            rgba[2] = rgb[2];
+            rgba[3] = 255;
+        }
+    }
+}
+
+fn load_clip_file_header(
+    label: &str,
+    canon_path: &Path,
+    rel_name: &str,
+) -> Result<LoadedClipFile, String> {
+    let bytes = read_bounded_file(canon_path, RIG_MAX_CLIP_FILE_BYTES, label)?;
+    let lower = rel_name.to_ascii_lowercase();
+    if lower.ends_with(".webp") {
+        let mut decoder = image_webp::WebPDecoder::new(Cursor::new(&bytes))
+            .map_err(|e| format!("{label} webp header: {e}"))?;
+        decoder.set_memory_limit(RIG_MAX_DECODED_BYTES);
+        let (w, h) = decoder.dimensions();
+        validate_part_dims(label, w, h, RIG_MAX_DECODED_BYTES)?;
+        let out_size = decoder
+            .output_buffer_size()
+            .ok_or_else(|| format!("{label} webp size overflow"))?;
+        if out_size > RIG_MAX_DECODED_BYTES {
+            return Err(format!("{label} webp output exceeds budget"));
+        }
+        let is_animated = decoder.is_animated();
+        let has_alpha = decoder.has_alpha();
+        let num_frames = if is_animated { decoder.num_frames() } else { 1 };
+        let loop_duration_ms = decoder.loop_duration();
+        if is_animated && !(1..=RIG_MAX_CLIP_FRAMES).contains(&num_frames) {
+            return Err(format!(
+                "{label} animated frame count {num_frames} outside 1..={RIG_MAX_CLIP_FRAMES}"
+            ));
+        }
+        Ok(LoadedClipFile {
+            width: w,
+            height: h,
+            is_animated,
+            has_alpha,
+            num_frames,
+            loop_duration_ms,
+            is_webp: true,
+            bytes: Arc::from(bytes),
+        })
+    } else {
+        let mut decoder = png::Decoder::new(Cursor::new(&bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let reader = decoder
+            .read_info()
+            .map_err(|e| format!("{label} png header: {e}"))?;
+        let (w, h) = (reader.info().width, reader.info().height);
+        validate_part_dims(label, w, h, RIG_MAX_DECODED_BYTES)?;
+        let out_size = reader
+            .output_buffer_size()
+            .ok_or_else(|| format!("{label} png size overflow"))?;
+        if out_size > RIG_MAX_DECODED_BYTES {
+            return Err(format!("{label} png output exceeds budget"));
+        }
+        let has_alpha = matches!(
+            reader.info().color_type,
+            png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
+        ) || reader.info().trns.is_some();
+        Ok(LoadedClipFile {
+            width: w,
+            height: h,
+            is_animated: false,
+            has_alpha,
+            num_frames: 1,
+            loop_duration_ms: 0,
+            is_webp: false,
+            bytes: Arc::from(bytes),
+        })
+    }
+}
+
 fn decode_part_file(
     part_key: &str,
     canon_path: &Path,
@@ -433,73 +657,14 @@ fn decode_part_file(
         decoder
             .read_image(&mut raw)
             .map_err(|e| format!("part '{part_key}' webp decode: {e}"))?;
-        let rgba = if decoder.has_alpha() {
-            raw
-        } else {
-            let mut expanded = Vec::with_capacity((w as usize) * (h as usize) * 4);
-            for rgb in raw.chunks_exact(3) {
-                expanded.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-            }
-            expanded
-        };
+        let rgba = expand_webp_pixels(raw, w, h, decoder.has_alpha());
         Ok(DecodedPart {
             width: w,
             height: h,
             rgba,
         })
     } else {
-        let mut decoder = png::Decoder::new(Cursor::new(&bytes));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder
-            .read_info()
-            .map_err(|e| format!("part '{part_key}' png header: {e}"))?;
-        let (w, h) = (reader.info().width, reader.info().height);
-        validate_part_dims(part_key, w, h, remaining_budget)?;
-        let out_size = reader
-            .output_buffer_size()
-            .ok_or_else(|| format!("part '{part_key}' png size overflow"))?;
-        if out_size > RIG_MAX_DECODED_BYTES {
-            return Err(format!("part '{part_key}' png output exceeds budget"));
-        }
-        let mut raw = vec![0u8; out_size];
-        let info = reader
-            .next_frame(&mut raw)
-            .map_err(|e| format!("part '{part_key}' png decode: {e}"))?;
-        let ch = info.color_type.samples();
-        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-        for y in 0..h as usize {
-            let row = &raw[y * info.line_size..];
-            for x in 0..w as usize {
-                let p = &row[x * ch..];
-                let d = (y * w as usize + x) * 4;
-                match ch {
-                    4 => rgba[d..d + 4].copy_from_slice(&p[..4]),
-                    3 => {
-                        rgba[d] = p[0];
-                        rgba[d + 1] = p[1];
-                        rgba[d + 2] = p[2];
-                        rgba[d + 3] = 255;
-                    }
-                    2 => {
-                        rgba[d] = p[0];
-                        rgba[d + 1] = p[0];
-                        rgba[d + 2] = p[0];
-                        rgba[d + 3] = p[1];
-                    }
-                    _ => {
-                        rgba[d] = p[0];
-                        rgba[d + 1] = p[0];
-                        rgba[d + 2] = p[0];
-                        rgba[d + 3] = 255;
-                    }
-                }
-            }
-        }
-        Ok(DecodedPart {
-            width: w,
-            height: h,
-            rgba,
-        })
+        decode_png_bytes(&format!("part '{part_key}'"), &bytes, remaining_budget)
     }
 }
 
@@ -708,6 +873,15 @@ fn validate_manifest(
                 clip.duration
             ));
         }
+        if !clip.pause_sec.is_finite() || clip.pause_sec < 0.0 {
+            return Err(format!(
+                "clip '{clip_name}' pause_sec {} must be finite and >= 0",
+                clip.pause_sec
+            ));
+        }
+        if let Some(rel) = &clip.file {
+            validate_part_rel_path(&format!("clip:{clip_name}"), rel)?;
+        }
         if let Some(cbox) = clip.content_box {
             validate_box(&format!("clip '{clip_name}' content_box"), cbox, m.canvas)?;
         }
@@ -907,12 +1081,101 @@ struct PrevClipState {
     started_at: f32,
 }
 
+#[derive(Clone)]
+struct ArcSlice(Arc<[u8]>);
+
+impl AsRef<[u8]> for ArcSlice {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+struct ActiveClipStream {
+    clip_name: String,
+    rel_path: String,
+    width: u32,
+    height: u32,
+    is_animated: bool,
+    has_alpha: bool,
+    num_frames: u32,
+    anim_total_ms: u64,
+    frame_idx: u32,
+    frame_start_ms: u64,
+    frame_dur_ms: u64,
+    frame_rgba: Vec<u8>,
+    decode_scratch: Vec<u8>,
+    decoder: Option<image_webp::WebPDecoder<Cursor<ArcSlice>>>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn decode_static_clip_file(label: &str, cf: &LoadedClipFile) -> Result<Vec<u8>, String> {
+    if cf.is_webp {
+        let mut decoder = image_webp::WebPDecoder::new(Cursor::new(ArcSlice(cf.bytes.clone())))
+            .map_err(|e| format!("{label} webp open: {e}"))?;
+        decoder.set_memory_limit(RIG_MAX_DECODED_BYTES);
+        let out_size = decoder
+            .output_buffer_size()
+            .ok_or_else(|| format!("{label} webp size overflow"))?;
+        if out_size > RIG_MAX_DECODED_BYTES {
+            return Err(format!("{label} webp output exceeds budget"));
+        }
+        let mut raw = vec![0u8; out_size];
+        if cf.is_animated {
+            decoder
+                .read_frame(&mut raw)
+                .map_err(|e| format!("{label} webp frame 0: {e}"))?;
+        } else {
+            decoder
+                .read_image(&mut raw)
+                .map_err(|e| format!("{label} webp decode: {e}"))?;
+        }
+        Ok(expand_webp_pixels(raw, cf.width, cf.height, cf.has_alpha))
+    } else {
+        Ok(decode_png_bytes(label, &cf.bytes, RIG_MAX_DECODED_BYTES)?.rgba)
+    }
+}
+
+fn open_webp_stream_at_frame_0(
+    label: &str,
+    bytes: Arc<[u8]>,
+    has_alpha: bool,
+    decode_scratch: &mut Vec<u8>,
+    frame_rgba: &mut [u8],
+) -> Result<(image_webp::WebPDecoder<Cursor<ArcSlice>>, u64), String> {
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(ArcSlice(bytes)))
+        .map_err(|e| format!("{label} webp stream: {e}"))?;
+    decoder.set_memory_limit(RIG_MAX_DECODED_BYTES);
+    let out_size = decoder
+        .output_buffer_size()
+        .ok_or_else(|| format!("{label} webp size overflow"))?;
+    if out_size > RIG_MAX_DECODED_BYTES {
+        return Err(format!("{label} webp output exceeds budget"));
+    }
+    if decode_scratch.len() != out_size {
+        decode_scratch.resize(out_size, 0);
+    }
+    let dur = decoder
+        .read_frame(decode_scratch)
+        .map_err(|e| format!("{label} webp frame 0: {e}"))?;
+    copy_webp_into_rgba(frame_rgba, decode_scratch, has_alpha);
+    Ok((decoder, u64::from(dur).max(16)))
+}
+
 pub struct RigPlayer {
     rig: LoadedRig,
     current_clip: String,
     started_at: f32,
     prev_clip: Option<PrevClipState>,
     crossfade_start: f32,
+    active_stream: Option<ActiveClipStream>,
     world_scratch: Vec<Affine2D>,
     eval_scratch: Vec<BoneEval>,
     prev_eval_scratch: Vec<BoneEval>,
@@ -931,6 +1194,7 @@ impl RigPlayer {
             started_at: 0.0,
             prev_clip: None,
             crossfade_start: 0.0,
+            active_stream: None,
             world_scratch: vec![Affine2D::IDENTITY; n],
             eval_scratch: vec![BoneEval::default(); n],
             prev_eval_scratch: vec![BoneEval::default(); n],
@@ -945,6 +1209,42 @@ impl RigPlayer {
         &self.current_clip
     }
 
+    pub fn is_active_clip_still(&self) -> bool {
+        let Some((_, clip)) = self.rig.clip_or_fallback(&self.current_clip) else {
+            return true;
+        };
+        if clip.fps_cap == 0 {
+            return true;
+        }
+        if let Some(rel) = &clip.file
+            && let Some(cf) = self.rig.clip_files.get(rel)
+        {
+            return !cf.is_animated && clip.fx.is_empty();
+        }
+        false
+    }
+
+    pub fn is_current_clip_still(&self) -> bool {
+        self.is_active_clip_still()
+    }
+
+    pub fn peek_stream_frame_key(&mut self, now_secs: f32) -> Option<(u64, u32)> {
+        let (resolved_name, curr_clip) = self.rig.clip_or_fallback(&self.current_clip)?;
+        let rel = curr_clip.file.as_deref()?;
+        if curr_clip.fps_cap > 0 && !curr_clip.fx.is_empty() {
+            return None;
+        }
+        let resolved_name = resolved_name.to_string();
+        let rel = rel.to_string();
+        let fps_cap = curr_clip.fps_cap;
+        let looping = curr_clip.looping;
+        let pause_sec = curr_clip.pause_sec;
+        self.ensure_stream_at(&resolved_name, &rel, fps_cap, looping, pause_sec, now_secs)
+            .ok()?;
+        let frame_idx = self.active_stream.as_ref().map_or(0, |s| s.frame_idx);
+        Some((fnv1a_64(resolved_name.as_bytes()), frame_idx))
+    }
+
     pub fn set_clip(&mut self, clip_name: &str, now_secs: f32) {
         let Some((resolved_name, target_clip)) = self.rig.clip_or_fallback(clip_name) else {
             return;
@@ -952,11 +1252,12 @@ impl RigPlayer {
         if resolved_name == self.current_clip {
             return;
         }
-        let current_still = self
+        let (current_still, current_has_file) = self
             .rig
             .clip_or_fallback(&self.current_clip)
-            .is_some_and(|(_, c)| c.fps_cap == 0);
-        if current_still || target_clip.fps_cap == 0 {
+            .map_or((false, false), |(_, c)| (c.fps_cap == 0, c.file.is_some()));
+        let target_has_file = target_clip.file.is_some();
+        if current_still || target_clip.fps_cap == 0 || current_has_file || target_has_file {
             self.prev_clip = None;
         } else {
             self.prev_clip = Some(PrevClipState {
@@ -965,8 +1266,162 @@ impl RigPlayer {
             });
             self.crossfade_start = now_secs;
         }
+        self.active_stream = None;
         self.current_clip = resolved_name.to_string();
         self.started_at = now_secs;
+    }
+
+    fn ensure_stream_at(
+        &mut self,
+        clip_name: &str,
+        rel_path: &str,
+        fps_cap: u32,
+        looping: bool,
+        pause_sec: f32,
+        now_secs: f32,
+    ) -> Result<(), String> {
+        let cf = self
+            .rig
+            .clip_files
+            .get(rel_path)
+            .ok_or_else(|| format!("missing clip file {rel_path:?} for clip '{clip_name}'"))?;
+        let label = format!("clip:{clip_name}");
+
+        let needs_init = self.active_stream.as_ref().is_none_or(|s| {
+            s.clip_name != clip_name
+                || s.rel_path != rel_path
+                || (cf.is_animated && fps_cap > 0 && s.decoder.is_none())
+        });
+        if needs_init {
+            if !cf.is_animated || fps_cap == 0 {
+                let frame_rgba = decode_static_clip_file(&label, cf)?;
+                self.active_stream = Some(ActiveClipStream {
+                    clip_name: clip_name.to_string(),
+                    rel_path: rel_path.to_string(),
+                    width: cf.width,
+                    height: cf.height,
+                    is_animated: cf.is_animated,
+                    has_alpha: cf.has_alpha,
+                    num_frames: cf.num_frames,
+                    anim_total_ms: cf.loop_duration_ms.max(16),
+                    frame_idx: 0,
+                    frame_start_ms: 0,
+                    frame_dur_ms: 0,
+                    frame_rgba,
+                    decode_scratch: Vec::new(),
+                    decoder: None,
+                });
+                return Ok(());
+            }
+
+            let mut frame_rgba = vec![0u8; (cf.width as usize) * (cf.height as usize) * 4];
+            let mut decode_scratch = Vec::new();
+            let (decoder, frame_dur_ms) = open_webp_stream_at_frame_0(
+                &label,
+                cf.bytes.clone(),
+                cf.has_alpha,
+                &mut decode_scratch,
+                &mut frame_rgba,
+            )?;
+            let min_total = u64::from(cf.num_frames.max(1)).saturating_mul(16);
+            let anim_total_ms = cf.loop_duration_ms.max(min_total).max(frame_dur_ms);
+            self.active_stream = Some(ActiveClipStream {
+                clip_name: clip_name.to_string(),
+                rel_path: rel_path.to_string(),
+                width: cf.width,
+                height: cf.height,
+                is_animated: true,
+                has_alpha: cf.has_alpha,
+                num_frames: cf.num_frames,
+                anim_total_ms,
+                frame_idx: 0,
+                frame_start_ms: 0,
+                frame_dur_ms,
+                frame_rgba,
+                decode_scratch,
+                decoder: Some(decoder),
+            });
+        }
+
+        let stream = self.active_stream.as_mut().expect("initialized above");
+        if !stream.is_animated || fps_cap == 0 {
+            return Ok(());
+        }
+
+        let elapsed_ms = ((now_secs - self.started_at).max(0.0) * 1000.0) as u64;
+        let anim_total_ms = stream.anim_total_ms.max(16);
+        let pause_ms = (pause_sec.max(0.0) * 1000.0) as u64;
+        let period_ms = anim_total_ms.saturating_add(pause_ms).max(1);
+        let pos_ms = if looping {
+            elapsed_ms % period_ms
+        } else {
+            elapsed_ms.min(anim_total_ms.saturating_sub(1))
+        };
+
+        if pos_ms >= anim_total_ms {
+            if stream.frame_idx != 0 {
+                let (decoder, frame_dur_ms) = open_webp_stream_at_frame_0(
+                    &label,
+                    cf.bytes.clone(),
+                    stream.has_alpha,
+                    &mut stream.decode_scratch,
+                    &mut stream.frame_rgba,
+                )?;
+                stream.decoder = Some(decoder);
+                stream.frame_idx = 0;
+                stream.frame_start_ms = 0;
+                stream.frame_dur_ms = frame_dur_ms;
+            }
+            return Ok(());
+        }
+
+        if pos_ms < stream.frame_start_ms || stream.decoder.is_none() {
+            let (decoder, frame_dur_ms) = open_webp_stream_at_frame_0(
+                &label,
+                cf.bytes.clone(),
+                stream.has_alpha,
+                &mut stream.decode_scratch,
+                &mut stream.frame_rgba,
+            )?;
+            stream.decoder = Some(decoder);
+            stream.frame_idx = 0;
+            stream.frame_start_ms = 0;
+            stream.frame_dur_ms = frame_dur_ms;
+        }
+
+        let max_steps = stream.num_frames.saturating_add(2);
+        for _ in 0..max_steps {
+            let next_start = stream.frame_start_ms.saturating_add(stream.frame_dur_ms);
+            if pos_ms < next_start || stream.frame_idx + 1 >= stream.num_frames {
+                break;
+            }
+            let Some(decoder) = stream.decoder.as_mut() else {
+                break;
+            };
+            match decoder.read_frame(&mut stream.decode_scratch) {
+                Ok(dur) => {
+                    stream.frame_start_ms = next_start;
+                    stream.frame_dur_ms = u64::from(dur).max(16);
+                    stream.frame_idx += 1;
+                    copy_webp_into_rgba(
+                        &mut stream.frame_rgba,
+                        &stream.decode_scratch,
+                        stream.has_alpha,
+                    );
+                }
+                Err(image_webp::DecodingError::NoMoreFrames) => {
+                    stream.anim_total_ms = stream.frame_start_ms.saturating_add(stream.frame_dur_ms);
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "{label} webp frame {}: {e}",
+                        stream.frame_idx + 1
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn render_rgba(
@@ -1020,11 +1475,65 @@ impl RigPlayer {
             out.fill(0);
         }
 
-        let Some((_, curr_clip)) = self.rig.clip_or_fallback(&self.current_clip) else {
+        let Some((resolved_name, curr_clip)) = self.rig.clip_or_fallback(&self.current_clip) else {
             return Ok(());
         };
+        let resolved_name = resolved_name.to_string();
         let curr_clip = curr_clip.clone();
         let curr_t = clip_time(&curr_clip, now_secs, self.started_at);
+        let opaque_bg = bg.is_some();
+
+        if let Some(rel) = &curr_clip.file {
+            self.ensure_stream_at(
+                &resolved_name,
+                rel,
+                curr_clip.fps_cap,
+                curr_clip.looping,
+                curr_clip.pause_sec,
+                now_secs,
+            )?;
+            let stream = self.active_stream.as_ref().expect("stream initialized");
+            let sw = stream.width as f32;
+            let sh = stream.height as f32;
+            blit_rgba_fit_bottom(
+                out,
+                width,
+                height,
+                opaque_bg,
+                &stream.frame_rgba,
+                stream.width,
+                stream.height,
+            );
+            if curr_clip.fps_cap > 0 && !curr_clip.fx.is_empty() {
+                let [bx0, by0, bx1, by1] = curr_clip.content_box.unwrap_or([0.0, 0.0, sw, sh]);
+                let bw = (bx1 - bx0).max(1.0);
+                let bh = (by1 - by0).max(1.0);
+                let view_scale = (width as f32 / bw).min(height as f32 / bh);
+                let ox = (width as f32 - bw * view_scale) * 0.5;
+                let oy = height as f32 - bh * view_scale;
+                let m_view = Affine2D {
+                    a: view_scale,
+                    c: 0.0,
+                    tx: ox - bx0 * view_scale,
+                    b: 0.0,
+                    d: view_scale,
+                    ty: oy - by0 * view_scale,
+                };
+                render_fx_list(
+                    out,
+                    width,
+                    height,
+                    opaque_bg,
+                    m_view,
+                    view_scale,
+                    &curr_clip.fx,
+                    curr_t,
+                    1.0,
+                );
+            }
+            return Ok(());
+        }
+
         let curr_rms = if curr_clip.fps_cap == 0 {
             0.0
         } else {
@@ -1260,6 +1769,170 @@ fn resolve_bone_part<'a>(
     bone.part.as_deref()
 }
 
+#[inline]
+fn composite_premul_pixel(
+    out: &mut [u8],
+    d: usize,
+    opaque_bg: bool,
+    pr: f32,
+    pg: f32,
+    pb: f32,
+    pa: f32,
+) {
+    if pa <= 0.002 {
+        return;
+    }
+    let inv_a = 1.0 - pa;
+    if opaque_bg {
+        out[d] = (pr + out[d] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+        out[d + 1] = (pg + out[d + 1] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+        out[d + 2] = (pb + out[d + 2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+        out[d + 3] = 255;
+    } else {
+        let da = out[d + 3] as f32 / 255.0;
+        let out_a = pa + da * inv_a;
+        if out_a > 0.002 {
+            let inv_out = 1.0 / out_a;
+            let da_inv = da * inv_a;
+            out[d] = ((pr + out[d] as f32 * da_inv) * inv_out).clamp(0.0, 255.0) as u8;
+            out[d + 1] = ((pg + out[d + 1] as f32 * da_inv) * inv_out).clamp(0.0, 255.0) as u8;
+            out[d + 2] = ((pb + out[d + 2] as f32 * da_inv) * inv_out).clamp(0.0, 255.0) as u8;
+            out[d + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+#[inline]
+fn blend_rgba_pixel(out: &mut [u8], d: usize, opaque_bg: bool, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        out[d] = r;
+        out[d + 1] = g;
+        out[d + 2] = b;
+        out[d + 3] = 255;
+        return;
+    }
+    let sa = a as f32 / 255.0;
+    composite_premul_pixel(
+        out,
+        d,
+        opaque_bg,
+        r as f32 * sa,
+        g as f32 * sa,
+        b as f32 * sa,
+        sa,
+    );
+}
+
+fn blit_rgba_fit_bottom(
+    out: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    opaque_bg: bool,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let sw = src_w as f32;
+    let sh = src_h as f32;
+    let scale = (dst_w as f32 / sw).min(dst_h as f32 / sh);
+    let dw = ((sw * scale).round() as u32).clamp(1, dst_w);
+    let dh = ((sh * scale).round() as u32).clamp(1, dst_h);
+    let ox = (dst_w - dw) / 2;
+    let oy = dst_h - dh;
+    let dst_stride = dst_w as usize * 4;
+    let src_stride = src_w as usize * 4;
+
+    if dw == src_w && dh == src_h {
+        for sy in 0..src_h as usize {
+            let src_row = sy * src_stride;
+            let dst_row = (oy as usize + sy) * dst_stride + ox as usize * 4;
+            for sx in 0..src_w as usize {
+                let s = src_row + sx * 4;
+                blend_rgba_pixel(
+                    out,
+                    dst_row + sx * 4,
+                    opaque_bg,
+                    src[s],
+                    src[s + 1],
+                    src[s + 2],
+                    src[s + 3],
+                );
+            }
+        }
+        return;
+    }
+
+    let sw_i = src_w as i32;
+    let sh_i = src_h as i32;
+    let inv_255 = 1.0 / 255.0;
+    let step_x = sw / dw as f32;
+    let step_y = sh / dh as f32;
+
+    let mut x_samples = Vec::with_capacity(dw as usize);
+    for dx in 0..dw {
+        let sx = (dx as f32 + 0.5) * step_x - 0.5;
+        let x0 = sx.floor() as i32;
+        let fx = sx - x0 as f32;
+        x_samples.push((x0.clamp(0, sw_i - 1) as usize, (x0 + 1).clamp(0, sw_i - 1) as usize, fx));
+    }
+
+    for dy in 0..dh {
+        let sy = (dy as f32 + 0.5) * step_y - 0.5;
+        let y0 = sy.floor() as i32;
+        let fy = sy - y0 as f32;
+        let y0c = y0.clamp(0, sh_i - 1) as usize;
+        let y1c = (y0 + 1).clamp(0, sh_i - 1) as usize;
+        let row0 = y0c * src_stride;
+        let row1 = y1c * src_stride;
+        let dst_row = (oy as usize + dy as usize) * dst_stride + ox as usize * 4;
+        let wy0 = 1.0 - fy;
+        let wy1 = fy;
+
+        for (dx, &(x0c, x1c, fx)) in x_samples.iter().enumerate() {
+            let wx0 = 1.0 - fx;
+            let wx1 = fx;
+            let w00 = wx0 * wy0;
+            let w10 = wx1 * wy0;
+            let w01 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+
+            let s00 = row0 + x0c * 4;
+            let s10 = row0 + x1c * 4;
+            let s01 = row1 + x0c * 4;
+            let s11 = row1 + x1c * 4;
+
+            let a00 = src[s00 + 3] as f32 * inv_255 * w00;
+            let a10 = src[s10 + 3] as f32 * inv_255 * w10;
+            let a01 = src[s01 + 3] as f32 * inv_255 * w01;
+            let a11 = src[s11 + 3] as f32 * inv_255 * w11;
+            let pa = a00 + a10 + a01 + a11;
+            if pa <= 0.002 {
+                continue;
+            }
+            let pr = src[s00] as f32 * a00
+                + src[s10] as f32 * a10
+                + src[s01] as f32 * a01
+                + src[s11] as f32 * a11;
+            let pg = src[s00 + 1] as f32 * a00
+                + src[s10 + 1] as f32 * a10
+                + src[s01 + 1] as f32 * a01
+                + src[s11 + 1] as f32 * a11;
+            let pb = src[s00 + 2] as f32 * a00
+                + src[s10 + 2] as f32 * a10
+                + src[s01 + 2] as f32 * a01
+                + src[s11 + 2] as f32 * a11;
+
+            composite_premul_pixel(out, dst_row + dx * 4, opaque_bg, pr, pg, pb, pa);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_part(
     out: &mut [u8],
@@ -1364,30 +2037,15 @@ fn draw_part(
 
                 pa *= bone_alpha;
                 if pa > 0.002 {
-                    pr *= bone_alpha;
-                    pg *= bone_alpha;
-                    pb *= bone_alpha;
-                    let d = row_off + vx as usize * 4;
-                    let inv_a = 1.0 - pa;
-                    if opaque_bg {
-                        out[d] = (pr + out[d] as f32 * inv_a).clamp(0.0, 255.0) as u8;
-                        out[d + 1] = (pg + out[d + 1] as f32 * inv_a).clamp(0.0, 255.0) as u8;
-                        out[d + 2] = (pb + out[d + 2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
-                        out[d + 3] = 255;
-                    } else {
-                        let da = out[d + 3] as f32 * inv_255;
-                        let out_a = pa + da * inv_a;
-                        if out_a > 0.002 {
-                            let inv_out = 1.0 / out_a;
-                            let da_inv = da * inv_a;
-                            out[d] = ((pr + out[d] as f32 * da_inv) * inv_out).clamp(0.0, 255.0) as u8;
-                            out[d + 1] =
-                                ((pg + out[d + 1] as f32 * da_inv) * inv_out).clamp(0.0, 255.0) as u8;
-                            out[d + 2] =
-                                ((pb + out[d + 2] as f32 * da_inv) * inv_out).clamp(0.0, 255.0) as u8;
-                            out[d + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
-                        }
-                    }
+                    composite_premul_pixel(
+                        out,
+                        row_off + vx as usize * 4,
+                        opaque_bg,
+                        pr * bone_alpha,
+                        pg * bone_alpha,
+                        pb * bone_alpha,
+                        pa,
+                    );
                 }
             }
             sx += inv.a;
@@ -1847,6 +2505,248 @@ mod tests {
             per_frame < std::time::Duration::from_millis(200),
             "unexpectedly slow frame render: {per_frame:?}"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn write_le24(out: &mut Vec<u8>, v: u32) {
+        out.push((v & 0xff) as u8);
+        out.push(((v >> 8) & 0xff) as u8);
+        out.push(((v >> 16) & 0xff) as u8);
+    }
+
+    fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+
+    fn build_test_animated_webp(w: u32, h: u32, frames: &[(&[u8], u32)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WEBP");
+
+        // VP8X: animation (0x02) + alpha (0x10).
+        let mut vp8x = Vec::with_capacity(10);
+        vp8x.extend_from_slice(&[0x12, 0, 0, 0]);
+        write_le24(&mut vp8x, w - 1);
+        write_le24(&mut vp8x, h - 1);
+        push_riff_chunk(&mut body, b"VP8X", &vp8x);
+
+        // ANIM: transparent background, loop forever.
+        push_riff_chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+
+        for &(rgba, dur_ms) in frames {
+            let mut single = Vec::new();
+            image_webp::WebPEncoder::new(&mut single)
+                .encode(rgba, w, h, image_webp::ColorType::Rgba8)
+                .unwrap();
+            let vp8l_chunk = &single[12..];
+
+            let mut anmf = Vec::with_capacity(16 + vp8l_chunk.len());
+            write_le24(&mut anmf, 0);
+            write_le24(&mut anmf, 0);
+            write_le24(&mut anmf, w - 1);
+            write_le24(&mut anmf, h - 1);
+            write_le24(&mut anmf, dur_ms);
+            anmf.push(0x03); // dispose=1, no alpha blend=1
+            anmf.extend_from_slice(vp8l_chunk);
+            push_riff_chunk(&mut body, b"ANMF", &anmf);
+        }
+
+        let mut riff = Vec::with_capacity(8 + body.len());
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&body);
+        riff
+    }
+
+    fn make_bordered_rgba(w: u32, h: u32, center_rgba: [u8; 4]) -> Vec<u8> {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for y in 2..(h - 2) {
+            for x in 2..(w - 2) {
+                let off = ((y * w + x) * 4) as usize;
+                // Slightly vary luma by (x+y) so VP8L payload stays >= 16 bytes for ANMF >= 32 bytes.
+                let delta = ((x + y) & 3) as u8;
+                buf[off] = center_rgba[0].saturating_sub(delta);
+                buf[off + 1] = center_rgba[1].saturating_sub(delta);
+                buf[off + 2] = center_rgba[2].saturating_sub(delta);
+                buf[off + 3] = center_rgba[3];
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn streaming_animated_webp_advances_loops_pauses_and_respects_still_and_aspect() {
+        let tmp = std::env::temp_dir().join(format!("quack-rig-webp-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("streamer");
+        std::fs::create_dir_all(dir.join("rig")).unwrap();
+
+        let f0_rgba = make_bordered_rgba(16, 16, [240, 190, 80, 255]);
+        let f1_rgba = make_bordered_rgba(16, 16, [60, 210, 220, 255]);
+        let anim_webp = build_test_animated_webp(16, 16, &[(&f0_rgba, 100), (&f1_rgba, 100)]);
+        // Sanity check via image_webp directly.
+        let dec = image_webp::WebPDecoder::new(Cursor::new(&anim_webp)).unwrap();
+        assert!(dec.is_animated());
+        assert!(dec.has_alpha());
+        assert_eq!(dec.num_frames(), 2);
+        assert_eq!(dec.loop_duration(), 200);
+        std::fs::write(dir.join("rig/idle.webp"), &anim_webp).unwrap();
+
+        let sleep_rgba = make_bordered_rgba(32, 16, [120, 120, 200, 255]);
+        write_test_webp(&dir.join("rig/sleep.webp"), 32, 16, &sleep_rgba, true);
+
+        let manifest = serde_json::json!({
+            "version": 1,
+            "id": "streamer",
+            "archetype": "pet",
+            "canvas": [100, 200],
+            "content_box": [10.0, 10.0, 90.0, 190.0],
+            "parts": {},
+            "bones": [],
+            "clips": {
+                "idle": {
+                    "fps_cap": 24,
+                    "duration": 0.2,
+                    "loop": true,
+                    "pause_sec": 0.25,
+                    "file": "rig/idle.webp"
+                },
+                "still_anim": {
+                    "fps_cap": 0,
+                    "duration": 0.2,
+                    "loop": false,
+                    "file": "rig/idle.webp"
+                },
+                "sleep": {
+                    "fps_cap": 0,
+                    "duration": 1.0,
+                    "loop": false,
+                    "file": "rig/sleep.webp"
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("rig.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let rig = LoadedRig::load(&dir).unwrap();
+        assert!(rig.decoded_bytes() > anim_webp.len());
+        assert!((rig.content_aspect("idle") - 1.0).abs() < 1e-4);
+        assert!(
+            (rig.content_aspect("sleep") - 2.0).abs() < 1e-4,
+            "wide sleep.webp must report its own 2.0 aspect instead of tall manifest content_box"
+        );
+
+        let mut player = RigPlayer::new(rig);
+        assert!(!player.is_active_clip_still());
+        assert_eq!(player.peek_stream_frame_key(0.0).map(|(_, f)| f), Some(0));
+        let frame0 = player.render_rgba(0.0, 16, 16, None, 0.0).unwrap();
+        // Border pixel stays transparent (alpha == 0); center pixel is gold.
+        assert_eq!(frame0[3], 0);
+        let center = (8 * 16 + 8) * 4;
+        assert!(frame0[center] > 200 && frame0[center + 2] < 100);
+
+        // Advance to Frame 1 (cyan).
+        assert_eq!(player.peek_stream_frame_key(0.12).map(|(_, f)| f), Some(1));
+        let frame1 = player.render_rgba(0.12, 16, 16, None, 0.0).unwrap();
+        assert_ne!(frame0, frame1);
+        assert!(frame1[center] < 100 && frame1[center + 2] > 180);
+
+        // During pause_sec (pos_ms = 250 >= anim_total_ms = 200), hold Frame 0.
+        assert_eq!(player.peek_stream_frame_key(0.25).map(|(_, f)| f), Some(0));
+        let held = player.render_rgba(0.25, 16, 16, None, 0.0).unwrap();
+        assert_eq!(held, frame0);
+
+        // Next loop (period = 450 ms; t = 0.57 -> pos = 120 ms) advances to Frame 1 again.
+        assert_eq!(player.peek_stream_frame_key(0.57).map(|(_, f)| f), Some(1));
+        let looped = player.render_rgba(0.57, 16, 16, None, 0.0).unwrap();
+        assert_eq!(looped, frame1);
+
+        // fps_cap: 0 stays strictly pixel-identical at Frame 0 regardless of timestamp.
+        player.set_clip("still_anim", 1.0);
+        assert!(player.is_active_clip_still());
+        assert_eq!(player.peek_stream_frame_key(1.12).map(|(_, f)| f), Some(0));
+        let s0 = player.render_rgba(1.0, 16, 16, None, 0.0).unwrap();
+        let s1 = player.render_rgba(1.12, 16, 16, None, 1.0).unwrap();
+        assert_eq!(s0, frame0);
+        assert_eq!(s0, s1);
+
+        // Still sleep clip (wide 32x16 scaled bottom-centered into 32x32).
+        player.set_clip("sleep", 2.0);
+        assert!(player.is_active_clip_still());
+        let sleep_out = player.render_rgba(2.0, 32, 32, None, 0.0).unwrap();
+        // Top half (y = 0..16) must stay transparent; bottom half has blue figure.
+        assert!(sleep_out[..32 * 16 * 4].chunks_exact(4).all(|p| p[3] == 0));
+        assert!(sleep_out[32 * 16 * 4..].chunks_exact(4).any(|p| p[3] > 0));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clip_file_security_rejects_traversal_symlink_bad_pause_and_oversize() {
+        let tmp = std::env::temp_dir().join(format!("quack-rig-clip-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("sec");
+        std::fs::create_dir_all(dir.join("rig")).unwrap();
+
+        let rgba = make_bordered_rgba(16, 16, [200, 160, 80, 255]);
+        write_test_webp(&dir.join("rig/idle.webp"), 16, 16, &rgba, true);
+
+        let base = serde_json::json!({
+            "version": 1,
+            "id": "sec",
+            "archetype": "adult",
+            "canvas": [100, 100],
+            "content_box": [0.0, 0.0, 100.0, 100.0],
+            "parts": {},
+            "bones": [],
+            "clips": {
+                "idle": {
+                    "fps_cap": 24,
+                    "duration": 1.0,
+                    "pause_sec": 0.0,
+                    "file": "rig/idle.webp"
+                }
+            }
+        });
+        let raw_orig = serde_json::to_string_pretty(&base).unwrap();
+
+        // 1. Traversal & non-rig/ prefix.
+        for bad in ["rig/../secret.webp", "poses/idle.webp", "/tmp/idle.webp", "rig/a\\b.webp"] {
+            std::fs::write(dir.join("rig.json"), raw_orig.replace("rig/idle.webp", bad)).unwrap();
+            assert!(LoadedRig::load(&dir).is_err(), "must reject {bad:?}");
+        }
+
+        // 2. Symlink escaping rig/.
+        let outside = tmp.join("outside.webp");
+        write_test_webp(&outside, 16, 16, &rgba, true);
+        let link_path = dir.join("rig/escape.webp");
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        std::fs::write(dir.join("rig.json"), raw_orig.replace("rig/idle.webp", "rig/escape.webp")).unwrap();
+        assert!(LoadedRig::load(&dir).unwrap_err().contains("escapes rig/"));
+        let _ = std::fs::remove_file(&link_path);
+
+        // 3. Negative pause_sec.
+        std::fs::write(
+            dir.join("rig.json"),
+            raw_orig.replace("\"pause_sec\": 0.0", "\"pause_sec\": -0.5"),
+        )
+        .unwrap();
+        assert!(LoadedRig::load(&dir).unwrap_err().contains("pause_sec"));
+
+        // 4. Oversized frame dimensions (> 4 MiB single-frame RGBA).
+        std::fs::write(dir.join("rig.json"), &raw_orig).unwrap();
+        let big = vec![0u8; 1100 * 1100 * 4];
+        write_test_png(&dir.join("rig/big.png"), 1100, 1100, &big);
+        std::fs::write(dir.join("rig.json"), raw_orig.replace("rig/idle.webp", "rig/big.png")).unwrap();
+        assert!(LoadedRig::load(&dir).unwrap_err().contains("budget"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

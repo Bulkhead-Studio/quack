@@ -2207,6 +2207,8 @@ fn clip_worker(rx: Receiver<ClipCommand>, tx: Sender<ClipReply>) {
     let mut rig_cache: SpriteLru<PathBuf, character::rig::RigPlayer> =
         SpriteLru::new(SPRITE_CACHE_BUDGET_BYTES);
     let mut failed_rigs: HashSet<PathBuf> = HashSet::new();
+    let mut last_rendered: HashMap<PathBuf, (String, u32, u32, Option<(u64, u32)>)> =
+        HashMap::new();
     for command in rx {
         match command {
             ClipCommand::Stop => {
@@ -2217,6 +2219,7 @@ fn clip_worker(rx: Receiver<ClipCommand>, tx: Sender<ClipReply>) {
                 current = None;
                 rig_cache.clear();
                 failed_rigs.clear();
+                last_rendered.clear();
                 continue;
             }
             ClipCommand::Start(id, member, mood) => {
@@ -2259,6 +2262,7 @@ fn clip_worker(rx: Receiver<ClipCommand>, tx: Sender<ClipReply>) {
                 let mut frames = Vec::with_capacity(members.len());
                 for req in members {
                     if !rig_cache.contains(&req.pack_dir) && !failed_rigs.contains(&req.pack_dir) {
+                        last_rendered.remove(&req.pack_dir);
                         match character::rig::LoadedRig::load(&req.pack_dir) {
                             Ok(loaded) => {
                                 let bytes = loaded.decoded_bytes().max(1);
@@ -2284,9 +2288,19 @@ fn clip_worker(rx: Receiver<ClipCommand>, tx: Sender<ClipReply>) {
                         };
                         let (w, h) = rig_render_dimensions(eff_aspect, req.max_width, req.max_height);
                         player.set_clip(&req.clip_name, elapsed_secs);
+                        let stream_tok = player.peek_stream_frame_key(elapsed_secs);
+                        let key = (req.clip_name.clone(), w, h, stream_tok);
+                        if stream_tok.is_some() && last_rendered.get(&req.pack_dir) == Some(&key) {
+                            continue;
+                        }
                         if let Ok(pixels) =
                             player.render_rgba(elapsed_secs, w, h, None, req.audio_rms)
                         {
+                            if stream_tok.is_some() {
+                                last_rendered.insert(req.pack_dir.clone(), key);
+                            } else {
+                                last_rendered.remove(&req.pack_dir);
+                            }
                             frames.push((
                                 req.slug,
                                 DecodedRgba {
@@ -2295,9 +2309,14 @@ fn clip_worker(rx: Receiver<ClipCommand>, tx: Sender<ClipReply>) {
                                     pixels,
                                 },
                             ));
+                        } else {
+                            last_rendered.remove(&req.pack_dir);
                         }
+                    } else {
+                        last_rendered.remove(&req.pack_dir);
                     }
                 }
+                last_rendered.retain(|dir, _| rig_cache.contains(dir));
                 if tx.send(ClipReply::Rigs { id, frames }).is_err() {
                     break;
                 }
@@ -2672,12 +2691,17 @@ impl StageDirector {
                 }
                 ClipReply::Rigs { id, frames } => {
                     if id == self.rig_generation {
+                        let before_len = self.motion_images.len();
                         self.motion_images
                             .retain(|slug, _| self.members.iter().any(|m| &m.slug == slug));
+                        let removed = self.motion_images.len() != before_len;
+                        let added = !frames.is_empty();
                         for (slug, rgba) in frames {
                             self.motion_images.insert(slug, rgba.into_image());
                         }
-                        self.revision += 1;
+                        if added || removed {
+                            self.revision += 1;
+                        }
                     }
                 }
             }

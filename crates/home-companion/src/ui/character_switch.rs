@@ -338,6 +338,8 @@ impl CharacterRigPlayer {
 fn rig_voice_worker(rx: Receiver<RigVoiceCommand>, tx: Sender<RigVoiceReply>) {
     let mut cached: Option<(PathBuf, character::rig::RigPlayer)> = None;
     let mut failed_pack: Option<PathBuf> = None;
+    let mut last_gen: Option<u64> = None;
+    let mut last_rendered: Option<(PathBuf, String, u32, u32, Option<(u64, u32)>)> = None;
     while let Ok(cmd) = rx.recv() {
         let mut latest = cmd;
         while let Ok(newer) = rx.try_recv() {
@@ -347,6 +349,8 @@ fn rig_voice_worker(rx: Receiver<RigVoiceCommand>, tx: Sender<RigVoiceReply>) {
             RigVoiceCommand::Stop => {
                 cached = None;
                 failed_pack = None;
+                last_gen = None;
+                last_rendered = None;
             }
             RigVoiceCommand::Render {
                 generation,
@@ -358,11 +362,15 @@ fn rig_voice_worker(rx: Receiver<RigVoiceCommand>, tx: Sender<RigVoiceReply>) {
                 audio_rms,
                 now_secs,
             } => {
+                if last_gen != Some(generation) {
+                    last_rendered = None;
+                }
                 let needs_load = cached
                     .as_ref()
                     .is_none_or(|(dir, _)| dir != &pack_dir)
                     && failed_pack.as_deref() != Some(pack_dir.as_path());
                 if needs_load {
+                    last_rendered = None;
                     match character::rig::LoadedRig::load(&pack_dir) {
                         Ok(rig) => {
                             cached = Some((pack_dir.clone(), character::rig::RigPlayer::new(rig)));
@@ -380,18 +388,43 @@ fn rig_voice_worker(rx: Receiver<RigVoiceCommand>, tx: Sender<RigVoiceReply>) {
                     }
                 }
                 let rgba = cached.as_mut().and_then(|(_, player)| {
-                    if player.rig().is_clip_still(&clip_name) {
+                    player.set_clip(&clip_name, now_secs);
+                    let stream_tok = player.peek_stream_frame_key(now_secs);
+                    if stream_tok.is_none() && player.rig().is_clip_still(&clip_name) {
                         return None;
                     }
-                    player.set_clip(&clip_name, now_secs);
-                    player
-                        .render_rgba(now_secs, width, height, Some(bg), audio_rms)
-                        .ok()
-                        .map(|pixels| DecodedRgba {
-                            width,
-                            height,
-                            pixels,
-                        })
+                    if let Some(tok) = stream_tok {
+                        let key = (pack_dir.clone(), clip_name.clone(), width, height, Some(tok));
+                        if last_gen == Some(generation) && last_rendered.as_ref() == Some(&key) {
+                            return None;
+                        }
+                        let rendered = player
+                            .render_rgba(now_secs, width, height, Some(bg), audio_rms)
+                            .ok()
+                            .map(|pixels| DecodedRgba {
+                                width,
+                                height,
+                                pixels,
+                            });
+                        if rendered.is_some() {
+                            last_rendered = Some(key);
+                            last_gen = Some(generation);
+                        } else {
+                            last_rendered = None;
+                        }
+                        rendered
+                    } else {
+                        last_rendered = None;
+                        last_gen = Some(generation);
+                        player
+                            .render_rgba(now_secs, width, height, Some(bg), audio_rms)
+                            .ok()
+                            .map(|pixels| DecodedRgba {
+                                width,
+                                height,
+                                pixels,
+                            })
+                    }
                 });
                 if tx.send(RigVoiceReply { generation, rgba }).is_err() {
                     break;

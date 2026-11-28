@@ -208,6 +208,41 @@
     ctx.restore();
   }
 
+  function validateRigRelPath(label, rel) {
+    if (
+      !rel ||
+      typeof rel !== "string" ||
+      rel.indexOf("..") !== -1 ||
+      rel.indexOf("\0") !== -1 ||
+      rel.indexOf("\r") !== -1 ||
+      rel.indexOf("\n") !== -1 ||
+      rel.indexOf("\\") !== -1 ||
+      rel.charAt(0) === "/"
+    ) {
+      throw new Error("Unsafe rig path (" + label + "): " + rel);
+    }
+    if (rel.slice(0, 4) !== "rig/") {
+      throw new Error("Rig path (" + label + ') must start with "rig/": ' + rel);
+    }
+    var lower = rel.toLowerCase();
+    if (!lower.endsWith(".webp") && !lower.endsWith(".png")) {
+      throw new Error("Rig path (" + label + ") must end with .webp or .png: " + rel);
+    }
+  }
+
+  function closeStream(stream) {
+    if (!stream) return;
+    stream.closed = true;
+    if (stream.currentFrame && typeof stream.currentFrame.close === "function") {
+      try { stream.currentFrame.close(); } catch (_) {}
+      stream.currentFrame = null;
+    }
+    if (stream.decoder && typeof stream.decoder.close === "function") {
+      try { stream.decoder.close(); } catch (_) {}
+      stream.decoder = null;
+    }
+  }
+
   /**
    * @param {HTMLCanvasElement} canvas
    * @param {{ background?: string|null, audioRms?: number }} [options]
@@ -217,7 +252,10 @@
     this.ctx = canvas.getContext("2d");
     this.options = options || {};
     this.manifest = null;
+    this.baseUrl = null;
     this.images = Object.create(null);
+    this.clipImages = Object.create(null);
+    this.clipStreams = Object.create(null);
     this.order = null;
     this.currentClip = "idle";
     this.startedAt = 0;
@@ -229,6 +267,144 @@
     this._running = false;
     this._lastDrawMs = 0;
   }
+
+  QuackRigPlayer.prototype._clearClipStreams = function () {
+    var keys = Object.keys(this.clipStreams || {});
+    for (var i = 0; i < keys.length; i++) {
+      closeStream(this.clipStreams[keys[i]]);
+    }
+    this.clipStreams = Object.create(null);
+  };
+
+  QuackRigPlayer.prototype._ensureClipStream = function (rel) {
+    if (!rel || this.clipStreams[rel]) return this.clipStreams[rel] || null;
+    if (typeof global.ImageDecoder !== "function" || typeof fetch !== "function" || !this.baseUrl) {
+      return null;
+    }
+    if (!rel.toLowerCase().endsWith(".webp")) {
+      return null;
+    }
+    var stream = {
+      rel: rel,
+      url: new URL(rel, this.baseUrl).toString(),
+      ready: false,
+      failed: false,
+      closed: false,
+      animated: false,
+      frameCount: 1,
+      decoder: null,
+      decoding: false,
+      decodedIdx: -1,
+      currentFrame: null,
+      frameDurations: [],
+      frameStarts: [],
+      animTotalMs: 0,
+    };
+    this.clipStreams[rel] = stream;
+
+    fetch(stream.url)
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.arrayBuffer();
+      })
+      .then(function (buf) {
+        if (stream.closed) return;
+        var dec = new global.ImageDecoder({ data: buf, type: "image/webp" });
+        stream.decoder = dec;
+        return dec.tracks.ready.then(function () {
+          if (stream.closed) {
+            closeStream(stream);
+            return;
+          }
+          var track = dec.tracks.selectedTrack;
+          if (!track || !track.animated || !track.frameCount || track.frameCount <= 1) {
+            closeStream(stream);
+            return;
+          }
+          stream.animated = true;
+          stream.frameCount = track.frameCount;
+          stream.frameDurations = new Array(track.frameCount);
+          stream.frameStarts = new Array(track.frameCount);
+          stream.ready = true;
+        });
+      })
+      .catch(function () {
+        stream.failed = true;
+        closeStream(stream);
+      });
+
+    return stream;
+  };
+
+  QuackRigPlayer.prototype._sampleClipFrame = function (clip, nowSecs) {
+    var rel = clip && clip.file;
+    if (!rel) return null;
+    var fallbackImg = this.clipImages[rel] || null;
+    if (clip.fps_cap === 0 || !rel.toLowerCase().endsWith(".webp")) {
+      return fallbackImg;
+    }
+    var stream = this._ensureClipStream(rel);
+    if (!stream || stream.failed || !stream.ready || !stream.animated || !stream.decoder) {
+      return fallbackImg;
+    }
+
+    var count = stream.frameCount;
+    var elapsedMs = Math.max(0, (nowSecs - this.startedAt) * 1000);
+    var pauseMs = Math.max(0, (clip.pause_sec || 0) * 1000);
+
+    // Estimate total duration from observed frames (default 100ms for unseen frames).
+    var cum = 0;
+    for (var i = 0; i < count; i++) {
+      stream.frameStarts[i] = cum;
+      var d = stream.frameDurations[i] !== undefined ? stream.frameDurations[i] : 100;
+      cum += d;
+    }
+    var totalMs = Math.max(16, cum);
+    var periodMs = totalMs + pauseMs;
+    var posMs = clip.loop === false ? Math.min(elapsedMs, totalMs - 1) : (elapsedMs % periodMs);
+
+    var targetIdx = 0;
+    if (posMs < totalMs) {
+      for (var fi = count - 1; fi >= 0; fi--) {
+        if (posMs >= stream.frameStarts[fi]) {
+          targetIdx = fi;
+          break;
+        }
+      }
+    }
+
+    if (targetIdx !== stream.decodedIdx && !stream.decoding) {
+      stream.decoding = true;
+      var reqIdx = targetIdx;
+      stream.decoder
+        .decode({ frameIndex: reqIdx })
+        .then(function (res) {
+          stream.decoding = false;
+          if (stream.closed) {
+            if (res && res.image && typeof res.image.close === "function") {
+              res.image.close();
+            }
+            return;
+          }
+          var vf = res && res.image;
+          if (!vf) return;
+          var durMs = Math.max(16, Math.round((vf.duration || 100000) / 1000));
+          stream.frameDurations[reqIdx] = durMs;
+          if (stream.currentFrame && typeof stream.currentFrame.close === "function") {
+            stream.currentFrame.close();
+          }
+          stream.currentFrame = vf;
+          stream.decodedIdx = reqIdx;
+        })
+        .catch(function () {
+          stream.decoding = false;
+          stream.failed = true;
+          closeStream(stream);
+        });
+    }
+
+    return stream.currentFrame || fallbackImg;
+  };
 
   QuackRigPlayer.prototype.load = async function (manifestUrl) {
     var resp = await fetch(manifestUrl);
@@ -252,29 +428,66 @@
     var baseUrl = new URL(".", new URL(manifestUrl, global.location && global.location.href ? global.location.href : undefined));
     var parts = manifest.parts || {};
     var entries = Object.keys(parts);
+    var clips = manifest.clips || {};
+    var clipNames = Object.keys(clips);
+    var uniqueClipFiles = Object.create(null);
+
+    for (var ci = 0; ci < clipNames.length; ci++) {
+      var cname = clipNames[ci];
+      var cspec = clips[cname];
+      if (cspec && cspec.pause_sec !== undefined && cspec.pause_sec !== null) {
+        if (typeof cspec.pause_sec !== "number" || !Number.isFinite(cspec.pause_sec) || cspec.pause_sec < 0) {
+          throw new Error("Invalid clip pause_sec on " + cname);
+        }
+      }
+      if (cspec && cspec.file !== undefined && cspec.file !== null) {
+        validateRigRelPath("clip:" + cname, cspec.file);
+        uniqueClipFiles[cspec.file] = true;
+      }
+    }
+
     var loadedImages = Object.create(null);
-    await Promise.all(
-      entries.map(function (key) {
-        return new Promise(function (resolve, reject) {
-          var rel = String(parts[key].file || "");
-          if (!rel || rel.indexOf("..") !== -1 || rel.charAt(0) === "/" || rel.indexOf("\\") !== -1) {
-            reject(new Error("Unsafe rig part path: " + rel));
-            return;
-          }
-          var img = new Image();
-          img.onload = function () {
-            loadedImages[key] = img;
-            resolve();
-          };
-          img.onerror = function () {
-            reject(new Error("Failed to load rig part: " + rel));
-          };
-          img.src = new URL(rel, baseUrl).toString();
-        });
-      })
-    );
+    var loadedClipImages = Object.create(null);
+    var partPromises = entries.map(function (key) {
+      return new Promise(function (resolve, reject) {
+        var rel = String(parts[key].file || "");
+        try {
+          validateRigRelPath("part:" + key, rel);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        var img = new Image();
+        img.onload = function () {
+          loadedImages[key] = img;
+          resolve();
+        };
+        img.onerror = function () {
+          reject(new Error("Failed to load rig part: " + rel));
+        };
+        img.src = new URL(rel, baseUrl).toString();
+      });
+    });
+    var clipPromises = Object.keys(uniqueClipFiles).map(function (rel) {
+      return new Promise(function (resolve, reject) {
+        var img = new Image();
+        img.onload = function () {
+          loadedClipImages[rel] = img;
+          resolve();
+        };
+        img.onerror = function () {
+          reject(new Error("Failed to load rig clip file: " + rel));
+        };
+        img.src = new URL(rel, baseUrl).toString();
+      });
+    });
+
+    await Promise.all(partPromises.concat(clipPromises));
+    this._clearClipStreams();
     this.manifest = manifest;
+    this.baseUrl = baseUrl;
     this.images = loadedImages;
+    this.clipImages = loadedClipImages;
     this.order = topoAndDrawOrder(manifest.bones || []);
     this.currentClip = this._resolveClipName("idle") || "idle";
     this.startedAt = performance.now() * 0.001;
@@ -326,7 +539,9 @@
     var clips = this.manifest.clips || {};
     var currSpec = clips[this.currentClip];
     var targetSpec = clips[resolved];
-    if ((currSpec && currSpec.fps_cap === 0) || (targetSpec && targetSpec.fps_cap === 0)) {
+    var currHasFile = !!(currSpec && currSpec.file);
+    var targetHasFile = !!(targetSpec && targetSpec.file);
+    if ((currSpec && currSpec.fps_cap === 0) || (targetSpec && targetSpec.fps_cap === 0) || currHasFile || targetHasFile) {
       this.prevClip = null;
     } else {
       this.prevClip = { name: this.currentClip, startedAt: this.startedAt };
@@ -369,6 +584,37 @@
     }
   };
 
+  QuackRigPlayer.prototype.destroy = function () {
+    this.stop();
+    this._clearClipStreams();
+  };
+
+  QuackRigPlayer.prototype._renderFx = function (ctx, currClip, currT, mView, viewScale, fxAlpha) {
+    if (!(currClip.fps_cap > 0 && Array.isArray(currClip.fx) && currClip.fx.length > 0)) {
+      return;
+    }
+    for (var fi = 0; fi < currClip.fx.length; fi++) {
+      var fx = currClip.fx[fi];
+      var period = fx.period > 0 ? fx.period : 2.0;
+      var phase = fx.phase || 0;
+      var fxScale = fx.scale > 0 ? fx.scale : 1.0;
+      var u = ((currT / period + phase) % 1 + 1) % 1;
+      var env = Math.sin(Math.PI * u) * fxAlpha;
+      if (env <= 0.01) continue;
+      var wobbleX = Math.sin(TAU * 1.5 * u + phase * TAU) * 6.0 * fxScale;
+      var rx = fx.origin[0] + fx.drift[0] * u + wobbleX;
+      var ry = fx.origin[1] + fx.drift[1] * u;
+      var cx = mView[0] * rx + mView[4];
+      var cy = mView[3] * ry + mView[5];
+      var s = Math.max(0.25, fxScale * viewScale);
+      var defaultColor = fx.kind === "sparkle" ? "#fadd8e" : "#f5c868";
+      var col = fx.color || defaultColor;
+      if (fx.kind === "gold_note") drawGoldNote(ctx, cx, cy, s, col, env);
+      else if (fx.kind === "sparkle") drawSparkle(ctx, cx, cy, s, col, env);
+      else if (fx.kind === "dot") drawDot(ctx, cx, cy, s, col, env);
+    }
+  };
+
   QuackRigPlayer.prototype.render = function (nowSecs) {
     if (!this.manifest || !this.order || !this.ctx) return;
     var ctx = this.ctx;
@@ -390,6 +636,36 @@
 
     var now = nowSecs !== undefined ? nowSecs : performance.now() * 0.001;
     var currT = clipTime(currClip, now, this.startedAt);
+
+    if (currClip.file) {
+      var drawable = this._sampleClipFrame(currClip, now);
+      if (!drawable) return;
+      var sw = drawable.displayWidth || drawable.naturalWidth || drawable.width || 0;
+      var sh = drawable.displayHeight || drawable.naturalHeight || drawable.height || 0;
+      if (sw <= 0 || sh <= 0) return;
+      var fitScale = Math.min(w / sw, h / sh) * this.scale;
+      var dw = sw * fitScale;
+      var dh = sh * fitScale;
+      var oxClip = (w - dw) * 0.5;
+      var oyClip = h - dh;
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.drawImage(drawable, oxClip, oyClip, dw, dh);
+      ctx.restore();
+
+      if (currClip.fps_cap > 0 && Array.isArray(currClip.fx) && currClip.fx.length > 0) {
+        var fbox = currClip.content_box || [0, 0, sw, sh];
+        var fbw = Math.max(1, fbox[2] - fbox[0]);
+        var fbh = Math.max(1, fbox[3] - fbox[1]);
+        var fViewScale = Math.min(w / fbw, h / fbh) * this.scale;
+        var fox = (w - fbw * fViewScale) * 0.5;
+        var foy = h - fbh * fViewScale;
+        var fmView = [fViewScale, 0, 0, fViewScale, fox - fbox[0] * fViewScale, foy - fbox[1] * fViewScale];
+        this._renderFx(ctx, currClip, currT, fmView, fViewScale, 1);
+      }
+      return;
+    }
+
     var currRms = currClip.fps_cap === 0 ? 0 : this.audioRms;
     var bones = this.manifest.bones || [];
     var evals = bones.map(function (b) {
@@ -460,29 +736,7 @@
       }
     }
 
-    if (currClip.fps_cap > 0 && Array.isArray(currClip.fx) && currClip.fx.length > 0) {
-      var fxAlpha = prevClip ? blendT : 1;
-      for (var fi = 0; fi < currClip.fx.length; fi++) {
-        var fx = currClip.fx[fi];
-        var period = fx.period > 0 ? fx.period : 2.0;
-        var phase = fx.phase || 0;
-        var fxScale = fx.scale > 0 ? fx.scale : 1.0;
-        var u = ((currT / period + phase) % 1 + 1) % 1;
-        var env = Math.sin(Math.PI * u) * fxAlpha;
-        if (env <= 0.01) continue;
-        var wobbleX = Math.sin(TAU * 1.5 * u + phase * TAU) * 6.0 * fxScale;
-        var rx = fx.origin[0] + fx.drift[0] * u + wobbleX;
-        var ry = fx.origin[1] + fx.drift[1] * u;
-        var cx = mView[0] * rx + mView[4];
-        var cy = mView[3] * ry + mView[5];
-        var s = Math.max(0.25, fxScale * viewScale);
-        var defaultColor = fx.kind === "sparkle" ? "#fadd8e" : "#f5c868";
-        var col = fx.color || defaultColor;
-        if (fx.kind === "gold_note") drawGoldNote(ctx, cx, cy, s, col, env);
-        else if (fx.kind === "sparkle") drawSparkle(ctx, cx, cy, s, col, env);
-        else if (fx.kind === "dot") drawDot(ctx, cx, cy, s, col, env);
-      }
-    }
+    this._renderFx(ctx, currClip, currT, mView, viewScale, prevClip ? blendT : 1);
   };
 
   QuackRigPlayer.prototype._drawPart = function (ctx, mTotal, partKey, alpha) {
