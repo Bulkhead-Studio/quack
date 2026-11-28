@@ -56,6 +56,10 @@ mod canvas_ui;
 mod screensaver_ui;
 use crate::core::{CoreEvent, MicControl, UiCommand, UiEvent};
 use crate::presence::{self, GatheringSpriteLoader, PresenceConfig, PresenceRoster, StageDirector, StageMood};
+use crate::ui::auto_presence::{
+    AutoPresenceEngine, AutoPresenceSourceKind, PresenceAction, PresenceContext, PresencePolicy,
+    PresenceSignal, PresenceZone, default_sources,
+};
 use crate::ui::bidi::wrap_rtl_isolate;
 use crate::ui::character_switch::{
     CharacterSwitcher, discover_character_packs,
@@ -63,8 +67,8 @@ use crate::ui::character_switch::{
 use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{
     CardView, CharacterTileView, HomeControlSheetView, HomeSceneView, HomeTileView, JobCardView,
-    MusicView, QuackSettingsView, Screen, SoundPackTileView, TimerLineView, WakeEnrollView,
-    WakePresetItemView, WakeWordItemView, WakeWordsPageView,
+    MusicView, QuackAutoPresenceView, QuackSettingsView, Screen, SoundPackTileView,
+    TimerLineView, WakeEnrollView, WakePresetItemView, WakeWordItemView, WakeWordsPageView,
 };
 use crate::volume::VolumeRequest;
 use crate::wake_enroll::WakeEnrollController;
@@ -95,6 +99,14 @@ pub struct DirectVoiceTurnOutcome {
 struct ActiveLyricsState {
     lyrics: SyncedLyrics,
     position_ms: u64,
+}
+
+#[derive(Clone)]
+struct PresenceHardware {
+    vcnl_active: Arc<AtomicBool>,
+    ultrasonic_set: Arc<dyn Fn(bool) + Send + Sync>,
+    ultrasonic_obs: Arc<dyn Fn() -> Option<audio::UltrasonicObservation> + Send + Sync>,
+    capture_rate: u32,
 }
 
 /// Top-level Project Quack controller owning the shared Tokio runtime, `QuackRuntime`,
@@ -143,6 +155,7 @@ pub struct QuackApplianceController {
     active_glance_note_id: Mutex<Option<String>>,
     last_remote_focus: Arc<Mutex<Option<FocusMode>>>,
     family_link_sync_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    presence_hardware: Mutex<Option<PresenceHardware>>,
     #[cfg(feature = "qa")]
     qa_tx: tokio::sync::mpsc::Sender<crate::quack_qa::Request>,
     #[cfg(feature = "qa")]
@@ -331,6 +344,7 @@ impl QuackApplianceController {
             active_glance_note_id: Mutex::new(None),
             last_remote_focus: Arc::new(Mutex::new(None)),
             family_link_sync_task: Mutex::new(None),
+            presence_hardware: Mutex::new(None),
             mcp_server: Mutex::new(None),
             active_lyrics: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
@@ -691,6 +705,22 @@ impl QuackApplianceController {
             &self.wake_cfg,
         );
         *self.wake_models.lock().unwrap() = discovered;
+    }
+
+    /// Attach live VCNL4200 Active Force and 48 kHz ultrasonic sonar hardware handles for `QuackUiDriver`.
+    pub fn attach_presence_hardware(
+        &self,
+        vcnl_active: Arc<AtomicBool>,
+        ultrasonic_set: Arc<dyn Fn(bool) + Send + Sync>,
+        ultrasonic_obs: Arc<dyn Fn() -> Option<audio::UltrasonicObservation> + Send + Sync>,
+        capture_rate: u32,
+    ) {
+        *self.presence_hardware.lock().unwrap() = Some(PresenceHardware {
+            vcnl_active,
+            ultrasonic_set,
+            ultrasonic_obs,
+            capture_rate,
+        });
     }
 
     /// Attaches the live on-device wake-word enrollment worker consuming frames from `wake_thread`.
@@ -2998,6 +3028,70 @@ impl QuackApplianceController {
                 c.invoke_touch("youtube.open", json!({ "query": query }));
             });
         }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_presence_open_setup(move || {
+                c.mark_ui_dirty();
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_presence_setup_closed(move || {
+                c.mark_ui_dirty();
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_presence_auto_wake_changed(move |enabled| {
+                c.invoke_touch("settings.patch", json!({ "presence_auto_wake": enabled }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_presence_dark_sleep_changed(move |enabled| {
+                c.invoke_touch("settings.patch", json!({ "presence_dark_sleep": enabled }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_presence_wave_gestures_changed(move |enabled| {
+                c.invoke_touch("settings.patch", json!({ "presence_wave_gestures": enabled }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_presence_ultrasonic_changed(move |enabled| {
+                c.invoke_touch("settings.patch", json!({ "presence_ultrasonic": enabled }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_presence_ultrasonic_pet_pause_changed(move |enabled| {
+                c.invoke_touch(
+                    "settings.patch",
+                    json!({ "presence_ultrasonic_pet_pause": enabled }),
+                );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_presence_empty_sleep_secs_changed(move |secs| {
+                c.invoke_touch(
+                    "settings.patch",
+                    json!({ "presence_empty_sleep_secs": secs.clamp(30, 3600) }),
+                );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_presence_glance_action_clicked(move || {
+                if !c.runtime.ctx.timers.list().is_empty() {
+                    c.invoke_touch("app.open", json!({ "app": "timers" }));
+                } else {
+                    c.invoke_touch("app.open", json!({ "app": "home" }));
+                }
+            });
+        }
     }
 }
 
@@ -3062,11 +3156,33 @@ pub struct QuackUiDriver {
     last_night: bool,
     last_active_app: String,
     last_state: character::State,
+    last_phase: crate::core::Phase,
     last_portrait: bool,
     initialized: bool,
     canvas: canvas_ui::CanvasUiState,
     screensaver: screensaver_ui::ScreensaverUiState,
     companion: Arc<Mutex<crate::companion_ui::CompanionUiState>>,
+    auto_presence: AutoPresenceEngine,
+    last_prox_seq: u32,
+    last_lux_seq: u32,
+    last_activity_seq: u64,
+    last_ultrasonic_frames: u64,
+    has_ha_presence_sources: bool,
+    last_ha_presence_states: HashMap<String, bool>,
+    presence_vcnl_active: Arc<AtomicBool>,
+    presence_ultrasonic_set: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    presence_ultrasonic_obs: Option<Arc<dyn Fn() -> Option<audio::UltrasonicObservation> + Send + Sync>>,
+    presence_ultrasonic_rate: u32,
+    presence_sleep_requested: AtomicBool,
+    presence_wake_requested: AtomicBool,
+    presence_ringing_override: Option<bool>,
+    qa_distance_override: Option<f32>,
+    presence_last_view: Option<QuackAutoPresenceView>,
+    presence_ui_wake: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
+    presence_ui_sleep: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn(&str)>>>>,
+    presence_ui_ringing: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn() -> bool>>>>,
+    presence_ui_screen_off: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn() -> bool>>>>,
+    presence_ui_snooze: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
     #[cfg(feature = "qa")]
     qa: QaDriverState,
 }
@@ -3098,6 +3214,25 @@ impl QuackUiDriver {
             characters_dir: controller.characters_dir().to_path_buf(),
             canvas_dir: controller.state_dir().join("canvas"),
         });
+        let presence_sources = if controller.presence_config.sources.is_empty() {
+            default_sources()
+        } else {
+            controller.presence_config.sources.clone()
+        };
+        let has_ha_presence_sources = presence_sources
+            .iter()
+            .any(|s| s.enabled && s.kind == AutoPresenceSourceKind::HaEntity);
+        let hw = controller.presence_hardware.lock().unwrap().clone();
+        let (presence_vcnl_active, presence_ultrasonic_set, presence_ultrasonic_obs, presence_ultrasonic_rate) =
+            match hw {
+                Some(hw) => (
+                    hw.vcnl_active,
+                    Some(hw.ultrasonic_set),
+                    Some(hw.ultrasonic_obs),
+                    hw.capture_rate,
+                ),
+                None => (Arc::new(AtomicBool::new(false)), None, None, 0),
+            };
         Self {
             controller,
             switcher,
@@ -3155,14 +3290,50 @@ impl QuackUiDriver {
             last_night: false,
             last_active_app: initial_app,
             last_state: character::State::Idle,
+            last_phase: crate::core::Phase::Home,
             last_portrait: false,
             initialized: false,
             canvas,
             screensaver: screensaver_ui::ScreensaverUiState::new(),
             companion,
+            auto_presence: AutoPresenceEngine::with_sources(Instant::now(), presence_sources),
+            last_prox_seq: crate::ui::light::proximity_raw().map_or(0, |(seq, _)| seq),
+            last_lux_seq: crate::ui::light::lux().map_or(0, |(seq, _)| seq),
+            last_activity_seq: crate::ui::screen::user_activity_seq(),
+            last_ultrasonic_frames: 0,
+            has_ha_presence_sources,
+            last_ha_presence_states: HashMap::new(),
+            presence_vcnl_active,
+            presence_ultrasonic_set,
+            presence_ultrasonic_obs,
+            presence_ultrasonic_rate,
+            presence_sleep_requested: AtomicBool::new(false),
+            presence_wake_requested: AtomicBool::new(false),
+            presence_ringing_override: None,
+            qa_distance_override: None,
+            presence_last_view: None,
+            presence_ui_wake: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            presence_ui_sleep: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            presence_ui_ringing: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            presence_ui_screen_off: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            presence_ui_snooze: std::rc::Rc::new(std::cell::RefCell::new(None)),
             #[cfg(feature = "qa")]
             qa: QaDriverState::default(),
         }
+    }
+
+    /// Attach or replace live VCNL4200 Active Force and 48 kHz ultrasonic sonar hardware handles.
+    pub fn attach_presence_hardware(
+        &mut self,
+        vcnl_active: Arc<AtomicBool>,
+        ultrasonic_set: Arc<dyn Fn(bool) + Send + Sync>,
+        ultrasonic_obs: Arc<dyn Fn() -> Option<audio::UltrasonicObservation> + Send + Sync>,
+        capture_rate: u32,
+    ) {
+        self.presence_vcnl_active = vcnl_active;
+        self.presence_ultrasonic_set = Some(ultrasonic_set);
+        self.presence_ultrasonic_obs = Some(ultrasonic_obs);
+        self.presence_ultrasonic_rate = capture_rate;
     }
 
     /// Binds all Project Quack Slint callbacks AFTER `Ui::new` (`ui.wire`), chaining
@@ -3232,6 +3403,21 @@ impl QuackUiDriver {
         );
         crate::companion_ui::CompanionUiState::wire_callbacks(&self.companion, screen);
         canvas_ui::CanvasUiState::wire_callbacks(screen, Arc::clone(&self.controller));
+        {
+            let c = Arc::clone(&self.controller);
+            let tx = self.core_tx.clone();
+            let ringing_fn = std::rc::Rc::clone(&self.presence_ui_ringing);
+            screen.on_quack_presence_glance_action_clicked(move || {
+                let ringing = ringing_fn.borrow().as_ref().is_some_and(|f| f());
+                if ringing {
+                    let _ = tx.send(CoreEvent::Ui(UiEvent::Stop));
+                } else if !c.runtime.ctx.timers.list().is_empty() {
+                    c.invoke_touch("app.open", json!({ "app": "timers" }));
+                } else {
+                    c.invoke_touch("app.open", json!({ "app": "home" }));
+                }
+            });
+        }
     }
 
     /// Apply manual brightness to the backlight in the same callback as the drag.
@@ -3245,6 +3431,43 @@ impl QuackUiDriver {
             }
             controller.invoke_touch("settings.patch", json!({"brightness": percent}));
         });
+        {
+            let weak = std::rc::Rc::downgrade(ui);
+            *self.presence_ui_wake.borrow_mut() = Some(Box::new(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.wake_presence();
+                }
+            }));
+        }
+        {
+            let weak = std::rc::Rc::downgrade(ui);
+            *self.presence_ui_sleep.borrow_mut() = Some(Box::new(move |reason: &str| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.screen_off_presence(reason);
+                }
+            }));
+        }
+        {
+            let weak = std::rc::Rc::downgrade(ui);
+            *self.presence_ui_ringing.borrow_mut() = Some(Box::new(move || {
+                weak.upgrade().is_some_and(|ui| ui.is_ringing())
+            }));
+        }
+        {
+            let weak = std::rc::Rc::downgrade(ui);
+            *self.presence_ui_screen_off.borrow_mut() = Some(Box::new(move || {
+                weak.upgrade()
+                    .map_or_else(crate::ui::backlight::screen_off, |ui| ui.is_screen_off())
+            }));
+        }
+        {
+            let weak = std::rc::Rc::downgrade(ui);
+            *self.presence_ui_snooze.borrow_mut() = Some(Box::new(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.snooze_or_stop_ringing();
+                }
+            }));
+        }
     }
 
     /// Paint the initial state while image and audio workers load assets.
@@ -3265,6 +3488,7 @@ impl QuackUiDriver {
             true,
         );
         self.companion.lock().unwrap().poll(screen);
+        self.poll_presence(screen, crate::core::Phase::Home);
         self.initialized = true;
         self.last_sync = Instant::now();
     }
@@ -3284,6 +3508,7 @@ impl QuackUiDriver {
     pub fn poll(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
         #[cfg(feature = "qa")]
         let poll_started = Instant::now();
+        self.last_phase = phase;
         let size = screen.window().size();
         let portrait = size.width > 0 && size.height > 0 && size.width < size.height;
         if portrait != self.last_portrait {
@@ -3424,6 +3649,7 @@ impl QuackUiDriver {
         self.screensaver
             .poll(&self.controller, screen, phase, portrait, dirty);
         self.companion.lock().unwrap().poll(screen);
+        self.poll_presence(screen, phase);
         self.poll_stage_motion(screen);
         self.play_sound_when_quiet();
         // The queue also holds notifications emitted before the driver subscribed.
@@ -3526,6 +3752,13 @@ impl QuackUiDriver {
         value["canvas_round_id"] = json!(self.controller.runtime.ctx.canvas.snapshot().round_id);
         value["canvas_wpe_active"] = json!(self.canvas.wpe_active());
         value["voice_inbox_pending"] = json!(self.controller.runtime.ctx.voice_inbox.pending_count());
+        let p_snap = self.auto_presence.snapshot();
+        value["screen_off"] = json!(self.is_presence_screen_off());
+        value["presence_dim_peek"] = json!(p_snap.dim_peek_active);
+        value["presence_vcnl_active"] = json!(p_snap.vcnl_active);
+        value["presence_ultrasonic_active"] = json!(p_snap.ultrasonic_active);
+        value["presence_dark_room"] = json!(p_snap.dark_room);
+        value["presence_distance_m"] = json!(p_snap.distance_m.or(self.qa_distance_override));
         value
     }
 
@@ -3590,6 +3823,29 @@ impl QuackUiDriver {
         self.invoke_qa_restore("screensaver.stop", json!({}));
         self.controller.runtime().ctx.screensaver.stop_qr_link_session();
         screen.set_companion_open(false);
+        screen.set_quack_presence_setup_open(false);
+        self.presence_ringing_override = None;
+        self.qa_distance_override = None;
+        {
+            let settings = self.controller.runtime.ctx.settings.get();
+            let policy = PresencePolicy::from_settings(&settings);
+            let ctx = self.presence_context(&settings, self.last_phase);
+            let mut emitted = self
+                .auto_presence
+                .feed(PresenceSignal::QaOverride(None), &policy, ctx);
+            emitted.extend(
+                self.auto_presence
+                    .feed(PresenceSignal::UserActivity, &policy, ctx),
+            );
+            let _ = self.apply_presence_actions(screen, emitted);
+            if let Some(f) = self.presence_ui_wake.borrow().as_ref() {
+                f();
+            } else {
+                crate::ui::backlight::set_screen_off(false);
+            }
+            let ctx_after = self.presence_context(&settings, self.last_phase);
+            self.sync_presence_ui(screen, &settings, ctx_after);
+        }
         self.companion.lock().unwrap().clear_qr_pairing();
         self.prepare_sound();
         screen.clear_sounds_fullbleed();
@@ -3633,6 +3889,12 @@ impl QuackUiDriver {
                 "screensaver_show_clock": s.screensaver_show_clock,
                 "screensaver_show_caption": s.screensaver_show_caption,
                 "screensaver_on_this_day": s.screensaver_on_this_day,
+                "presence_auto_wake": s.presence_auto_wake,
+                "presence_dark_sleep": s.presence_dark_sleep,
+                "presence_wave_gestures": s.presence_wave_gestures,
+                "presence_ultrasonic": s.presence_ultrasonic,
+                "presence_ultrasonic_pet_pause": s.presence_ultrasonic_pet_pause,
+                "presence_empty_sleep_secs": s.presence_empty_sleep_secs,
             }),
         );
         self.invoke_qa_restore(
@@ -4397,6 +4659,95 @@ impl QuackUiDriver {
                     "cameras": ids,
                 })));
             }
+            "qa.presence" => {
+                self.ensure_silent_qa_lease(120);
+                let action = args["action"].as_str().unwrap_or("status");
+                let settings = self.controller.runtime.ctx.settings.get();
+                let policy = PresencePolicy::from_settings(&settings);
+                match action {
+                    "inject" => {
+                        if let Some(ringing) = args["ringing"].as_bool() {
+                            self.presence_ringing_override = Some(ringing);
+                        }
+                        let mut emitted = Vec::new();
+                        let ctx = self.presence_context(&settings, self.last_phase);
+                        if let Some(lux) = args["lux"].as_f64() {
+                            emitted.extend(self.auto_presence.feed(
+                                PresenceSignal::AmbientLux(lux as f32),
+                                &policy,
+                                ctx,
+                            ));
+                        }
+                        if let Some(zone_str) = args["zone"].as_str() {
+                            let Some(zone) = PresenceZone::parse(zone_str) else {
+                                let _ = reply.send(Err(format!("unknown presence zone '{zone_str}'")));
+                                return;
+                            };
+                            self.qa_distance_override = match zone {
+                                PresenceZone::Near | PresenceZone::Room => {
+                                    args["distance_m"].as_f64().map(|d| d as f32)
+                                }
+                                PresenceZone::Away | PresenceZone::Wave => None,
+                            };
+                            let ctx_z = self.presence_context(&settings, self.last_phase);
+                            emitted.extend(self.auto_presence.feed(
+                                PresenceSignal::QaOverride(Some(zone)),
+                                &policy,
+                                ctx_z,
+                            ));
+                        }
+                        let action_names = self.apply_presence_actions(screen, emitted);
+                        let ctx_after = self.presence_context(&settings, self.last_phase);
+                        self.sync_presence_ui(screen, &settings, ctx_after);
+                        let snap = self.qa_snapshot(screen);
+                        let _ = reply.send(Ok(json!({
+                            "ok": true,
+                            "actions": action_names,
+                            "snapshot": snap,
+                        })));
+                    }
+                    "reset" => {
+                        self.presence_ringing_override = None;
+                        self.qa_distance_override = None;
+                        let ctx = self.presence_context(&settings, self.last_phase);
+                        let mut emitted = self.auto_presence.feed(
+                            PresenceSignal::QaOverride(None),
+                            &policy,
+                            ctx,
+                        );
+                        emitted.extend(self.auto_presence.feed(
+                            PresenceSignal::UserActivity,
+                            &policy,
+                            ctx,
+                        ));
+                        let _ = self.apply_presence_actions(screen, emitted);
+                        if let Some(f) = self.presence_ui_wake.borrow().as_ref() {
+                            f();
+                        } else {
+                            crate::ui::backlight::set_screen_off(false);
+                        }
+                        let ctx_after = self.presence_context(&settings, self.last_phase);
+                        self.sync_presence_ui(screen, &settings, ctx_after);
+                        let snap = self.qa_snapshot(screen);
+                        let _ = reply.send(Ok(json!({
+                            "ok": true,
+                            "snapshot": snap,
+                        })));
+                    }
+                    "status" => {
+                        let snap = self.qa_snapshot(screen);
+                        let _ = reply.send(Ok(json!({
+                            "ok": true,
+                            "snapshot": snap,
+                            "screen_off": self.is_presence_screen_off(),
+                            "ultrasonic_capture_rate": self.presence_ultrasonic_rate,
+                        })));
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.presence action '{other}'")));
+                    }
+                }
+            }
             _ => {
                 let _ = reply.send(Err("unknown QA tool".to_string()));
             }
@@ -4857,6 +5208,9 @@ impl QuackUiDriver {
             let _ = self.core_tx.send(CoreEvent::QuackBrightness(settings.brightness));
             self.last_brightness = Some(settings.brightness);
         }
+        if self.has_ha_presence_sources {
+            self.sync_ha_presence_zones(screen, &settings, self.last_phase);
+        }
     }
 
     fn forward_volume(&mut self, volume: u8) {
@@ -4864,6 +5218,294 @@ impl QuackUiDriver {
             let _ = self.core_tx.send(CoreEvent::Volume(VolumeRequest::Set(volume)));
         }
         self.last_volume = Some(volume);
+    }
+
+    fn is_presence_screen_off(&self) -> bool {
+        self.presence_ui_screen_off
+            .borrow()
+            .as_ref()
+            .map_or_else(crate::ui::backlight::screen_off, |f| f())
+    }
+
+    fn is_presence_ringing(&self, phase: crate::core::Phase) -> bool {
+        self.presence_ringing_override.unwrap_or_else(|| {
+            phase == crate::core::Phase::Ringing
+                || self
+                    .presence_ui_ringing
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|f| f())
+        })
+    }
+
+    fn presence_context(
+        &self,
+        settings: &DeviceSettings,
+        phase: crate::core::Phase,
+    ) -> PresenceContext {
+        #[cfg(feature = "qa")]
+        let qa_silent = self.qa.lease.as_ref().is_some_and(|l| !l.audible);
+        #[cfg(not(feature = "qa"))]
+        let qa_silent = false;
+        let pet_only_home = self.controller.roster.lock().unwrap().as_ref().is_some_and(|r| {
+            !r.anyone_home()
+                && r.entries
+                    .iter()
+                    .any(|e| e.role == presence::MemberRole::Pet && e.home)
+        });
+        PresenceContext {
+            now: Instant::now(),
+            sleep_focus: settings.focus_mode.is_sleep(),
+            screen_off: self.is_presence_screen_off(),
+            ringing: self.is_presence_ringing(phase),
+            media_playing: self.quack_music_active,
+            mic_muted: settings.muted,
+            qa_silent,
+            pet_only_home,
+        }
+    }
+
+    fn sync_ha_presence_zones(
+        &mut self,
+        screen: &impl Screen,
+        settings: &DeviceSettings,
+        phase: crate::core::Phase,
+    ) {
+        let entities = self.controller.runtime.ctx.cached_home_entities();
+        if entities.is_empty() {
+            return;
+        }
+        let policy = PresencePolicy::from_settings(settings);
+        let ctx = self.presence_context(settings, phase);
+        let mut emitted = Vec::new();
+        for src in &self.controller.presence_config.sources {
+            if !src.enabled || src.kind != AutoPresenceSourceKind::HaEntity {
+                continue;
+            }
+            let (Some(entity_id), Some(role)) = (&src.entity_id, src.role) else {
+                continue;
+            };
+            if let Some(ent) = entities.iter().find(|e| e.entity_id == *entity_id) {
+                let active = matches!(
+                    ent.state.trim().to_ascii_lowercase().as_str(),
+                    "on" | "home" | "detected" | "true"
+                );
+                if self.last_ha_presence_states.get(entity_id).copied() != Some(active) {
+                    self.last_ha_presence_states
+                        .insert(entity_id.clone(), active);
+                    emitted.extend(
+                        self.auto_presence
+                            .feed(PresenceSignal::HaZone { role, active }, &policy, ctx),
+                    );
+                }
+            }
+        }
+        if !emitted.is_empty() {
+            let _ = self.apply_presence_actions(screen, emitted);
+        }
+    }
+
+    fn apply_presence_actions(
+        &mut self,
+        screen: &impl Screen,
+        actions: Vec<PresenceAction>,
+    ) -> Vec<&'static str> {
+        let mut names = Vec::with_capacity(actions.len());
+        for action in actions {
+            match action {
+                PresenceAction::WakeScreen { .. } => {
+                    names.push("wake_screen");
+                    if let Some(f) = self.presence_ui_wake.borrow().as_ref() {
+                        f();
+                    } else {
+                        crate::ui::backlight::set_screen_off(false);
+                    }
+                    self.presence_wake_requested.store(true, Ordering::Release);
+                }
+                PresenceAction::SoftSleepScreen { reason } => {
+                    names.push("soft_sleep_screen");
+                    if let Some(f) = self.presence_ui_sleep.borrow().as_ref() {
+                        f(reason);
+                    } else {
+                        crate::ui::backlight::set_screen_off(true);
+                    }
+                    self.presence_sleep_requested.store(true, Ordering::Release);
+                }
+                PresenceAction::SetApproachUi { .. } => {
+                    names.push("set_approach_ui");
+                }
+                PresenceAction::PauseScreensaver(paused) => {
+                    names.push("pause_screensaver");
+                    if paused && screen.get_quack_screensaver_active() {
+                        self.controller.runtime.ctx.screensaver.stop();
+                        self.controller.mark_ui_dirty();
+                    }
+                }
+                PresenceAction::SnoozeRinging => {
+                    names.push("snooze_ringing");
+                    let _ = self.core_tx.send(CoreEvent::Ui(UiEvent::Stop));
+                }
+                PresenceAction::ToggleMediaPause => {
+                    names.push("toggle_media_pause");
+                    if self.quack_music_active {
+                        self.controller
+                            .invoke_touch("music.control", json!({ "action": "toggle" }));
+                    }
+                }
+                PresenceAction::SetUltrasonicActive(en) => {
+                    names.push("set_ultrasonic_active");
+                    if let Some(ref set_fn) = self.presence_ultrasonic_set {
+                        set_fn(en);
+                    }
+                }
+                PresenceAction::SetVcnl4200Active(en) => {
+                    names.push("set_vcnl4200_active");
+                    self.presence_vcnl_active.store(en, Ordering::Release);
+                }
+            }
+        }
+        names
+    }
+
+    fn sync_presence_ui(
+        &mut self,
+        screen: &impl Screen,
+        settings: &DeviceSettings,
+        ctx: PresenceContext,
+    ) {
+        let snap = self.auto_presence.snapshot();
+        let distance_m = snap.distance_m.or(self.qa_distance_override);
+        let (glance_label, glance_action) = if snap.approach_ui {
+            let timers = self.controller.runtime.ctx.timers.list();
+            if ctx.ringing {
+                ("Timer ringing".to_string(), "Stop".to_string())
+            } else if let Some(first) = timers.first() {
+                let label = if timers.len() == 1 {
+                    format!("{} · {}", first.label, fmt_mmss(first.remaining_secs()))
+                } else {
+                    format!(
+                        "{} timers · {} left",
+                        timers.len(),
+                        fmt_mmss(first.remaining_secs())
+                    )
+                };
+                (label, "Timers".to_string())
+            } else if self.quack_music_active {
+                let np = self.controller.runtime.ctx.music.now_playing();
+                let label = if np.artist.is_empty() {
+                    np.title
+                } else {
+                    format!("{} · {}", np.title, np.artist)
+                };
+                (label, "Home".to_string())
+            } else {
+                let label = match distance_m {
+                    Some(d) => format!("Near · {d:.1} m"),
+                    None => "Near".to_string(),
+                };
+                (label, "Home".to_string())
+            }
+        } else {
+            (String::new(), String::new())
+        };
+
+        let vcnl_part = if snap.vcnl_active {
+            "VCNL4200 IR · Active"
+        } else if settings.presence_auto_wake || settings.presence_wave_gestures {
+            "VCNL4200 IR · Ready"
+        } else {
+            "VCNL4200 IR · Off"
+        };
+        let ultra_part = if snap.ultrasonic_active {
+            let khz = if self.presence_ultrasonic_rate > 0 {
+                self.presence_ultrasonic_rate / 1000
+            } else {
+                48
+            };
+            format!(" · Ultrasonic {khz} kHz")
+        } else if settings.presence_ultrasonic && ctx.qa_silent {
+            " · Ultrasonic muted (QA 0 dB)".to_string()
+        } else if settings.presence_ultrasonic && ctx.sleep_focus {
+            " · Ultrasonic off in Sleep".to_string()
+        } else if settings.presence_ultrasonic && ctx.mic_muted {
+            " · Ultrasonic paused (Mic off)".to_string()
+        } else if settings.presence_ultrasonic {
+            " · Ultrasonic paused".to_string()
+        } else {
+            String::new()
+        };
+
+        let view = QuackAutoPresenceView {
+            near: snap.approach_ui,
+            zone: snap.zone.as_str().to_string(),
+            glance_label,
+            glance_action,
+            auto_wake: settings.presence_auto_wake,
+            dark_sleep: settings.presence_dark_sleep,
+            wave_gestures: settings.presence_wave_gestures,
+            ultrasonic: settings.presence_ultrasonic,
+            ultrasonic_pet_pause: settings.presence_ultrasonic_pet_pause,
+            empty_sleep_secs: settings.presence_empty_sleep_secs.clamp(30, 3600) as i32,
+            sensor_status: format!("{vcnl_part}{ultra_part}"),
+        };
+        if self.presence_last_view.as_ref() != Some(&view) {
+            screen.set_quack_auto_presence(&view);
+            self.presence_last_view = Some(view);
+        }
+    }
+
+    fn poll_presence(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
+        let settings = self.controller.runtime.ctx.settings.get();
+        let policy = PresencePolicy::from_settings(&settings);
+        let ctx = self.presence_context(&settings, phase);
+        let mut actions = Vec::new();
+
+        if let Some((seq, lux)) = crate::ui::light::lux()
+            && seq != self.last_lux_seq
+        {
+            self.last_lux_seq = seq;
+            actions.extend(
+                self.auto_presence
+                    .feed(PresenceSignal::AmbientLux(lux), &policy, ctx),
+            );
+        }
+        if let Some((seq, raw)) = crate::ui::light::proximity_raw()
+            && seq != self.last_prox_seq
+        {
+            self.last_prox_seq = seq;
+            actions.extend(
+                self.auto_presence
+                    .feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx),
+            );
+        }
+        let act_seq = crate::ui::screen::user_activity_seq();
+        if act_seq != self.last_activity_seq {
+            self.last_activity_seq = act_seq;
+            actions.extend(
+                self.auto_presence
+                    .feed(PresenceSignal::UserActivity, &policy, ctx),
+            );
+        }
+        if let Some(obs) = self.presence_ultrasonic_obs.as_ref().and_then(|f| f())
+            && obs.frames_processed > self.last_ultrasonic_frames
+        {
+            self.last_ultrasonic_frames = obs.frames_processed;
+            actions.extend(self.auto_presence.feed(
+                PresenceSignal::Ultrasonic {
+                    detected: obs.detected,
+                    near: obs.near,
+                    distance_m: obs.distance_m,
+                    snr_db: obs.peak_snr_db,
+                    approaching: obs.approaching,
+                },
+                &policy,
+                ctx,
+            ));
+        }
+        actions.extend(self.auto_presence.tick(&policy, ctx));
+        let _ = self.apply_presence_actions(screen, actions);
+        let ctx_after = self.presence_context(&settings, phase);
+        self.sync_presence_ui(screen, &settings, ctx_after);
     }
 
     fn project_music(&mut self, screen: &impl Screen) {

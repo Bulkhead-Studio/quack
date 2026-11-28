@@ -1610,6 +1610,25 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         screensaver_on_this_day: args
                             .get("screensaver_on_this_day")
                             .and_then(Value::as_bool),
+                        presence_auto_wake: args
+                            .get("presence_auto_wake")
+                            .and_then(Value::as_bool),
+                        presence_dark_sleep: args
+                            .get("presence_dark_sleep")
+                            .and_then(Value::as_bool),
+                        presence_wave_gestures: args
+                            .get("presence_wave_gestures")
+                            .and_then(Value::as_bool),
+                        presence_ultrasonic: args
+                            .get("presence_ultrasonic")
+                            .and_then(Value::as_bool),
+                        presence_ultrasonic_pet_pause: args
+                            .get("presence_ultrasonic_pet_pause")
+                            .and_then(Value::as_bool),
+                        presence_empty_sleep_secs: args
+                            .get("presence_empty_sleep_secs")
+                            .and_then(Value::as_u64)
+                            .map(|v| v.min(u32::MAX as u64) as u32),
                     };
                     let screensaver_scheduler_dirty = patch.screensaver_on_this_day.is_some()
                         || patch.screensaver_album_mix.is_some();
@@ -1690,7 +1709,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "screensaver_album_mix": { "type": "string", "enum": ["alternate", "shuffle"] },
                 "screensaver_show_clock": { "type": "boolean", "description": "Show ambient clock overlay on screensaver." },
                 "screensaver_show_caption": { "type": "boolean", "description": "Show photo caption and album label on screensaver." },
-                "screensaver_on_this_day": { "type": "boolean", "description": "Prioritize and badge 'On This Day' anniversary memories in rotation." }
+                "screensaver_on_this_day": { "type": "boolean", "description": "Prioritize and badge 'On This Day' anniversary memories in rotation." },
+                "presence_auto_wake": { "type": "boolean", "description": "Wake display on approach or bezel hand-wave." },
+                "presence_dark_sleep": { "type": "boolean", "description": "Fade display off when room is dark or empty." },
+                "presence_wave_gestures": { "type": "boolean", "description": "Allow touchless hand-wave gestures to snooze timers or pause media." },
+                "presence_ultrasonic": { "type": "boolean", "description": "Enable quiet 18.5-21.5 kHz ultrasonic approach sensing (off in Sleep Focus)." },
+                "presence_ultrasonic_pet_pause": { "type": "boolean", "description": "Pause ultrasonic approach sensing when only pets are home." },
+                "presence_empty_sleep_secs": { "type": "integer", "description": "Empty-room seconds before fading backlight off (30..3600)." }
             }
         })));
     }

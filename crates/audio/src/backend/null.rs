@@ -60,6 +60,7 @@ impl Playback for NullPlayback {
 pub(crate) struct NullCapture {
     channels: usize,
     period: usize,
+    rate: u32,
     pacer: Pacer,
 }
 
@@ -68,6 +69,7 @@ impl NullCapture {
         Self {
             channels: spec.channels,
             period: spec.period_frames(),
+            rate: spec.rate,
             pacer: Pacer::new(spec.rate, 0, true),
         }
     }
@@ -79,6 +81,9 @@ impl Capture for NullCapture {
     }
     fn period_frames(&self) -> usize {
         self.period
+    }
+    fn sample_rate(&self) -> u32 {
+        self.rate
     }
     fn read(&mut self, buf: &mut [i16]) -> io::Result<()> {
         buf.fill(0);

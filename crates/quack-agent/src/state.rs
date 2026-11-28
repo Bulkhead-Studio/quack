@@ -393,6 +393,24 @@ pub struct DeviceSettings {
     pub screensaver_show_caption: bool,
     #[serde(default = "default_true")]
     pub screensaver_on_this_day: bool,
+    /// Built-in VCNL4200 wave-to-wake and room/near approach wake (ADR 0029).
+    #[serde(default = "default_true")]
+    pub presence_auto_wake: bool,
+    /// Opt-in auto soft-sleep (`backlight = 0`) when the room is dark or empty.
+    #[serde(default)]
+    pub presence_dark_sleep: bool,
+    /// Close hand-wave gestures to snooze ringing timers or pause active media.
+    #[serde(default = "default_true")]
+    pub presence_wave_gestures: bool,
+    /// Opt-in pulsed FMCW ultrasonic approach sensing (off by default for pet safety).
+    #[serde(default)]
+    pub presence_ultrasonic: bool,
+    /// Pause ultrasonic sensing automatically when only a pet helper is home.
+    #[serde(default = "default_true")]
+    pub presence_ultrasonic_pet_pause: bool,
+    /// Seconds of empty/idle time before auto soft-sleep triggers (`30..=3600`).
+    #[serde(default = "default_presence_empty_sleep_secs")]
+    pub presence_empty_sleep_secs: u32,
 }
 
 fn default_character_id() -> String {
@@ -413,6 +431,10 @@ fn default_screensaver_style() -> String {
 
 fn default_screensaver_album_mix() -> String {
     "alternate".to_string()
+}
+
+fn default_presence_empty_sleep_secs() -> u32 {
+    300
 }
 
 impl Default for DeviceSettings {
@@ -450,6 +472,12 @@ impl Default for DeviceSettings {
             screensaver_show_clock: true,
             screensaver_show_caption: true,
             screensaver_on_this_day: true,
+            presence_auto_wake: true,
+            presence_dark_sleep: false,
+            presence_wave_gestures: true,
+            presence_ultrasonic: false,
+            presence_ultrasonic_pet_pause: true,
+            presence_empty_sleep_secs: default_presence_empty_sleep_secs(),
         }
     }
 }
@@ -496,6 +524,12 @@ pub struct SettingsPatch {
     pub screensaver_show_clock: Option<bool>,
     pub screensaver_show_caption: Option<bool>,
     pub screensaver_on_this_day: Option<bool>,
+    pub presence_auto_wake: Option<bool>,
+    pub presence_dark_sleep: Option<bool>,
+    pub presence_wave_gestures: Option<bool>,
+    pub presence_ultrasonic: Option<bool>,
+    pub presence_ultrasonic_pet_pause: Option<bool>,
+    pub presence_empty_sleep_secs: Option<u32>,
 }
 
 /// Declarative layout proposal validated by `layout.preview` and committed by `layout.apply`.
@@ -937,6 +971,24 @@ impl SettingsStore {
             }
             if let Some(v) = patch.screensaver_on_this_day {
                 cur.screensaver_on_this_day = v;
+            }
+            if let Some(v) = patch.presence_auto_wake {
+                cur.presence_auto_wake = v;
+            }
+            if let Some(v) = patch.presence_dark_sleep {
+                cur.presence_dark_sleep = v;
+            }
+            if let Some(v) = patch.presence_wave_gestures {
+                cur.presence_wave_gestures = v;
+            }
+            if let Some(v) = patch.presence_ultrasonic {
+                cur.presence_ultrasonic = v;
+            }
+            if let Some(v) = patch.presence_ultrasonic_pet_pause {
+                cur.presence_ultrasonic_pet_pause = v;
+            }
+            if let Some(v) = patch.presence_empty_sleep_secs {
+                cur.presence_empty_sleep_secs = v.clamp(30, 3600);
             }
             cur.revision += 1;
             Ok(())
@@ -3358,5 +3410,80 @@ path = "take.wav"
         std::fs::write(dir.path().join("settings.json"), b"{corrupt-json").unwrap();
         let recovered = SettingsStore::open(dir.path()).unwrap();
         assert_eq!(recovered.get().volume, 33);
+    }
+
+    #[test]
+    fn auto_presence_settings_backwards_compat_patch_clamp_and_undo() {
+        let dir = tempdir().unwrap();
+        let mut legacy = serde_json::to_value(DeviceSettings::default()).unwrap();
+        let legacy_obj = legacy.as_object_mut().unwrap();
+        for key in [
+            "presence_auto_wake",
+            "presence_dark_sleep",
+            "presence_wave_gestures",
+            "presence_ultrasonic",
+            "presence_ultrasonic_pet_pause",
+            "presence_empty_sleep_secs",
+        ] {
+            legacy_obj.remove(key);
+        }
+        std::fs::write(
+            dir.path().join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({ "current": legacy, "undo_stack": [] })).unwrap(),
+        )
+        .unwrap();
+
+        let store = SettingsStore::open(dir.path()).unwrap();
+        let defaults = store.get();
+        assert!(defaults.presence_auto_wake);
+        assert!(!defaults.presence_dark_sleep);
+        assert!(defaults.presence_wave_gestures);
+        assert!(!defaults.presence_ultrasonic);
+        assert!(defaults.presence_ultrasonic_pet_pause);
+        assert_eq!(defaults.presence_empty_sleep_secs, 300);
+
+        // Patch all fields and clamp below minimum (< 30 -> 30).
+        let updated = store
+            .patch(SettingsPatch {
+                presence_auto_wake: Some(false),
+                presence_dark_sleep: Some(true),
+                presence_wave_gestures: Some(false),
+                presence_ultrasonic: Some(true),
+                presence_ultrasonic_pet_pause: Some(false),
+                presence_empty_sleep_secs: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!updated.presence_auto_wake);
+        assert!(updated.presence_dark_sleep);
+        assert!(!updated.presence_wave_gestures);
+        assert!(updated.presence_ultrasonic);
+        assert!(!updated.presence_ultrasonic_pet_pause);
+        assert_eq!(updated.presence_empty_sleep_secs, 30);
+
+        // Clamp above maximum (> 3600 -> 3600) and verify persistence across reopen.
+        let clamped_high = store
+            .patch(SettingsPatch {
+                presence_empty_sleep_secs: Some(99_999),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(clamped_high.presence_empty_sleep_secs, 3600);
+        drop(store);
+
+        let reopened = SettingsStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.get().presence_empty_sleep_secs, 3600);
+        assert!(reopened.get().presence_ultrasonic);
+
+        // Undo twice restores original legacy defaults.
+        let after_first_undo = reopened.undo().unwrap();
+        assert_eq!(after_first_undo.presence_empty_sleep_secs, 30);
+        let after_second_undo = reopened.undo().unwrap();
+        assert!(after_second_undo.presence_auto_wake);
+        assert!(!after_second_undo.presence_dark_sleep);
+        assert!(after_second_undo.presence_wave_gestures);
+        assert!(!after_second_undo.presence_ultrasonic);
+        assert!(after_second_undo.presence_ultrasonic_pet_pause);
+        assert_eq!(after_second_undo.presence_empty_sleep_secs, 300);
     }
 }

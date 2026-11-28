@@ -914,6 +914,7 @@ def run_workflows(
     test_sound_active = False
     test_camera_open = False
     test_screensaver_active = False
+    test_presence_active = False
     try:
         # Keep a private in-memory baseline so the lease's built-in restore can be checked.
         settings_before = client.call("settings.get").get("settings")
@@ -2973,6 +2974,169 @@ def run_workflows(
             client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
             reset_clock()
 
+        # ---- 11. Auto Presence Sensing & Setup Overlay (ADR 0029) -------------------
+        with collect_workflow("auto-presence"):
+            test_presence_active = True
+            client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+            client.call("display.orientation_set", mode="landscape")
+            client.call("focus.set", mode="off")
+            client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
+            reset_clock()
+
+            client.call("app.open", app="settings")
+            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            time.sleep(0.2)
+
+            settings_tree = client.call("qa.ui_tree")
+            auto_wake_btn = (
+                next(
+                    (el for el in settings_tree.get("elements", [])
+                     if "presence-setup-touch" in el.get("id", "")),
+                    None,
+                )
+                or next(
+                    (el for el in settings_tree.get("elements", [])
+                     if el.get("label") == "Auto Wake"),
+                    None,
+                )
+            )
+            if auto_wake_btn is None:
+                raise RuntimeError("'Auto Wake' button not found in Settings qa.ui_tree")
+            client.call("qa.act", action="tap", dispatch=dispatch, ref=auto_wake_btn["ref"], settle_ms=260)
+            setup_snap = client.call("qa.wait_for", presence_setup_open=True, timeout_ms=3000)["snapshot"]
+            grab("23-presence-setup", annotate=True, expect_non_black=0.05)
+
+            setup_tree = client.call("qa.ui_tree")
+            dark_sleep_row = (
+                next(
+                    (el for el in setup_tree.get("elements", [])
+                     if "dark-sleep-row-touch" in el.get("id", "")),
+                    None,
+                )
+                or next(
+                    (el for el in setup_tree.get("elements", [])
+                     if el.get("label") == "Sleep When Dark or Empty"),
+                    None,
+                )
+            )
+            if dark_sleep_row is None:
+                raise RuntimeError("'Sleep When Dark or Empty' row not found in qa.ui_tree")
+            if setup_snap.get("presence_dark_sleep") is not True:
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=dark_sleep_row["ref"], settle_ms=220)
+
+            ultra_row = (
+                next(
+                    (el for el in setup_tree.get("elements", [])
+                     if "ultrasonic-row-touch" in el.get("id", "")),
+                    None,
+                )
+                or next(
+                    (el for el in setup_tree.get("elements", [])
+                     if el.get("label") == "Ultrasonic Approach"),
+                    None,
+                )
+            )
+            if ultra_row is None:
+                raise RuntimeError("'Ultrasonic Approach' row not found in qa.ui_tree")
+            if setup_snap.get("presence_ultrasonic") is not True:
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=ultra_row["ref"], settle_ms=220)
+
+            toggled_snap = client.call(
+                "qa.wait_for",
+                presence_dark_sleep=True,
+                presence_ultrasonic=True,
+                timeout_ms=3000,
+            )["snapshot"]
+            check(
+                "11-presence-setup-toggles",
+                toggled_snap.get("presence_setup_open") is True
+                and toggled_snap.get("presence_dark_sleep") is True
+                and toggled_snap.get("presence_ultrasonic") is True
+                and toggled_snap.get("presence_ultrasonic_active") is False,
+                f"dark_sleep={toggled_snap.get('presence_dark_sleep')} ultrasonic={toggled_snap.get('presence_ultrasonic')} ultra_active={toggled_snap.get('presence_ultrasonic_active')}",
+            )
+
+            close_tree = client.call("qa.ui_tree")
+            done_btn = (
+                next(
+                    (el for el in close_tree.get("elements", [])
+                     if "presence-done-touch" in el.get("id", "")),
+                    None,
+                )
+                or next(
+                    (el for el in close_tree.get("elements", [])
+                     if el.get("label") == "Done"),
+                    None,
+                )
+            )
+            if done_btn is None:
+                raise RuntimeError("Presence Setup 'Done' button not found in qa.ui_tree")
+            client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=240)
+            client.call("qa.wait_for", presence_setup_open=False, timeout_ms=3000)
+
+            # 2. Return to Clock and inject Near approach -> verify glance pill visually.
+            reset_clock()
+            client.call("qa.presence", action="inject", zone="near", distance_m=0.72)
+            near_snap = client.call(
+                "qa.wait_for",
+                page="home",
+                presence_near=True,
+                presence_zone="near",
+                timeout_ms=3000,
+            )["snapshot"]
+            grab("24-presence-near-clock", annotate=True, expect_non_black=0.02)
+            check(
+                "11-presence-near-approach-pill",
+                near_snap.get("presence_near") is True and near_snap.get("presence_zone") == "near",
+                f"near={near_snap.get('presence_near')} zone={near_snap.get('presence_zone')}",
+            )
+
+            # 3. Away + low lux -> soft sleep (screen_off == True).
+            client.call("qa.presence", action="inject", zone="away", lux=0.2)
+            away_snap = client.call(
+                "qa.wait_for",
+                presence_zone="away",
+                screen_off=True,
+                timeout_ms=3000,
+            )["snapshot"]
+            check(
+                "11-presence-away-dark-sleep",
+                away_snap.get("presence_zone") == "away"
+                and away_snap.get("screen_off") is True
+                and away_snap.get("presence_dark_room") is True,
+                f"zone={away_snap.get('presence_zone')} screen_off={away_snap.get('screen_off')} dark_room={away_snap.get('presence_dark_room')}",
+            )
+
+            # 4. Sleep focus lockout: Near must NOT wake screen or show approach pill.
+            client.call("focus.set", mode="sleep")
+            client.call("qa.wait_for", focus_mode="sleep", timeout_ms=3000)
+            sleep_near_res = client.call("qa.presence", action="inject", zone="near", distance_m=0.6)
+            sleep_near = sleep_near_res["snapshot"]
+            check(
+                "11-presence-sleep-focus-lockout",
+                sleep_near.get("presence_near") is False and sleep_near.get("screen_off") is True,
+                f"near={sleep_near.get('presence_near')} screen_off={sleep_near.get('screen_off')}",
+            )
+
+            # 5. Still in Sleep focus: Wave triggers dim peek (screen_off == False).
+            client.call("qa.presence", action="inject", zone="wave")
+            wave_peek = client.call(
+                "qa.wait_for",
+                presence_dim_peek=True,
+                screen_off=False,
+                timeout_ms=3000,
+            )["snapshot"]
+            check(
+                "11-presence-sleep-wave-dim-peek",
+                wave_peek.get("presence_dim_peek") is True and wave_peek.get("screen_off") is False,
+                f"dim_peek={wave_peek.get('presence_dim_peek')} screen_off={wave_peek.get('screen_off')}",
+            )
+
+            # 6. Reset override and Focus.
+            client.call("qa.presence", action="reset")
+            client.call("focus.set", mode="off")
+            client.call("qa.wait_for", focus_mode="off", screen_off=False, timeout_ms=3000)
+
         if unit01:
             with collect_workflow("unit01-kms-character-latency"):
                 reset_clock()
@@ -3324,6 +3488,8 @@ def run_workflows(
                 cleanup_calls.append(("cameras.close", {}))
             if test_screensaver_active:
                 cleanup_calls.append(("screensaver.stop", {}))
+            if test_presence_active:
+                cleanup_calls.append(("qa.presence", {"action": "reset"}))
             for cleanup_tool, cleanup_args in cleanup_calls:
                 try:
                     client.call(cleanup_tool, **cleanup_args)
@@ -3340,6 +3506,9 @@ def run_workflows(
                         "screensaver_enabled", "screensaver_idle_seconds", "screensaver_slide_seconds",
                         "screensaver_style", "screensaver_album_mix", "screensaver_show_clock",
                         "screensaver_show_caption", "screensaver_on_this_day",
+                        "presence_auto_wake", "presence_dark_sleep", "presence_wave_gestures",
+                        "presence_ultrasonic", "presence_ultrasonic_pet_pause",
+                        "presence_empty_sleep_secs",
                     )
                     if key in settings_before
                 }
@@ -3378,6 +3547,9 @@ def run_workflows(
                             "screensaver_enabled", "screensaver_idle_seconds", "screensaver_slide_seconds",
                             "screensaver_style", "screensaver_album_mix", "screensaver_show_clock",
                             "screensaver_show_caption", "screensaver_on_this_day",
+                            "presence_auto_wake", "presence_dark_sleep", "presence_wave_gestures",
+                            "presence_ultrasonic", "presence_ultrasonic_pet_pause",
+                            "presence_empty_sleep_secs",
                         )
                         if key in settings_before
                     )

@@ -132,6 +132,7 @@ pub(crate) struct CapThreadCfg {
     pub pick: ChannelPick,
     pub agc: Option<Agc>,
     pub aec: Option<(Aec3, Arc<AecRefBus>)>,
+    pub ultrasonic: Option<Arc<crate::ultrasonic::UltrasonicShared>>,
 }
 
 pub(crate) fn capture_thread(
@@ -205,8 +206,18 @@ fn capture_loop(
     events: &EventSink,
 ) -> Result<(), crate::Error> {
     let ch = be.channels();
+    let cap_rate = be.sample_rate();
     let mut buf = vec![0i16; be.period_frames() * ch];
-    let mut chunks = Rechunker::new(cfg.pick);
+    let mut decimator =
+        (cap_rate != crate::CAPTURE_RATE).then(|| crate::apm::Decimator48To16::new(cap_rate));
+    let mut chunks = Rechunker::new(if decimator.is_some() {
+        ChannelPick::Left
+    } else {
+        cfg.pick
+    });
+    let mut picked_raw = Vec::new();
+    let mut dec_f32 = Vec::new();
+    let mut dec_i16 = Vec::new();
     let mut index = 0u64;
     let mut dropped_total = 0u64;
     let mut reported_dropped = 0u64;
@@ -216,7 +227,26 @@ fn capture_loop(
 
     while !stop.load(Ordering::Relaxed) {
         be.read(&mut buf)?;
-        chunks.push(&buf, ch);
+        if cap_rate == crate::OUTPUT_RATE
+            && let Some(us) = cfg.ultrasonic.as_ref()
+        {
+            us.process_capture_48k(&buf, ch);
+        }
+        if let Some(dec) = decimator.as_mut() {
+            picked_raw.clear();
+            picked_raw.extend(buf.chunks_exact(ch.max(1)).map(|f| pick_frame(f, cfg.pick)));
+            dec_f32.clear();
+            dec.push_interleaved(&picked_raw, 1, &mut dec_f32);
+            dec_i16.clear();
+            dec_i16.extend(
+                dec_f32
+                    .iter()
+                    .map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16),
+            );
+            chunks.push(&dec_i16, 1);
+        } else {
+            chunks.push(&buf, ch);
+        }
         while let Some(mut samples) = chunks.next_frame() {
             if let Some(i) = inject.as_mut() {
                 i.replace(&mut samples);

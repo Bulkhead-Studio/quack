@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! Automatic brightness from the ambient light sensor (Andrea, 2026-11-04: at night in a dark
-//! room the screen was far too bright).
+//! Automatic brightness and 16-bit Active Force proximity on the Vishay VCNL4200 (ADR 0029).
 //!
 //! The ThinkSmart View has a Vishay VCNL4200 (light and proximity) at 0x51 on the sensor I²C bus,
 //! with the kernel's `vcnl4000` driver bound to it (thinksmart-view-debian, driver/vcnl4000).
 //! Reading `in_illuminance_raw` through the driver powers the proximity part too (its runtime PM
 //! switches both on for 2 s), and the proximity IR LED glows faintly red: polling it every 2 s
-//! would keep the LED on. So the body reads only the light part straight from the chip over
-//! `/dev/i2c-N` (as rickx's daemon does): it switches the ALS on in `ALS_CONF` (the proximity
-//! part stays shut down) and reads `ALS_DATA`. The driver touches the chip only when someone
-//! reads it through sysfs, which nobody does. packaging/home-companion.service lets group `home-companion` use the bus.
+//! would keep the LED on. So the body reads directly from the chip over `/dev/i2c-N`: it keeps
+//! the ALS on in `ALS_CONF`, and only fires single-shot Active Force proximity pulses (`PS_AF = 1`,
+//! `PS_TRIG = 1`, `PS_HD = 1`) before returning `PS_SD = 1` so the IR LED stays dark between pulses.
 //!
 //! Lux become the two backlight levels (`idle`, `active`) on a curve through three points
 //! (dark, a lit room, daylight), interpolated on log(lux). The reading is smoothed (a moving
@@ -19,19 +17,45 @@
 //! [`HYSTERESIS`] decades from the last change, so a passing shadow does nothing; the backlight
 //! fades to the new levels (backlight.rs, `Fade`).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use super::backlight::Levels;
 
 /// VCNL4200 registers (16-bit, little endian).
-const ALS_CONF: u8 = 0x00;
-const ALS_DATA: u8 = 0x09;
-const PS_CONF1: u8 = 0x03;
+pub const ALS_CONF: u8 = 0x00;
+pub const PS_CONF1_2: u8 = 0x03;
+pub const PS_CONF3_MS: u8 = 0x04;
+pub const PS_CANC: u8 = 0x05;
+pub const PS_DATA: u8 = 0x08;
+pub const ALS_DATA: u8 = 0x09;
+pub const VCNL4200_ID: u8 = 0x0E;
+
 const ADDRESS: u16 = 0x51;
 const I2C_SLAVE_FORCE: u64 = 0x0706;
+
+// PS_CONF1_2 (0x03) bit masks.
+const PS_SD_BIT: u16 = 1 << 0;
+const PS_IT_MASK: u16 = 0b111 << 1;
+const PS_HD_BIT: u16 = 1 << 11;
+
+// PS_CONF3_MS (0x04) bit masks.
+const PS_SC_ADV_BIT: u16 = 1 << 0;
+const PS_TRIG_BIT: u16 = 1 << 2;
+const PS_AF_BIT: u16 = 1 << 3;
+const PS_MPS_SHIFT: u16 = 5;
+const PS_MPS_MASK: u16 = 0b11 << PS_MPS_SHIFT;
+const LED_I_SHIFT: u16 = 8;
+const LED_I_MASK: u16 = 0b111 << LED_I_SHIFT;
+const PS_SPO_BIT: u16 = 1 << 12;
+
+/// Default delay after `PS_TRIG = 1` before reading `PS_DATA` (`9T` integration completes < 5 ms).
+const ACTIVE_FORCE_SETTLE: Duration = Duration::from_millis(10);
 
 /// The light changes the levels only past this many decades (about ×1.6) from the last change.
 pub const HYSTERESIS: f32 = 0.2;
@@ -54,6 +78,25 @@ pub fn lux() -> Option<(u32, f32)> {
     match LUX.load(Ordering::Relaxed) {
         u32::MAX => None,
         b => Some((seq, f32::from_bits(b))),
+    }
+}
+
+/// The newest 16-bit Active Force proximity counts (`u32::MAX`: none yet); written by the sensor thread.
+static PROX_RAW: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Proximity readings so far (the UI feeds each one once).
+static PROX_SEQ: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_proximity_raw(counts: u16) {
+    PROX_RAW.store(u32::from(counts), Ordering::Relaxed);
+    PROX_SEQ.fetch_add(1, Ordering::Release);
+}
+
+/// The newest 16-bit proximity counts and sequence number.
+pub fn proximity_raw() -> Option<(u32, u16)> {
+    let seq = PROX_SEQ.load(Ordering::Acquire);
+    match PROX_RAW.load(Ordering::Relaxed) {
+        u32::MAX => None,
+        v => Some((seq, v as u16)),
     }
 }
 
@@ -173,12 +216,354 @@ impl Auto {
     }
 }
 
-/// The light part of the VCNL4200, read over I²C.
-pub struct Als {
-    bus: File,
-    path: PathBuf,
-    /// Lux per count for the integration time set in ALS_CONF.
+/// Abstract 16-bit SMBus word bus for VCNL4200 (hardware I²C or deterministic mock).
+pub trait Vcnl4200Bus: Send {
+    fn read_word(&self, reg: u8) -> std::io::Result<u16>;
+    fn write_word(&self, reg: u8, val: u16) -> std::io::Result<()>;
+}
+
+/// Linux `/dev/i2c-N` SMBus word transport targeting VCNL4200 (`0x51`).
+pub struct LinuxI2cBus {
+    file: File,
+}
+
+impl LinuxI2cBus {
+    /// Open `/dev/i2c-N` and bind `I2C_SLAVE_FORCE` to address `0x51`.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let fd = file.as_raw_fd();
+        // SAFETY: plain ioctl on our fd; the kernel vcnl4000 driver is bound, hence FORCE.
+        if unsafe { libc::ioctl(fd, I2C_SLAVE_FORCE as _, ADDRESS as libc::c_ulong) } < 0 {
+            return Err(format!(
+                "{}: address 0x51: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Vcnl4200Bus for LinuxI2cBus {
+    fn read_word(&self, reg: u8) -> std::io::Result<u16> {
+        let mut d = [0u8; 4];
+        smbus(self.file.as_raw_fd(), true, reg, &mut d)?;
+        Ok(u16::from_le_bytes([d[0], d[1]]))
+    }
+
+    fn write_word(&self, reg: u8, val: u16) -> std::io::Result<()> {
+        let bytes = val.to_le_bytes();
+        let mut w = [bytes[0], bytes[1], 0, 0];
+        smbus(self.file.as_raw_fd(), false, reg, &mut w)
+    }
+}
+
+#[derive(Debug)]
+struct MockVcnl4200State {
+    regs: BTreeMap<u8, u16>,
+    ps_data: VecDeque<u16>,
+    trig_count: usize,
+}
+
+/// Deterministic in-memory VCNL4200 mock for unit tests and offline CLI probes.
+pub struct MockVcnl4200 {
+    state: Mutex<MockVcnl4200State>,
+}
+
+impl Default for MockVcnl4200 {
+    fn default() -> Self {
+        let mut regs = BTreeMap::new();
+        regs.insert(ALS_CONF, 0x0001); // ALS_SD = 1 initially
+        regs.insert(PS_CONF1_2, PS_SD_BIT); // PS_SD = 1 initially
+        regs.insert(PS_CONF3_MS, 0x0000);
+        regs.insert(PS_CANC, 0x0000);
+        regs.insert(PS_DATA, 0x0000);
+        regs.insert(ALS_DATA, 2500); // ~60 lux at IT=0
+        regs.insert(VCNL4200_ID, 0x0105);
+        Self {
+            state: Mutex::new(MockVcnl4200State {
+                regs,
+                ps_data: VecDeque::new(),
+                trig_count: 0,
+            }),
+        }
+    }
+}
+
+impl MockVcnl4200 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Push scripted 16-bit `PS_DATA` samples returned sequentially on each `PS_TRIG`.
+    pub fn push_ps_data(&self, samples: &[u16]) {
+        let mut guard = self.state.lock().unwrap();
+        guard.ps_data.extend(samples.iter().copied());
+    }
+
+    /// Override a raw register value (e.g., `ALS_DATA`, `VCNL4200_ID`, `ALS_CONF`).
+    pub fn set_reg(&self, reg: u8, val: u16) {
+        self.state.lock().unwrap().regs.insert(reg, val);
+    }
+
+    /// Read back a register without altering state.
+    pub fn reg(&self, reg: u8) -> Option<u16> {
+        self.state.lock().unwrap().regs.get(&reg).copied()
+    }
+
+    /// Number of Active Force triggers (`PS_TRIG = 1`) observed.
+    pub fn trig_count(&self) -> usize {
+        self.state.lock().unwrap().trig_count
+    }
+}
+
+impl Vcnl4200Bus for MockVcnl4200 {
+    fn read_word(&self, reg: u8) -> std::io::Result<u16> {
+        let guard = self.state.lock().unwrap();
+        Ok(guard.regs.get(&reg).copied().unwrap_or(0))
+    }
+
+    fn write_word(&self, reg: u8, val: u16) -> std::io::Result<()> {
+        let mut guard = self.state.lock().unwrap();
+        if reg == PS_CONF3_MS && (val & PS_TRIG_BIT) != 0 {
+            guard.trig_count += 1;
+            if let Some(sample) = guard.ps_data.pop_front() {
+                guard.regs.insert(PS_DATA, sample);
+            }
+            // Hardware self-clears PS_TRIG after starting the single-shot pulse.
+            guard.regs.insert(reg, val & !PS_TRIG_BIT);
+        } else {
+            guard.regs.insert(reg, val);
+        }
+        Ok(())
+    }
+}
+
+/// Summary returned by [`Als::probe_vcnl4200`] / [`Vcnl4200Device::probe_vcnl4200`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vcnl4200ProbeResult {
+    pub chip_id: Option<u16>,
+    pub lux: Option<f32>,
+    pub samples_16bit: Vec<u16>,
+    pub min_counts: u16,
+    pub median_counts: u16,
+    pub max_counts: u16,
+    pub ir_led_off_after_probe: bool,
+}
+
+fn map_led_ma(led_ma: u16) -> u16 {
+    match led_ma {
+        0..=62 => 0,     // 50 mA
+        63..=87 => 1,    // 75 mA
+        88..=109 => 2,   // 100 mA
+        110..=129 => 3,  // 120 mA
+        130..=149 => 4,  // 140 mA
+        150..=169 => 5,  // 160 mA
+        170..=189 => 6,  // 180 mA
+        190.. => 7,      // 200 mA (0b111)
+    }
+}
+
+fn map_pulses(pulses: u8) -> u16 {
+    match pulses {
+        0..=1 => 0, // 1 pulse
+        2 => 1,     // 2 pulses
+        3..=4 => 2, // 4 pulses
+        _ => 3,     // 8 pulses
+    }
+}
+
+fn map_integration_t(integration_t: u8) -> u16 {
+    match integration_t {
+        0 | 1 => 0b000, // 1T
+        2 => 0b001,     // 1.5T / 2T step
+        3 => 0b010,     // 2T / 3T step
+        4 => 0b011,     // 4T
+        5 | 6 => 0b100, // 5T-6T
+        7 => 0b101,     // 7T
+        8 => 0b110,     // 8T
+        9.. => 0b111,   // 9T
+    }
+}
+
+/// High-level 16-bit VCNL4200 ALS + Active Force proximity driver over any [`Vcnl4200Bus`].
+pub struct Vcnl4200Device<B: Vcnl4200Bus> {
+    bus: Mutex<B>,
+    ps_lock: Mutex<()>,
     scale: f32,
+    ps_configured: Mutex<bool>,
+}
+
+impl<B: Vcnl4200Bus> Vcnl4200Device<B> {
+    /// Initialize ALS on `bus` (leaving proximity shut down with `PS_SD = 1`).
+    pub fn open_with_bus(bus: B) -> Result<Self, String> {
+        let conf = bus
+            .read_word(ALS_CONF)
+            .map_err(|e| format!("ALS_CONF: {e}"))?;
+        let it = (conf >> 6) & 3;
+        if conf & 1 != 0 {
+            bus.write_word(ALS_CONF, conf & !1)
+                .map_err(|e| format!("ALS_CONF: {e}"))?;
+        }
+        Ok(Self {
+            bus: Mutex::new(bus),
+            ps_lock: Mutex::new(()),
+            scale: 0.024 / (1 << it) as f32,
+            ps_configured: Mutex::new(false),
+        })
+    }
+
+    pub fn bus(&self) -> &Mutex<B> {
+        &self.bus
+    }
+
+    /// Read the VCNL4200 chip ID register (`0x0E`).
+    pub fn read_chip_id(&self) -> Option<u16> {
+        self.bus.lock().unwrap().read_word(VCNL4200_ID).ok()
+    }
+
+    /// The proximity part is shut down (`PS_SD`): its IR LED is off.
+    pub fn proximity_off(&self) -> Option<bool> {
+        let conf = self.bus.lock().unwrap().read_word(PS_CONF1_2).ok()?;
+        Some(conf & PS_SD_BIT != 0)
+    }
+
+    /// Read ambient illuminance in lux, re-enabling ALS if the kernel driver shut it down.
+    pub fn read_lux(&self) -> Option<f32> {
+        let bus = self.bus.lock().unwrap();
+        let conf = bus.read_word(ALS_CONF).ok()?;
+        if conf & 1 != 0 {
+            bus.write_word(ALS_CONF, conf & !1).ok()?;
+            return None;
+        }
+        let raw = bus.read_word(ALS_DATA).ok()?;
+        Some(raw as f32 * self.scale)
+    }
+
+    /// Configure 16-bit Active Force single-shot proximity while keeping `PS_SD = 1` (IR LED off).
+    pub fn configure_proximity_active_force(
+        &self,
+        led_ma: u16,
+        pulses: u8,
+        integration_t: u8,
+    ) -> std::io::Result<()> {
+        let _ps = self.ps_lock.lock().unwrap();
+        let bus = self.bus.lock().unwrap();
+
+        let it_bits = (map_integration_t(integration_t) << 1) & PS_IT_MASK;
+        // PS_DUTY = 0 (1/160), PS_HD = 1 (16-bit output), PS_SD = 1 (IR LED off at rest).
+        let conf1_2 = PS_HD_BIT | it_bits | PS_SD_BIT;
+        bus.write_word(PS_CONF1_2, conf1_2)?;
+
+        let mps_bits = (map_pulses(pulses) << PS_MPS_SHIFT) & PS_MPS_MASK;
+        let led_bits = (map_led_ma(led_ma) << LED_I_SHIFT) & LED_I_MASK;
+        // PS_AF = 1 (Active Force), PS_SC_ADV = 1 (2x sunlight cancellation), PS_SPO = 0.
+        let conf3_ms = (led_bits | mps_bits | PS_AF_BIT | PS_SC_ADV_BIT) & !PS_SPO_BIT;
+        bus.write_word(PS_CONF3_MS, conf3_ms)?;
+
+        *self.ps_configured.lock().unwrap() = true;
+        Ok(())
+    }
+
+    /// Write the cover-glass crosstalk cancellation baseline into `PS_CANC` (`0x05`).
+    pub fn set_crosstalk_cancellation(&self, baseline_counts: u16) -> std::io::Result<()> {
+        self.bus.lock().unwrap().write_word(PS_CANC, baseline_counts)
+    }
+
+    /// Force proximity into shutdown (`PS_SD = 1` in `0x03`) so the IR LED stays dark.
+    pub fn set_proximity_shutdown(&self) -> std::io::Result<()> {
+        let _ps = self.ps_lock.lock().unwrap();
+        let bus = self.bus.lock().unwrap();
+        let conf1_2 = bus.read_word(PS_CONF1_2)?;
+        bus.write_word(PS_CONF1_2, conf1_2 | PS_SD_BIT)
+    }
+
+    /// Trigger one Active Force 16-bit proximity pulse, wait 10 ms, read `PS_DATA`, and shut down.
+    pub fn trigger_and_read_proximity(&self) -> Option<u16> {
+        self.trigger_and_read_proximity_with_delay(ACTIVE_FORCE_SETTLE)
+    }
+
+    /// Trigger one Active Force 16-bit proximity pulse with a custom settle delay (e.g. `ZERO` in tests).
+    pub fn trigger_and_read_proximity_with_delay(&self, delay: Duration) -> Option<u16> {
+        let _ps = self.ps_lock.lock().unwrap();
+        let (conf1_2_base, conf3_ms_base) = {
+            let bus = self.bus.lock().unwrap();
+            let conf1_2 = (bus.read_word(PS_CONF1_2).ok()? | PS_HD_BIT) & !PS_SD_BIT;
+            bus.write_word(PS_CONF1_2, conf1_2).ok()?;
+
+            let conf3_ms = bus.read_word(PS_CONF3_MS).ok()? | PS_AF_BIT | PS_TRIG_BIT;
+            bus.write_word(PS_CONF3_MS, conf3_ms).ok()?;
+            (conf1_2, conf3_ms)
+        };
+
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+
+        let bus = self.bus.lock().unwrap();
+        let sample = bus.read_word(PS_DATA).ok();
+        let _ = bus.write_word(PS_CONF3_MS, conf3_ms_base & !PS_TRIG_BIT);
+        // Always restore PS_SD = 1 even if PS_DATA read failed so the IR LED never stays on.
+        let shutdown_ok = bus.write_word(PS_CONF1_2, conf1_2_base | PS_SD_BIT).is_ok();
+        if !shutdown_ok {
+            return None;
+        }
+        sample
+    }
+
+    /// Probe chip ID, ambient lux, and `samples` Active Force 16-bit readings, guaranteeing `PS_SD = 1`.
+    pub fn probe_vcnl4200(&self, samples: usize) -> Vcnl4200ProbeResult {
+        self.probe_vcnl4200_with_delay(samples, ACTIVE_FORCE_SETTLE)
+    }
+
+    /// Variant of [`Self::probe_vcnl4200`] with configurable settle delay for deterministic tests.
+    pub fn probe_vcnl4200_with_delay(&self, samples: usize, delay: Duration) -> Vcnl4200ProbeResult {
+        let chip_id = self.read_chip_id();
+        let lux = self.read_lux();
+        if !*self.ps_configured.lock().unwrap() {
+            let _ = self.configure_proximity_active_force(200, 8, 9);
+        }
+
+        let mut samples_16bit = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            if let Some(val) = self.trigger_and_read_proximity_with_delay(delay) {
+                samples_16bit.push(val);
+            }
+        }
+        let _ = self.set_proximity_shutdown();
+
+        let (min_counts, median_counts, max_counts) = if samples_16bit.is_empty() {
+            (0, 0, 0)
+        } else {
+            let mut sorted = samples_16bit.clone();
+            sorted.sort_unstable();
+            let min = sorted[0];
+            let max = sorted[sorted.len() - 1];
+            let median = sorted[sorted.len() / 2];
+            (min, median, max)
+        };
+        let ir_led_off_after_probe = self.proximity_off().unwrap_or(false);
+
+        Vcnl4200ProbeResult {
+            chip_id,
+            lux,
+            samples_16bit,
+            min_counts,
+            median_counts,
+            max_counts,
+            ir_led_off_after_probe,
+        }
+    }
+}
+
+/// The VCNL4200 ALS + Active Force proximity sensor over `/dev/i2c-N`.
+pub struct Als {
+    device: Vcnl4200Device<LinuxI2cBus>,
+    path: PathBuf,
 }
 
 /// `/dev/i2c-N` of the light sensor: the bus of the IIO device named `vcnl4000`.
@@ -228,34 +613,11 @@ fn smbus(fd: i32, read: bool, reg: u8, data: &mut [u8; 4]) -> std::io::Result<()
 impl Als {
     /// Opens the bus, switches the light part on (the proximity part is left as it is: off).
     pub fn open(path: &Path) -> Result<Als, String> {
-        let bus = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let fd = bus.as_raw_fd();
-        // SAFETY: plain ioctl on our fd; the driver is bound, hence FORCE.
-        if unsafe { libc::ioctl(fd, I2C_SLAVE_FORCE as _, ADDRESS as libc::c_ulong) } < 0 {
-            return Err(format!(
-                "{}: address 0x51: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mut d = [0u8; 4];
-        smbus(fd, true, ALS_CONF, &mut d).map_err(|e| format!("ALS_CONF: {e}"))?;
-        let conf = u16::from_le_bytes([d[0], d[1]]);
-        let it = (conf >> 6) & 3;
-        if conf & 1 != 0 {
-            // ALS_SD set: switch the light part on.
-            let on = (conf & !1).to_le_bytes();
-            let mut w = [on[0], on[1], 0, 0];
-            smbus(fd, false, ALS_CONF, &mut w).map_err(|e| format!("ALS_CONF: {e}"))?;
-        }
+        let bus = LinuxI2cBus::open(path)?;
+        let device = Vcnl4200Device::open_with_bus(bus)?;
         Ok(Als {
-            bus,
+            device,
             path: path.to_path_buf(),
-            scale: 0.024 / (1 << it) as f32,
         })
     }
 
@@ -265,28 +627,48 @@ impl Als {
 
     /// The proximity part is shut down (`PS_SD`): its IR LED is off.
     pub fn proximity_off(&self) -> Option<bool> {
-        let mut d = [0u8; 4];
-        smbus(self.bus.as_raw_fd(), true, PS_CONF1, &mut d).ok()?;
-        Some(d[0] & 1 != 0)
+        self.device.proximity_off()
     }
 
     pub fn read_lux(&self) -> Option<f32> {
-        let fd = self.bus.as_raw_fd();
-        let mut d = [0u8; 4];
-        // Switched off by the driver meanwhile (someone read it through sysfs): on again.
-        smbus(fd, true, ALS_CONF, &mut d).ok()?;
-        if d[0] & 1 != 0 {
-            let mut w = [d[0] & !1, d[1], 0, 0];
-            smbus(fd, false, ALS_CONF, &mut w).ok()?;
-            return None;
-        }
-        smbus(fd, true, ALS_DATA, &mut d).ok()?;
-        Some(u16::from_le_bytes([d[0], d[1]]) as f32 * self.scale)
+        self.device.read_lux()
+    }
+
+    pub fn configure_proximity_active_force(
+        &self,
+        led_ma: u16,
+        pulses: u8,
+        integration_t: u8,
+    ) -> std::io::Result<()> {
+        self.device
+            .configure_proximity_active_force(led_ma, pulses, integration_t)
+    }
+
+    pub fn set_crosstalk_cancellation(&self, baseline_counts: u16) -> std::io::Result<()> {
+        self.device.set_crosstalk_cancellation(baseline_counts)
+    }
+
+    pub fn trigger_and_read_proximity(&self) -> Option<u16> {
+        self.device.trigger_and_read_proximity()
+    }
+
+    pub fn trigger_and_read_proximity_with_delay(&self, delay: Duration) -> Option<u16> {
+        self.device.trigger_and_read_proximity_with_delay(delay)
+    }
+
+    pub fn set_proximity_shutdown(&self) -> std::io::Result<()> {
+        self.device.set_proximity_shutdown()
+    }
+
+    pub fn probe_vcnl4200(&self, samples: usize) -> Vcnl4200ProbeResult {
+        self.device.probe_vcnl4200(samples)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -330,5 +712,115 @@ mod tests {
         let dark = changed.expect("levels change in the dark");
         assert!(dark.active < first.active);
         assert_eq!(a.levels(), Some(dark));
+    }
+
+    #[test]
+    fn vcnl4200_active_force_configures_exact_16bit_registers_and_keeps_led_off() {
+        let mock = MockVcnl4200::new();
+        let dev = Vcnl4200Device::open_with_bus(mock).unwrap();
+
+        // Opening enables ALS (ALS_SD = 0) and leaves proximity off (PS_SD = 1).
+        assert_eq!(dev.proximity_off(), Some(true));
+        {
+            let bus = dev.bus().lock().unwrap();
+            assert_eq!(bus.reg(ALS_CONF).unwrap() & 1, 0);
+        }
+
+        dev.configure_proximity_active_force(200, 8, 9).unwrap();
+        let (conf1_2, conf3_ms) = {
+            let bus = dev.bus().lock().unwrap();
+            (
+                bus.reg(PS_CONF1_2).unwrap(),
+                bus.reg(PS_CONF3_MS).unwrap(),
+            )
+        };
+
+        // PS_HD = 1 (bit 11), PS_IT = 9T (0b111 << 1), PS_DUTY = 0, PS_SD = 1 (bit 0).
+        assert_ne!(conf1_2 & PS_HD_BIT, 0, "PS_HD must be 1 for 16-bit output");
+        assert_eq!(conf1_2 & PS_IT_MASK, 0b111 << 1, "PS_IT must be 9T");
+        assert_ne!(conf1_2 & PS_SD_BIT, 0, "PS_SD must remain 1 at rest");
+        assert_eq!(conf1_2, 0x080F);
+
+        // PS_AF = 1 (bit 3), PS_MPS = 8 pulses (0b11 << 5), PS_SC_ADV = 1 (bit 0),
+        // LED_I = 200 mA (0b111 << 8), PS_SPO = 0 (bit 12).
+        assert_ne!(conf3_ms & PS_AF_BIT, 0, "PS_AF must be enabled");
+        assert_eq!(conf3_ms & PS_MPS_MASK, 0b11 << 5);
+        assert_ne!(conf3_ms & PS_SC_ADV_BIT, 0);
+        assert_eq!(conf3_ms & LED_I_MASK, 0b111 << 8);
+        assert_eq!(conf3_ms & PS_SPO_BIT, 0);
+        assert_eq!(conf3_ms, 0x0769);
+    }
+
+    #[test]
+    fn vcnl4200_active_force_single_shot_reads_16bit_sample_and_shuts_down() {
+        let mock = MockVcnl4200::new();
+        mock.push_ps_data(&[1842, 4096]);
+        let dev = Vcnl4200Device::open_with_bus(mock).unwrap();
+        dev.configure_proximity_active_force(200, 8, 9).unwrap();
+
+        let first = dev.trigger_and_read_proximity_with_delay(Duration::ZERO);
+        assert_eq!(first, Some(1842));
+        assert_eq!(dev.proximity_off(), Some(true));
+        assert_eq!(dev.bus().lock().unwrap().trig_count(), 1);
+
+        let second = dev.trigger_and_read_proximity_with_delay(Duration::ZERO);
+        assert_eq!(second, Some(4096));
+        assert_eq!(dev.proximity_off(), Some(true));
+        assert_eq!(dev.bus().lock().unwrap().trig_count(), 2);
+
+        // Explicit shutdown leaves PS_SD = 1 while keeping PS_HD = 1.
+        dev.set_proximity_shutdown().unwrap();
+        assert_eq!(dev.proximity_off(), Some(true));
+        assert_ne!(
+            dev.bus().lock().unwrap().reg(PS_CONF1_2).unwrap() & PS_HD_BIT,
+            0
+        );
+    }
+
+    #[test]
+    fn vcnl4200_crosstalk_cancellation_and_probe_summary() {
+        let mock = MockVcnl4200::new();
+        mock.set_reg(ALS_DATA, 1000);
+        mock.push_ps_data(&[320, 310, 335, 315, 325]);
+        let dev = Vcnl4200Device::open_with_bus(mock).unwrap();
+        dev.set_crosstalk_cancellation(142).unwrap();
+        assert_eq!(dev.bus().lock().unwrap().reg(PS_CANC), Some(142));
+
+        let probe = dev.probe_vcnl4200_with_delay(5, Duration::ZERO);
+        assert_eq!(probe.chip_id, Some(0x0105));
+        assert!((probe.lux.unwrap() - 24.0).abs() < 0.01);
+        assert_eq!(probe.samples_16bit, vec![320, 310, 335, 315, 325]);
+        assert_eq!(probe.min_counts, 310);
+        assert_eq!(probe.median_counts, 320);
+        assert_eq!(probe.max_counts, 335);
+        assert!(probe.ir_led_off_after_probe);
+        assert_eq!(dev.proximity_off(), Some(true));
+    }
+
+    #[test]
+    fn vcnl4200_concurrent_read_lux_and_proximity_do_not_interfere() {
+        let mock = MockVcnl4200::new();
+        mock.set_reg(ALS_DATA, 500);
+        mock.push_ps_data(&[100; 32]);
+        let dev = Arc::new(Vcnl4200Device::open_with_bus(mock).unwrap());
+        dev.configure_proximity_active_force(200, 8, 9).unwrap();
+
+        let lux_dev = Arc::clone(&dev);
+        let lux_handle = std::thread::spawn(move || {
+            for _ in 0..32 {
+                let lux = lux_dev.read_lux().unwrap();
+                assert!((lux - 12.0).abs() < 0.01);
+            }
+        });
+
+        for _ in 0..32 {
+            assert_eq!(
+                dev.trigger_and_read_proximity_with_delay(Duration::ZERO),
+                Some(100)
+            );
+        }
+        lux_handle.join().unwrap();
+        assert_eq!(dev.proximity_off(), Some(true));
+        assert_eq!(dev.bus().lock().unwrap().trig_count(), 32);
     }
 }

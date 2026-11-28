@@ -12,7 +12,9 @@
 //! A sound started in reaction to a captured frame therefore lands a fixed, small distance
 //! after that frame in the output file, whatever the machine's speed.
 
-use super::{Capture, Opened, Pacer, Playback, StreamSpec, Xruns, capture_spec, playback_spec};
+use super::{
+    Capture, Opened, Pacer, Playback, StreamSpec, Xruns, capture_spec_with_rate, playback_spec,
+};
 use crate::{AudioConfig, CAPTURE_RATE, Error, OUTPUT_RATE, lock};
 use std::io;
 use std::path::Path;
@@ -59,8 +61,29 @@ pub(crate) fn open(
     capture: Option<&Path>,
     playback: Option<&Path>,
     realtime: bool,
+    prefer_48k_capture: bool,
     stop: Arc<AtomicBool>,
 ) -> Result<Opened, Error> {
+    let cap_rate = if prefer_48k_capture {
+        match capture {
+            None => OUTPUT_RATE,
+            Some(path) => match hound::WavReader::open(path) {
+                Ok(r) if r.spec().sample_rate == OUTPUT_RATE => OUTPUT_RATE,
+                Ok(r) => {
+                    log::warn!(
+                        "file capture {}: {} Hz (falling back to {} Hz)",
+                        path.display(),
+                        r.spec().sample_rate,
+                        CAPTURE_RATE
+                    );
+                    CAPTURE_RATE
+                }
+                Err(_) => CAPTURE_RATE,
+            },
+        }
+    } else {
+        CAPTURE_RATE
+    };
     let clock = (!realtime).then(|| {
         Arc::new(FileClock {
             written: Mutex::new(0),
@@ -70,15 +93,21 @@ pub(crate) fn open(
         })
     });
     let p = FilePlayback::new(playback, &playback_spec(cfg), realtime, clock.clone())?;
-    let c = FileCapture::new(capture, &capture_spec(cfg), realtime, clock)?;
+    let c = FileCapture::new(
+        capture,
+        &capture_spec_with_rate(cfg, cap_rate),
+        realtime,
+        clock,
+    )?;
     Ok(Opened {
         playback: Box::new(p),
         capture: Box::new(c),
         output_rate: OUTPUT_RATE,
         realtime,
         description: format!(
-            "file in {} out {}{}",
+            "file in {} ({} Hz) out {}{}",
             capture.map_or("(silence)".into(), |p| p.display().to_string()),
+            cap_rate,
             playback.map_or("(discarded)".into(), |p| p.display().to_string()),
             if realtime { "" } else { ", not real time" }
         ),
@@ -205,12 +234,13 @@ impl Playback for FilePlayback {
     }
 }
 
-/// Reads a 16 kHz WAV (mono or 2 ch, mapped to the configured channel count), then silence.
+/// Reads a WAV (mono or 2 ch, mapped to the configured channel count), then silence.
 pub(crate) struct FileCapture {
     samples: Vec<i16>,
     pos: usize,
     channels: usize,
     period: usize,
+    rate: u32,
     pacer: Pacer,
     clock: Option<Arc<FileClock>>,
     frames: u64,
@@ -226,10 +256,11 @@ impl FileCapture {
         let mut samples = Vec::new();
         if let Some(path) = path {
             let (s, rate, ch) = crate::wav::read_interleaved(path)?;
-            if rate != CAPTURE_RATE {
+            if rate != spec.rate {
                 return Err(Error::Unsupported(format!(
-                    "{}: {rate} Hz, the capture runs at {CAPTURE_RATE} Hz",
-                    path.display()
+                    "{}: {rate} Hz, the capture runs at {} Hz",
+                    path.display(),
+                    spec.rate
                 )));
             }
             if ch > 2 {
@@ -252,6 +283,7 @@ impl FileCapture {
             pos: 0,
             channels: spec.channels,
             period: spec.period_frames(),
+            rate: spec.rate,
             pacer: Pacer::new(spec.rate, 0, realtime),
             clock,
             frames: 0,
@@ -268,11 +300,15 @@ impl Capture for FileCapture {
         self.period
     }
 
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+
     fn read(&mut self, buf: &mut [i16]) -> io::Result<()> {
         let frames = (buf.len() / self.channels) as u64;
         if let Some(c) = &self.clock {
             // Never ahead of the playback: wait until it reached the end of this period.
-            let need = ((self.frames + frames) * c.out_rate as u64).div_ceil(CAPTURE_RATE as u64);
+            let need = ((self.frames + frames) * c.out_rate as u64).div_ceil(self.rate as u64);
             c.wait_for(need);
         }
         let n = buf.len().min(self.samples.len().saturating_sub(self.pos));

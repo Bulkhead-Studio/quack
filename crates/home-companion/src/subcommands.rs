@@ -164,6 +164,81 @@ pub fn check_config(cfg: &Config, source: &Source) -> Result<(), String> {
     Ok(())
 }
 
+/// Probes VCNL4200 Active Force IR proximity and/or 48 kHz ultrasonic sonar loop SNR,
+/// printing pretty JSON to stdout and guaranteeing `PS_SD = 1` (IR LED off) after probing.
+pub fn presence_probe(
+    cfg: &Config,
+    vcnl4200: bool,
+    ultrasound: bool,
+    simulate: bool,
+    hf_rolloff_db: f32,
+    samples: usize,
+) -> Result<(), String> {
+    let run_vcnl = vcnl4200 || !ultrasound;
+    let run_ultra = ultrasound || !vcnl4200;
+    let samples = samples.clamp(1, 256);
+    let mut report = serde_json::Map::new();
+    report.insert("simulate".into(), serde_json::json!(simulate));
+
+    if run_vcnl {
+        let vcnl_json = if simulate {
+            let mock = crate::ui::light::MockVcnl4200::new();
+            let seeded: Vec<u16> = (0..samples)
+                .map(|i| 180u16.saturating_add((i as u16) % 5))
+                .collect();
+            mock.push_ps_data(&seeded);
+            let dev = crate::ui::light::Vcnl4200Device::open_with_bus(mock)?;
+            let res = dev.probe_vcnl4200_with_delay(samples, Duration::ZERO);
+            serde_json::json!({
+                "bus": "simulated",
+                "chip_id": res.chip_id,
+                "lux": res.lux,
+                "samples_16bit": res.samples_16bit,
+                "min_counts": res.min_counts,
+                "median_counts": res.median_counts,
+                "max_counts": res.max_counts,
+                "ir_led_off_after_probe": res.ir_led_off_after_probe,
+            })
+        } else {
+            let bus = crate::ui::light::find_bus()
+                .ok_or_else(|| "VCNL4200 I2C bus not found (no vcnl4000 IIO device)".to_string())?;
+            let als = crate::ui::light::Als::open(&bus)?;
+            let res = als.probe_vcnl4200(samples);
+            let _ = als.set_proximity_shutdown();
+            serde_json::json!({
+                "bus": bus.display().to_string(),
+                "chip_id": res.chip_id,
+                "lux": res.lux,
+                "samples_16bit": res.samples_16bit,
+                "min_counts": res.min_counts,
+                "median_counts": res.median_counts,
+                "max_counts": res.max_counts,
+                "ir_led_off_after_probe": res.ir_led_off_after_probe,
+            })
+        };
+        report.insert("vcnl4200".into(), vcnl_json);
+    }
+
+    if run_ultra {
+        let ucfg = audio::UltrasonicConfig::default();
+        let ultra_report = if simulate {
+            audio::probe::ultrasonic_simulated_probe(&ucfg, hf_rolloff_db)
+        } else {
+            audio::probe::ultrasonic_loop_probe(&cfg.audio_config(), &ucfg)
+                .map_err(|e| format!("ultrasonic probe: {e}"))?
+        };
+        report.insert(
+            "ultrasound".into(),
+            serde_json::to_value(ultra_report).map_err(|e| e.to_string())?,
+        );
+    }
+
+    let out = serde_json::to_string_pretty(&serde_json::Value::Object(report))
+        .map_err(|e| e.to_string())?;
+    println!("{out}");
+    Ok(())
+}
+
 /// `home-companion ha-setup check|repair [ROW]|unlink`: Settings → Home Assistant from the shell (each
 /// row printed in the configured language as it changes).
 pub fn ha_setup(cfg: &Config, action: &str, row: Option<&str>) -> Result<(), String> {

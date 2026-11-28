@@ -67,6 +67,8 @@ pub enum WakeSource {
     Setup,
     /// The microphone's switch on the device was moved.
     MicSwitch,
+    /// Local auto-presence sensing (VCNL4200 IR proximity/wave, ultrasonic, or HA zone).
+    Presence,
 }
 
 /// Until when the screen is awake.

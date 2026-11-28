@@ -7,6 +7,7 @@
 //! code is generic over it.
 
 pub mod anim;
+pub mod auto_presence;
 pub mod backlight;
 pub mod bidi;
 pub mod camera;
@@ -344,6 +345,22 @@ pub struct QuackSettingsView {
     pub airplay_status: String,
     pub revision: i32,
     pub can_undo: bool,
+}
+
+/// Snapshot of ADR 0029 Auto Presence Sensing UI & setup sheet state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuackAutoPresenceView {
+    pub near: bool,
+    pub zone: String,
+    pub glance_label: String,
+    pub glance_action: String,
+    pub auto_wake: bool,
+    pub dark_sleep: bool,
+    pub wave_gestures: bool,
+    pub ultrasonic: bool,
+    pub ultrasonic_pet_pause: bool,
+    pub empty_sleep_secs: i32,
+    pub sensor_status: String,
 }
 
 /// One wake-word card on Settings → Wake Words (`page == "wake-words"`).
@@ -991,6 +1008,20 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_canvas_close(&self, f: impl Fn() + 'static);
     fn on_quack_canvas_save_pack(&self, f: impl Fn() + 'static);
     fn on_quack_canvas_interact(&self, f: impl Fn(String, String) + 'static);
+
+    // ---- ADR 0029 Auto Presence Sensing ----
+    fn set_quack_auto_presence(&self, v: &QuackAutoPresenceView);
+    fn set_quack_presence_setup_open(&self, open: bool);
+    fn get_quack_presence_setup_open(&self) -> bool;
+    fn on_quack_presence_open_setup(&self, f: impl Fn() + 'static);
+    fn on_quack_presence_setup_closed(&self, f: impl Fn() + 'static);
+    fn on_quack_presence_auto_wake_changed(&self, f: impl Fn(bool) + 'static);
+    fn on_quack_presence_dark_sleep_changed(&self, f: impl Fn(bool) + 'static);
+    fn on_quack_presence_wave_gestures_changed(&self, f: impl Fn(bool) + 'static);
+    fn on_quack_presence_ultrasonic_changed(&self, f: impl Fn(bool) + 'static);
+    fn on_quack_presence_ultrasonic_pet_pause_changed(&self, f: impl Fn(bool) + 'static);
+    fn on_quack_presence_empty_sleep_secs_changed(&self, f: impl Fn(i32) + 'static);
+    fn on_quack_presence_glance_action_clicked(&self, f: impl Fn() + 'static);
 }
 
 /// A fact on the "Ricordi" page.
@@ -1224,6 +1255,15 @@ macro_rules! impl_screen {
                     obj.insert("screensaver_toast_undoable".into(), serde_json::json!(self.get_quack_screensaver_toast_undoable()));
                     obj.insert("screensaver_memory_badge".into(), serde_json::json!(active_slot_obj.memory_badge.as_str()));
                     obj.insert("screensaver_subtitle".into(), serde_json::json!(active_slot_obj.album_label.as_str()));
+                    obj.insert("presence_zone".into(), serde_json::json!(self.get_quack_presence_zone().as_str()));
+                    obj.insert("presence_near".into(), serde_json::json!(self.get_quack_presence_near()));
+                    obj.insert("presence_setup_open".into(), serde_json::json!(self.get_quack_presence_setup_open()));
+                    obj.insert("presence_auto_wake".into(), serde_json::json!(self.get_quack_presence_auto_wake()));
+                    obj.insert("presence_dark_sleep".into(), serde_json::json!(self.get_quack_presence_dark_sleep()));
+                    obj.insert("presence_wave_gestures".into(), serde_json::json!(self.get_quack_presence_wave_gestures()));
+                    obj.insert("presence_ultrasonic".into(), serde_json::json!(self.get_quack_presence_ultrasonic()));
+                    obj.insert("presence_ultrasonic_pet_pause".into(), serde_json::json!(self.get_quack_presence_ultrasonic_pet_pause()));
+                    obj.insert("presence_empty_sleep_secs".into(), serde_json::json!(self.get_quack_presence_empty_sleep_secs()));
                     obj.insert("companion_open".into(), serde_json::json!(self.get_quack_companion_open()));
                     obj.insert("companion_qr_ready".into(), serde_json::json!(self.get_quack_companion_qr_image().size().width > 0));
                     obj.insert("companion_address".into(), serde_json::json!(self.get_quack_companion_address().as_str()));
@@ -3468,6 +3508,52 @@ macro_rules! impl_screen {
             }
             fn on_quack_canvas_interact(&self, f: impl Fn(String, String) + 'static) {
                 $m::CompanionWindow::on_quack_canvas_interact(self, move |cmd, arg| f(cmd.into(), arg.into()))
+            }
+            fn set_quack_auto_presence(&self, v: &QuackAutoPresenceView) {
+                $m::CompanionWindow::set_quack_presence_near(self, v.near);
+                $m::CompanionWindow::set_quack_presence_zone(self, v.zone.as_str().into());
+                $m::CompanionWindow::set_quack_presence_glance_label(self, v.glance_label.as_str().into());
+                $m::CompanionWindow::set_quack_presence_glance_action(self, v.glance_action.as_str().into());
+                $m::CompanionWindow::set_quack_presence_auto_wake(self, v.auto_wake);
+                $m::CompanionWindow::set_quack_presence_dark_sleep(self, v.dark_sleep);
+                $m::CompanionWindow::set_quack_presence_wave_gestures(self, v.wave_gestures);
+                $m::CompanionWindow::set_quack_presence_ultrasonic(self, v.ultrasonic);
+                $m::CompanionWindow::set_quack_presence_ultrasonic_pet_pause(self, v.ultrasonic_pet_pause);
+                $m::CompanionWindow::set_quack_presence_empty_sleep_secs(self, v.empty_sleep_secs);
+                $m::CompanionWindow::set_quack_presence_sensor_status(self, v.sensor_status.as_str().into());
+            }
+            fn set_quack_presence_setup_open(&self, open: bool) {
+                $m::CompanionWindow::set_quack_presence_setup_open(self, open)
+            }
+            fn get_quack_presence_setup_open(&self) -> bool {
+                $m::CompanionWindow::get_quack_presence_setup_open(self)
+            }
+            fn on_quack_presence_open_setup(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_presence_open_setup(self, f)
+            }
+            fn on_quack_presence_setup_closed(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_presence_setup_closed(self, f)
+            }
+            fn on_quack_presence_auto_wake_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_quack_presence_auto_wake_changed(self, f)
+            }
+            fn on_quack_presence_dark_sleep_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_quack_presence_dark_sleep_changed(self, f)
+            }
+            fn on_quack_presence_wave_gestures_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_quack_presence_wave_gestures_changed(self, f)
+            }
+            fn on_quack_presence_ultrasonic_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_quack_presence_ultrasonic_changed(self, f)
+            }
+            fn on_quack_presence_ultrasonic_pet_pause_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_quack_presence_ultrasonic_pet_pause_changed(self, f)
+            }
+            fn on_quack_presence_empty_sleep_secs_changed(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_quack_presence_empty_sleep_secs_changed(self, f)
+            }
+            fn on_quack_presence_glance_action_clicked(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_presence_glance_action_clicked(self, f)
             }
         }
     };

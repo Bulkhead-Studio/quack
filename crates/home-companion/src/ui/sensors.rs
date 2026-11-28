@@ -11,6 +11,8 @@
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -281,6 +283,21 @@ pub fn spawn_motion_with_orientation(
     light: Option<super::light::Als>,
     orientation: Option<(BoardOrientationProfile, u16, Sender<u16>)>,
 ) {
+    spawn_motion_with_presence(dir, threshold, period, tx, light, orientation, None);
+}
+
+/// Reads the accelerometer and VCNL4200 ALS, plus optional VCNL4200 Active Force IR proximity
+/// gated by `vcnl_active` (calling `set_proximity_shutdown()` whenever inactive so the IR LED
+/// remains dark at rest).
+pub fn spawn_motion_with_presence(
+    dir: PathBuf,
+    threshold: f32,
+    period: Duration,
+    tx: Sender<WakeSource>,
+    light: Option<super::light::Als>,
+    orientation: Option<(BoardOrientationProfile, u16, Sender<u16>)>,
+    vcnl_active: Option<Arc<AtomicBool>>,
+) {
     let scale = std::fs::read_to_string(dir.join("in_accel_scale"))
         .ok()
         .and_then(|s| s.trim().parse().ok())
@@ -322,7 +339,11 @@ pub fn spawn_motion_with_orientation(
             });
             let mut burst_until: Option<std::time::Instant> = None;
             let mut last_light = std::time::Instant::now() - Duration::from_secs(10);
+            let mut last_prox = std::time::Instant::now() - Duration::from_secs(10);
+            let mut ps_configured = false;
+            let mut was_vcnl_active = false;
             let light_interval = period.saturating_mul(LIGHT_EVERY);
+            const PROX_INTERVAL: Duration = Duration::from_millis(250);
             loop {
                 let now = std::time::Instant::now();
                 if now.saturating_duration_since(last_light) >= light_interval {
@@ -331,13 +352,48 @@ pub fn spawn_motion_with_orientation(
                         super::light::set_lux(lux);
                     }
                 }
-                let sleep_for = match &orient {
+                let prox_active = vcnl_active
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                if prox_active {
+                    if !ps_configured
+                        && let Some(als) = light.as_ref()
+                    {
+                        match als.configure_proximity_active_force(200, 8, 9) {
+                            Ok(()) => ps_configured = true,
+                            Err(err) => log::warn!("proximity configure: {err}"),
+                        }
+                    }
+                    if ps_configured && now.saturating_duration_since(last_prox) >= PROX_INTERVAL {
+                        last_prox = now;
+                        if let Some(counts) = light
+                            .as_ref()
+                            .and_then(super::light::Als::trigger_and_read_proximity)
+                        {
+                            super::light::set_proximity_raw(counts);
+                        }
+                    }
+                } else if was_vcnl_active {
+                    if let Some(als) = light.as_ref()
+                        && let Err(err) = als.set_proximity_shutdown()
+                    {
+                        log::warn!("proximity shutdown: {err}");
+                    }
+                    ps_configured = false;
+                }
+                was_vcnl_active = prox_active;
+                let base_sleep = match &orient {
                     Some((clf, _, idle, burst, _)) => {
                         let in_burst = clf.has_pending_candidate()
                             || burst_until.is_some_and(|until| now < until);
                         if in_burst { *burst } else { *idle }
                     }
                     None => period,
+                };
+                let sleep_for = if prox_active {
+                    base_sleep.min(PROX_INTERVAL)
+                } else {
+                    base_sleep
                 };
                 std::thread::sleep(sleep_for);
                 let Some(g) = read_accel(&dir, scale) else {

@@ -30,6 +30,7 @@ pub mod probe;
 mod recorder;
 mod resample;
 mod stats;
+pub mod ultrasonic;
 pub mod wav;
 
 pub use apm::AEC_REVERB_TAIL_MS;
@@ -37,6 +38,10 @@ pub use mixer::TapStats;
 pub use player::{Clip, Player, Stream, StreamFormat, VOICE_STREAM_MAX_QUEUED};
 pub use recorder::Recorder;
 pub use stats::{Stats, process_cpu_seconds};
+pub use ultrasonic::{
+    RoomEchoSimulator, SubbandProbeResult, UltrasonicConfig, UltrasonicObservation,
+    UltrasonicProbeReport,
+};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -228,6 +233,8 @@ pub struct Audio {
     capture: Arc<capture::CaptureShared>,
     recorder: Option<Recorder>,
     stats: Arc<stats::StatsShared>,
+    ultrasonic: Option<Arc<ultrasonic::UltrasonicShared>>,
+    capture_rate: u32,
     stop: Arc<AtomicBool>,
     threads: Vec<(std::thread::JoinHandle<()>, Receiver<()>)>,
     output_rate: u32,
@@ -239,6 +246,19 @@ impl Audio {
     /// Opens the devices and starts the threads.
     pub fn start(
         cfg: &AudioConfig,
+        on_event: Box<dyn Fn(AudioEvent) + Send + Sync + 'static>,
+    ) -> Result<Audio, Error> {
+        Self::start_with_ultrasonic(cfg, None, on_event)
+    }
+
+    /// Opens the devices and starts the threads, optionally enabling the 48 kHz
+    /// pulsed FMCW ultrasonic sonar emitter and receiver.
+    ///
+    /// Automatically falls back to 16 kHz capture without failing startup if the
+    /// hardware refuses 48 kHz capture.
+    pub fn start_with_ultrasonic(
+        cfg: &AudioConfig,
+        ultrasonic: Option<UltrasonicConfig>,
         on_event: Box<dyn Fn(AudioEvent) + Send + Sync + 'static>,
     ) -> Result<Audio, Error> {
         let events: EventSink = Arc::from(on_event);
@@ -259,14 +279,21 @@ impl Audio {
             None
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let opened = backend::open(cfg, stop.clone())?;
+        let opened = backend::open_with_capture_rate(cfg, ultrasonic.is_some(), stop.clone())?;
         let output_rate = opened.output_rate;
+        let capture_rate = opened.capture.sample_rate();
+        let ultrasonic_shared = ultrasonic
+            .map(|ucfg| Arc::new(ultrasonic::UltrasonicShared::new(ucfg, capture_rate)));
         let aec_bus = aec_proc
             .as_ref()
             .map(|_| Arc::new(apm::AecRefBus::new(output_rate)));
         let stats = Arc::new(stats::StatsShared::new());
         let volume = cfg.volume.clamp(0.0, 1.0);
-        let mixer = Arc::new(mixer::MixBus::new(output_rate, volume));
+        let mixer = Arc::new(mixer::MixBus::with_ultrasonic(
+            output_rate,
+            volume,
+            ultrasonic_shared.clone(),
+        ));
         let recorder = cfg.recorder.clone().map(Recorder::new);
         let capture = Arc::new(capture::CaptureShared::new(!opened.realtime));
 
@@ -301,6 +328,7 @@ impl Audio {
                 pick: cfg.capture_channel,
                 agc,
                 aec: aec_proc.zip(aec_bus),
+                ultrasonic: ultrasonic_shared.clone(),
             };
             let (c, s, st, ev, rec) = (
                 capture.clone(),
@@ -319,25 +347,52 @@ impl Audio {
             threads.push((h, done_rx));
         }
         log::info!(
-            "audio: started ({}), output {} Hz, capture {} ch -> {:?}, agc {}, aec {}, keep_open {}",
+            "audio: started ({}), output {} Hz, capture {} Hz {} ch -> {:?}, agc {}, aec {}, keep_open {}, ultrasonic {}",
             opened.description,
             output_rate,
+            capture_rate,
             cfg.capture_channels,
             cfg.capture_channel,
             cfg.agc,
             cfg.aec,
-            cfg.keep_open
+            cfg.keep_open,
+            ultrasonic_shared.is_some()
         );
         Ok(Audio {
             mixer,
             capture,
             recorder,
             stats,
+            ultrasonic: ultrasonic_shared,
+            capture_rate,
             stop,
             threads,
             output_rate,
             _keep: opened.keep,
         })
+    }
+
+    /// Enables or pauses ultrasonic chirp emission and detection at runtime.
+    pub fn set_ultrasonic_active(&self, active: bool) {
+        if let Some(us) = &self.ultrasonic {
+            us.set_active(active);
+        }
+    }
+
+    /// Latest ultrasonic presence observation (`None` when started without ultrasonic).
+    pub fn ultrasonic_observation(&self) -> Option<UltrasonicObservation> {
+        self.ultrasonic.as_ref().map(|us| us.observation())
+    }
+
+    /// Actual capture rate opened (`48_000` when 48 kHz capture succeeded, else `16_000`).
+    pub fn ultrasonic_capture_rate(&self) -> u32 {
+        self.capture_rate
+    }
+
+    pub(crate) fn reconfigure_ultrasonic(&self, cfg: UltrasonicConfig) {
+        if let Some(us) = &self.ultrasonic {
+            us.reconfigure(cfg);
+        }
     }
 
     pub fn player(&self) -> Player {

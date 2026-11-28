@@ -10,6 +10,7 @@ pub const USAGE: &str =
            [--state home|listening|thinking|speaking|error|offline|ringing|volume] [--screenshot FILE.png]
            [--exit-after SECONDS] [--print-config] [--version] [--reset-console]
        home-companion audio-probe [--config FILE]
+       home-companion presence-probe [--vcnl4200] [--ultrasound] [--simulate] [--hf-rolloff-db DB] [--samples N] [--config FILE]
        home-companion mic-levels [--seconds N] [--config FILE]
        home-companion wake-test FILE.wav... [--config FILE]
        home-companion prepare-stage CHARACTER_DIR...
@@ -35,6 +36,13 @@ pub const USAGE: &str =
 pub enum Command {
     Run,
     AudioProbe,
+    PresenceProbe {
+        vcnl4200: bool,
+        ultrasound: bool,
+        simulate: bool,
+        hf_rolloff_db: f32,
+        samples: usize,
+    },
     MicLevels { seconds: f64 },
     WakeTest { files: Vec<PathBuf> },
     PrepareStage { packs: Vec<PathBuf> },
@@ -73,6 +81,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     };
     let mut it = args.into_iter().peekable();
     let mut seconds = 10.0;
+    let mut vcnl4200 = false;
+    let mut ultrasound = false;
+    let mut simulate = false;
+    let mut hf_rolloff_db = 0.0f32;
+    let mut samples = 5usize;
     let mut files = Vec::new();
     let mut sub: Option<String> = None;
     if let Some(first) = it.peek() {
@@ -113,6 +126,25 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--exit-after" => a.exit_after = Some(num(value()?, "--exit-after")?),
             "--auto-talk-at" => a.auto_talk_at = Some(num(value()?, "--auto-talk-at")?),
             "--seconds" => seconds = num(value()?, "--seconds")?,
+            "--vcnl4200" => vcnl4200 = true,
+            "--ultrasound" => ultrasound = true,
+            "--simulate" => simulate = true,
+            "--hf-rolloff-db" => {
+                let raw = value()?;
+                hf_rolloff_db = raw
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| format!("--hf-rolloff-db: not a number: {raw}"))?;
+            }
+            "--samples" => {
+                let raw = value()?;
+                samples = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| format!("--samples: expected positive integer, got {raw}"))?;
+            }
             "--print-config" => a.command = Command::PrintConfig,
             "--version" | "-V" => a.command = Command::Version,
             "--reset-console" => a.command = Command::ResetConsole,
@@ -128,6 +160,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if let Some(s) = sub {
         a.command = match s.as_str() {
             "audio-probe" => Command::AudioProbe,
+            "presence-probe" => Command::PresenceProbe {
+                vcnl4200,
+                ultrasound,
+                simulate,
+                hf_rolloff_db,
+                samples,
+            },
             "mic-levels" => Command::MicLevels { seconds },
             "wake-test" if files.is_empty() => {
                 return Err("wake-test needs at least one WAV file".into());
@@ -213,5 +252,17 @@ mod tests {
         );
         assert!(p("ha-setup repair nothing").is_err());
         assert!(p("ha-setup").is_err());
+        assert_eq!(
+            p("presence-probe --simulate --ultrasound --hf-rolloff-db -40 --samples 8")
+                .unwrap()
+                .command,
+            Command::PresenceProbe {
+                vcnl4200: false,
+                ultrasound: true,
+                simulate: true,
+                hf_rolloff_db: -40.0,
+                samples: 8,
+            }
+        );
     }
 }

@@ -283,6 +283,8 @@ pub struct PresenceConfig {
     pub aliases: HashMap<String, String>,
     pub guest_entity: Option<String>,
     pub occupancy_entity: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<crate::ui::auto_presence::AutoPresenceSourceCfg>,
 }
 
 impl PresenceConfig {

@@ -37,6 +37,7 @@ import {
     JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet,
     QuackCalendarGlanceCard,
     YouTubeVideoRow, QuackYouTubeApp, QuackAirPlayApp, QuackSettingsPage,
+    QuackApproachGlancePill, QuackPresenceSetupOverlay,
     WakeWordRow, WakePresetRow, QuackWakeWordsPage, QuackWakeEnrollOverlay
 } from "design/quack-components.slint";
 export { SoundPackTile, CharacterTile, JobCardRow, HomeTileRow, HomeSceneRow, YouTubeVideoRow, WakeWordRow, WakePresetRow } from "design/quack-components.slint";
@@ -882,6 +883,28 @@ export component CompanionWindow inherits Window {
     callback quack-companion-approve-pairing();
     callback quack-companion-deny-pairing();
     callback quack-companion-unpair-all();
+    // Auto Presence Sensing (ADR 0029).
+    in property <bool> quack-presence-near: false;
+    in property <string> quack-presence-zone: "Room";
+    in property <string> quack-presence-glance-label: "";
+    in property <string> quack-presence-glance-action: "";
+    in-out property <bool> quack-presence-setup-open: false;
+    in-out property <bool> quack-presence-auto-wake: true;
+    in-out property <bool> quack-presence-dark-sleep: false;
+    in-out property <bool> quack-presence-wave-gestures: true;
+    in-out property <bool> quack-presence-ultrasonic: false;
+    in-out property <bool> quack-presence-ultrasonic-pet-pause: true;
+    in-out property <int> quack-presence-empty-sleep-secs: 300;
+    in property <string> quack-presence-sensor-status: "VCNL4200 IR · Ready";
+    callback quack-presence-open-setup();
+    callback quack-presence-setup-closed();
+    callback quack-presence-auto-wake-changed(bool);
+    callback quack-presence-dark-sleep-changed(bool);
+    callback quack-presence-wave-gestures-changed(bool);
+    callback quack-presence-ultrasonic-changed(bool);
+    callback quack-presence-ultrasonic-pet-pause-changed(bool);
+    callback quack-presence-empty-sleep-secs-changed(int);
+    callback quack-presence-glance-action-clicked();
     // Project Quack Play Library & Interactive Canvas Stage (ADR 0028).
     in property <[CanvasLibraryCard]> quack-play-cards: [];
     callback quack-play-open-pack(string);
@@ -2407,6 +2430,18 @@ export component CompanionWindow inherits Window {
             }
         }
 
+        if root.quack-presence-near && !root.is-night && !root.quack-screensaver-active && root.quack-presence-glance-label != "": QuackApproachGlancePill {
+            width: min(520px, root.desk-width - 80px);
+            x: root.desk-cx - self.width / 2;
+            y: home-view.has-cards ? (root.home-dock-y - 56px) : (root.home-dock-y - 60px);
+            label: root.quack-presence-glance-label;
+            action-label: root.quack-presence-glance-action;
+            still: root.is-night || root.still || root.orient-snapping;
+            action-clicked => {
+                root.quack-presence-glance-action-clicked();
+            }
+        }
+
         // Sleek obsidian hairline pill dock aligned on the unified desk axis.
         QuackHomeDock {
             x: root.desk-cx - self.width / 2;
@@ -2827,6 +2862,10 @@ export component CompanionWindow inherits Window {
             airplay-status: root.quack-airplay-status;
             presence-auto-sync: root.presence-auto-sync;
             presence-auto-sync-changed(enabled) => { root.presence-auto-sync-changed(enabled); }
+            open-presence-setup => {
+                root.quack-presence-setup-open = true;
+                root.quack-presence-open-setup();
+            }
             camera-available: root.camera-privacy-available;
             camera-allow: root.camera-allow;
             camera-status: root.camera-privacy-status;
@@ -6805,6 +6844,46 @@ export component CompanionWindow inherits Window {
         close-clicked => {
             root.quack-screensaver-setup-open = false;
             root.quack-screensaver-setup-closed();
+        }
+    }
+
+    // ---- Auto Presence & Auto-Wake Setup overlay (ADR 0029) ----
+    if root.quack-presence-setup-open: QuackPresenceSetupOverlay {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        portrait: root.portrait;
+        still: root.is-night || root.still;
+        zone-label: root.quack-presence-zone;
+        sensor-status: root.quack-presence-sensor-status;
+        auto-wake <=> root.quack-presence-auto-wake;
+        dark-sleep <=> root.quack-presence-dark-sleep;
+        wave-gestures <=> root.quack-presence-wave-gestures;
+        ultrasonic <=> root.quack-presence-ultrasonic;
+        ultrasonic-pet-pause <=> root.quack-presence-ultrasonic-pet-pause;
+        empty-sleep-secs <=> root.quack-presence-empty-sleep-secs;
+        close-requested => {
+            root.quack-presence-setup-open = false;
+            root.quack-presence-setup-closed();
+        }
+        auto-wake-changed(v) => {
+            root.quack-presence-auto-wake-changed(v);
+        }
+        dark-sleep-changed(v) => {
+            root.quack-presence-dark-sleep-changed(v);
+        }
+        wave-gestures-changed(v) => {
+            root.quack-presence-wave-gestures-changed(v);
+        }
+        ultrasonic-changed(v) => {
+            root.quack-presence-ultrasonic-changed(v);
+        }
+        ultrasonic-pet-pause-changed(v) => {
+            root.quack-presence-ultrasonic-pet-pause-changed(v);
+        }
+        empty-sleep-secs-changed(s) => {
+            root.quack-presence-empty-sleep-secs-changed(s);
         }
     }
 

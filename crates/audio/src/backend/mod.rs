@@ -58,7 +58,11 @@ pub(crate) trait Playback: Send {
 pub(crate) trait Capture: Send {
     fn channels(&self) -> usize;
     fn period_frames(&self) -> usize;
-    /// Reads exactly one period of interleaved frames at 16 kHz, blocking like a card.
+    /// Sample rate of the capture stream (defaults to 16 kHz).
+    fn sample_rate(&self) -> u32 {
+        CAPTURE_RATE
+    }
+    /// Reads exactly one period of interleaved frames, blocking like a card.
     fn read(&mut self, buf: &mut [i16]) -> io::Result<()>;
     fn xruns(&self) -> Xruns;
 }
@@ -96,26 +100,52 @@ pub(crate) fn playback_spec(cfg: &AudioConfig) -> StreamSpec {
     }
 }
 
-pub(crate) fn capture_spec(cfg: &AudioConfig) -> StreamSpec {
+pub(crate) fn capture_spec_with_rate(cfg: &AudioConfig, rate: u32) -> StreamSpec {
     StreamSpec {
-        rate: CAPTURE_RATE,
+        rate,
         channels: cfg.capture_channels as usize,
         period_ms: cfg.period_ms.clamp(5, 200),
     }
 }
 
+pub(crate) fn capture_spec(cfg: &AudioConfig) -> StreamSpec {
+    capture_spec_with_rate(cfg, CAPTURE_RATE)
+}
+
+#[allow(dead_code)]
 pub(crate) fn open(cfg: &AudioConfig, stop: Arc<AtomicBool>) -> Result<Opened, Error> {
+    open_with_capture_rate(cfg, false, stop)
+}
+
+pub(crate) fn open_with_capture_rate(
+    cfg: &AudioConfig,
+    prefer_48k_capture: bool,
+    stop: Arc<AtomicBool>,
+) -> Result<Opened, Error> {
     match &cfg.backend {
-        Backend::Alsa => open_alsa(cfg),
+        Backend::Alsa => open_alsa(cfg, prefer_48k_capture),
         Backend::Cpal => open_cpal(cfg, stop),
-        Backend::Null => Ok(Opened {
-            playback: Box::new(null::NullPlayback::new(&playback_spec(cfg))),
-            capture: Box::new(null::NullCapture::new(&capture_spec(cfg))),
-            output_rate: OUTPUT_RATE,
-            realtime: true,
-            description: "null".into(),
-            keep: None,
-        }),
+        Backend::Null => {
+            let cap_rate = if prefer_48k_capture {
+                OUTPUT_RATE
+            } else {
+                CAPTURE_RATE
+            };
+            Ok(Opened {
+                playback: Box::new(null::NullPlayback::new(&playback_spec(cfg))),
+                capture: Box::new(null::NullCapture::new(&capture_spec_with_rate(
+                    cfg, cap_rate,
+                ))),
+                output_rate: OUTPUT_RATE,
+                realtime: true,
+                description: if cap_rate == OUTPUT_RATE {
+                    "null (48 kHz capture)".into()
+                } else {
+                    "null".into()
+                },
+                keep: None,
+            })
+        }
         Backend::File {
             capture,
             playback,
@@ -125,22 +155,42 @@ pub(crate) fn open(cfg: &AudioConfig, stop: Arc<AtomicBool>) -> Result<Opened, E
             capture.as_deref(),
             playback.as_deref(),
             *realtime,
+            prefer_48k_capture,
             stop,
         ),
     }
 }
 
 #[cfg(all(target_os = "linux", feature = "alsa"))]
-fn open_alsa(cfg: &AudioConfig) -> Result<Opened, Error> {
+fn open_alsa(cfg: &AudioConfig, prefer_48k_capture: bool) -> Result<Opened, Error> {
     let p = alsa::AlsaPlayback::new(&cfg.playback_device, playback_spec(cfg), true)
         .map_err(|e| Error::Device(format!("playback {}: {e}", cfg.playback_device)))?;
-    let c = alsa::AlsaCapture::new(&cfg.capture_device, capture_spec(cfg))
-        .map_err(|e| Error::Device(format!("capture {}: {e}", cfg.capture_device)))?;
+    let c = if prefer_48k_capture {
+        match alsa::AlsaCapture::new(
+            &cfg.capture_device,
+            capture_spec_with_rate(cfg, OUTPUT_RATE),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!(
+                    "capture {}: 48 kHz refused ({e}); falling back to {} Hz",
+                    cfg.capture_device,
+                    CAPTURE_RATE
+                );
+                alsa::AlsaCapture::new(&cfg.capture_device, capture_spec(cfg))
+                    .map_err(|e2| Error::Device(format!("capture {}: {e2}", cfg.capture_device)))?
+            }
+        }
+    } else {
+        alsa::AlsaCapture::new(&cfg.capture_device, capture_spec(cfg))
+            .map_err(|e| Error::Device(format!("capture {}: {e}", cfg.capture_device)))?
+    };
     let description = format!(
-        "alsa {} period {} frames, {} period {} frames",
+        "alsa {} period {} frames, {} {} Hz period {} frames",
         cfg.playback_device,
         p.period_frames(),
         cfg.capture_device,
+        c.sample_rate(),
         c.period_frames()
     );
     Ok(Opened {
@@ -154,7 +204,7 @@ fn open_alsa(cfg: &AudioConfig) -> Result<Opened, Error> {
 }
 
 #[cfg(not(all(target_os = "linux", feature = "alsa")))]
-fn open_alsa(_cfg: &AudioConfig) -> Result<Opened, Error> {
+fn open_alsa(_cfg: &AudioConfig, _prefer_48k_capture: bool) -> Result<Opened, Error> {
     Err(Error::Feature("alsa"))
 }
 

@@ -10,6 +10,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -105,6 +106,13 @@ fn main() -> ExitCode {
             ref row,
         } => subcommands::ha_setup(&cfg, action, row.as_deref()),
         Command::AudioProbe => subcommands::audio_probe(&cfg),
+        Command::PresenceProbe {
+            vcnl4200,
+            ultrasound,
+            simulate,
+            hf_rolloff_db,
+            samples,
+        } => subcommands::presence_probe(&cfg, vcnl4200, ultrasound, simulate, hf_rolloff_db, samples),
         Command::MicLevels { seconds } => subcommands::mic_levels(&cfg, seconds),
         Command::WakeTest { ref files } => subcommands::wake_test(&cfg, files).map(|_| ()),
         Command::Run => {
@@ -365,6 +373,7 @@ fn go<S: Screen>(
     }
 
     // Volume keys (volume and wake) and the accelerometer (wake + auto-portrait), device only.
+    let vcnl_active = Arc::new(AtomicBool::new(false));
     let mut orientation_rx = None;
     let mut orientation_sensor_available = false;
     let wake_sources = if matches!(prepared.kind, Kind::Gpu | Kind::Software) {
@@ -376,8 +385,8 @@ fn go<S: Screen>(
                 Some(core_tx.clone()),
             );
         }
-        // The light sensor, read by the motion thread every 2 s (automatic brightness).
-        let light = if cfg.screen.auto_brightness {
+        // The light sensor, read by the motion thread every 2 s (automatic brightness + ADR 0029).
+        let light = if cfg.screen.auto_brightness || cfg.quack.enabled {
             match home_companion::ui::light::find_bus() {
                 Some(bus) => match home_companion::ui::light::Als::open(&bus) {
                     Ok(a) => Some(a),
@@ -400,13 +409,14 @@ fn go<S: Screen>(
                     orientation_sensor_available = true;
                     let (otx, orx) = mpsc::channel();
                     orientation_rx = Some(orx);
-                    home_companion::ui::sensors::spawn_motion_with_orientation(
+                    home_companion::ui::sensors::spawn_motion_with_presence(
                         dir,
                         cfg.screen.motion_threshold,
                         Duration::from_millis(500),
                         tx,
                         light,
                         Some((orientation_profile.clone(), prepared.rotation as u16, otx)),
+                        cfg.quack.enabled.then(|| Arc::clone(&vcnl_active)),
                     );
                 }
                 None if !cfg.screen.accelerometer.is_empty() => {
@@ -422,18 +432,33 @@ fn go<S: Screen>(
 
     // Audio.
     let tx = core_tx.clone();
-    let audio = match audio::Audio::start(
-        &cfg.audio_config(),
-        Box::new(move |e| {
-            let _ = tx.send(CoreEvent::Audio(e));
-        }),
-    ) {
+    let audio_cfg = cfg.audio_config();
+    let audio_res = if cfg.quack.enabled {
+        audio::Audio::start_with_ultrasonic(
+            &audio_cfg,
+            Some(audio::UltrasonicConfig::default()),
+            Box::new(move |e| {
+                let _ = tx.send(CoreEvent::Audio(e));
+            }),
+        )
+    } else {
+        audio::Audio::start(
+            &audio_cfg,
+            Box::new(move |e| {
+                let _ = tx.send(CoreEvent::Audio(e));
+            }),
+        )
+    };
+    let audio = match audio_res {
         Ok(a) => a,
         Err(e) => {
             log::error!(event = "audio_error", error = e.to_string().as_str(); "audio: {e}");
             return ExitCode::from(exit::SUBSYSTEM);
         }
     };
+    if cfg.quack.enabled {
+        audio.set_ultrasonic_active(false);
+    }
     log::info!(
         "audio: {} (output {} Hz)",
         cfg.audio.backend,
@@ -782,6 +807,31 @@ fn go<S: Screen>(
     } else {
         None
     };
+    let (legacy_audio, quack_audio) = if let Some(ref controller) = quack_controller {
+        let capture_rate = audio.ultrasonic_capture_rate();
+        let shared = Arc::new(Mutex::new(Some(audio)));
+        let qa_set = Arc::clone(&shared);
+        let qa_obs = Arc::clone(&shared);
+        controller.attach_presence_hardware(
+            Arc::clone(&vcnl_active),
+            Arc::new(move |active| {
+                if let Some(ref a) = *qa_set.lock().unwrap() {
+                    a.set_ultrasonic_active(active);
+                }
+            }),
+            Arc::new(move || {
+                qa_obs
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|a| a.ultrasonic_observation())
+            }),
+            capture_rate,
+        );
+        (None, Some(shared))
+    } else {
+        (Some(audio), None)
+    };
 
     // Local reflexes: the helper starts now (its model loads in a few seconds) and the core holds
     // utterances back for it only once it is ready. Skipped when Project Quack direct-voice is on.
@@ -867,7 +917,7 @@ fn go<S: Screen>(
         recorder,
         ui: ui_tx,
         mic,
-        audio: Some(audio),
+        audio: legacy_audio,
         server: Some(server),
         timers,
         alarms: home_companion::alarms::Alarms::load(&cfg.state_dir().join("alarms.json")),
@@ -1031,10 +1081,20 @@ fn go<S: Screen>(
     let summary = match core_thread.join() {
         Ok(s) => s,
         Err(_) => {
+            if let Some(shared) = quack_audio
+                && let Some(a) = shared.lock().unwrap().take()
+            {
+                a.stop();
+            }
             log::error!("the core thread panicked");
             return ExitCode::from(exit::SUBSYSTEM);
         }
     };
+    if let Some(shared) = quack_audio
+        && let Some(a) = shared.lock().unwrap().take()
+    {
+        a.stop();
+    }
     let _ = wake.join();
     log::info!(event = "exit", code = summary.exit_code as i64; "exit {}", summary.exit_code);
     log::logger().flush();

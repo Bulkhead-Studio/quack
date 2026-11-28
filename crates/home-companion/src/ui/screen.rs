@@ -6530,6 +6530,35 @@ impl<S: Screen> Ui<S> {
         self.step();
     }
 
+    /// Put the screen to soft sleep from auto-presence sensing (`backlight 0` without suspend).
+    pub fn screen_off_presence(&self, reason: &str) {
+        self.screen_off_by(reason);
+    }
+
+    /// Wake the screen from auto-presence sensing (honoring Sleep focus dim caps).
+    pub fn wake_presence(&self) {
+        self.wake(WakeSource::Presence);
+    }
+
+    /// True while a timer or alarm is actively ringing on screen.
+    pub fn is_ringing(&self) -> bool {
+        self.view.get() == Phase::Ringing || !self.desk.borrow().ringing.is_empty()
+    }
+
+    /// True while the backlight is at 0 / asleep.
+    pub fn is_screen_off(&self) -> bool {
+        super::backlight::screen_off() || self.motion.borrow().awake.is_asleep()
+    }
+
+    /// Snooze or stop an active ringing timer/alarm.
+    pub fn snooze_or_stop_ringing(&self) {
+        if !self.desk.borrow().ringing.is_empty() {
+            let _ = self.core.send(CoreEvent::Ui(UiEvent::Snooze));
+        } else {
+            let _ = self.core.send(CoreEvent::Ui(UiEvent::Stop));
+        }
+    }
+
     /// Do not disturb on until `until` (unix s) or off.
     fn set_dnd(&self, until: Option<u64>) {
         let mut d = self.dnd.get();

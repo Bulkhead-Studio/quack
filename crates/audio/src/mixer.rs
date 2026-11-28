@@ -182,6 +182,7 @@ pub(crate) struct MixBus {
     state: Mutex<State>,
     tap: Mutex<TapState>,
     silent_output: AtomicBool,
+    ultrasonic: Option<Arc<crate::ultrasonic::UltrasonicShared>>,
     cond: Condvar,
     volume: AtomicU32,
     out_rms: AtomicU32,
@@ -190,12 +191,22 @@ pub(crate) struct MixBus {
 }
 
 impl MixBus {
+    #[allow(dead_code)]
     pub fn new(rate: u32, volume: f32) -> Self {
+        Self::with_ultrasonic(rate, volume, None)
+    }
+
+    pub fn with_ultrasonic(
+        rate: u32,
+        volume: f32,
+        ultrasonic: Option<Arc<crate::ultrasonic::UltrasonicShared>>,
+    ) -> Self {
         Self {
             rate,
             state: Mutex::new(State::default()),
             tap: Mutex::new(TapState::default()),
             silent_output: AtomicBool::new(false),
+            ultrasonic,
             cond: Condvar::new(),
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             out_rms: AtomicU32::new((-120f32).to_bits()),
@@ -603,8 +614,12 @@ impl MixBus {
             }
         }
         res.active_audio = !silent && peak > 0;
+        let normal_busy = peak > 0 || !st.voices.is_empty();
         st.pos = p1;
         drop(st);
+        if let Some(us) = &self.ultrasonic {
+            us.mix_period(out, channels, self.rate, silent, normal_busy);
+        }
         if let Some(mono) = tap_mono {
             let mut tap = lock(&self.tap);
             if tap.enabled {
@@ -1018,6 +1033,71 @@ mod tests {
         assert!(
             after_buf.iter().all(|&s| s == 0),
             "zero leftover QA tail may leak after releasing silent tap"
+        );
+    }
+
+    #[test]
+    fn ultrasonic_respects_silent_tap_and_pauses_during_playback_reverb_tail() {
+        let us = Arc::new(crate::ultrasonic::UltrasonicShared::new(
+            crate::ultrasonic::UltrasonicConfig::default(),
+            48_000,
+        ));
+        let m = MixBus::with_ultrasonic(48_000, 1.0, Some(us.clone()));
+
+        // 1. Normal idle state: MixBus emits ultrasonic chirp without waking AEC or UI meter.
+        let mut buf = vec![0i16; 960 * 2];
+        let r = m.render(&mut buf, 2);
+        assert!(
+            buf.iter().any(|&s| s != 0),
+            "expected ultrasonic chirp to mix into idle 48 kHz buffer"
+        );
+        assert!(
+            !r.active_audio,
+            "ultrasonic chirp must not trigger AEC active_audio"
+        );
+        assert_eq!(m.output_level().peak, 0.0, "UI meter must ignore ultrasonic");
+
+        // 2. Triple-locked 0 dB silent_output invariant: bit-exact 0i16 + zero AudioTap contamination.
+        m.set_silent_tap(true, 48_000);
+        for _ in 0..15 {
+            let mut silent_buf = vec![123i16; 960 * 2];
+            let rs = m.render(&mut silent_buf, 2);
+            assert!(
+                silent_buf.iter().all(|&s| s == 0),
+                "hardware output must be bit-exact 0i16 during silent_output"
+            );
+            assert!(!rs.active_audio);
+        }
+        let snap = m.tap_snapshot();
+        assert_eq!(
+            snap.nonzero_frames, 0,
+            "AudioTap must not be contaminated by ultrasonic chirps"
+        );
+        m.set_silent_tap(false, 0);
+
+        // 3. Playback pauses ultrasonic chirps during audio and for 450 ms AEC reverb tail.
+        let id = m.next_id();
+        m.add_clip(id, clip(vec![5_000; 960]), 1, Duration::ZERO, None);
+        let mut play_buf = vec![0i16; 960 * 2];
+        let rp = m.render(&mut play_buf, 2);
+        assert!(rp.active_audio);
+        // 22 silent 20 ms periods = 440 ms (< 450 ms reverb tail): chirps remain paused.
+        for _ in 0..22 {
+            let mut tail_buf = vec![99i16; 960 * 2];
+            m.render(&mut tail_buf, 2);
+            assert!(
+                tail_buf.iter().all(|&s| s == 0),
+                "chirps must stay paused during 450 ms reverb tail"
+            );
+        }
+        // Advance past 450 ms tail -> next period resumes ultrasonic chirp cleanly.
+        let mut after_tail = vec![0i16; 960 * 2];
+        m.render(&mut after_tail, 2);
+        let mut resumed = vec![0i16; 960 * 2];
+        m.render(&mut resumed, 2);
+        assert!(
+            resumed.iter().any(|&s| s != 0),
+            "chirps should resume after 450 ms reverb tail expires"
         );
     }
 }

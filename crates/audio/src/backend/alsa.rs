@@ -38,6 +38,14 @@ fn open_pcm(name: &str, dir: Direction, spec: &StreamSpec) -> io::Result<(PCM, u
                 spec.rate
             ))
         })?;
+        if let Ok(actual) = hwp.get_rate()
+            && actual != spec.rate
+        {
+            return Err(io::Error::other(format!(
+                "{name}: negotiated {actual} Hz instead of requested {} Hz",
+                spec.rate
+            )));
+        }
         let want = spec.period_frames() as alsa::pcm::Frames;
         let period = hwp
             .set_period_size_near(want, ValueOr::Nearest)
@@ -183,6 +191,7 @@ pub(crate) struct AlsaCapture {
     pcm: PCM,
     channels: usize,
     period: usize,
+    rate: u32,
     xruns: Xruns,
     pacer: Pacer,
 }
@@ -194,6 +203,7 @@ impl AlsaCapture {
             pcm,
             channels: spec.channels,
             period,
+            rate: spec.rate,
             xruns: Xruns::default(),
             pacer: Pacer::new(spec.rate, 0, is_null(name)),
         })
@@ -207,6 +217,10 @@ impl Capture for AlsaCapture {
 
     fn period_frames(&self) -> usize {
         self.period
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.rate
     }
 
     fn read(&mut self, buf: &mut [i16]) -> io::Result<()> {
