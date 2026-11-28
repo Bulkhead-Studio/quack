@@ -768,7 +768,7 @@ async fn handle_connection(
             return write_json_error(&mut stream, "403 Forbidden", "duplicate Origin header", true).await;
         }
         if let Some(&origin) = origins.first()
-            && !origin_matches_host(origin, host_header)
+            && !origin_matches_request(origin, host_header, &parsed.headers, peer)
         {
             return write_json_error(&mut stream, "403 Forbidden", "Origin does not match Host", true).await;
         }
@@ -1133,7 +1133,7 @@ async fn dispatch_request(
                 if let Some(bearer) = extract_bearer_token(&req.headers)
                     && state.authenticate_token(&bearer).is_some()
                 {
-                    resp.set_cookie = Some(build_session_cookie(&bearer));
+                    resp.set_cookie = Some(build_session_cookie(&bearer, is_loopback_https_proxy(req, peer)));
                 }
                 Some(resp)
             }
@@ -1277,8 +1277,25 @@ fn is_ios_native(headers: &[(String, String)]) -> bool {
         .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("ios-native"))
 }
 
-fn build_session_cookie(token: &str) -> String {
-    format!("quack_companion={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_MAX_AGE_SECS}")
+fn is_loopback_https_proxy(req: &ParsedRequest, peer: SocketAddr) -> bool {
+    peer.ip().is_loopback()
+        && req
+            .headers
+            .iter()
+            .find(|(k, _)| k == "x-forwarded-proto")
+            .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("https"))
+}
+
+fn build_session_cookie(token: &str, secure: bool) -> String {
+    if secure {
+        format!(
+            "quack_companion={token}; HttpOnly; SameSite=Strict; Secure; Path=/; Max-Age={SESSION_MAX_AGE_SECS}"
+        )
+    } else {
+        format!(
+            "quack_companion={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_MAX_AGE_SECS}"
+        )
+    }
 }
 
 async fn handle_pair_claim(
@@ -1352,7 +1369,7 @@ async fn handle_pair_claim(
         body["token"] = Value::String(token.clone());
     }
     let mut resp = HttpResponse::json("200 OK", body);
-    resp.set_cookie = Some(build_session_cookie(&token));
+    resp.set_cookie = Some(build_session_cookie(&token, is_loopback_https_proxy(req, peer)));
     resp
 }
 
@@ -1544,7 +1561,7 @@ async fn handle_pair_status(
                 body["token"] = Value::String(token.clone());
             }
             let mut resp = HttpResponse::json("200 OK", body);
-            resp.set_cookie = Some(build_session_cookie(&token));
+            resp.set_cookie = Some(build_session_cookie(&token, is_loopback_https_proxy(req, peer)));
             resp
         }
     }
@@ -2496,17 +2513,60 @@ fn is_allowed_host_header(host_header: &str, mdns_host: &str) -> bool {
 
 fn origin_matches_host(origin: &str, host_header: &str) -> bool {
     let trimmed = origin.trim();
-    let Some(rest) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-    else {
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else {
         return false;
     };
     let authority = rest.trim_end_matches('/');
-    if authority.is_empty() || authority.contains('/') || authority.contains('?') || authority.contains('#') {
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
         return false;
     }
-    authority.eq_ignore_ascii_case(host_header.trim())
+    if authority.eq_ignore_ascii_case(host_header.trim()) {
+        return true;
+    }
+    let (Some((orig_host, orig_port)), Some((hdr_host, hdr_port))) = (
+        split_host_and_port(authority),
+        split_host_and_port(host_header.trim()),
+    ) else {
+        return false;
+    };
+    orig_host.eq_ignore_ascii_case(&hdr_host)
+        && orig_port.unwrap_or(default_port) == hdr_port.unwrap_or(default_port)
+}
+
+fn origin_matches_request(
+    origin: &str,
+    host_header: &str,
+    headers: &[(String, String)],
+    peer: SocketAddr,
+) -> bool {
+    if origin_matches_host(origin, host_header) {
+        return true;
+    }
+    // Only trust X-Forwarded-Host from a local loopback proxy (e.g. `tailscale serve`)
+    // and only when the forwarded host itself is a valid `*.ts.net` hostname.
+    if peer.ip().is_loopback() {
+        let forwarded: Vec<&str> = headers
+            .iter()
+            .filter(|(k, _)| k == "x-forwarded-host")
+            .map(|(_, v)| v.trim())
+            .collect();
+        if forwarded.len() == 1
+            && let Some((fwd_host, _)) = split_host_and_port(forwarded[0])
+            && is_valid_ts_net_host(&fwd_host)
+            && origin_matches_host(origin, forwarded[0])
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -3357,6 +3417,87 @@ mod tests {
             assert!(set_cookie.contains("Path=/"));
             assert!(set_cookie.contains("Max-Age=2592000"));
         }
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tailscale_serve_loopback_proxy_origin_and_secure_cookie_work_and_block_spoofing() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let addr = handle.local_addr();
+        let client = reqwest::Client::new();
+        let tok = pair_via_qr(&handle, &client).await;
+
+        // Loopback proxy (`tailscale serve`) forwarding `Host: 127.0.0.1:<port>` +
+        // `X-Forwarded-Host: kitchen.example.ts.net` + `X-Forwarded-Proto: https` works cleanly.
+        let (status, proxied) = raw_http_request(
+            addr,
+            &format!(
+                "GET /api/info HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Origin: https://kitchen.example.ts.net\r\n\
+                 X-Forwarded-Host: kitchen.example.ts.net\r\n\
+                 X-Forwarded-Proto: https\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "proxied: {proxied}");
+
+        // Default HTTPS port `:443` in Host matches `Origin: https://kitchen.example.ts.net`.
+        let (status, default_port) = raw_http_request(
+            addr,
+            "GET /api/info HTTP/1.1\r\n\
+             Host: kitchen.example.ts.net:443\r\n\
+             Origin: https://kitchen.example.ts.net\r\n\
+             Connection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "default_port: {default_port}");
+
+        // Loopback `X-Forwarded-Proto: https` automatically adds `; Secure` to `Set-Cookie`.
+        let (status, secure_idx) = raw_http_request(
+            addr,
+            &format!(
+                "GET / HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Authorization: Bearer {tok}\r\n\
+                 X-Forwarded-Host: kitchen.example.ts.net\r\n\
+                 X-Forwarded-Proto: https\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(
+            secure_idx.contains("; Secure;"),
+            "expected Secure cookie over loopback HTTPS proxy: {secure_idx}"
+        );
+
+        // Non-ts.net `X-Forwarded-Host` is still rejected even from loopback.
+        let (status, evil_fwd) = raw_http_request(
+            addr,
+            &format!(
+                "GET /api/info HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Origin: https://evil.example.com\r\n\
+                 X-Forwarded-Host: evil.example.com\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 403, "evil_fwd: {evil_fwd}");
+
+        // Non-loopback peer spoofing `X-Forwarded-Host: kitchen.example.ts.net` MUST be rejected.
+        let non_loopback: SocketAddr = "192.0.2.50:54321".parse().unwrap();
+        let headers = vec![("x-forwarded-host".to_string(), "kitchen.example.ts.net".to_string())];
+        assert!(!origin_matches_request(
+            "https://kitchen.example.ts.net",
+            "192.0.2.10:8080",
+            &headers,
+            non_loopback,
+        ));
 
         handle.shutdown();
     }

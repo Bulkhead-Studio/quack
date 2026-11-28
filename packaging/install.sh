@@ -421,6 +421,9 @@ done
 put "$HERE/opt/lib/libvosk.so" "$PREFIX/lib/libvosk.so" 0755
 # Updates from the screen (Settings -> Info): the root side (crates/home-companion/src/update.rs)
 put "$HERE/packaging/home-companion-update.sh" "$PREFIX/home-companion-update.sh" 0755
+if [ -f "$HERE/packaging/quack-companion-tailscale.sh" ]; then
+    put "$HERE/packaging/quack-companion-tailscale.sh" "$PREFIX/quack-companion-tailscale.sh" 0755
+fi
 put "$HERE/opt/airplay/uxplay" "$PREFIX/airplay/uxplay" 0755
 if [ "$WEB_AVAILABLE" = yes ]; then
     put "$HERE/opt/home-companion-web" "$PREFIX/home-companion-web" 0755

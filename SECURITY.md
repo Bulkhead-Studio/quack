@@ -54,6 +54,23 @@ public internet) while defending against realistic in-home and software threats:
 - **Key-only SSH:** Provisioning disables password login (`PasswordAuthentication no`,
   `KbdInteractiveAuthentication no`, `PermitRootLogin prohibit-password`) and deployment scripts
   pin `StrictHostKeyChecking=yes` with `ssh-ed25519` known-hosts files.
+- **Local Web Companion (`0.0.0.0:8080`, LAN-scoped in `packaging/home-companion.nft`):**
+  - Designed for **trusted private residential LANs** over plain `HTTP` by default (zero cloud,
+    custom-CA, or Tailscale dependency for standalone OSS installs; isolate untrusted guest Wi-Fi
+    to a guest SSID/VLAN and never port-forward TCP `8080`).
+  - Fail-closed `/api/*` auth: unauthenticated LAN callers can reach only static PWA assets,
+    minimal `GET /api/info` (no secrets, entity IDs, or IPs), and pairing endpoints; every other
+    endpoint requires a physically paired session (`HttpOnly; SameSite=Strict` cookie or Bearer
+    token, 256-bit OS CSPRNG, stored strictly as SHA-256 hashes in `0600` `companion-sessions.json`,
+    constant-time verified, 5-failure/60 s pairing lockout).
+  - Enforces DNS-rebinding `Host` allowlist (`403`), same-host `Origin` CSRF validation (`403`),
+    strict CSP / `X-Frame-Options: DENY` / `nosniff`, bounded headers/bodies/uploads/concurrency,
+    explicit 39-tool safe allowlist under `CallerPrincipal::TouchUi` (zero HA actuator/lock/alarm
+    or maintainer tool access), EXIF-stripped bomb-checked photo uploads, and redacted `0600` AI
+    credential storage.
+  - Optional end-to-end HTTPS (LAN or remote) via private Tailscale Serve (`tailscale serve`,
+    loopback-only `X-Forwarded-Host: *.ts.net` + automatic `Secure` cookie flag) — see
+    [docs/companion-tailscale.md](docs/companion-tailscale.md).
 
 ### Layer 2 — OS Sandboxing, Least Privilege & Fail-Closed Hardware Privacy
 - **Systemd sandboxing across all services:**

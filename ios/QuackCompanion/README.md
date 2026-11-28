@@ -6,7 +6,7 @@ Thin native iOS 17+ companion app for **Project Quack**.
 
 - **Zero-URL household discovery:** Units appear by friendly name (such as *Kitchen* or *Bedroom*) with no IP addresses exposed in the UI.
 - **Native QR & tap-to-approve pairing:** Scan the pairing QR code from Quack's *Settings → Phone Companion* screen (`POST /api/pair/claim`) and store the Bearer token securely in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
-- **Away-from-home Tailscale fallback:** Optional HTTPS fallback URL per unit when away from the home Wi-Fi.
+- **Away-from-home Tailscale fallback:** Optional HTTPS fallback URL per unit when away from the home Wi-Fi (see [../../docs/companion-tailscale.md](../../docs/companion-tailscale.md) for optional `tailscale serve` setup; Tailscale is never required for LAN use).
 - **Native iCloud PhotoKit sync:** Select individual photos with `PHPickerViewController` (no full-library prompt) or link Private iCloud Albums, Favorites, Shared Albums, and Smart Albums (`PHAssetCollection`). Photos are downscaled on-phone via `ImageIO` (`<= 1600 px`, JPEG `0.85`, zero 48 MP bitmap spikes), incrementally synced, and deleted from Quack when removed from the iPhone album.
 - **Overnight background sync:** Registers `BGProcessingTask` (`org.projectquack.companion.photosync`) to keep linked albums fresh while charging on Wi-Fi.
 - **Native OAuth PKCE bridge:** Uses `ASWebAuthenticationSession` (`quack://` callback scheme) so iOS Passkeys, Face ID, and Safari sessions work seamlessly.
