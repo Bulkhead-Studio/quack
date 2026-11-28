@@ -138,6 +138,9 @@ pub struct QuackApplianceController {
     companion_avahi: Mutex<Option<crate::companion_ui::AvahiPublisher>>,
     companion_mdns_hostname: Mutex<String>,
     companion_dirty: Arc<AtomicBool>,
+    active_glance_note_id: Mutex<Option<String>>,
+    last_remote_focus: Arc<Mutex<Option<FocusMode>>>,
+    family_link_sync_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg(feature = "qa")]
     qa_tx: tokio::sync::mpsc::Sender<crate::quack_qa::Request>,
     #[cfg(feature = "qa")]
@@ -323,6 +326,9 @@ impl QuackApplianceController {
             companion_avahi: Mutex::new(None),
             companion_mdns_hostname: Mutex::new(crate::companion_ui::CompanionUiState::detect_hostname()),
             companion_dirty: Arc::new(AtomicBool::new(false)),
+            active_glance_note_id: Mutex::new(None),
+            last_remote_focus: Arc::new(Mutex::new(None)),
+            family_link_sync_task: Mutex::new(None),
             mcp_server: Mutex::new(None),
             active_lyrics: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
@@ -1399,6 +1405,40 @@ impl QuackApplianceController {
         if let Some(prev) = self.companion_server.lock().unwrap().replace(handle) {
             prev.shutdown();
         }
+        let sync_ctx = Arc::clone(&self.runtime.ctx);
+        let sync_dirty = Arc::clone(&self.ui_dirty);
+        let sync_last_remote_focus = Arc::clone(&self.last_remote_focus);
+        let sync_task = self.tokio_rt.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(300));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            loop {
+                if sync_ctx.family_link.linked_peer_count() > 0 {
+                    let reports = sync_ctx.family_link.sync_all_peers(&sync_ctx.screensaver).await;
+                    let current_focus = sync_ctx.settings.get().focus_mode;
+                    if let Some(peer_mode) = reports
+                        .into_iter()
+                        .find_map(|r| r.ok.then_some(r.peer_focus).flatten())
+                        && peer_mode != current_focus
+                    {
+                        *sync_last_remote_focus.lock().unwrap() = Some(peer_mode);
+                        if let Err(err) = sync_ctx.settings.patch(SettingsPatch {
+                            focus_mode: Some(peer_mode),
+                            ..Default::default()
+                        }) {
+                            *sync_last_remote_focus.lock().unwrap() = None;
+                            log::warn!("quack: apply synced peer focus: {err}");
+                        }
+                    }
+                    sync_dirty.store(true, Ordering::Release);
+                }
+                ticker.tick().await;
+            }
+        });
+        if let Some(prev_sync) = self.family_link_sync_task.lock().unwrap().replace(sync_task) {
+            prev_sync.abort();
+        }
         self.companion_dirty.store(true, Ordering::Release);
         self.mark_ui_dirty();
         Ok(local_addr)
@@ -1934,12 +1974,22 @@ impl QuackApplianceController {
         screen.set_cards(&cards);
         screen.set_quack_timer_rows(&timer_rows);
 
-        // 5. Optional CalendarService -> Clock next-event glance (hidden cleanly when unlinked).
-        if let Some(ev) = ctx.calendar.cached_next_now() {
-            screen.set_calendar_glance(true, &ev.title, &ev.when_label);
+        // 5. Clock Family / Calendar Glance (notes in Off, today's celebrations, calendar next-event,
+        // upcoming celebrations; suppressed in Sleep focus) + linked unit count for Companion overlay.
+        let cal_next = ctx.calendar.cached_next_now();
+        let glance = ctx.family_link.clock_glance(
+            utc_now_from_system_time(),
+            cal_next.as_ref(),
+            settings.focus_mode,
+        );
+        if let Some(g) = glance {
+            *self.active_glance_note_id.lock().unwrap() = g.note_id;
+            screen.set_calendar_glance_typed(true, &g.kind, &g.title, &g.when_label);
         } else {
-            screen.set_calendar_glance(false, "", "");
+            *self.active_glance_note_id.lock().unwrap() = None;
+            screen.set_calendar_glance_typed(false, "calendar", "", "");
         }
+        screen.set_companion_linked_count(ctx.family_link.linked_peer_count() as i32);
 
         // Home models are only needed while the app is open.
         if !async_switch {
@@ -2382,6 +2432,18 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_focus_changed(move |mode| c.invoke_touch("focus.set", json!({ "mode": mode })));
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_calendar_glance_dismissed(move || {
+                let note_id = c.active_glance_note_id.lock().unwrap().take();
+                if let Some(id) = note_id {
+                    match c.runtime.ctx.family_link.dismiss_note(&id) {
+                        Ok(_) => c.mark_ui_dirty(),
+                        Err(err) => log::warn!("quack: dismiss family note: {err}"),
+                    }
+                }
+            });
         }
         {
             let c = Arc::clone(&controller);
@@ -4581,6 +4643,26 @@ impl QuackUiDriver {
         self.forward_volume(settings.volume);
         if self.projected_focus != Some(settings.focus_mode) {
             let _ = self.core_tx.send(CoreEvent::QuackFocus(settings.focus_mode));
+            let remote_echo = {
+                let mut guard = self.controller.last_remote_focus.lock().unwrap();
+                if *guard == Some(settings.focus_mode) {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !remote_echo
+                && let Some(prev) = self.projected_focus
+                && prev != settings.focus_mode
+                && self.controller.runtime.ctx.family_link.linked_peer_count() > 0
+            {
+                let fl = Arc::clone(&self.controller.runtime.ctx.family_link);
+                let next = settings.focus_mode;
+                self.controller.tokio_handle().spawn(async move {
+                    let _ = fl.push_focus_to_same_home_peers(next).await;
+                });
+            }
             self.projected_focus = Some(settings.focus_mode);
         }
         let active_wakes = self.controller.active_wake_models();
@@ -5697,6 +5779,9 @@ fn discover_local_sound_packs(packs_dir: &Path, runtime: &QuackRuntime) {
 impl Drop for QuackApplianceController {
     fn drop(&mut self) {
         self.stop_mcp_http();
+        if let Some(handle) = self.family_link_sync_task.lock().unwrap().take() {
+            handle.abort();
+        }
         self.spotify.lock().unwrap().take();
     }
 }
@@ -5845,6 +5930,13 @@ fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRunt
     if !cfg.quack.ha_allowed_entities.is_empty() {
         rt_cfg.safety.allowed_ha_entities = cfg.quack.ha_allowed_entities.iter().cloned().collect();
     }
+    rt_cfg.unit_name = Some(if !cfg.quack.companion_name.trim().is_empty() {
+        cfg.quack.companion_name.clone()
+    } else {
+        "Quack".to_string()
+    });
+    rt_cfg.allow_loopback_link_http =
+        cfg!(feature = "qa") || std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some();
 
     // Optional read-only iCal Calendar service (hidden cleanly when URL is empty).
     if !cfg.quack.calendar_ics_url.trim().is_empty() {
@@ -6902,6 +6994,111 @@ path = "duck-2.wav"
         let decoded = super::decode_image_bytes(&valid_png, None).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 2));
     }
+
+    #[test]
+    fn family_link_clock_glance_note_dismiss_linked_count_and_sleep_suppression() {
+        use quack_agent::{AcceptInviteRequest, FamilyEventInput, FamilyEventKind, LinkScope};
+
+        assert_eq!(super::utc_rfc3339_from_unix(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            super::utc_rfc3339_from_unix(1_709_251_199),
+            "2024-02-29T23:59:59Z"
+        );
+
+        let temp = TestDirectory::new("family-link-glance");
+        let mut cfg = config(&temp.0);
+        cfg.quack.companion_name = "Kitchen".into();
+        let rt_cfg = super::build_runtime_config(&cfg, Path::new("")).unwrap();
+        assert_eq!(rt_cfg.unit_name.as_deref(), Some("Kitchen"));
+        assert_eq!(rt_cfg.allow_loopback_link_http, cfg!(feature = "qa"));
+
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.wire_callbacks(screen);
+
+        let fl = &controller.runtime.ctx.family_link;
+        assert_eq!(fl.unit_name(), "Kitchen");
+
+        // Link one peer unit and receive a calm note.
+        let invite = fl.create_invite(LinkScope::SameHome, Some(300), None).unwrap();
+        let accepted = fl
+            .accept_invite(AcceptInviteRequest {
+                code: invite.code,
+                peer_unit_id: "unit-living-room".into(),
+                peer_name: "Living Room".into(),
+                peer_url: None,
+                return_token: None,
+                scope: Some(LinkScope::SameHome),
+            })
+            .unwrap();
+        let peer = fl.authenticate_peer_token(&accepted.peer_token).unwrap();
+        fl.receive_peer_note(&peer, "Dinner at 7", None, Some(12))
+            .unwrap();
+
+        driver.sync_now(screen);
+        assert_eq!(screen.get_quack_companion_linked_count(), 1);
+        assert!(screen.get_calendar_glance_shown());
+        assert_eq!(screen.get_calendar_glance_kind().as_str(), "note");
+        assert_eq!(screen.get_calendar_glance_title().as_str(), "Dinner at 7");
+        assert_eq!(screen.get_calendar_glance_when().as_str(), "From Living Room");
+
+        #[cfg(feature = "qa")]
+        {
+            let snap = driver.qa_snapshot(screen);
+            assert_eq!(snap["calendar_glance_shown"], true);
+            assert_eq!(snap["calendar_glance_kind"], "note");
+            assert_eq!(snap["calendar_glance_title"], "Dinner at 7");
+            assert_eq!(snap["calendar_glance_when"], "From Living Room");
+            assert_eq!(snap["companion_linked_count"], 1);
+        }
+
+        // Tap-to-dismiss clears the note and refreshes UI on next poll.
+        screen.invoke_calendar_glance_dismissed();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(!screen.get_calendar_glance_shown());
+
+        // A celebration scheduled for today's UTC month/day renders with kind == "celebration",
+        // and FocusMode::Sleep suppresses it completely.
+        let rfc3339 = super::utc_rfc3339_from_unix(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64,
+        );
+        let month: u8 = rfc3339[5..7].parse().unwrap();
+        let day: u8 = rfc3339[8..10].parse().unwrap();
+        fl.add_or_update_event(FamilyEventInput {
+            id: Some("family-anniversary".into()),
+            title: "Family Anniversary".into(),
+            kind: FamilyEventKind::Anniversary,
+            month,
+            day,
+            year: Some(2020),
+            recurring_yearly: Some(true),
+            person: None,
+            share_with_linked: Some(false),
+        })
+        .unwrap();
+
+        controller.mark_ui_dirty();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(screen.get_calendar_glance_shown());
+        assert_eq!(screen.get_calendar_glance_kind().as_str(), "celebration");
+        assert_eq!(screen.get_calendar_glance_when().as_str(), "Today");
+
+        let res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "sleep" }),
+        );
+        assert!(res.ok, "{}", res.output);
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(!screen.get_calendar_glance_shown());
+    }
 }
 
 #[cfg(any(test, feature = "qa"))]
@@ -6984,6 +7181,35 @@ fn validate_qa_output_path(path: &Path, state_dir: &Path) -> Result<PathBuf, Str
         )
     })?;
     Ok(canon_ancestor.join(suffix))
+}
+
+fn utc_rfc3339_from_unix(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn utc_now_from_system_time<T: serde::de::DeserializeOwned>() -> T {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let rfc3339 = utc_rfc3339_from_unix(secs);
+    serde_json::from_value(Value::String(rfc3339)).expect("valid RFC3339 UTC timestamp")
 }
 
 #[cfg(test)]

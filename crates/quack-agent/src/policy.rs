@@ -5,7 +5,7 @@
 //! `EnhancedPluginManager`) and Home Companion's safety model (`crates/brain/src/safety.rs`).
 //!
 //! Enforces outside the model:
-//! - Caller principals (`FamilyVoice`, `TouchUi`, `MaintainerCli`, `ExternalMcp`)
+//! - Caller principals (`FamilyVoice`, `TouchUi`, `MaintainerCli`, `ExternalMcp`, `FamilyPeer`)
 //! - Home Assistant entity allowlists
 //! - Never-by-voice domains (`lock`, `alarm_control_panel`, garage/gate/door covers & relays)
 //! - Confirm-required domains (`cover` shutters/blinds/awnings, `valve`)
@@ -34,6 +34,7 @@ pub enum CallerPrincipal {
     TouchUi,
     MaintainerCli,
     ExternalMcp,
+    FamilyPeer,
 }
 
 impl CallerPrincipal {
@@ -43,6 +44,7 @@ impl CallerPrincipal {
             Self::TouchUi => "touch_ui",
             Self::MaintainerCli => "maintainer_cli",
             Self::ExternalMcp => "external_mcp",
+            Self::FamilyPeer => "family_peer",
         }
     }
 
@@ -51,6 +53,7 @@ impl CallerPrincipal {
             "touch_ui" => Self::TouchUi,
             "maintainer_cli" => Self::MaintainerCli,
             "external_mcp" => Self::ExternalMcp,
+            "family_peer" => Self::FamilyPeer,
             _ => Self::FamilyVoice,
         }
     }
@@ -61,6 +64,7 @@ impl CallerPrincipal {
             "touch" | "touch_ui" | "ui" => Some(Self::TouchUi),
             "cli" | "maintainer" | "maintainer_cli" => Some(Self::MaintainerCli),
             "mcp" | "external_mcp" => Some(Self::ExternalMcp),
+            "family_peer" | "peer" => Some(Self::FamilyPeer),
             _ => None,
         }
     }
@@ -381,6 +385,7 @@ impl ToolContext for QuackToolContext {
             CallerPrincipal::TouchUi => vec!["family:touch".into()],
             CallerPrincipal::MaintainerCli => vec!["maintainer:cli".into(), "test:agent".into()],
             CallerPrincipal::ExternalMcp => vec!["maintainer:mcp".into(), "test:agent".into()],
+            CallerPrincipal::FamilyPeer => vec!["family:peer".into()],
         }
     }
 }
@@ -416,6 +421,17 @@ impl EnhancedPlugin for QuackPolicyPlugin {
     ) -> AdkResult<BeforeToolCallResult> {
         let principal = CallerPrincipal::from_user_id(ctx.user_id());
         let tool_name = tool.name();
+
+        // 0. Linked peer principals may never invoke runtime tools directly.
+        if principal == CallerPrincipal::FamilyPeer {
+            self.traces.record_policy_denial();
+            return Err(AdkError::new(
+                ErrorComponent::Guardrail,
+                ErrorCategory::Forbidden,
+                "quack.policy.principal_denied",
+                "FamilyPeer principal may only access scoped /api/link/* endpoints",
+            ));
+        }
 
         // 1. Principal restrictions (never widen grants from prompt or room strings).
         let denied_for_principal = (matches!(
@@ -877,5 +893,39 @@ mod tests {
             }
         }
         assert_eq!(traces.counters().policy_denials, 2);
+    }
+
+    #[tokio::test]
+    async fn family_peer_principal_denied_all_tools() {
+        assert_eq!(
+            CallerPrincipal::from_user_id("family_peer"),
+            CallerPrincipal::FamilyPeer
+        );
+        assert_eq!(
+            CallerPrincipal::parse_cli("family_peer"),
+            Some(CallerPrincipal::FamilyPeer)
+        );
+        assert_eq!(CallerPrincipal::FamilyPeer.as_str(), "family_peer");
+
+        let safety = Arc::new(Mutex::new(SafetyConfig::default()));
+        let traces = Arc::new(TraceStore::default());
+        let mgr = build_policy_manager(safety, traces.clone());
+
+        for tool_name in ["device.status", "family.events_list", "home.list"] {
+            let tool: Arc<dyn Tool> = Arc::new(DummyPolicyTool(tool_name));
+            let ctx: Arc<dyn CallbackContext> = Arc::new(QuackToolContext::new(
+                CallerPrincipal::FamilyPeer,
+                tool_name,
+                json!({}),
+            ));
+            let err = mgr
+                .run_before_tool_call(tool, json!({}), ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(err.category, ErrorCategory::Forbidden);
+            assert_eq!(err.code, "quack.policy.principal_denied");
+            assert!(err.message.contains("FamilyPeer principal may only access scoped /api/link/* endpoints"));
+        }
+        assert_eq!(traces.counters().policy_denials, 3);
     }
 }

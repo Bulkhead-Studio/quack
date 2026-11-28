@@ -14,6 +14,7 @@ export component QuackCompanionOverlay inherits Rectangle {
     in property <string> friendly-address: "";
     in property <string> status-text: "Scan with your phone to pair";
     in property <int> paired-count: 0;
+    in property <int> linked-count: 0;
     in property <bool> pending-approval: false;
     in property <string> pending-device-name: "";
     in property <string> pending-code: "";
@@ -64,7 +65,7 @@ export component QuackCompanionOverlay inherits Rectangle {
             overflow: elide;
         }
 
-        // Paired device status pill in top-right of card.
+        // Paired device / linked unit status pill in top-right of card.
         Rectangle {
             x: parent.width - 32px - self.width;
             y: 26px;
@@ -73,7 +74,7 @@ export component QuackCompanionOverlay inherits Rectangle {
             border-radius: 16px;
             background: #141720;
             border-width: 1px;
-            border-color: root.paired-count > 0 ? #6ec49c.with-alpha(0.55) : Theme.line;
+            border-color: (root.paired-count > 0 || root.linked-count > 0) ? #6ec49c.with-alpha(0.55) : Theme.line;
 
             paired-row := HorizontalLayout {
                 padding-left: 12px;
@@ -87,17 +88,21 @@ export component QuackCompanionOverlay inherits Rectangle {
                         width: 8px;
                         height: 8px;
                         border-radius: 4px;
-                        background: root.paired-count > 0 ? #6ec49c : Theme.text-3;
+                        background: (root.paired-count > 0 || root.linked-count > 0) ? #6ec49c : Theme.text-3;
                     }
                 }
 
                 Text {
-                    text: root.paired-count == 0 ? "Not paired"
-                        : root.paired-count == 1 ? "1 phone paired"
-                        : root.paired-count + " phones paired";
+                    text: root.linked-count > 0
+                        ? (root.paired-count == 0
+                            ? (root.linked-count == 1 ? "1 unit linked" : root.linked-count + " units linked")
+                            : (root.paired-count == 1 ? "1 phone" : root.paired-count + " phones") + " · " + root.linked-count + " linked")
+                        : (root.paired-count == 0 ? "Not paired"
+                            : root.paired-count == 1 ? "1 phone paired"
+                            : root.paired-count + " phones paired");
                     font-size: 14px;
                     font-weight: 500;
-                    color: root.paired-count > 0 ? Theme.text : Theme.text-3;
+                    color: (root.paired-count > 0 || root.linked-count > 0) ? Theme.text : Theme.text-3;
                     vertical-alignment: center;
                 }
             }

@@ -5,6 +5,7 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>org.projectquack.companion.photosync</string>
+		<string>org.projectquack.companion.calendarsync</string>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
@@ -48,6 +49,10 @@
 	<array>
 		<string>_quack._tcp</string>
 	</array>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Quack Companion syncs your chosen family calendars and contact birthdays to your Quack display without storing your Apple Account on the display.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Quack Companion syncs your chosen family calendars and contact birthdays to your Quack display without storing your Apple Account on the display.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Quack Companion uses your camera to scan the pairing QR code shown on your Quack display.</string>
 	<key>NSLocalNetworkUsageDescription</key>

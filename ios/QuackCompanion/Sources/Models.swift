@@ -104,6 +104,20 @@ struct LinkedAlbum: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+enum HomeGroup: String, Codable, Hashable, CaseIterable, Sendable {
+    case myHome = "my_home"
+    case linkedHome = "linked_home"
+
+    var displayTitle: String {
+        switch self {
+        case .myHome:
+            return "My Home"
+        case .linkedHome:
+            return "Linked Homes"
+        }
+    }
+}
+
 struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
     let id: String
     var friendlyName: String
@@ -112,6 +126,22 @@ struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
     var lastKnownEndpointURLString: String?
     var linkedAlbums: [LinkedAlbum]
     var lastConnectedAt: Date?
+    var homeGroup: HomeGroup
+    var calendarSyncEnabled: Bool
+    var syncedCalendarIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case friendlyName
+        case bonjourServiceName
+        case remoteURLString
+        case lastKnownEndpointURLString
+        case linkedAlbums
+        case lastConnectedAt
+        case homeGroup
+        case calendarSyncEnabled
+        case syncedCalendarIds
+    }
 
     init(
         id: String,
@@ -120,7 +150,10 @@ struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         remoteURLString: String? = nil,
         lastKnownEndpointURLString: String? = nil,
         linkedAlbums: [LinkedAlbum] = [],
-        lastConnectedAt: Date? = nil
+        lastConnectedAt: Date? = nil,
+        homeGroup: HomeGroup = .myHome,
+        calendarSyncEnabled: Bool = false,
+        syncedCalendarIds: [String] = []
     ) {
         self.id = id
         self.friendlyName = friendlyName
@@ -129,6 +162,23 @@ struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         self.lastKnownEndpointURLString = lastKnownEndpointURLString
         self.linkedAlbums = linkedAlbums
         self.lastConnectedAt = lastConnectedAt
+        self.homeGroup = homeGroup
+        self.calendarSyncEnabled = calendarSyncEnabled
+        self.syncedCalendarIds = syncedCalendarIds
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        friendlyName = try container.decode(String.self, forKey: .friendlyName)
+        bonjourServiceName = try container.decodeIfPresent(String.self, forKey: .bonjourServiceName)
+        remoteURLString = try container.decodeIfPresent(String.self, forKey: .remoteURLString)
+        lastKnownEndpointURLString = try container.decodeIfPresent(String.self, forKey: .lastKnownEndpointURLString)
+        linkedAlbums = try container.decodeIfPresent([LinkedAlbum].self, forKey: .linkedAlbums) ?? []
+        lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+        homeGroup = try container.decodeIfPresent(HomeGroup.self, forKey: .homeGroup) ?? .myHome
+        calendarSyncEnabled = try container.decodeIfPresent(Bool.self, forKey: .calendarSyncEnabled) ?? false
+        syncedCalendarIds = try container.decodeIfPresent([String].self, forKey: .syncedCalendarIds) ?? []
     }
 
     var remoteURL: URL? {
@@ -140,6 +190,19 @@ struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         guard let lastKnownEndpointURLString, !lastKnownEndpointURLString.isEmpty else { return nil }
         return URL(string: lastKnownEndpointURLString)
     }
+}
+
+struct CalendarSourceInfo: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let sourceTitle: String
+    let isBirthdays: Bool
+}
+
+struct CalendarSyncSummary: Codable, Sendable {
+    let syncedCount: Int
+    let birthdayCount: Int
+    let calendarCount: Int
 }
 
 struct PhotoAlbumInfo: Identifiable, Hashable, Sendable {
@@ -420,7 +483,12 @@ final class UnitStore: ObservableObject {
     }
 
     @discardableResult
-    func addRemoteUnit(friendlyName: String, remoteURL: URL, bearerToken: String?) throws -> SavedUnit {
+    func addRemoteUnit(
+        friendlyName: String,
+        remoteURL: URL,
+        bearerToken: String?,
+        homeGroup: HomeGroup = .linkedHome
+    ) throws -> SavedUnit {
         let cleanName = friendlyName.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = "remote-\(UUID().uuidString.lowercased())"
         let unit = SavedUnit(
@@ -430,7 +498,8 @@ final class UnitStore: ObservableObject {
             remoteURLString: remoteURL.absoluteString,
             lastKnownEndpointURLString: nil,
             linkedAlbums: [],
-            lastConnectedAt: Date()
+            lastConnectedAt: Date(),
+            homeGroup: homeGroup
         )
         if let bearerToken {
             let trimmed = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -442,6 +511,19 @@ final class UnitStore: ObservableObject {
         persist()
         activeUnitId = unit.id
         return unit
+    }
+
+    func setHomeGroup(_ group: HomeGroup, for unitId: String) {
+        guard let index = savedUnits.firstIndex(where: { $0.id == unitId }) else { return }
+        savedUnits[index].homeGroup = group
+        persist()
+    }
+
+    func updateCalendarSync(unitId: String, enabled: Bool, calendarIds: [String]) {
+        guard let index = savedUnits.firstIndex(where: { $0.id == unitId }) else { return }
+        savedUnits[index].calendarSyncEnabled = enabled
+        savedUnits[index].syncedCalendarIds = calendarIds
+        persist()
     }
 
     func updateRemoteURL(_ remoteURL: URL?, for unitId: String) {

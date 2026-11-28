@@ -11,6 +11,7 @@ final class QuackAppDelegate: NSObject, UIApplicationDelegate {
     ) -> Bool {
         // BGTaskScheduler requires registration before didFinishLaunching returns.
         PhotoKitSyncBridge.registerBackgroundSync()
+        EventKitSyncBridge.registerBackgroundSync()
         return true
     }
 }
@@ -53,6 +54,10 @@ struct QuackCompanionApp: App {
                 discovery.stop()
                 if unitStore.savedUnits.contains(where: { !$0.linkedAlbums.isEmpty }) {
                     PhotoKitSyncBridge.scheduleBackgroundSync()
+                }
+                if unitStore.savedUnits.contains(where: \.calendarSyncEnabled),
+                   EventKitSyncBridge.hasFullAccess() {
+                    EventKitSyncBridge.scheduleBackgroundSync()
                 }
             default:
                 break

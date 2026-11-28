@@ -698,10 +698,12 @@ export component CompanionWindow inherits Window {
     callback job-cancel-clicked(string);
     callback job-retry-clicked(string);
     callback job-dismiss-clicked(string);
-    // Optional Calendar Next-Event Clock Glance (hidden when unlinked or in Night mode).
+    // Optional Calendar / Family Link Clock Glance (hidden when unlinked or in Night/Sleep mode).
     in property <bool> calendar-glance-shown: false;
+    in property <string> calendar-glance-kind: "calendar";
     in property <string> calendar-glance-title: "";
     in property <string> calendar-glance-when: "";
+    callback calendar-glance-dismissed();
     // v0 Home App (only surfaced in Apps Launcher when ha-configured == true).
     in property <[MintDevice]> home-tiles: [];
     in property <[MintScene]> home-scenes: [];
@@ -868,6 +870,7 @@ export component CompanionWindow inherits Window {
     in-out property <string> quack-companion-address: "";
     in-out property <string> quack-companion-status: "Scan with your phone to pair";
     in-out property <int> quack-companion-paired-count: 0;
+    in property <int> quack-companion-linked-count: 0;
     in-out property <bool> quack-companion-pending-open: false;
     in-out property <string> quack-companion-pending-device: "";
     in-out property <string> quack-companion-pending-code: "";
@@ -2238,8 +2241,12 @@ export component CompanionWindow inherits Window {
             alignment: start;
             if root.calendar-glance-shown: QuackCalendarGlanceCard {
                 width: parent.width;
+                kind: root.calendar-glance-kind;
                 title: root.calendar-glance-title;
                 when: root.calendar-glance-when;
+                dismissed => {
+                    root.calendar-glance-dismissed();
+                }
             }
             for j in root.jobs: QuackJobCard {
                 width: parent.width;
@@ -6716,6 +6723,7 @@ export component CompanionWindow inherits Window {
         friendly-address: root.quack-companion-address;
         status-text: root.quack-companion-status;
         paired-count: root.quack-companion-paired-count;
+        linked-count: root.quack-companion-linked-count;
         pending-approval: root.quack-companion-pending-open;
         pending-device-name: root.quack-companion-pending-device;
         pending-code: root.quack-companion-pending-code;

@@ -255,6 +255,19 @@ final class CompanionWebBridge: NSObject, ObservableObject {
         case "syncLinkedAlbums":
             Task { await runSyncLinkedAlbums(callId: callId) }
 
+        case "listCalendars":
+            Task { await handleListCalendars(callId: callId) }
+
+        case "syncCalendarEvents":
+            let syncRequest = parseCalendarSyncArgs(args)
+            Task {
+                await handleSyncCalendarEvents(
+                    callId: callId,
+                    calendarIds: syncRequest.calendarIds,
+                    includeBirthdays: syncRequest.includeBirthdays
+                )
+            }
+
         case "startOAuth":
             Task { await handleStartOAuth(callId: callId, args: args) }
 
@@ -278,7 +291,11 @@ final class CompanionWebBridge: NSObject, ObservableObject {
             platform: "ios",
             unitName: unit?.friendlyName ?? "Quack Display",
             unitId: unit?.id ?? unitId,
-            linkedAlbums: unit?.linkedAlbums ?? []
+            homeGroup: unit?.homeGroup ?? .myHome,
+            linkedAlbums: unit?.linkedAlbums ?? [],
+            calendarSyncEnabled: unit?.calendarSyncEnabled ?? false,
+            syncedCalendarIds: unit?.syncedCalendarIds ?? [],
+            capabilities: NativeCapabilities(photos: true, calendars: true, oauth: true)
         )
         resolve(callId: callId, encodable: payload)
     }
@@ -585,6 +602,93 @@ final class CompanionWebBridge: NSObject, ObservableObject {
         resolve(callId: callId, encodable: SyncAllResponse(albums: summaries))
     }
 
+    // MARK: - EventKit Calendar Sync
+
+    private func parseCalendarSyncArgs(_ args: [Any]) -> (calendarIds: [String]?, includeBirthdays: Bool) {
+        var calendarIds: [String]?
+        var includeBirthdays = true
+
+        if let dict = args.first as? [String: Any] {
+            if let ids = dict["calendarIds"] as? [String] {
+                calendarIds = ids
+            }
+            if let include = dict["includeBirthdays"] as? Bool {
+                includeBirthdays = include
+            }
+        } else if let ids = args.first as? [String] {
+            calendarIds = ids
+            if args.count >= 2, let include = args[1] as? Bool {
+                includeBirthdays = include
+            }
+        } else if let include = args.first as? Bool {
+            includeBirthdays = include
+        }
+
+        return (calendarIds, includeBirthdays)
+    }
+
+    private func handleListCalendars(callId: Int) async {
+        do {
+            let calendars = try await EventKitSyncBridge.shared.availableCalendars()
+            resolve(callId: callId, encodable: ListCalendarsResponse(calendars: calendars))
+        } catch {
+            reject(callId: callId, message: error.localizedDescription)
+        }
+    }
+
+    private func handleSyncCalendarEvents(
+        callId: Int,
+        calendarIds: [String]?,
+        includeBirthdays: Bool
+    ) async {
+        guard let unitStore, let context = activeConnectionContext() else {
+            reject(callId: callId, message: CalendarSyncError.invalidEndpoint.localizedDescription)
+            return
+        }
+
+        let storedIds = currentUnit?.syncedCalendarIds ?? []
+        let effectiveIds: [String]?
+        if let calendarIds {
+            effectiveIds = calendarIds.isEmpty ? nil : calendarIds
+        } else {
+            effectiveIds = storedIds.isEmpty ? nil : storedIds
+        }
+
+        do {
+            let granted = try await EventKitSyncBridge.shared.requestAccess()
+            guard granted else {
+                reject(callId: callId, message: CalendarSyncError.calendarAccessDenied.localizedDescription)
+                return
+            }
+
+            let summary = try await EventKitSyncBridge.shared.syncEvents(
+                to: context.baseURL,
+                bearerToken: context.token,
+                calendarIds: effectiveIds,
+                includeBirthdays: includeBirthdays
+            )
+
+            unitStore.updateCalendarSync(
+                unitId: unitId,
+                enabled: true,
+                calendarIds: effectiveIds ?? []
+            )
+            EventKitSyncBridge.scheduleBackgroundSync()
+
+            resolve(
+                callId: callId,
+                encodable: SyncCalendarEventsResponse(
+                    ok: true,
+                    syncedCount: summary.syncedCount,
+                    birthdayCount: summary.birthdayCount,
+                    calendarCount: summary.calendarCount
+                )
+            )
+        } catch {
+            reject(callId: callId, message: error.localizedDescription)
+        }
+    }
+
     // MARK: - Helpers
 
     private var currentUnit: SavedUnit? {
@@ -639,11 +743,32 @@ final class CompanionWebBridge: NSObject, ObservableObject {
     }
 }
 
-private struct NativeInfoPayload: Codable {
+private struct NativeCapabilities: Codable, Sendable {
+    let photos: Bool
+    let calendars: Bool
+    let oauth: Bool
+}
+
+private struct NativeInfoPayload: Codable, Sendable {
     let platform: String
     let unitName: String
     let unitId: String
+    let homeGroup: HomeGroup
     let linkedAlbums: [LinkedAlbum]
+    let calendarSyncEnabled: Bool
+    let syncedCalendarIds: [String]
+    let capabilities: NativeCapabilities
+}
+
+private struct ListCalendarsResponse: Codable, Sendable {
+    let calendars: [CalendarSourceInfo]
+}
+
+private struct SyncCalendarEventsResponse: Codable, Sendable {
+    let ok: Bool
+    let syncedCount: Int
+    let birthdayCount: Int
+    let calendarCount: Int
 }
 
 private struct PickAlbumResponse: Codable {
@@ -851,6 +976,8 @@ private struct QuackWKWebView: UIViewRepresentable {
           pickPhotos: (albumLabel) => callNative('pickPhotos', albumLabel ?? 'Shared from iPhone'),
           pickPhotoAlbum: () => callNative('pickPhotoAlbum'),
           syncLinkedAlbums: () => callNative('syncLinkedAlbums'),
+          listCalendars: () => callNative('listCalendars'),
+          syncCalendarEvents: (...args) => callNative('syncCalendarEvents', ...args),
           startOAuth: (...args) => callNative('startOAuth', ...args),
           switchUnit: () => callNative('switchUnit'),
           storeBearerToken: (token) => callNative('storeBearerToken', token)

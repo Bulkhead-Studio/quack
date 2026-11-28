@@ -17,6 +17,7 @@ pub mod cloud_media;
 pub mod companion;
 pub mod decisions;
 pub mod eval;
+pub mod family_link;
 pub mod home_ha;
 pub mod jobs;
 pub mod lyrics;
@@ -48,6 +49,13 @@ pub use cloud_media::{
 pub use companion::{
     CompanionConfig, CompanionServerHandle, CompanionUiSnapshot, PairedDeviceSummary,
     PendingPairRequest, mdns_fqdn, start_companion_server,
+};
+pub use family_link::{
+    AcceptInviteRequest, AcceptInviteResponse, AuthenticatedPeer, ClockFamilyGlance,
+    CompanionEventInput, CompanionEventsSyncResult, FamilyEvent, FamilyEventInput,
+    FamilyEventKind, FamilyEventSource, FamilyLinkService, FamilyNote, LinkInviteView,
+    LinkScope, LinkedPeerSummary, PeerCapabilities, PeerCapabilitiesPatch, PeerSyncReport,
+    UpcomingFamilyEvent,
 };
 pub use home_ha::{DEFAULT_HA_TIMEOUT, HttpHomeAssistantAdapter};
 pub use jobs::{JobListResponse, JobRecord, JobRegistry, JobStatus};

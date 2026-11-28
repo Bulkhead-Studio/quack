@@ -24,9 +24,9 @@ struct UnitPickerView: View {
                     VStack(alignment: .leading, spacing: 24) {
                         headerSection
                         qrPairBanner
-                        nearbyUnitsSection
-                        if !savedOnlyUnits.isEmpty {
-                            savedUnitsSection
+                        myHomeSection
+                        if !linkedHomeUnits.isEmpty {
+                            linkedHomesSection
                         }
                         remoteActionsSection
                     }
@@ -136,6 +136,84 @@ struct UnitPickerView: View {
         .buttonStyle(.plain)
     }
 
+    private var myHomeSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            homeGroupHeader(title: HomeGroup.myHome.displayTitle, systemImage: "house.fill")
+            nearbyUnitsSection
+            if !myHomeSavedUnits.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Saved Displays")
+                        .font(.headline)
+                        .foregroundStyle(QuackTheme.foreground)
+
+                    ForEach(myHomeSavedUnits) { saved in
+                        savedUnitRow(saved)
+                    }
+                }
+            }
+        }
+    }
+
+    private var linkedHomesSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            homeGroupHeader(title: HomeGroup.linkedHome.displayTitle, systemImage: "person.2.fill")
+
+            ForEach(linkedHomeUnits) { saved in
+                savedUnitRow(saved)
+            }
+        }
+    }
+
+    private func homeGroupHeader(title: String, systemImage: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(QuackTheme.gold)
+            Text(title.uppercased())
+                .font(.caption.weight(.semibold))
+                .tracking(1.4)
+                .foregroundStyle(QuackTheme.gold)
+            Rectangle()
+                .fill(QuackTheme.border)
+                .frame(height: 1)
+        }
+    }
+
+    private func savedUnitRow(_ saved: SavedUnit) -> some View {
+        let isPaired = unitStore.hasToken(for: saved.id)
+        let hasRemote = saved.remoteURL != nil
+
+        return Button {
+            unitStore.activeUnitId = saved.id
+        } label: {
+            UnitRowCard(
+                friendlyName: saved.friendlyName,
+                statusLabel: hasRemote ? "Remote Ready" : (isPaired ? "Saved" : "Not Paired"),
+                statusColor: hasRemote ? QuackTheme.gold : QuackTheme.mutedForeground,
+                albumCount: saved.linkedAlbums.count,
+                hasRemoteBackup: hasRemote
+            )
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                let target: HomeGroup = saved.homeGroup == .myHome ? .linkedHome : .myHome
+                unitStore.setHomeGroup(target, for: saved.id)
+            } label: {
+                Label(
+                    saved.homeGroup == .myHome ? "Move to Linked Homes" : "Move to My Home",
+                    systemImage: saved.homeGroup == .myHome ? "person.2" : "house"
+                )
+            }
+
+            Button(role: .destructive) {
+                unitStore.removeUnit(id: saved.id)
+            } label: {
+                Label("Forget Display", systemImage: "trash")
+            }
+        }
+    }
+
     private var nearbyUnitsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -194,39 +272,6 @@ struct UnitPickerView: View {
         }
     }
 
-    private var savedUnitsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Saved Displays")
-                .font(.headline)
-                .foregroundStyle(QuackTheme.foreground)
-
-            ForEach(savedOnlyUnits) { saved in
-                let isPaired = unitStore.hasToken(for: saved.id)
-                let hasRemote = saved.remoteURL != nil
-
-                Button {
-                    unitStore.activeUnitId = saved.id
-                } label: {
-                    UnitRowCard(
-                        friendlyName: saved.friendlyName,
-                        statusLabel: hasRemote ? "Remote Ready" : (isPaired ? "Saved" : "Not Paired"),
-                        statusColor: hasRemote ? QuackTheme.gold : QuackTheme.mutedForeground,
-                        albumCount: saved.linkedAlbums.count,
-                        hasRemoteBackup: hasRemote
-                    )
-                }
-                .buttonStyle(.plain)
-                .contextMenu {
-                    Button(role: .destructive) {
-                        unitStore.removeUnit(id: saved.id)
-                    } label: {
-                        Label("Forget Display", systemImage: "trash")
-                    }
-                }
-            }
-        }
-    }
-
     private var remoteActionsSection: some View {
         Button {
             showAddRemote = true
@@ -251,6 +296,14 @@ struct UnitPickerView: View {
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
+    }
+
+    private var myHomeSavedUnits: [SavedUnit] {
+        savedOnlyUnits.filter { $0.homeGroup == .myHome }
+    }
+
+    private var linkedHomeUnits: [SavedUnit] {
+        savedOnlyUnits.filter { $0.homeGroup == .linkedHome }
     }
 
     private var savedOnlyUnits: [SavedUnit] {
@@ -339,6 +392,7 @@ private struct AddRemoteUnitSheet: View {
     @State private var friendlyName = ""
     @State private var urlString = ""
     @State private var bearerToken = ""
+    @State private var homeGroup: HomeGroup = .linkedHome
     @State private var errorMessage: String?
 
     var body: some View {
@@ -355,6 +409,11 @@ private struct AddRemoteUnitSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .foregroundStyle(QuackTheme.foreground)
+                        Picker("Group", selection: $homeGroup) {
+                            Text("My Home").tag(HomeGroup.myHome)
+                            Text("Linked Home").tag(HomeGroup.linkedHome)
+                        }
+                        .pickerStyle(.segmented)
                     } header: {
                         Text("Remote Display")
                     } footer: {
@@ -416,7 +475,8 @@ private struct AddRemoteUnitSheet: View {
             try unitStore.addRemoteUnit(
                 friendlyName: friendlyName,
                 remoteURL: url,
-                bearerToken: bearerToken.isEmpty ? nil : bearerToken
+                bearerToken: bearerToken.isEmpty ? nil : bearerToken,
+                homeGroup: homeGroup
             )
             onDismiss()
         } catch {

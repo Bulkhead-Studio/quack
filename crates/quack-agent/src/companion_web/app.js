@@ -8,6 +8,7 @@
     backupStatus: null,
     pollTimer: null,
     activeTab: "home",
+    pendingLinkCode: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -196,6 +197,7 @@
 
     renderTimers((data.timers && data.timers.timers) || []);
     renderAlbums((data.screensaver && data.screensaver.albums) || []);
+    renderFamily(data.family || {}, (data.screensaver && data.screensaver.albums) || []);
     renderCharacters(data.characters || {});
     renderAuthProviders((data.auth && data.auth.providers) || []);
     renderMusicWake(data.music || {}, data.wake || {});
@@ -541,6 +543,349 @@
     const activeWake = (wake.active || []).join(", ") || "none";
     wRow.innerHTML = "<span>Active wake words</span><span class='gold'>" + escapeHtml(activeWake) + "</span>";
     root.append(mRow, wRow);
+  }
+
+  function formatEventSource(source) {
+    if (!source || !source.type) return "Manual";
+    if (source.type === "manual") return "Manual";
+    if (source.type === "companion_calendar") return source.source_label || "iPhone";
+    if (source.type === "linked_peer") return source.peer_name || "Linked Unit";
+    return "Event";
+  }
+
+  function formatCountdownMeta(u, ev) {
+    const base = u.when_label || ((ev.month || "") + "/" + (ev.day || ""));
+    if (u.years_count != null && u.years_count > 0) {
+      if (ev.kind === "birthday") {
+        return base + " · Turning " + u.years_count;
+      }
+      return base + " · " + u.years_count + " yrs";
+    }
+    return base;
+  }
+
+  function renderFamily(family, albums) {
+    renderFamilyEvents(family.upcoming || []);
+    renderFamilyNotes(family.notes || [], family.peers || []);
+    renderLinkedPeers(family.peers || []);
+    renderSharedFamilyAlbums(albums || [], family.shared_photo_albums || []);
+  }
+
+  function renderFamilyEvents(upcoming) {
+    const countEl = $("family-events-count");
+    if (countEl) {
+      countEl.textContent = upcoming.length + " upcoming";
+    }
+    const root = $("family-events-list");
+    if (!root) return;
+    root.replaceChildren();
+    if (!upcoming.length) {
+      const p = document.createElement("p");
+      p.className = "muted small";
+      p.textContent = "No upcoming birthdays or family events yet.";
+      root.appendChild(p);
+      return;
+    }
+    upcoming.forEach((u) => {
+      const ev = u.event || {};
+      const row = document.createElement("div");
+      row.className = "list-item";
+
+      const left = document.createElement("div");
+      const titleRow = document.createElement("div");
+      titleRow.className = "row gap-xs wrap";
+
+      const title = document.createElement("span");
+      title.textContent = ev.title || "Event";
+      titleRow.appendChild(title);
+
+      if (u.is_today) {
+        const badge = document.createElement("span");
+        badge.className = "pill pill-gold";
+        badge.textContent = "Today";
+        titleRow.appendChild(badge);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "muted small";
+      const parts = [formatCountdownMeta(u, ev), formatEventSource(ev.source)];
+      if (ev.share_with_linked) {
+        parts.push("Shared");
+      }
+      meta.textContent = parts.join(" · ");
+
+      left.append(titleRow, meta);
+      row.appendChild(left);
+
+      if (ev.source && ev.source.type === "manual" && ev.id) {
+        const del = document.createElement("button");
+        del.className = "btn btn-danger btn-sm";
+        del.type = "button";
+        del.textContent = "Delete";
+        del.addEventListener("click", async () => {
+          try {
+            await apiFetch("/api/family/events?id=" + encodeURIComponent(ev.id), { method: "DELETE" });
+            await loadAppState();
+            showToast("Event deleted");
+          } catch (err) {
+            showToast("Delete failed: " + err.message);
+          }
+        });
+        row.appendChild(del);
+      }
+      root.appendChild(row);
+    });
+  }
+
+  function renderFamilyNotes(notes, peers) {
+    const root = $("family-notes-list");
+    if (root) {
+      root.replaceChildren();
+      if (!notes.length) {
+        const p = document.createElement("p");
+        p.className = "muted small";
+        p.textContent = "No active family notes.";
+        root.appendChild(p);
+      } else {
+        notes.forEach((n) => {
+          const row = document.createElement("div");
+          row.className = "list-item";
+
+          const left = document.createElement("div");
+          const msg = document.createElement("div");
+          msg.textContent = n.text || "";
+          const meta = document.createElement("div");
+          meta.className = "muted small";
+          meta.textContent = "From " + (n.from_name || "Linked Unit");
+          left.append(msg, meta);
+
+          const dismiss = document.createElement("button");
+          dismiss.className = "btn btn-ghost btn-sm";
+          dismiss.type = "button";
+          dismiss.textContent = "Dismiss";
+          dismiss.addEventListener("click", async () => {
+            try {
+              await apiFetch("/api/family/notes/dismiss", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: n.id }),
+              });
+              await loadAppState();
+              showToast("Note dismissed");
+            } catch (err) {
+              showToast("Dismiss failed: " + err.message);
+            }
+          });
+          row.append(left, dismiss);
+          root.appendChild(row);
+        });
+      }
+    }
+
+    const select = $("family-note-peer");
+    const helper = $("family-note-helper");
+    const textInput = $("family-note-text");
+    const sendBtn = $("btn-send-family-note");
+    if (!select) return;
+
+    const notePeers = (peers || []).filter((p) => p.capabilities && p.capabilities.share_notes);
+    const prev = select.value;
+    select.replaceChildren();
+    if (!notePeers.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No linked units";
+      select.appendChild(opt);
+      select.disabled = true;
+      if (textInput) textInput.disabled = true;
+      if (sendBtn) sendBtn.disabled = true;
+      if (helper) helper.classList.remove("hidden");
+    } else {
+      notePeers.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = p.name || p.id;
+        select.appendChild(opt);
+      });
+      if (notePeers.some((p) => p.id === prev)) {
+        select.value = prev;
+      }
+      select.disabled = false;
+      if (textInput) textInput.disabled = false;
+      if (sendBtn) sendBtn.disabled = false;
+      if (helper) helper.classList.add("hidden");
+    }
+  }
+
+  function renderLinkedPeers(peers) {
+    const root = $("linked-peers-list");
+    if (!root) return;
+    root.replaceChildren();
+    if (!peers.length) {
+      const p = document.createElement("p");
+      p.className = "muted small";
+      p.textContent = "No linked units yet.";
+      root.appendChild(p);
+      return;
+    }
+
+    peers.forEach((p) => {
+      const card = document.createElement("div");
+      card.className = "peer-card";
+
+      const head = document.createElement("div");
+      head.className = "row between wrap gap-sm";
+
+      const left = document.createElement("div");
+      left.className = "row gap-xs wrap";
+      const name = document.createElement("strong");
+      name.textContent = p.name || p.id;
+      const scopeBadge = document.createElement("span");
+      const isSameHome = p.scope === "same_home";
+      scopeBadge.className = "pill " + (isSameHome ? "pill-gold" : "pill-sage");
+      scopeBadge.textContent = isSameHome ? "Same Home" : "Linked Home";
+      left.append(name, scopeBadge);
+
+      const actions = document.createElement("div");
+      actions.className = "row gap-xs";
+
+      const syncBtn = document.createElement("button");
+      syncBtn.className = "btn btn-secondary btn-sm";
+      syncBtn.type = "button";
+      syncBtn.textContent = "Sync";
+      syncBtn.addEventListener("click", async () => {
+        syncBtn.disabled = true;
+        try {
+          await apiFetch("/api/link/sync", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ peer_id: p.id }),
+          });
+          await loadAppState();
+          showToast("Synced " + (p.name || p.id));
+        } catch (err) {
+          showToast("Sync failed: " + err.message);
+        } finally {
+          syncBtn.disabled = false;
+        }
+      });
+
+      const unlinkBtn = document.createElement("button");
+      unlinkBtn.className = "btn btn-danger btn-sm";
+      unlinkBtn.type = "button";
+      unlinkBtn.textContent = "Unlink";
+      unlinkBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/link/peer?id=" + encodeURIComponent(p.id), { method: "DELETE" });
+          await loadAppState();
+          showToast("Unlinked " + (p.name || p.id));
+        } catch (err) {
+          showToast("Unlink failed: " + err.message);
+        }
+      });
+
+      actions.append(syncBtn, unlinkBtn);
+      head.append(left, actions);
+
+      const statusLine = document.createElement("div");
+      if (p.last_sync_error) {
+        statusLine.className = "error-text m-0";
+        statusLine.textContent = "Sync error: " + p.last_sync_error;
+      } else if (p.last_synced_at_unix) {
+        statusLine.className = "muted small";
+        statusLine.textContent =
+          "Synced " +
+          new Date(p.last_synced_at_unix * 1000).toLocaleString() +
+          " · " +
+          (p.synced_event_count || 0) +
+          " events, " +
+          (p.synced_photo_count || 0) +
+          " photos";
+      } else {
+        statusLine.className = "muted small";
+        statusLine.textContent = "Linked · not synced yet";
+      }
+
+      const caps = document.createElement("div");
+      caps.className = "peer-caps";
+      const capItems = [
+        ["share_events", "Events"],
+        ["share_photos", "Photos"],
+        ["share_notes", "Notes"],
+      ];
+      if (isSameHome) {
+        capItems.push(["sync_focus", "Sync Focus"]);
+      }
+      capItems.forEach(([key, labelText]) => {
+        const lbl = document.createElement("label");
+        lbl.className = "switch";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = Boolean(p.capabilities && p.capabilities[key]);
+        cb.addEventListener("change", async () => {
+          const patch = { peer_id: p.id };
+          patch[key] = cb.checked;
+          try {
+            await apiFetch("/api/link/update", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(patch),
+            });
+            await loadAppState();
+            showToast("Updated " + (p.name || p.id));
+          } catch (err) {
+            cb.checked = !cb.checked;
+            showToast("Update failed: " + err.message);
+          }
+        });
+        const span = document.createElement("span");
+        span.textContent = labelText;
+        lbl.append(cb, span);
+        caps.appendChild(lbl);
+      });
+
+      card.append(head, statusLine, caps);
+      root.appendChild(card);
+    });
+  }
+
+  function renderSharedFamilyAlbums(albums, sharedSlugs) {
+    const root = $("shared-albums-list");
+    if (!root) return;
+    root.replaceChildren();
+    const companionAlbums = (albums || []).filter(
+      (a) => typeof a.id === "string" && a.id.startsWith("companion_")
+    );
+    if (!companionAlbums.length) {
+      const p = document.createElement("p");
+      p.className = "muted small";
+      p.textContent = "Upload a Companion photo album in Photos first to share it.";
+      root.appendChild(p);
+      return;
+    }
+    const sharedSet = new Set(sharedSlugs || []);
+    companionAlbums.forEach((a) => {
+      const slug = a.id.slice("companion_".length);
+      const row = document.createElement("label");
+      row.className = "check-row";
+
+      const left = document.createElement("div");
+      left.className = "row gap-sm";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.dataset.sharedSlug = slug;
+      cb.checked = sharedSet.has(slug);
+      const name = document.createElement("span");
+      name.textContent = a.label || slug;
+      left.append(cb, name);
+
+      const count = document.createElement("span");
+      count.className = "pill";
+      count.textContent = (a.photo_count ?? 0) + " photos";
+
+      row.append(left, count);
+      root.appendChild(row);
+    });
   }
 
   function renderPairedDevices(devices) {
@@ -889,6 +1234,12 @@
           window.QuackNative.pickPhotos();
         }
       });
+      if (typeof window.QuackNative.syncCalendarEvents === "function") {
+        $("ios-eventkit-bar").classList.remove("hidden");
+        $("btn-ios-eventkit").addEventListener("click", () => {
+          window.QuackNative.syncCalendarEvents();
+        });
+      }
     }
 
     $("btn-refresh").addEventListener("click", loadAppState);
@@ -993,6 +1344,166 @@
       await invokeTool("settings.patch", { character_visible: $("toggle-char-visible").checked });
       await loadAppState();
     });
+
+    $("form-add-family-event").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const title = $("family-event-title").value.trim();
+      const kind = $("family-event-kind").value;
+      const month = Number($("family-event-month").value);
+      const day = Number($("family-event-day").value);
+      const yearRaw = $("family-event-year").value.trim();
+      const year = yearRaw ? Number(yearRaw) : null;
+      const share = $("family-event-share").checked;
+      try {
+        await apiFetch("/api/family/events", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title,
+            kind,
+            month,
+            day,
+            year,
+            recurring_yearly: true,
+            share_with_linked: share,
+          }),
+        });
+        $("family-event-title").value = "";
+        $("family-event-month").value = "";
+        $("family-event-day").value = "";
+        $("family-event-year").value = "";
+        await loadAppState();
+        showToast("Event saved");
+      } catch (err) {
+        showToast("Save failed: " + err.message);
+      }
+    });
+
+    $("form-send-family-note").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const peerId = $("family-note-peer").value;
+      const text = $("family-note-text").value.trim();
+      if (!peerId || !text) return;
+      const btn = $("btn-send-family-note");
+      btn.disabled = true;
+      try {
+        await apiFetch("/api/family/notes/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ peer_id: peerId, text }),
+        });
+        $("family-note-text").value = "";
+        showToast("Note sent");
+      } catch (err) {
+        showToast("Send failed: " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-create-invite").addEventListener("click", async () => {
+      const btn = $("btn-create-invite");
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/link/invite", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ scope: $("invite-scope").value }),
+        });
+        $("invite-code-value").textContent = res.code || "";
+        const urlEl = $("invite-url-value");
+        const copyUrlBtn = $("btn-copy-invite-url");
+        if (res.invite_url) {
+          urlEl.textContent = res.invite_url;
+          urlEl.classList.remove("hidden");
+          copyUrlBtn.classList.remove("hidden");
+        } else {
+          urlEl.textContent = "";
+          urlEl.classList.add("hidden");
+          copyUrlBtn.classList.add("hidden");
+        }
+        $("invite-result-panel").classList.remove("hidden");
+        showToast("Invite created");
+      } catch (err) {
+        showToast("Invite failed: " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-copy-invite-code").addEventListener("click", () => {
+      copyText($("invite-code-value").textContent, "Invite Code");
+    });
+    $("btn-copy-invite-url").addEventListener("click", () => {
+      copyText($("invite-url-value").textContent, "Invite URL");
+    });
+
+    $("form-link-join").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const peerUrl = $("join-peer-url").value.trim();
+      const inviteCode = $("join-invite-code").value.trim();
+      const peerName = $("join-peer-name").value.trim();
+      const scope = $("join-scope").value;
+      if (!peerUrl || !inviteCode) return;
+      try {
+        await apiFetch("/api/link/join", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            peer_url: peerUrl,
+            invite_code: inviteCode,
+            peer_name: peerName || null,
+            scope,
+          }),
+        });
+        $("join-peer-url").value = "";
+        $("join-invite-code").value = "";
+        $("join-peer-name").value = "";
+        await loadAppState();
+        showToast("Unit linked");
+      } catch (err) {
+        showToast("Link failed: " + err.message);
+      }
+    });
+
+    $("btn-link-sync-all").addEventListener("click", async () => {
+      const btn = $("btn-link-sync-all");
+      btn.disabled = true;
+      try {
+        await apiFetch("/api/link/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        await loadAppState();
+        showToast("Linked units synced");
+      } catch (err) {
+        showToast("Sync failed: " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-save-shared-albums").addEventListener("click", async () => {
+      const albums = [];
+      document.querySelectorAll("#shared-albums-list input[type='checkbox'][data-shared-slug]").forEach((cb) => {
+        if (cb.checked && cb.dataset.sharedSlug) {
+          albums.push(cb.dataset.sharedSlug);
+        }
+      });
+      try {
+        await apiFetch("/api/link/shared-albums", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ albums }),
+        });
+        await loadAppState();
+        showToast("Shared albums saved");
+      } catch (err) {
+        showToast("Save failed: " + err.message);
+      }
+    });
+
     $("btn-sounds-search").addEventListener("click", searchSounds);
     $("btn-sounds-close").addEventListener("click", async () => {
       await invokeTool("sounds.close", {});
@@ -1037,12 +1548,24 @@
   async function init() {
     bindEvents();
     const url = new URL(window.location.href);
+    const linkCode = url.searchParams.get("link");
+    if (linkCode) {
+      state.pendingLinkCode = linkCode.trim();
+      url.searchParams.delete("link");
+      history.replaceState(null, "", url.pathname + (url.search ? url.search : "") + url.hash);
+    }
+
     const pairCode = url.searchParams.get("pair");
     if (pairCode) {
       url.searchParams.delete("pair");
       history.replaceState(null, "", url.pathname + (url.search ? url.search : "") + url.hash);
       await loadAppState();
       await claimQrCode(pairCode);
+      if (state.paired && state.pendingLinkCode) {
+        $("join-invite-code").value = state.pendingLinkCode;
+        state.pendingLinkCode = null;
+        switchTab("family");
+      }
       return;
     }
 
@@ -1069,6 +1592,11 @@
     }
 
     await loadAppState();
+    if (state.paired && state.pendingLinkCode) {
+      $("join-invite-code").value = state.pendingLinkCode;
+      state.pendingLinkCode = null;
+      switchTab("family");
+    }
   }
 
   document.addEventListener("DOMContentLoaded", init);

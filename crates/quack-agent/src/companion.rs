@@ -28,6 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Local;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,8 +40,13 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
 use crate::backup::{
     self, BackupOptions, BackupStatus, ExportedBackup, MAX_BACKUP_ARCHIVE_BYTES, RestoreSummary,
 };
+use crate::family_link::{
+    AcceptInviteRequest, AuthenticatedPeer, CompanionEventInput, FamilyEventInput, LinkScope,
+    PeerCapabilitiesPatch, PeerSyncReport,
+};
 use crate::policy::{CallerPrincipal, sanitize_text};
 use crate::screensaver::{DEFAULT_MAX_LONG_EDGE, LocalPhotoMeta, process_and_strip_photo};
+use crate::state::FocusMode;
 use crate::tools::QuackRuntime;
 use crate::voice::ensure_rustls_crypto_provider;
 
@@ -113,6 +119,19 @@ const ALLOWED_COMPANION_TOOLS: &[&str] = &[
     "music.set_default",
     "wake.list",
     "wake.set_enabled",
+    "family.events_list",
+    "family.event_add",
+    "family.event_remove",
+    "family.notes_list",
+    "family.note_dismiss",
+    "family.note_send",
+    "link.list",
+    "link.create_invite",
+    "link.join",
+    "link.update",
+    "link.sync",
+    "link.unlink",
+    "link.set_shared_albums",
 ];
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1224,6 +1243,7 @@ async fn dispatch_request(
                 "200 OK",
                 json!({
                     "name": state.config.friendly_name,
+                    "unit_id": state.runtime.ctx.family_link.unit_id(),
                     "friendly_url": state.friendly_url,
                     "version": env!("CARGO_PKG_VERSION"),
                     "paired": authenticated_device.is_some(),
@@ -1232,6 +1252,8 @@ async fn dispatch_request(
                         "oauth": true,
                         "tools": true,
                         "backup": true,
+                        "family": true,
+                        "linked_units": true,
                     },
                 }),
             );
@@ -1245,12 +1267,58 @@ async fn dispatch_request(
         ("GET", "/api/pair/status") => {
             return handle_pair_status(state, req, peer).await;
         }
+        ("POST", "/api/link/accept") => {
+            return handle_link_accept(state, req, peer).await;
+        }
         _ => {}
     }
 
     // 3. Fail-closed auth gate on all remaining /api/* routes
     if !req.path.starts_with("/api/") {
         return HttpResponse::json("404 Not Found", json!({ "error": "not found" }));
+    }
+
+    // Scoped peer-to-peer Family Link endpoints: authenticate ONLY via per-peer bearer tokens
+    // (`FamilyLinkService::authenticate_peer_token`). Peer tokens are NEVER accepted on any
+    // paired-phone admin route below.
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/link/feed") => {
+            let Some(auth_peer) = authenticate_peer_bearer(state, req) else {
+                return HttpResponse::json(
+                    "401 Unauthorized",
+                    json!({ "error": "peer authentication required" }),
+                );
+            };
+            return handle_link_feed(state, &auth_peer);
+        }
+        ("GET", "/api/link/photo") => {
+            let Some(auth_peer) = authenticate_peer_bearer(state, req) else {
+                return HttpResponse::json(
+                    "401 Unauthorized",
+                    json!({ "error": "peer authentication required" }),
+                );
+            };
+            return handle_link_photo(state, req, &auth_peer).await;
+        }
+        ("POST", "/api/link/note") => {
+            let Some(auth_peer) = authenticate_peer_bearer(state, req) else {
+                return HttpResponse::json(
+                    "401 Unauthorized",
+                    json!({ "error": "peer authentication required" }),
+                );
+            };
+            return handle_link_note(state, req, &auth_peer);
+        }
+        ("POST", "/api/link/focus") => {
+            let Some(auth_peer) = authenticate_peer_bearer(state, req) else {
+                return HttpResponse::json(
+                    "401 Unauthorized",
+                    json!({ "error": "peer authentication required" }),
+                );
+            };
+            return handle_link_focus(state, req, &auth_peer).await;
+        }
+        _ => {}
     }
 
     // Scoped read-only backup pull endpoint: accepts EITHER paired session OR pull token.
@@ -1275,6 +1343,20 @@ async fn dispatch_request(
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/state") => handle_get_state(state).await,
         ("POST", "/api/tool") => handle_post_tool(state, req).await,
+        ("GET", "/api/family/events") => handle_family_events_list(state),
+        ("POST", "/api/family/events") => handle_family_events_add(state, req),
+        ("DELETE", "/api/family/events") => handle_family_events_delete(state, req),
+        ("POST", "/api/events/sync") => handle_events_sync(state, req),
+        ("GET", "/api/family/notes") => handle_family_notes_list(state),
+        ("POST", "/api/family/notes/send") => handle_family_notes_send(state, req).await,
+        ("POST", "/api/family/notes/dismiss") => handle_family_notes_dismiss(state, req),
+        ("GET", "/api/link/peers") => handle_link_peers_list(state),
+        ("POST", "/api/link/invite") => handle_link_invite(state, req, peer),
+        ("POST", "/api/link/join") => handle_link_join(state, req, peer).await,
+        ("POST", "/api/link/update") => handle_link_update(state, req),
+        ("POST", "/api/link/sync") => handle_link_sync(state, req).await,
+        ("DELETE", "/api/link/peer") => handle_link_peer_delete(state, req),
+        ("POST", "/api/link/shared-albums") => handle_link_shared_albums(state, req),
         ("GET", "/api/backup/status") => handle_backup_status(state, req, peer).await,
         ("POST", "/api/backup/recovery-key") => handle_backup_recovery_key(state).await,
         ("POST", "/api/backup/pull-token") => handle_backup_pull_token(state, req, peer).await,
@@ -1655,12 +1737,16 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
     );
     let auth = build_auth_status(&state.ai_auth_path);
     let paired_devices = state.paired_device_summaries();
+    let fl = &state.runtime.ctx.family_link;
+    let today = Local::now().date_naive();
+    let now_unix = now_epoch_u64();
 
     HttpResponse::json(
         "200 OK",
         json!({
             "unit": {
                 "name": state.config.friendly_name,
+                "unit_id": fl.unit_id(),
                 "friendly_url": state.friendly_url,
             },
             "device": device_status.output,
@@ -1673,6 +1759,15 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
             "wake": wake.output,
             "auth": auth,
             "paired_devices": paired_devices,
+            "family": {
+                "unit_id": fl.unit_id(),
+                "unit_name": fl.unit_name(),
+                "events": fl.list_events(),
+                "upcoming": fl.upcoming_events(today, 90),
+                "notes": fl.list_notes(now_unix),
+                "peers": fl.list_peers_redacted(),
+                "shared_photo_albums": fl.shared_photo_albums(),
+            },
         }),
     )
 }
@@ -2028,6 +2123,660 @@ async fn handle_photos_delete(state: &Arc<CompanionState>, req: &ParsedRequest) 
             "asset_id": asset_id,
         }),
     )
+}
+
+fn authenticate_peer_bearer(
+    state: &CompanionState,
+    req: &ParsedRequest,
+) -> Option<AuthenticatedPeer> {
+    let tok = extract_bearer_token(&req.headers)?;
+    if tok.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    state.runtime.ctx.family_link.authenticate_peer_token(&tok)
+}
+
+fn effective_base_url(
+    state: &CompanionState,
+    req: &ParsedRequest,
+    peer: SocketAddr,
+) -> String {
+    if is_loopback_https_proxy(req, peer) {
+        let forwarded: Vec<&str> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "x-forwarded-host")
+            .map(|(_, v)| v.trim())
+            .collect();
+        if forwarded.len() == 1
+            && let Some((fwd_host, _)) = split_host_and_port(forwarded[0])
+            && is_valid_ts_net_host(&fwd_host)
+        {
+            return format!("https://{}", forwarded[0]);
+        }
+    }
+    if let Some(host_hdr) = read_header(&req.headers, "host")
+        && let Some((host, _)) = split_host_and_port(host_hdr)
+    {
+        if is_valid_ts_net_host(&host) {
+            return format!("https://{host_hdr}");
+        }
+        return format!("http://{host_hdr}");
+    }
+    state.friendly_url.clone()
+}
+
+async fn apply_peer_focus_from_reports(
+    state: &Arc<CompanionState>,
+    reports: &[PeerSyncReport],
+) {
+    if let Some(mode) = reports.iter().rev().find_map(|r| r.peer_focus) {
+        let _ = state
+            .runtime
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "focus.set",
+                json!({ "mode": mode.as_str() }),
+            )
+            .await;
+    }
+}
+
+async fn handle_link_accept(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    peer: SocketAddr,
+) -> HttpResponse {
+    if state.is_pair_rate_limited(peer.ip()) {
+        return HttpResponse::json(
+            "429 Too Many Requests",
+            json!({ "error": "too many invite attempts; try again later" }),
+        );
+    }
+    let Ok(accept_req) = serde_json::from_slice::<AcceptInviteRequest>(&req.body) else {
+        state.record_pair_failure(peer.ip());
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    match state.runtime.ctx.family_link.accept_invite(accept_req) {
+        Ok(resp) => {
+            state.mark_ui_dirty();
+            HttpResponse::json("200 OK", serde_json::to_value(resp).unwrap())
+        }
+        Err(e) => {
+            if e.contains("too many") {
+                HttpResponse::json("429 Too Many Requests", json!({ "error": e }))
+            } else if e.contains("invalid or expired") {
+                state.record_pair_failure(peer.ip());
+                HttpResponse::json("401 Unauthorized", json!({ "error": e }))
+            } else {
+                HttpResponse::json("400 Bad Request", json!({ "error": e }))
+            }
+        }
+    }
+}
+
+fn handle_link_feed(state: &Arc<CompanionState>, auth_peer: &AuthenticatedPeer) -> HttpResponse {
+    let focus = state.runtime.ctx.settings.get().focus_mode;
+    let feed = state
+        .runtime
+        .ctx
+        .family_link
+        .build_peer_feed(auth_peer, &state.photos_root, focus);
+    HttpResponse::json("200 OK", feed)
+}
+
+async fn handle_link_photo(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    auth_peer: &AuthenticatedPeer,
+) -> HttpResponse {
+    let params = parse_query(&req.query);
+    let album = params.get("album").map(String::as_str).unwrap_or("");
+    let sha256 = params.get("sha256").map(String::as_str).unwrap_or("");
+    if album.is_empty() || sha256.is_empty() {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "album and sha256 query parameters are required" }),
+        );
+    }
+
+    let path = match state
+        .runtime
+        .ctx
+        .family_link
+        .resolve_shared_photo_path(auth_peer, &state.photos_root, album, sha256)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let status = if e.contains("disabled") || e.contains("not shared") {
+                "403 Forbidden"
+            } else if e.contains("not found") {
+                "404 Not Found"
+            } else {
+                "400 Bad Request"
+            };
+            return HttpResponse::json(status, json!({ "error": e }));
+        }
+    };
+
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(b) => b,
+        Err(_) => {
+            return HttpResponse::json("404 Not Found", json!({ "error": "shared photo not found" }));
+        }
+    };
+    if bytes.len() > MAX_UPLOAD_BODY {
+        return HttpResponse::json(
+            "413 Payload Too Large",
+            json!({ "error": "photo exceeds 10 MiB limit" }),
+        );
+    }
+
+    HttpResponse {
+        status: "200 OK",
+        content_type: "image/jpeg",
+        body: bytes,
+        is_api: true,
+        is_html: false,
+        set_cookie: None,
+        extra_headers: Vec::new(),
+    }
+}
+
+fn handle_link_note(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    auth_peer: &AuthenticatedPeer,
+) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let Some(text) = payload.get("text").and_then(Value::as_str) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing text" }));
+    };
+    let from_name = payload.get("from_name").and_then(Value::as_str);
+    let ttl_hours = payload.get("ttl_hours").and_then(Value::as_u64);
+
+    match state
+        .runtime
+        .ctx
+        .family_link
+        .receive_peer_note(auth_peer, text, from_name, ttl_hours)
+    {
+        Ok(note) => {
+            state.mark_ui_dirty();
+            let note_val = serde_json::to_value(&note).unwrap();
+            let mut body = note_val.clone();
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("ok".to_string(), Value::Bool(true));
+                obj.insert("note".to_string(), note_val);
+            }
+            HttpResponse::json("200 OK", body)
+        }
+        Err(e) => {
+            let status = if e.contains("not permitted") {
+                "403 Forbidden"
+            } else {
+                "400 Bad Request"
+            };
+            HttpResponse::json(status, json!({ "error": e }))
+        }
+    }
+}
+
+async fn handle_link_focus(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    auth_peer: &AuthenticatedPeer,
+) -> HttpResponse {
+    if auth_peer.scope != LinkScope::SameHome || !auth_peer.capabilities.sync_focus {
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "error": "focus sync requires same_home scope with sync_focus enabled" }),
+        );
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let Some(raw_mode) = payload.get("mode").and_then(Value::as_str) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing mode" }));
+    };
+    let Some(mode) = FocusMode::from_str_loose(raw_mode) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid focus mode" }));
+    };
+    let res = state
+        .runtime
+        .invoke(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": mode.as_str() }),
+        )
+        .await;
+    if res.ok {
+        state.mark_ui_dirty();
+        HttpResponse::json("200 OK", json!({ "ok": true, "mode": mode.as_str() }))
+    } else {
+        HttpResponse::json("400 Bad Request", json!({ "ok": false, "error": res.output }))
+    }
+}
+
+fn handle_family_events_list(state: &Arc<CompanionState>) -> HttpResponse {
+    let fl = &state.runtime.ctx.family_link;
+    let today = Local::now().date_naive();
+    let now_unix = now_epoch_u64();
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "events": fl.list_events(),
+            "upcoming": fl.upcoming_events(today, 90),
+            "notes": fl.list_notes(now_unix),
+        }),
+    )
+}
+
+fn handle_family_events_add(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(input) = serde_json::from_slice::<FamilyEventInput>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    match state.runtime.ctx.family_link.add_or_update_event(input) {
+        Ok(ev) => {
+            state.mark_ui_dirty();
+            HttpResponse::json("200 OK", json!({ "ok": true, "event": ev }))
+        }
+        Err(e) => HttpResponse::json("400 Bad Request", json!({ "error": e })),
+    }
+}
+
+fn handle_family_events_delete(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let params = parse_query(&req.query);
+    let Some(id) = params.get("id").map(String::as_str).filter(|s| !s.is_empty()) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing id" }));
+    };
+    match state.runtime.ctx.family_link.remove_event(id) {
+        Ok(true) => {
+            state.mark_ui_dirty();
+            HttpResponse::json("200 OK", json!({ "ok": true, "removed": true }))
+        }
+        Ok(false) => {
+            HttpResponse::json("404 Not Found", json!({ "ok": false, "removed": false, "error": "event not found" }))
+        }
+        Err(e) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct EventsSyncBody {
+    #[serde(default)]
+    source_label: Option<String>,
+    events: Vec<CompanionEventInput>,
+}
+
+fn handle_events_sync(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(body) = serde_json::from_slice::<EventsSyncBody>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let source_label = body
+        .source_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Companion");
+    match state
+        .runtime
+        .ctx
+        .family_link
+        .sync_companion_events(source_label, body.events)
+    {
+        Ok(res) => {
+            state.mark_ui_dirty();
+            HttpResponse::json(
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "synced_count": res.synced_count,
+                    "replaced_count": res.replaced_count,
+                }),
+            )
+        }
+        Err(e) => HttpResponse::json("400 Bad Request", json!({ "error": e })),
+    }
+}
+
+fn handle_family_notes_list(state: &Arc<CompanionState>) -> HttpResponse {
+    let notes = state
+        .runtime
+        .ctx
+        .family_link
+        .list_notes(now_epoch_u64());
+    HttpResponse::json("200 OK", json!({ "notes": notes }))
+}
+
+async fn handle_family_notes_send(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let Some(peer_id) = payload
+        .get("peer_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing peer_id" }));
+    };
+    let Some(text) = payload.get("text").and_then(Value::as_str) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing text" }));
+    };
+    let from_name = payload.get("from_name").and_then(Value::as_str);
+    let ttl_hours = payload.get("ttl_hours").and_then(Value::as_u64);
+
+    match state
+        .runtime
+        .ctx
+        .family_link
+        .send_note_to_peer(peer_id, text, from_name, ttl_hours)
+        .await
+    {
+        Ok(note) => HttpResponse::json("200 OK", json!({ "ok": true, "note": note })),
+        Err(e) => {
+            let status = if e.contains("HTTP") || e.contains("redirect") {
+                "502 Bad Gateway"
+            } else {
+                "400 Bad Request"
+            };
+            HttpResponse::json(status, json!({ "error": e }))
+        }
+    }
+}
+
+fn handle_family_notes_dismiss(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let body_id = if req.body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<Value>(&req.body) {
+            Ok(v) => v.get("id").and_then(Value::as_str).map(str::to_string),
+            Err(_) => return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" })),
+        }
+    };
+    let params = parse_query(&req.query);
+    let id = body_id
+        .or_else(|| params.get("id").cloned())
+        .unwrap_or_default();
+    let clean_id = id.trim();
+    if clean_id.is_empty() {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing note id" }));
+    }
+    match state.runtime.ctx.family_link.dismiss_note(clean_id) {
+        Ok(dismissed) => {
+            if dismissed {
+                state.mark_ui_dirty();
+            }
+            HttpResponse::json("200 OK", json!({ "ok": true, "dismissed": dismissed }))
+        }
+        Err(e) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+    }
+}
+
+fn handle_link_peers_list(state: &Arc<CompanionState>) -> HttpResponse {
+    let fl = &state.runtime.ctx.family_link;
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "unit_id": fl.unit_id(),
+            "unit_name": fl.unit_name(),
+            "peers": fl.list_peers_redacted(),
+            "shared_photo_albums": fl.shared_photo_albums(),
+        }),
+    )
+}
+
+fn handle_link_invite(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    peer: SocketAddr,
+) -> HttpResponse {
+    let payload: Value = if req.body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" })),
+        }
+    };
+    let scope = match payload.get("scope").and_then(Value::as_str) {
+        Some(raw) => match LinkScope::parse(raw) {
+            Some(s) => s,
+            None => return HttpResponse::json("400 Bad Request", json!({ "error": "invalid link scope" })),
+        },
+        None => LinkScope::FamilyHome,
+    };
+    let ttl_secs = payload.get("ttl_secs").and_then(Value::as_u64);
+    let explicit_base = payload
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let fl = &state.runtime.ctx.family_link;
+    let invite_res = if let Some(base) = explicit_base {
+        fl.create_invite(scope, ttl_secs, Some(base))
+    } else {
+        let inferred = effective_base_url(state, req, peer);
+        match fl.create_invite(scope, ttl_secs, Some(&inferred)) {
+            Ok(inv) => Ok(inv),
+            Err(_) if scope == LinkScope::FamilyHome => fl.create_invite(scope, ttl_secs, None),
+            Err(e) => Err(e),
+        }
+    };
+
+    match invite_res {
+        Ok(invite) => HttpResponse::json("200 OK", serde_json::to_value(invite).unwrap()),
+        Err(e) => HttpResponse::json("400 Bad Request", json!({ "error": e })),
+    }
+}
+
+async fn handle_link_join(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    peer: SocketAddr,
+) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let Some(peer_url) = payload
+        .get("peer_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing peer_url" }));
+    };
+    let Some(invite_code) = payload
+        .get("invite_code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing invite_code" }));
+    };
+    let peer_name = payload
+        .get("peer_name")
+        .or_else(|| payload.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let scope = match payload.get("scope").and_then(Value::as_str) {
+        Some(raw) => match LinkScope::parse(raw) {
+            Some(s) => Some(s),
+            None => return HttpResponse::json("400 Bad Request", json!({ "error": "invalid link scope" })),
+        },
+        None => None,
+    };
+    let mut self_url = payload
+        .get("self_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if self_url.is_none() && is_loopback_https_proxy(req, peer) {
+        let inferred = effective_base_url(state, req, peer);
+        if inferred.starts_with("https://") {
+            self_url = Some(inferred);
+        }
+    }
+
+    let fl = &state.runtime.ctx.family_link;
+    let joined = match fl
+        .join_peer(peer_url, invite_code, self_url.as_deref(), peer_name, scope)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let status = if e.contains("HTTP error") || e.contains("redirect") {
+                "502 Bad Gateway"
+            } else {
+                "400 Bad Request"
+            };
+            return HttpResponse::json(status, json!({ "error": e }));
+        }
+    };
+
+    let sync_report = fl
+        .sync_peer(&joined.id, &state.runtime.ctx.screensaver)
+        .await
+        .ok();
+    if let Some(ref report) = sync_report {
+        apply_peer_focus_from_reports(state, std::slice::from_ref(report)).await;
+    }
+    state.mark_ui_dirty();
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "peer": joined,
+            "sync": sync_report,
+        }),
+    )
+}
+
+fn handle_link_update(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let Some(peer_id) = payload
+        .get("peer_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing peer_id" }));
+    };
+    let patch = PeerCapabilitiesPatch {
+        share_events: payload.get("share_events").and_then(Value::as_bool),
+        share_photos: payload.get("share_photos").and_then(Value::as_bool),
+        share_notes: payload.get("share_notes").and_then(Value::as_bool),
+        sync_focus: payload.get("sync_focus").and_then(Value::as_bool),
+    };
+    match state.runtime.ctx.family_link.update_peer(peer_id, patch) {
+        Ok(peer) => {
+            state.mark_ui_dirty();
+            HttpResponse::json("200 OK", json!({ "ok": true, "peer": peer }))
+        }
+        Err(e) => {
+            let status = if e.contains("sync_focus") {
+                "403 Forbidden"
+            } else if e.contains("not found") {
+                "404 Not Found"
+            } else {
+                "400 Bad Request"
+            };
+            HttpResponse::json(status, json!({ "error": e }))
+        }
+    }
+}
+
+async fn handle_link_sync(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let payload: Value = if req.body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" })),
+        }
+    };
+    let peer_id = payload
+        .get("peer_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fl = &state.runtime.ctx.family_link;
+    let reports = if let Some(id) = peer_id {
+        match fl.sync_peer(id, &state.runtime.ctx.screensaver).await {
+            Ok(r) => vec![r],
+            Err(e) => {
+                let status = if e.contains("not found") {
+                    "404 Not Found"
+                } else {
+                    "502 Bad Gateway"
+                };
+                return HttpResponse::json(status, json!({ "error": e }));
+            }
+        }
+    } else {
+        fl.sync_all_peers(&state.runtime.ctx.screensaver).await
+    };
+
+    apply_peer_focus_from_reports(state, &reports).await;
+    state.mark_ui_dirty();
+    HttpResponse::json("200 OK", json!({ "ok": true, "reports": reports }))
+}
+
+fn handle_link_peer_delete(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let params = parse_query(&req.query);
+    let Some(id) = params.get("id").map(String::as_str).filter(|s| !s.is_empty()) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing id" }));
+    };
+    match state
+        .runtime
+        .ctx
+        .family_link
+        .unlink_peer(id, Some(&state.runtime.ctx.screensaver))
+    {
+        Ok(true) => {
+            state.mark_ui_dirty();
+            HttpResponse::json("200 OK", json!({ "ok": true, "unlinked": true }))
+        }
+        Ok(false) => {
+            HttpResponse::json("404 Not Found", json!({ "ok": false, "unlinked": false, "error": "peer not found" }))
+        }
+        Err(e) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+    }
+}
+
+fn handle_link_shared_albums(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let Some(raw_albums) = payload.get("albums").or_else(|| payload.get("album_slugs")) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing albums array" }));
+    };
+    let Ok(albums) = serde_json::from_value::<Vec<String>>(raw_albums.clone()) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "albums must be an array of strings" }));
+    };
+    match state
+        .runtime
+        .ctx
+        .family_link
+        .set_shared_photo_albums(albums)
+    {
+        Ok(updated) => {
+            state.mark_ui_dirty();
+            HttpResponse::json("200 OK", json!({ "ok": true, "shared_photo_albums": updated }))
+        }
+        Err(e) => HttpResponse::json("400 Bad Request", json!({ "error": e })),
+    }
 }
 
 fn ai_provider_catalog() -> [(&'static str, &'static str, &'static str); 4] {
@@ -3054,6 +3803,7 @@ fn save_sessions(path: &Path, sessions: &[StoredSessionRecord]) -> Result<(), St
 mod tests {
     use super::*;
     use crate::tools::QuackRuntimeConfig;
+    use chrono::Datelike;
     use image::codecs::png::PngEncoder;
     use image::{ColorType, ImageEncoder, RgbImage};
     use tempfile::tempdir;
@@ -4108,5 +4858,547 @@ mod tests {
         assert!(restored_auth.contains(&secret_val));
 
         handle.shutdown();
+    }
+
+    async fn spawn_link_test_server(
+        dir: &Path,
+        friendly_name: &str,
+        mdns_hostname: &str,
+    ) -> (Arc<QuackRuntime>, CompanionServerHandle, Arc<AtomicBool>) {
+        let mut cfg_rt = QuackRuntimeConfig::new(dir.join("runtime"));
+        cfg_rt.unit_name = Some(friendly_name.to_string());
+        cfg_rt.allow_loopback_link_http = true;
+        let rt = QuackRuntime::new(cfg_rt).unwrap();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let cfg = CompanionConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            friendly_name: friendly_name.to_string(),
+            mdns_hostname: mdns_hostname.to_string(),
+            state_dir: dir.join("companion_state"),
+            ui_dirty: Some(dirty.clone()),
+        };
+        let handle = start_companion_server(rt.clone(), cfg).await.unwrap();
+        (rt, handle, dirty)
+    }
+
+    fn bearer_header(token: &str) -> String {
+        ["Bearer", token].join(" ")
+    }
+
+    fn read_outbound_token(runtime_dir: &Path, peer_unit_id: &str) -> String {
+        let raw = std::fs::read_to_string(runtime_dir.join("linked-units.json")).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        v["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["unit_id"].as_str() == Some(peer_unit_id))
+            .and_then(|p| p["outbound_token"].as_str())
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn two_unit_family_home_link_syncs_birthdays_photos_notes_and_enforces_isolation() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let (rt_a, handle_a, _dirty_a) = spawn_link_test_server(dir_a.path(), "Kitchen", "kitchen").await;
+        let (rt_b, handle_b, _dirty_b) =
+            spawn_link_test_server(dir_b.path(), "Parents House", "parents").await;
+
+        let base_a = format!("http://{}", handle_a.local_addr());
+        let base_b = format!("http://{}", handle_b.local_addr());
+        let client = reqwest::Client::new();
+
+        // Check /api/info exposes unit_id and new family/linked_units capabilities.
+        let info_a: Value = client
+            .get(format!("{base_a}/api/info"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(info_a["unit_id"], rt_a.ctx.family_link.unit_id());
+        assert_eq!(info_a["capabilities"]["family"], true);
+        assert_eq!(info_a["capabilities"]["linked_units"], true);
+
+        let tok_a = pair_via_qr(&handle_a, &client).await;
+        let tok_b = pair_via_qr(&handle_b, &client).await;
+        let auth_a = bearer_header(&tok_a);
+        let auth_b = bearer_header(&tok_b);
+
+        // 1. Unit A creates single-use family_home invite.
+        let inv_resp: Value = client
+            .post(format!("{base_a}/api/link/invite"))
+            .header("Authorization", &auth_a)
+            .json(&json!({ "scope": "family_home" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let invite_code = inv_resp["code"].as_str().unwrap().to_string();
+        assert_eq!(inv_resp["scope"], "family_home");
+        assert!(inv_resp["invite_url"].as_str().unwrap().contains("?link="));
+
+        // 2. Unit B joins Unit A via POST /api/link/join.
+        let join_resp = client
+            .post(format!("{base_b}/api/link/join"))
+            .header("Authorization", &auth_b)
+            .json(&json!({
+                "peer_url": base_a,
+                "invite_code": invite_code,
+                "peer_name": "Kitchen",
+                "scope": "family_home",
+                "self_url": base_b,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(join_resp.status().as_u16(), 200);
+        let join_json: Value = join_resp.json().await.unwrap();
+        assert_eq!(join_json["ok"], true);
+        assert_eq!(join_json["peer"]["scope"], "family_home");
+        assert_eq!(join_json["peer"]["capabilities"]["sync_focus"], false);
+        let peer_a_on_b_id = join_json["peer"]["id"].as_str().unwrap().to_string();
+
+        // Single-use invite replay MUST fail with 401.
+        let replay = client
+            .post(format!("{base_a}/api/link/accept"))
+            .json(&json!({
+                "code": invite_code,
+                "peer_unit_id": "replay-unit",
+                "peer_name": "Replay"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status().as_u16(), 401);
+
+        // 3. Strict peer token isolation: Unit B's peer token for Unit A MUST be rejected (401)
+        // on all paired-phone admin routes, and MUST get 403 on POST /api/link/focus.
+        let peer_tok_b_to_a =
+            read_outbound_token(&dir_b.path().join("runtime"), &rt_a.ctx.family_link.unit_id());
+        let peer_auth = bearer_header(&peer_tok_b_to_a);
+
+        for path in [
+            "/api/state",
+            "/api/backup/status",
+            "/api/auth/status",
+            "/api/family/events",
+            "/api/link/peers",
+        ] {
+            let r = client
+                .get(format!("{base_a}{path}"))
+                .header("Authorization", &peer_auth)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 401, "peer token must get 401 on GET {path}");
+        }
+        for (path, body) in [
+            ("/api/tool", json!({ "tool": "settings.get", "args": {} })),
+            ("/api/events/sync", json!({ "events": [] })),
+            ("/api/link/invite", json!({ "scope": "same_home" })),
+        ] {
+            let r = client
+                .post(format!("{base_a}{path}"))
+                .header("Authorization", &peer_auth)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 401, "peer token must get 401 on POST {path}");
+        }
+
+        // FamilyHome peer MUST receive 403 Forbidden on POST /api/link/focus.
+        let focus_forbidden = client
+            .post(format!("{base_a}/api/link/focus"))
+            .header("Authorization", &peer_auth)
+            .json(&json!({ "mode": "sleep" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(focus_forbidden.status().as_u16(), 403);
+
+        // Paired admin also cannot enable sync_focus on a family_home peer (403).
+        let peers_a: Value = client
+            .get(format!("{base_a}/api/link/peers"))
+            .header("Authorization", &auth_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let peer_b_on_a_id = peers_a["peers"][0]["id"].as_str().unwrap().to_string();
+        let upd_forbidden = client
+            .post(format!("{base_a}/api/link/update"))
+            .header("Authorization", &auth_a)
+            .json(&json!({ "peer_id": peer_b_on_a_id, "sync_focus": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd_forbidden.status().as_u16(), 403);
+
+        // 4. Add shared birthday & upload EXIF-bearing photo on Unit A, opt in shared album.
+        let today = Local::now().date_naive();
+        let ev_resp = client
+            .post(format!("{base_a}/api/family/events"))
+            .header("Authorization", &auth_a)
+            .json(&json!({
+                "title": "Alex's Birthday",
+                "kind": "birthday",
+                "month": today.month(),
+                "day": today.day(),
+                "year": 1990,
+                "recurring_yearly": true,
+                "person": "Alex",
+                "share_with_linked": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ev_resp.status().as_u16(), 200);
+
+        let up_resp: Value = client
+            .post(format!("{base_a}/api/photos/upload"))
+            .header("Authorization", &auth_a)
+            .header("X-Quack-Album", "family-trip")
+            .header("X-Quack-Album-Label", "Family Trip")
+            .header("X-Quack-Asset-Id", "trip-1")
+            .header("X-Quack-Caption", "Beach sunset")
+            .body(make_fake_exif_jpeg_bytes())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sha = up_resp["sha256"].as_str().unwrap().to_string();
+
+        // Unshared album MUST return 403 on /api/link/photo.
+        let unshared_photo = client
+            .get(format!("{base_a}/api/link/photo?album=family-trip&sha256={sha}"))
+            .header("Authorization", &peer_auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unshared_photo.status().as_u16(), 403);
+
+        // Opt-in shared album -> /api/link/photo returns 200 image/jpeg with EXIF stripped.
+        let share_resp = client
+            .post(format!("{base_a}/api/link/shared-albums"))
+            .header("Authorization", &auth_a)
+            .json(&json!({ "albums": ["family-trip"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(share_resp.status().as_u16(), 200);
+
+        let shared_photo = client
+            .get(format!("{base_a}/api/link/photo?album=family-trip&sha256={sha}"))
+            .header("Authorization", &peer_auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(shared_photo.status().as_u16(), 200);
+        let photo_bytes = shared_photo.bytes().await.unwrap();
+        assert!(!photo_bytes.windows(4).any(|w| w == b"Exif"));
+        assert!(!photo_bytes.windows(7).any(|w| w == b"FAKEGPS"));
+
+        // 5. Unit B syncs from Unit A -> sees shared birthday and EXIF-stripped photo in ScreensaverService.
+        let sync_resp: Value = client
+            .post(format!("{base_b}/api/link/sync"))
+            .header("Authorization", &auth_b)
+            .json(&json!({ "peer_id": peer_a_on_b_id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sync_resp["ok"], true);
+        assert_eq!(sync_resp["reports"][0]["events_synced"], 1);
+        assert_eq!(sync_resp["reports"][0]["photos_downloaded"], 1);
+
+        let events_b: Value = client
+            .get(format!("{base_b}/api/family/events"))
+            .header("Authorization", &auth_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            events_b["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["title"] == "Alex's Birthday")
+        );
+
+        let state_b: Value = client
+            .get(format!("{base_b}/api/state"))
+            .header("Authorization", &auth_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            state_b["family"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["title"] == "Alex's Birthday")
+        );
+
+        let linked_album_id = format!("linked_{peer_a_on_b_id}");
+        let albums_b = rt_b.ctx.screensaver.list_albums().unwrap();
+        assert!(
+            albums_b
+                .iter()
+                .any(|a| a.id == linked_album_id && a.photo_count == 1)
+        );
+
+        // 6. Send & dismiss calm note from Unit B to Unit A.
+        let send_note = client
+            .post(format!("{base_b}/api/family/notes/send"))
+            .header("Authorization", &auth_b)
+            .json(&json!({
+                "peer_id": peer_a_on_b_id,
+                "text": "Happy Birthday!",
+                "from_name": "Parents",
+                "ttl_hours": 12
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(send_note.status().as_u16(), 200);
+        let note_json: Value = send_note.json().await.unwrap();
+        let note_id = note_json["note"]["id"].as_str().unwrap().to_string();
+
+        let notes_a: Value = client
+            .get(format!("{base_a}/api/family/notes"))
+            .header("Authorization", &auth_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            notes_a["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["id"] == note_id && n["text"] == "Happy Birthday!")
+        );
+
+        let dismiss = client
+            .post(format!("{base_a}/api/family/notes/dismiss"))
+            .header("Authorization", &auth_a)
+            .json(&json!({ "id": note_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dismiss.status().as_u16(), 200);
+
+        let notes_a_after: Value = client
+            .get(format!("{base_a}/api/family/notes"))
+            .header("Authorization", &auth_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(notes_a_after["notes"].as_array().unwrap().is_empty());
+
+        // 7. Bulk companion EventKit sync via POST /api/events/sync.
+        let ek_sync: Value = client
+            .post(format!("{base_a}/api/events/sync"))
+            .header("Authorization", &auth_a)
+            .json(&json!({
+                "source_label": "iPhone Birthdays",
+                "events": [{
+                    "external_id": "ek-sam-1",
+                    "title": "Sam's Birthday",
+                    "kind": "birthday",
+                    "month": 7,
+                    "day": 4,
+                    "year": 1995,
+                    "recurring_yearly": true,
+                    "person": "Sam",
+                    "share_with_linked": false
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ek_sync["ok"], true);
+        assert_eq!(ek_sync["synced_count"], 1);
+
+        // 8. Unlink on Unit B purges synced events and linked photos; unlink on Unit A revokes token.
+        let unlink_b = client
+            .delete(format!("{base_b}/api/link/peer?id={peer_a_on_b_id}"))
+            .header("Authorization", &auth_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unlink_b.status().as_u16(), 200);
+
+        let events_b_after: Value = client
+            .get(format!("{base_b}/api/family/events"))
+            .header("Authorization", &auth_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(events_b_after["events"].as_array().unwrap().is_empty());
+        assert!(
+            !rt_b
+                .ctx
+                .screensaver
+                .list_albums()
+                .unwrap()
+                .iter()
+                .any(|a| a.id == linked_album_id)
+        );
+
+        let unlink_a = client
+            .delete(format!("{base_a}/api/link/peer?id={peer_b_on_a_id}"))
+            .header("Authorization", &auth_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unlink_a.status().as_u16(), 200);
+
+        let feed_revoked = client
+            .get(format!("{base_a}/api/link/feed"))
+            .header("Authorization", &peer_auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(feed_revoked.status().as_u16(), 401);
+
+        handle_a.shutdown();
+        handle_b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn same_home_link_syncs_focus_mode() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let (rt_a, handle_a, _dirty_a) = spawn_link_test_server(dir_a.path(), "Kitchen", "kitchen").await;
+        let (rt_b, handle_b, _dirty_b) = spawn_link_test_server(dir_b.path(), "Bedroom", "bedroom").await;
+
+        let base_a = format!("http://{}", handle_a.local_addr());
+        let base_b = format!("http://{}", handle_b.local_addr());
+        let client = reqwest::Client::new();
+
+        let tok_a = pair_via_qr(&handle_a, &client).await;
+        let tok_b = pair_via_qr(&handle_b, &client).await;
+        let auth_a = bearer_header(&tok_a);
+        let auth_b = bearer_header(&tok_b);
+
+        let inv: Value = client
+            .post(format!("{base_a}/api/link/invite"))
+            .header("Authorization", &auth_a)
+            .json(&json!({ "scope": "same_home" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inv["scope"], "same_home");
+        let code = inv["code"].as_str().unwrap();
+
+        let joined: Value = client
+            .post(format!("{base_b}/api/link/join"))
+            .header("Authorization", &auth_b)
+            .json(&json!({
+                "peer_url": base_a,
+                "invite_code": code,
+                "scope": "same_home",
+                "self_url": base_b,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(joined["ok"], true);
+        assert_eq!(joined["peer"]["scope"], "same_home");
+        assert_eq!(joined["peer"]["capabilities"]["sync_focus"], true);
+
+        let peer_tok =
+            read_outbound_token(&dir_b.path().join("runtime"), &rt_a.ctx.family_link.unit_id());
+        let peer_auth = bearer_header(&peer_tok);
+
+        // SameHome peer CAN update Focus via POST /api/link/focus.
+        let focus_resp = client
+            .post(format!("{base_a}/api/link/focus"))
+            .header("Authorization", &peer_auth)
+            .json(&json!({ "mode": "do_not_disturb" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(focus_resp.status().as_u16(), 200);
+        let focus_json: Value = focus_resp.json().await.unwrap();
+        assert_eq!(focus_json["mode"], "do_not_disturb");
+        assert_eq!(rt_a.ctx.settings.get().focus_mode, FocusMode::DoNotDisturb);
+
+        // Syncing Unit B pulls peer_focus and applies it cleanly on Unit B.
+        let sync_b = client
+            .post(format!("{base_b}/api/link/sync"))
+            .header("Authorization", &auth_b)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_b.status().as_u16(), 200);
+        assert_eq!(rt_b.ctx.settings.get().focus_mode, FocusMode::DoNotDisturb);
+
+        // Rate limit check on POST /api/link/accept: 5 invalid attempts -> 6th returns 429.
+        for _ in 0..5 {
+            let r = client
+                .post(format!("{base_a}/api/link/accept"))
+                .json(&json!({
+                    "code": "wrong-invite-code",
+                    "peer_unit_id": "unit-bad",
+                    "peer_name": "Bad"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 401);
+        }
+        let limited = client
+            .post(format!("{base_a}/api/link/accept"))
+            .json(&json!({
+                "code": "wrong-invite-code",
+                "peer_unit_id": "unit-bad",
+                "peer_name": "Bad"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status().as_u16(), 429);
+
+        handle_a.shutdown();
+        handle_b.shutdown();
     }
 }

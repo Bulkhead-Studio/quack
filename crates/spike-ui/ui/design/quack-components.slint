@@ -2984,21 +2984,29 @@ component QuackPillChip inherits Rectangle {
 // ---- Optional Calendar Next-Event Clock Glance (hidden when unlinked or in Night mode) ----
 
 export component QuackCalendarGlanceCard inherits Rectangle {
+    in property <string> kind: "calendar"; // "calendar" | "celebration" | "note"
     in property <string> title;
     in property <string> when;
+    callback dismissed();
 
     height: 76px;
     border-radius: 20px;
-    background: Theme.surface;
+    background: root.kind == "celebration" ? #17130b
+        : root.kind == "note" ? #10141c
+        : Theme.surface;
     border-width: 1px;
-    border-color: Theme.line;
+    border-color: root.kind == "celebration" ? Theme.accent.with-alpha(0.55)
+        : root.kind == "note" ? Theme.accent.with-alpha(0.45)
+        : Theme.line;
 
     Icon {
         x: 24px;
         y: 26px;
         width: 24px;
         height: 24px;
-        source: QuackIcons.calendar;
+        source: root.kind == "celebration" ? QuackIcons.sparkle
+            : root.kind == "note" ? QuackIcons.whatsapp-bubble
+            : QuackIcons.calendar;
         color: Theme.accent;
     }
 
@@ -3023,8 +3031,17 @@ export component QuackCalendarGlanceCard inherits Rectangle {
         text: root.when;
         font-family: "Inter Tnum";
         font-size: 21px;
-        color: Theme.text-2;
+        color: root.kind == "celebration" ? Theme.accent : Theme.text-2;
         vertical-alignment: center;
+    }
+
+    if root.kind == "note": note-dismiss-touch := TouchArea {
+        accessible-role: button;
+        accessible-label: "Dismiss note";
+        clicked => {
+            Feedback.tap();
+            root.dismissed();
+        }
     }
 }
 

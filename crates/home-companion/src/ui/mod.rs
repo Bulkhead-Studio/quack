@@ -769,8 +769,10 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_sounds_stop(&self, f: impl Fn() + 'static);
     fn on_sounds_back(&self, f: impl Fn() + 'static);
 
-    // ---- Project Quack v0 Apps & Optional Calendar Glance ----
+    // ---- Project Quack v0 Apps & Optional Calendar / Family Link Glance ----
     fn set_calendar_glance(&self, shown: bool, title: &str, when: &str);
+    fn set_calendar_glance_typed(&self, shown: bool, kind: &str, title: &str, when: &str);
+    fn on_calendar_glance_dismissed(&self, f: impl Fn() + 'static);
     fn set_family_stage(&self, sprites: &[FamilySpriteView]);
     fn update_family_motion(&self, sprites: &[(String, crate::presence::MemberMotion, Option<Image>)]);
     fn set_stage_arrival(&self, frame: Option<&crate::presence::ArrivalFrame>);
@@ -923,6 +925,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
         pending_device: &str,
         pending_code: &str,
     );
+    fn set_companion_linked_count(&self, count: i32);
     fn set_companion_qr(&self, image: Option<Image>);
     fn on_quack_companion_open_requested(&self, f: impl Fn() + 'static);
     fn on_quack_companion_close_requested(&self, f: impl Fn() + 'static);
@@ -1167,9 +1170,14 @@ macro_rules! impl_screen {
                     obj.insert("companion_qr_ready".into(), serde_json::json!(self.get_quack_companion_qr_image().size().width > 0));
                     obj.insert("companion_address".into(), serde_json::json!(self.get_quack_companion_address().as_str()));
                     obj.insert("companion_paired_count".into(), serde_json::json!(self.get_quack_companion_paired_count()));
+                    obj.insert("companion_linked_count".into(), serde_json::json!(self.get_quack_companion_linked_count()));
                     obj.insert("companion_pending_open".into(), serde_json::json!(self.get_quack_companion_pending_open()));
                     obj.insert("companion_pending_code".into(), serde_json::json!(self.get_quack_companion_pending_code().as_str()));
                     obj.insert("companion_pending_device".into(), serde_json::json!(self.get_quack_companion_pending_device().as_str()));
+                    obj.insert("calendar_glance_shown".into(), serde_json::json!(self.get_calendar_glance_shown()));
+                    obj.insert("calendar_glance_kind".into(), serde_json::json!(self.get_calendar_glance_kind().as_str()));
+                    obj.insert("calendar_glance_title".into(), serde_json::json!(self.get_calendar_glance_title().as_str()));
+                    obj.insert("calendar_glance_when".into(), serde_json::json!(self.get_calendar_glance_when().as_str()));
                 }
                 snap
             }
@@ -2603,9 +2611,16 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::on_sounds_back(self, f)
             }
             fn set_calendar_glance(&self, shown: bool, title: &str, when: &str) {
+                self.set_calendar_glance_typed(shown, "calendar", title, when);
+            }
+            fn set_calendar_glance_typed(&self, shown: bool, kind: &str, title: &str, when: &str) {
                 $m::CompanionWindow::set_calendar_glance_shown(self, shown);
+                $m::CompanionWindow::set_calendar_glance_kind(self, kind.into());
                 $m::CompanionWindow::set_calendar_glance_title(self, title.into());
                 $m::CompanionWindow::set_calendar_glance_when(self, when.into());
+            }
+            fn on_calendar_glance_dismissed(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_calendar_glance_dismissed(self, f)
             }
             fn set_family_stage(&self, sprites: &[FamilySpriteView]) {
                 let rows = sprites.iter().map(|sprite| $m::FamilySprite {
@@ -3292,6 +3307,9 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_companion_pending_open(self, pending_open);
                 $m::CompanionWindow::set_quack_companion_pending_device(self, pending_device.into());
                 $m::CompanionWindow::set_quack_companion_pending_code(self, pending_code.into());
+            }
+            fn set_companion_linked_count(&self, count: i32) {
+                $m::CompanionWindow::set_quack_companion_linked_count(self, count);
             }
             fn set_companion_qr(&self, image: Option<Image>) {
                 $m::CompanionWindow::set_quack_companion_qr_image(self, image.unwrap_or_default())

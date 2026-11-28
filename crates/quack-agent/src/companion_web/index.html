@@ -189,6 +189,148 @@
         </div>
       </section>
 
+      <section id="tab-family" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h2>Birthdays &amp; Family Events</h2>
+            <span class="pill" id="family-events-count">0 upcoming</span>
+          </div>
+
+          <div id="ios-eventkit-bar" class="backup-section mb-sm hidden">
+            <div class="row between wrap gap-sm">
+              <div>
+                <div class="label-text">iPhone Contacts &amp; Calendar</div>
+                <p class="muted small m-0">Sync birthdays and household events from Apple EventKit.</p>
+              </div>
+              <button id="btn-ios-eventkit" class="btn btn-secondary btn-sm" type="button">
+                Sync iPhone Birthdays &amp; Calendar
+              </button>
+            </div>
+          </div>
+
+          <div id="family-events-list" class="stack-sm">
+            <p class="muted small">No upcoming birthdays or family events yet.</p>
+          </div>
+
+          <details class="backup-section mt-md">
+            <summary class="ha-summary">+ Add Birthday or Event</summary>
+            <form id="form-add-family-event" class="stack-sm mt-sm">
+              <div class="grid-2">
+                <div class="field mb-0">
+                  <label for="family-event-title">Title</label>
+                  <input id="family-event-title" type="text" maxlength="120" placeholder="Alex's Birthday" required>
+                </div>
+                <div class="field mb-0">
+                  <label for="family-event-kind">Kind</label>
+                  <select id="family-event-kind">
+                    <option value="birthday">Birthday</option>
+                    <option value="anniversary">Anniversary</option>
+                    <option value="holiday">Holiday</option>
+                    <option value="milestone">Milestone</option>
+                    <option value="event">Event</option>
+                  </select>
+                </div>
+              </div>
+              <div class="grid-3">
+                <div class="field mb-0">
+                  <label for="family-event-month">Month</label>
+                  <input id="family-event-month" type="number" min="1" max="12" placeholder="1-12" required>
+                </div>
+                <div class="field mb-0">
+                  <label for="family-event-day">Day</label>
+                  <input id="family-event-day" type="number" min="1" max="31" placeholder="1-31" required>
+                </div>
+                <div class="field mb-0">
+                  <label for="family-event-year">Year (opt)</label>
+                  <input id="family-event-year" type="number" min="1850" max="2200" placeholder="1990">
+                </div>
+              </div>
+              <label class="switch">
+                <input id="family-event-share" type="checkbox" checked>
+                <span>Share with linked units/homes</span>
+              </label>
+              <button class="btn btn-primary btn-sm" type="submit">Save Event</button>
+            </form>
+          </details>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Family Notes</h2>
+            <span class="muted small">Calm postcards · auto-expire</span>
+          </div>
+          <div id="family-notes-list" class="stack-sm">
+            <p class="muted small">No active family notes.</p>
+          </div>
+          <form id="form-send-family-note" class="backup-section mt-md stack-sm">
+            <span class="label-text">Send Note to a Linked Unit</span>
+            <p id="family-note-helper" class="muted small m-0">Link another unit below to send calm family notes.</p>
+            <select id="family-note-peer"></select>
+            <div class="row gap-sm">
+              <input id="family-note-text" type="text" maxlength="140" placeholder="Short note (max 140 chars)..." required>
+              <button id="btn-send-family-note" class="btn btn-secondary" type="submit">Send Note</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Linked Units &amp; Homes</h2>
+            <button id="btn-link-sync-all" class="btn btn-ghost btn-sm" type="button">Sync All</button>
+          </div>
+          <div id="linked-peers-list" class="stack-sm">
+            <p class="muted small">No linked units yet.</p>
+          </div>
+
+          <div class="backup-section mt-md">
+            <span class="label-text">Create Single-Use Invite</span>
+            <div class="row gap-sm mt-xs wrap">
+              <select id="invite-scope" class="flex-1">
+                <option value="same_home">Same Home</option>
+                <option value="family_home">Linked Home</option>
+              </select>
+              <button id="btn-create-invite" class="btn btn-secondary" type="button">Create Invite Code</button>
+            </div>
+            <div id="invite-result-panel" class="backup-secret-box hidden mt-sm">
+              <div class="muted small">Single-use invite code · expires in 5m</div>
+              <code id="invite-code-value" class="secret-code"></code>
+              <code id="invite-url-value" class="secret-code hidden"></code>
+              <div class="row gap-xs wrap mt-xs">
+                <button id="btn-copy-invite-code" class="btn btn-secondary btn-sm" type="button">Copy Code</button>
+                <button id="btn-copy-invite-url" class="btn btn-primary btn-sm hidden" type="button">Copy Invite URL</button>
+              </div>
+            </div>
+          </div>
+
+          <form id="form-link-join" class="backup-section mt-md stack-sm">
+            <span class="label-text">Link Another Unit</span>
+            <input id="join-peer-url" type="url" placeholder="Unit URL (https://... or LAN address)" required>
+            <div class="grid-2">
+              <input id="join-invite-code" type="text" placeholder="Invite Code" autocomplete="off" required>
+              <input id="join-peer-name" type="text" maxlength="48" placeholder="Friendly Name (optional)">
+            </div>
+            <div class="row gap-sm wrap">
+              <select id="join-scope" class="flex-1">
+                <option value="same_home">Same Home</option>
+                <option value="family_home">Linked Home</option>
+              </select>
+              <button class="btn btn-primary" type="submit">Link Unit</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Shared Family Albums (&ldquo;On This Day&rdquo;)</h2>
+            <button id="btn-save-shared-albums" class="btn btn-secondary btn-sm" type="button">Save Shared Albums</button>
+          </div>
+          <p class="muted small m-0 mb-sm">Choose which local Companion photo albums are shared with linked units.</p>
+          <div id="shared-albums-list" class="stack-sm">
+            <p class="muted small">Upload a Companion photo album in Photos first to share it.</p>
+          </div>
+        </div>
+      </section>
+
       <section id="tab-stage" class="tab-panel hidden">
         <div class="card">
           <div class="card-head">
@@ -310,6 +452,7 @@
   <nav id="tab-bar" class="tabbar hidden" aria-label="Primary">
     <button class="tab-btn active" data-tab="home" type="button">Home</button>
     <button class="tab-btn" data-tab="photos" type="button">Photos</button>
+    <button class="tab-btn" data-tab="family" type="button">Family</button>
     <button class="tab-btn" data-tab="stage" type="button">Stage</button>
     <button class="tab-btn" data-tab="accounts" type="button">Accounts</button>
   </nav>

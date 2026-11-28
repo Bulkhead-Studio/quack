@@ -57,6 +57,8 @@ const TRACKED_ROOT_FILES: &[&str] = &[
     "music-accounts.json",
     "companion-sessions.json",
     "ai-auth.json",
+    "family-events.json",
+    "linked-units.json",
     PULL_TOKEN_FILE,
 ];
 

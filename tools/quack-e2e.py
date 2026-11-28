@@ -2481,6 +2481,270 @@ def run_workflows(
                         headers={**auth_headers, "Content-Type": "application/json"},
                     )
 
+                # 10c. Linked Units, Family Events / Birthdays & Calm Notes (ADR 0027)
+                close_for_clock = find_ui_el("done-touch", ("Done",))
+                if close_for_clock is None:
+                    raise RuntimeError("Companion 'Done' button not found before 10c family checks")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=close_for_clock["ref"], settle_ms=260)
+                client.call("qa.wait_for", companion_open=False, timeout_ms=3000)
+                client.call("app.open", app="clock")
+                client.call("qa.wait_for", page="home", timeout_ms=3000)
+
+                now_utc = time.gmtime()
+                ev_id = ""
+                linked_peer_id = ""
+                peer_auth = {}
+                try:
+                    st_ev_add, _, body_ev_add = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/family/events",
+                        body={
+                            "title": "Alex's Birthday",
+                            "kind": "birthday",
+                            "month": now_utc.tm_mon,
+                            "day": now_utc.tm_mday,
+                            "year": 1990,
+                            "recurring_yearly": True,
+                            "share_with_linked": True,
+                        },
+                        headers={**auth_headers, "Content-Type": "application/json"},
+                    )
+                    ev_add_json = json.loads(body_ev_add.decode("utf-8"))
+                    ev_id = str((ev_add_json.get("event") or {}).get("id", ""))
+
+                    st_ev_sync, _, body_ev_sync = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/events/sync",
+                        body={
+                            "source_label": "Phone Calendar",
+                            "events": [
+                                {
+                                    "external_id": "e2e-cal-1",
+                                    "title": "Family Dinner",
+                                    "kind": "event",
+                                    "month": now_utc.tm_mon,
+                                    "day": now_utc.tm_mday,
+                                    "year": now_utc.tm_year,
+                                    "recurring_yearly": False,
+                                    "share_with_linked": False,
+                                }
+                            ],
+                        },
+                        headers={**auth_headers, "Content-Type": "application/json"},
+                    )
+                    st_ev_list, _, body_ev_list = companion_http(
+                        comp_port, "GET", "/api/family/events", headers=auth_headers
+                    )
+                    ev_list_json = json.loads(body_ev_list.decode("utf-8"))
+                    ev_titles = {e.get("title") for e in ev_list_json.get("events", [])}
+
+                    bday_snap = client.call(
+                        "qa.wait_for",
+                        page="home",
+                        calendar_glance_shown=True,
+                        calendar_glance_kind="celebration",
+                        timeout_ms=4000,
+                    )["snapshot"]
+                    grab("26-clock-birthday-celebration", annotate=True, expect_non_black=0.05)
+
+                    client.call("focus.set", mode="sleep")
+                    sleep_glance_snap = client.call(
+                        "qa.wait_for", calendar_glance_shown=False, timeout_ms=4000
+                    )["snapshot"]
+                    client.call("focus.set", mode="off")
+                    awake_glance_snap = client.call(
+                        "qa.wait_for",
+                        calendar_glance_shown=True,
+                        calendar_glance_kind="celebration",
+                        timeout_ms=4000,
+                    )["snapshot"]
+                    check(
+                        "10c-family-events-clock-and-sleep",
+                        st_ev_add == 200
+                        and bool(ev_id)
+                        and st_ev_sync == 200
+                        and st_ev_list == 200
+                        and "Alex's Birthday" in ev_titles
+                        and "Family Dinner" in ev_titles
+                        and bday_snap.get("calendar_glance_kind") == "celebration"
+                        and "Alex's Birthday" in str(bday_snap.get("calendar_glance_title", ""))
+                        and sleep_glance_snap.get("calendar_glance_shown") is False
+                        and awake_glance_snap.get("calendar_glance_shown") is True,
+                        f"add={st_ev_add} sync={st_ev_sync} title={bday_snap.get('calendar_glance_title')!r} sleep_hidden={not sleep_glance_snap.get('calendar_glance_shown')}",
+                    )
+
+                    # Fail-closed FamilyHome invite -> accept -> single-use replay -> isolation -> note + touch dismiss
+                    st_inv, _, body_inv = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/link/invite",
+                        body={"scope": "family_home", "ttl_secs": 300},
+                        headers={**auth_headers, "Content-Type": "application/json"},
+                    )
+                    inv_code = str(json.loads(body_inv.decode("utf-8")).get("code", ""))
+                    st_acc, _, body_acc = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/link/accept",
+                        body={
+                            "code": inv_code,
+                            "peer_unit_id": "unit-parents-e2e",
+                            "peer_name": "Parents House",
+                            "scope": "family_home",
+                        },
+                        headers={"Content-Type": "application/json"},
+                    )
+                    acc_json = json.loads(body_acc.decode("utf-8"))
+                    peer_tok = str(acc_json.get("peer_token", ""))
+                    st_replay, _, _ = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/link/accept",
+                        body={
+                            "code": inv_code,
+                            "peer_unit_id": "unit-replay-e2e",
+                            "peer_name": "Replay",
+                            "scope": "family_home",
+                        },
+                        headers={"Content-Type": "application/json"},
+                    )
+
+                    peer_auth = {"Authorization": "Bearer " + peer_tok}
+                    st_iso_state, _, _ = companion_http(comp_port, "GET", "/api/state", headers=peer_auth)
+                    st_iso_tool, _, _ = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/tool",
+                        body={"tool": "settings.get", "args": {}},
+                        headers={**peer_auth, "Content-Type": "application/json"},
+                    )
+                    st_iso_focus, _, _ = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/link/focus",
+                        body={"mode": "sleep"},
+                        headers={**peer_auth, "Content-Type": "application/json"},
+                    )
+                    st_feed, _, body_feed = companion_http(comp_port, "GET", "/api/link/feed", headers=peer_auth)
+                    feed_json = json.loads(body_feed.decode("utf-8"))
+                    feed_titles = {e.get("title") for e in feed_json.get("events", [])}
+
+                    st_peers, _, body_peers = companion_http(comp_port, "GET", "/api/link/peers", headers=auth_headers)
+                    peers_list = json.loads(body_peers.decode("utf-8")).get("peers", [])
+                    if peers_list:
+                        linked_peer_id = str(peers_list[0].get("id", ""))
+
+                    check(
+                        "10c-linked-units-handshake-and-isolation",
+                        st_inv == 200
+                        and st_acc == 200
+                        and bool(peer_tok)
+                        and st_replay == 401
+                        and st_iso_state == 401
+                        and st_iso_tool == 401
+                        and st_iso_focus == 403
+                        and st_feed == 200
+                        and "Alex's Birthday" in feed_titles
+                        and "Family Dinner" not in feed_titles
+                        and st_peers == 200
+                        and bool(linked_peer_id),
+                        f"inv={st_inv} acc={st_acc} replay={st_replay} iso=({st_iso_state},{st_iso_tool},{st_iso_focus}) feed={st_feed}",
+                    )
+
+                    # Send calm Family Note from linked home -> Clock note glance -> real tap-to-dismiss
+                    st_note, _, _ = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/link/note",
+                        body={"text": "Happy Birthday from Parents!"},
+                        headers={**peer_auth, "Content-Type": "application/json"},
+                    )
+                    note_snap = client.call(
+                        "qa.wait_for",
+                        page="home",
+                        calendar_glance_shown=True,
+                        calendar_glance_kind="note",
+                        companion_linked_count=1,
+                        timeout_ms=4000,
+                    )["snapshot"]
+                    grab("27-clock-family-note", annotate=True, expect_non_black=0.05)
+
+                    dismiss_el = find_ui_el("note-dismiss-touch", ("Dismiss note",))
+                    if dismiss_el is None:
+                        raise RuntimeError("'note-dismiss-touch' not found in qa.ui_tree")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=dismiss_el["ref"], settle_ms=300)
+                    after_dismiss = client.call(
+                        "qa.wait_for",
+                        page="home",
+                        calendar_glance_shown=True,
+                        calendar_glance_kind="celebration",
+                        timeout_ms=4000,
+                    )["snapshot"]
+                    check(
+                        "10c-family-note-and-touch-dismiss",
+                        st_note == 200
+                        and note_snap.get("calendar_glance_kind") == "note"
+                        and "Happy Birthday" in str(note_snap.get("calendar_glance_title", ""))
+                        and after_dismiss.get("calendar_glance_kind") == "celebration",
+                        f"note={st_note} shown={note_snap.get('calendar_glance_title')!r} after={after_dismiss.get('calendar_glance_kind')!r}",
+                    )
+
+                    # Re-open Companion overlay and verify linked pill ("1 phone · 1 linked")
+                    client.call("app.open", app="settings")
+                    client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                    time.sleep(0.2)
+                    reopen_comp = find_ui_el("companion-touch", ("Phone Companion", "Phone"))
+                    if reopen_comp is None:
+                        raise RuntimeError("Settings 'Phone Companion' button not found for linked pill check")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=reopen_comp["ref"], settle_ms=300)
+                    linked_pill_snap = client.call(
+                        "qa.wait_for",
+                        companion_open=True,
+                        companion_paired_count=1,
+                        companion_linked_count=1,
+                        timeout_ms=4000,
+                    )["snapshot"]
+                    grab("28-companion-linked-pill", annotate=True, expect_non_black=0.05)
+
+                    # Unlink peer and verify instant token revocation
+                    st_unlink, _, _ = companion_http(
+                        comp_port,
+                        "DELETE",
+                        f"/api/link/peer?id={linked_peer_id}",
+                        headers=auth_headers,
+                    )
+                    linked_peer_id = ""
+                    st_revoked_feed, _, _ = companion_http(comp_port, "GET", "/api/link/feed", headers=peer_auth)
+                    unlinked_snap = client.call(
+                        "qa.wait_for", companion_linked_count=0, timeout_ms=4000
+                    )["snapshot"]
+                    check(
+                        "10c-linked-pill-and-unlink-revoke",
+                        linked_pill_snap.get("companion_linked_count") == 1
+                        and st_unlink == 200
+                        and st_revoked_feed == 401
+                        and unlinked_snap.get("companion_linked_count") == 0,
+                        f"linked={linked_pill_snap.get('companion_linked_count')} unlink={st_unlink} revoked_feed={st_revoked_feed}",
+                    )
+                finally:
+                    if linked_peer_id:
+                        companion_http(
+                            comp_port, "DELETE", f"/api/link/peer?id={linked_peer_id}", headers=auth_headers
+                        )
+                    if ev_id:
+                        companion_http(
+                            comp_port, "DELETE", f"/api/family/events?id={ev_id}", headers=auth_headers
+                        )
+                    companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/events/sync",
+                        body={"source_label": "Phone Calendar", "events": []},
+                        headers={**auth_headers, "Content-Type": "application/json"},
+                    )
+
                 unpair_btn = find_ui_el("unpair-touch", ("Unpair All",))
                 if unpair_btn is None:
                     raise RuntimeError("'Unpair All' button not found in qa.ui_tree")
