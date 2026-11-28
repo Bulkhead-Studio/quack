@@ -70,14 +70,19 @@ bash -n os/build-quackos.sh os/common/bin/quack-os-migrate os/boards/*/apply.sh 
 ./os/build-quackos.sh --board thinksmart-view --dry-run --skip-splash
 ./os/build-quackos.sh --board qemu-virt --dry-run --skip-splash
 
-# Full offline splash + unit simulation suite
+# Full offline splash + unit simulation suite (human or agent JSON scorecard)
 python3 tools/test-quackos-offline.py
+python3 tools/test-quackos-offline.py --json
+python3 tools/test-quackos-offline.py --case quackfetch --json
+
+# Unified agent-facing evaluation entrypoint (hygiene + offline OS + qemu-virt dry-run)
+python3 tools/quack-eval.py --scope os --json
 ```
 
 ## SSH Duck MOTD & `quackfetch` / `neofetch`
 
 - `os/common/brand/duck.ascii` (14×32 Warm Ivory `#efe9df` Pure Monolith Duck derived from `brand/startup/rig/duck.webp`).
-- `os/common/bin/quackfetch` (zero-dependency bash fetch tool, symlinked as `/usr/local/bin/neofetch` when real `neofetch` is absent, plus `/etc/xdg/neofetch/config.conf` if real `neofetch` is installed).
+- `os/common/bin/quackfetch` (zero-dependency bash fetch tool with `--json` machine output, symlinked as `/usr/local/bin/neofetch` when real `neofetch` is absent, plus `/etc/xdg/neofetch/config.conf` if real `neofetch` is installed).
 - `os/common/profile.d/90-quack-ssh-motd.sh` prints the duck on interactive SSH TTY logins only (strictly 0 bytes on non-interactive `ssh host cmd`, `scp`, and `rsync`).
 
 ## Offline Validation & Evaluation (Omarchy-Inspired)
@@ -101,3 +106,7 @@ python3 tools/test-quackos-offline.py
   --out /tmp/quack-qemu-artifacts \
   --timeout 120
 ```
+
+## Reference Benchmark
+
+QuackOS tracks [`basecamp/omarchy`](https://github.com/basecamp/omarchy) as an explicit Linux OS craft and validation benchmark—aspiring to match its minimalism, silent boot polish, 2 GB RAM/`zram` discipline, idempotent sequential migrations (`EX_TEMPFAIL` exit `75`, `flock`, stdin isolation), root-safety proofs, and disposable QEMU VM CI validation.

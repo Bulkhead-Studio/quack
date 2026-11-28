@@ -10,6 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 NO_COLOR_FLAG=0
 LOGO_ONLY=0
+JSON_FLAG=0
 
 usage() {
     cat <<'EOF'
@@ -18,6 +19,7 @@ Usage: quackfetch [options]
 Options:
   --no-color    Disable ANSI colors (also honored via NO_COLOR=1)
   --logo-only   Print only the Pure Monolith Duck silhouette
+  --json        Print system summary as a single JSON object
   -h, --help    Show this help text
 EOF
 }
@@ -30,6 +32,10 @@ while [ $# -gt 0 ]; do
             ;;
         --logo-only)
             LOGO_ONLY=1
+            shift
+            ;;
+        --json)
+            JSON_FLAG=1
             shift
             ;;
         -h|--help)
@@ -49,53 +55,57 @@ if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${QUACK_FETCH_ROOT:-}" ]; then
     ROOT="${QUACK_FETCH_ROOT%/}"
 fi
 
-# Locate duck.ascii from target rootfs first, then repo-relative fallback.
-LOGO_PATH=""
-for candidate in \
-    "${ROOT}/usr/share/quack/os/duck.ascii" \
-    "${SCRIPT_DIR}/../brand/duck.ascii"; do
-    if [ -r "$candidate" ]; then
-        LOGO_PATH="$candidate"
-        break
-    fi
-done
-
-if [ -z "$LOGO_PATH" ]; then
-    printf 'quackfetch: duck.ascii not found\n' >&2
-    exit 1
-fi
-
-USE_COLOR=1
-if [ "$NO_COLOR_FLAG" -eq 1 ] || [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = "dumb" ]; then
-    USE_COLOR=0
-fi
-
+logo_lines=()
 C_IVORY=""
 C_BOLD=""
 C_MUTED=""
 C_RESET=""
-if [ "$USE_COLOR" -eq 1 ]; then
-    colorterm_lc="${COLORTERM:-}"
-    colorterm_lc="${colorterm_lc,,}"
-    if [ "$colorterm_lc" = "truecolor" ] || [ "$colorterm_lc" = "24bit" ]; then
-        C_IVORY=$'\033[38;2;239;233;223m'
-        C_BOLD=$'\033[1;38;2;239;233;223m'
-        C_MUTED=$'\033[38;2;142;137;130m'
-    else
-        C_IVORY=$'\033[38;5;254m'
-        C_BOLD=$'\033[1;38;5;254m'
-        C_MUTED=$'\033[38;5;244m'
-    fi
-    C_RESET=$'\033[0m'
-fi
 
-mapfile -t logo_lines < "$LOGO_PATH"
-
-if [ "$LOGO_ONLY" -eq 1 ]; then
-    for line in "${logo_lines[@]}"; do
-        printf '%s%s%s\n' "$C_IVORY" "$line" "$C_RESET"
+if [ "$JSON_FLAG" -eq 0 ]; then
+    # Locate duck.ascii from target rootfs first, then repo-relative fallback.
+    LOGO_PATH=""
+    for candidate in \
+        "${ROOT}/usr/share/quack/os/duck.ascii" \
+        "${SCRIPT_DIR}/../brand/duck.ascii"; do
+        if [ -r "$candidate" ]; then
+            LOGO_PATH="$candidate"
+            break
+        fi
     done
-    exit 0
+
+    if [ -z "$LOGO_PATH" ]; then
+        printf 'quackfetch: duck.ascii not found\n' >&2
+        exit 1
+    fi
+
+    USE_COLOR=1
+    if [ "$NO_COLOR_FLAG" -eq 1 ] || [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = "dumb" ]; then
+        USE_COLOR=0
+    fi
+
+    if [ "$USE_COLOR" -eq 1 ]; then
+        colorterm_lc="${COLORTERM:-}"
+        colorterm_lc="${colorterm_lc,,}"
+        if [ "$colorterm_lc" = "truecolor" ] || [ "$colorterm_lc" = "24bit" ]; then
+            C_IVORY=$'\033[38;2;239;233;223m'
+            C_BOLD=$'\033[1;38;2;239;233;223m'
+            C_MUTED=$'\033[38;2;142;137;130m'
+        else
+            C_IVORY=$'\033[38;5;254m'
+            C_BOLD=$'\033[1;38;5;254m'
+            C_MUTED=$'\033[38;5;244m'
+        fi
+        C_RESET=$'\033[0m'
+    fi
+
+    mapfile -t logo_lines < "$LOGO_PATH"
+
+    if [ "$LOGO_ONLY" -eq 1 ]; then
+        for line in "${logo_lines[@]}"; do
+            printf '%s%s%s\n' "$C_IVORY" "$line" "$C_RESET"
+        done
+        exit 0
+    fi
 fi
 
 read_trimmed_first_line() {
@@ -232,6 +242,45 @@ if [ -z "$ROOT" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/nu
 elif [ -n "$ROOT" ] && [ -r "${ROOT}/run/quack-service-state" ]; then
     svc_state="$(read_trimmed_first_line "${ROOT}/run/quack-service-state")"
     [ -n "$svc_state" ] && quack_status="$svc_state"
+fi
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\b'/\\b}"
+    s="${s//$'\f'/\\f}"
+    if [[ "$s" =~ [[:cntrl:]] ]]; then
+        local out="" i ch code
+        for ((i = 0; i < ${#s}; i++)); do
+            ch="${s:i:1}"
+            if [[ "$ch" == [[:cntrl:]] ]]; then
+                printf -v code '%04x' "'$ch"
+                out+="\\u${code}"
+            else
+                out+="$ch"
+            fi
+        done
+        s="$out"
+    fi
+    printf '%s' "$s"
+}
+
+if [ "$JSON_FLAG" -eq 1 ]; then
+    printf '{"user":"%s","host":"%s","os":"%s","board":"%s","kernel":"%s","uptime":"%s","memory":"%s","stance":"%s","quack_service":"%s"}\n' \
+        "$(json_escape "$user_name")" \
+        "$(json_escape "$host_name")" \
+        "$(json_escape "$os_name")" \
+        "$(json_escape "$board_name")" \
+        "$(json_escape "$kernel_ver")" \
+        "$(json_escape "$uptime_str")" \
+        "$(json_escape "$mem_str")" \
+        "$(json_escape "$stance")" \
+        "$(json_escape "$quack_status")"
+    exit 0
 fi
 
 info_lines=(

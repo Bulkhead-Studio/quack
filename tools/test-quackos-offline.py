@@ -33,6 +33,7 @@ import configparser
 import fcntl
 import gzip
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -58,10 +59,12 @@ SPLASH_TYPE_RLE24 = 1
 
 @dataclass
 class CheckResult:
+    id: str
     name: str
-    status: str  # PASS | SKIP | FAIL
+    status: str  # pass | skip | fail
     elapsed_ms: float
     detail: str
+    repro_cmd: str
 
 
 def decode_rle24_to_rgb(blob: bytes) -> bytes:
@@ -437,21 +440,28 @@ def find_fw_loader() -> list[str] | None:
 
 
 def check_fw_loader_bench(tmp: Path, required: bool) -> CheckResult:
+    check_id = "fw-loader-bench"
+    check_name = "4. quack-fw-loader 160-blob bench"
+    repro_cmd = f"python3 tools/test-quackos-offline.py --case {check_id}"
     t0 = time.perf_counter()
     cmd_prefix = find_fw_loader()
     if cmd_prefix is None:
         if required:
             return CheckResult(
-                "4. quack-fw-loader 160-blob bench",
-                "FAIL",
+                check_id,
+                check_name,
+                "fail",
                 (time.perf_counter() - t0) * 1000,
                 "--with-fw-loader specified, but quack-fw-loader binary/crate not found",
+                repro_cmd,
             )
         return CheckResult(
-            "4. quack-fw-loader 160-blob bench",
-            "SKIP",
+            check_id,
+            check_name,
+            "skip",
             (time.perf_counter() - t0) * 1000,
             "quack-fw-loader binary/crate not present (auto-skipped)",
+            repro_cmd,
         )
 
     fw_root = tmp / "fw-bench"
@@ -520,11 +530,13 @@ def check_fw_loader_bench(tmp: Path, required: bool) -> CheckResult:
             f"speed={process_speed_percent:.0f}%)"
         )
     return CheckResult(
-        "4. quack-fw-loader 160-blob bench",
-        "PASS",
+        check_id,
+        check_name,
+        "pass",
         elapsed_ms,
         f"160+ blobs ({len(linked)} entries) linked in {elapsed_ms:.1f} ms "
         f"(< {budget_ms:.0f} ms scaled budget, speed={process_speed_percent:.0f}%)",
+        repro_cmd,
     )
 
 
@@ -639,15 +651,20 @@ def _has_migration_marker(state_dir: Path, prefix: str) -> bool:
 
 
 def check_quackos_migrate_and_boards(tmp: Path) -> CheckResult:
+    check_id = "migrate-and-boards"
+    check_name = "6. QuackOS migrate + board dry-run"
+    repro_cmd = f"python3 tools/test-quackos-offline.py --case {check_id}"
     t0 = time.perf_counter()
     migrate_bin = REPO_ROOT / "os" / "common" / "bin" / "quack-os-migrate"
     build_script = REPO_ROOT / "os" / "build-quackos.sh"
     if not migrate_bin.is_file() or not build_script.is_file():
         return CheckResult(
-            "6. QuackOS migrate + board dry-run",
-            "SKIP",
+            check_id,
+            check_name,
+            "skip",
             (time.perf_counter() - t0) * 1000,
             "os/common/bin/quack-os-migrate or os/build-quackos.sh not present (auto-skipped)",
+            repro_cmd,
         )
 
     migrate_text = migrate_bin.read_text()
@@ -735,10 +752,12 @@ def check_quackos_migrate_and_boards(tmp: Path) -> CheckResult:
             )
 
     return CheckResult(
-        "6. QuackOS migrate + board dry-run",
-        "PASS",
+        check_id,
+        check_name,
+        "pass",
         (time.perf_counter() - t0) * 1000,
         "migrate ordered/75-defer/idempotent/--first-install + thinksmart-view/qemu-virt dry-run ok",
+        repro_cmd,
     )
 
 
@@ -881,6 +900,72 @@ def check_quackfetch_and_ssh_motd(tmp: Path) -> str:
     if r_logo.returncode != 0 or r_logo.stdout.splitlines() != duck_lines:
         raise AssertionError("quackfetch --logo-only --no-color output mismatch")
 
+    # 3e. --json against mock QUACK_FETCH_ROOT
+    r_json = subprocess.run(
+        [str(quackfetch_bin), "--json"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_json.returncode != 0:
+        raise AssertionError(f"quackfetch --json failed ({r_json.returncode}): {r_json.stderr}")
+    try:
+        fetch_data = json.loads(r_json.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"quackfetch --json emitted invalid JSON: {exc}\n{r_json.stdout!r}") from exc
+
+    expected_keys = {
+        "user",
+        "host",
+        "os",
+        "board",
+        "kernel",
+        "uptime",
+        "memory",
+        "stance",
+        "quack_service",
+    }
+    if set(fetch_data.keys()) != expected_keys:
+        raise AssertionError(f"quackfetch --json keys mismatch: {set(fetch_data.keys())} != {expected_keys}")
+    if fetch_data["board"] != "thinksmart-view":
+        raise AssertionError(f"quackfetch --json board mismatch: {fetch_data['board']!r}")
+    if fetch_data["os"] != "QuackOS 1.0 (thinksmart-view)":
+        raise AssertionError(f"quackfetch --json os mismatch: {fetch_data['os']!r}")
+    if fetch_data["stance"] != "portrait":
+        raise AssertionError(f"quackfetch --json stance mismatch: {fetch_data['stance']!r}")
+    if fetch_data["quack_service"] != "offline":
+        raise AssertionError(f"quackfetch --json quack_service mismatch: {fetch_data['quack_service']!r}")
+    if fetch_data["host"] != "quack-test":
+        raise AssertionError(f"quackfetch --json host mismatch: {fetch_data['host']!r}")
+    if fetch_data["uptime"] != "1d 1h 1m":
+        raise AssertionError(f"quackfetch --json uptime mismatch: {fetch_data['uptime']!r}")
+    if fetch_data["memory"] != "512 / 1920 MiB (zram 12/512 MiB)":
+        raise AssertionError(f"quackfetch --json memory mismatch: {fetch_data['memory']!r}")
+
+    # 3f. --json escaping of backslash and double quotes in pure bash
+    esc_root = tmp / "quackfetch-escape-root"
+    (esc_root / "etc").mkdir(parents=True, exist_ok=True)
+    (esc_root / "etc" / "hostname").write_text('host\\"test\n', encoding="utf-8")
+    (esc_root / "etc" / "quack-board").write_text('board\\\\"quoted"\n', encoding="utf-8")
+    (esc_root / "etc" / "os-release").write_text('PRETTY_NAME="Quack\\OS"\n', encoding="utf-8")
+    esc_env = dict(base_env, QUACK_FETCH_ROOT=str(esc_root))
+    r_esc = subprocess.run(
+        [str(quackfetch_bin), "--json"],
+        env=esc_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_esc.returncode != 0:
+        raise AssertionError(f"quackfetch --json (escape) failed ({r_esc.returncode}): {r_esc.stderr}")
+    try:
+        esc_data = json.loads(r_esc.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"quackfetch --json failed escaping \\ and \": {exc}\n{r_esc.stdout!r}") from exc
+    if esc_data["board"] != 'board\\\\"quoted"' or esc_data["host"] != 'host\\"test':
+        raise AssertionError(f"quackfetch --json escape value mismatch: {esc_data!r}")
+
     # 4. Non-interactive shell guard for 90-quack-ssh-motd.sh (must emit 0 bytes!)
     motd_env = os.environ.copy()
     motd_env["PATH"] = f"{quackfetch_bin.parent}:{motd_env.get('PATH', '')}"
@@ -905,7 +990,7 @@ def check_quackfetch_and_ssh_motd(tmp: Path) -> str:
             )
 
     return (
-        f"duck.ascii {len(duck_lines)}x{max_cols}, quackfetch (plain/24bit/256), "
+        f"duck.ascii {len(duck_lines)}x{max_cols}, quackfetch (plain/24bit/256/json), "
         "90-quack-ssh-motd.sh 0 B non-interactive"
     )
 
@@ -1431,57 +1516,189 @@ def main() -> int:
         action="store_true",
         help="Keep temporary simulation directory for debugging",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print ONLY a valid JSON scorecard to stdout",
+    )
+    parser.add_argument(
+        "--case",
+        metavar="SUBSTR",
+        default=None,
+        help="Filter checks by case-insensitive substring match against check id or name",
+    )
     args = parser.parse_args()
 
+    t_suite_start = time.perf_counter()
     tmp_obj = tempfile.TemporaryDirectory(prefix="quackos-offline-")
     tmp = Path(tmp_obj.name)
     results: list[CheckResult] = []
 
-    def run_check(name: str, fn) -> None:
-        t0 = time.perf_counter()
-        try:
-            detail = fn()
-            results.append(CheckResult(name, "PASS", (time.perf_counter() - t0) * 1000, detail))
-        except Exception as exc:
-            results.append(CheckResult(name, "FAIL", (time.perf_counter() - t0) * 1000, str(exc)))
+    def ensure_boot_fixtures() -> None:
+        if not (tmp / "boot").is_dir() or not (tmp / "boot-fb0-only").is_dir():
+            check_boot_splash_build(tmp)
+
+    def make_simple_runner(check_id: str, name: str, fn, needs_boot_fixtures: bool = False):
+        def _runner() -> CheckResult:
+            t0 = time.perf_counter()
+            repro = f"python3 tools/test-quackos-offline.py --case {check_id}"
+            try:
+                if needs_boot_fixtures:
+                    ensure_boot_fixtures()
+                detail = fn()
+                return CheckResult(check_id, name, "pass", (time.perf_counter() - t0) * 1000, detail, repro)
+            except Exception as exc:
+                return CheckResult(check_id, name, "fail", (time.perf_counter() - t0) * 1000, str(exc), repro)
+
+        return _runner
+
+    def make_result_runner(check_id: str, name: str, fn):
+        def _runner() -> CheckResult:
+            repro = f"python3 tools/test-quackos-offline.py --case {check_id}"
+            try:
+                res = fn()
+                res.id = check_id
+                res.name = name
+                res.repro_cmd = repro
+                return res
+            except Exception as exc:
+                return CheckResult(check_id, name, "fail", 0.0, str(exc), repro)
+
+        return _runner
+
+    checks = [
+        (
+            "boot-splash-build",
+            "1. Boot splash build + RLE24/BGRX",
+            make_simple_runner("boot-splash-build", "1. Boot splash build + RLE24/BGRX", lambda: check_boot_splash_build(tmp)),
+        ),
+        (
+            "boot-splash-iio",
+            "2. quack-boot-splash IIO + fb0 sim",
+            make_simple_runner(
+                "boot-splash-iio",
+                "2. quack-boot-splash IIO + fb0 sim",
+                lambda: check_boot_splash_iio_simulation(tmp),
+                needs_boot_fixtures=True,
+            ),
+        ),
+        (
+            "splash-sync",
+            "3. quack-splash-sync 1MiB partition sim",
+            make_simple_runner(
+                "splash-sync",
+                "3. quack-splash-sync 1MiB partition sim",
+                lambda: check_splash_sync_simulation(tmp),
+                needs_boot_fixtures=True,
+            ),
+        ),
+        (
+            "fw-loader-bench",
+            "4. quack-fw-loader 160-blob bench",
+            make_result_runner(
+                "fw-loader-bench",
+                "4. quack-fw-loader 160-blob bench",
+                lambda: check_fw_loader_bench(tmp, required=args.with_fw_loader),
+            ),
+        ),
+        (
+            "systemd-sysctl",
+            "5. systemd units + sysctl verify",
+            make_simple_runner("systemd-sysctl", "5. systemd units + sysctl verify", check_systemd_and_sysctl),
+        ),
+        (
+            "migrate-and-boards",
+            "6. QuackOS migrate + board dry-run",
+            make_result_runner(
+                "migrate-and-boards",
+                "6. QuackOS migrate + board dry-run",
+                lambda: check_quackos_migrate_and_boards(tmp),
+            ),
+        ),
+        (
+            "quackfetch-motd",
+            "7. quackfetch + SSH MOTD guard",
+            make_simple_runner("quackfetch-motd", "7. quackfetch + SSH MOTD guard", lambda: check_quackfetch_and_ssh_motd(tmp)),
+        ),
+        (
+            "migrations-replay",
+            "8. Migrations replay & root safety",
+            make_simple_runner(
+                "migrations-replay",
+                "8. Migrations replay & root safety",
+                lambda: check_migrations_replay_and_root_safety(tmp),
+            ),
+        ),
+        (
+            "static-shell-guards",
+            "9. Static shell & privilege guards",
+            make_simple_runner(
+                "static-shell-guards",
+                "9. Static shell & privilege guards",
+                lambda: check_static_shell_and_privilege_guards(tmp),
+            ),
+        ),
+        (
+            "hw-sysfs-matrix",
+            "10. Hardware/sysfs failure matrix",
+            make_simple_runner(
+                "hw-sysfs-matrix",
+                "10. Hardware/sysfs failure matrix",
+                lambda: check_hardware_sysfs_failure_matrix(tmp),
+                needs_boot_fixtures=True,
+            ),
+        ),
+    ]
+
+    if args.case is not None:
+        needle = args.case.lower()
+        checks = [c for c in checks if needle in c[0].lower() or needle in c[1].lower()]
 
     try:
-        run_check("1. Boot splash build + RLE24/BGRX", lambda: check_boot_splash_build(tmp))
-        run_check("2. quack-boot-splash IIO + fb0 sim", lambda: check_boot_splash_iio_simulation(tmp))
-        run_check("3. quack-splash-sync 1MiB partition sim", lambda: check_splash_sync_simulation(tmp))
-        try:
-            results.append(check_fw_loader_bench(tmp, required=args.with_fw_loader))
-        except Exception as exc:
-            results.append(CheckResult("4. quack-fw-loader 160-blob bench", "FAIL", 0.0, str(exc)))
-        # Normalize step #4 label for consistent table numbering
-        results[-1].name = "4. quack-fw-loader 160-blob bench"
-        run_check("5. systemd units + sysctl verify", check_systemd_and_sysctl)
-        try:
-            results.append(check_quackos_migrate_and_boards(tmp))
-        except Exception as exc:
-            results.append(CheckResult("6. QuackOS migrate + board dry-run", "FAIL", 0.0, str(exc)))
-        run_check("7. quackfetch + SSH MOTD guard", lambda: check_quackfetch_and_ssh_motd(tmp))
-        run_check("8. Migrations replay & root safety", lambda: check_migrations_replay_and_root_safety(tmp))
-        run_check("9. Static shell & privilege guards", lambda: check_static_shell_and_privilege_guards(tmp))
-        run_check("10. Hardware/sysfs failure matrix", lambda: check_hardware_sysfs_failure_matrix(tmp))
+        for _check_id, _name, runner in checks:
+            results.append(runner())
     finally:
         if args.keep_tmp:
-            print(f"[info] kept tmpdir: {tmp}")
+            print(f"[info] kept tmpdir: {tmp}", file=sys.stderr if args.json else sys.stdout)
         else:
             tmp_obj.cleanup()
 
-    print("\nQuackOS Offline Simulation & Verification Summary")
-    print("=" * 96)
-    print(f"{'Check':<38} {'Status':<8} {'Time':>8}  Details")
-    print("-" * 96)
-    for r in results:
-        print(f"{r.name:<38} {r.status:<8} {r.elapsed_ms:>6.1f}ms  {r.detail}")
-    print("=" * 96)
+    total_ms = round((time.perf_counter() - t_suite_start) * 1000.0, 2)
+    failed = [r for r in results if r.status == "fail"]
+    passed = [r for r in results if r.status == "pass"]
+    skipped = [r for r in results if r.status == "skip"]
 
-    failed = [r for r in results if r.status == "FAIL"]
-    passed = [r for r in results if r.status == "PASS"]
-    skipped = [r for r in results if r.status == "SKIP"]
-    print(f"Total: {len(passed)} passed, {len(skipped)} skipped, {len(failed)} failed")
+    if args.json:
+        scorecard = {
+            "schema_version": 1,
+            "suite": "quackos-offline",
+            "passed": len(passed),
+            "skipped": len(skipped),
+            "failed": len(failed),
+            "total_ms": total_ms,
+            "checks": [
+                {
+                    "id": r.id,
+                    "name": r.name,
+                    "status": r.status,
+                    "duration_ms": round(r.elapsed_ms, 2),
+                    "details": r.detail,
+                    "repro_cmd": r.repro_cmd,
+                }
+                for r in results
+            ],
+        }
+        print(json.dumps(scorecard, indent=2))
+    else:
+        print("\nQuackOS Offline Simulation & Verification Summary")
+        print("=" * 96)
+        print(f"{'Check':<38} {'Status':<8} {'Time':>8}  Details")
+        print("-" * 96)
+        for r in results:
+            print(f"{r.name:<38} {r.status.upper():<8} {r.elapsed_ms:>6.1f}ms  {r.detail}")
+        print("=" * 96)
+        print(f"Total: {len(passed)} passed, {len(skipped)} skipped, {len(failed)} failed")
+
     return 1 if failed else 0
 
 
