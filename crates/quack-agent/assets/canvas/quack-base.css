@@ -9,8 +9,7 @@
   --fg: #efe9df;
   --muted: #9e9a92;
   --accent: #efe9df;
-  --gold: #dfb46c;
-  --gold-deep: #241c11;
+  --on-accent: #0b0c0f;
   --coral: #e07a5f;
   --coral-deep: #2b1510;
   --sage: #6ec49c;
@@ -98,12 +97,11 @@ html, body {
   align-items: center;
   gap: 6px;
   padding: 10px 16px;
-  border-radius: 999px;
+  border-radius: 10px;
   background: var(--surface);
-  border: 1.5px solid var(--hairline);
   font-size: 20px;
   font-weight: 600;
-  color: var(--gold);
+  color: var(--accent);
   font-variant-numeric: tabular-nums;
 }
 
@@ -116,14 +114,14 @@ html, body {
 }
 
 .q-star-dot.filled {
-  background: var(--gold);
+  background: var(--accent);
   transform: scale(1.15);
 }
 
 .q-pill-btn {
   appearance: none;
-  border: 1.5px solid var(--hairline);
-  background: var(--surface);
+  border: none;
+  background: var(--surface-hi);
   color: var(--fg);
   border-radius: 12px;
   min-width: 64px;
@@ -142,13 +140,13 @@ html, body {
 
 .q-pill-btn:active {
   transform: scale(0.95);
-  background: var(--surface-hi);
+  background: #242730;
 }
 
 .q-pill-btn.primary {
-  background: var(--gold-deep);
-  border-color: var(--gold);
-  color: var(--gold);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
 }
 
 .q-stage {
@@ -164,7 +162,6 @@ html, body {
   align-items: center;
   gap: 18px;
   background: var(--surface);
-  border: 1.5px solid var(--hairline);
   border-radius: var(--radius-lg);
   padding: 16px 22px;
   flex-shrink: 0;
@@ -173,9 +170,9 @@ html, body {
 .q-buddy {
   width: 84px;
   height: 84px;
-  border-radius: 22px;
+  border-radius: 16px;
   background: #03050d;
-  border: 1.5px solid var(--hairline);
+  border: 1.5px solid transparent;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -198,7 +195,7 @@ html, body {
 }
 
 .q-buddy.happy, .q-buddy.cheer {
-  border-color: var(--gold);
+  border-color: var(--accent);
   animation: q-cheer 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -226,7 +223,7 @@ html, body {
 .q-feedback {
   margin: 0;
   font-size: 20px;
-  color: var(--gold);
+  color: var(--accent);
   min-height: 26px;
 }
 
@@ -253,7 +250,7 @@ html, body {
   height: 100%;
   border-radius: var(--radius-lg);
   background: var(--surface);
-  border: 2px solid var(--hairline);
+  border: 2px solid transparent;
   color: var(--fg);
   padding: 16px;
   display: flex;
@@ -329,7 +326,7 @@ html, body {
   justify-content: center;
   gap: 20px;
   background: var(--surface);
-  border: 1.5px solid var(--gold);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-lg);
   padding: 32px;
   text-align: center;
@@ -339,7 +336,7 @@ html, body {
   margin: 0;
   font-size: 40px;
   font-weight: 600;
-  color: var(--gold);
+  color: var(--accent);
 }
 
 .q-finish-sub {
