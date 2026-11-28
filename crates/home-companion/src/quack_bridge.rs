@@ -4784,7 +4784,12 @@ impl QuackUiDriver {
                         .filter(|s| !s.is_empty())
                         .unwrap_or(&id)
                         .to_string();
-                    let main_url = item["rtsp_url"].as_str().unwrap_or("").to_string();
+                    let main_url = item["rtsp_url"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| item["hls_url"].as_str().filter(|s| !s.is_empty()))
+                        .unwrap_or("")
+                        .to_string();
                     let snapshot_url = item["snapshot_url"]
                         .as_str()
                         .filter(|s| !s.is_empty())

@@ -39,6 +39,7 @@ from quack_feature_controls import (
     DEFAULT_FEATURE_SEEDS,
     TouchJourney,
     home_control_sequence,
+    home_light_and_cover_sequence,
     portrait_timer_sequence,
     timer_cancel_target,
 )
@@ -569,10 +570,84 @@ def build_stage_motion_proof(output: Path, filmstrips: list[tuple[Path, int]]) -
     return min(stage_lit_ratio(frame, (0, 40, 320, 365)) for frame in frames)
 
 
+def _build_h264_hls_fixture(
+    hls_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    segment_count: int,
+    playlist_name: str = "h264.m3u8",
+    seg_prefix: str = "h264",
+    raw_path: Path | None = None,
+    timeout_s: float = 30.0,
+) -> Path:
+    """Encode a finite SMPTE H.264 MPEG-TS HLS playlist with fixed 1s GOP segments."""
+    h264_mp4 = hls_dir / f"{seg_prefix}.mp4"
+    source = [
+        "videotestsrc", f"num-buffers={fps * segment_count}", "pattern=smpte", "horizontal-speed=12",
+        "!", f"video/x-raw,format=I420,width={width},height={height},framerate={fps}/1",
+    ]
+    # Spool the one encode with timestamps, then remux from that
+    # complete file. hlssink2 can stall even with a queued tee.
+    annex_b = [
+        "filesrc", f"location={h264_mp4}", "!", "qtdemux",
+        "!", "h264parse", "config-interval=-1",
+        "!", "video/x-h264,stream-format=byte-stream,alignment=au", "!",
+    ]
+    deadline = time.monotonic() + timeout_s
+    pipelines = [
+        [*source, "!", "x264enc", "tune=zerolatency", "speed-preset=ultrafast",
+         "threads=2", f"key-int-max={fps}", "option-string=scenecut=0",
+         "!", "h264parse", "!", "mp4mux", "!", "filesink", f"location={h264_mp4}"],
+    ]
+    if raw_path is not None:
+        pipelines.append([*annex_b, "filesink", f"location={raw_path}"])
+    pipelines.append([
+        *annex_b, "splitmuxsink", "muxer=mpegtsmux",
+        f"location={hls_dir}/{seg_prefix}-%05d.ts", "max-size-time=1000000000",
+    ])
+    for pipeline in pipelines:
+        subprocess.run(
+            ["gst-launch-1.0", "-q", *pipeline], check=True, capture_output=True, text=True,
+            timeout=max(1.0, deadline - time.monotonic()),
+        )
+    segments = sorted(hls_dir.glob(f"{seg_prefix}-*.ts"))
+    if len(segments) != segment_count or any(segment.stat().st_size == 0 for segment in segments):
+        raise RuntimeError(f"expected {segment_count} nonempty H.264 transport-stream segments")
+    entries = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:1", "#EXT-X-MEDIA-SEQUENCE:0"]
+    for segment in segments:
+        entries.extend(("#EXTINF:1.0,", segment.name))
+    playlist = hls_dir / playlist_name
+    playlist.write_text("\n".join([*entries, "#EXT-X-ENDLIST", ""]), encoding="utf-8")
+    return playlist
+
+
 def _start_camera_fixture_server():
-    """Start an in-process HTTP server serving dynamic /front.png and /garden.png frames."""
+    """Start an in-process HTTP server serving dynamic PNG snapshots and a finite H.264 HLS fixture."""
     counter = {"front": 0, "garden": 0}
     lock = threading.Lock()
+    hls_stop = threading.Event()
+    hls_tmp = tempfile.TemporaryDirectory(prefix="quack-cam-hls-")
+    try:
+        hls_dir = Path(hls_tmp.name)
+        _build_h264_hls_fixture(
+            hls_dir,
+            width=640,
+            height=360,
+            fps=15,
+            segment_count=5,
+            playlist_name="cam.m3u8",
+            seg_prefix="seg",
+        )
+        hls_assets: dict[str, bytes] = {
+            f"/hls/{item.name}": item.read_bytes()
+            for item in hls_dir.iterdir()
+            if item.name == "cam.m3u8" or (item.name.startswith("seg-") and item.suffix == ".ts")
+        }
+    except Exception:
+        hls_tmp.cleanup()
+        raise
 
     def render_cam_png(label: str, count: int, base_rgb: tuple[int, int, int]) -> bytes:
         img = Image.new("RGB", (640, 360), base_rgb)
@@ -586,21 +661,55 @@ def _start_camera_fixture_server():
         return buf.getvalue()
 
     class CamHandler(BaseHTTPRequestHandler):
+        def _resolve_response(self, path: str, *, pace: bool = True) -> tuple[bytes, str] | None:
+            if path == "/front.png":
+                with lock:
+                    if pace:
+                        counter["front"] += 1
+                    count = counter["front"]
+                return render_cam_png("FRONT COUNTER", count, (24, 62, 88)), "image/png"
+            if path == "/garden.png":
+                with lock:
+                    if pace:
+                        counter["garden"] += 1
+                    count = counter["garden"]
+                return render_cam_png("GARDEN PATIO", count, (28, 78, 44)), "image/png"
+            if path == "/hls/cam.m3u8":
+                return hls_assets["/hls/cam.m3u8"], "application/vnd.apple.mpegurl"
+            if path in hls_assets:
+                # Decode segments 0..1 immediately so status reaches live quickly, then
+                # pace later finite VOD segments so polling + capture stay inside the live window.
+                if pace:
+                    match = re.match(r"^/hls/seg-(\d+)\.ts$", path)
+                    if match and int(match.group(1)) >= 2:
+                        hls_stop.wait(0.8)
+                return hls_assets[path], "video/mp2t"
+            return None
+
+        def do_HEAD(self):
+            path = self.path.split("?", 1)[0]
+            resolved = self._resolve_response(path, pace=False)
+            if resolved is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload, content_type = resolved
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
         def do_GET(self):
             path = self.path.split("?", 1)[0]
-            with lock:
-                if path == "/front.png":
-                    counter["front"] += 1
-                    payload = render_cam_png("FRONT COUNTER", counter["front"], (24, 62, 88))
-                elif path == "/garden.png":
-                    counter["garden"] += 1
-                    payload = render_cam_png("GARDEN PATIO", counter["garden"], (28, 78, 44))
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
+            resolved = self._resolve_response(path)
+            if resolved is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload, content_type = resolved
             self.send_response(200)
-            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -609,7 +718,15 @@ def _start_camera_fixture_server():
         def log_message(self, format, *args):
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), CamHandler)
+    class _CameraFixtureServer(ThreadingHTTPServer):
+        def server_close(self):
+            hls_stop.set()
+            try:
+                super().server_close()
+            finally:
+                hls_tmp.cleanup()
+
+    server = _CameraFixtureServer(("127.0.0.1", 0), CamHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, server.server_address[1]
@@ -1442,43 +1559,23 @@ def run_workflows(
                 _run_vp9_rank_check(check)
                 with tempfile.TemporaryDirectory(prefix="quack-hls-") as hls_tmp:
                     hls_dir = Path(hls_tmp)
-                    h264_hls = hls_dir / "h264.m3u8"
                     raw_path = hls_dir / "mirror.h264"
-                    h264_mp4 = hls_dir / "h264.mp4"
                     fps = 24
                     segment_count = 5
                     source = [
                         "videotestsrc", f"num-buffers={fps * segment_count}", "pattern=smpte", "horizontal-speed=12",
                         "!", f"video/x-raw,format=I420,width=1280,height=720,framerate={fps}/1",
                     ]
-                    # Spool the one encode with timestamps, then remux from that
-                    # complete file. hlssink2 can stall even with a queued tee.
-                    annex_b = [
-                        "filesrc", f"location={h264_mp4}", "!", "qtdemux",
-                        "!", "h264parse", "config-interval=-1",
-                        "!", "video/x-h264,stream-format=byte-stream,alignment=au", "!",
-                    ]
-                    fixture_deadline = time.monotonic() + 30
-                    for pipeline in (
-                        [*source, "!", "x264enc", "tune=zerolatency", "speed-preset=ultrafast",
-                         "threads=2", f"key-int-max={fps}", "option-string=scenecut=0",
-                         "!", "h264parse", "!", "mp4mux", "!", "filesink", f"location={h264_mp4}"],
-                        [*annex_b, "filesink", f"location={raw_path}"],
-                        [*annex_b, "splitmuxsink", "muxer=mpegtsmux",
-                         f"location={hls_dir}/h264-%05d.ts", "max-size-time=1000000000"],
-                    ):
-                        subprocess.run(
-                            ["gst-launch-1.0", "-q", *pipeline], check=True, capture_output=True, text=True,
-                            timeout=fixture_deadline - time.monotonic(),
-                        )
-                    segments = sorted(hls_dir.glob("h264-*.ts"))
-                    if len(segments) != segment_count or any(segment.stat().st_size == 0 for segment in segments):
-                        raise RuntimeError(f"expected {segment_count} nonempty H.264 transport-stream segments")
-                    # Each segment represents exactly one fixed GOP at 24 fps.
-                    entries = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:1", "#EXT-X-MEDIA-SEQUENCE:0"]
-                    for segment in segments:
-                        entries.extend(("#EXTINF:1.0,", segment.name))
-                    h264_hls.write_text("\n".join([*entries, "#EXT-X-ENDLIST", ""]), encoding="utf-8")
+                    h264_hls = _build_h264_hls_fixture(
+                        hls_dir,
+                        width=1280,
+                        height=720,
+                        fps=fps,
+                        segment_count=segment_count,
+                        playlist_name="h264.m3u8",
+                        seg_prefix="h264",
+                        raw_path=raw_path,
+                    )
                     vp9_source = [part.replace("1280", "640").replace("720", "360") for part in source]
                     vp9_hls = _make_vp9_hls(hls_dir, vp9_source)
                     decoder = next(
@@ -1671,9 +1768,15 @@ def run_workflows(
                 for seed in feature_seeds:
                     feature_journey(
                         f"04-home-controls-seed-{seed}",
-                        lambda journey: home_control_sequence(journey, seed, feature_negative_control),
+                        lambda journey, s=seed: home_control_sequence(journey, s, feature_negative_control),
                         seed=seed,
                     )
+                    if not feature_negative_control:
+                        feature_journey(
+                            f"04-home-light-cover-seed-{seed}",
+                            lambda journey, s=seed: home_light_and_cover_sequence(journey, s),
+                            seed=seed,
+                        )
                 feature_journey("07-timer-portrait-reopen-cancel", portrait_timer_sequence)
         elif not unit01:
             skip("04-home-fixture-control-sequences", "feature fixtures require a silent QA lease")
@@ -1737,6 +1840,95 @@ def run_workflows(
                     client.call("cameras.close")
                     check("08-gate5-camera-close", not client.call("cameras.list").get("open"),
                           "camera wall stopped")
+
+                    hls_url = f"http://127.0.0.1:{cam_port}/hls/cam.m3u8"
+                    client.call(
+                        "qa.cameras_seed",
+                        cameras=[
+                            {
+                                "id": "hls_go2rtc",
+                                "name": "HLS Patio",
+                                "room": "Outdoor",
+                                "hls_url": hls_url,
+                                "source_badge": "HLS",
+                            },
+                        ],
+                    )
+                    test_camera_open = True
+                    client.call("cameras.open", cameras=["hls_go2rtc"], layout=1)
+                    client.call("qa.wait_for", page="cameras", timeout_ms=4000)
+                    hls_info = client.call("cameras.list")
+                    # Verify the exact cameras.rs StreamTransport::Hls GStreamer pipeline on host
+                    # (the builder container intentionally omits gst-launch-1.0/ffmpeg), capping the
+                    # decoded sample at 3 RGBA frames so a demuxer waiting on the next segment can
+                    # never hang QA.
+                    hls_w, hls_h = 640, 360
+                    frame_bytes = hls_w * hls_h * 4
+                    hls_env = {**os.environ, "GST_PLUGIN_FEATURE_RANK": SOFTWARE_GST_RANK}
+                    hls_cmd = [
+                        "gst-launch-1.0", "-q",
+                        "souphttpsrc", f"location={hls_url}",
+                        "!", "hlsdemux",
+                        "!", "decodebin", "force-sw-decoders=true", "name=hlsdec",
+                        "hlsdec.", "!", "queue",
+                        "!", "videorate", "drop-only=true", "max-rate=10",
+                        "!", "videoscale", "add-borders=true",
+                        "!", "videoconvert",
+                        "!", f"video/x-raw,format=RGBA,width={hls_w},height={hls_h},pixel-aspect-ratio=1/1",
+                        "!", "fdsink", "fd=1", "sync=false", "async=false",
+                    ]
+                    hls_frames: list[Image.Image] = []
+                    hls_proc = subprocess.Popen(
+                        hls_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=hls_env
+                    )
+                    try:
+                        raw = bytearray()
+                        deadline = time.monotonic() + 10.0
+                        target_bytes = frame_bytes * 3
+                        while len(raw) < target_bytes and time.monotonic() < deadline:
+                            chunk = hls_proc.stdout.read(min(65536, target_bytes - len(raw)))
+                            if not chunk:
+                                break
+                            raw.extend(chunk)
+                        for idx in range(len(raw) // frame_bytes):
+                            seg = bytes(raw[idx * frame_bytes:(idx + 1) * frame_bytes])
+                            hls_frames.append(Image.frombytes("RGBA", (hls_w, hls_h), seg).convert("RGB"))
+                    finally:
+                        hls_proc.terminate()
+                        try:
+                            hls_proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            hls_proc.kill()
+                    hls_non_black = 0.0
+                    hls_min_std = 0.0
+                    hls_motion = 0.0
+                    if hls_frames:
+                        hls_png = out_dir / "17d-camera-hls-live.png"
+                        hls_frames[-1].save(hls_png)
+                        captures.append({
+                            "id": "17d-camera-hls-live",
+                            "file": hls_png.name,
+                            "size": [hls_w, hls_h],
+                            "issues": [],
+                        })
+                        pixels = list(hls_frames[-1].getdata())
+                        hls_non_black = sum(1 for r, g, b in pixels if r > 12 or g > 12 or b > 12) / max(1, len(pixels))
+                        hls_min_std = min(rgb_channel_stddevs(hls_frames[-1]))
+                        if len(hls_frames) >= 2:
+                            hls_motion = mean_abs_pixel_diff(hls_frames[0], hls_frames[-1])
+                    check(
+                        "08-gate5-camera-hls-sim",
+                        hls_info.get("open")
+                        and hls_info.get("slots") == ["hls_go2rtc"]
+                        and len(hls_frames) >= 2
+                        and hls_non_black >= 0.40
+                        and hls_min_std > 25.0
+                        and hls_motion > 2.0,
+                        f"slots={hls_info.get('slots')} decoded_frames={len(hls_frames)} "
+                        f"lit={hls_non_black:.3f} min_std={hls_min_std:.1f} motion={hls_motion:.2f}",
+                    )
+                    client.call("cameras.close")
+                    test_camera_open = False
                 finally:
                     cam_server.shutdown()
                     cam_server.server_close()

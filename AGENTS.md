@@ -8,6 +8,14 @@ any active sibling session/dirty checkout), worktree cleanup, and issue tracking
 routine handoffs. Escalate to the human **only** for major product/UX choices, architectural pivots,
 destructive/risky ops, or genuine blockers/problems.
 
+## Engineering Excellence, SOTA Craft & End-of-Work Hygiene
+
+- **Flag of engineering excellence:** Project Quack carries a flag of **coding and engineering excellence** and strives to use **SOTA architecture, security, performance, visual craft, and software engineering best practices** on every change—clean narrow traits, declarative configuration, bounded-memory Rust, 60 fps `<16.6 ms` UI budgets, deterministic security guardrails, and automated `0 dB` visual/behavioral proof.
+- **Mandatory End-of-Work Hygiene (standard method of work):** Before finishing any milestone or handing back:
+  1. **Clean git (local & remote, `main`-only):** Fast-forward/merge onto `main`, push `origin/main`, delete merged/stale local and remote branches and worktrees so only `main` remains (coordinating around any active sibling session), and keep `./tools/check-spdx.sh`, `./tools/check-private.sh`, and `./tools/sync-brand-assets.py --check` green.
+  2. **Updated docs & issues:** Sync handoff/living QA docs with as-built reality and close completed issues with commit + verification proof.
+  3. **Clean local builds & redundant files:** Prune stale `/tmp/quack-*` temp build targets, redundant QA outputs, and empty worktree directories while preserving persistent Cargo/target caches.
+
 ## What this is
 
 A light voice companion "body" for small Linux devices with a microphone, a speaker and a screen (first

@@ -1101,14 +1101,47 @@ impl QaDemoHomeAdapter {
             mk("person.sam", "Sam", "home", "", "", json!({})),
             mk("person.atlas", "Atlas", "not_home", "", "", json!({})),
             mk("input_boolean.nova_home", "Nova", "off", "", "", json!({})),
-            mk("light.kitchen_island", "Kitchen Island", "on", "Kitchen", "", json!({"brightness": 200})),
+            mk(
+                "light.kitchen_island",
+                "Kitchen Island",
+                "on",
+                "Kitchen",
+                "",
+                json!({
+                    "brightness": 200,
+                    "supported_color_modes": ["color_temp", "rgb"],
+                    "color_temp_kelvin": 3200,
+                    "min_color_temp_kelvin": 2200,
+                    "max_color_temp_kelvin": 5500,
+                    "rgb_color": [255, 214, 170],
+                }),
+            ),
             mk("light.kitchen_cabinet", "Under Cabinet", "off", "Kitchen", "", json!({"brightness": 0})),
             mk("light.living_chandelier", "Living Room Ceiling Chandelier", "on", "Living Room", "", json!({"brightness": 210})),
             mk("light.bedroom_sconce", "Master Bedroom Accent Sconce", "off", "Bedroom", "", json!({"brightness": 0})),
             mk("switch.espresso_machine", "Espresso Machine", "off", "Kitchen", "outlet", json!({})),
             mk("light.living_floor_lamp", "Floor Lamp", "on", "Living Room", "", json!({"brightness": 160})),
-            mk("cover.living_blinds", "Window Blinds", "open", "Living Room", "shade", json!({"current_position": 80})),
-            mk("fan.bedroom_ceiling", "Bedroom Ceiling Fan", "on", "Bedroom", "", json!({"percentage": 66})),
+            mk(
+                "cover.living_blinds",
+                "Window Blinds",
+                "open",
+                "Living Room",
+                "shade",
+                json!({"current_position": 80, "supported_features": 15}),
+            ),
+            mk(
+                "fan.bedroom_ceiling",
+                "Bedroom Ceiling Fan",
+                "on",
+                "Bedroom",
+                "",
+                json!({
+                    "percentage": 66,
+                    "percentage_step": 25,
+                    "preset_modes": ["normal", "breeze", "sleep"],
+                    "preset_mode": "normal",
+                }),
+            ),
             mk(
                 "climate.hall_thermostat",
                 "Thermostat",
@@ -1180,10 +1213,35 @@ impl HomeAdapter for QaDemoHomeAdapter {
                 } else if let Some(b) = params.get("brightness") {
                     entry.attributes["brightness"] = b.clone();
                 }
+                if let Some(k) = params.get("color_temp_kelvin").and_then(Value::as_u64) {
+                    entry.attributes["color_temp_kelvin"] = json!(k.clamp(1500, 10000));
+                }
+                if let Some(rgb) = params.get("rgb_color").and_then(Value::as_array) {
+                    if rgb.len() == 3 {
+                        let channels: Vec<u64> = rgb
+                            .iter()
+                            .filter_map(Value::as_u64)
+                            .filter(|&v| v <= 255)
+                            .collect();
+                        if channels.len() == 3 {
+                            entry.attributes["rgb_color"] =
+                                json!([channels[0], channels[1], channels[2]]);
+                        }
+                    }
+                }
             }
             "off" | "turn_off" => {
                 entry.state = if entry.domain == "cover" { "closed" } else { "off" }.into();
             }
+            "open" => {
+                entry.state = "open".into();
+                entry.attributes["current_position"] = json!(100);
+            }
+            "close" => {
+                entry.state = "closed".into();
+                entry.attributes["current_position"] = json!(0);
+            }
+            "stop" => {}
             "toggle" => {
                 entry.state = if matches!(
                     entry.state.to_ascii_lowercase().as_str(),
@@ -1503,5 +1561,68 @@ mod tests {
             .max()
             .unwrap();
         assert!(peak > 4_000);
+    }
+
+    #[test]
+    fn qa_demo_home_adapter_domain_controls() {
+        let adapter = QaDemoHomeAdapter::new();
+
+        // Light color temperature clamping and RGB updates
+        let light = adapter
+            .set_entity(
+                "light.kitchen_island",
+                "turn_on",
+                &json!({"color_temp_kelvin": 12000, "rgb_color": [12, 34, 56]}),
+            )
+            .unwrap();
+        assert_eq!(light.state, "on");
+        assert_eq!(light.attributes["color_temp_kelvin"], 10000);
+        assert_eq!(light.attributes["rgb_color"], json!([12, 34, 56]));
+
+        let light_low = adapter
+            .set_entity(
+                "light.kitchen_island",
+                "on",
+                &json!({"color_temp_kelvin": 500, "rgb_color": [300, 10, 20]}),
+            )
+            .unwrap();
+        assert_eq!(light_low.attributes["color_temp_kelvin"], 1500);
+        // Invalid out-of-range rgb_color leaves previous value untouched
+        assert_eq!(light_low.attributes["rgb_color"], json!([12, 34, 56]));
+
+        // Cover open, set_position, stop, close
+        let cover_pos = adapter
+            .set_entity("cover.living_blinds", "set_position", &json!({"position": 45}))
+            .unwrap();
+        assert_eq!(cover_pos.state, "open");
+        assert_eq!(cover_pos.attributes["current_position"], 45);
+
+        let cover_stopped = adapter
+            .set_entity("cover.living_blinds", "stop", &json!({}))
+            .unwrap();
+        assert_eq!(cover_stopped.state, "open");
+        assert_eq!(cover_stopped.attributes["current_position"], 45);
+
+        let cover_closed = adapter
+            .set_entity("cover.living_blinds", "close", &json!({}))
+            .unwrap();
+        assert_eq!(cover_closed.state, "closed");
+        assert_eq!(cover_closed.attributes["current_position"], 0);
+
+        let cover_opened = adapter
+            .set_entity("cover.living_blinds", "open", &json!({}))
+            .unwrap();
+        assert_eq!(cover_opened.state, "open");
+        assert_eq!(cover_opened.attributes["current_position"], 100);
+
+        // Fan preset mode via set_fan_mode
+        let fan = adapter
+            .set_entity(
+                "fan.bedroom_ceiling",
+                "set_fan_mode",
+                &json!({"fan_mode": "breeze"}),
+            )
+            .unwrap();
+        assert_eq!(fan.attributes["preset_mode"], "breeze");
     }
 }

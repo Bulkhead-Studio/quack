@@ -11,6 +11,17 @@ import time
 DEFAULT_FEATURE_SEEDS = (23, 101)
 CLIMATE = "climate.hall_thermostat"
 FAN = "fan.bedroom_ceiling"
+LIGHT = "light.kitchen_island"
+COVER = "cover.living_blinds"
+KELVIN_PRESETS = (2200, 2700, 3200, 4000, 5500)
+RGB_PRESETS = (
+    [255, 180, 80],
+    [255, 112, 92],
+    [236, 112, 168],
+    [168, 130, 255],
+    [96, 176, 255],
+    [110, 214, 168],
+)
 
 
 def require(condition, detail):
@@ -85,6 +96,56 @@ class TouchJourney:
             for e in self.elements()
         )
 
+    def has_label_ci(self, label):
+        want = label.lower()
+        return any(e.get("label", "").lower() == want for e in self.elements())
+
+    def elements_by_id(self, element_id):
+        return sorted(
+            (e for e in self.elements() if e.get("id") == element_id),
+            key=lambda e: (e["bounds"][0], e["bounds"][1]),
+        )
+
+    def tap_element(self, name, element, *, hold_ms=None):
+        x, y, width, height = element["bounds"]
+        point = (round(x + width * 0.5), round(y + height * 0.5))
+        self.tap(name, point=point, hold_ms=hold_ms)
+
+    def tap_sheet_pill(self, name, label):
+        elements = self.elements()
+        want = label.lower()
+        pills = [
+            e for e in elements
+            if e.get("id") == "MintSheetPill::touch" and e.get("type") == "TouchArea"
+        ]
+        matching_texts = [e for e in elements if e.get("label", "").lower() == want]
+        for pill in pills:
+            px, py, pw, ph = pill["bounds"]
+            if any(
+                px <= t["center"][0] <= px + pw and py <= t["center"][1] <= py + ph
+                for t in matching_texts
+            ):
+                self.tap_element(name, pill)
+                return
+        require(False, f"missing sheet pill {name!r} ({label!r})")
+
+    def poll_entity(self, entity, predicate, detail, *, timeout_s=2.0):
+        deadline = time.monotonic() + timeout_s
+        current = self.call("home.get", entity_id=entity)["entity"]
+        while not predicate(current) and time.monotonic() < deadline:
+            time.sleep(0.10)
+            current = self.call("home.get", entity_id=entity)["entity"]
+        require(predicate(current), f"{detail}; observed={current}")
+        return current
+
+    def assert_neighbors_unchanged(self, baseline, target_entity):
+        observed = self.entities()
+        changed = sorted(
+            key for key in (observed.keys() | baseline.keys())
+            if key != target_entity and observed.get(key) != baseline.get(key)
+        )
+        require(not changed, f"unexpected neighboring fixture entity changes: {changed}")
+
     def change_and_verify(self, entity, field, expected, action, visible, **readout):
         baseline = self.entities()
         previous = baseline[entity]["attributes"][field]
@@ -130,24 +191,27 @@ def home_control_sequence(journey, seed, negative_control=False):
     initial_fan = rng.choice((25, 50, 75, 100))
     delta = rng.choice((-0.5, 0.5))
     fan_target = rng.choice([speed for speed in (25, 50, 75, 100) if speed != initial_fan])
+    preset_target = rng.choice(("breeze", "sleep"))
     baseline = journey.entities()
     require(CLIMATE in baseline and FAN in baseline and len(baseline) > 2,
             "Home fixture must include thermostat, ceiling fan, and non-target entities")
     journey.trace.append({
-        "fixture": {"temperature": temperature, "fan_percentage": initial_fan},
+        "fixture": {"temperature": temperature, "fan_percentage": initial_fan, "fan_preset": "normal"},
         "order": order,
         "start": "portrait" if starting_portrait else "landscape",
     })
     for entity, action, fields in (
         (CLIMATE, "set_temperature", {"temperature": temperature}),
         (FAN, "set_percentage", {"percentage": initial_fan}),
+        (FAN, "set_fan_mode", {"fan_mode": "normal"}),
     ):
         status = journey.call("home.set", entity_id=entity, action=action, **fields)["status"]
         require(status == "applied", f"fixture initialization for {entity}: {status}")
     seeded = journey.entities()
     require(
         seeded[CLIMATE]["attributes"]["temperature"] == temperature
-        and seeded[FAN]["attributes"]["percentage"] == initial_fan,
+        and seeded[FAN]["attributes"]["percentage"] == initial_fan
+        and seeded[FAN]["attributes"].get("preset_mode") == "normal",
         "backend does not match the seeded thermostat and fan values",
     )
 
@@ -182,11 +246,36 @@ def home_control_sequence(journey, seed, negative_control=False):
                 lambda: journey.tap(f"fan speed {percentage}", label=percentage),
                 percentage, element_id="MintDeviceSheet::status-txt",
             )
+            pre_preset = journey.entities()
+            journey.tap_sheet_pill(f"fan preset {preset_target}", preset_target)
+            observed_fan = journey.poll_entity(
+                FAN,
+                lambda e: e["attributes"].get("preset_mode") == preset_target,
+                f"{FAN} preset_mode: expected {preset_target!r}",
+            )
+            journey.trace.append({
+                "entity": FAN,
+                "field": "preset_mode",
+                "before": pre_preset[FAN]["attributes"].get("preset_mode"),
+                "expected": preset_target,
+                "observed": observed_fan["attributes"].get("preset_mode"),
+            })
+            journey.assert_neighbors_unchanged(pre_preset, FAN)
+            require(journey.has_label_ci(preset_target), f"fan sheet did not show preset {preset_target!r}")
             journey.capture(f"feature-{seed}-fan", annotate=True, expected_size=size)
             journey.close_sheet()
             journey.open_sheet("Bedroom", "Bedroom Ceiling Fan", FAN)
             require(journey.visible_value(percentage, "MintDeviceSheet::status-txt"), "fan speed lost on reopen")
+            reopened_fan = journey.call("home.get", entity_id=FAN)["entity"]
+            require(
+                reopened_fan["attributes"].get("preset_mode") == preset_target
+                and journey.has_label_ci(preset_target),
+                f"fan preset {preset_target!r} lost on reopen: {reopened_fan}",
+            )
         journey.close_sheet()
+
+    status = journey.call("home.set", entity_id=FAN, action="set_fan_mode", fan_mode="normal")["status"]
+    require(status == "applied", f"failed to restore fan preset_mode: {status}")
 
     # Fixture setup may vary only the two controls exercised above.
     observed = journey.entities()
@@ -194,6 +283,154 @@ def home_control_sequence(journey, seed, negative_control=False):
         baseline.pop(entity)
         observed.pop(entity)
     require(observed == baseline, "non-target fixture entities changed across the sequence")
+    journey.rotate(False)
+
+
+def home_light_and_cover_sequence(journey, seed):
+    """Exercise Light warmth/RGB swatches and Cover Open/Stop/Close across Landscape and Portrait."""
+    rng = random.Random(seed)
+    order = ["light", "cover"]
+    rng.shuffle(order)
+    starting_portrait = rng.choice((False, True))
+    kelvin_choices = [(idx, k) for idx, k in enumerate(KELVIN_PRESETS) if k != 3200]
+    kelvin_idx, kelvin_target = rng.choice(kelvin_choices)
+    rgb_idx = rng.randrange(len(RGB_PRESETS))
+    rgb_target = RGB_PRESETS[rgb_idx]
+
+    baseline = journey.entities()
+    require(LIGHT in baseline and len(baseline) > 2,
+            "Home fixture must include kitchen light and non-target entities")
+    for entity, action, fields in (
+        (LIGHT, "on", {"color_temp_kelvin": 3200}),
+        (LIGHT, "on", {"rgb_color": [255, 214, 170]}),
+    ):
+        status = journey.call("home.set", entity_id=entity, action=action, **fields)["status"]
+        require(status == "applied", f"fixture initialization for {entity}: {status}")
+    baseline = journey.entities()
+    require(
+        baseline[LIGHT]["attributes"].get("color_temp_kelvin") == 3200
+        and baseline[LIGHT]["attributes"].get("rgb_color") == [255, 214, 170],
+        f"unexpected light baseline: light={baseline[LIGHT]}",
+    )
+    journey.trace.append({
+        "fixture": {"kelvin_target": kelvin_target, "rgb_target": rgb_target},
+        "order": order,
+        "start": "portrait" if starting_portrait else "landscape",
+    })
+
+    for index, feature in enumerate(order):
+        portrait = starting_portrait if index == 0 else not starting_portrait
+        journey.rotate(portrait)
+        journey.open_page("home", "home-app")
+        size = (800, 1280) if portrait else (1280, 800)
+        if feature == "light":
+            journey.open_sheet("Kitchen", "Kitchen Island", LIGHT)
+            elements = journey.elements()
+            require(any(e.get("id") == "MintDeviceSheet::light-pwr" for e in elements),
+                    "light sheet missing MintDeviceSheet::light-pwr")
+            require(any(e.get("id") == "MintDeviceSheet::light-slider" for e in elements),
+                    "light sheet missing MintDeviceSheet::light-slider")
+
+            k_touches = journey.elements_by_id("MintDeviceSheet::k-touch")
+            require(len(k_touches) == len(KELVIN_PRESETS),
+                    f"expected {len(KELVIN_PRESETS)} Kelvin swatches, found {len(k_touches)}")
+            pre_k = journey.entities()
+            journey.tap_element(f"light warmth {kelvin_target}K", k_touches[kelvin_idx])
+            obs_k = journey.poll_entity(
+                LIGHT,
+                lambda e: e["attributes"].get("color_temp_kelvin") == kelvin_target,
+                f"{LIGHT} color_temp_kelvin: expected {kelvin_target}",
+            )
+            journey.trace.append({
+                "entity": LIGHT, "field": "color_temp_kelvin",
+                "before": pre_k[LIGHT]["attributes"].get("color_temp_kelvin"),
+                "expected": kelvin_target,
+                "observed": obs_k["attributes"].get("color_temp_kelvin"),
+            })
+            journey.assert_neighbors_unchanged(pre_k, LIGHT)
+
+            rgb_touches = journey.elements_by_id("MintDeviceSheet::rgb-touch")
+            require(len(rgb_touches) == len(RGB_PRESETS),
+                    f"expected {len(RGB_PRESETS)} RGB swatches, found {len(rgb_touches)}")
+            pre_rgb = journey.entities()
+            journey.tap_element(f"light color {rgb_target}", rgb_touches[rgb_idx])
+            obs_rgb = journey.poll_entity(
+                LIGHT,
+                lambda e: e["attributes"].get("rgb_color") == rgb_target,
+                f"{LIGHT} rgb_color: expected {rgb_target}",
+            )
+            journey.trace.append({
+                "entity": LIGHT, "field": "rgb_color",
+                "before": pre_rgb[LIGHT]["attributes"].get("rgb_color"),
+                "expected": rgb_target,
+                "observed": obs_rgb["attributes"].get("rgb_color"),
+            })
+            journey.assert_neighbors_unchanged(pre_rgb, LIGHT)
+
+            journey.capture(f"feature-{seed}-light", annotate=True, expected_size=size)
+            journey.close_sheet()
+            journey.open_sheet("Kitchen", "Kitchen Island", LIGHT)
+            reopened_light = journey.call("home.get", entity_id=LIGHT)["entity"]
+            require(
+                reopened_light["attributes"].get("color_temp_kelvin") == kelvin_target
+                and reopened_light["attributes"].get("rgb_color") == rgb_target,
+                f"light swatches lost on reopen: {reopened_light}",
+            )
+            journey.close_sheet()
+            for restore_fields in ({"color_temp_kelvin": 3200}, {"rgb_color": [255, 214, 170]}):
+                status = journey.call("home.set", entity_id=LIGHT, action="on", **restore_fields)["status"]
+                require(status == "applied", f"failed to restore {LIGHT}: {status}")
+        else:
+            # Cover entities are intentionally excluded from the default voice/MCP allowlist
+            # (safety boundary) and controlled via TouchUi. Verify all transitions through the
+            # real touch sheet UI and neighbor immutability via home.list.
+            journey.open_sheet("Living Room", "Window Blinds", COVER)
+            cov_touches = journey.elements_by_id("MintDeviceSheet::cov-touch")
+            require(len(cov_touches) == 3,
+                    f"expected 3 Cover Open/Stop/Close buttons, found {len(cov_touches)}")
+
+            def wait_cover_status(expected_pct, expected_word):
+                deadline = time.monotonic() + 2.0
+                while not (
+                    journey.visible_value(expected_pct, min_height=50)
+                    and journey.visible_value(expected_word)
+                ) and time.monotonic() < deadline:
+                    time.sleep(0.10)
+                require(
+                    journey.visible_value(expected_pct, min_height=50)
+                    and journey.visible_value(expected_word),
+                    f"cover sheet did not show {expected_pct!r} / {expected_word!r}",
+                )
+
+            pre_close = journey.entities()
+            journey.tap_element("cover Close", cov_touches[2])
+            wait_cover_status("0%", "Closed")
+            journey.trace.append({"entity": COVER, "action": "close", "visible": "0%"})
+            journey.assert_neighbors_unchanged(pre_close, COVER)
+
+            pre_open = journey.entities()
+            journey.tap_element("cover Open", cov_touches[0])
+            wait_cover_status("100%", "Fully Open")
+            journey.trace.append({"entity": COVER, "action": "open", "visible": "100%"})
+            journey.assert_neighbors_unchanged(pre_open, COVER)
+
+            pre_stop = journey.entities()
+            journey.tap_element("cover Stop", cov_touches[1])
+            wait_cover_status("100%", "Fully Open")
+            journey.trace.append({"entity": COVER, "action": "stop", "visible": "100%"})
+            journey.assert_neighbors_unchanged(pre_stop, COVER)
+
+            journey.capture(f"feature-{seed}-cover", annotate=True, expected_size=size)
+            journey.close_sheet()
+            journey.open_sheet("Living Room", "Window Blinds", COVER)
+            wait_cover_status("100%", "Fully Open")
+            journey.close_sheet()
+
+    observed = journey.entities()
+    for entity in (LIGHT, COVER):
+        baseline.pop(entity, None)
+        observed.pop(entity, None)
+    require(observed == baseline, "non-target fixture entities changed across light/cover sequence")
     journey.rotate(False)
 
 

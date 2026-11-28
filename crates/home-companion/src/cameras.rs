@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use audio::{Player, Stream, StreamFormat};
 use quack_agent::cameras::{
     CameraAggregator, CameraDescriptor, CameraError, CameraLayout, CameraPreset, CameraSourceKind,
-    CameraStatus, CamerasState, RtspTransport, StreamTransport, fetch_snapshot, resolve_rtsp_url,
+    CameraStatus, CamerasState, RtspTransport, StreamTransport, fetch_snapshot,
+    parse_http_url_literal, resolve_rtsp_url,
 };
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use tokio::runtime::Handle;
@@ -786,6 +787,24 @@ fn gst_value(text: &str) -> Result<String, CameraError> {
     ))
 }
 
+fn resolve_direct_transport(url: &str, protocol: RtspTransport) -> Option<StreamTransport> {
+    if has_control_chars(url) {
+        return None;
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let parsed = parse_http_url_literal(url).ok()?;
+        Some(StreamTransport::Hls {
+            url: parsed,
+            expires_at: None,
+            auth_header: None,
+        })
+    } else {
+        resolve_rtsp_url(url)
+            .ok()
+            .map(|u| StreamTransport::Rtsp { url: u, protocol })
+    }
+}
+
 /// Build arguments for gst-launch. Keep the resulting arguments out of diagnostic output.
 pub fn pipeline_args(
     descriptor: &CameraDescriptor,
@@ -1259,11 +1278,7 @@ fn run_tile(
             config
                 .descriptor
                 .stream_url(config.layout)
-                .and_then(|u| resolve_rtsp_url(u).ok())
-                .map(|url| StreamTransport::Rtsp {
-                    url,
-                    protocol: config.descriptor.rtsp_transport,
-                })
+                .and_then(|u| resolve_direct_transport(u, config.descriptor.rtsp_transport))
         };
 
         let live_for = match resolved_transport {
@@ -1825,5 +1840,44 @@ mod tests {
         );
         backoff.reset();
         assert_eq!(backoff.next_delay().as_secs(), 2);
+    }
+
+    #[test]
+    fn resolve_direct_transport_supports_rtsp_hls_and_rejects_control_chars() {
+        let rtsp = resolve_direct_transport("rtsp://camera.example/main", RtspTransport::Tcp)
+            .expect("rtsp should resolve");
+        assert!(matches!(
+            rtsp,
+            StreamTransport::Rtsp {
+                protocol: RtspTransport::Tcp,
+                ..
+            }
+        ));
+
+        let hls = resolve_direct_transport(
+            "http://127.0.0.1:8080/hls/cam.m3u8",
+            RtspTransport::Tcp,
+        )
+        .expect("hls should resolve");
+        assert!(matches!(
+            hls,
+            StreamTransport::Hls {
+                auth_header: None,
+                expires_at: None,
+                ..
+            }
+        ));
+
+        for bad in [
+            "http://127.0.0.1:8080/hls/cam.m3u8\r\nX-Injected: 1",
+            "https://127.0.0.1:8080/hls/cam.m3u8\0",
+            "rtsp://camera.example/main\r\nfoo",
+            "rtsp://camera.example/main\0foo",
+        ] {
+            assert!(
+                resolve_direct_transport(bad, RtspTransport::Tcp).is_none(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

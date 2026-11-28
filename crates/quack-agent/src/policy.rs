@@ -495,7 +495,13 @@ impl EnhancedPlugin for QuackPolicyPlugin {
                 ));
             }
 
-            if !safety.entity_allowed(entity_id) {
+            // TouchUi may operate non-security household covers (e.g. window blinds) in the
+            // Home App when no explicit allowlist is configured, while Gate::Never above still
+            // blocks garage/door/gate covers and locks for every principal.
+            let touch_default_cover = principal == CallerPrincipal::TouchUi
+                && safety.allowed_ha_entities.is_empty()
+                && entity_id.starts_with("cover.");
+            if !safety.entity_allowed(entity_id) && !touch_default_cover {
                 self.traces.record_policy_denial();
                 return Err(AdkError::new(
                     ErrorComponent::Guardrail,
