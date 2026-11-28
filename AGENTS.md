@@ -2,6 +2,11 @@
 
 Read this first; it is written for coding assistants (Claude Code, Codex, Gemini CLI…) and for people. The
 maintainer's time is the scarce resource: work from these files, do not ask what they already answer.
+Operate with **high agent autonomy (maintainer-at-the-wheel)**: once direction is clear, execute end-to-end
+through implementation, tests, visual verification, clean fast-forward merges to `main` (coordinating around
+any active sibling session/dirty checkout), worktree cleanup, and issue tracking without asking permission for
+routine handoffs. Escalate to the human **only** for major product/UX choices, architectural pivots,
+destructive/risky ops, or genuine blockers/problems.
 
 ## What this is
 
