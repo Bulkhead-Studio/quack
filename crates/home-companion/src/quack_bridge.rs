@@ -82,6 +82,73 @@ const DIRECT_VOICE_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Keep the default Home grid to two 16-device pages. Room and activity filters see all devices.
 const HOME_FAVORITES_LIMIT: usize = 32;
 
+/// Embedded ADR 0030 startup welcome chime (mono/stereo WAV decoded once on boot).
+const STARTUP_CHIME_WAV: &[u8] = include_bytes!("../../../brand/startup/chime.wav");
+
+/// Total ADR 0030 startup welcome + staggered home-screen entrance duration in seconds.
+pub const STARTUP_WELCOME_DURATION_SECS: f32 = 1.64;
+
+/// Sampling rate (Hz) for the precomputed startup chime RMS envelope.
+const STARTUP_RMS_HZ: usize = 60;
+
+struct StartupWelcomeState {
+    started_at: Instant,
+    rms_bins: Vec<f32>,
+    source: Option<SourceId>,
+}
+
+fn compute_chime_rms_envelope(samples: &[i16], sample_rate: u32, fps: usize) -> Vec<f32> {
+    if samples.is_empty() || sample_rate == 0 || fps == 0 {
+        return Vec::new();
+    }
+    let hop = (sample_rate as usize / fps).max(1);
+    let mut bins: Vec<f32> = samples
+        .chunks(hop)
+        .map(|chunk| {
+            let sum_sq: f64 = chunk
+                .iter()
+                .map(|&s| {
+                    let f = s as f64 / 32768.0;
+                    f * f
+                })
+                .sum();
+            (sum_sq / chunk.len() as f64).sqrt() as f32
+        })
+        .collect();
+
+    let raw_peak = bins.iter().copied().fold(0.0_f32, f32::max);
+    if raw_peak > 1e-6 {
+        for bin in &mut bins {
+            *bin /= raw_peak;
+        }
+    }
+
+    let mut env = 0.0_f32;
+    for bin in &mut bins {
+        let coeff = if *bin > env { 0.45 } else { 0.16 };
+        env += coeff * (*bin - env);
+        *bin = env.clamp(0.0, 1.0);
+    }
+
+    let smoothed_peak = bins.iter().copied().fold(0.0_f32, f32::max);
+    if smoothed_peak > 1e-6 {
+        for bin in &mut bins {
+            *bin = (*bin / smoothed_peak).clamp(0.0, 1.0);
+        }
+    }
+    bins
+}
+
+fn decode_startup_chime() -> Option<(Arc<Clip>, Vec<f32>)> {
+    let clip = Clip::from_wav_bytes(STARTUP_CHIME_WAV).ok()?;
+    let rms_bins = compute_chime_rms_envelope(&clip.samples, audio::OUTPUT_RATE, STARTUP_RMS_HZ);
+    Some((clip, rms_bins))
+}
+
+fn startup_audio_silenced() -> bool {
+    std::env::var_os("QUACK_SILENT_STARTUP").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Structured outcome of one direct voice turn (bypassing Wyoming and Vosk reflexes).
 #[derive(Debug, Clone)]
 pub struct DirectVoiceTurnOutcome {
@@ -3183,6 +3250,8 @@ pub struct QuackUiDriver {
     presence_ui_ringing: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn() -> bool>>>>,
     presence_ui_screen_off: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn() -> bool>>>>,
     presence_ui_snooze: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
+    startup_welcome: Option<StartupWelcomeState>,
+    startup_dismissed: Arc<AtomicBool>,
     #[cfg(feature = "qa")]
     qa: QaDriverState,
 }
@@ -3317,6 +3386,8 @@ impl QuackUiDriver {
             presence_ui_ringing: std::rc::Rc::new(std::cell::RefCell::new(None)),
             presence_ui_screen_off: std::rc::Rc::new(std::cell::RefCell::new(None)),
             presence_ui_snooze: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            startup_welcome: None,
+            startup_dismissed: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "qa")]
             qa: QaDriverState::default(),
         }
@@ -3403,6 +3474,12 @@ impl QuackUiDriver {
         );
         crate::companion_ui::CompanionUiState::wire_callbacks(&self.companion, screen);
         canvas_ui::CanvasUiState::wire_callbacks(screen, Arc::clone(&self.controller));
+        {
+            let dismissed = Arc::clone(&self.startup_dismissed);
+            screen.on_startup_dismissed(move || {
+                dismissed.store(true, Ordering::Release);
+            });
+        }
         {
             let c = Arc::clone(&self.controller);
             let tx = self.core_tx.clone();
@@ -3493,6 +3570,82 @@ impl QuackUiDriver {
         self.last_sync = Instant::now();
     }
 
+    /// Starts the ADR 0030 chime-only Pure Monolith Duck startup welcome + staggered home entrance.
+    pub fn begin_startup_welcome(&mut self, screen: &impl Screen, allow_animation: bool) -> bool {
+        let settings = self.controller.runtime.ctx.settings.get();
+        if !allow_animation
+            || screen.get_still()
+            || settings.focus_mode.is_sleep()
+            || screen.get_page() != "home"
+        {
+            self.startup_welcome = None;
+            screen.set_startup_welcome(-1.0, 0.0);
+            return false;
+        }
+
+        let (rms_bins, source) = match decode_startup_chime() {
+            Some((clip, rms_bins)) => {
+                let source = if settings.focus_mode == FocusMode::Off
+                    && settings.volume > 0
+                    && !startup_audio_silenced()
+                {
+                    Some(self.player.play(&clip))
+                } else {
+                    None
+                };
+                (rms_bins, source)
+            }
+            None => (Vec::new(), None),
+        };
+
+        self.startup_dismissed.store(false, Ordering::Release);
+        self.startup_welcome = Some(StartupWelcomeState {
+            started_at: Instant::now(),
+            rms_bins,
+            source,
+        });
+        screen.set_startup_welcome(0.0, 0.0);
+        true
+    }
+
+    fn poll_startup_welcome(
+        &mut self,
+        screen: &impl Screen,
+        night: bool,
+        phase: crate::core::Phase,
+    ) {
+        let Some(state) = self.startup_welcome.as_ref() else {
+            return;
+        };
+        #[cfg(feature = "qa")]
+        let qa_lease_active = self.qa.lease.is_some();
+        #[cfg(not(feature = "qa"))]
+        let qa_lease_active = false;
+
+        let elapsed = state.started_at.elapsed().as_secs_f32();
+        if self.startup_dismissed.load(Ordering::Acquire)
+            || qa_lease_active
+            || night
+            || screen.get_still()
+            || phase.in_conversation()
+            || screen.get_page() != "home"
+            || elapsed >= STARTUP_WELCOME_DURATION_SECS
+        {
+            let state = self.startup_welcome.take();
+            if elapsed < STARTUP_WELCOME_DURATION_SECS
+                && let Some(src) = state.and_then(|s| s.source)
+            {
+                self.player.stop(src);
+            }
+            self.startup_dismissed.store(false, Ordering::Release);
+            screen.set_startup_welcome(-1.0, 0.0);
+        } else {
+            let idx = (elapsed * STARTUP_RMS_HZ as f32) as usize;
+            let rms = state.rms_bins.get(idx).copied().unwrap_or(0.0);
+            screen.set_startup_welcome(elapsed, rms);
+        }
+    }
+
     /// Current persisted display orientation policy (`Auto`, `Landscape`, `Portrait`).
     pub fn orientation_mode(&self) -> quack_agent::state::OrientationMode {
         self.controller.runtime.ctx.settings.get().orientation_mode
@@ -3523,6 +3676,7 @@ impl QuackUiDriver {
         }
         let settings = self.controller.runtime.ctx.settings.get();
         let night = settings.focus_mode.is_sleep();
+        self.poll_startup_welcome(screen, night, phase);
         let state = if night && !phase.in_conversation() {
             character::State::Sleeping
         } else {
@@ -8531,5 +8685,131 @@ mod voice_canvas_tests {
             Some("resume-handle-42"),
             "clean turn EOF must preserve resume token"
         );
+    }
+}
+
+#[cfg(test)]
+mod startup_welcome_tests {
+    use super::*;
+
+    #[test]
+    fn startup_chime_decodes_and_builds_normalized_60hz_rms_envelope() {
+        let (clip, rms_bins) =
+            decode_startup_chime().expect("embedded startup chime WAV must decode");
+        let duration_secs = clip.samples.len() as f32 / audio::OUTPUT_RATE as f32;
+        assert!(
+            (1.0..=2.5).contains(&duration_secs),
+            "unexpected chime duration: {duration_secs:.3} s"
+        );
+        assert!(
+            rms_bins.len() >= 60,
+            "expected >= 60 RMS bins at 60 Hz, got {}",
+            rms_bins.len()
+        );
+        let peak = rms_bins.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            peak > 0.7 && peak <= 1.0,
+            "expected normalized RMS peak in (0.7, 1.0], got {peak:.3}"
+        );
+        let tail = *rms_bins.last().expect("non-empty RMS bins");
+        assert!(
+            tail < 0.35,
+            "expected chime tail to decay below 0.35, got {tail:.3}"
+        );
+    }
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn startup_welcome_honors_allow_flag_sleep_focus_and_tap_dismiss() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+
+        let base = std::env::temp_dir().join(format!(
+            "quack-startup-welcome-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut config = Config::default();
+        config.paths.state_dir = base.display().to_string();
+        config.audio.backend = "null".into();
+
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let phase = crate::core::Phase::Home;
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+        driver.wire_callbacks(screen);
+        driver.sync_now(screen);
+
+        // 1. Disallowed animation returns false and leaves state empty.
+        assert!(!driver.begin_startup_welcome(screen, false));
+        assert!(driver.startup_welcome.is_none());
+
+        // 2. Allowed with FocusMode::Off starts welcome and plays chime (unless QUACK_SILENT_STARTUP is set).
+        let focus_off = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "off" }),
+        );
+        assert!(focus_off.ok, "{}", focus_off.output);
+        let vol_res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "settings.patch",
+            json!({ "volume": 60 }),
+        );
+        assert!(vol_res.ok, "{}", vol_res.output);
+        assert!(driver.begin_startup_welcome(screen, true));
+        assert!(driver.startup_welcome.is_some());
+        if !startup_audio_silenced() {
+            assert!(
+                driver
+                    .startup_welcome
+                    .as_ref()
+                    .and_then(|s| s.source)
+                    .is_some(),
+                "FocusMode::Off with volume > 0 must start chime playback"
+            );
+        }
+
+        driver.poll(screen, phase);
+        assert!(driver.startup_welcome.is_some());
+
+        // Simulating tap-dismiss clears startup_welcome on next poll.
+        driver.startup_dismissed.store(true, Ordering::Release);
+        driver.poll(screen, phase);
+        assert!(driver.startup_welcome.is_none());
+
+        // 3. FocusMode::Sleep suppresses startup welcome entirely.
+        let sleep_res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "sleep" }),
+        );
+        assert!(sleep_res.ok, "{}", sleep_res.output);
+        assert!(!driver.begin_startup_welcome(screen, true));
+        assert!(driver.startup_welcome.is_none());
+
+        // 4. FocusMode::DoNotDisturb runs visual welcome silently (source is None).
+        let dnd_res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "dnd" }),
+        );
+        assert!(dnd_res.ok, "{}", dnd_res.output);
+        assert!(driver.begin_startup_welcome(screen, true));
+        assert!(driver.startup_welcome.is_some());
+        assert!(
+            driver
+                .startup_welcome
+                .as_ref()
+                .and_then(|s| s.source)
+                .is_none(),
+            "FocusMode::DoNotDisturb must keep startup chime silent"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

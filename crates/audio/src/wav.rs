@@ -10,24 +10,41 @@ fn bad(path: &Path, e: impl std::fmt::Display) -> Error {
     Error::Unsupported(format!("{}: {e}", path.display()))
 }
 
-/// Reads a 16-bit integer WAV: (interleaved samples, rate, channels).
-pub(crate) fn read_interleaved(path: &Path) -> Result<(Vec<i16>, u32, usize), Error> {
-    let mut r = hound::WavReader::open(path).map_err(|e| match e {
+/// Reads a 16-bit integer WAV from any reader: (interleaved samples, rate, channels).
+pub(crate) fn read_interleaved_reader<R: std::io::Read>(
+    label: &str,
+    reader: R,
+) -> Result<(Vec<i16>, u32, usize), Error> {
+    let mut r = hound::WavReader::new(reader).map_err(|e| match e {
         hound::Error::IoError(io) => Error::Io(io),
-        e => bad(path, e),
+        e => Error::Unsupported(format!("{label}: {e}")),
     })?;
     let spec = r.spec();
     if spec.bits_per_sample != 16 || spec.sample_format != hound::SampleFormat::Int {
-        return Err(bad(path, "only 16-bit integer PCM WAV is supported"));
+        return Err(Error::Unsupported(format!(
+            "{label}: only 16-bit integer PCM WAV is supported"
+        )));
     }
     if spec.channels == 0 {
-        return Err(bad(path, "no channels"));
+        return Err(Error::Unsupported(format!("{label}: no channels")));
     }
     let samples: Vec<i16> = r
         .samples::<i16>()
         .collect::<Result<_, _>>()
-        .map_err(|e| bad(path, e))?;
+        .map_err(|e| Error::Unsupported(format!("{label}: {e}")))?;
     Ok((samples, spec.sample_rate, spec.channels as usize))
+}
+
+/// Reads a 16-bit integer WAV: (interleaved samples, rate, channels).
+pub(crate) fn read_interleaved(path: &Path) -> Result<(Vec<i16>, u32, usize), Error> {
+    let file = std::fs::File::open(path)?;
+    read_interleaved_reader(&path.display().to_string(), std::io::BufReader::new(file))
+}
+
+/// Reads a 16-bit WAV from in-memory bytes as mono with its sample rate.
+pub(crate) fn read_mono_bytes(bytes: &[u8], p: ChannelPick) -> Result<(Vec<i16>, u32), Error> {
+    let (s, rate, ch) = read_interleaved_reader("memory.wav", std::io::Cursor::new(bytes))?;
+    Ok((pick(&s, ch, p), rate))
 }
 
 /// Picks one channel (`Left` = first, `Right` = second, or the first of a mono file) or

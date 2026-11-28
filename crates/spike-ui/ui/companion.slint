@@ -32,6 +32,7 @@ import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
 import {
     QuackCornerButton, QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackHomeDock, QuackClockEditorOverlay,
+    QuackStartupOverlay,
     QuackVoiceToolPill, QuackSoundsOverlay, QuackAppsLauncher,
     QuackSoundsLibrary, SoundPackTile, QuackCharacterLibrary, CharacterTile,
     JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet,
@@ -817,6 +818,10 @@ export component CompanionWindow inherits Window {
     in property <bool> gpu-renderer: false;
     in property <float> flip-debug-t: -1.0;
     in property <string> flip-debug-prev-minutes: "";
+    // ADR 0030 chime-only startup welcome & staggered main-screen entrance (`0.0..1.64 s`, `-1.0` = settled).
+    in property <float> startup-t: -1.0;
+    in property <float> startup-rms: 0.0;
+    callback startup-dismissed();
     in-out property <bool> clock-editor-open: false;
     in-out property <bool> clock-show-date: true;
     in-out property <bool> clock-24h: true;
@@ -2106,6 +2111,25 @@ export component CompanionWindow inherits Window {
         property <length> card-w: min(640px, root.desk-width - 80px);
         property <bool> lp-armed: false;
         property <bool> clock-gesture-moved: false;
+        // Staggered spring-out entrance choreography from the ADR 0030 startup welcome (1.14..1.64 s).
+        property <bool> boot-anim: root.startup-t >= 0.0 && root.startup-t < 1.64 && !root.still && !root.is-night;
+        property <float> boot-eyebrow-raw: clamp((root.startup-t - 1.14) / 0.30, 0.0, 1.0);
+        property <float> boot-eyebrow: self.boot-anim
+            ? (1.0 - (1.0 - self.boot-eyebrow-raw) * (1.0 - self.boot-eyebrow-raw) * (1.0 - self.boot-eyebrow-raw)) : 1.0;
+        property <float> boot-clock-raw: clamp((root.startup-t - 1.19) / 0.34, 0.0, 1.0);
+        property <float> boot-clock: self.boot-anim
+            ? (1.0 - (1.0 - self.boot-clock-raw) * (1.0 - self.boot-clock-raw) * (1.0 - self.boot-clock-raw)) : 1.0;
+        property <float> boot-cards-raw: clamp((root.startup-t - 1.235) / 0.34, 0.0, 1.0);
+        property <float> boot-cards: self.boot-anim
+            ? (1.0 - (1.0 - self.boot-cards-raw) * (1.0 - self.boot-cards-raw) * (1.0 - self.boot-cards-raw)) : 1.0;
+        property <float> boot-dock-raw: clamp((root.startup-t - 1.275) / 0.36, 0.0, 1.0);
+        property <float> boot-dock: self.boot-anim
+            ? (1.0 - (1.0 - self.boot-dock-raw) * (1.0 - self.boot-dock-raw) * (1.0 - self.boot-dock-raw)) : 1.0;
+        property <float> boot-switcher-raw: clamp((root.startup-t - 1.30) / 0.26, 0.0, 1.0);
+        property <float> boot-switcher: self.boot-anim
+            ? (1.0 - (1.0 - self.boot-switcher-raw) * (1.0 - self.boot-switcher-raw) * (1.0 - self.boot-switcher-raw)) : 1.0;
+        property <float> boot-dock-bloom-u: clamp((root.startup-t - 1.36) / 0.28, 0.0, 1.0);
+        property <float> boot-dock-bloom: self.boot-anim ? sin(self.boot-dock-bloom-u * 180deg) : 0.0;
 
         width: root.width;
         height: root.height;
@@ -2141,9 +2165,11 @@ export component CompanionWindow inherits Window {
                 && control.y == 0px && root.orient-settle == 1.0 && !root.orient-snapping
                 && root.covered == 0.0 && home-view.home-active && home-view.transform-scale == 1.0;
             x: root.desk-cx - self.width / 2;
-            y: root.portrait
+            y: (root.portrait
                 ? (root.stage-active ? 84px : (home-view.has-cards ? 118px : 274px))
-                : (home-view.has-cards ? (root.stage-active ? 112px : 96px) : (root.stage-active ? 172px : 152px));
+                : (home-view.has-cards ? (root.stage-active ? 112px : 96px) : (root.stage-active ? 172px : 152px)))
+                + (1.0 - home-view.boot-clock) * 22px;
+            opacity: home-view.boot-clock;
             hours: root.display-hours;
             minutes: root.clock-minutes;
             compact-stage: root.stage-active;
@@ -2164,11 +2190,13 @@ export component CompanionWindow inherits Window {
         // with circular optical colon dots; stacked 204px HH / MM with warm-gold hairline in calm portrait.
         if root.clock-face == "minimal" || root.clock-face == "night": QuackMinimalClock {
             x: root.desk-cx - self.width / 2;
-            y: root.portrait
+            y: (root.portrait
                 ? (root.stage-active ? 108px : (home-view.has-cards ? 142px : 284px))
                 : (home-view.has-cards
                     ? (root.gathering-active ? 132px : root.stage-active ? 124px : 114px)
-                    : (root.gathering-active ? 240px : root.stage-active ? 226px : 208px));
+                    : (root.gathering-active ? 240px : root.stage-active ? 226px : 208px)))
+                + (1.0 - home-view.boot-clock) * 22px;
+            opacity: home-view.boot-clock;
             hours: root.display-hours;
             minutes: root.clock-minutes;
             stacked: root.portrait && !root.stage-active;
@@ -2185,9 +2213,11 @@ export component CompanionWindow inherits Window {
         // Obsidian & Gold Analog Clock face.
         if root.clock-face == "analog": QuackAnalogClock {
             x: root.desk-cx - self.width / 2;
-            y: root.portrait
+            y: (root.portrait
                 ? (root.stage-active ? 64px : (home-view.has-cards ? 164px : 344px))
-                : (home-view.has-cards ? (root.stage-active ? 92px : 76px) : (root.stage-active ? 148px : 128px));
+                : (home-view.has-cards ? (root.stage-active ? 92px : 76px) : (root.stage-active ? 148px : 128px)))
+                + (1.0 - home-view.boot-clock) * 22px;
+            opacity: home-view.boot-clock;
             hours: root.clock-hours;
             minutes: root.clock-minutes;
             compact-stage: root.stage-active;
@@ -2198,7 +2228,7 @@ export component CompanionWindow inherits Window {
         // (calm eyebrow above clock on Minimal/Night, lower line below clock on Flip/Analog).
         if root.clock-show-date || root.weather-shown: HorizontalLayout {
             x: root.desk-cx - self.width / 2;
-            y: home-view.minimal-eyebrow
+            y: (home-view.minimal-eyebrow
                 ? (root.portrait
                     ? (root.stage-active ? 66px : (home-view.has-cards ? 96px : 232px))
                     : (home-view.has-cards
@@ -2214,7 +2244,9 @@ export component CompanionWindow inherits Window {
                         ? (root.clock-face == "analog" ? (root.stage-active ? 334px : 352px)
                             : (root.stage-active ? 330px : 346px))
                         : (root.clock-face == "analog" ? (root.stage-active ? 394px : 412px)
-                            : (root.stage-active ? 392px : 408px))));
+                            : (root.stage-active ? 392px : 408px)))))
+                - (1.0 - home-view.boot-eyebrow) * 16px;
+            opacity: home-view.boot-eyebrow;
             width: min(self.preferred-width, root.desk-width - 64px);
             height: home-view.minimal-eyebrow ? 32px : 40px;
             spacing: home-view.minimal-eyebrow ? 10px : 12px;
@@ -2293,11 +2325,13 @@ export component CompanionWindow inherits Window {
         // Sleek quiet hairline context card(s) + active background job cards + optional Calendar glance.
         if home-view.has-cards: VerticalLayout {
             x: root.desk-cx - home-view.card-w / 2;
-            y: root.portrait
+            y: (root.portrait
                 ? (root.stage-active
                     ? (root.clock-face == "minimal" ? 296px : 356px)
                     : (root.clock-face == "minimal" ? 644px : 704px))
-                : (root.clock-face == "minimal" ? 364px : 412px);
+                : (root.clock-face == "minimal" ? 364px : 412px))
+                + (1.0 - home-view.boot-cards) * 26px;
+            opacity: home-view.boot-cards;
             width: home-view.card-w;
             height: root.portrait
                 ? (root.stage-active ? 92px : 380px)
@@ -2448,10 +2482,22 @@ export component CompanionWindow inherits Window {
             }
         }
 
+        if home-view.boot-dock-bloom > 0.01: Rectangle {
+            property <length> bloom-sz: 120px + 20px * home-view.boot-dock-bloom;
+            x: root.desk-cx - self.bloom-sz / 2;
+            y: root.home-dock-y + 41px - self.bloom-sz / 2 + (1.0 - home-view.boot-dock) * 40px;
+            width: self.bloom-sz;
+            height: self.bloom-sz;
+            border-radius: self.bloom-sz / 2;
+            background: @radial-gradient(circle, #d4ab6355 0%, #d4ab6318 46%, #00000000 100%);
+            opacity: home-view.boot-dock-bloom * 0.85;
+        }
+
         // Sleek obsidian hairline pill dock aligned on the unified desk axis.
         QuackHomeDock {
             x: root.desk-cx - self.width / 2;
-            y: root.home-dock-y;
+            y: root.home-dock-y + (1.0 - home-view.boot-dock) * 40px;
+            opacity: home-view.boot-dock;
             sounds-label: "Sounds";
             talk-label: root.t.talk;
             apps-label: "Apps";
@@ -2471,7 +2517,8 @@ export component CompanionWindow inherits Window {
         // Consistent quiet top-right circular toggle: slides Alfred smoothly stage-left.
         if !root.control-open: QuackCornerButton {
             x: root.width - 86px;
-            y: 18px;
+            y: 18px - (1.0 - home-view.boot-switcher) * 8px;
+            opacity: home-view.boot-switcher;
             icon: QuackIcons.person;
             active: root.character-visible;
             still: root.is-night || root.still;
@@ -7217,6 +7264,20 @@ export component CompanionWindow inherits Window {
         icon-color: root.mic-hud-on ? Theme.text : Theme.danger;
         border: root.mic-hud-on ? Theme.line : Theme.danger;
         title: root.mic-hud-text;
+    }
+
+    // ---- ADR 0030 chime-only Pure Monolith Duck startup welcome (0.00..1.24 s).
+    if root.startup-t >= 0.0 && root.startup-t < 1.24 && !root.still && !root.is-night: QuackStartupOverlay {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        t: root.startup-t;
+        rms: root.startup-rms;
+        portrait: root.portrait;
+        dismissed => {
+            root.startup-dismissed();
+        }
     }
     } // end orient-stage
 

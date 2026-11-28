@@ -7125,3 +7125,103 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
         }
     }
 }
+
+// Chime-only Pure Monolith Duck startup welcome overlay (ADR 0030, DESIGN.md).
+// Drives the Pure Ivory silhouette + soft ambient radial aura + title-case `Quack`
+// across 0.00..1.24 s using center-anchored geometry (100% GPU & software-renderer parity),
+// then clears cleanly as the staggered main-screen elements spring into place.
+export component QuackStartupOverlay inherits Rectangle {
+    in property <float> t: 0.0;
+    in property <float> rms: 0.0;
+    in property <bool> portrait: false;
+    callback dismissed();
+
+    // Spring-out entry (0.04..0.42 s) and crisp upward exit (0.98..1.22 s).
+    property <float> in-raw: clamp((root.t - 0.04) / 0.38, 0.0, 1.0);
+    property <float> in-u: 1.0 - (1.0 - self.in-raw) * (1.0 - self.in-raw) * (1.0 - self.in-raw);
+    property <float> out-raw: clamp((root.t - 0.98) / 0.24, 0.0, 1.0);
+    property <float> out-u: self.out-raw * self.out-raw * (3.0 - 2.0 * self.out-raw);
+    property <float> bg-fade-raw: clamp((root.t - 1.00) / 0.16, 0.0, 1.0);
+    property <float> bg-alpha: 1.0 - self.bg-fade-raw * self.bg-fade-raw * (3.0 - 2.0 * self.bg-fade-raw);
+    property <float> mark-alpha: clamp(self.in-u * (1.0 - self.out-u), 0.0, 1.0);
+
+    property <float> wm-raw: clamp((root.t - 0.20) / 0.32, 0.0, 1.0);
+    property <float> wm-in: 1.0 - (1.0 - self.wm-raw) * (1.0 - self.wm-raw) * (1.0 - self.wm-raw);
+    property <float> wm-alpha: clamp(self.wm-in * (1.0 - self.out-u), 0.0, 1.0);
+
+    // Subtle chime-reactive breath & center-anchored sizing.
+    property <float> clamped-rms: clamp(root.rms, 0.0, 1.0);
+    property <length> base-mark: root.portrait ? 216px : 244px;
+    property <float> mark-scale: (0.90 + 0.10 * self.in-u) * (1.0 + 0.03 * self.clamped-rms) * (1.0 - 0.08 * self.out-u);
+    property <length> mark-sz: self.base-mark * self.mark-scale;
+    property <length> mark-cy: (root.portrait ? root.height * 0.44 : root.height * 0.43)
+        + (1.0 - self.in-u) * 20px
+        - self.clamped-rms * 6px
+        - self.out-u * 30px;
+
+    property <length> glow-sz: (root.portrait ? 440px : 520px)
+        * (0.84 + 0.16 * self.in-u)
+        * (1.0 + 0.22 * self.clamped-rms)
+        * (1.0 - 0.10 * self.out-u);
+
+    background: transparent;
+    clip: true;
+
+    // Pure #000000 OLED backdrop that dissolves cleanly just as home elements enter.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+        opacity: root.bg-alpha;
+    }
+
+    // Whisper-soft warm ivory radial bloom breathing with the startup chime.
+    Rectangle {
+        x: (parent.width - root.glow-sz) / 2;
+        y: root.mark-cy - root.glow-sz / 2;
+        width: root.glow-sz;
+        height: root.glow-sz;
+        border-radius: root.glow-sz / 2;
+        background: @radial-gradient(circle, #efe9df29 0%, #efe9df0a 46%, #00000000 100%);
+        opacity: root.mark-alpha * (0.65 + 0.35 * root.clamped-rms);
+    }
+
+    // Pure Monolith Duck (Warm Ivory #efe9df, zero gradients/eyes/clutter).
+    Image {
+        x: (parent.width - root.mark-sz) / 2;
+        y: root.mark-cy - root.mark-sz / 2;
+        width: root.mark-sz;
+        height: root.mark-sz;
+        source: QuackIcons.brand-duck;
+        image-fit: contain;
+        opacity: root.mark-alpha;
+    }
+
+    // Crisp title-case Inter SemiBold wordmark rising softly underneath.
+    Text {
+        x: 0px;
+        y: (root.portrait ? root.height * 0.44 : root.height * 0.43)
+            + root.base-mark * 0.56
+            + (1.0 - root.wm-in) * 14px
+            - root.out-u * 22px;
+        width: parent.width;
+        height: 68px;
+        text: "Quack";
+        font-size: root.portrait ? 48px : 54px;
+        font-weight: 600;
+        letter-spacing: -1.8px;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        opacity: root.wm-alpha;
+    }
+
+    // Any tap skips straight to the settled home screen immediately.
+    TouchArea {
+        clicked => {
+            root.dismissed();
+        }
+    }
+}

@@ -2166,3 +2166,207 @@ fn render_flip_frames(w: &impl Screen, out_dir: &Path) {
         "still(true) must suppress split-flap animation"
     );
 }
+
+#[test]
+fn render_startup_welcome_transition_landscape_and_portrait() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    render_startup_welcome_for_size(
+        &prepared.screen,
+        &out_dir,
+        "startup-transition-landscape.png",
+        (1280, 800),
+    );
+
+    Screen::set_still(&prepared.screen, true);
+    Screen::set_night(&prepared.screen, false, "", false);
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    }
+    // Snap layout to portrait while still=true so orient-settle remains 1.0.
+    let _ = prepared.screen.window().take_snapshot();
+    render_startup_welcome_for_size(
+        &prepared.screen,
+        &out_dir,
+        "startup-transition-portrait.png",
+        (800, 1280),
+    );
+}
+
+fn render_startup_welcome_for_size(
+    w: &impl Screen,
+    out_dir: &Path,
+    strip_filename: &str,
+    size: (u32, u32),
+) {
+    let (fw, fh) = size;
+    w.set_still(true);
+    w.clear_sounds_fullbleed();
+    w.set_night(false, "", false);
+    w.set_cards(&[]);
+    w.set_character_visible(false);
+    w.set_clock_face("minimal");
+    w.set_page("home");
+    w.set_state("home");
+    w.set_clock("09:41");
+    w.set_date("Saturday 28 November");
+    w.set_weather(Some(("sunny", "Sunny", "21°")));
+    let _ = w.window().take_snapshot();
+    w.set_still(false);
+
+    let keyframes = [
+        (0.22_f32, 0.35_f32),
+        (0.70, 0.88),
+        (1.12, 0.25),
+        (1.28, 0.0),
+        (1.46, 0.0),
+        (1.64, 0.0),
+    ];
+    let mut frames = Vec::with_capacity(keyframes.len());
+    for &(t, rms) in &keyframes {
+        w.set_startup_welcome(t, rms);
+        let snap = w.window().take_snapshot().expect("snapshot startup frame");
+        assert_eq!((snap.width(), snap.height()), size, "{strip_filename} t={t}");
+        frames.push(snap);
+    }
+
+    // Build 3x2 contact strip (2x box downsampled per panel, 8px #181a1f separator).
+    let pw = (fw / 2) as usize;
+    let ph = (fh / 2) as usize;
+    let gap = 8usize;
+    let cols = 3usize;
+    let rows = 2usize;
+    let strip_w = pw * cols + gap * (cols - 1);
+    let strip_h = ph * rows + gap * (rows - 1);
+    let mut strip = vec![0u8; strip_w * strip_h * 4];
+    for px in strip.chunks_exact_mut(4) {
+        px[0] = 0x18;
+        px[1] = 0x1a;
+        px[2] = 0x1f;
+        px[3] = 0xff;
+    }
+
+    let fw_us = fw as usize;
+    for (idx, frame) in frames.iter().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let dst_x0 = col * (pw + gap);
+        let dst_y0 = row * (ph + gap);
+        let src = frame.as_slice();
+        for y in 0..ph {
+            for x in 0..pw {
+                let p00 = src[(2 * y) * fw_us + (2 * x)];
+                let p01 = src[(2 * y) * fw_us + (2 * x + 1)];
+                let p10 = src[(2 * y + 1) * fw_us + (2 * x)];
+                let p11 = src[(2 * y + 1) * fw_us + (2 * x + 1)];
+                let di = ((dst_y0 + y) * strip_w + (dst_x0 + x)) * 4;
+                strip[di] = ((p00.r as u16 + p01.r as u16 + p10.r as u16 + p11.r as u16) / 4) as u8;
+                strip[di + 1] =
+                    ((p00.g as u16 + p01.g as u16 + p10.g as u16 + p11.g as u16) / 4) as u8;
+                strip[di + 2] =
+                    ((p00.b as u16 + p01.b as u16 + p10.b as u16 + p11.b as u16) / 4) as u8;
+                strip[di + 3] = 0xff;
+            }
+        }
+    }
+
+    let strip_path = out_dir.join(strip_filename);
+    let file = std::fs::File::create(&strip_path)
+        .unwrap_or_else(|e| panic!("create {}: {e}", strip_path.display()));
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), strip_w as u32, strip_h as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().expect("png header");
+    writer.write_image_data(&strip).expect("png data");
+
+    let count_diff =
+        |a: &SharedPixelBuffer<Rgba8Pixel>, b: &SharedPixelBuffer<Rgba8Pixel>, min_delta: u8| -> usize {
+            a.as_slice()
+                .iter()
+                .zip(b.as_slice().iter())
+                .filter(|(pa, pb)| {
+                    pa.r.abs_diff(pb.r) >= min_delta
+                        || pa.g.abs_diff(pb.g) >= min_delta
+                        || pa.b.abs_diff(pb.b) >= min_delta
+                })
+                .count()
+        };
+
+    // 1. At t = 0.70 (frames[1]), center has significant bright Warm Ivory pixels (duck + wordmark),
+    //    while the bottom dock strip is pure #000000.
+    let center_ivory = {
+        let mut count = 0usize;
+        let slice = frames[1].as_slice();
+        for y in (fh as usize / 5)..(fh as usize * 3 / 4) {
+            for x in (fw as usize / 4)..(fw as usize * 3 / 4) {
+                let p = slice[y * fw_us + x];
+                if p.r >= 200 && p.g >= 200 && p.b >= 190 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    assert!(
+        center_ivory > 3000,
+        "{strip_filename}: expected Warm Ivory duck + wordmark in center at t=0.70, got {center_ivory}"
+    );
+    let dock_y0 = fh as usize - 160;
+    let dock_y1 = fh as usize - 60;
+    assert_eq!(
+        count_bright_pixels(&frames[1], 0, dock_y0, fw_us, dock_y1, 10),
+        0,
+        "{strip_filename}: bottom dock strip must remain pure #000000 at t=0.70"
+    );
+
+    // 2. t=1.28 (frames[3]) and t=1.46 (frames[4]) each differ meaningfully from t=0.70 and settled t=1.64.
+    for (idx, t_label) in [(3usize, "t=1.28"), (4usize, "t=1.46")] {
+        let diff_from_peak = count_diff(&frames[idx], &frames[1], 6);
+        let diff_from_settled = count_diff(&frames[idx], &frames[5], 6);
+        assert!(
+            diff_from_peak > 1000,
+            "{strip_filename}: {t_label} must differ from t=0.70 (>1000 px), got {diff_from_peak}"
+        );
+        assert!(
+            diff_from_settled > 1000,
+            "{strip_filename}: {t_label} must differ from t=1.64 (>1000 px), got {diff_from_settled}"
+        );
+    }
+
+    // 3. t = 1.64 (frames[5]) is pixel-identical to resting set_startup_welcome(-1.0, 0.0).
+    w.set_startup_welcome(-1.0, 0.0);
+    let resting = w.window().take_snapshot().expect("snapshot resting");
+    assert_eq!(
+        count_diff(&frames[5], &resting, 1),
+        0,
+        "{strip_filename}: t=1.64 must be pixel-identical to resting (-1.0, 0.0)"
+    );
+
+    // 4. With set_still(true) and set_startup_welcome(0.70, 0.88), snapshot matches resting with still=true.
+    w.set_still(true);
+    w.set_startup_welcome(-1.0, 0.0);
+    let still_resting = w.window().take_snapshot().expect("snapshot still resting");
+    w.set_startup_welcome(0.70, 0.88);
+    let still_active = w.window().take_snapshot().expect("snapshot still guard");
+    assert_eq!(
+        count_diff(&still_active, &still_resting, 1),
+        0,
+        "{strip_filename}: still(true) must suppress startup welcome"
+    );
+
+    // 5. With set_night(true, "", false) and set_startup_welcome(0.70, 0.88), snapshot matches night resting.
+    w.set_still(false);
+    w.set_night(true, "", false);
+    w.set_startup_welcome(-1.0, 0.0);
+    let night_resting = w.window().take_snapshot().expect("snapshot night resting");
+    w.set_startup_welcome(0.70, 0.88);
+    let night_active = w.window().take_snapshot().expect("snapshot night guard");
+    assert_eq!(
+        count_diff(&night_active, &night_resting, 1),
+        0,
+        "{strip_filename}: night mode must suppress startup welcome"
+    );
+}

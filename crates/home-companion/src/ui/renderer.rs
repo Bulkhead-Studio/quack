@@ -376,6 +376,8 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         _vt,
         ..
     } = p;
+    let allow_startup_welcome =
+        ctx.opts.demo.is_none() && ctx.opts.screen.animations && ctx.screenshot.is_none();
     let ui = Ui::new(screen, ctx.character.clone(), ctx.opts, ctx.core.clone())?;
     // Wire Project Quack UI driver AFTER `Ui::new` (`ui.wire`) so Quack callbacks are active.
     let mut quack_driver = ctx.quack.map(|(controller, player)| {
@@ -400,6 +402,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         driver.wire_callbacks(&ui.screen);
         driver.wire_brightness(&ui);
         driver.sync_now(&ui.screen);
+        driver.begin_startup_welcome(&ui.screen, allow_startup_welcome);
         driver
     });
     // The Home Assistant button opens "Casa" instead of telling the core.

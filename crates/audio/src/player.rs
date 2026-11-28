@@ -42,6 +42,13 @@ impl Clip {
         Self::from_pcm(&mono, rate)
     }
 
+    /// Decodes a 16-bit PCM WAV from in-memory bytes (e.g., embedded brand startup chime),
+    /// resampled once to [`OUTPUT_RATE`] and enveloped.
+    pub fn from_wav_bytes(bytes: &[u8]) -> Result<Arc<Clip>, Error> {
+        let (mono, rate) = crate::wav::read_mono_bytes(bytes, crate::ChannelPick::Average)?;
+        Self::from_pcm(&mono, rate)
+    }
+
     /// Loads 16-bit PCM WAV or Ogg Opus/Vorbis from a file. WAV uses the `.wav` extension
     /// (case-insensitive). Ogg is identified by its container header.
     pub fn from_file(path: &Path) -> Result<Arc<Clip>, Error> {

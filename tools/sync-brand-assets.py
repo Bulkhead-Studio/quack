@@ -38,6 +38,7 @@ STARTUP_RIG_DIR = STARTUP_DIR / "rig"
 COMPANION_WEB = ROOT / "crates" / "quack-agent" / "src" / "companion_web"
 IOS_ASSETS = ROOT / "ios" / "QuackCompanion" / "Resources" / "Assets.xcassets"
 IOS_APPICON = IOS_ASSETS / "AppIcon.appiconset"
+SLINT_QUACK_ICONS = ROOT / "crates" / "spike-ui" / "ui" / "design" / "icons" / "quack"
 FONTS_DIR = ROOT / "crates" / "spike-ui" / "fixtures" / "fonts"
 
 RATE = 48_000
@@ -609,6 +610,8 @@ def generate_all(tokens: dict) -> dict[pathlib.Path, bytes]:
         IOS_ASSETS / "Contents.json": build_ios_assets_root_json().encode("utf-8"),
         IOS_APPICON / "Contents.json": build_ios_appicon_contents_json().encode("utf-8"),
         IOS_APPICON / "AppIcon-1024.png": icon_1024,
+        # Native Slint startup & brand glyph
+        SLINT_QUACK_ICONS / "brand-duck.svg": svg_mark(path_d, c["ivory"]).encode("utf-8"),
     }
 
 
