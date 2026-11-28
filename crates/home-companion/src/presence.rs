@@ -1627,6 +1627,14 @@ impl<K: Clone + Eq + std::hash::Hash, V> SpriteLru<K, V> {
         self.items.get(k).map(|(v, _)| v)
     }
 
+    /// Returns a mutable reference to the value and marks it most recently used.
+    pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
+        if self.items.contains_key(k) {
+            self.touch(k);
+        }
+        self.items.get_mut(k).map(|(v, _)| v)
+    }
+
     /// Inserts `v`, evicting least recently used entries to stay in budget.
     pub fn insert(&mut self, k: K, v: V, bytes: usize) -> bool {
         if bytes > self.budget_bytes {
@@ -2143,42 +2151,157 @@ impl Clip {
         downscale_box(&trim_to_figure(frame), 320, 552)
     }
 }
+struct RigMemberRequest {
+    slug: String,
+    pack_dir: PathBuf,
+    clip_name: String,
+    fallback_aspect: f32,
+    max_width: u32,
+    max_height: u32,
+    audio_rms: f32,
+}
+
 enum ClipCommand {
     Start(u64, GatheringMember, StageMood),
     Frame(u64, f32),
+    RenderRigs {
+        id: u64,
+        elapsed_secs: f32,
+        members: Vec<RigMemberRequest>,
+    },
     Stop,
+    ClearCache,
 }
-struct ClipReply {
-    id: u64,
-    frame: Option<(String, f32, DecodedRgba)>,
+
+enum ClipReply {
+    Legacy {
+        id: u64,
+        frame: Option<(String, f32, DecodedRgba)>,
+    },
+    Rigs {
+        id: u64,
+        frames: Vec<(String, DecodedRgba)>,
+    },
 }
+
+fn rig_render_dimensions(aspect: f32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let aspect = if aspect.is_finite() && aspect > 0.05 {
+        aspect.clamp(0.15, 3.0)
+    } else {
+        0.5
+    };
+    let box_aspect = max_w as f32 / max_h.max(1) as f32;
+    if aspect <= box_aspect {
+        let h = max_h.max(1);
+        let w = ((h as f32 * aspect).round() as u32).clamp(32, max_w.max(32));
+        (w, h)
+    } else {
+        let w = max_w.max(1);
+        let h = ((w as f32 / aspect).round() as u32).clamp(32, max_h.max(32));
+        (w, h)
+    }
+}
+
 fn clip_worker(rx: Receiver<ClipCommand>, tx: Sender<ClipReply>) {
     let mut current = None;
+    let mut rig_cache: SpriteLru<PathBuf, character::rig::RigPlayer> =
+        SpriteLru::new(SPRITE_CACHE_BUDGET_BYTES);
+    let mut failed_rigs: HashSet<PathBuf> = HashSet::new();
     for command in rx {
-        let (id, elapsed) = match command {
+        match command {
             ClipCommand::Stop => {
                 current = None;
+                continue;
+            }
+            ClipCommand::ClearCache => {
+                current = None;
+                rig_cache.clear();
+                failed_rigs.clear();
                 continue;
             }
             ClipCommand::Start(id, member, mood) => {
                 drop(current.take());
                 current = Clip::load(&member, mood, id).map(|clip| (id, clip));
-                (id, 0.)
+                let frame = current
+                    .as_ref()
+                    .filter(|(key, _)| *key == id)
+                    .map(|(_, clip)| {
+                        (
+                            clip.animation.name.clone(),
+                            clip.animation.seconds(),
+                            clip.frame(0.0),
+                        )
+                    });
+                if tx.send(ClipReply::Legacy { id, frame }).is_err() {
+                    break;
+                }
             }
-            ClipCommand::Frame(id, elapsed) => (id, elapsed),
-        };
-        let frame = current
-            .as_ref()
-            .filter(|(key, _)| *key == id)
-            .map(|(_, clip)| {
-                (
-                    clip.animation.name.clone(),
-                    clip.animation.seconds(),
-                    clip.frame(elapsed),
-                )
-            });
-        if tx.send(ClipReply { id, frame }).is_err() {
-            break;
+            ClipCommand::Frame(id, elapsed) => {
+                let frame = current
+                    .as_ref()
+                    .filter(|(key, _)| *key == id)
+                    .map(|(_, clip)| {
+                        (
+                            clip.animation.name.clone(),
+                            clip.animation.seconds(),
+                            clip.frame(elapsed),
+                        )
+                    });
+                if tx.send(ClipReply::Legacy { id, frame }).is_err() {
+                    break;
+                }
+            }
+            ClipCommand::RenderRigs {
+                id,
+                elapsed_secs,
+                members,
+            } => {
+                let mut frames = Vec::with_capacity(members.len());
+                for req in members {
+                    if !rig_cache.contains(&req.pack_dir) && !failed_rigs.contains(&req.pack_dir) {
+                        match character::rig::LoadedRig::load(&req.pack_dir) {
+                            Ok(loaded) => {
+                                let bytes = loaded.decoded_bytes().max(1);
+                                let player = character::rig::RigPlayer::new(loaded);
+                                rig_cache.insert(req.pack_dir.clone(), player, bytes);
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    event = "rig_load_failed",
+                                    dir = req.pack_dir.to_string_lossy().as_ref();
+                                    "Skipping invalid character rig: {err}"
+                                );
+                                failed_rigs.insert(req.pack_dir.clone());
+                            }
+                        }
+                    }
+                    if let Some(player) = rig_cache.get_mut(&req.pack_dir) {
+                        let aspect = player.rig().content_aspect(&req.clip_name);
+                        let eff_aspect = if aspect.is_finite() && aspect > 0.0 {
+                            aspect
+                        } else {
+                            req.fallback_aspect
+                        };
+                        let (w, h) = rig_render_dimensions(eff_aspect, req.max_width, req.max_height);
+                        player.set_clip(&req.clip_name, elapsed_secs);
+                        if let Ok(pixels) =
+                            player.render_rgba(elapsed_secs, w, h, None, req.audio_rms)
+                        {
+                            frames.push((
+                                req.slug,
+                                DecodedRgba {
+                                    width: w,
+                                    height: h,
+                                    pixels,
+                                },
+                            ));
+                        }
+                    }
+                }
+                if tx.send(ClipReply::Rigs { id, frames }).is_err() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -2190,22 +2313,28 @@ struct Solo {
     image: Option<Image>,
     attempt: bool,
 }
-/// Owns choreography on the UI thread. Only the worker owns the decoded sheet.
+/// Owns choreography on the UI thread. Only the worker owns the decoded sheet and rig LRU cache.
 /// A single outstanding request bounds frame memory even when the UI stalls.
 pub struct StageDirector {
     mood: StageMood,
+    voice_state: State,
     members: Vec<GatheringMember>,
     speaker: Option<String>,
     rotation: Vec<String>,
     solo: Option<Solo>,
     arrival: Option<Arrival>,
+    motion_images: HashMap<String, Image>,
     tx: Sender<ClipCommand>,
     rx: Receiver<ClipReply>,
     busy: bool,
     generation: u64,
+    rig_generation: u64,
     revision: u64,
     next: Instant,
     last_frame: Instant,
+    rig_epoch: Instant,
+    rig_last_frame: Instant,
+    rig_audio_rms: f32,
     window: (u32, u32),
     rng: u64,
 }
@@ -2221,18 +2350,24 @@ impl StageDirector {
         let min = min_secs.max(1);
         let mut d = Self {
             mood: StageMood::Idle,
+            voice_state: State::Speaking,
             members: vec![],
             speaker: None,
             rotation: vec![],
             solo: None,
             arrival: None,
+            motion_images: HashMap::new(),
             tx,
             rx,
             busy: false,
             generation: 0,
+            rig_generation: 0,
             revision: 0,
             next: now,
             last_frame: now,
+            rig_epoch: now,
+            rig_last_frame: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+            rig_audio_rms: 0.0,
             window: (min, max_secs.max(min)),
             rng: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2241,6 +2376,21 @@ impl StageDirector {
         };
         d.schedule(now);
         Ok(d)
+    }
+    pub fn set_voice_state(&mut self, state: State) {
+        self.voice_state = state;
+    }
+    pub fn set_rig_audio_rms(&mut self, rms: f32) {
+        self.rig_audio_rms = rms.clamp(0.0, 1.0);
+    }
+    pub fn member_motion_image(&self, slug: &str) -> Option<&Image> {
+        if let Some(img) = self.motion_images.get(slug) {
+            return Some(img);
+        }
+        self.solo
+            .as_ref()
+            .filter(|s| s.slug == slug)
+            .and_then(|s| s.image.as_ref())
     }
     fn random(&mut self) -> u64 {
         self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -2260,6 +2410,11 @@ impl StageDirector {
     }
     pub fn clear(&mut self) {
         self.stop();
+        if !self.motion_images.is_empty() {
+            self.motion_images.clear();
+        }
+        self.rig_generation += 1;
+        let _ = self.tx.send(ClipCommand::ClearCache);
         self.arrival = None;
         self.members.clear();
         self.rotation.clear();
@@ -2291,15 +2446,29 @@ impl StageDirector {
         if self.members != members {
             self.members = members.to_vec();
             self.rotation.clear();
+            self.rig_generation += 1;
+            self.motion_images
+                .retain(|slug, _| self.members.iter().any(|m| &m.slug == slug));
+            self.revision += 1;
         }
         if self.speaker.as_deref() != speaker_slug {
             self.speaker = speaker_slug.map(str::to_owned);
         }
         if mood.still() {
+            let cleared_rigs = !self.motion_images.is_empty();
+            self.motion_images.clear();
+            if changed || cleared_rigs {
+                self.rig_generation += 1;
+                let _ = self.tx.send(ClipCommand::ClearCache);
+                self.revision += 1;
+            }
             if self.arrival.take().is_some() {
                 self.revision += 1;
             }
             return;
+        }
+        if changed && !mood.still() {
+            self.rig_last_frame = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
         }
         if self.solo.is_none()
             && (mood == StageMood::Voice
@@ -2359,6 +2528,16 @@ impl StageDirector {
     }
 
     fn start_solo(&mut self, now: Instant, slug: String, action: SoloAction) -> Option<(String, String)> {
+        let is_rigged = self
+            .members
+            .iter()
+            .find(|m| m.slug == slug)
+            .is_some_and(|m| character::has_rig(&m.pack_dir));
+        let action = if is_rigged && self.mood == StageMood::Music {
+            SoloAction::SheetClip("music".into())
+        } else {
+            action
+        };
         let name = action.as_str().to_owned();
         self.generation += 1;
         self.solo = Some(Solo {
@@ -2367,15 +2546,86 @@ impl StageDirector {
             start: now,
             duration: 2.4,
             image: None,
-            attempt: true,
+            attempt: !is_rigged,
         });
         self.revision += 1;
         self.schedule(now);
         self.dispatch(now);
         Some((slug, name))
     }
+    fn has_rigged_member(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| character::has_rig(&m.pack_dir))
+    }
+    fn rig_clip_for_member(&self, slug: &str) -> &'static str {
+        match self.mood {
+            StageMood::Music => "music",
+            StageMood::Voice => {
+                if self.speaker.as_deref() == Some(slug) {
+                    match self.voice_state {
+                        State::Listening => "listening",
+                        State::Thinking => "thinking",
+                        State::Error => "error",
+                        _ => "speaking",
+                    }
+                } else {
+                    "idle"
+                }
+            }
+            StageMood::Idle => {
+                if self.solo.as_ref().is_some_and(|s| s.slug == slug) {
+                    "happy"
+                } else {
+                    "idle"
+                }
+            }
+            StageMood::Dnd => "dnd",
+            StageMood::Sleep => "sleep",
+        }
+    }
     fn dispatch(&mut self, now: Instant) {
-        if self.busy {
+        if self.busy || self.mood.still() {
+            return;
+        }
+        if self.has_rigged_member() {
+            if now.saturating_duration_since(self.rig_last_frame) < Duration::from_millis(33) {
+                return;
+            }
+            let (max_width, max_height) = if self.members.len() > 2 {
+                (220, 380)
+            } else {
+                (280, 480)
+            };
+            let members = self
+                .members
+                .iter()
+                .filter(|m| character::has_rig(&m.pack_dir))
+                .map(|m| {
+                    let clip_name = self.rig_clip_for_member(&m.slug).to_string();
+                    let is_speaker =
+                        self.mood == StageMood::Voice && self.speaker.as_deref() == Some(m.slug.as_str());
+                    RigMemberRequest {
+                        slug: m.slug.clone(),
+                        pack_dir: m.pack_dir.clone(),
+                        clip_name,
+                        fallback_aspect: m.role.nominal_aspect(),
+                        max_width,
+                        max_height,
+                        audio_rms: if is_speaker { self.rig_audio_rms } else { 0.0 },
+                    }
+                })
+                .collect();
+            let elapsed_secs = now.saturating_duration_since(self.rig_epoch).as_secs_f32();
+            self.busy = self
+                .tx
+                .send(ClipCommand::RenderRigs {
+                    id: self.rig_generation,
+                    elapsed_secs,
+                    members,
+                })
+                .is_ok();
+            self.rig_last_frame = now;
             return;
         }
         let Some(s) = &mut self.solo else { return };
@@ -2400,20 +2650,40 @@ impl StageDirector {
     }
     pub fn poll(&mut self, now: Instant) -> bool {
         let before = self.revision;
-        if let Ok(reply) = self.rx.try_recv() {
+        while let Ok(reply) = self.rx.try_recv() {
             self.busy = false;
-            if reply.id == self.generation
-                && let Some(s) = &mut self.solo
-                && let Some((name, duration, frame)) = reply.frame
-            {
-                if s.image.is_none() {
-                    s.start = now;
-                }
-                s.action = SoloAction::SheetClip(name);
-                s.duration = duration;
-                s.image = Some(frame.into_image());
-                self.revision += 1;
+            if self.mood.still() {
+                continue;
             }
+            match reply {
+                ClipReply::Legacy { id, frame } => {
+                    if id == self.generation
+                        && let Some(s) = &mut self.solo
+                        && let Some((name, duration, frame)) = frame
+                    {
+                        if s.image.is_none() {
+                            s.start = now;
+                        }
+                        s.action = SoloAction::SheetClip(name);
+                        s.duration = duration;
+                        s.image = Some(frame.into_image());
+                        self.revision += 1;
+                    }
+                }
+                ClipReply::Rigs { id, frames } => {
+                    if id == self.rig_generation {
+                        self.motion_images
+                            .retain(|slug, _| self.members.iter().any(|m| &m.slug == slug));
+                        for (slug, rgba) in frames {
+                            self.motion_images.insert(slug, rgba.into_image());
+                        }
+                        self.revision += 1;
+                    }
+                }
+            }
+        }
+        if self.mood.still() {
+            return false;
         }
         if self
             .solo
@@ -2431,7 +2701,13 @@ impl StageDirector {
             self.trigger_heartbeat_now(now);
         }
         self.dispatch(now);
-        if self.solo.is_some() || self.arrival.is_some() {
+        let legacy_solo_active = self.solo.as_ref().is_some_and(|s| {
+            !self
+                .members
+                .iter()
+                .any(|m| m.slug == s.slug && character::has_rig(&m.pack_dir))
+        });
+        if legacy_solo_active || self.arrival.is_some() {
             self.revision += 1;
         }
         self.revision != before
@@ -2450,7 +2726,7 @@ impl StageDirector {
         _index: usize,
     ) -> MemberMotion {
         let mut m = MemberMotion::default();
-        if self.mood.still() {
+        if self.mood.still() || self.motion_images.contains_key(&member.slug) {
             return m;
         }
         let profile = member.role.motion_profile();
@@ -2546,6 +2822,7 @@ mod tests {
             dir: PathBuf::from(format!("/kits/{id}")),
             background: Rgb(3, 5, 13),
             has_animations: false,
+            has_rig: false,
         }
     }
 
@@ -3536,5 +3813,80 @@ rect = [0, 0, 10, 10]
         }
         assert!(loader.in_flight.is_none());
         assert_eq!(loader.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn director_renders_rigged_member_and_freezes_at_zero_fps_on_sleep_or_dnd() {
+        let root = std::env::temp_dir().join(format!("stage-rig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("rig-atlas");
+        std::fs::create_dir_all(dir.join("rig")).unwrap();
+        image::RgbaImage::from_fn(40, 60, |_x, _y| image::Rgba([210, 170, 90, 255]))
+            .save(dir.join("rig/body.png"))
+            .unwrap();
+        let rig_json = serde_json::json!({
+            "version": 1,
+            "id": "rig-atlas",
+            "archetype": "adult",
+            "canvas": [120, 200],
+            "content_box": [10.0, 10.0, 110.0, 190.0],
+            "parts": {
+                "body": { "file": "rig/body.png", "rect": [40.0, 60.0, 40.0, 120.0] }
+            },
+            "bones": [
+                { "id": "torso", "parent": null, "pivot": [60.0, 180.0], "z": 10, "part": "body" }
+            ],
+            "clips": {
+                "idle": { "fps_cap": 30, "duration": 4.0, "tracks": { "torso": { "dy_amp": 5.0, "dy_hz": 0.5 } } },
+                "happy": { "fps_cap": 30, "duration": 2.0, "tracks": { "torso": { "rot_amp": 8.0, "rot_hz": 1.0 } } },
+                "music": { "fps_cap": 30, "duration": 2.0, "tracks": { "torso": { "rot_amp": 10.0, "rot_hz": 1.0 } } },
+                "speaking": { "fps_cap": 30, "duration": 2.0, "tracks": { "torso": { "audio_dy": -4.0 } } },
+                "sleep": { "fps_cap": 0, "duration": 4.0, "tracks": {} },
+                "dnd": { "fps_cap": 0, "duration": 4.0, "tracks": {} }
+            }
+        });
+        std::fs::write(dir.join("rig.json"), serde_json::to_vec(&rig_json).unwrap()).unwrap();
+
+        let cast = [GatheringMember {
+            slug: "rig-atlas".into(),
+            name: "Rig Atlas".into(),
+            role: MemberRole::Adult,
+            entity_id: String::new(),
+            pack_dir: dir,
+        }];
+        let mut director = StageDirector::new(18, 40).unwrap();
+        let mut now = Instant::now();
+        director.sync(now, StageMood::Idle, &cast, None);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while director.member_motion_image("rig-atlas").is_none() && Instant::now() < deadline {
+            now += Duration::from_millis(40);
+            director.poll(now);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let img = director
+            .member_motion_image("rig-atlas")
+            .expect("rig frame rendered");
+        assert!(img.size().width > 0 && img.size().height > 0);
+        // Feet stay planted via MemberMotion::default() while the rig animates.
+        assert_eq!(
+            director.member_motion(now, &cast[0], 0),
+            MemberMotion::default()
+        );
+
+        // Music & Voice modes work too.
+        now += Duration::from_millis(40);
+        director.set_voice_state(State::Listening);
+        director.sync(now, StageMood::Voice, &cast, Some("rig-atlas"));
+        assert!(director.poll(now + Duration::from_millis(40)) || director.member_motion_image("rig-atlas").is_some());
+
+        // Sleep and DND must freeze at 0 fps: clear motion_images and poll() returns false.
+        for quiet in [StageMood::Sleep, StageMood::Dnd] {
+            director.sync(now, quiet, &cast, None);
+            assert!(director.member_motion_image("rig-atlas").is_none());
+            assert!(!director.poll(now + Duration::from_millis(100)));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

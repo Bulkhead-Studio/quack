@@ -1005,8 +1005,10 @@ dependencies = [
 name = "character"
 version = "0.3.1"
 dependencies = [
+ "image-webp",
  "png",
  "serde",
+ "serde_json",
  "toml",
 ]
 

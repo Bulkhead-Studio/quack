@@ -50,6 +50,8 @@ pub struct CharacterPack {
     pub voices: Vec<String>,
     pub poses_count: usize,
     pub animations_count: usize,
+    #[serde(default)]
+    pub has_rig: bool,
     pub has_dnd_prop: bool,
     pub has_music_prop: bool,
     pub thumb_path: Option<String>,
@@ -101,6 +103,8 @@ pub struct CharacterListItem {
     pub background: String,
     pub poses_count: usize,
     pub animations_count: usize,
+    #[serde(default)]
+    pub has_rig: bool,
     pub has_dnd_prop: bool,
     pub has_music_prop: bool,
     pub thumb_path: Option<String>,
@@ -208,6 +212,7 @@ impl CharacterCatalog {
                 background: p.background.clone(),
                 poses_count: p.poses_count,
                 animations_count: p.animations_count,
+                has_rig: p.has_rig,
                 has_dnd_prop: p.has_dnd_prop,
                 has_music_prop: p.has_music_prop,
                 thumb_path: p.thumb_path.clone(),
@@ -379,6 +384,16 @@ pub fn parse_character_pack(dir: &Path) -> Result<CharacterPack, String> {
         .find(|p| p.is_file())
         .map(|p| p.display().to_string());
 
+    let rig_path = dir.join("rig.json");
+    let has_rig = rig_path.is_file();
+    let animations_count = if !raw.animations.is_empty() {
+        raw.animations.len()
+    } else if has_rig {
+        count_rig_clips(&rig_path)
+    } else {
+        0
+    };
+
     Ok(CharacterPack {
         id: raw.id,
         name: raw.name,
@@ -387,12 +402,31 @@ pub fn parse_character_pack(dir: &Path) -> Result<CharacterPack, String> {
         wake_word: raw.wake_word,
         voices: raw.voice.prefer,
         poses_count,
-        animations_count: raw.animations.len(),
+        animations_count,
+        has_rig,
         has_dnd_prop,
         has_music_prop,
         thumb_path,
         dir: dir.to_path_buf(),
     })
+}
+
+fn count_rig_clips(rig_path: &Path) -> usize {
+    let Ok(meta) = std::fs::symlink_metadata(rig_path) else {
+        return 0;
+    };
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return 0;
+    }
+    let Ok(bytes) = std::fs::read(rig_path) else {
+        return 0;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return 0;
+    };
+    val.get("clips")
+        .and_then(|c| c.as_object())
+        .map_or(0, |m| m.len())
 }
 
 #[cfg(test)]
@@ -445,5 +479,35 @@ mod tests {
         assert_eq!(r2.evicted_previous_id.as_deref(), Some("alfred"));
         assert!(r2.ram_evicted);
         assert_eq!(catalog.loaded_character_id().as_deref(), Some("maya"));
+    }
+
+    #[test]
+    fn detects_rig_json_and_counts_clips_with_safe_fallback() {
+        let dir = tempdir().unwrap();
+        let pack_dir = dir.path().join("hero");
+        std::fs::create_dir_all(pack_dir.join("poses")).unwrap();
+        std::fs::write(
+            pack_dir.join("character.toml"),
+            "format = 1\nid = \"hero\"\nname = \"Hero\"\n[colors]\nbackground = \"#000000\"\n",
+        )
+        .unwrap();
+        let png = encode_solid_png(32, 32, [0, 0, 0]).unwrap();
+        std::fs::write(pack_dir.join("poses/idle.png"), &png).unwrap();
+
+        // Valid rig.json with 2 clips and empty TOML [animations].
+        std::fs::write(
+            pack_dir.join("rig.json"),
+            r#"{"version":1,"id":"hero","clips":{"idle":{},"speaking":{}}}"#,
+        )
+        .unwrap();
+        let pack = parse_character_pack(&pack_dir).unwrap();
+        assert!(pack.has_rig);
+        assert_eq!(pack.animations_count, 2);
+
+        // Corrupt rig.json still sets has_rig = true and falls back animations_count to 0.
+        std::fs::write(pack_dir.join("rig.json"), "{invalid json").unwrap();
+        let pack_corrupt = parse_character_pack(&pack_dir).unwrap();
+        assert!(pack_corrupt.has_rig);
+        assert_eq!(pack_corrupt.animations_count, 0);
     }
 }

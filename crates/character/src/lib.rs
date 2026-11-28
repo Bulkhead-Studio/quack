@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+pub mod rig;
+
 /// The `format` this crate reads.
 pub const FORMAT: u32 = 1;
 /// Licences accepted for a character's pictures and phrases.
@@ -88,7 +90,7 @@ impl fmt::Display for State {
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
-    fn parse(s: &str) -> Option<Rgb> {
+    pub fn parse(s: &str) -> Option<Rgb> {
         let hex = s
             .strip_prefix('#')
             .filter(|h| h.len() == 6 && h.is_ascii())?;
@@ -938,6 +940,22 @@ pub fn check_animations(c: &Character) -> Vec<String> {
     errors
 }
 
+/// Returns `true` when `dir/rig.json` exists.
+pub fn has_rig(dir: &Path) -> bool {
+    dir.join("rig.json").is_file()
+}
+
+/// Validates `dir/rig.json` when present (returns an empty list if no rig exists).
+pub fn check_rig(dir: &Path) -> Vec<String> {
+    if !has_rig(dir) {
+        return Vec::new();
+    }
+    match rig::LoadedRig::load(dir) {
+        Ok(_) => Vec::new(),
+        Err(e) => vec![format!("rig.json: {e}")],
+    }
+}
+
 /// The `characters/` directory of this repository.
 pub fn repo_characters() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters")
@@ -962,6 +980,7 @@ mod tests {
                 Ok(c) => check_alignment(&c)
                     .into_iter()
                     .chain(check_animations(&c))
+                    .chain(check_rig(&path))
                     .collect(),
                 Err(errors) => errors,
             };

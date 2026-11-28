@@ -110,9 +110,17 @@ cp -r /work/characters/alfred /tmp/sim-chars/alfred
 for extra in atlas nova pip bark ember wren; do
     mkdir "/tmp/sim-chars/$extra"
     for asset in /work/characters/alfred/*; do
-        [[ "${asset##*/}" == character.toml ]] || ln -s "$asset" "/tmp/sim-chars/$extra/"
+        base="${asset##*/}"
+        if [[ "$base" == character.toml || "$base" == rig.json || "$base" == rig ]]; then
+            continue
+        fi
+        ln -s "$asset" "/tmp/sim-chars/$extra/"
     done
     sed "s/Alfred/${extra^}/g; s/alfred/$extra/g" /work/characters/alfred/character.toml > "/tmp/sim-chars/$extra/character.toml"
+    if [[ -f /work/characters/alfred/rig.json && -d /work/characters/alfred/rig ]]; then
+        sed "s/\"id\": \"alfred\"/\"id\": \"$extra\"/" /work/characters/alfred/rig.json > "/tmp/sim-chars/$extra/rig.json"
+        cp -r /work/characters/alfred/rig "/tmp/sim-chars/$extra/rig"
+    fi
 done
 for pack in /sim-character-fixtures/*; do
     if [[ -f "$pack/character.toml" ]]; then

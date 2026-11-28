@@ -44,6 +44,7 @@ pub struct CharacterPackMeta {
     pub dir: PathBuf,
     pub background: Rgb,
     pub has_animations: bool,
+    pub has_rig: bool,
 }
 
 /// Scans a single `characters_root` directory for valid installed character Packs
@@ -69,6 +70,7 @@ pub fn discover_packs(roots: &[PathBuf]) -> Vec<CharacterPackMeta> {
         for dir in dirs {
             match character::load(&dir) {
                 Ok(c) => {
+                    let has_rig = character::has_rig(&dir);
                     by_id
                         .entry(c.id.clone())
                         .or_insert_with(|| CharacterPackMeta {
@@ -76,7 +78,8 @@ pub fn discover_packs(roots: &[PathBuf]) -> Vec<CharacterPackMeta> {
                             name: c.name.clone(),
                             dir: c.dir.clone(),
                             background: c.background,
-                            has_animations: c.animations().next().is_some(),
+                            has_animations: has_rig || c.animations().next().is_some(),
+                            has_rig,
                         });
                 }
                 Err(errs) => {
@@ -204,6 +207,198 @@ pub struct CharacterSwitcher {
     simulated_decode_delay: Duration,
     load_tx: Sender<LoadRequest>,
     load_rx: Receiver<LoadResult>,
+    rig_player: Option<CharacterRigPlayer>,
+}
+
+/// Off-UI-thread Option 1B Cutout Rig animator for single-character Voice states
+/// (`Listening` / `Thinking` / `Speaking` / `Error`). Never modifies `active.poses`.
+pub struct CharacterRigPlayer {
+    tx: Sender<RigVoiceCommand>,
+    rx: Receiver<RigVoiceReply>,
+    generation: u64,
+    busy: bool,
+    playing: bool,
+    started_at: Instant,
+    last_dispatch: Instant,
+    active_pack: Option<PathBuf>,
+}
+
+enum RigVoiceCommand {
+    Render {
+        generation: u64,
+        pack_dir: PathBuf,
+        clip_name: String,
+        width: u32,
+        height: u32,
+        bg: Rgb,
+        audio_rms: f32,
+        now_secs: f32,
+    },
+    Stop,
+}
+
+struct RigVoiceReply {
+    generation: u64,
+    rgba: Option<DecodedRgba>,
+}
+
+impl CharacterRigPlayer {
+    pub fn new() -> Result<Self, String> {
+        let (tx, worker_rx) = mpsc::channel::<RigVoiceCommand>();
+        let (worker_tx, rx) = mpsc::channel::<RigVoiceReply>();
+        std::thread::Builder::new()
+            .name("character-rig-voice".into())
+            .spawn(move || rig_voice_worker(worker_rx, worker_tx))
+            .map_err(|e| format!("character-rig-voice thread: {e}"))?;
+        let now = Instant::now();
+        Ok(Self {
+            tx,
+            rx,
+            generation: 0,
+            busy: false,
+            playing: false,
+            started_at: now,
+            last_dispatch: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+            active_pack: None,
+        })
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    pub fn stop(&mut self) {
+        if self.playing || self.busy || self.active_pack.is_some() {
+            self.generation = self.generation.wrapping_add(1);
+            let _ = self.tx.send(RigVoiceCommand::Stop);
+            self.busy = false;
+            self.playing = false;
+            self.active_pack = None;
+        }
+    }
+
+    pub fn poll(&mut self, screen: &impl Screen) -> bool {
+        let mut applied = false;
+        while let Ok(reply) = self.rx.try_recv() {
+            self.busy = false;
+            if reply.generation != self.generation || !self.playing {
+                continue;
+            }
+            if let Some(rgba) = reply.rgba {
+                screen.set_pose(rgba.into_image());
+                applied = true;
+            }
+        }
+        applied
+    }
+
+    pub fn request_frame(
+        &mut self,
+        pack_dir: &Path,
+        clip_name: &str,
+        width: u32,
+        height: u32,
+        bg: Rgb,
+        audio_rms: f32,
+    ) {
+        let now = Instant::now();
+        if self.active_pack.as_deref() != Some(pack_dir) {
+            self.generation = self.generation.wrapping_add(1);
+            self.started_at = now;
+            self.active_pack = Some(pack_dir.to_path_buf());
+            self.last_dispatch = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+            self.busy = false;
+        }
+        self.playing = true;
+        if self.busy || now.saturating_duration_since(self.last_dispatch) < Duration::from_millis(33)
+        {
+            return;
+        }
+        let now_secs = now.saturating_duration_since(self.started_at).as_secs_f32();
+        if self
+            .tx
+            .send(RigVoiceCommand::Render {
+                generation: self.generation,
+                pack_dir: pack_dir.to_path_buf(),
+                clip_name: clip_name.to_string(),
+                width,
+                height,
+                bg,
+                audio_rms: audio_rms.clamp(0.0, 1.0),
+                now_secs,
+            })
+            .is_ok()
+        {
+            self.busy = true;
+            self.last_dispatch = now;
+        }
+    }
+}
+
+fn rig_voice_worker(rx: Receiver<RigVoiceCommand>, tx: Sender<RigVoiceReply>) {
+    let mut cached: Option<(PathBuf, character::rig::RigPlayer)> = None;
+    let mut failed_pack: Option<PathBuf> = None;
+    while let Ok(cmd) = rx.recv() {
+        let mut latest = cmd;
+        while let Ok(newer) = rx.try_recv() {
+            latest = newer;
+        }
+        match latest {
+            RigVoiceCommand::Stop => {
+                cached = None;
+                failed_pack = None;
+            }
+            RigVoiceCommand::Render {
+                generation,
+                pack_dir,
+                clip_name,
+                width,
+                height,
+                bg,
+                audio_rms,
+                now_secs,
+            } => {
+                let needs_load = cached
+                    .as_ref()
+                    .is_none_or(|(dir, _)| dir != &pack_dir)
+                    && failed_pack.as_deref() != Some(pack_dir.as_path());
+                if needs_load {
+                    match character::rig::LoadedRig::load(&pack_dir) {
+                        Ok(rig) => {
+                            cached = Some((pack_dir.clone(), character::rig::RigPlayer::new(rig)));
+                            failed_pack = None;
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                event = "voice_rig_load_failed",
+                                dir = pack_dir.to_string_lossy().as_ref();
+                                "Skipping invalid voice rig: {err}"
+                            );
+                            cached = None;
+                            failed_pack = Some(pack_dir.clone());
+                        }
+                    }
+                }
+                let rgba = cached.as_mut().and_then(|(_, player)| {
+                    if player.rig().is_clip_still(&clip_name) {
+                        return None;
+                    }
+                    player.set_clip(&clip_name, now_secs);
+                    player
+                        .render_rgba(now_secs, width, height, Some(bg), audio_rms)
+                        .ok()
+                        .map(|pixels| DecodedRgba {
+                            width,
+                            height,
+                            pixels,
+                        })
+                });
+                if tx.send(RigVoiceReply { generation, rgba }).is_err() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl CharacterSwitcher {
@@ -236,6 +431,7 @@ impl CharacterSwitcher {
             simulated_decode_delay: Duration::ZERO,
             load_tx,
             load_rx,
+            rig_player: None,
         })
     }
 
@@ -403,6 +599,9 @@ impl CharacterSwitcher {
     /// poses/props (>85–90% RAM freed) while retaining a 1-slot warm `Idle` pose (~1.2 MB
     /// downscaled to 724 px) so toggling Characters OFF → ON returns in <16 ms with zero disk I/O.
     pub fn evict_active(&mut self, screen: &impl Screen) {
+        if let Some(rp) = self.rig_player.as_mut() {
+            rp.stop();
+        }
         // A decode still in flight must not pop a character back onto a stage just switched off.
         self.cancel_in_flight();
         self.hydrating_gen = None;
@@ -497,6 +696,9 @@ impl CharacterSwitcher {
                 .as_ref()
                 .is_some_and(|w| w.character.id == id && w.lang == lang)
         {
+            if let Some(rp) = self.rig_player.as_mut() {
+                rp.stop();
+            }
             let warm = self.warm_idle.take().expect("checked above");
             let idle_bytes = warm.bitmap_bytes;
             let mut poses = HashMap::new();
@@ -715,6 +917,63 @@ impl CharacterSwitcher {
         self.qa_pose_state.get()
     }
 
+    /// Drives optional off-UI-thread Option 1B Cutout Rig animation for single-character Voice
+    /// states (`Listening` / `Thinking` / `Speaking` / `Error`). Stops at 0 fps on `Sleeping` or `still`.
+    pub fn tick_voice_rig(
+        &mut self,
+        screen: &impl Screen,
+        state: State,
+        still: bool,
+        audio_rms: f32,
+    ) -> bool {
+        let valid_state = matches!(
+            state,
+            State::Listening | State::Thinking | State::Speaking | State::Error
+        );
+        let target = (!still && valid_state && !self.is_transitioning())
+            .then(|| {
+                let active = self.active.as_ref()?;
+                if !character::has_rig(&active.character.dir) {
+                    return None;
+                }
+                let idle = active.poses.get(&State::Idle)?;
+                let sz = idle.size();
+                (sz.width > 0 && sz.height > 0).then(|| {
+                    (
+                        active.character.dir.clone(),
+                        sz.width,
+                        sz.height,
+                        active.character.background,
+                    )
+                })
+            })
+            .flatten();
+
+        let Some((pack_dir, width, height, bg)) = target else {
+            if let Some(rp) = self.rig_player.as_mut()
+                && rp.is_playing()
+            {
+                rp.stop();
+                self.set_active_state_pose(screen, state);
+            }
+            return false;
+        };
+
+        if self.rig_player.is_none() {
+            match CharacterRigPlayer::new() {
+                Ok(rp) => self.rig_player = Some(rp),
+                Err(err) => {
+                    log::warn!("character rig player init: {err}");
+                    return false;
+                }
+            }
+        }
+        let rp = self.rig_player.as_mut().expect("initialized above");
+        let applied = rp.poll(screen);
+        rp.request_frame(&pack_dir, state.name(), width, height, bg, audio_rms);
+        applied
+    }
+
     /// Switches the active character cleanly between `State::Sleeping` (Night mode) and
     /// `State::Idle` (day).
     pub fn set_sleeping(&self, screen: &impl Screen, sleeping: bool) {
@@ -783,6 +1042,9 @@ impl CharacterSwitcher {
         let id = decoded.character.id.clone();
 
         // Ensure no previous transition is lingering before starting the new crossfade.
+        if let Some(rp) = self.rig_player.as_mut() {
+            rp.stop();
+        }
         self.finish_transition(screen);
 
         let idle_img = decoded.idle_pose.into_image();
@@ -1579,6 +1841,80 @@ offline = "Offline"
         assert!(sw.is_fully_hydrated());
         assert!(sw.has_pose(State::Sleeping));
         sw.set_sleeping(screen, true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn voice_rig_player_animates_speaking_and_stops_on_sleep_or_still() {
+        let prepared = headless_screen();
+        let screen = &prepared.screen;
+        let tmp = std::env::temp_dir().join(format!("quack-char-rig-voice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        create_temp_family_pack(&tmp, "rigged-hero", "#000000", [0, 0, 0]);
+        let pack_dir = tmp.join("rigged-hero");
+        std::fs::create_dir_all(pack_dir.join("rig")).unwrap();
+        write_solid_png(&pack_dir.join("rig/body.png"), 64, 96, [0, 0, 0], [212, 171, 99]);
+        let rig_json = serde_json::json!({
+            "version": 1,
+            "id": "rigged-hero",
+            "archetype": "adult",
+            "canvas": [128, 192],
+            "content_box": [16.0, 16.0, 112.0, 184.0],
+            "parts": {
+                "body": { "file": "rig/body.png", "rect": [32.0, 48.0, 64.0, 96.0] }
+            },
+            "bones": [
+                { "id": "torso", "parent": null, "pivot": [64.0, 144.0], "z": 10, "part": "body" }
+            ],
+            "clips": {
+                "idle": { "fps_cap": 30, "duration": 4.0, "tracks": {} },
+                "speaking": {
+                    "fps_cap": 30,
+                    "duration": 2.0,
+                    "tracks": {
+                        "torso": { "dy_amp": 8.0, "dy_hz": 1.0, "audio_dy": -4.0 }
+                    }
+                },
+                "sleep": { "fps_cap": 0, "duration": 4.0, "tracks": {} }
+            }
+        });
+        std::fs::write(
+            pack_dir.join("rig.json"),
+            serde_json::to_vec(&rig_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut sw = CharacterSwitcher::new(vec![tmp.clone()]).unwrap();
+        let meta = sw.packs().iter().find(|p| p.id == "rigged-hero").unwrap();
+        assert!(meta.has_rig && meta.has_animations);
+
+        sw.request_switch(screen, "rigged-hero", "en").unwrap();
+        sw.wait_and_apply(screen, State::Idle, Duration::from_secs(5)).unwrap();
+        sw.finish_transition(screen);
+        let original_idle_size = sw.active.as_ref().unwrap().poses[&State::Idle].size();
+
+        // Drive Voice Speaking off-UI-thread until at least one rig frame lands.
+        let mut landed = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if sw.tick_voice_rig(screen, State::Speaking, false, 0.5) {
+                landed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(landed, "rig voice worker should render and apply a Speaking frame");
+        assert_eq!(
+            sw.active.as_ref().unwrap().poses[&State::Idle].size(),
+            original_idle_size
+        );
+
+        // Returning to Sleeping or still=true stops immediately (0 fps).
+        assert!(!sw.tick_voice_rig(screen, State::Sleeping, false, 0.0));
+        assert!(!sw.rig_player.as_ref().unwrap().is_playing());
+        assert!(!sw.tick_voice_rig(screen, State::Speaking, true, 0.5));
+        assert!(!sw.rig_player.as_ref().unwrap().is_playing());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

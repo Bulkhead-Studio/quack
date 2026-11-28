@@ -559,6 +559,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_starting(&self, starting: bool);
     /// Nothing moves by itself (demo screenshots): the start-up line, the ringing ring.
     fn set_still(&self, still: bool);
+    fn get_still(&self) -> bool;
+    fn wave_rms(&self) -> f32;
     /// Night mode: on, its one line ("" none), whether that line is an alarm.
     fn set_night(&self, on: bool, line: &str, alarm: bool);
     fn set_heard(&self, s: &str);
@@ -1615,6 +1617,21 @@ macro_rules! impl_screen {
             }
             fn set_still(&self, still: bool) {
                 $m::CompanionWindow::set_still(self, still)
+            }
+            fn get_still(&self) -> bool {
+                $m::CompanionWindow::get_still(self)
+            }
+            fn wave_rms(&self) -> f32 {
+                let current = $m::CompanionWindow::get_wave(self);
+                if let Some(vm) = current.as_any().downcast_ref::<VecModel<f32>>() {
+                    let count = vm.row_count();
+                    if count == 0 {
+                        return 0.0;
+                    }
+                    let sum: f32 = (0..count).filter_map(|i| vm.row_data(i)).sum();
+                    return (sum / count as f32).clamp(0.0, 1.0);
+                }
+                0.0
             }
             fn set_night(&self, on: bool, line: &str, alarm: bool) {
                 $m::CompanionWindow::set_night(self, on);

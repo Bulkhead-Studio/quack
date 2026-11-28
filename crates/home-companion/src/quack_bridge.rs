@@ -3530,6 +3530,19 @@ impl QuackUiDriver {
         };
         let visible_state_changed = state != self.last_state;
         let mut ready = false;
+        let voice_rig_active = self.stage_members.is_empty()
+            && settings.character_visible
+            && !night
+            && self.controller.stage_animations
+            && matches!(
+                state,
+                character::State::Listening
+                    | character::State::Thinking
+                    | character::State::Speaking
+                    | character::State::Error
+            );
+        let rig_still = !voice_rig_active || screen.get_still();
+        let rig_rms = screen.wave_rms();
         if let Some(ref mut switcher) = self.switcher {
             ready = switcher.poll(screen, state).is_some();
             if (state != self.last_state || ready) && switcher.active_id().is_some() {
@@ -3539,6 +3552,7 @@ impl QuackUiDriver {
                     switcher.set_active_state_pose(screen, state);
                 }
             }
+            ready |= switcher.tick_voice_rig(screen, state, rig_still, rig_rms);
         }
         self.last_night = night;
         self.last_state = state;
@@ -5889,6 +5903,8 @@ impl QuackUiDriver {
         } else {
             None
         };
+        director.set_voice_state(self.last_state);
+        director.set_rig_audio_rms(screen.wave_rms());
         director.sync(now, self.stage_mood, &self.stage_members, speaker);
         if let Some((id, at)) = self.pending_arrival.take()
             && now.duration_since(at) < Duration::from_secs(3)
@@ -5912,10 +5928,8 @@ impl QuackUiDriver {
         if self.stage_motion_revision == Some(revision) {
             return;
         }
-        let solo = director.active_solo();
         let sprites = self.stage_members.iter().enumerate().map(|(index, member)| {
-            let clip = solo.filter(|(id, _, _, _)| *id == member.slug)
-                .and_then(|(_, _, image, _)| image.cloned());
+            let clip = director.member_motion_image(&member.slug).cloned();
             (member.slug.clone(), director.member_motion(now, member, index), clip)
         }).collect::<Vec<_>>();
         screen.update_family_motion(&sprites);
