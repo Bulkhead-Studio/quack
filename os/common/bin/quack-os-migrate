@@ -181,7 +181,7 @@ for name in "${sorted_names[@]}"; do
 
     log "running migration: $name"
     rc=0
-    bash -euo pipefail "$script" || rc=$?
+    bash -euo pipefail "$script" </dev/null || rc=$?
 
     if [ "$rc" -eq 0 ]; then
         mark_applied "$name"

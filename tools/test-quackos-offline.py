@@ -11,16 +11,26 @@ Runs entirely offline without Unit 01 hardware:
   3. Simulates packaging/quack-splash-sync against a 1 MiB factory-structured
      partition image (0x0000..0x0fff preservation, SPLASH!! at 0x1000,
      idempotent skip, portrait switch, factory restore) and allowlist validation.
-  4. Benchmarks quack-fw-loader --no-mount on 160 synthetic blobs (< 100 ms)
-     when available (auto-detected or forced via --with-fw-loader).
+  4. Benchmarks quack-fw-loader --no-mount on 160 synthetic blobs (calibrated
+     budget via process_speed_percent, floor 100 ms) when available.
   5. Validates packaging systemd units (systemd-analyze verify + structural
      checks) and 99-quack-appliance.conf sysctl drop-in.
+  6. Exercises quack-os-migrate ordering/75-defer/idempotency/--first-install
+     and build-quackos.sh --dry-run across boards.
+  7. Verifies duck.ascii, quackfetch (plain/24-bit/256-color), and SSH MOTD guard.
+  8. Replays real migrations 0001..0005 against staged QUACK_TARGET_ROOT, tests
+     flock/filename/symlink/stdin-isolation safety, and checks root EUID guard.
+  9. Scans os/ and packaging/quack-* for unsafe heredoc expansions, verifies
+     thinksmart-view vs qemu-virt overlay divergence, and runs shellcheck.
+ 10. Exercises quack-boot-splash hardware/sysfs failure matrix and qemu-virt
+     1280x800 fb0-only payload delivery.
 """
 
 from __future__ import annotations
 
 import argparse
 import configparser
+import fcntl
 import gzip
 import hashlib
 import os
@@ -476,6 +486,22 @@ def check_fw_loader_bench(tmp: Path, required: bool) -> CheckResult:
     )
     args = cmd_prefix + ["--no-mount"]
 
+    # Omarchy-style process_speed_percent calibration: time 100 runs of /usr/bin/true
+    # against a 25 ms reference and scale the 100 ms budget proportionally (floor 100 ms).
+    true_bin = "/usr/bin/true" if os.path.exists("/usr/bin/true") else (shutil.which("true") or "true")
+    cal_t0 = time.perf_counter()
+    for _ in range(100):
+        subprocess.run(
+            [true_bin],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+    cal_ms = max((time.perf_counter() - cal_t0) * 1000.0, 0.1)
+    process_speed_percent = (25.0 / cal_ms) * 100.0
+    budget_ms = max(100.0, 100.0 * (100.0 / process_speed_percent))
+
     b0 = time.perf_counter()
     res = subprocess.run(args, env=env, capture_output=True, text=True, check=False)
     elapsed_ms = (time.perf_counter() - b0) * 1000.0
@@ -488,13 +514,17 @@ def check_fw_loader_bench(tmp: Path, required: bool) -> CheckResult:
         raise AssertionError(
             f"firmware_class path {param_path.read_text().strip()!r} != {str(target_dir)!r}"
         )
-    if elapsed_ms >= 100.0:
-        raise AssertionError(f"quack-fw-loader took {elapsed_ms:.1f} ms (>= 100 ms budget)")
+    if elapsed_ms >= budget_ms:
+        raise AssertionError(
+            f"quack-fw-loader took {elapsed_ms:.1f} ms (>= {budget_ms:.0f} ms scaled budget, "
+            f"speed={process_speed_percent:.0f}%)"
+        )
     return CheckResult(
         "4. quack-fw-loader 160-blob bench",
         "PASS",
         elapsed_ms,
-        f"160+ blobs ({len(linked)} entries) linked in {elapsed_ms:.1f} ms (< 100 ms)",
+        f"160+ blobs ({len(linked)} entries) linked in {elapsed_ms:.1f} ms "
+        f"(< {budget_ms:.0f} ms scaled budget, speed={process_speed_percent:.0f}%)",
     )
 
 
@@ -880,6 +910,515 @@ def check_quackfetch_and_ssh_motd(tmp: Path) -> str:
     )
 
 
+def check_migrations_replay_and_root_safety(tmp: Path) -> str:
+    migrate_bin = REPO_ROOT / "os" / "common" / "bin" / "quack-os-migrate"
+    migrations_src = REPO_ROOT / "os" / "migrations"
+    quackfetch_bin = REPO_ROOT / "os" / "common" / "bin" / "quackfetch"
+
+    # 1. Replay real os/migrations/0001..0005 against staged fake QUACK_TARGET_ROOT.
+    replay_dir = tmp / "migrate-replay"
+    target_root = replay_dir / "target-root"
+    state_dir = replay_dir / "state"
+    lock_file = replay_dir / "migrate.lock"
+    stub_bin = replay_dir / "stub-bin"
+    calls_log = replay_dir / "stub-calls.log"
+    stub_bin.mkdir(parents=True, exist_ok=True)
+    calls_log.write_text("", encoding="utf-8")
+
+    for tool_name in ("systemctl", "sysctl", "udevadm"):
+        stub_path = stub_bin / tool_name
+        stub_path.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s %s\\n' {shlex.quote(tool_name)} \"$*\" >> {shlex.quote(str(calls_log))}\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        stub_path.chmod(0o755)
+
+    share_os = target_root / "usr" / "share" / "quack" / "os"
+    share_os.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / "packaging" / "99-quack-appliance.conf", share_os / "99-quack-appliance.conf")
+    shutil.copy2(
+        REPO_ROOT / "os" / "common" / "udev" / "60-quack-io-scheduler.rules",
+        share_os / "60-quack-io-scheduler.rules",
+    )
+    shutil.copy2(REPO_ROOT / "packaging" / "quack-zram.service", share_os / "quack-zram.service")
+    shutil.copy2(quackfetch_bin, share_os / "quackfetch")
+    (share_os / "quackfetch").chmod(0o755)
+    shutil.copy2(
+        REPO_ROOT / "os" / "common" / "profile.d" / "90-quack-ssh-motd.sh",
+        share_os / "90-quack-ssh-motd.sh",
+    )
+    (share_os / "neofetch").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        REPO_ROOT / "os" / "common" / "neofetch" / "config.conf",
+        share_os / "neofetch" / "config.conf",
+    )
+
+    fw_loader_dst = target_root / "usr" / "local" / "sbin" / "quack-fw-loader"
+    fw_loader_dst.parent.mkdir(parents=True, exist_ok=True)
+    fw_loader_dst.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fw_loader_dst.chmod(0o755)
+
+    msm_unit = target_root / "lib" / "systemd" / "system" / "msm-firmware-loader.service"
+    msm_unit.parent.mkdir(parents=True, exist_ok=True)
+    msm_unit.write_text("[Unit]\nDescription=Stub MSM Firmware Loader\n", encoding="utf-8")
+
+    etc_systemd = target_root / "etc" / "systemd" / "system"
+    etc_systemd.mkdir(parents=True, exist_ok=True)
+    for unit_name in ("quack-fw-loader.service", "quack-boot-splash.service", "quack-splash-sync.path"):
+        shutil.copy2(REPO_ROOT / "packaging" / unit_name, etc_systemd / unit_name)
+
+    replay_env = os.environ.copy()
+    replay_env["QUACK_TARGET_ROOT"] = str(target_root)
+    replay_env["PATH"] = f"{stub_bin}:{replay_env.get('PATH', '')}"
+
+    replay_cmd = [
+        str(migrate_bin),
+        "--migrations-dir",
+        str(migrations_src),
+        "--state-dir",
+        str(state_dir),
+        "--lock-file",
+        str(lock_file),
+    ]
+    r_replay1 = subprocess.run(replay_cmd, env=replay_env, capture_output=True, text=True, check=False)
+    if r_replay1.returncode != 0:
+        raise AssertionError(
+            f"real migrations replay failed ({r_replay1.returncode}): {r_replay1.stderr or r_replay1.stdout}"
+        )
+
+    real_migrations = sorted(p.name for p in migrations_src.glob("*.sh"))
+    if len(real_migrations) < 5:
+        raise AssertionError(f"expected >= 5 real migrations, found {real_migrations}")
+    for mname in real_migrations:
+        if not (state_dir / mname).is_file():
+            raise AssertionError(f"missing marker for replayed migration: {mname}")
+
+    expected_installed = [
+        target_root / "etc" / "sysctl.d" / "99-quack-appliance.conf",
+        target_root / "etc" / "udev" / "rules.d" / "60-quack-io-scheduler.rules",
+        target_root / "etc" / "systemd" / "system" / "quack-zram.service",
+        target_root / "usr" / "local" / "bin" / "quackfetch",
+        target_root / "etc" / "profile.d" / "90-quack-ssh-motd.sh",
+        target_root / "etc" / "xdg" / "neofetch" / "config.conf",
+        target_root / "etc" / "skel" / ".config" / "neofetch" / "config.conf",
+        target_root / "root" / ".config" / "neofetch" / "config.conf",
+    ]
+    for path in expected_installed:
+        if not path.is_file():
+            raise AssertionError(f"replay did not install expected file: {path}")
+    neofetch_link = target_root / "usr" / "local" / "bin" / "neofetch"
+    if not neofetch_link.is_symlink() or os.readlink(neofetch_link) != "quackfetch":
+        raise AssertionError(f"expected neofetch -> quackfetch symlink, got {neofetch_link}")
+
+    calls_after_1 = calls_log.read_text(encoding="utf-8").splitlines()
+    for expected_sub in (
+        f"systemctl --root={target_root} mask getty@tty1.service",
+        f"systemctl --root={target_root} enable quack-zram.service",
+        f"systemctl --root={target_root} disable msm-firmware-loader.service",
+        f"systemctl --root={target_root} enable quack-fw-loader.service",
+        f"systemctl --root={target_root} enable quack-boot-splash.service",
+        f"systemctl --root={target_root} enable quack-splash-sync.path",
+    ):
+        if expected_sub not in calls_after_1:
+            raise AssertionError(f"expected stub call {expected_sub!r} missing from {calls_after_1}")
+
+    # Second run must be 100% idempotent (0 new stub calls).
+    r_replay2 = subprocess.run(replay_cmd, env=replay_env, capture_output=True, text=True, check=False)
+    if r_replay2.returncode != 0:
+        raise AssertionError(f"idempotent replay failed ({r_replay2.returncode}): {r_replay2.stderr}")
+    calls_after_2 = calls_log.read_text(encoding="utf-8").splitlines()
+    if calls_after_2 != calls_after_1:
+        raise AssertionError(
+            f"second replay run was not idempotent; new calls: {calls_after_2[len(calls_after_1):]}"
+        )
+
+    # 2. Security & concurrency checks on quack-os-migrate.
+    sec_dir = tmp / "migrate-sec"
+    sec_dir.mkdir(parents=True, exist_ok=True)
+
+    # 2a. flock contention rejection
+    contend_mig = sec_dir / "mig-ok"
+    contend_mig.mkdir(parents=True, exist_ok=True)
+    (contend_mig / "0001-noop.sh").write_text("true\n", encoding="utf-8")
+    contend_lock = sec_dir / "contended.lock"
+    with open(contend_lock, "w", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            r_flock = subprocess.run(
+                [
+                    str(migrate_bin),
+                    "--migrations-dir",
+                    str(contend_mig),
+                    "--state-dir",
+                    str(sec_dir / "state-flock"),
+                    "--lock-file",
+                    str(contend_lock),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    if r_flock.returncode == 0:
+        raise AssertionError("quack-os-migrate succeeded despite held exclusive flock")
+
+    # 2b. Invalid filename rejection (bad.sh)
+    bad_mig = sec_dir / "mig-badname"
+    bad_mig.mkdir(parents=True, exist_ok=True)
+    (bad_mig / "bad.sh").write_text("true\n", encoding="utf-8")
+    r_bad = subprocess.run(
+        [
+            str(migrate_bin),
+            "--migrations-dir",
+            str(bad_mig),
+            "--state-dir",
+            str(sec_dir / "state-bad"),
+            "--lock-file",
+            str(sec_dir / "bad.lock"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_bad.returncode == 0:
+        raise AssertionError("quack-os-migrate accepted invalid migration filename bad.sh")
+
+    # 2c. Symlink migration rejection
+    sym_mig = sec_dir / "mig-symlink"
+    sym_mig.mkdir(parents=True, exist_ok=True)
+    sym_target = sec_dir / "real-target.sh"
+    sym_target.write_text("true\n", encoding="utf-8")
+    (sym_mig / "0001-symlink.sh").symlink_to(sym_target)
+    r_sym = subprocess.run(
+        [
+            str(migrate_bin),
+            "--migrations-dir",
+            str(sym_mig),
+            "--state-dir",
+            str(sec_dir / "state-sym"),
+            "--lock-file",
+            str(sec_dir / "sym.lock"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_sym.returncode == 0:
+        raise AssertionError("quack-os-migrate accepted symlink migration 0001-symlink.sh")
+
+    # 2d. Stdin isolation: cat >/dev/null in 0001 must not hang or block 0002.
+    stdin_mig = sec_dir / "mig-stdin"
+    stdin_mig.mkdir(parents=True, exist_ok=True)
+    stdin_log = sec_dir / "stdin.log"
+    (stdin_mig / "0001-read-stdin.sh").write_text(
+        f"cat >/dev/null\nprintf '0001\\n' >> {shlex.quote(str(stdin_log))}\n",
+        encoding="utf-8",
+    )
+    (stdin_mig / "0002-after.sh").write_text(
+        f"printf '0002\\n' >> {shlex.quote(str(stdin_log))}\n",
+        encoding="utf-8",
+    )
+    r_fd, w_fd = os.pipe()
+    try:
+        os.write(w_fd, b"parent-stdin-payload-must-not-hang\n")
+        r_stdin = subprocess.run(
+            [
+                str(migrate_bin),
+                "--migrations-dir",
+                str(stdin_mig),
+                "--state-dir",
+                str(sec_dir / "state-stdin"),
+                "--lock-file",
+                str(sec_dir / "stdin.lock"),
+            ],
+            stdin=r_fd,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+    if r_stdin.returncode != 0:
+        raise AssertionError(f"stdin isolation migration failed ({r_stdin.returncode}): {r_stdin.stderr}")
+    if stdin_log.read_text(encoding="utf-8").splitlines() != ["0001", "0002"]:
+        raise AssertionError(f"stdin isolation execution order mismatch: {stdin_log.read_text()!r}")
+
+    # 3. Root EUID == 0 ignores QUACK_FETCH_ROOT (when unshare userns works on host).
+    unshare_note = "unshare=unavailable"
+    if shutil.which("unshare"):
+        probe = subprocess.run(
+            ["unshare", "--user", "--map-root-user", "true"],
+            capture_output=True,
+            check=False,
+        )
+        if probe.returncode == 0:
+            bogus_root = sec_dir / "bogus-fetch-root"
+            (bogus_root / "etc").mkdir(parents=True, exist_ok=True)
+            (bogus_root / "etc" / "os-release").write_text(
+                'PRETTY_NAME="SPOOFED_ROOT"\n',
+                encoding="utf-8",
+            )
+            env_root = os.environ.copy()
+            env_root["QUACK_FETCH_ROOT"] = str(bogus_root)
+            r_root = subprocess.run(
+                ["unshare", "--user", "--map-root-user", str(quackfetch_bin), "--no-color"],
+                env=env_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r_root.returncode != 0:
+                raise AssertionError(
+                    f"unshare root quackfetch failed ({r_root.returncode}): {r_root.stderr}"
+                )
+            if "SPOOFED_ROOT" in r_root.stdout:
+                raise AssertionError("EUID == 0 honored QUACK_FETCH_ROOT (SPOOFED_ROOT leaked)")
+            unshare_note = "unshare-euid0=ok"
+
+    return (
+        f"replay 0001..0005 + idempotent ({len(calls_after_1)} calls), "
+        f"flock/badname/symlink/stdin-iso ok, {unshare_note}"
+    )
+
+
+def check_static_shell_and_privilege_guards(tmp: Path) -> str:
+    # 1. Pure-Python scan across os/ and packaging/quack-* for unquoted heredocs
+    #    expanding $HOME, $TMPDIR, or $XDG_ while targeting system directories.
+    scan_files: list[Path] = []
+    for p in sorted((REPO_ROOT / "os").rglob("*")):
+        if p.is_file():
+            scan_files.append(p)
+    for p in sorted((REPO_ROOT / "packaging").glob("quack-*")):
+        if p.is_file():
+            scan_files.append(p)
+
+    heredoc_re = re.compile(
+        r"(?<!<)<<(-?)\s*(?:(['\"])([A-Za-z0-9_-]+)\2|\\([A-Za-z0-9_-]+)|([A-Za-z0-9_-]+))"
+    )
+    sys_target_re = re.compile(r"(?:/etc|/usr|/opt|/boot|/var/lib)(?:/|\s|\"|'|$)")
+    user_var_re = re.compile(r"\$\{?(?:HOME|TMPDIR|XDG_[A-Za-z0-9_]*)\b")
+
+    violations: list[str] = []
+    shell_scripts: list[Path] = []
+
+    for fpath in scan_files:
+        raw = fpath.read_bytes()
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        first_line = lines[0] if lines else ""
+        if (
+            fpath.suffix == ".sh"
+            or fpath.parent.name == "migrations"
+            or first_line.startswith("#!/bin/sh")
+            or first_line.startswith("#!/bin/bash")
+            or first_line.startswith("#!/usr/bin/env bash")
+        ):
+            shell_scripts.append(fpath)
+
+        in_heredoc = False
+        delim = ""
+        strip_tabs = False
+        quoted = False
+        target_dangerous = False
+        start_line = 0
+        body_lines: list[str] = []
+
+        for lineno, line in enumerate(lines, start=1):
+            if not in_heredoc:
+                m = heredoc_re.search(line)
+                if m:
+                    strip_tabs = m.group(1) == "-"
+                    if m.group(3) is not None:
+                        quoted = True
+                        delim = m.group(3)
+                    elif m.group(4) is not None:
+                        quoted = True
+                        delim = m.group(4)
+                    else:
+                        quoted = False
+                        delim = m.group(5)
+                    target_dangerous = bool(sys_target_re.search(line))
+                    in_heredoc = True
+                    start_line = lineno
+                    body_lines = []
+            else:
+                cmp_line = line.lstrip("\t") if strip_tabs else line
+                if cmp_line == delim:
+                    if not quoted and target_dangerous:
+                        body = "\n".join(body_lines)
+                        if user_var_re.search(body):
+                            rel = fpath.relative_to(REPO_ROOT)
+                            violations.append(f"{rel}:{start_line}")
+                    in_heredoc = False
+                else:
+                    body_lines.append(line)
+
+    if violations:
+        raise AssertionError(
+            "unsafe unquoted heredoc(s) expanding $HOME/$TMPDIR/$XDG_ to system path: "
+            + ", ".join(violations)
+        )
+
+    # 2. Assert exact board-overlay divergence between thinksmart-view and qemu-virt.
+    build_script = REPO_ROOT / "os" / "build-quackos.sh"
+    ts_root = tmp / "board-check-thinksmart"
+    qv_root = tmp / "board-check-qemu"
+    for board, root_dir in (("thinksmart-view", ts_root), ("qemu-virt", qv_root)):
+        rb = subprocess.run(
+            ["bash", str(build_script), "--board", board, "--rootfs", str(root_dir), "--skip-splash"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if rb.returncode != 0:
+            raise AssertionError(f"build-quackos.sh --board {board} failed: {rb.stderr or rb.stdout}")
+
+    qcom_rel = Path("etc/systemd/system.conf.d/60-quack-qcom-watchdog.conf")
+    fw_rel = Path("etc/systemd/system/quack-fw-loader.service")
+    if not (ts_root / qcom_rel).is_file() or not (ts_root / fw_rel).is_file():
+        raise AssertionError("thinksmart-view overlay missing qcom-watchdog or quack-fw-loader.service")
+    if (qv_root / qcom_rel).exists() or (qv_root / fw_rel).exists():
+        raise AssertionError("qemu-virt overlay must not include thinksmart-view qcom/fw-loader files")
+
+    # 3. Run shellcheck if installed on PATH.
+    sc_bin = shutil.which("shellcheck")
+    if sc_bin:
+        for script in shell_scripts:
+            sc_cmd = [sc_bin]
+            if script.parent.name == "migrations":
+                sc_cmd.extend(["-s", "bash"])
+            sc_cmd.append(str(script))
+            rsc = subprocess.run(sc_cmd, capture_output=True, text=True, check=False)
+            if rsc.returncode != 0:
+                raise AssertionError(
+                    f"shellcheck failed for {script.relative_to(REPO_ROOT)}:\n{rsc.stdout or rsc.stderr}"
+                )
+        sc_note = f"shellcheck=ok ({len(shell_scripts)} scripts)"
+    else:
+        sc_note = "shellcheck=absent"
+
+    return (
+        f"heredoc scan clean ({len(scan_files)} files), "
+        f"thinksmart-view vs qemu-virt divergence ok, {sc_note}"
+    )
+
+
+def check_hardware_sysfs_failure_matrix(tmp: Path) -> str:
+    splash_helper = REPO_ROOT / "packaging" / "quack-boot-splash"
+    boot_dir = tmp / "boot"
+    fb0_only_dir = tmp / "boot-fb0-only"
+
+    want_landscape = gzip.decompress((boot_dir / "fb0-landscape.bgrx.gz").read_bytes())
+    want_portrait = gzip.decompress((boot_dir / "fb0-portrait.bgrx.gz").read_bytes())
+    want_qemu_fb0 = gzip.decompress((fb0_only_dir / "fb0-landscape.bgrx.gz").read_bytes())
+    assert len(want_qemu_fb0) == 1280 * 800 * 4 == 4_096_000
+
+    matrix_dir = tmp / "hw-matrix"
+    fast_bin = matrix_dir / "fast-bin"
+    fast_bin.mkdir(parents=True, exist_ok=True)
+    # Stub sleep so missing/non-writable fb0 50x wait finishes in milliseconds instead of 5 s.
+    sleep_stub = fast_bin / "sleep"
+    sleep_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleep_stub.chmod(0o755)
+
+    def run_helper(
+        iio_dir: Path,
+        fb_dev: Path,
+        state_file: Path,
+        use_boot_dir: Path = boot_dir,
+        fast_sleep: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env.update(
+            {
+                "QUACK_BOOT_DIR": str(use_boot_dir),
+                "QUACK_IIO_DIR": str(iio_dir),
+                "QUACK_FB_DEV": str(fb_dev),
+                "QUACK_ORIENT_STATE": str(state_file),
+            }
+        )
+        if fast_sleep:
+            env["PATH"] = f"{fast_bin}:{env.get('PATH', '')}"
+        return subprocess.run(
+            ["/bin/sh", str(splash_helper)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Missing /dev/fb0 exits cleanly (0) without creating device node.
+    empty_iio = matrix_dir / "iio-empty"
+    empty_iio.mkdir(parents=True, exist_ok=True)
+    missing_fb0 = matrix_dir / "missing-fb0"
+    state_file = matrix_dir / "last-orientation"
+    r_missing = run_helper(empty_iio, missing_fb0, state_file, fast_sleep=True)
+    if r_missing.returncode != 0 or missing_fb0.exists():
+        raise AssertionError(
+            f"missing fb0 did not exit 0 cleanly: rc={r_missing.returncode} stderr={r_missing.stderr!r}"
+        )
+
+    # 2. Non-writable /dev/fb0 exits cleanly (0) without modifying file.
+    ro_fb0 = matrix_dir / "ro-fb0"
+    ro_fb0.write_bytes(b"")
+    ro_fb0.chmod(0o444)
+    try:
+        r_ro = run_helper(empty_iio, ro_fb0, state_file, fast_sleep=True)
+        if r_ro.returncode != 0 or ro_fb0.read_bytes() != b"":
+            raise AssertionError(
+                f"non-writable fb0 failed: rc={r_ro.returncode} bytes={len(ro_fb0.read_bytes())}"
+            )
+    finally:
+        ro_fb0.chmod(0o644)
+
+    # 3. Malformed IIO sysfs (in_accel_x_raw="notanumber") fails closed before touching fb0.
+    bad_iio = matrix_dir / "iio-malformed"
+    bad_dev = bad_iio / "iio:device0"
+    bad_dev.mkdir(parents=True, exist_ok=True)
+    (bad_dev / "in_accel_x_raw").write_text("notanumber\n", encoding="utf-8")
+    (bad_dev / "in_accel_y_raw").write_text("0\n", encoding="utf-8")
+    fb0 = matrix_dir / "fb0"
+    fb0.write_bytes(b"")
+    r_bad_iio = run_helper(bad_iio, fb0, state_file)
+    if r_bad_iio.returncode == 0 or fb0.read_bytes() != b"":
+        raise AssertionError(
+            f"malformed IIO expected non-zero fail-closed with empty fb0, "
+            f"got rc={r_bad_iio.returncode}, fb0_bytes={len(fb0.read_bytes())}"
+        )
+
+    # 4. Empty QUACK_IIO_DIR falls back to saved state file (portrait) and default (landscape).
+    fb0.write_bytes(b"")
+    state_file.write_text("portrait\n", encoding="utf-8")
+    r_empty_port = run_helper(empty_iio, fb0, state_file)
+    if r_empty_port.returncode != 0 or fb0.read_bytes() != want_portrait:
+        raise AssertionError("empty QUACK_IIO_DIR did not fall back to portrait state file")
+
+    fb0.write_bytes(b"")
+    state_file.unlink(missing_ok=True)
+    r_empty_def = run_helper(empty_iio, fb0, state_file)
+    if r_empty_def.returncode != 0 or fb0.read_bytes() != want_landscape:
+        raise AssertionError("empty QUACK_IIO_DIR without state did not default to landscape")
+
+    # 5. qemu-virt 1280x800 fb0-only payload delivery (exact 4,096,000-byte match).
+    fb0.write_bytes(b"")
+    r_qemu = run_helper(empty_iio, fb0, state_file, use_boot_dir=fb0_only_dir)
+    got_qemu = fb0.read_bytes()
+    if r_qemu.returncode != 0 or len(got_qemu) != 4_096_000 or got_qemu != want_qemu_fb0:
+        raise AssertionError(
+            f"qemu-virt 1280x800 fb0-only delivery mismatch: rc={r_qemu.returncode}, len={len(got_qemu)}"
+        )
+
+    return "missing/ro fb0 exit 0, malformed IIO fail-closed, empty IIO fallback, qemu-virt 4,096,000 B ok"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -922,6 +1461,9 @@ def main() -> int:
         except Exception as exc:
             results.append(CheckResult("6. QuackOS migrate + board dry-run", "FAIL", 0.0, str(exc)))
         run_check("7. quackfetch + SSH MOTD guard", lambda: check_quackfetch_and_ssh_motd(tmp))
+        run_check("8. Migrations replay & root safety", lambda: check_migrations_replay_and_root_safety(tmp))
+        run_check("9. Static shell & privilege guards", lambda: check_static_shell_and_privilege_guards(tmp))
+        run_check("10. Hardware/sysfs failure matrix", lambda: check_hardware_sysfs_failure_matrix(tmp))
     finally:
         if args.keep_tmp:
             print(f"[info] kept tmpdir: {tmp}")

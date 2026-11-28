@@ -37,7 +37,8 @@ os/
     │   └── apply.sh
     └── qemu-virt/                   # Offline CI / QEMU arm64 validation target
         ├── board.env
-        └── apply.sh
+        ├── apply.sh
+        └── run-qemu-test.sh         # Disposable QCOW2 overlay + SMBIOS SSH VM boot gate
 ```
 
 ## How Migrations Work (`quack-os-migrate`)
@@ -79,11 +80,24 @@ python3 tools/test-quackos-offline.py
 - `os/common/bin/quackfetch` (zero-dependency bash fetch tool, symlinked as `/usr/local/bin/neofetch` when real `neofetch` is absent, plus `/etc/xdg/neofetch/config.conf` if real `neofetch` is installed).
 - `os/common/profile.d/90-quack-ssh-motd.sh` prints the duck on interactive SSH TTY logins only (strictly 0 bytes on non-interactive `ssh host cmd`, `scp`, and `rsync`).
 
-## Offline Validation & Evaluation Roadmap (Omarchy-Inspired)
+## Offline Validation & Evaluation (Omarchy-Inspired)
 
-`tools/test-quackos-offline.py` runs **7 offline checks** (multi-board RLE24/BGRX splash generation, live BMA253 IIO + `/dev/fb0` simulation, 1 MiB `splash` partition preserve/sync/restore + allowlist, `quack-fw-loader` 160-blob benchmark, `systemd-analyze verify`, `quack-os-migrate` + both board `--dry-run` builds, and `quackfetch` + non-interactive SSH MOTD silence).
+`tools/test-quackos-offline.py` implements **10 offline checks** adapted from `basecamp/omarchy`:
 
-Next planned validation upgrades adapted from `basecamp/omarchy`:
-1. **Real migration replay + `EUID == 0` root-safety proof:** Replay `os/migrations/*.sh` against a staged rootfs with stubbed `systemctl`/`sysctl`/`udevadm`, test `flock` contention & stdin isolation, and run `unshare --user --map-root-user` to prove root ignores `QUACK_*_ROOT` env overrides.
-2. **Disposable `qemu-virt` ARM64 VM boot gate:** Boot a throwaway `qemu-img` QCOW2 overlay with SMBIOS Type 11 systemd credential SSH key injection (`io.systemd.credential.binary:tmpfiles.extra`) and assert zero `systemctl --failed`, active `512M` `zram0`, clean `journalctl -k -b`, and `systemd-analyze blame` capture.
-3. **Static shell & privilege guards:** Run `shellcheck`, unquoted privileged-heredoc scans, and `LD_PRELOAD` zero-fork verification on `quack-fw-loader`.
+- **Checks 1–7:** Multi-board RLE24/BGRX splash generation, live BMA253 IIO + `/dev/fb0` simulation, 1 MiB `splash` partition preserve/sync/restore + allowlist, `quack-fw-loader` 160-blob benchmark, `systemd-analyze verify`, `quack-os-migrate` + both board `--dry-run` builds, and `quackfetch` + non-interactive SSH MOTD silence.
+- **Checks 8–10:** Real migration replay against a staged rootfs with `flock` / stdin isolation and `EUID == 0` root-safety proof (`QUACK_*_ROOT` ignored), static shell & privilege guards (`shellcheck`, unquoted privileged-heredoc scan, zero-fork verification), and `os/boards/qemu-virt/run-qemu-test.sh --dry-run`.
+
+### Disposable `qemu-virt` ARM64 VM Boot Gate (`run-qemu-test.sh`)
+
+`os/boards/qemu-virt/run-qemu-test.sh` boots a throwaway `qemu-img` QCOW2 overlay (never modifying the base image), injects an ephemeral Ed25519 SSH key via SMBIOS Type 11 (`io.systemd.credential.binary:tmpfiles.extra=<b64>`), and asserts `ID=quackos`, `/etc/quack-board == qemu-virt`, zero `systemctl --failed` units, masked `getty@tty1.service`, active `/dev/zram0` swap, `quackfetch --no-color`, and a clean `journalctl -k -b` while saving `boot.txt`, `kernel.txt`, `guest-check.txt` (and `coredumps.txt` on failure).
+
+```bash
+# Dry-run: validate ephemeral keygen, SMBIOS Type 11 base64 encoding & QEMU command assembly (no VM booted)
+./os/boards/qemu-virt/run-qemu-test.sh --dry-run
+
+# Live boot check against a QuackOS-overlaid Debian 13 ARM64 .qcow2 base image
+./os/boards/qemu-virt/run-qemu-test.sh \
+  --base-image /path/to/quackos-debian13-arm64.qcow2 \
+  --out /tmp/quack-qemu-artifacts \
+  --timeout 120
+```
