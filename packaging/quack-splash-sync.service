@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Privilege-isolated oneshot triggered by quack-splash-sync.path.
+# Reads the single-line orientation written by unprivileged home-companion and
+# strictly allowlists landscape|portrait before exec'ing quack-splash-sync.
+
+[Unit]
+Description=Project Quack boot splash orientation sync
+ConditionPathIsDirectory=/usr/share/quack/boot
+ConditionPathExists=/var/lib/home-companion/settled-orientation
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'o=$(head -n 1 /var/lib/home-companion/settled-orientation 2>/dev/null | tr -d " \t\r\n"); case "$o" in landscape|portrait) exec /usr/local/sbin/quack-splash-sync "$o" ;; *) exit 0 ;; esac'
+TimeoutStartSec=30
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+LockPersonality=yes
+SystemCallArchitectures=native

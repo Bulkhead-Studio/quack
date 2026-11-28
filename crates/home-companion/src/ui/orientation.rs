@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 /// Default runtime state file read by `packaging/quack-camera-publisher`.
 pub const CAMERA_ORIENTATION_FILE: &str = "/run/quack-camera/orientation";
 
+/// Default persistent state file watched by `packaging/quack-splash-sync.path` (ADR 0033).
+pub const SETTLED_ORIENTATION_FILE: &str = "/var/lib/home-companion/settled-orientation";
+
 /// Declarative per-board display and accelerometer orientation profile (ADR 0013, ADR 0017).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -368,6 +371,42 @@ pub fn write_camera_orientation_file(path: &Path, stance: &str) {
     }
 }
 
+/// Persist the settled orientation stance (`"portrait"` or `"landscape"`) atomically so
+/// `quack-splash-sync.path` can update `aboot`'s splash partition without giving `home-companion`
+/// root privileges (ADR 0033). Returns `true` only when the on-disk value changed (idempotent
+/// no-op when unchanged to avoid unnecessary eMMC writes).
+/// Always call from a background worker thread, never the Slint UI thread.
+pub fn write_settled_orientation_file(path: &Path, stance: &str) -> bool {
+    use std::io::Write;
+
+    let value = if stance.trim().eq_ignore_ascii_case("portrait") {
+        "portrait\n"
+    } else {
+        "landscape\n"
+    };
+    if let Ok(existing) = std::fs::read_to_string(path)
+        && existing == value
+    {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !parent.as_os_str().is_empty() && !parent.exists() && std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let tmp: PathBuf = parent.join(".settled-orientation.tmp");
+    let Ok(mut file) = std::fs::File::create(&tmp) else {
+        return false;
+    };
+    if file.write_all(value.as_bytes()).is_err() || file.sync_all().is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    drop(file);
+    std::fs::rename(&tmp, path).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +518,43 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "portrait\n");
         write_camera_orientation_file(&p, "landscape");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "landscape\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_settled_orientation_file_is_idempotent_and_atomic() {
+        let dir = std::env::temp_dir().join(format!("quack-settled-orient-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settled-orientation");
+
+        assert!(write_settled_orientation_file(&p, "landscape"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "landscape\n");
+        assert!(!dir.join(".settled-orientation.tmp").exists());
+
+        #[cfg(unix)]
+        let ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&p).unwrap().ino()
+        };
+
+        // Writing the same stance is a strict no-op (returns false, zero eMMC wear).
+        assert!(!write_settled_orientation_file(&p, "landscape"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().ino(), ino_before);
+        }
+
+        // Flipping to portrait atomically replaces the file and returns true.
+        assert!(write_settled_orientation_file(&p, "portrait"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "portrait\n");
+        assert!(!write_settled_orientation_file(&p, "portrait"));
+
+        // Flipping back to landscape updates again.
+        assert!(write_settled_orientation_file(&p, "landscape"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "landscape\n");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

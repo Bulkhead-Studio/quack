@@ -26,8 +26,8 @@ use slint::{LogicalPosition, Timer, TimerMode};
 use super::Screen;
 use super::backlight::WakeSource;
 use super::orientation::{
-    BoardOrientationProfile, CAMERA_ORIENTATION_FILE, SharedOrientation,
-    write_camera_orientation_file,
+    BoardOrientationProfile, CAMERA_ORIENTATION_FILE, SETTLED_ORIENTATION_FILE, SharedOrientation,
+    write_camera_orientation_file, write_settled_orientation_file,
 };
 use super::platform_fb::{self, Framebuffer, Output, VtGuard};
 use super::screen::{Ui, UiOptions, save_png};
@@ -393,6 +393,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         let initial_stance = orientation.stance_name();
         std::thread::spawn(move || {
             write_camera_orientation_file(Path::new(CAMERA_ORIENTATION_FILE), initial_stance);
+            write_settled_orientation_file(Path::new(SETTLED_ORIENTATION_FILE), initial_stance);
         });
         let mut driver = crate::quack_bridge::QuackUiDriver::new(
             controller,
@@ -557,6 +558,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                     );
                     std::thread::spawn(move || {
                         write_camera_orientation_file(Path::new(CAMERA_ORIENTATION_FILE), stance);
+                        write_settled_orientation_file(Path::new(SETTLED_ORIENTATION_FILE), stance);
                     });
                     log::info!(
                         event = "orientation_applied",

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Strip documentation, manpages, and non-English locales on package installs/upgrades.
+
+path-exclude=/usr/share/doc/*
+path-exclude=/usr/share/man/*
+path-exclude=/usr/share/locale/*
+
+path-include=/usr/share/doc/*/copyright
+path-include=/usr/share/locale/en*

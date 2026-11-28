@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Configures a 512 MiB lzo-rle (zstd/lz4 fallback) zram swap device + THP=madvise + zswap=N for QuackOS.
+
+[Unit]
+Description=Project Quack compressed zram swap
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '[ -w /sys/kernel/mm/transparent_hugepage/enabled ] && printf "madvise" > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true; [ -w /sys/module/zswap/parameters/enabled ] && printf "N" > /sys/module/zswap/parameters/enabled 2>/dev/null || true; modprobe -q zram 2>/dev/null || true; [ -e /sys/block/zram0 ] && [ -e /dev/zram0 ] || exit 0; if grep -q "^/dev/zram0 " /proc/swaps 2>/dev/null; then exit 0; fi; printf "lzo-rle" > /sys/block/zram0/comp_algorithm 2>/dev/null || printf "zstd" > /sys/block/zram0/comp_algorithm 2>/dev/null || printf "lz4" > /sys/block/zram0/comp_algorithm 2>/dev/null || true; printf "536870912" > /sys/block/zram0/disksize; mkswap /dev/zram0 >/dev/null; swapon -p 100 /dev/zram0'
+ExecStop=/bin/sh -c 'swapoff /dev/zram0 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target

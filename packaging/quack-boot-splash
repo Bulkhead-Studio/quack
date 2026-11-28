@@ -1,0 +1,65 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Early-boot /dev/fb0 splash helper for Project Quack (Reference Board #1: 800x1280 BGRX).
+# Reads live Bosch BMA253 accelerometer (/sys/bus/iio/devices/iio:device*/in_accel_*_raw)
+# to choose landscape vs portrait and streams the pixel-aligned Pure Monolith Duck to /dev/fb0
+# before home-companion takes DRM master. Zero Python, zero external dependencies.
+
+set -eu
+
+BOOT_DIR="${QUACK_BOOT_DIR:-/usr/share/quack/boot}"
+STATE_FILE="${QUACK_ORIENT_STATE:-/var/lib/quack/boot/last-orientation}"
+FB_DEV="${QUACK_FB_DEV:-/dev/fb0}"
+IIO_DIR="${QUACK_IIO_DIR:-/sys/bus/iio/devices}"
+
+# Wait briefly for /dev/fb0 to appear after msm DRM probes (up to 5 s).
+i=0
+while [ ! -w "$FB_DEV" ] && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+[ -w "$FB_DEV" ] || exit 0
+
+# Silence console cursor on tty1 if present.
+if [ -w /sys/class/graphics/fbcon/cursor_blink ]; then
+    printf '0' > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
+fi
+
+detect_orientation() {
+    # Scan Linux IIO devices for an accelerometer exposing raw X and Y channels.
+    for dev in "$IIO_DIR"/iio:device*; do
+        [ -r "$dev/in_accel_x_raw" ] && [ -r "$dev/in_accel_y_raw" ] || continue
+        ax=$(cat "$dev/in_accel_x_raw" 2>/dev/null || echo 0)
+        ay=$(cat "$dev/in_accel_y_raw" 2>/dev/null || echo 0)
+        # Integer absolute values (POSIX sh arithmetic)
+        abs_x=$(( ax < 0 ? -ax : ax ))
+        abs_y=$(( ay < 0 ? -ay : ay ))
+        # Require a clear dominant gravity axis (> 150 raw counts ≈ 2.9 m/s^2 on BMA253)
+        if [ "$abs_y" -gt "$abs_x" ] && [ "$abs_y" -gt 150 ]; then
+            echo "portrait"
+            return 0
+        elif [ "$abs_x" -ge "$abs_y" ] && [ "$abs_x" -gt 150 ]; then
+            echo "landscape"
+            return 0
+        fi
+    done
+
+    # Fallback to last settled orientation persisted by quack-splash-sync.
+    if [ -r "$STATE_FILE" ]; then
+        saved=$(tr -d ' \r\n' < "$STATE_FILE" 2>/dev/null || true)
+        if [ "$saved" = "portrait" ] || [ "$saved" = "landscape" ]; then
+            echo "$saved"
+            return 0
+        fi
+    fi
+
+    echo "landscape"
+}
+
+ORIENT=$(detect_orientation)
+IMG="$BOOT_DIR/fb0-$ORIENT.bgrx.gz"
+[ -r "$IMG" ] || exit 0
+
+gzip -dc "$IMG" > "$FB_DEV" 2>/dev/null || true

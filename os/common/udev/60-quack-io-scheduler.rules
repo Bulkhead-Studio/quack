@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Use low-latency kyber I/O scheduler on non-rotational flash/virtual block devices.
+
+ACTION=="add|change", KERNEL=="nvme[0-9]*|sd[a-z]|mmcblk[0-9]*|vd[a-z]", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="kyber"

@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Idempotent sequential OS migration runner for QuackOS (ADR 0033).
+# Acquires a non-blocking flock on an inherited file descriptor, validates
+# migration filenames strictly, executes pending NNNN-*.sh scripts in order,
+# atomically records completion markers, and honors EX_TEMPFAIL (75) deferrals.
+
+set -euo pipefail
+
+MIGRATIONS_DIR="/usr/share/quack/os/migrations"
+STATE_DIR="/var/lib/quack/os-migrations"
+LOCK_FILE="/run/quack-os-migrate.lock"
+FIRST_INSTALL=0
+DRY_RUN=0
+
+usage() {
+    cat <<'EOF'
+Usage: quack-os-migrate [options]
+
+Options:
+  --migrations-dir <dir>   Directory of NNNN-*.sh migrations (default: /usr/share/quack/os/migrations)
+  --state-dir <dir>        Directory for completion markers (default: /var/lib/quack/os-migrations)
+  --lock-file <path>       Lock file path for flock -n (default: /run/quack-os-migrate.lock)
+  --first-install          Seed markers for all shipped migrations without executing them
+  --dry-run                Print actions without executing migrations or writing markers
+  -h, --help               Show this help text
+EOF
+}
+
+log() {
+    printf '[quack-os-migrate] %s\n' "$*"
+}
+
+warn() {
+    printf '[quack-os-migrate] WARN: %s\n' "$*" >&2
+}
+
+die() {
+    printf '[quack-os-migrate] ERROR: %s\n' "$*" >&2
+    exit "${2:-1}"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --migrations-dir)
+            [ $# -ge 2 ] || die "--migrations-dir requires a value" 2
+            MIGRATIONS_DIR="$2"
+            shift 2
+            ;;
+        --migrations-dir=*)
+            MIGRATIONS_DIR="${1#*=}"
+            shift
+            ;;
+        --state-dir)
+            [ $# -ge 2 ] || die "--state-dir requires a value" 2
+            STATE_DIR="$2"
+            shift 2
+            ;;
+        --state-dir=*)
+            STATE_DIR="${1#*=}"
+            shift
+            ;;
+        --lock-file)
+            [ $# -ge 2 ] || die "--lock-file requires a value" 2
+            LOCK_FILE="$2"
+            shift 2
+            ;;
+        --lock-file=*)
+            LOCK_FILE="${1#*=}"
+            shift
+            ;;
+        --first-install)
+            FIRST_INSTALL=1
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "unknown argument: $1" 2
+            ;;
+    esac
+done
+
+# Security invariant (ADR 0033): ignore test-fixture root overrides when running as root.
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    unset QUACK_TARGET_ROOT || true
+fi
+
+[ -d "$MIGRATIONS_DIR" ] || die "migrations directory not found: $MIGRATIONS_DIR"
+
+# Acquire non-blocking flock on an inherited file descriptor (never a PID file).
+mkdir -p "$(dirname "$LOCK_FILE")"
+exec {LOCK_FD}>"$LOCK_FILE"
+if ! flock -n "$LOCK_FD"; then
+    die "another migration run is already holding lock: $LOCK_FILE"
+fi
+
+# Collect and strictly validate migration filenames.
+shopt -s nullglob
+raw_entries=("$MIGRATIONS_DIR"/*)
+shopt -u nullglob
+
+valid_names=()
+for entry in "${raw_entries[@]}"; do
+    name="$(basename "$entry")"
+    if [[ "$name" == *"/"* || "$name" == *".."* ]]; then
+        die "unsafe migration path component: $name"
+    fi
+    if [ -L "$entry" ] || [ ! -f "$entry" ]; then
+        die "migration entry must be a regular non-symlink file: $name"
+    fi
+    if ! [[ "$name" =~ ^[0-9]{4}-[a-z0-9._-]+\.sh$ ]]; then
+        die "invalid migration filename (expected ^[0-9]{4}-[a-z0-9._-]+\\.sh$): $name"
+    fi
+    valid_names+=("$name")
+done
+
+if [ "${#valid_names[@]}" -eq 0 ]; then
+    log "no migrations found in $MIGRATIONS_DIR"
+    exit 0
+fi
+
+mapfile -t sorted_names < <(printf '%s\n' "${valid_names[@]}" | LC_ALL=C sort)
+
+if [ "$DRY_RUN" -eq 0 ]; then
+    mkdir -p "$STATE_DIR"
+    chmod 0755 "$STATE_DIR"
+fi
+
+mark_applied() {
+    local name="$1"
+    local marker="$STATE_DIR/$name"
+    local tmp
+    tmp="$(mktemp "$STATE_DIR/.${name}.tmp.XXXXXX")"
+    date -u +"%Y-%m-%dT%H:%M:%SZ" > "$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$marker"
+}
+
+if [ "$FIRST_INSTALL" -eq 1 ]; then
+    seeded=0
+    for name in "${sorted_names[@]}"; do
+        marker="$STATE_DIR/$name"
+        if [ -e "$marker" ]; then
+            continue
+        fi
+        if [ "$DRY_RUN" -eq 1 ]; then
+            log "[dry-run] would seed migration marker: $name"
+        else
+            mark_applied "$name"
+            log "seeded migration marker: $name"
+        fi
+        seeded=$((seeded + 1))
+    done
+    log "first-install complete (seeded $seeded, total ${#sorted_names[@]})"
+    exit 0
+fi
+
+applied=0
+skipped=0
+for name in "${sorted_names[@]}"; do
+    marker="$STATE_DIR/$name"
+    if [ -e "$marker" ]; then
+        skipped=$((skipped + 1))
+        continue
+    fi
+
+    script="$MIGRATIONS_DIR/$name"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "[dry-run] would run migration: $name"
+        continue
+    fi
+
+    log "running migration: $name"
+    rc=0
+    bash -euo pipefail "$script" || rc=$?
+
+    if [ "$rc" -eq 0 ]; then
+        mark_applied "$name"
+        log "applied migration: $name"
+        applied=$((applied + 1))
+    elif [ "$rc" -eq 75 ]; then
+        warn "migration deferred (EX_TEMPFAIL=75): $name — stopping queue for retry on next run"
+        exit 75
+    else
+        die "migration $name failed with exit code $rc" "$rc"
+    fi
+done
+
+log "migration run complete (applied $applied, skipped $skipped)"

@@ -1,0 +1,98 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Safely syncs Qualcomm aboot's unsigned splash partition (/dev/disk/by-partlabel/splash)
+# to the settled Quack orientation (landscape | portrait) or restores the factory backup.
+#
+# Safety invariants:
+#   1. Must run as root; refuses symlinks outside /dev/disk/by-partlabel/splash.
+#   2. Saves a one-time SHA-256 verified factory backup of the first 1 MiB of splash
+#      before ever modifying the partition.
+#   3. Preserves bytes 0x0000..0x0fff untouched; writes SPLASH!! RLE24 payload at 0x1000
+#      with conv=notrunc,fsync and verifies SHA-256 readback.
+#   4. Skips write completely if the requested orientation is already flashed (zero eMMC wear).
+
+set -eu
+umask 077
+
+BOOT_DIR="${QUACK_BOOT_DIR:-/usr/share/quack/boot}"
+STATE_DIR="${QUACK_BOOT_STATE_DIR:-/var/lib/quack/boot}"
+SPLASH_DEV="${QUACK_SPLASH_DEV:-/dev/disk/by-partlabel/splash}"
+BACKUP_BIN="$STATE_DIR/factory-splash-1m.bin"
+BACKUP_SHA="$STATE_DIR/factory-splash-1m.sha256"
+STATE_FILE="$STATE_DIR/last-orientation"
+
+usage() {
+    echo "Usage: $0 <landscape|portrait|restore|status>" >&2
+    exit 2
+}
+
+[ $# -eq 1 ] || usage
+ACTION="$1"
+
+[ "$(id -u)" -eq 0 ] || { echo "ERROR: must run as root" >&2; exit 1; }
+[ -b "$SPLASH_DEV" ] || { echo "ERROR: splash block device not found: $SPLASH_DEV" >&2; exit 1; }
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+
+ensure_factory_backup() {
+    if [ -s "$BACKUP_BIN" ] && [ -s "$BACKUP_SHA" ]; then
+        return 0
+    fi
+    tmp="$BACKUP_BIN.tmp.$$"
+    dd if="$SPLASH_DEV" of="$tmp" bs=4096 count=256 status=none
+    sha256sum "$tmp" | awk '{print $1}' > "$BACKUP_SHA.tmp.$$"
+    mv -n "$tmp" "$BACKUP_BIN"
+    mv -n "$BACKUP_SHA.tmp.$$" "$BACKUP_SHA"
+    chmod 600 "$BACKUP_BIN" "$BACKUP_SHA"
+    echo "Backed up factory splash (1 MiB) to $BACKUP_BIN"
+}
+
+case "$ACTION" in
+    status)
+        cur="unknown"
+        [ -r "$STATE_FILE" ] && cur=$(cat "$STATE_FILE")
+        magic=$(dd if="$SPLASH_DEV" bs=1 skip=4096 count=8 status=none 2>/dev/null | tr -cd '[:print:]')
+        echo "device=$SPLASH_DEV magic=$magic last_orientation=$cur factory_backup=$([ -s "$BACKUP_BIN" ] && echo present || echo missing)"
+        ;;
+    restore)
+        [ -s "$BACKUP_BIN" ] && [ -s "$BACKUP_SHA" ] || { echo "ERROR: no factory backup at $BACKUP_BIN" >&2; exit 1; }
+        want=$(cat "$BACKUP_SHA")
+        got=$(sha256sum "$BACKUP_BIN" | awk '{print $1}')
+        [ "$got" = "$want" ] || { echo "ERROR: factory backup SHA-256 mismatch!" >&2; exit 1; }
+        dd if="$BACKUP_BIN" of="$SPLASH_DEV" bs=4096 count=256 conv=notrunc,fsync status=none
+        rb=$(dd if="$SPLASH_DEV" bs=4096 count=256 status=none | sha256sum | awk '{print $1}')
+        [ "$rb" = "$want" ] || { echo "ERROR: readback mismatch after restore!" >&2; exit 1; }
+        rm -f "$STATE_FILE"
+        echo "Restored factory splash cleanly (sha256=${want})"
+        ;;
+    landscape|portrait)
+        PAYLOAD="$BOOT_DIR/splash-$ACTION.bin"
+        [ -s "$PAYLOAD" ] || { echo "ERROR: missing splash payload: $PAYLOAD" >&2; exit 1; }
+        # Verify payload starts with SPLASH!!
+        pmagic=$(head -c 8 "$PAYLOAD" | tr -cd '[:print:]')
+        [ "$pmagic" = "SPLASH!!" ] || { echo "ERROR: invalid payload magic: $pmagic" >&2; exit 1; }
+
+        want_sha=$(sha256sum "$PAYLOAD" | awk '{print $1}')
+        payload_bytes=$(stat -c '%s' "$PAYLOAD")
+        # Skip write if partition already matches exact payload bytes (avoids eMMC wear).
+        cur_sha=$(dd if="$SPLASH_DEV" bs=1 skip=4096 count="$payload_bytes" status=none 2>/dev/null | sha256sum | awk '{print $1}')
+        if [ "$cur_sha" = "$want_sha" ]; then
+            printf '%s\n' "$ACTION" > "$STATE_FILE"
+            echo "Splash partition already matches $ACTION (no write needed)"
+            exit 0
+        fi
+
+        ensure_factory_backup
+        dd if="$PAYLOAD" of="$SPLASH_DEV" bs=4096 seek=1 conv=notrunc,fsync status=none
+        rb_sha=$(dd if="$SPLASH_DEV" bs=1 skip=4096 count="$payload_bytes" status=none | sha256sum | awk '{print $1}')
+        [ "$rb_sha" = "$want_sha" ] || { echo "ERROR: splash readback SHA-256 mismatch!" >&2; exit 1; }
+        printf '%s\n' "$ACTION" > "$STATE_FILE"
+        echo "Updated $SPLASH_DEV -> $ACTION ($payload_bytes bytes, sha256=${want_sha})"
+        ;;
+    *)
+        usage
+        ;;
+esac

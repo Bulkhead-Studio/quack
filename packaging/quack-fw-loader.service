@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Single-process native firmware loader replacing msm-firmware-loader.sh.
+# Mounts modem, apnhlos, bluetooth, and persist partitions read-only under
+# /lib/firmware/msm-firmware-loader/mnt, links blobs into .../target, and writes
+# that directory to /sys/module/firmware_class/parameters/path before udev runs.
+
+[Unit]
+Description=Qualcomm firmware from the modem and persist partitions (quack-fw-loader)
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=systemd-udevd.service systemd-udev-trigger.service sysinit.target
+Conflicts=shutdown.target
+ConditionPathIsDirectory=/lib/firmware/msm-firmware-loader
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/quack-fw-loader
+
+[Install]
+WantedBy=sysinit.target
