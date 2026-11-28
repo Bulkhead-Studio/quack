@@ -2749,4 +2749,29 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn loads_brand_startup_rig_and_renders_ivory_monolith() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand/startup");
+        let rig = LoadedRig::load(&dir).expect("brand/startup/rig.json must load cleanly");
+        assert_eq!(rig.manifest.id, "startup");
+        assert!(rig.manifest.clips.contains_key("wake"));
+        assert!(rig.manifest.clips.contains_key("idle"));
+        assert!(rig.manifest.clips.contains_key("sleep"));
+
+        let mut player = RigPlayer::new(rig);
+        player.set_clip("wake", 0.0);
+        let rgba = player
+            .render_rgba(0.25, 256, 256, Some(Rgb(0, 0, 0)), 0.25)
+            .expect("startup rig must render cleanly");
+        // Verify warm-ivory duck pixels are present on pure #000000 obsidian.
+        let bright_pixels = rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 200 && px[1] > 200 && px[2] > 190)
+            .count();
+        assert!(
+            bright_pixels > 5_000,
+            "expected visible ivory duck silhouette, got {bright_pixels} bright pixels"
+        );
+    }
 }

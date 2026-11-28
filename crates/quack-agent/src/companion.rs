@@ -76,6 +76,10 @@ const APP_CSS: &str = include_str!("companion_web/app.css");
 const APP_JS: &str = include_str!("companion_web/app.js");
 const MANIFEST_JSON: &str = include_str!("companion_web/manifest.json");
 const ICON_SVG: &str = include_str!("companion_web/icon.svg");
+const FAVICON_ICO: &[u8] = include_bytes!("companion_web/favicon.ico");
+const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("companion_web/apple-touch-icon.png");
+const ICON_192_PNG: &[u8] = include_bytes!("companion_web/icon-192.png");
+const ICON_512_PNG: &[u8] = include_bytes!("companion_web/icon-512.png");
 
 const CSP_HTML: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'";
 
@@ -1219,6 +1223,26 @@ async fn dispatch_request(
             "/icon.svg" => Some(HttpResponse::static_asset(
                 "image/svg+xml; charset=utf-8",
                 ICON_SVG.as_bytes(),
+                false,
+            )),
+            "/favicon.ico" => Some(HttpResponse::static_asset(
+                "image/x-icon",
+                FAVICON_ICO,
+                false,
+            )),
+            "/apple-touch-icon.png" => Some(HttpResponse::static_asset(
+                "image/png",
+                APPLE_TOUCH_ICON_PNG,
+                false,
+            )),
+            "/icon-192.png" => Some(HttpResponse::static_asset(
+                "image/png",
+                ICON_192_PNG,
+                false,
+            )),
+            "/icon-512.png" => Some(HttpResponse::static_asset(
+                "image/png",
+                ICON_512_PNG,
                 false,
             )),
             _ => None,
@@ -5400,5 +5424,47 @@ mod tests {
 
         handle_a.shutdown();
         handle_b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn serves_brand_favicon_and_pwa_icons() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        let cases = [
+            ("/icon.svg", "image/svg+xml", b"<svg".as_slice()),
+            ("/favicon.ico", "image/x-icon", &[0x00, 0x00, 0x01, 0x00]),
+            (
+                "/apple-touch-icon.png",
+                "image/png",
+                &[0x89, b'P', b'N', b'G'],
+            ),
+            ("/icon-192.png", "image/png", &[0x89, b'P', b'N', b'G']),
+            ("/icon-512.png", "image/png", &[0x89, b'P', b'N', b'G']),
+            ("/manifest.json", "application/manifest+json", b"{".as_slice()),
+        ];
+
+        for (path, expected_ct, magic) in cases {
+            let r = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), 200, "{path} must return 200");
+            let ct = r
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                ct.starts_with(expected_ct),
+                "{path} content-type `{ct}` should start with `{expected_ct}`"
+            );
+            let bytes = r.bytes().await.unwrap();
+            assert!(
+                bytes.starts_with(magic),
+                "{path} payload missing expected magic prefix"
+            );
+        }
+
+        handle.shutdown();
     }
 }

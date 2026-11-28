@@ -18,8 +18,17 @@ thinking is Home Assistant's: its pipeline (speech-to-text, conversation agent, 
 `home-companion-brain` lends that agent tools over MCP (memory, reminders, shopping list, the house with safety gates).
 **Lightness first**: RAM, CPU and dependencies are measured on a 2 GB arm64 device.
 
-How it is built and why: [docs/design.md](docs/design.md); the screen: [docs/ui.md](docs/ui.md). A ready task for a
+How it is built and why: [docs/design.md](docs/design.md); the screen: [docs/ui.md](docs/ui.md); brand identity & cross-surface design language: **[DESIGN.md](DESIGN.md)**. A ready task for a
 contributor or a coding assistant: [docs/android-port.md](docs/android-port.md).
+
+## Design Language & Brand Standards
+
+**[DESIGN.md](DESIGN.md)** and **[brand/tokens.json](brand/tokens.json)** are the single source of truth for Project Quack's visual, motion, and sonic identity across Slint, WPE Canvas, Companion PWA, iOS, and GitHub:
+
+- **Pure Monolith Duck (`brand/quack-mark.svg`):** Always one flat solid color—Warm Ivory (`#efe9df`) default on Obsidian (`#000000`), Ink (`#111216`) on Light/Print (`#f6f4ef`), or Warm Gold (`#d4ab63`) for active/accent stamps. Never add gradients, drop shadows, outlines, eye dots, water lines, or multi-color fills to the mark.
+- **Calm obsidian restraint:** Keep pure `#000000` default glass (`#03050d` only when characters are visible), borderless `Inter` Light default clock (`QuackMinimalClock`) + obsidian pill dock, title-case **`Quack`** wordmark (`Inter` 600, `-0.035em`), and **at most one warm-gold primary button per screen**.
+- **Motion & chime-only boot:** Target 60 fps (`<16.6 ms` UI-thread budget, still in `FocusMode::Sleep`). Startup welcome (`brand/startup/rig.json` + `brand/startup/chime.wav`) runs via `QuackRigPlayer` v1 with a quiet chime only—no spoken boot greeting.
+- **Zero asset drift:** Never hand-edit derived icons (`companion_web/icon*`, `favicon.ico`, iOS `AppIcon`, `brand/quack-banner.*`). Edit `brand/tokens.json` and run `./tools/sync-brand-assets.py` + `./tools/sync-brand-assets.py --check`.
 
 ## Open-Source Decoupling
 

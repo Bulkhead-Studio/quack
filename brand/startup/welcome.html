@@ -1,0 +1,113 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Quack</title>
+  <style>
+    :root {
+      --bg: #000000;
+      --ivory: #efe9df;
+      --gold: #d4ab63;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ivory);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+      transition: opacity 650ms cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    .stage.fade-out { opacity: 0; }
+    canvas {
+      width: min(300px, 42vmin);
+      height: min(300px, 42vmin);
+      display: block;
+    }
+    .wordmark {
+      margin-top: 10px;
+      font-size: 32px;
+      font-weight: 600;
+      letter-spacing: -0.035em;
+      color: var(--ivory);
+      opacity: 0;
+      transform: translateY(6px);
+      transition: opacity 520ms ease, transform 520ms cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    .wordmark.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <main class="stage" id="stage">
+    <canvas id="rig" width="512" height="512" aria-label="Quack"></canvas>
+    <div class="wordmark" id="wordmark">Quack</div>
+  </main>
+  <script src="../../web/rig-player.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      var canvas = document.getElementById("rig");
+      var wordmark = document.getElementById("wordmark");
+      var stage = document.getElementById("stage");
+      var player = new window.QuackRigPlayer(canvas, { background: "#000000" });
+
+      function playChimeOnly() {
+        if (window.quack && typeof window.quack.sfx === "function") {
+          window.quack.sfx("startup_chime");
+          return;
+        }
+        var audio = new Audio("chime.wav");
+        audio.volume = 0.85;
+        audio.play().catch(function () {});
+      }
+
+      player.load("rig.json").then(function () {
+        player.start();
+        player.setClip("wake");
+        playChimeOnly();
+        setTimeout(function () {
+          wordmark.classList.add("visible");
+          player.setClip("idle");
+        }, 220);
+        setTimeout(function () {
+          stage.classList.add("fade-out");
+          if (window.quack && typeof window.quack.emit === "function") {
+            window.quack.emit("state", { action: "startup_handoff" });
+          }
+        }, 1120);
+        setTimeout(function () {
+          if (window.quack && typeof window.quack.emit === "function") {
+            window.quack.emit("state", { action: "startup_complete" });
+          }
+        }, 1720);
+      });
+
+      stage.addEventListener("click", function () {
+        player.setClip("wake");
+        playChimeOnly();
+        setTimeout(function () { player.setClip("idle"); }, 850);
+      });
+    })();
+  </script>
+</body>
+</html>

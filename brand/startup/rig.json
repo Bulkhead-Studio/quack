@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "id": "startup",
+  "archetype": "extra",
+  "canvas": [
+    512,
+    512
+  ],
+  "content_box": [
+    24.0,
+    24.0,
+    488.0,
+    488.0
+  ],
+  "parts": {
+    "glow": {
+      "file": "rig/glow.webp",
+      "rect": [
+        0.0,
+        0.0,
+        512.0,
+        512.0
+      ]
+    },
+    "duck": {
+      "file": "rig/duck.webp",
+      "rect": [
+        0.0,
+        0.0,
+        512.0,
+        512.0
+      ]
+    }
+  },
+  "bones": [
+    {
+      "id": "root",
+      "parent": null,
+      "pivot": [
+        256.0,
+        256.0
+      ],
+      "z": 0
+    },
+    {
+      "id": "glow",
+      "parent": "root",
+      "pivot": [
+        256.0,
+        256.0
+      ],
+      "z": 1,
+      "part": "glow"
+    },
+    {
+      "id": "duck_form",
+      "parent": "root",
+      "pivot": [
+        264.0,
+        300.0
+      ],
+      "z": 2,
+      "part": "duck"
+    }
+  ],
+  "clips": {
+    "wake": {
+      "fps_cap": 60,
+      "duration": 0.9,
+      "loop": false,
+      "tracks": {
+        "glow": {
+          "scale_x_base": 1.08,
+          "scale_y_base": 1.08,
+          "scale_x_amp": 0.08,
+          "scale_y_amp": 0.08,
+          "scale_hz": 0.7,
+          "audio_scale_y": 0.25,
+          "alpha": 0.92
+        },
+        "duck_form": {
+          "dy_base": -4.0,
+          "dy_amp": 4.0,
+          "dy_hz": 0.8,
+          "scale_x_base": 1.02,
+          "scale_y_base": 1.02,
+          "audio_dy": -6.0,
+          "audio_scale_y": 0.03,
+          "audio_rot_deg": -1.6,
+          "alpha": 1.0
+        }
+      },
+      "fx": []
+    },
+    "idle": {
+      "fps_cap": 60,
+      "duration": 5.0,
+      "loop": true,
+      "tracks": {
+        "glow": {
+          "scale_x_base": 0.94,
+          "scale_y_base": 0.94,
+          "scale_x_amp": 0.06,
+          "scale_y_amp": 0.06,
+          "scale_hz": 0.2,
+          "audio_scale_y": 0.2,
+          "alpha": 0.55
+        },
+        "duck_form": {
+          "dy_amp": 3.0,
+          "dy_hz": 0.22,
+          "rot_amp": 0.9,
+          "rot_hz": 0.18,
+          "audio_dy": -5.0,
+          "audio_scale_y": 0.025,
+          "alpha": 1.0
+        }
+      },
+      "fx": []
+    },
+    "sleep": {
+      "fps_cap": 0,
+      "duration": 1.0,
+      "loop": true,
+      "tracks": {
+        "glow": {
+          "alpha": 0.0
+        },
+        "duck_form": {
+          "alpha": 1.0
+        }
+      },
+      "fx": []
+    }
+  }
+}
