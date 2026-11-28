@@ -110,6 +110,31 @@
               <button class="seg-btn" data-clock="night" type="button">Night</button>
             </div>
           </div>
+          <div class="mt-md">
+            <span class="label-text">Accent</span>
+            <div class="accent-swatches mt-xs" id="accent-controls" role="group" aria-label="Accent">
+              <button class="accent-swatch active" data-accent="ivory" type="button" title="Ivory" aria-label="Ivory" aria-pressed="true">
+                <span class="swatch-dot" style="--swatch:#efe9df"></span>
+                <span class="swatch-label">Ivory</span>
+              </button>
+              <button class="accent-swatch" data-accent="sage" type="button" title="Sage" aria-label="Sage" aria-pressed="false">
+                <span class="swatch-dot" style="--swatch:#7cc4a0"></span>
+                <span class="swatch-label">Sage</span>
+              </button>
+              <button class="accent-swatch" data-accent="glacier" type="button" title="Glacier" aria-label="Glacier" aria-pressed="false">
+                <span class="swatch-dot" style="--swatch:#84b8e8"></span>
+                <span class="swatch-label">Glacier</span>
+              </button>
+              <button class="accent-swatch" data-accent="amber" type="button" title="Amber" aria-label="Amber" aria-pressed="false">
+                <span class="swatch-dot" style="--swatch:#dfb46c"></span>
+                <span class="swatch-label">Amber</span>
+              </button>
+              <button class="accent-swatch" data-accent="terracotta" type="button" title="Terracotta" aria-label="Terracotta" aria-pressed="false">
+                <span class="swatch-dot" style="--swatch:#e0866c"></span>
+                <span class="swatch-label">Terracotta</span>
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="card">
@@ -412,19 +437,22 @@
           </div>
 
           <details id="backup-ha-details" class="backup-section mt-md">
-            <summary class="ha-summary">Automatic Home Assistant Backup</summary>
+            <summary class="ha-summary">Automatic Nightly Backup</summary>
             <p class="muted small mt-xs">
-              Generate a scoped read-only token so Home Assistant can pull encrypted backups nightly with ETag caching.
+              Generate a read-only sync token for scheduled encrypted backups on your local network.
             </p>
-            <button id="btn-backup-pull-token" class="btn btn-secondary btn-sm mt-xs" type="button">Generate HA Pull Token</button>
+            <button id="btn-backup-pull-token" class="btn btn-secondary btn-sm mt-xs" type="button">Generate Sync Token</button>
             <div id="backup-ha-token-panel" class="backup-secret-box hidden mt-sm">
-              <div class="muted small">One-time read-only pull token (rotates any previous token):</div>
+              <div class="muted small">One-time read-only pull token (replaces any previous token):</div>
               <code id="backup-pull-token-value" class="secret-code"></code>
               <div class="row gap-xs wrap mt-xs">
                 <button id="btn-backup-copy-token" class="btn btn-secondary btn-sm" type="button">Copy Token</button>
                 <button id="btn-backup-copy-snippet" class="btn btn-primary btn-sm" type="button">Copy HA Snippet</button>
               </div>
-              <pre id="backup-ha-snippet" class="code-snippet mt-sm"></pre>
+              <details class="mt-sm">
+                <summary class="ha-summary">Advanced: Home Assistant Automation</summary>
+                <pre id="backup-ha-snippet" class="code-snippet mt-xs"></pre>
+              </details>
             </div>
           </details>
 

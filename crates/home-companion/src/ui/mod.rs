@@ -815,6 +815,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_job_dismiss_clicked(&self, f: impl Fn(String) + 'static);
     fn set_clock_face(&self, face: &str);
     fn get_clock_face(&self) -> String;
+    fn set_accent_preset(&self, preset: &str);
     fn set_apps_layout(&self, layout: &str);
     fn get_apps_layout(&self) -> String;
     fn on_apps_layout_changed(&self, f: impl Fn(String) + 'static);
@@ -2679,6 +2680,9 @@ macro_rules! impl_screen {
             }
             fn get_clock_face(&self) -> String {
                 $m::CompanionWindow::get_clock_face(self).into()
+            }
+            fn set_accent_preset(&self, preset: &str) {
+                $m::CompanionWindow::set_accent_preset(self, preset.into())
             }
             fn set_apps_layout(&self, layout: &str) {
                 $m::CompanionWindow::set_apps_layout(self, layout.into())

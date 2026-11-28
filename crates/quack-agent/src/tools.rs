@@ -50,10 +50,10 @@ use crate::sounds_pipeline::{
     ReadyPreference, SoundsPipeline, VisualProvider, validate_wav_bytes,
 };
 use crate::state::{
-    ClockFace, DisplayOrientationSnapshot, FocusMode, HomeAdapter, HomeEntity, LauncherMode,
-    LayoutProposal, LocaleConfig, MAX_ACTIVE_WAKE_WORDS, OrientationMode, SettingsPatch,
-    SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore, WakeToolBackend, available_apps,
-    normalize_lang_tag, normalize_wake_sensitivity,
+    AccentPreset, ClockFace, DisplayOrientationSnapshot, FocusMode, HomeAdapter, HomeEntity,
+    LauncherMode, LayoutProposal, LocaleConfig, MAX_ACTIVE_WAKE_WORDS, OrientationMode,
+    SettingsPatch, SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore, WakeToolBackend,
+    available_apps, normalize_lang_tag, normalize_wake_sensitivity,
 };
 use crate::system2::{System2Config, System2Error, System2Request, System2Role, System2Router};
 use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
@@ -1289,6 +1289,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let mut out = json!({
                         "active_app": s.active_app,
                         "clock_face": s.clock_face.as_str(),
+                        "accent": s.accent.as_str(),
                         "launcher": s.launcher.as_str(),
                         "active_character_id": s.active_character_id,
                         "character_visible": s.character_visible,
@@ -1535,6 +1536,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             ),
                             None => None,
                         },
+                        accent: match args.get("accent").and_then(Value::as_str) {
+                            Some(s) => Some(
+                                AccentPreset::parse(s)
+                                    .ok_or_else(|| tool_err(format!("invalid accent '{s}'")))?,
+                            ),
+                            None => None,
+                        },
                         launcher: match args.get("launcher").and_then(Value::as_str) {
                             Some(s) => Some(
                                 LauncherMode::parse(s)
@@ -1667,6 +1675,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
                 "speech_pace": { "type": "number", "description": "Speech rate 0.5..2.0." },
                 "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
+                "accent": { "type": "string", "enum": ["ivory", "sage", "glacier", "amber", "terracotta"], "description": "Curated hardware UI accent preset." },
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                 "character_visible": { "type": "boolean", "description": "Toggle stage-left character visibility." },
                 "presence_auto_sync": { "type": "boolean", "description": "Use Home Assistant presence for Family Gathering." },
@@ -7690,5 +7699,48 @@ mod tests {
             .await;
         assert!(voice_status.ok, "{:?}", voice_status.output);
         assert_eq!(voice_status.output["unit_name"], "Kitchen");
+    }
+
+    #[tokio::test]
+    async fn settings_patch_and_undo_accent_preset() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        let initial = rt
+            .invoke(CallerPrincipal::TouchUi, "settings.get", json!({}))
+            .await;
+        assert!(initial.ok, "{:?}", initial.output);
+        assert_eq!(initial.output["settings"]["accent"], "ivory");
+
+        let patched = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "settings.patch",
+                json!({ "accent": "glacier" }),
+            )
+            .await;
+        assert!(patched.ok, "{:?}", patched.output);
+        assert_eq!(patched.output["settings"]["accent"], "glacier");
+
+        let status = rt
+            .invoke(CallerPrincipal::TouchUi, "device.status", json!({}))
+            .await;
+        assert!(status.ok, "{:?}", status.output);
+        assert_eq!(status.output["accent"], "glacier");
+
+        let bad = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "settings.patch",
+                json!({ "accent": "purple" }),
+            )
+            .await;
+        assert!(!bad.ok);
+
+        let undone = rt
+            .invoke(CallerPrincipal::TouchUi, "settings.undo", json!({}))
+            .await;
+        assert!(undone.ok, "{:?}", undone.output);
+        assert_eq!(undone.output["settings"]["accent"], "ivory");
     }
 }

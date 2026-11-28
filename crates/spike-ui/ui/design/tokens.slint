@@ -2,38 +2,62 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 // Design tokens of the body: colours, type scale, the grid. Every
-// screen takes its values from here. Contrast on `bg` (WCAG 2): text 16.9:1, text-2 7.4:1,
-// text-3 5.5:1 (5.0:1 on surface, 4.6:1 on surface-2: fine at every size we use), accent 9.5:1,
-// danger 6.9:1.
+// screen takes its values from here. Quiet Hardware palette: cool obsidian
+// tonal surfaces, Warm Ivory default accent, curated accent presets, and
+// invariant semantic reality tokens.
 
 export global Theme {
     // The character's background. Poses are opaque pictures painted on it, so the window must be
     // exactly this colour: the body sets the window's from character.toml (Alfred: #03050d).
     out property <color> bg: #03050d;
-    // Surfaces: cards, tiles, grouped lists, dialogs and the volume HUD; pressed rows and the
-    // user's chat bubbles one step lighter. Hairlines (card borders, separators, tracks) warm.
-    out property <color> surface: #0e1016;
-    out property <color> surface-2: #171920;
-    out property <color> line: #262420;
-    // Text: ivory and two warm greys.
+    // Surfaces: quiet tonal cards, elevated/active neutral surfaces, pressed states, and cool-neutral hairlines.
+    out property <color> surface: #101116;
+    out property <color> surface-2: #191b22;
+    out property <color> surface-3: #242730;
+    out property <color> line: #1f222b;
+    // Text: Warm Ivory and two neutral greys.
     out property <color> text: #efe9df;
-    out property <color> text-2: #a39b8f;
-    out property <color> text-3: #8a8479;
-    // Gold: the one primary action of a screen, and the marks of things that are alive (a running
-    // timer, the music playing, a message waiting). Never more than one gold button per screen.
-    out property <color> accent: #d4ab63;
-    out property <color> accent-deep: #271f14;
-    out property <color> on-accent: #1f170c;
+    out property <color> text-2: #9e9a92;
+    out property <color> text-3: #6f6d68;
+    // Mutable curated accent presets: "ivory" (default), "sage", "glacier", "amber", "terracotta".
+    in-out property <string> accent-preset: "ivory";
+    out property <color> accent: self.accent-preset == "sage" ? #7cc4a0
+        : self.accent-preset == "glacier" ? #84b8e8
+        : self.accent-preset == "amber" ? #dfb46c
+        : self.accent-preset == "terracotta" ? #e0866c
+        : #efe9df;
+    out property <color> on-accent: self.accent-preset == "sage" ? #08140e
+        : self.accent-preset == "glacier" ? #07111c
+        : self.accent-preset == "amber" ? #140f07
+        : self.accent-preset == "terracotta" ? #1a0c08
+        : #0b0c0f;
+    out property <color> accent-deep: self.accent-preset == "sage" ? #13241c
+        : self.accent-preset == "glacier" ? #121e2b
+        : self.accent-preset == "amber" ? #241c11
+        : self.accent-preset == "terracotta" ? #271611
+        : #1d1f26;
+    out property <color> accent-pressed: self.accent-preset == "sage" ? #1b3428
+        : self.accent-preset == "glacier" ? #1b2c3e
+        : self.accent-preset == "amber" ? #332717
+        : self.accent-preset == "terracotta" ? #382018
+        : #292c36;
+    // Semantic reality tokens (invariant across accent presets).
+    out property <color> lamp: #e5b869;
+    out property <color> lamp-tint: #e5b8691f;
+    out property <color> cool: #84b8e8;
+    out property <color> cool-tint: #84b8e822;
+    out property <color> heat: #e07a5f;
+    out property <color> heat-tint: #e07a5f22;
     // The body's own problems (no connection, a view that cannot open). The conversation's error
     // keeps the character's colour.
     out property <color> danger: #e07a5f;
     // Settings → Home Assistant: a check that is fine, or works but needs a look (red = danger).
-    out property <color> ok: #8cc084;
+    out property <color> ok: #6ec49c;
     out property <color> warn: #e6c15a;
     // Night: the clock and its one line, dim enough for a dark bedroom.
     out property <color> night: #5c5750;
     // A dialog's scrim (static, never animated).
-    out property <color> scrim: #000000b3;
+    out property <color> scrim: #000000cc;
 }
 
 // The type scale (Inter; "Inter Tnum" = Inter with tabular digits). Eight sizes, two Light ones:
@@ -76,8 +100,8 @@ export global Grid {
     // Sizes.
     out property <length> card-height: 88px;
     out property <length> card-gap: 12px;
-    out property <length> card-radius: 20px;
-    out property <length> tile-radius: 24px;
+    out property <length> card-radius: 14px;
+    out property <length> tile-radius: 16px;
     out property <length> primary-size: 96px;
     out property <length> touch-min: 64px;
 }

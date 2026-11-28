@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-// Mint obsidian-and-gold Play Library & Interactive Canvas Stage (Tier 0/1/2 + WPE DMA-BUF).
-// Supports live WPE WebKit frames when `has-wpe-frame` is true AND full native Mint interactive
+// Quiet Hardware Play Library & Interactive Canvas Stage (Tier 0/1/2 + WPE DMA-BUF).
+// Supports live WPE WebKit frames when `has-wpe-frame` is true AND full native interactive
 // rendering of `choice_quiz`, `memory_grid`, `spotlight_story`, and `creative_html` when false.
 
 import { Theme, Type } from "tokens.slint";
@@ -29,7 +29,7 @@ export struct CanvasOptionItem {
     state: string, // "idle" | "correct" | "wrong" | "matched" | "revealed" | "hidden"
 }
 
-component PlayActionPill inherits Rectangle {
+component PlayActionButton inherits Rectangle {
     in property <string> label: "";
     in property <image> icon;
     in property <bool> has-icon: false;
@@ -37,15 +37,13 @@ component PlayActionPill inherits Rectangle {
     in property <bool> still: false;
     callback clicked();
 
-    min-width: 54px;
-    height: 54px;
-    border-radius: 27px;
+    min-width: 48px;
+    height: 48px;
+    border-radius: 10px;
     transform-scale: touch.pressed ? 0.96 : 1.0;
     background: root.primary
-        ? (touch.pressed ? #342919 : Theme.accent-deep)
-        : (touch.pressed ? Theme.surface-2 : Theme.surface);
-    border-width: 1.5px;
-    border-color: root.primary ? Theme.accent : Theme.line;
+        ? (touch.pressed ? Theme.accent.darker(0.15) : Theme.accent)
+        : (touch.pressed ? Theme.surface-3 : Theme.surface-2);
 
     animate transform-scale {
         duration: root.still ? 0ms : 140ms;
@@ -53,30 +51,30 @@ component PlayActionPill inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: root.label == "" ? 16px : 18px;
-        padding-right: root.label == "" ? 16px : 18px;
+        padding-left: root.label == "" ? 13px : 18px;
+        padding-right: root.label == "" ? 13px : 18px;
         spacing: 8px;
         alignment: center;
 
         if root.has-icon: Rectangle {
             width: 22px;
-            height: 54px;
+            height: 48px;
 
             Icon {
                 x: 0px;
-                y: 16px;
+                y: 13px;
                 width: 22px;
                 height: 22px;
                 source: root.icon;
-                color: root.primary ? Theme.accent : Theme.text;
+                color: root.primary ? Theme.on-accent : Theme.text;
             }
         }
 
         if root.label != "": Text {
             text: root.label;
-            font-size: 20px;
-            font-weight: 500;
-            color: root.primary ? Theme.accent : Theme.text;
+            font-size: 19px;
+            font-weight: root.primary ? 600 : 500;
+            color: root.primary ? Theme.on-accent : Theme.text;
             vertical-alignment: center;
         }
     }
@@ -110,29 +108,55 @@ export component QuackPlayLibrary inherits Rectangle {
     background: #000000;
     clip: true;
 
-    // Top bar: Back corner button + centered "Play" title.
-    QuackCornerButton {
-        x: 24px;
-        y: 20px;
-        icon: QuackIcons.arrow-left;
-        still: root.still;
-        clicked => {
+    // Unified left-aligned header: ‹ Play
+    Rectangle {
+        x: 22px;
+        y: 18px;
+        width: header-row.preferred-width;
+        height: 64px;
+        border-radius: 10px;
+        background: back-touch.pressed ? Theme.surface-2 : transparent;
+
+        accessible-role: button;
+        accessible-label: "Back";
+        accessible-action-default => {
             Feedback.back();
             root.back();
         }
-    }
 
-    Text {
-        x: 100px;
-        y: 26px;
-        width: parent.width - 200px;
-        height: 52px;
-        text: "Play";
-        font-size: Type.page;
-        font-weight: 600;
-        color: Theme.text;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+        header-row := HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 16px;
+            spacing: 12px;
+            alignment: start;
+
+            Rectangle {
+                width: 24px;
+                height: 64px;
+                Icon {
+                    y: 20px;
+                    width: 24px;
+                    height: 24px;
+                    source: QuackIcons.arrow-left;
+                    color: Theme.text;
+                }
+            }
+
+            Text {
+                text: "Play";
+                font-size: 32px;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+        }
+
+        back-touch := TouchArea {
+            clicked => {
+                Feedback.back();
+                root.back();
+            }
+        }
     }
 
     if root.sleep-locked: Rectangle {
@@ -140,10 +164,8 @@ export component QuackPlayLibrary inherits Rectangle {
         y: 160px;
         width: root.grid-w;
         height: 220px;
-        border-radius: 26px;
+        border-radius: 16px;
         background: Theme.surface;
-        border-width: 1.5px;
-        border-color: Theme.line;
 
         VerticalLayout {
             padding: 32px;
@@ -181,33 +203,29 @@ export component QuackPlayLibrary inherits Rectangle {
             y: floor(i / root.grid-cols) * (root.card-h + root.card-gap);
             width: root.card-w;
             height: root.card-h;
-            border-radius: 24px;
+            border-radius: 16px;
             transform-scale: card-touch.pressed ? 0.96 : 1.0;
             background: card-touch.pressed ? Theme.surface-2 : Theme.surface;
-            border-width: card.builtin ? 1.5px : 1px;
-            border-color: card.builtin ? Theme.accent.with-alpha(0.55) : Theme.line;
 
             animate transform-scale {
                 duration: root.still ? 0ms : 140ms;
                 easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
             }
 
-            // Tier / Offline pill badge (top-left).
+            // Tier / Offline badge (top-left).
             Rectangle {
                 x: 20px;
                 y: 20px;
-                width: max(84px, badge-txt.preferred-width + 24px);
-                height: 32px;
-                border-radius: 16px;
-                background: card.builtin ? Theme.accent-deep : #151720;
-                border-width: 1px;
-                border-color: card.builtin ? Theme.accent.with-alpha(0.65) : Theme.line;
+                width: max(80px, badge-txt.preferred-width + 24px);
+                height: 30px;
+                border-radius: 8px;
+                background: Theme.surface-2;
 
                 badge-txt := Text {
                     width: parent.width;
                     height: parent.height;
                     text: card.badge != "" ? card.badge : card.tier;
-                    font-size: 15px;
+                    font-size: 14px;
                     font-weight: 500;
                     color: card.builtin ? Theme.accent : Theme.text-2;
                     horizontal-alignment: center;
@@ -231,14 +249,14 @@ export component QuackPlayLibrary inherits Rectangle {
             if !card.builtin: Rectangle {
                 x: parent.width - 58px;
                 y: 12px;
-                width: 46px;
-                height: 46px;
-                border-radius: 23px;
-                background: pin-touch.pressed ? Theme.surface-2 : transparent;
+                width: 44px;
+                height: 44px;
+                border-radius: 10px;
+                background: pin-touch.pressed ? Theme.surface-3 : (card.pinned ? Theme.surface-2 : transparent);
 
                 Icon {
-                    x: 11px;
-                    y: 11px;
+                    x: 10px;
+                    y: 10px;
                     width: 24px;
                     height: 24px;
                     source: card.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
@@ -256,7 +274,7 @@ export component QuackPlayLibrary inherits Rectangle {
             // Title & subtitle.
             Text {
                 x: 20px;
-                y: 68px;
+                y: 66px;
                 width: parent.width - 40px;
                 text: card.title;
                 font-size: 26px;
@@ -267,7 +285,7 @@ export component QuackPlayLibrary inherits Rectangle {
 
             Text {
                 x: 20px;
-                y: 106px;
+                y: 104px;
                 width: parent.width - 40px;
                 height: 52px;
                 text: card.subtitle;
@@ -312,7 +330,9 @@ export component QuackCanvasStage inherits Rectangle {
     property <length> pad-x: root.portrait ? 24px : 36px;
     property <length> content-w: max(320px, root.width - root.pad-x * 2);
     property <int> quiz-cols: (!root.portrait && (root.options.length == 3 || root.options.length >= 5)) ? 3 : 2;
-    property <int> mem-cols: root.portrait ? 2 : (root.options.length > 6 ? 4 : 3);
+    property <int> mem-cols: root.portrait
+        ? (root.options.length > 8 ? 3 : 2)
+        : (root.options.length > 6 ? 4 : 3);
     property <length> opt-gap: 16px;
 
     background: #000000;
@@ -360,7 +380,7 @@ export component QuackCanvasStage inherits Rectangle {
         }
     }
 
-    // ---- Mode B: Native Mint Interactive Fallback (Headless Simulator Parity) ----
+    // ---- Mode B: Native Interactive Fallback (Headless Simulator Parity) ----
     if !root.has-wpe-frame: Rectangle {
         x: 0px;
         y: 0px;
@@ -375,56 +395,76 @@ export component QuackCanvasStage inherits Rectangle {
             width: parent.width;
             height: 88px;
 
-            QuackCornerButton {
-                x: 20px;
+            // Left-aligned clean Back + Title touch header.
+            Rectangle {
+                x: 22px;
                 y: 12px;
-                icon: QuackIcons.arrow-left;
-                still: root.still;
-                clicked => {
-                    Feedback.back();
-                    root.close();
+                width: min(parent.width - 260px, stage-hdr.preferred-width);
+                height: 64px;
+                border-radius: 10px;
+                background: stage-back-touch.pressed ? Theme.surface-2 : transparent;
+
+                accessible-role: button;
+                accessible-label: "Back";
+
+                stage-hdr := HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 12px;
+                    spacing: 12px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 24px;
+                        height: 64px;
+                        Icon {
+                            y: 20px;
+                            width: 24px;
+                            height: 24px;
+                            source: QuackIcons.arrow-left;
+                            color: Theme.text;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+
+                        Text {
+                            text: root.title;
+                            font-size: 30px;
+                            font-weight: 600;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+
+                        if root.total-rounds > 0: Text {
+                            text: "★ " + root.score + " / " + root.total-rounds;
+                            font-family: "Inter Tnum";
+                            font-size: 16px;
+                            font-weight: 500;
+                            color: Theme.accent;
+                        }
+                    }
                 }
-            }
 
-            // Title & Stars badge.
-            Text {
-                x: 96px;
-                y: 12px;
-                width: max(180px, parent.width - 420px);
-                height: 38px;
-                text: root.title;
-                font-size: 30px;
-                font-weight: 600;
-                color: Theme.text;
-                horizontal-alignment: root.rtl ? right : left;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-
-            if root.total-rounds > 0: Text {
-                x: 96px;
-                y: 50px;
-                width: max(180px, parent.width - 420px);
-                height: 28px;
-                text: "★ " + root.score + " / " + root.total-rounds;
-                font-family: "Inter Tnum";
-                font-size: 20px;
-                font-weight: 500;
-                color: Theme.accent;
-                horizontal-alignment: root.rtl ? right : left;
-                vertical-alignment: center;
+                stage-back-touch := TouchArea {
+                    clicked => {
+                        Feedback.back();
+                        root.close();
+                    }
+                }
             }
 
             // Right utility actions: Replay Sound, Hint, Save/Pin.
             HorizontalLayout {
-                x: max(280px, parent.width - 308px);
-                y: 16px;
-                width: 288px;
-                height: 56px;
+                x: max(280px, parent.width - 244px);
+                y: 20px;
+                width: 220px;
+                height: 48px;
                 spacing: 10px;
                 alignment: end;
 
-                if root.has-audio && !root.completed: PlayActionPill {
+                if root.has-audio && !root.completed: PlayActionButton {
                     icon: QuackIcons.replay;
                     has-icon: true;
                     primary: true;
@@ -434,7 +474,7 @@ export component QuackCanvasStage inherits Rectangle {
                     }
                 }
 
-                if !root.completed && (root.template-kind == "choice_quiz" || root.template-kind == "memory_grid"): PlayActionPill {
+                if !root.completed && (root.template-kind == "choice_quiz" || root.template-kind == "memory_grid"): PlayActionButton {
                     icon: QuackIcons.sparkle;
                     has-icon: true;
                     still: root.still;
@@ -443,12 +483,34 @@ export component QuackCanvasStage inherits Rectangle {
                     }
                 }
 
-                if root.tier != "error": QuackCornerButton {
-                    icon: root.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
-                    active: root.pinned;
-                    still: root.still;
-                    clicked => {
-                        root.save-pack();
+                if root.tier != "error": Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: 10px;
+                    transform-scale: pin-stage-touch.pressed ? 0.96 : 1.0;
+                    background: root.pinned
+                        ? (pin-stage-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent)
+                        : (pin-stage-touch.pressed ? Theme.surface-3 : Theme.surface-2);
+
+                    animate transform-scale {
+                        duration: root.still ? 0ms : 140ms;
+                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                    }
+
+                    Icon {
+                        x: 13px;
+                        y: 13px;
+                        width: 22px;
+                        height: 22px;
+                        source: root.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
+                        color: root.pinned ? Theme.on-accent : Theme.text;
+                    }
+
+                    pin-stage-touch := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.save-pack();
+                        }
                     }
                 }
             }
@@ -460,10 +522,10 @@ export component QuackCanvasStage inherits Rectangle {
             y: 120px;
             width: root.content-w;
             height: max(260px, parent.height - 168px);
-            border-radius: 26px;
+            border-radius: 16px;
             background: Theme.surface;
-            border-width: 1.5px;
-            border-color: Theme.danger;
+            border-width: 1px;
+            border-color: Theme.danger.with-alpha(0.5);
 
             VerticalLayout {
                 padding: 36px;
@@ -489,7 +551,7 @@ export component QuackCanvasStage inherits Rectangle {
 
                 HorizontalLayout {
                     alignment: center;
-                    PlayActionPill {
+                    PlayActionButton {
                         label: "Back to Play";
                         primary: true;
                         still: root.still;
@@ -507,10 +569,10 @@ export component QuackCanvasStage inherits Rectangle {
             y: 112px;
             width: root.content-w;
             height: max(300px, parent.height - 152px);
-            border-radius: 28px;
+            border-radius: 16px;
             background: Theme.surface;
-            border-width: 2px;
-            border-color: Theme.accent;
+            border-width: 1px;
+            border-color: Theme.line;
 
             VerticalLayout {
                 padding: 36px;
@@ -534,10 +596,10 @@ export component QuackCanvasStage inherits Rectangle {
                 }
 
                 HorizontalLayout {
-                    spacing: 18px;
+                    spacing: 16px;
                     alignment: center;
 
-                    PlayActionPill {
+                    PlayActionButton {
                         label: "Play Again";
                         primary: true;
                         still: root.still;
@@ -546,7 +608,7 @@ export component QuackCanvasStage inherits Rectangle {
                         }
                     }
 
-                    PlayActionPill {
+                    PlayActionButton {
                         label: "Done";
                         still: root.still;
                         clicked => {
@@ -569,21 +631,17 @@ export component QuackCanvasStage inherits Rectangle {
                 x: 0px;
                 y: 0px;
                 width: parent.width;
-                height: max(132px, banner-text.preferred-height + 32px);
-                border-radius: 24px;
+                height: max(124px, banner-text.preferred-height + 32px);
+                border-radius: 16px;
                 background: Theme.surface;
-                border-width: 1.5px;
-                border-color: Theme.line;
 
                 if root.has-character-avatar: Rectangle {
                     x: root.rtl ? parent.width - 104px : 18px;
                     y: (parent.height - self.height) / 2;
                     width: 86px;
                     height: 86px;
-                    border-radius: 20px;
+                    border-radius: 14px;
                     background: Theme.bg;
-                    border-width: 1px;
-                    border-color: Theme.line;
                     clip: true;
 
                     Image {
@@ -634,23 +692,22 @@ export component QuackCanvasStage inherits Rectangle {
 
                 property <int> rows: max(1, ceil(root.options.length / root.quiz-cols));
                 property <length> cell-w: (self.width - (root.quiz-cols - 1) * root.opt-gap) / root.quiz-cols;
-                property <length> cell-h: max(124px, (self.height - (self.rows - 1) * root.opt-gap) / self.rows);
+                property <length> cell-h: max(120px, (self.height - (self.rows - 1) * root.opt-gap) / self.rows);
 
                 for opt[i] in root.options: Rectangle {
                     x: mod(i, root.quiz-cols) * (parent.cell-w + root.opt-gap);
                     y: floor(i / root.quiz-cols) * (parent.cell-h + root.opt-gap);
                     width: parent.cell-w;
                     height: parent.cell-h;
-                    border-radius: 26px;
+                    border-radius: 16px;
                     transform-scale: opt-touch.pressed ? 0.96 : 1.0;
-                    background: opt.state == "correct" ? #152414
-                        : opt.state == "wrong" ? #2b1510
+                    background: opt.state == "correct" ? Theme.ok.with-alpha(0.18)
+                        : opt.state == "wrong" ? Theme.danger.with-alpha(0.18)
                         : (opt-touch.pressed ? Theme.surface-2 : Theme.surface);
-                    border-width: 2px;
+                    border-width: (opt.state == "correct" || opt.state == "wrong" || opt.selected) ? 2px : 0px;
                     border-color: opt.state == "correct" ? Theme.ok
                         : opt.state == "wrong" ? Theme.danger
-                        : opt.selected ? Theme.accent
-                        : Theme.line;
+                        : Theme.accent;
 
                     animate transform-scale {
                         duration: root.still ? 0ms : 140ms;
@@ -697,7 +754,7 @@ export component QuackCanvasStage inherits Rectangle {
             }
         }
 
-        // 4. Memory Grid Stage (kid-sized >= 120px flip cards).
+        // 4. Memory Grid Stage (kid-sized >= 120px flip cards, fits portrait 800x1280 cleanly).
         if !root.completed && root.tier != "error" && root.template-kind == "memory_grid": Rectangle {
             x: root.pad-x;
             y: 100px;
@@ -705,8 +762,9 @@ export component QuackCanvasStage inherits Rectangle {
             height: max(360px, parent.height - 124px);
 
             property <int> rows: max(1, ceil(root.options.length / root.mem-cols));
+            property <length> grid-area-h: max(240px, self.height - 44px);
             property <length> cell-w: (self.width - (root.mem-cols - 1) * root.opt-gap) / root.mem-cols;
-            property <length> cell-h: max(124px, (self.height - 44px - (self.rows - 1) * root.opt-gap) / self.rows);
+            property <length> cell-h: max(120px, min(220px, (self.grid-area-h - (self.rows - 1) * root.opt-gap) / self.rows));
 
             Text {
                 x: 0px;
@@ -721,62 +779,73 @@ export component QuackCanvasStage inherits Rectangle {
                 overflow: elide;
             }
 
-            for card[i] in root.options: Rectangle {
-                x: mod(i, root.mem-cols) * (parent.cell-w + root.opt-gap);
-                y: 44px + floor(i / root.mem-cols) * (parent.cell-h + root.opt-gap);
-                width: parent.cell-w;
-                height: parent.cell-h;
-                border-radius: 22px;
-                transform-scale: mem-touch.pressed ? 0.96 : 1.0;
-                background: card.state == "matched" ? #152414
-                    : card.state == "revealed" ? Theme.surface-2
-                    : (mem-touch.pressed ? Theme.surface-2 : Theme.surface);
-                border-width: 2px;
-                border-color: card.state == "matched" ? Theme.ok
-                    : card.state == "revealed" ? Theme.accent
-                    : Theme.line;
+            Flickable {
+                property <length> cell-w: parent.cell-w;
+                property <length> cell-h: parent.cell-h;
+                x: 0px;
+                y: 44px;
+                width: parent.width;
+                height: parent.grid-area-h;
+                content-width: self.width;
+                content-height: max(self.height, parent.rows * parent.cell-h + (parent.rows - 1) * root.opt-gap);
 
-                animate transform-scale {
-                    duration: root.still ? 0ms : 140ms;
-                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-                }
+                for card[i] in root.options: Rectangle {
+                    x: mod(i, root.mem-cols) * (parent.cell-w + root.opt-gap);
+                    y: floor(i / root.mem-cols) * (parent.cell-h + root.opt-gap);
+                    width: parent.cell-w;
+                    height: parent.cell-h;
+                    border-radius: 16px;
+                    transform-scale: mem-touch.pressed ? 0.96 : 1.0;
+                    background: card.state == "matched" ? Theme.ok.with-alpha(0.18)
+                        : card.state == "revealed" ? Theme.surface-2
+                        : (mem-touch.pressed ? Theme.surface-2 : Theme.surface);
+                    border-width: (card.state == "matched" || card.state == "revealed") ? 2px : 0px;
+                    border-color: card.state == "matched" ? Theme.ok : Theme.accent;
 
-                if card.state == "hidden": Text {
-                    width: parent.width;
-                    height: parent.height;
-                    text: "✦";
-                    font-size: 38px;
-                    color: Theme.accent;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                if card.state != "hidden": VerticalLayout {
-                    padding: 12px;
-                    spacing: 6px;
-                    alignment: center;
-
-                    if card.emoji != "": Text {
-                        text: card.emoji;
-                        font-size: 36px;
-                        color: Theme.accent;
-                        horizontal-alignment: center;
+                    animate transform-scale {
+                        duration: root.still ? 0ms : 140ms;
+                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
                     }
 
-                    Text {
-                        text: card.label;
-                        font-size: 24px;
-                        font-weight: 600;
-                        color: Theme.text;
+                    if card.state == "hidden": Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "✦";
+                        font-size: 38px;
+                        color: Theme.text-2;
                         horizontal-alignment: center;
-                        overflow: elide;
+                        vertical-alignment: center;
                     }
-                }
 
-                mem-touch := TouchArea {
-                    clicked => {
-                        Feedback.tap();
-                        root.interact("flip_card", card.id);
+                    if card.state != "hidden": VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        alignment: center;
+
+                        if card.emoji != "": Text {
+                            text: card.emoji;
+                            font-size: 36px;
+                            color: Theme.accent;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            width: parent.width - 24px;
+                            text: card.label;
+                            font-size: 22px;
+                            font-weight: 600;
+                            color: Theme.text;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                            overflow: elide;
+                        }
+                    }
+
+                    mem-touch := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.interact("flip_card", card.id);
+                        }
                     }
                 }
             }
@@ -794,10 +863,8 @@ export component QuackCanvasStage inherits Rectangle {
                 y: 0px;
                 width: parent.width;
                 height: max(220px, parent.height - 156px);
-                border-radius: 26px;
+                border-radius: 16px;
                 background: Theme.surface;
-                border-width: 1.5px;
-                border-color: Theme.line;
 
                 VerticalLayout {
                     padding: 28px;
@@ -837,13 +904,11 @@ export component QuackCanvasStage inherits Rectangle {
                     y: 0px;
                     width: parent.btn-w;
                     height: 128px;
-                    border-radius: 26px;
+                    border-radius: 14px;
                     transform-scale: st-touch.pressed ? 0.96 : 1.0;
                     background: i == 0
-                        ? (st-touch.pressed ? #342919 : Theme.accent-deep)
-                        : (st-touch.pressed ? Theme.surface-2 : Theme.surface);
-                    border-width: 2px;
-                    border-color: i == 0 ? Theme.accent : Theme.line;
+                        ? (st-touch.pressed ? Theme.accent-pressed : Theme.accent-deep)
+                        : (st-touch.pressed ? Theme.surface-3 : Theme.surface-2);
 
                     animate transform-scale {
                         duration: root.still ? 0ms : 140ms;
@@ -876,10 +941,8 @@ export component QuackCanvasStage inherits Rectangle {
                     y: 0px;
                     width: parent.width;
                     height: 128px;
-                    border-radius: 26px;
-                    background: adv-touch.pressed ? #342919 : Theme.accent-deep;
-                    border-width: 2px;
-                    border-color: Theme.accent;
+                    border-radius: 14px;
+                    background: adv-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
 
                     Text {
                         width: parent.width;
@@ -887,7 +950,7 @@ export component QuackCanvasStage inherits Rectangle {
                         text: "Continue";
                         font-size: 26px;
                         font-weight: 600;
-                        color: Theme.accent;
+                        color: Theme.on-accent;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -908,10 +971,8 @@ export component QuackCanvasStage inherits Rectangle {
             y: 104px;
             width: root.content-w;
             height: max(300px, parent.height - 136px);
-            border-radius: 26px;
+            border-radius: 16px;
             background: Theme.surface;
-            border-width: 1.5px;
-            border-color: Theme.accent.with-alpha(0.5);
 
             VerticalLayout {
                 padding: 32px;
@@ -939,7 +1000,7 @@ export component QuackCanvasStage inherits Rectangle {
                     spacing: 14px;
                     alignment: center;
 
-                    for cmd in root.options: PlayActionPill {
+                    for cmd in root.options: PlayActionButton {
                         label: cmd.label;
                         primary: true;
                         still: root.still;

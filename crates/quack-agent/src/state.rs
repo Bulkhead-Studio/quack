@@ -47,6 +47,41 @@ impl ClockFace {
     }
 }
 
+/// Curated hardware UI accent presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentPreset {
+    #[default]
+    Ivory,
+    Sage,
+    Glacier,
+    Amber,
+    Terracotta,
+}
+
+impl AccentPreset {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ivory => "ivory",
+            Self::Sage => "sage",
+            Self::Glacier => "glacier",
+            Self::Amber => "amber",
+            Self::Terracotta => "terracotta",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ivory" => Some(Self::Ivory),
+            "sage" => Some(Self::Sage),
+            "glacier" => Some(Self::Glacier),
+            "amber" => Some(Self::Amber),
+            "terracotta" => Some(Self::Terracotta),
+            _ => None,
+        }
+    }
+}
+
 /// Supported Apps launcher presentations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -344,6 +379,8 @@ pub struct DeviceSettings {
     pub focus_mode: FocusMode,
     pub speech_pace: f32,
     pub clock_face: ClockFace,
+    #[serde(default)]
+    pub accent: AccentPreset,
     pub launcher: LauncherMode,
     #[serde(default = "default_character_id")]
     pub active_character_id: String,
@@ -447,6 +484,7 @@ impl Default for DeviceSettings {
             focus_mode: FocusMode::Off,
             speech_pace: 1.0,
             clock_face: ClockFace::MintLight,
+            accent: AccentPreset::default(),
             launcher: LauncherMode::Grid,
             active_character_id: default_character_id(),
             disabled_characters: BTreeSet::new(),
@@ -492,6 +530,7 @@ pub struct SettingsPatch {
     pub focus_mode: Option<FocusMode>,
     pub speech_pace: Option<f32>,
     pub clock_face: Option<ClockFace>,
+    pub accent: Option<AccentPreset>,
     pub launcher: Option<LauncherMode>,
     pub active_character_id: Option<String>,
     pub disabled_characters: Option<BTreeSet<String>>,
@@ -774,6 +813,9 @@ impl SettingsStore {
             }
             if let Some(v) = patch.clock_face {
                 cur.clock_face = v;
+            }
+            if let Some(v) = patch.accent {
+                cur.accent = v;
             }
             if let Some(v) = patch.launcher {
                 cur.launcher = v;
@@ -2973,6 +3015,40 @@ mod tests {
         assert_eq!(undone.volume, 65);
         assert_eq!(undone.clock_face, ClockFace::MintLight);
         assert_eq!(undone.revision, 3);
+    }
+
+    #[test]
+    fn accent_preset_default_compat_patch_and_undo() {
+        assert_eq!(AccentPreset::default(), AccentPreset::Ivory);
+        assert_eq!(AccentPreset::parse("  SAGE "), Some(AccentPreset::Sage));
+        assert_eq!(AccentPreset::parse("glacier"), Some(AccentPreset::Glacier));
+        assert_eq!(AccentPreset::parse("amber"), Some(AccentPreset::Amber));
+        assert_eq!(AccentPreset::parse("terracotta"), Some(AccentPreset::Terracotta));
+        assert_eq!(AccentPreset::parse("neon"), None);
+        assert_eq!(AccentPreset::Terracotta.as_str(), "terracotta");
+
+        // Existing persisted JSON without an `accent` field defaults to Ivory.
+        let mut raw = serde_json::to_value(DeviceSettings::default()).unwrap();
+        raw.as_object_mut().unwrap().remove("accent");
+        let compat: DeviceSettings = serde_json::from_value(raw).unwrap();
+        assert_eq!(compat.accent, AccentPreset::Ivory);
+
+        let dir = tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        assert_eq!(store.get().accent, AccentPreset::Ivory);
+
+        let updated = store
+            .patch(SettingsPatch {
+                accent: Some(AccentPreset::Sage),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.accent, AccentPreset::Sage);
+
+        let reopened = SettingsStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.get().accent, AccentPreset::Sage);
+        let undone = reopened.undo().unwrap();
+        assert_eq!(undone.accent, AccentPreset::Ivory);
     }
 
     #[test]

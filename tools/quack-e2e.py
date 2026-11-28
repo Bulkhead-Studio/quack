@@ -3460,7 +3460,9 @@ def run_workflows(
                 wait_for_stage(lambda stage: stage.get("character_thumbnails", 0) >= len(enabled_ids),
                                "character thumbnails did not load")
                 client.call("settings.patch", character_heights_cm=[{"id": "alfred", "cm": 180}])
-                client.call("qa.act", action="tap", dispatch=dispatch, x=249, y=467, settle_ms=340)
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Edit Alfred", settle_ms=300)
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Increase character height", settle_ms=300)
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Done", settle_ms=300)
                 height_settings = client.call("settings.get")["settings"]["character_heights_cm"]
                 check("11-character-height-control", height_settings.get("alfred") == 185,
                       f"Alfred's height stepper saved {height_settings.get('alfred')} cm (expected 185)")
@@ -3471,10 +3473,20 @@ def run_workflows(
                 with Image.open(out_dir / "stage-19-characters-before-scroll.png") as before, \
                      Image.open(out_dir / "stage-20-characters-after-scroll.png") as after:
                     delta = ImageChops.difference(before.convert("RGB"), after.convert("RGB"))
-                    grid_changed = delta.crop((74, 114, 726, 1080)).getbbox() is not None
-                    footer_changed = delta.crop((0, 1080, 800, 1280)).getbbox() is not None
-                check("11-library-scroll", grid_changed and not footer_changed,
-                      f"{len(kits)} kits, grid moved={grid_changed}, footer changed={footer_changed}")
+                    grid_changed = delta.crop((24, 96, 776, 1256)).getbbox() is not None
+                    header_changed = delta.crop((0, 0, 800, 84)).getbbox() is not None
+                scroll_needed = len(kits) > 9
+                lib_ok = (grid_changed and not header_changed) if scroll_needed else (not header_changed)
+                check("11-library-scroll", lib_ok,
+                      f"{len(kits)} kits, scroll_needed={scroll_needed}, grid moved={grid_changed}, header changed={header_changed}")
+                # Curated accent preset round-trip (Ivory default -> Glacier -> Ivory restore).
+                client.call("settings.patch", accent="glacier")
+                accent_snap = client.call("qa.snapshot")
+                client.call("settings.patch", accent="ivory")
+                accent_restored = client.call("qa.snapshot")
+                check("11-accent-preset-switch",
+                      accent_snap.get("accent") == "glacier" and accent_restored.get("accent") == "ivory",
+                      f"switched={accent_snap.get('accent')}, restored={accent_restored.get('accent')}")
                 client.call("display.orientation_set", mode="landscape")
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"

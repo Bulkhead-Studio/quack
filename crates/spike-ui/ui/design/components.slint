@@ -79,8 +79,8 @@ export component BareButton inherits Rectangle {
     }
 }
 
-// The primary action, in the middle slot: a 96 px disc, gold ring on deep brown, the label under
-// it. `stop` draws the stop square instead of an icon; `tint` and `fill` let "Ferma" take the
+// The primary action, in the middle slot: a 96 px disc, solid accent (or danger when stop
+// without a custom fill), the label under it. `tint` and `fill` let "Ferma" take the
 // character's state colour during a conversation.
 export component PrimaryButton inherits Rectangle {
     in property <image> icon;
@@ -91,9 +91,10 @@ export component PrimaryButton inherits Rectangle {
     // Off: dimmed, taps ignored (a run of the setup in progress).
     in property <bool> enabled: true;
     in property <bool> still: false;
-    in property <color> tint: Theme.accent;
-    in property <color> fill: Theme.accent-deep;
+    in property <color> tint: root.stop ? Theme.danger : Theme.accent;
+    in property <color> fill: root.stop ? Theme.danger : Theme.accent;
     callback clicked();
+    property <bool> custom-fill: root.fill != Theme.accent && root.fill != Theme.danger;
     width: Grid.slot-width;
     height: Grid.slot-height;
     opacity: root.enabled ? 1.0 : 0.55;
@@ -103,8 +104,10 @@ export component PrimaryButton inherits Rectangle {
         width: Grid.primary-size;
         height: Grid.primary-size;
         border-radius: self.width / 2;
-        background: touch.pressed ? root.fill.brighter(0.5) : root.fill;
-        border-width: 2px;
+        background: touch.pressed
+            ? (root.custom-fill ? root.fill.brighter(0.5) : root.fill.darker(0.14))
+            : root.fill;
+        border-width: root.custom-fill ? 2px : 0px;
         border-color: root.tint.with-alpha(0.9);
         animate border-color { duration: root.still ? 0ms : 160ms; }
         if !root.stop: Icon {
@@ -113,9 +116,7 @@ export component PrimaryButton inherits Rectangle {
             width: 44px;
             height: 44px;
             source: root.icon;
-            // White on the gold ring, like the home button over Home Assistant's view (Andrea,
-            // 2026-11-06).
-            color: Theme.text;
+            color: root.custom-fill ? Theme.text : Theme.on-accent;
             rotation-angle: root.spinning ? mod(animation-tick() / 1ms, 1200) / 1200 * 360deg : 0deg;
         }
         if root.stop: Rectangle {
@@ -124,7 +125,7 @@ export component PrimaryButton inherits Rectangle {
             width: 28px;
             height: 28px;
             border-radius: 5px;
-            background: Theme.text;
+            background: root.custom-fill ? Theme.text : Theme.on-accent;
         }
     }
     if root.label != "": Text {
@@ -259,7 +260,7 @@ export component Toggle inherits Rectangle {
             width: 32px;
             height: 32px;
             border-radius: 16px;
-            background: root.on ? Theme.text : Theme.text-3;
+            background: root.on ? Theme.on-accent : Theme.text-3;
             animate x {
                 duration: 120ms;
                 easing: ease-out;
@@ -914,21 +915,23 @@ export component Stepper inherits Rectangle {
     }
 }
 
-// A choice among a few (a timer's preset, a day of the week): 64 px tall, gold ring when chosen.
+// A choice among a few (a timer's preset, a day of the week, Auto brightness): 64 px tall,
+// crisp 12 px architectural corner radius, solid accent when chosen.
 export component Chip inherits Rectangle {
     in property <string> label;
     in property <bool> chosen: false;
     callback clicked();
     height: 64px;
-    border-radius: 32px;
-    background: root.chosen ? Theme.accent-deep : touch.pressed ? Theme.surface-2 : transparent;
-    border-width: 2px;
-    border-color: root.chosen ? Theme.accent : Theme.text.with-alpha(0.2);
+    border-radius: 12px;
+    background: root.chosen
+        ? (touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
+        : (touch.pressed ? Theme.surface-3 : Theme.surface-2);
+    border-width: 0px;
     Text {
         text: root.label;
         font-size: 24px;
         font-weight: 500;
-        color: root.chosen ? Theme.accent : Theme.text;
+        color: root.chosen ? Theme.on-accent : Theme.text;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -1504,8 +1507,8 @@ export component VolumeHud inherits Rectangle {
 }
 
 
-// The control center's tile (pulled down from the top of the desk): what is on is gold, a tap
-// switches it or opens its page.
+// The control center's tile (pulled down from the top of the desk): solid accent when on,
+// tonal surface when off, 14 px crisp corners.
 export component ControlTile inherits Rectangle {
     in property <image> icon;
     in property <string> label;
@@ -1524,10 +1527,11 @@ export component ControlTile inherits Rectangle {
     Rectangle {
         width: parent.width;
         height: parent.height;
-        border-radius: Grid.tile-radius;
-        background: touch.pressed ? Theme.surface-2 : root.on ? Theme.accent-deep : Theme.surface;
-        border-width: 1px;
-        border-color: root.on ? Theme.accent.with-alpha(0.35) : Theme.line;
+        border-radius: 14px;
+        background: touch.pressed
+            ? (root.on ? Theme.accent.darker(0.12) : Theme.surface-2)
+            : (root.on ? Theme.accent : Theme.surface);
+        border-width: 0px;
     }
     Icon {
         // Material/SVG 24x24 viewBoxes carry ~2px transparent edge inset; nudging x by -2px
@@ -1537,7 +1541,8 @@ export component ControlTile inherits Rectangle {
         width: root.compact ? 28px : 32px;
         height: root.compact ? 28px : 32px;
         source: root.icon;
-        color: !root.enabled ? Theme.text-3.with-alpha(0.5) : root.on ? Theme.accent : Theme.text-2;
+        color: !root.enabled ? Theme.text-3.with-alpha(0.5)
+            : root.on ? Theme.on-accent : Theme.text-2;
     }
     Text {
         x: 20px;
@@ -1546,7 +1551,8 @@ export component ControlTile inherits Rectangle {
         text: root.label;
         font-size: root.compact ? 21px : 24px;
         font-weight: 500;
-        color: root.enabled ? Theme.text : Theme.text-3;
+        color: !root.enabled ? Theme.text-3
+            : root.on ? Theme.on-accent : Theme.text;
         overflow: elide;
     }
     Text {
@@ -1555,7 +1561,8 @@ export component ControlTile inherits Rectangle {
         width: parent.width - 40px;
         text: root.status;
         font-size: root.compact ? 16px : 20px;
-        color: root.on ? Theme.accent : Theme.text-3;
+        color: !root.enabled ? Theme.text-3
+            : root.on ? Theme.on-accent.with-alpha(0.76) : Theme.text-3;
         overflow: elide;
     }
     touch := TouchArea {
@@ -1567,8 +1574,8 @@ export component ControlTile inherits Rectangle {
     }
 }
 
-// A level the finger drags (volume, brightness): the filled part warm, the icon and the value
-// inside the bar, 72 px tall so it is easy to hit from the sofa.
+// A level the finger drags (volume, brightness): 12 px architectural track with solid accent
+// fill, 72 px tall so it is easy to hit from the sofa.
 export component LevelBar inherits Rectangle {
     in property <image> icon;
     in property <bool> icon-precolored: false;
@@ -1576,25 +1583,18 @@ export component LevelBar inherits Rectangle {
     in property <string> value;
     in property <bool> dim: false;
     callback changed(int);
+    property <length> fill-w: self.width * clamp(root.level, 0, 100) / 100;
     height: 72px;
+    border-radius: 12px;
+    background: Theme.surface;
     clip: true;
     Rectangle {
-        width: parent.width;
+        x: 0;
+        y: 0;
+        width: root.fill-w;
         height: parent.height;
-        border-radius: 36px;
-        background: Theme.surface;
-        border-width: 1px;
-        border-color: Theme.line;
-    }
-    Rectangle {
-        // Contain the fill in the one-pixel rim without a rounded clip.
-        x: 1px;
-        y: 1px;
-        width: clamp(max(72px, parent.width * clamp(root.level, 0, 100) / 100) - 1px,
-                     0px, max(0px, parent.width - 2px));
-        height: parent.height - 2px;
-        border-radius: 35px;
-        background: root.dim ? Theme.surface-2 : Theme.accent-deep;
+        border-radius: 12px;
+        background: root.dim ? Theme.surface-2 : Theme.accent;
     }
     Icon {
         x: 24px;
@@ -1602,7 +1602,9 @@ export component LevelBar inherits Rectangle {
         width: 28px;
         height: 28px;
         source: root.icon;
-        color: root.icon-precolored ? transparent : root.dim ? Theme.text-3 : Theme.accent;
+        color: root.icon-precolored ? transparent
+            : root.dim ? Theme.text-3
+            : (root.fill-w >= 44px ? Theme.on-accent : Theme.text-2);
     }
     Text {
         x: parent.width - 24px - self.width;
@@ -1611,7 +1613,8 @@ export component LevelBar inherits Rectangle {
         text: root.value;
         font-family: "Inter Tnum";
         font-size: 24px;
-        color: root.dim ? Theme.text-3 : Theme.text;
+        color: root.dim ? Theme.text-3
+            : (root.fill-w >= parent.width - 64px ? Theme.on-accent : Theme.text);
         horizontal-alignment: right;
         vertical-alignment: center;
     }

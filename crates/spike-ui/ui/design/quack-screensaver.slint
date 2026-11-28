@@ -8,7 +8,7 @@ import { Theme, Grid } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
-import { QuackCornerButton, QuackToggleSwitch } from "quack-components.slint";
+import { QuackToggleSwitch } from "quack-components.slint";
 
 export struct ScreensaverAlbumRow {
     id: string,
@@ -434,7 +434,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
     }
 
-    // Warm-gold "On This Day" memory badge (only when show-caption && active-memory-badge != "").
+    // Subtle "On This Day" memory badge (only when show-caption && active-memory-badge != "").
     if root.show-caption && root.active-memory-badge != "": Rectangle {
         property <length> lift-y: (root.portrait && root.hud-amt > 0.01) ? 74px : 0px;
         animate lift-y {
@@ -445,10 +445,10 @@ export component QuackScreensaverOverlay inherits Rectangle {
         y: parent.height - (root.cur-caption != "" ? 120px : root.cur-album != "" ? 102px : 62px) - self.lift-y;
         width: mem-txt.preferred-width + 24px;
         height: 28px;
-        border-radius: 14px;
-        background: #0e1016c8;
+        border-radius: 8px;
+        background: #0a0c11cc;
         border-width: 1px;
-        border-color: Theme.accent.with-alpha(0.65);
+        border-color: Theme.line;
         opacity: root.whisper-opacity;
 
         mem-txt := Text {
@@ -469,8 +469,8 @@ export component QuackScreensaverOverlay inherits Rectangle {
         y: 28px;
         width: pause-badge.preferred-width + 28px;
         height: 34px;
-        border-radius: 17px;
-        background: #0e1016cc;
+        border-radius: 10px;
+        background: #0a0c11cc;
         border-width: 1px;
         border-color: Theme.line;
 
@@ -486,16 +486,16 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
     }
 
-    // Sleek quiet top-center Hide / Undo toast pill (only visible when toast-message != "").
+    // Sleek quiet top-center Hide / Undo toast bar (only visible when toast-message != "").
     if root.toast-message != "": Rectangle {
         x: (parent.width - self.width) / 2;
         y: 28px;
         width: min(parent.width - 64px, toast-row.preferred-width);
         height: 48px;
-        border-radius: 24px;
-        background: #0e1016e6;
+        border-radius: 12px;
+        background: #0a0c11e6;
         border-width: 1px;
-        border-color: Theme.accent.with-alpha(0.6);
+        border-color: Theme.line;
         opacity: root.open-progress;
 
         // Prevent accidental HUD toggle if the user taps near the pill text instead of Undo.
@@ -504,8 +504,8 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
 
         toast-row := HorizontalLayout {
-            padding-left: 20px;
-            padding-right: root.toast-undoable ? 8px : 20px;
+            padding-left: 18px;
+            padding-right: root.toast-undoable ? 8px : 18px;
             spacing: 12px;
             alignment: center;
 
@@ -528,11 +528,9 @@ export component QuackScreensaverOverlay inherits Rectangle {
                     y: 7px;
                     width: parent.width;
                     height: 34px;
-                    border-radius: 17px;
+                    border-radius: 10px;
                     transform-scale: undo-hide-touch.pressed ? 0.95 : 1.0;
-                    background: undo-hide-touch.pressed ? #3b2d1a : Theme.accent-deep;
-                    border-width: 1.5px;
-                    border-color: Theme.accent;
+                    background: undo-hide-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
                     animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
 
                     undo-lbl := Text {
@@ -540,8 +538,8 @@ export component QuackScreensaverOverlay inherits Rectangle {
                         height: parent.height;
                         text: "Undo";
                         font-size: 15px;
-                        font-weight: 500;
-                        color: Theme.accent;
+                        font-weight: 600;
+                        color: Theme.on-accent;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -558,22 +556,22 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
     }
 
-    // Floating obsidian glass pill HUD (4s auto-hide, safely above bottom edge).
+    // Floating obsidian glass HUD (4s auto-hide, safely above bottom edge).
     Rectangle {
         x: (parent.width - self.width) / 2;
         y: parent.height - 96px + (1.0 - root.hud-amt) * 18px;
         width: hud-row.preferred-width;
         height: 60px;
-        border-radius: 30px;
-        background: #0e1016eb;
+        border-radius: 14px;
+        background: #0a0c11e6;
         border-width: 1px;
-        border-color: #262420;
+        border-color: Theme.line;
         opacity: root.hud-amt;
         visible: root.hud-amt > 0.01;
 
         hud-row := HorizontalLayout {
-            padding-left: 10px;
-            padding-right: 10px;
+            padding-left: 8px;
+            padding-right: 8px;
             spacing: 6px;
             alignment: center;
 
@@ -586,7 +584,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
                     y: 8px;
                     width: 44px;
                     height: 44px;
-                    border-radius: 22px;
+                    border-radius: 12px;
                     transform-scale: prev-touch.pressed ? 0.94 : 1.0;
                     background: prev-touch.pressed ? Theme.surface-2 : transparent;
                     animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
@@ -619,11 +617,9 @@ export component QuackScreensaverOverlay inherits Rectangle {
                     y: 8px;
                     width: 44px;
                     height: 44px;
-                    border-radius: 22px;
+                    border-radius: 12px;
                     transform-scale: pause-touch.pressed ? 0.94 : 1.0;
-                    background: pause-touch.pressed ? Theme.surface-2 : #171920;
-                    border-width: 1px;
-                    border-color: Theme.line;
+                    background: pause-touch.pressed ? Theme.surface-3 : Theme.surface-2;
                     animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
                     Icon {
                         x: 10px;
@@ -654,7 +650,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
                     y: 8px;
                     width: 44px;
                     height: 44px;
-                    border-radius: 22px;
+                    border-radius: 12px;
                     transform-scale: next-touch.pressed ? 0.94 : 1.0;
                     background: next-touch.pressed ? Theme.surface-2 : transparent;
                     animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
@@ -700,7 +696,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
                     y: 8px;
                     width: parent.width;
                     height: 44px;
-                    border-radius: 22px;
+                    border-radius: 12px;
                     transform-scale: albums-touch.pressed ? 0.95 : 1.0;
                     background: albums-touch.pressed ? Theme.surface-2 : transparent;
                     animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
@@ -735,7 +731,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
                     y: 8px;
                     width: parent.width;
                     height: 44px;
-                    border-radius: 22px;
+                    border-radius: 12px;
                     transform-scale: hide-touch.pressed ? 0.95 : 1.0;
                     background: hide-touch.pressed ? Theme.surface-2 : transparent;
                     animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
@@ -761,7 +757,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
                 }
             }
 
-            // Warm-gold-ring Clock button (exits screensaver)
+            // Solid accent Clock button (exits screensaver)
             Rectangle {
                 width: clock-lbl.preferred-width + 32px;
                 height: 60px;
@@ -770,19 +766,17 @@ export component QuackScreensaverOverlay inherits Rectangle {
                     y: 8px;
                     width: parent.width;
                     height: 44px;
-                    border-radius: 22px;
+                    border-radius: 12px;
                     transform-scale: exit-touch.pressed ? 0.95 : 1.0;
-                    background: exit-touch.pressed ? #3b2d1a : Theme.accent-deep;
-                    border-width: 1.5px;
-                    border-color: Theme.accent;
+                    background: exit-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
                     animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
                     clock-lbl := Text {
                         width: parent.width;
                         height: parent.height;
                         text: "Clock";
                         font-size: 18px;
-                        font-weight: 500;
-                        color: Theme.text;
+                        font-weight: 600;
+                        color: Theme.on-accent;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -801,7 +795,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
     }
 }
 
-// Flexible Mint segmented control supporting 2..5 segments in strict 20px Settings typography.
+// Flexible Quiet Hardware segmented control supporting 2..5 segments.
 component ScreensaverSegmentBar inherits Rectangle {
     in property <[string]> options: [];
     in property <int> selected: 0;
@@ -810,39 +804,43 @@ component ScreensaverSegmentBar inherits Rectangle {
     callback picked(int);
 
     property <int> count: max(1, root.options.length);
-    property <length> seg-w: (root.width - 6px - (root.count - 1) * 4px) / root.count;
+    property <length> seg-w: (root.width - 8px - (root.count - 1) * 4px) / root.count;
 
-    height: 46px;
-    border-radius: 15px;
-    background: #090b10;
-    border-width: 1px;
-    border-color: #1e1c19;
+    height: 44px;
+    border-radius: 8px;
+    background: Theme.surface-2;
 
     for item[i] in root.options: Rectangle {
-        x: 3px + i * (root.seg-w + 4px);
-        y: 3px;
+        x: 4px + i * (root.seg-w + 4px);
+        y: 4px;
         width: root.seg-w;
-        height: root.height - 6px;
-        border-radius: 12px;
+        height: root.height - 8px;
+        border-radius: 8px;
         transform-scale: seg-touch.pressed ? 0.96 : 1.0;
-        background: seg-touch.pressed ? Theme.surface-2 : root.selected == i ? Theme.accent-deep : transparent;
-        border-width: root.selected == i ? 1.5px : 0px;
-        border-color: Theme.accent.with-alpha(0.8);
+        background: root.selected == i
+            ? (seg-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent)
+            : (seg-touch.pressed ? Theme.surface-3 : transparent);
+
+        accessible-role: button;
+        accessible-label: item;
+        accessible-action-default => {
+            Feedback.tap();
+            root.picked(i);
+        }
 
         animate transform-scale {
             duration: root.still ? 0ms : 140ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
         animate background { duration: root.still ? 0ms : 160ms; easing: ease-out; }
-        animate border-color { duration: root.still ? 0ms : 160ms; easing: ease-out; }
 
         Text {
             width: parent.width;
             height: parent.height;
             text: item;
-            font-size: 20px;
-            font-weight: root.selected == i ? 500 : 400;
-            color: root.selected == i ? Theme.text : Theme.text-2;
+            font-size: 18px;
+            font-weight: root.selected == i ? 600 : 400;
+            color: root.selected == i ? Theme.on-accent : Theme.text-2;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
@@ -865,10 +863,8 @@ component ScreensaverHiddenRow inherits Rectangle {
     callback restore-clicked();
 
     height: 68px;
-    border-radius: 18px;
+    border-radius: 14px;
     background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.line;
 
     Text {
         x: 20px;
@@ -896,11 +892,9 @@ component ScreensaverHiddenRow inherits Rectangle {
         y: 14px;
         width: max(116px, restore-txt.preferred-width + 32px);
         height: 40px;
-        border-radius: 20px;
+        border-radius: 10px;
         transform-scale: restore-hidden-touch.pressed ? 0.96 : 1.0;
-        background: restore-hidden-touch.pressed ? Theme.surface-2 : #171920;
-        border-width: 1px;
-        border-color: Theme.line;
+        background: restore-hidden-touch.pressed ? Theme.surface-3 : Theme.surface-2;
         animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
 
         restore-txt := Text {
@@ -994,43 +988,63 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
         width: parent.width;
         height: parent.height;
 
-        // Top bar: Back arrow, centered title, single warm-gold-ring Preview pill.
-        QuackCornerButton {
+        // Unified left-aligned header: ‹ Screen Saver + right-aligned Preview action button.
+        Rectangle {
             x: 22px;
             y: 18px;
-            icon: QuackIcons.arrow-left;
-            still: root.still;
-            enabled-touch: root.body-touch;
-            clicked => {
-                Feedback.back();
-                root.open = false;
-                root.close-clicked();
-            }
-        }
+            width: header-row.preferred-width;
+            height: 64px;
+            border-radius: 10px;
+            background: back-touch.pressed ? Theme.surface-2 : transparent;
 
-        Text {
-            x: 112px;
-            y: 26px;
-            width: parent.width - 224px;
-            height: 48px;
-            text: "Screen Saver";
-            font-size: 32px;
-            font-weight: 400;
-            color: Theme.text;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+            accessible-role: button;
+            accessible-label: "Back";
+
+            header-row := HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 16px;
+                spacing: 12px;
+                alignment: start;
+
+                Rectangle {
+                    width: 24px;
+                    height: 64px;
+                    Icon {
+                        y: 20px;
+                        width: 24px;
+                        height: 24px;
+                        source: QuackIcons.arrow-left;
+                        color: Theme.text;
+                    }
+                }
+
+                Text {
+                    text: "Screen Saver";
+                    font-size: 32px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+
+            back-touch := TouchArea {
+                enabled: root.body-touch;
+                clicked => {
+                    Feedback.back();
+                    root.open = false;
+                    root.close-clicked();
+                }
+            }
         }
 
         Rectangle {
             x: parent.width - 28px - self.width;
-            y: 24px;
+            y: 28px;
             width: max(124px, preview-txt.preferred-width + 40px);
             height: 44px;
-            border-radius: 22px;
+            border-radius: 10px;
             transform-scale: preview-touch.pressed ? 0.96 : 1.0;
-            background: preview-touch.pressed ? #3b2d1a : Theme.accent-deep;
-            border-width: 1.5px;
-            border-color: Theme.accent;
+            background: preview-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
 
             animate transform-scale {
                 duration: root.still ? 0ms : 140ms;
@@ -1041,9 +1055,9 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 width: parent.width;
                 height: parent.height;
                 text: "Preview";
-                font-size: 20px;
-                font-weight: 500;
-                color: Theme.text;
+                font-size: 19px;
+                font-weight: 600;
+                color: Theme.on-accent;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -1066,266 +1080,282 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
             height: parent.height - 112px;
             content-width: parent.width;
             content-height: root.portrait
-                ? max(self.height, 758px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
+                ? max(self.height, 692px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
                 : self.height;
 
-            // ---- Left / Top Section: Playback & Timing ----
+            // ---- Left / Top Section: Tonal Grouped Cards ----
             Rectangle {
                 x: root.pad-x;
                 y: 0;
                 width: root.col-w;
-                height: 678px;
+                height: 612px;
 
-                // 1. Enable Screen Saver toggle card
+                // Group 1: Toggles (Enable Screen Saver + On This Day)
                 Rectangle {
                     x: 0;
                     y: 0;
                     width: parent.width;
-                    height: 100px;
-                    border-radius: 24px;
-                    background: enable-touch.pressed ? Theme.surface-2 : Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.line;
-
-                    enable-touch := TouchArea {
-                        enabled: root.body-touch;
-                        clicked => {
-                            Feedback.tap();
-                            root.enabled = !root.enabled;
-                            root.enabled-changed(root.enabled);
-                        }
-                    }
-
-                    Text {
-                        x: 24px;
-                        y: 24px;
-                        width: parent.width - 116px;
-                        text: "Enable Screen Saver";
-                        font-size: 20px;
-                        font-weight: 500;
-                        color: Theme.text;
-                        overflow: elide;
-                    }
-                    Text {
-                        x: 24px;
-                        y: 56px;
-                        width: parent.width - 116px;
-                        text: "Starts when idle · Always off in Sleep";
-                        font-size: 14px;
-                        color: Theme.text-3;
-                        overflow: elide;
-                    }
-
-                    QuackToggleSwitch {
-                        x: parent.width - 24px - 56px;
-                        y: (parent.height - 32px) / 2;
-                        checked: root.enabled;
-                        enabled: root.body-touch;
-                        still: root.still;
-                        toggled(en) => {
-                            root.enabled = en;
-                            root.enabled-changed(en);
-                        }
-                    }
-                }
-
-                // 2. Slide Time (10s · 18s · 30s · 60s)
-                Rectangle {
-                    x: 0;
-                    y: 114px;
-                    width: parent.width;
-                    height: 104px;
-                    border-radius: 24px;
+                    height: 177px;
+                    border-radius: 14px;
                     background: Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.line;
 
-                    Text {
-                        x: 24px;
-                        y: 14px;
-                        text: "SLIDE TIME";
-                        font-size: 14px;
-                        font-weight: 500;
-                        letter-spacing: 1.4px;
-                        color: Theme.text-3;
+                    // Row 1: Enable Screen Saver
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 88px;
+                        border-top-left-radius: 14px;
+                        border-top-right-radius: 14px;
+                        background: enable-touch.pressed ? Theme.surface-2 : transparent;
+
+                        enable-touch := TouchArea {
+                            enabled: root.body-touch;
+                            clicked => {
+                                Feedback.tap();
+                                root.enabled = !root.enabled;
+                                root.enabled-changed(root.enabled);
+                            }
+                        }
+
+                        Text {
+                            x: 20px;
+                            y: 18px;
+                            width: parent.width - 108px;
+                            text: "Enable Screen Saver";
+                            font-size: 20px;
+                            font-weight: 500;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+                        Text {
+                            x: 20px;
+                            y: 48px;
+                            width: parent.width - 108px;
+                            text: "Starts when idle · Always off in Sleep";
+                            font-size: 14px;
+                            color: Theme.text-2;
+                            overflow: elide;
+                        }
+
+                        QuackToggleSwitch {
+                            x: parent.width - 20px - 56px;
+                            y: (parent.height - 32px) / 2;
+                            checked: root.enabled;
+                            enabled: root.body-touch;
+                            still: root.still;
+                            toggled(en) => {
+                                root.enabled = en;
+                                root.enabled-changed(en);
+                            }
+                        }
                     }
-                    ScreensaverSegmentBar {
-                        x: 18px;
-                        y: 44px;
-                        width: parent.width - 36px;
-                        options: ["10s", "18s", "30s", "60s"];
-                        selected: root.slide-seconds <= 10 ? 0
-                            : root.slide-seconds <= 18 ? 1
-                            : root.slide-seconds <= 30 ? 2 : 3;
-                        still: root.still;
-                        enabled-touch: root.body-touch;
-                        picked(i) => {
-                            root.slide-seconds = i == 0 ? 10 : i == 1 ? 18 : i == 2 ? 30 : 60;
-                            root.slide-seconds-changed(root.slide-seconds);
+
+                    Rectangle {
+                        x: 20px;
+                        y: 88px;
+                        width: parent.width - 40px;
+                        height: 1px;
+                        background: Theme.line;
+                    }
+
+                    // Row 2: On This Day
+                    Rectangle {
+                        x: 0;
+                        y: 89px;
+                        width: parent.width;
+                        height: 88px;
+                        border-bottom-left-radius: 14px;
+                        border-bottom-right-radius: 14px;
+                        background: on-this-day-touch.pressed ? Theme.surface-2 : transparent;
+
+                        on-this-day-touch := TouchArea {
+                            enabled: root.body-touch;
+                            clicked => {
+                                Feedback.tap();
+                                root.on-this-day = !root.on-this-day;
+                                root.on-this-day-changed(root.on-this-day);
+                            }
+                        }
+
+                        Text {
+                            x: 20px;
+                            y: 18px;
+                            width: parent.width - 108px;
+                            text: "On This Day";
+                            font-size: 20px;
+                            font-weight: 500;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+                        Text {
+                            x: 20px;
+                            y: 48px;
+                            width: parent.width - 108px;
+                            text: "Prioritize memories from today in past years";
+                            font-size: 14px;
+                            color: Theme.text-2;
+                            overflow: elide;
+                        }
+
+                        QuackToggleSwitch {
+                            x: parent.width - 20px - 56px;
+                            y: (parent.height - 32px) / 2;
+                            checked: root.on-this-day;
+                            enabled: root.body-touch;
+                            still: root.still;
+                            toggled(en) => {
+                                root.on-this-day = en;
+                                root.on-this-day-changed(en);
+                            }
                         }
                     }
                 }
 
-                // 3. Start After (30s · 1m · 2m · 5m · Manual)
+                // Group 2: Timing & Presentation segmented controls
                 Rectangle {
                     x: 0;
-                    y: 232px;
+                    y: 193px;
                     width: parent.width;
-                    height: 104px;
-                    border-radius: 24px;
+                    height: 419px;
+                    border-radius: 14px;
                     background: Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.line;
 
-                    Text {
-                        x: 24px;
-                        y: 14px;
-                        text: "START AFTER";
-                        font-size: 14px;
-                        font-weight: 500;
-                        letter-spacing: 1.4px;
-                        color: Theme.text-3;
-                    }
-                    ScreensaverSegmentBar {
-                        x: 18px;
-                        y: 44px;
-                        width: parent.width - 36px;
-                        options: ["30s", "1m", "2m", "5m", "Manual"];
-                        selected: root.idle-seconds <= 0 ? 4
-                            : root.idle-seconds <= 30 ? 0
-                            : root.idle-seconds <= 60 ? 1
-                            : root.idle-seconds <= 120 ? 2 : 3;
-                        still: root.still;
-                        enabled-touch: root.body-touch;
-                        picked(i) => {
-                            root.idle-seconds = i == 0 ? 30
-                                : i == 1 ? 60
-                                : i == 2 ? 120
-                                : i == 3 ? 300 : 0;
-                            root.idle-seconds-changed(root.idle-seconds);
+                    // Slide Time
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 104px;
+
+                        Text {
+                            x: 20px;
+                            y: 14px;
+                            text: "SLIDE TIME";
+                            font-size: 13px;
+                            font-weight: 600;
+                            letter-spacing: 1.2px;
+                            color: Theme.text-3;
                         }
-                    }
-                }
-
-                // 4. Style (Memories · Diptych · Classic)
-                Rectangle {
-                    x: 0;
-                    y: 350px;
-                    width: parent.width;
-                    height: 104px;
-                    border-radius: 24px;
-                    background: Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.line;
-
-                    Text {
-                        x: 24px;
-                        y: 14px;
-                        text: "STYLE";
-                        font-size: 14px;
-                        font-weight: 500;
-                        letter-spacing: 1.4px;
-                        color: Theme.text-3;
-                    }
-                    ScreensaverSegmentBar {
-                        x: 18px;
-                        y: 44px;
-                        width: parent.width - 36px;
-                        options: ["Memories", "Diptych", "Classic"];
-                        selected: root.style == "diptych" ? 1 : root.style == "classic" ? 2 : 0;
-                        still: root.still;
-                        enabled-touch: root.body-touch;
-                        picked(i) => {
-                            root.style = i == 1 ? "diptych" : i == 2 ? "classic" : "memories";
-                            root.style-changed(root.style);
-                        }
-                    }
-                }
-
-                // 5. Multi-Album Order (Alternate · Shuffle)
-                Rectangle {
-                    x: 0;
-                    y: 468px;
-                    width: parent.width;
-                    height: 104px;
-                    border-radius: 24px;
-                    background: Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.line;
-
-                    Text {
-                        x: 24px;
-                        y: 14px;
-                        text: "MULTI-ALBUM ORDER";
-                        font-size: 14px;
-                        font-weight: 500;
-                        letter-spacing: 1.4px;
-                        color: Theme.text-3;
-                    }
-                    ScreensaverSegmentBar {
-                        x: 18px;
-                        y: 44px;
-                        width: parent.width - 36px;
-                        options: ["Alternate", "Shuffle"];
-                        selected: root.mix-mode == "shuffle" ? 1 : 0;
-                        still: root.still;
-                        enabled-touch: root.body-touch;
-                        picked(i) => {
-                            root.mix-mode = i == 1 ? "shuffle" : "alternate";
-                            root.mix-mode-changed(root.mix-mode);
-                        }
-                    }
-                }
-
-                // 6. On This Day priority toggle card
-                Rectangle {
-                    x: 0;
-                    y: 586px;
-                    width: parent.width;
-                    height: 92px;
-                    border-radius: 24px;
-                    background: on-this-day-touch.pressed ? Theme.surface-2 : Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.line;
-
-                    on-this-day-touch := TouchArea {
-                        enabled: root.body-touch;
-                        clicked => {
-                            Feedback.tap();
-                            root.on-this-day = !root.on-this-day;
-                            root.on-this-day-changed(root.on-this-day);
+                        ScreensaverSegmentBar {
+                            x: 18px;
+                            y: 44px;
+                            width: parent.width - 36px;
+                            options: ["10s", "18s", "30s", "60s"];
+                            selected: root.slide-seconds <= 10 ? 0
+                                : root.slide-seconds <= 18 ? 1
+                                : root.slide-seconds <= 30 ? 2 : 3;
+                            still: root.still;
+                            enabled-touch: root.body-touch;
+                            picked(i) => {
+                                root.slide-seconds = i == 0 ? 10 : i == 1 ? 18 : i == 2 ? 30 : 60;
+                                root.slide-seconds-changed(root.slide-seconds);
+                            }
                         }
                     }
 
-                    Text {
-                        x: 24px;
-                        y: 20px;
-                        width: parent.width - 116px;
-                        text: "On This Day";
-                        font-size: 20px;
-                        font-weight: 500;
-                        color: Theme.text;
-                        overflow: elide;
-                    }
-                    Text {
-                        x: 24px;
-                        y: 52px;
-                        width: parent.width - 116px;
-                        text: "Prioritize memories from today in past years";
-                        font-size: 14px;
-                        color: Theme.text-3;
-                        overflow: elide;
+                    Rectangle { x: 20px; y: 104px; width: parent.width - 40px; height: 1px; background: Theme.line; }
+
+                    // Start After
+                    Rectangle {
+                        x: 0;
+                        y: 105px;
+                        width: parent.width;
+                        height: 104px;
+
+                        Text {
+                            x: 20px;
+                            y: 14px;
+                            text: "START AFTER";
+                            font-size: 13px;
+                            font-weight: 600;
+                            letter-spacing: 1.2px;
+                            color: Theme.text-3;
+                        }
+                        ScreensaverSegmentBar {
+                            x: 18px;
+                            y: 44px;
+                            width: parent.width - 36px;
+                            options: ["30s", "1m", "2m", "5m", "Manual"];
+                            selected: root.idle-seconds <= 0 ? 4
+                                : root.idle-seconds <= 30 ? 0
+                                : root.idle-seconds <= 60 ? 1
+                                : root.idle-seconds <= 120 ? 2 : 3;
+                            still: root.still;
+                            enabled-touch: root.body-touch;
+                            picked(i) => {
+                                root.idle-seconds = i == 0 ? 30
+                                    : i == 1 ? 60
+                                    : i == 2 ? 120
+                                    : i == 3 ? 300 : 0;
+                                root.idle-seconds-changed(root.idle-seconds);
+                            }
+                        }
                     }
 
-                    QuackToggleSwitch {
-                        x: parent.width - 24px - 56px;
-                        y: (parent.height - 32px) / 2;
-                        checked: root.on-this-day;
-                        enabled: root.body-touch;
-                        still: root.still;
-                        toggled(en) => {
-                            root.on-this-day = en;
-                            root.on-this-day-changed(en);
+                    Rectangle { x: 20px; y: 209px; width: parent.width - 40px; height: 1px; background: Theme.line; }
+
+                    // Style
+                    Rectangle {
+                        x: 0;
+                        y: 210px;
+                        width: parent.width;
+                        height: 104px;
+
+                        Text {
+                            x: 20px;
+                            y: 14px;
+                            text: "STYLE";
+                            font-size: 13px;
+                            font-weight: 600;
+                            letter-spacing: 1.2px;
+                            color: Theme.text-3;
+                        }
+                        ScreensaverSegmentBar {
+                            x: 18px;
+                            y: 44px;
+                            width: parent.width - 36px;
+                            options: ["Memories", "Diptych", "Classic"];
+                            selected: root.style == "diptych" ? 1 : root.style == "classic" ? 2 : 0;
+                            still: root.still;
+                            enabled-touch: root.body-touch;
+                            picked(i) => {
+                                root.style = i == 1 ? "diptych" : i == 2 ? "classic" : "memories";
+                                root.style-changed(root.style);
+                            }
+                        }
+                    }
+
+                    Rectangle { x: 20px; y: 314px; width: parent.width - 40px; height: 1px; background: Theme.line; }
+
+                    // Multi-Album Order
+                    Rectangle {
+                        x: 0;
+                        y: 315px;
+                        width: parent.width;
+                        height: 104px;
+
+                        Text {
+                            x: 20px;
+                            y: 14px;
+                            text: "MULTI-ALBUM ORDER";
+                            font-size: 13px;
+                            font-weight: 600;
+                            letter-spacing: 1.2px;
+                            color: Theme.text-3;
+                        }
+                        ScreensaverSegmentBar {
+                            x: 18px;
+                            y: 44px;
+                            width: parent.width - 36px;
+                            options: ["Alternate", "Shuffle"];
+                            selected: root.mix-mode == "shuffle" ? 1 : 0;
+                            still: root.still;
+                            enabled-touch: root.body-touch;
+                            picked(i) => {
+                                root.mix-mode = i == 1 ? "shuffle" : "alternate";
+                                root.mix-mode-changed(root.mix-mode);
+                            }
                         }
                     }
                 }
@@ -1334,13 +1364,13 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
             // ---- Right / Bottom Section: Albums ----
             Rectangle {
                 x: root.portrait ? root.pad-x : root.pad-x + root.col-w + 32px;
-                y: root.portrait ? 702px : 0px;
+                y: root.portrait ? 636px : 0px;
                 width: root.col-w;
                 height: root.portrait
                     ? (56px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
                     : parent.height;
 
-                // Header row: ALBUMS eyebrow + quiet Sync & + Add iCloud pills
+                // Header row: ALBUMS eyebrow + Sync & + Add Album action buttons
                 Rectangle {
                     x: 0;
                     y: 0;
@@ -1351,30 +1381,28 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         x: 6px;
                         y: 13px;
                         text: "ALBUMS";
-                        font-size: 14px;
-                        font-weight: 500;
-                        letter-spacing: 1.4px;
+                        font-size: 13px;
+                        font-weight: 600;
+                        letter-spacing: 1.2px;
                         color: Theme.text-3;
                     }
 
-                    // + Add iCloud pill
+                    // + Add Album button
                     add-btn := Rectangle {
                         x: parent.width - self.width;
                         y: 0;
                         width: add-txt.preferred-width + 32px;
                         height: 44px;
-                        border-radius: 22px;
+                        border-radius: 10px;
                         transform-scale: add-touch.pressed ? 0.96 : 1.0;
-                        background: add-touch.pressed ? Theme.surface-2 : Theme.surface;
-                        border-width: 1px;
-                        border-color: Theme.line;
+                        background: add-touch.pressed ? Theme.surface-3 : Theme.surface-2;
                         animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
 
                         add-txt := Text {
                             width: parent.width;
                             height: parent.height;
                             text: "+ Add Album";
-                            font-size: 20px;
+                            font-size: 18px;
                             font-weight: 500;
                             color: Theme.text;
                             horizontal-alignment: center;
@@ -1390,25 +1418,23 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         }
                     }
 
-                    // Sync pill
+                    // Sync button
                     Rectangle {
                         x: add-btn.x - 10px - self.width;
                         y: 0;
                         width: sync-txt.preferred-width + 32px;
                         height: 44px;
-                        border-radius: 22px;
+                        border-radius: 10px;
                         transform-scale: sync-touch.pressed ? 0.96 : 1.0;
-                        background: sync-touch.pressed ? Theme.surface-2 : Theme.surface;
-                        border-width: 1px;
-                        border-color: Theme.line;
+                        background: sync-touch.pressed ? Theme.surface-3 : Theme.surface-2;
                         animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
 
                         sync-txt := Text {
                             width: parent.width;
                             height: parent.height;
                             text: root.syncing ? "Syncing…" : "Sync";
-                            font-size: 20px;
-                            font-weight: 400;
+                            font-size: 18px;
+                            font-weight: 500;
                             color: root.syncing ? Theme.accent : Theme.text-2;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -1430,10 +1456,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     y: 56px;
                     width: parent.width;
                     height: 224px;
-                    border-radius: 24px;
+                    border-radius: 14px;
                     background: Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.line;
 
                     Text {
                         x: 28px;
@@ -1453,7 +1477,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         width: parent.width - 56px;
                         text: "Supports iCloud, Google Photos bridges & photo feeds";
                         font-size: 14px;
-                        color: Theme.text-3;
+                        color: Theme.text-2;
                         horizontal-alignment: center;
                         wrap: word-wrap;
                     }
@@ -1463,18 +1487,16 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         y: 138px;
                         width: empty-add-txt.preferred-width + 40px;
                         height: 44px;
-                        border-radius: 22px;
+                        border-radius: 10px;
                         transform-scale: empty-add-touch.pressed ? 0.96 : 1.0;
-                        background: empty-add-touch.pressed ? Theme.surface-2 : #171920;
-                        border-width: 1px;
-                        border-color: Theme.line;
+                        background: empty-add-touch.pressed ? Theme.surface-3 : Theme.surface-2;
                         animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
 
                         empty-add-txt := Text {
                             width: parent.width;
                             height: parent.height;
                             text: "+ Add Album";
-                            font-size: 20px;
+                            font-size: 18px;
                             font-weight: 500;
                             color: Theme.text;
                             horizontal-alignment: center;
@@ -1515,10 +1537,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         y: i * 78px;
                         width: parent.width;
                         height: 68px;
-                        border-radius: 18px;
-                        background: row-touch.pressed ? Theme.surface-2 : Theme.surface;
-                        border-width: 1px;
-                        border-color: album.selected ? Theme.accent.with-alpha(0.55) : Theme.line;
+                        border-radius: 14px;
+                        background: row-touch.pressed ? Theme.surface-3 : (album.selected ? Theme.surface-2 : Theme.surface);
 
                         row-touch := TouchArea {
                             enabled: root.body-touch;
@@ -1528,16 +1548,16 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             }
                         }
 
-                        // Checkmark circle
+                        // Checkmark
                         Rectangle {
                             x: 18px;
                             y: 20px;
                             width: 28px;
                             height: 28px;
-                            border-radius: 14px;
+                            border-radius: 8px;
                             background: album.selected ? Theme.accent : transparent;
                             border-width: album.selected ? 0px : 1.5px;
-                            border-color: #3a3d4a;
+                            border-color: Theme.text-3;
 
                             if album.selected: Icon {
                                 x: 6px;
@@ -1568,7 +1588,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                                 ? (album.photo-count + " photos · " + album.status)
                                 : (album.photo-count + " photos");
                             font-size: 14px;
-                            color: Theme.text-3;
+                            color: Theme.text-2;
                             overflow: elide;
                         }
 
@@ -1577,8 +1597,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: 12px;
                             width: 44px;
                             height: 44px;
-                            border-radius: 22px;
-                            background: rm-touch.pressed ? Theme.surface-2 : transparent;
+                            border-radius: 10px;
+                            background: rm-touch.pressed ? Theme.surface-3 : transparent;
 
                             Icon {
                                 x: 11px;
@@ -1622,10 +1642,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         y: i * 78px;
                         width: parent.width;
                         height: 68px;
-                        border-radius: 18px;
-                        background: p-row-touch.pressed ? Theme.surface-2 : Theme.surface;
-                        border-width: 1px;
-                        border-color: album.selected ? Theme.accent.with-alpha(0.55) : Theme.line;
+                        border-radius: 14px;
+                        background: p-row-touch.pressed ? Theme.surface-3 : (album.selected ? Theme.surface-2 : Theme.surface);
 
                         p-row-touch := TouchArea {
                             enabled: root.body-touch;
@@ -1640,10 +1658,10 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: 20px;
                             width: 28px;
                             height: 28px;
-                            border-radius: 14px;
+                            border-radius: 8px;
                             background: album.selected ? Theme.accent : transparent;
                             border-width: album.selected ? 0px : 1.5px;
-                            border-color: #3a3d4a;
+                            border-color: Theme.text-3;
 
                             if album.selected: Icon {
                                 x: 6px;
@@ -1674,7 +1692,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                                 ? (album.photo-count + " photos · " + album.status)
                                 : (album.photo-count + " photos");
                             font-size: 14px;
-                            color: Theme.text-3;
+                            color: Theme.text-2;
                             overflow: elide;
                         }
 
@@ -1683,8 +1701,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: 12px;
                             width: 44px;
                             height: 44px;
-                            border-radius: 22px;
-                            background: p-rm-touch.pressed ? Theme.surface-2 : transparent;
+                            border-radius: 10px;
+                            background: p-rm-touch.pressed ? Theme.surface-3 : transparent;
 
                             Icon {
                                 x: 11px;
@@ -1725,7 +1743,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
         y: 0;
         width: parent.width;
         height: parent.height;
-        background: #000000d9;
+        background: Theme.scrim;
 
         TouchArea {
             clicked => {
@@ -1742,10 +1760,10 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
             y: (parent.height - self.card-h) / 2;
             width: self.card-w;
             height: self.card-h;
-            border-radius: 28px;
-            background: #0e1016;
-            border-width: 1.5px;
-            border-color: Theme.accent.with-alpha(0.55);
+            border-radius: 20px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.line;
 
             TouchArea { }
 
@@ -1755,7 +1773,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 width: parent.width - 64px;
                 text: "Link Photo Album";
                 font-size: 26px;
-                font-weight: 500;
+                font-weight: 600;
                 color: Theme.text;
             }
 
@@ -1765,10 +1783,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 y: 86px;
                 width: 220px;
                 height: 220px;
-                border-radius: 20px;
-                background: root.qr-image.width > 0 ? #ffffff : #11141c;
-                border-width: 1px;
-                border-color: Theme.line;
+                border-radius: 16px;
+                background: root.qr-image.width > 0 ? #ffffff : Theme.surface-2;
                 clip: true;
 
                 if root.qr-image.width > 0: Image {
@@ -1786,7 +1802,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     width: 56px;
                     height: 56px;
                     source: Icons.qrcode-28;
-                    color: Theme.accent;
+                    color: Theme.text-2;
                 }
             }
 
@@ -1809,16 +1825,14 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         width: 28px;
                         height: 28px;
                         border-radius: 14px;
-                        background: Theme.accent-deep;
-                        border-width: 1px;
-                        border-color: Theme.accent.with-alpha(0.7);
+                        background: Theme.surface-2;
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: "1";
                             font-size: 14px;
-                            font-weight: 500;
-                            color: Theme.accent;
+                            font-weight: 600;
+                            color: Theme.text;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -1846,16 +1860,14 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         width: 28px;
                         height: 28px;
                         border-radius: 14px;
-                        background: Theme.accent-deep;
-                        border-width: 1px;
-                        border-color: Theme.accent.with-alpha(0.7);
+                        background: Theme.surface-2;
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: "2";
                             font-size: 14px;
-                            font-weight: 500;
-                            color: Theme.accent;
+                            font-weight: 600;
+                            color: Theme.text;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -1883,16 +1895,14 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         width: 28px;
                         height: 28px;
                         border-radius: 14px;
-                        background: Theme.accent-deep;
-                        border-width: 1px;
-                        border-color: Theme.accent.with-alpha(0.7);
+                        background: Theme.surface-2;
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: "3";
                             font-size: 14px;
-                            font-weight: 500;
-                            color: Theme.accent;
+                            font-weight: 600;
+                            color: Theme.text;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -1914,8 +1924,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     y: parent.height - 86px;
                     width: parent.width;
                     text: root.qr-status;
-                    font-size: 14px;
-                    color: Theme.text-3;
+                    font-size: 15px;
+                    color: Theme.text-2;
                     overflow: elide;
                 }
 
@@ -1925,20 +1935,18 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     y: parent.height - 46px;
                     width: 144px;
                     height: 44px;
-                    border-radius: 22px;
+                    border-radius: 10px;
                     transform-scale: done-touch.pressed ? 0.96 : 1.0;
-                    background: done-touch.pressed ? Theme.surface-2 : #171920;
-                    border-width: 1px;
-                    border-color: Theme.line;
+                    background: done-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
                     animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
 
                     Text {
                         width: parent.width;
                         height: parent.height;
                         text: "Done";
-                        font-size: 20px;
-                        font-weight: 500;
-                        color: Theme.text;
+                        font-size: 18px;
+                        font-weight: 600;
+                        color: Theme.on-accent;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }

@@ -4,6 +4,8 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Type } from "tokens.slint";
 import { Icons } from "icons.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, Feedback } from "components.slint";
 
 export struct CameraTile {
     id: string,
@@ -38,6 +40,9 @@ component CameraButton inherits Rectangle {
     in property <image> icon;
     in property <bool> has-icon;
     in property <bool> selected;
+    in property <bool> glass: false;
+    in property <bool> show-dot: false;
+    in property <bool> dot-active: false;
     in property <bool> interactive: true;
     callback activate;
     callback hold;
@@ -45,26 +50,56 @@ component CameraButton inherits Rectangle {
     private property <bool> held;
     private property <bool> armed;
 
-    height: 48px;
-    border-radius: self.height / 2;
-    border-width: 1px;
-    border-color: root.selected ? Theme.accent : Theme.line;
-    background: touch.pressed || root.selected ? Theme.accent-deep : #0e1016eb;
+    height: 44px;
+    border-radius: 10px;
+    border-width: 0px;
+    background: root.selected
+        ? (touch.pressed ? Theme.accent.darker(0.15) : Theme.accent)
+        : root.glass
+            ? (touch.pressed ? Theme.surface-3 : #0a0c11cc)
+            : (touch.pressed ? Theme.surface-3 : Theme.surface-2);
 
-    if !root.has-icon: Text {
+    if !root.has-icon && !root.show-dot: Text {
         text: root.label;
-        color: root.selected ? Theme.accent : Theme.text;
+        color: root.selected ? Theme.on-accent : Theme.text;
         font-size: 18px;
-        font-weight: 500;
+        font-weight: root.selected ? 600 : 500;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
 
+    if !root.has-icon && root.show-dot: HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 8px;
+        alignment: center;
+
+        Rectangle {
+            width: 8px;
+            height: 44px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.dot-active ? Theme.ok : Theme.text-3;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.selected ? Theme.on-accent : Theme.text;
+            font-size: 18px;
+            font-weight: root.selected ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
     if root.has-icon: Image {
-        width: 28px;
-        height: 28px;
+        width: 24px;
+        height: 24px;
         source: root.icon;
-        colorize: root.selected ? Theme.accent : Theme.text;
+        colorize: root.selected ? Theme.on-accent : Theme.text;
         accessible-role: none;
     }
 
@@ -89,6 +124,7 @@ component CameraButton inherits Rectangle {
         }
         clicked => {
             if !root.held {
+                Feedback.tap();
                 root.activate();
             }
         }
@@ -190,14 +226,14 @@ component CameraWallTile inherits Rectangle {
     if !root.empty: Rectangle {
         x: root.hud && root.left-column ? 56px : 16px;
         y: parent.height - self.height - 12px;
-        width: min(pill.preferred-width, parent.width - self.x - 82px);
-        height: 28px;
-        border-radius: 14px;
-        background: #0a0c11b8;
+        width: min(badge-row.preferred-width, parent.width - self.x - 82px);
+        height: 30px;
+        border-radius: 8px;
+        background: #0a0c11cc;
 
-        pill := HorizontalLayout {
-            padding-left: 11px;
-            padding-right: 11px;
+        badge-row := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
             spacing: 8px;
             Rectangle {
                 width: 6px;
@@ -206,7 +242,7 @@ component CameraWallTile inherits Rectangle {
                     width: 6px;
                     height: 6px;
                     border-radius: 3px;
-                    background: root.live ? #30d158 : root.tile.status == "offline"
+                    background: root.live ? Theme.ok : root.tile.status == "offline"
                         ? Theme.danger : root.snapshot || root.tile.status == "connecting"
                         ? Theme.accent : Theme.text-2;
                 }
@@ -250,8 +286,9 @@ component CameraWallTile inherits Rectangle {
     if root.tile.has-audio && !root.covered: CameraButton {
         x: parent.width - self.width - 12px;
         y: parent.height - self.height - 12px;
-        width: 56px;
-        height: 56px;
+        width: 48px;
+        height: 48px;
+        glass: true;
         opacity: root.hud ? 1 : 0;
         visible: self.opacity > 0.01;
         animate opacity { duration: root.still ? 0ms : 200ms; }
@@ -382,53 +419,131 @@ export component QuackCamerasApp inherits Rectangle {
         visible: self.opacity > 0.01;
         animate opacity { duration: root.still ? 0ms : 200ms; }
 
-        CameraButton {
-            x: 22px; y: 18px; width: 64px; height: 64px;
-            label: @tr("Back");
-            interactive: root.active && root.hud-shown;
-            activate => { root.back(); }
+        // Clean glass Back button (10px architectural radius).
+        Rectangle {
+            x: 22px;
+            y: 18px;
+            width: back-row.preferred-width;
+            height: 48px;
+            border-radius: 10px;
+            background: back-touch.pressed ? Theme.surface-3 : #0a0c11cc;
+
+            accessible-role: button;
+            accessible-label: @tr("Back");
+            accessible-action-default => { root.back(); }
+
+            back-row := HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 16px;
+                spacing: 6px;
+                alignment: center;
+
+                Rectangle {
+                    width: 22px;
+                    height: 48px;
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        width: 22px;
+                        height: 22px;
+                        source: QuackIcons.arrow-left;
+                        color: Theme.text;
+                    }
+                }
+
+                Text {
+                    text: @tr("Back");
+                    color: Theme.text;
+                    font-size: 18px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                }
+            }
+
+            back-touch := TouchArea {
+                enabled: root.active && root.hud-shown;
+                clicked => {
+                    Feedback.back();
+                    root.back();
+                }
+            }
         }
 
-        Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: 22px;
-            width: row.preferred-width + 12px;
-            height: 56px;
-            border-radius: 28px;
-            border-width: 1px;
-            border-color: Theme.line;
-            background: #0e1016eb;
+        // Top glass HUD controls: segmented layout bar + Cameras + Constant view.
+        HorizontalLayout {
+            x: max(144px, (parent.width - self.preferred-width) / 2);
+            y: 18px;
+            width: self.preferred-width;
+            height: 48px;
+            spacing: 8px;
 
-            row := HorizontalLayout {
-                padding: 6px;
-                spacing: 4px;
-                for count in 4: CameraButton {
-                    width: 44px; height: 44px;
-                    label: "\{count + 1}";
-                    selected: root.safe-layout == count + 1;
-                    interactive: root.active && root.hud-shown;
-                    activate => {
-                        root.show-hud();
-                        root.set-layout(count + 1);
+            Rectangle {
+                width: seg-row.preferred-width;
+                height: 48px;
+                border-radius: 10px;
+                background: #0a0c11cc;
+
+                seg-row := HorizontalLayout {
+                    padding: 4px;
+                    spacing: 4px;
+
+                    for count in 4: Rectangle {
+                        width: 44px;
+                        height: 40px;
+                        border-radius: 8px;
+                        background: root.safe-layout == count + 1
+                            ? (seg-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent)
+                            : (seg-touch.pressed ? Theme.surface-3 : transparent);
+
+                        accessible-role: button;
+                        accessible-label: "\{count + 1}";
+                        accessible-action-default => {
+                            root.show-hud();
+                            root.set-layout(count + 1);
+                        }
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "\{count + 1}";
+                            color: root.safe-layout == count + 1 ? Theme.on-accent : Theme.text;
+                            font-size: 18px;
+                            font-weight: root.safe-layout == count + 1 ? 600 : 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        seg-touch := TouchArea {
+                            enabled: root.active && root.hud-shown;
+                            clicked => {
+                                Feedback.tap();
+                                root.show-hud();
+                                root.set-layout(count + 1);
+                            }
+                        }
                     }
                 }
+            }
 
-                CameraButton {
-                    width: 116px; height: 44px;
-                    label: @tr("Cameras");
-                    interactive: root.active && root.hud-shown;
-                    activate => { root.picker-open = true; }
-                }
+            CameraButton {
+                width: 116px;
+                height: 48px;
+                glass: true;
+                label: @tr("Cameras");
+                interactive: root.active && root.hud-shown;
+                activate => { root.picker-open = true; }
+            }
 
-                CameraButton {
-                    width: 156px; height: 44px;
-                    label: root.constant-monitor ? @tr("Constant view") : @tr("Auto dim");
-                    selected: root.constant-monitor;
-                    interactive: root.active && root.hud-shown;
-                    activate => {
-                        root.show-hud();
-                        root.set-constant-monitor(!root.constant-monitor);
-                    }
+            CameraButton {
+                width: 172px;
+                height: 48px;
+                glass: true;
+                show-dot: true;
+                dot-active: root.constant-monitor;
+                label: root.constant-monitor ? @tr("Constant view") : @tr("Auto dim");
+                interactive: root.active && root.hud-shown;
+                activate => {
+                    root.show-hud();
+                    root.set-constant-monitor(!root.constant-monitor);
                 }
             }
         }
@@ -452,33 +567,37 @@ export component QuackCamerasApp inherits Rectangle {
             TouchArea {}
             VerticalLayout {
                 padding: 20px;
-                spacing: 12px;
+                spacing: 14px;
                 HorizontalLayout {
                     Text {
                         text: @tr("Cameras");
                         color: Theme.text;
-                        font-size: Type.page;
+                        font-size: 30px;
+                        font-weight: 600;
                         vertical-alignment: center;
                     }
                     CameraButton {
                         width: 92px;
+                        height: 44px;
+                        selected: true;
                         label: @tr("Done");
                         activate => { root.dismiss-picker(); }
                     }
                 }
                 VerticalLayout {
-                    spacing: 6px;
+                    spacing: 8px;
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
                             text: @tr("Pinned views");
                             color: Theme.text-2;
-                            font-size: Type.caption;
+                            font-size: 16px;
+                            font-weight: 500;
                             vertical-alignment: center;
                         }
                         CameraButton {
-                            width: 112px;
-                            height: 36px;
+                            width: 120px;
+                            height: 38px;
                             label: @tr("+ Pin view");
                             activate => { root.pin-preset(); }
                         }
@@ -505,11 +624,13 @@ export component QuackCamerasApp inherits Rectangle {
                     Text {
                         text: @tr("Tile");
                         color: Theme.text-2;
-                        font-size: Type.caption;
+                        font-size: 16px;
+                        font-weight: 500;
                         vertical-alignment: center;
                     }
                     for count in root.safe-layout: CameraButton {
                         width: 48px;
+                        height: 40px;
                         label: "\{count + 1}";
                         selected: root.selected-slot == count;
                         activate => { root.selected-slot = count; }
@@ -525,16 +646,16 @@ export component QuackCamerasApp inherits Rectangle {
                             if camera.show-room-header && camera.room != "": Text {
                                 text: camera.room;
                                 color: Theme.text-2;
-                                font-size: 13px;
+                                font-size: 15px;
                                 font-weight: 600;
                             }
                             Rectangle {
-                                height: 68px;
-                                background: choice-touch.pressed ? Theme.accent-deep : Theme.surface-2;
+                                height: 76px;
+                                background: choice-touch.pressed ? Theme.surface-3 : Theme.surface-2;
                                 border-radius: 12px;
                                 HorizontalLayout {
-                                    padding: 6px;
-                                    spacing: 10px;
+                                    padding: 8px;
+                                    spacing: 12px;
                                     Rectangle {
                                         width: 96px;
                                         background: #000000;
@@ -556,9 +677,9 @@ export component QuackCamerasApp inherits Rectangle {
                                     }
                                     VerticalLayout {
                                         alignment: center;
-                                        spacing: 3px;
+                                        spacing: 4px;
                                         HorizontalLayout {
-                                            spacing: 6px;
+                                            spacing: 8px;
                                             Rectangle {
                                                 width: 6px;
                                                 Rectangle {
@@ -566,7 +687,7 @@ export component QuackCamerasApp inherits Rectangle {
                                                     width: 6px;
                                                     height: 6px;
                                                     border-radius: 3px;
-                                                    background: camera.status == "live" ? #30d158
+                                                    background: camera.status == "live" ? Theme.ok
                                                         : camera.status == "offline" ? Theme.danger
                                                         : camera.status == "snapshot" ? Theme.accent
                                                         : Theme.text-2;
@@ -575,21 +696,25 @@ export component QuackCamerasApp inherits Rectangle {
                                             Text {
                                                 text: camera.name;
                                                 color: Theme.text;
-                                                font-size: Type.caption;
+                                                font-size: 18px;
+                                                font-weight: 500;
                                                 overflow: elide;
                                                 vertical-alignment: center;
                                             }
                                         }
-                                        if camera.badge != "": Text {
-                                            text: camera.badge;
+                                        if camera.badge != "" || camera.status != "": Text {
+                                            text: camera.badge != "" && camera.status != ""
+                                                ? (camera.badge + " · " + camera.status)
+                                                : (camera.badge != "" ? camera.badge : camera.status);
                                             color: Theme.text-2;
-                                            font-size: 12px;
+                                            font-size: 15px;
                                             overflow: elide;
                                         }
                                     }
                                 }
                                 choice-touch := TouchArea {
                                     clicked => {
+                                        Feedback.tap();
                                         root.select-camera(root.selected-slot, camera.id);
                                         root.dismiss-picker();
                                     }
@@ -602,7 +727,7 @@ export component QuackCamerasApp inherits Rectangle {
                     alignment: end;
                     CameraButton {
                         width: 112px;
-                        height: 40px;
+                        height: 44px;
                         label: @tr("Refresh");
                         activate => { root.refresh-cameras(); }
                     }

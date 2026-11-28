@@ -3,19 +3,20 @@
 
 :root {
   --bg: #000000;
-  --surface: #0e1016;
-  --surface-hi: #171a24;
-  --hairline: #262420;
+  --surface: #101116;
+  --surface-hi: #191b22;
+  --hairline: #1f222b;
   --fg: #efe9df;
-  --muted: #9a9488;
-  --gold: #d4ab63;
-  --gold-deep: #271f14;
+  --muted: #9e9a92;
+  --accent: #efe9df;
+  --gold: #dfb46c;
+  --gold-deep: #241c11;
   --coral: #e07a5f;
   --coral-deep: #2b1510;
-  --sage: #7fb069;
-  --sage-deep: #152414;
-  --radius: 20px;
-  --radius-lg: 26px;
+  --sage: #6ec49c;
+  --sage-deep: #13241c;
+  --radius: 14px;
+  --radius-lg: 16px;
   --font-sans: 'Inter', 'Noto Sans', 'Noto Sans Hebrew', 'Noto Sans Cyrillic', system-ui, -apple-system, sans-serif;
 }
 
@@ -124,7 +125,7 @@ html, body {
   border: 1.5px solid var(--hairline);
   background: var(--surface);
   color: var(--fg);
-  border-radius: 999px;
+  border-radius: 12px;
   min-width: 64px;
   min-height: 64px;
   padding: 0 22px;

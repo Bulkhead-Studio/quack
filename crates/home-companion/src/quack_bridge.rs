@@ -1918,6 +1918,7 @@ impl QuackApplianceController {
 
         screen.set_ha_configured(ha_configured);
         screen.set_clock_face(ui_clock_face);
+        screen.set_accent_preset(settings.accent.as_str());
         screen.set_apps_layout(ui_launcher);
         if !async_switch {
             screen.set_night(focus.is_sleep(), "", false);
@@ -3927,6 +3928,7 @@ impl QuackUiDriver {
         value["presence_ultrasonic_active"] = json!(p_snap.ultrasonic_active);
         value["presence_dark_room"] = json!(p_snap.dark_room);
         value["presence_distance_m"] = json!(p_snap.distance_m.or(self.qa_distance_override));
+        value["accent"] = json!(self.controller.runtime.ctx.settings.get().accent.as_str());
         value
     }
 
@@ -4043,6 +4045,7 @@ impl QuackUiDriver {
                 "focus_mode": s.focus_mode.as_str(),
                 "character_visible": s.character_visible,
                 "clock_face": s.clock_face,
+                "accent": s.accent.as_str(),
                 "presence_auto_sync": s.presence_auto_sync,
                 "custom_family_group": s.custom_family_group,
                 "character_order": s.character_order,

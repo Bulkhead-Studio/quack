@@ -24,7 +24,7 @@ Quack's mark is a **single unbroken, flat monochrome duck silhouette** construct
 | Asset | Path | Finish | Usage |
 |---|---|---|---|
 | Primary Mark (Dark) | `brand/quack-mark.svg` | Warm Ivory `#efe9df` | Default mark on `#000000` OLED, banners, startup screen |
-| Gold Stamp | `brand/quack-mark-gold.svg` | Warm Gold `#d4ab63` | Special accents, celebratory badges, active emblems |
+| Gold Stamp | `brand/quack-mark-gold.svg` | Warm Amber `#dfb46c` | Special accents, celebratory badges, active emblems |
 | Light / Print Mark | `brand/quack-mark-dark.svg` | Ink `#111216` | Light paper `#f6f4ef`, GitHub light mode, docs, print |
 | Square App / Repo Icon | `brand/quack-icon.svg` | Ivory on `#000000` (`0.76` scale) | GitHub repo avatar, PWA icons, browser favicons, iOS AppIcon |
 | GitHub Repo Banner | `brand/quack-banner.svg` · `.png` | `1280×640` (`2:1`) | GitHub social preview & README hero |
@@ -48,7 +48,7 @@ Quack's mark is a **single unbroken, flat monochrome duck silhouette** construct
 
 ---
 
-## 4. Color System (`brand/tokens.json`)
+## 4. Color System & Quiet Hardware Geometry (`brand/tokens.json`)
 
 Every UI surface pulls semantically from one palette:
 
@@ -56,18 +56,24 @@ Every UI surface pulls semantically from one palette:
 |---|---|---|
 | `obsidian` | `#000000` | Default idle screen, clock, full-bleed Sounds, PWA/icon canvas |
 | `stage` | `#03050d` | Character stage backdrop (only when a character cast is visible) |
-| `surface` | `#0e1016` | Elevated cards, tiles, sheets, Companion cards |
-| `surface_elevated` | `#171920` | Pressed rows, hover states, secondary pills |
-| `hairline` | `#262420` | Warm subtle 1–1.5 px borders and dividers |
-| `ivory` | `#efe9df` | Primary typography and default Pure Duck mark (`16.9:1` on obsidian) |
-| `muted` / `dim` | `#a39b8f` / `#8a8479` | Secondary labels, timestamps, metadata |
-| `gold` / `gold_deep` | `#d4ab63` / `#271f14` | Primary action & living state (`accent` ring + deep fill) |
-| `sage` / `ok` | `#6ec49c` / `#8cc084` | Active connection, live camera dot, Ready confirmation |
-| `coral` | `#e07a5f` | Stop, hardware mute, destructive actions, errors |
+| `surface` | `#101116` | Quiet tonal cards, grouped lists, tiles, sheets, Companion cards |
+| `surface_elevated` | `#191b22` | Elevated / active neutral surface, hover states |
+| `surface_pressed` | `#242730` | Pressed / strong neutral surface |
+| `hairline` | `#1f222b` | Subtle cool-neutral 1 px separators (never decorative card borders) |
+| `ivory` / `accent_default` | `#efe9df` | Primary typography, Pure Duck mark, and default achromatic accent |
+| `muted` / `dim` | `#9e9a92` / `#6f6d68` | Secondary labels, timestamps, metadata |
+| `gold` | `#dfb46c` | Clean amber preset (`amber`) & warm accent highlight |
+| `lamp` / `cool` / `heat` | `#e5b869` / `#84b8e8` / `#e07a5f` | Invariant semantic reality tokens (lights, cooling, heating/danger) |
+| `ok` / `warn` | `#6ec49c` / `#e6c15a` | Active connection, live camera dot, Ready confirmation, caution |
 | `listening_cyan` | `#74c7ec` | Voice listening wave accent |
 | `night` | `#5c5750` | Bedroom-safe Sleep focus clock dimming |
 
-**Restraint rule:** Render **at most one warm-gold primary button per screen**. Never use pure saturated neon or white glare backgrounds on the countertop display.
+### Quiet Hardware Rules
+- **Achromatic Warm Ivory default + 5 curated accent presets:** Surfaces default to Warm Ivory `#efe9df` on obsidian (`#000000` / `#101116`). Settings & Companion offer five curated accent presets (`ivory` `#efe9df`, `sage` `#7cc4a0`, `glacier` `#84b8e8`, `amber` `#dfb46c`, `terracotta` `#e0866c`) with matched `on-accent`, `accent-deep`, and `accent-pressed` fills.
+- **Tonal elevation over decorative borders:** Separate grouped cards and tiles using tonal step contrast (`#000000` → `#101116` → `#191b22` → `#242730`) rather than heavy outlines; reserve `#1f222b` hairlines for subtle structural dividers.
+- **Semantic color only for real state:** Never tint idle chrome. Use `lamp` (`#e5b869`), `cool` (`#84b8e8`), `heat`/`danger` (`#e07a5f`), `ok` (`#6ec49c`), and `warn` (`#e6c15a`) strictly for live physical or system states.
+- **Architectural radii & zero pill overload:** Cards use `14 px`, App tiles use `16 px`, and action buttons use crisp `12 px` corners (never `999 px` pill overload across standard buttons).
+- **Uniform `17×17` optical icon grid:** All Apps Grid vectors share `viewBox="0 0 24 24"`, `stroke-width="1.8"`, rounded caps/joins, and an optical safe box of `3.5..20.5` (`17×17` units centered at `12,12`) so every tile carries equal visual weight.
 
 ---
 

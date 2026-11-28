@@ -11,6 +11,29 @@
     pendingLinkCode: null,
   };
 
+  const ACCENT_PRESETS = {
+    ivory: { accent: "#efe9df", onAccent: "#0b0c0f", dim: "rgba(239, 233, 223, 0.12)" },
+    sage: { accent: "#7cc4a0", onAccent: "#0b0c0f", dim: "rgba(124, 196, 160, 0.14)" },
+    glacier: { accent: "#84b8e8", onAccent: "#0b0c0f", dim: "rgba(132, 184, 232, 0.14)" },
+    amber: { accent: "#dfb46c", onAccent: "#0b0c0f", dim: "rgba(223, 180, 108, 0.14)" },
+    terracotta: { accent: "#e0866c", onAccent: "#0b0c0f", dim: "rgba(224, 134, 108, 0.14)" },
+  };
+
+  function applyAccentPreset(rawPreset) {
+    const key = String(rawPreset || "ivory").trim().toLowerCase();
+    const presetKey = Object.prototype.hasOwnProperty.call(ACCENT_PRESETS, key) ? key : "ivory";
+    const tokens = ACCENT_PRESETS[presetKey];
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty("--accent", tokens.accent);
+    rootStyle.setProperty("--on-accent", tokens.onAccent);
+    rootStyle.setProperty("--accent-dim", tokens.dim);
+    document.querySelectorAll("[data-accent]").forEach((btn) => {
+      const active = btn.dataset.accent === presetKey;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
   const $ = (id) => document.getElementById(id);
 
   function showToast(msg) {
@@ -195,6 +218,7 @@
     document.querySelectorAll("[data-clock]").forEach((b) => {
       b.classList.toggle("active", b.dataset.clock === clockFace);
     });
+    applyAccentPreset(settings.accent || "ivory");
 
     renderTimers((data.timers && data.timers.timers) || []);
     renderAlbums((data.screensaver && data.screensaver.albums) || []);
@@ -270,6 +294,33 @@
     });
   }
 
+  function formatFriendlyPhotoName(item, index) {
+    const rawId = String((item && item.asset_id) || "").trim();
+    const fallback = "Photo " + (index + 1);
+    if (!rawId) return fallback;
+    // Hide raw sha256 hex digests or PhotoKit/UUID identifiers behind a friendly label.
+    if (/^[0-9a-f]{16,}$/i.test(rawId) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(rawId)) {
+      return fallback;
+    }
+    const stripped = rawId.replace(/-\d+-\d{10,}$/, "").trim();
+    return stripped || fallback;
+  }
+
+  function formatPhotoSubtitle(item) {
+    const uploadedAt = item && Number(item.uploaded_at);
+    if (uploadedAt > 0) {
+      try {
+        return "Synced " + new Date(uploadedAt * 1000).toLocaleString(undefined, {
+          dateStyle: "medium",
+          timeStyle: "short",
+        });
+      } catch (_) {
+        // Fall through to simple label.
+      }
+    }
+    return "Synced photo";
+  }
+
   async function loadSyncedPhotos() {
     const slug = cleanSlug($("photo-album-slug").value);
     const root = $("synced-photos-list");
@@ -281,19 +332,22 @@
       if (!assets.length) {
         const p = document.createElement("p");
         p.className = "muted small";
-        p.textContent = "No synced photos in companion_" + slug + ".";
+        p.textContent = "No synced photos in this album yet.";
         root.appendChild(p);
         return;
       }
-      assets.forEach((item) => {
+      assets.forEach((item, index) => {
         const row = document.createElement("div");
         row.className = "list-item";
+        if (item.asset_id || item.sha256) {
+          row.title = [item.asset_id, item.sha256 ? item.sha256.slice(0, 12) : ""].filter(Boolean).join(" · ");
+        }
         const left = document.createElement("div");
         const title = document.createElement("div");
-        title.textContent = item.asset_id;
+        title.textContent = formatFriendlyPhotoName(item, index);
         const sub = document.createElement("div");
         sub.className = "muted small";
-        sub.textContent = (item.sha256 || "").slice(0, 12);
+        sub.textContent = formatPhotoSubtitle(item);
         left.append(title, sub);
         const del = document.createElement("button");
         del.className = "btn btn-danger btn-sm";
@@ -1276,6 +1330,19 @@
       btn.addEventListener("click", async () => {
         await invokeTool("settings.patch", { clock_face: btn.dataset.clock });
         await loadAppState();
+      });
+    });
+
+    document.querySelectorAll("[data-accent]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const accent = btn.dataset.accent;
+        applyAccentPreset(accent);
+        try {
+          await invokeTool("settings.patch", { accent });
+          await loadAppState();
+        } catch (err) {
+          showToast("Accent update failed: " + err.message);
+        }
       });
     });
 
