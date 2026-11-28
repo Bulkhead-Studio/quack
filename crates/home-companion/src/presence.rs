@@ -2202,10 +2202,12 @@ fn rig_render_dimensions(aspect: f32, max_w: u32, max_h: u32) -> (u32, u32) {
     }
 }
 
+const RIG_CACHE_BUDGET_BYTES: usize = 12 * 1024 * 1024;
+
 fn clip_worker(rx: Receiver<ClipCommand>, tx: Sender<ClipReply>) {
     let mut current = None;
     let mut rig_cache: SpriteLru<PathBuf, character::rig::RigPlayer> =
-        SpriteLru::new(SPRITE_CACHE_BUDGET_BYTES);
+        SpriteLru::new(RIG_CACHE_BUDGET_BYTES);
     let mut failed_rigs: HashSet<PathBuf> = HashSet::new();
     let mut last_rendered: HashMap<PathBuf, (String, u32, u32, Option<(u64, u32)>)> =
         HashMap::new();
