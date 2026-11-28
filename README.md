@@ -1,430 +1,228 @@
-# 🎩 home-companion
-
-A **lightweight voice companion for Home Assistant** that turns an old smart display into a desk assistant with
-a face: a wake word heard on the device, an animated character on the screen, local timers and alarms, AirPlay
-music and screen mirroring, and your Home Assistant dashboard one tap away. The thinking is done by **the AI you
-already set up in Home Assistant** (Google Gemini, OpenAI, Anthropic): no API key on the device,
-no cloud of ours.
-
-The first device is the Lenovo ThinkSmart View (2 GB, a phone-class Snapdragon) running
-[thinksmart-view-debian](https://github.com/m0s4ik/thinksmart-view-debian); the first character is **Alfred**, an
-elderly butler.
-
-<p align="center"><img src="docs/images/device-home.png" width="760" alt="A ThinkSmart View showing Alfred's home screen: the clock, the date and the weather, a reminder, a timer and AirPlay music, the gramophone at Alfred's feet, the HA, Talk and More buttons"></p>
-
-[<img src="https://img.shields.io/github/v/release/m0s4ik/home-companion?include_prereleases&logo=github&label=Release">](https://github.com/m0s4ik/home-companion/releases)
-[<img src="https://img.shields.io/badge/Home%20Assistant-2026.11-41BDF5?logo=homeassistant&logoColor=white">](https://www.home-assistant.io)
-[<img src="https://img.shields.io/badge/arch-arm64-informational">](#install)
-[<img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue">](LICENSE)
-[<img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-m0s4ik-FFDD00?logo=buymeacoffee&logoColor=black">](https://buymeacoffee.com/m0s4ik)
-
-If this project saved you some time, you can also
-[buy me a coffee ☕](https://buymeacoffee.com/m0s4ik): it keeps the next one coming.
-
-## What it does
-
-### 🏠 The home screen
-
-Alfred on a third of the screen; next to him the clock, the date and Home Assistant's weather, and one card per
-thing that matters now: a due reminder, the running timers, the next alarm, the next calendar event, what AirPlay is
-playing, a mirrored screen to go back to. Below: **HA**, **Talk** and **More**. A tap on the weather opens the
-forecast. Settings → Screen has a compact home, with room for a fourth card.
-
-At night Alfred sleeps: the clock stays, dimmed, with the next alarm, and a touch brings the home back for a few
-seconds. By day the brightness follows the room's light. When Home Assistant does not answer, the home says so and
-retries by itself; timers and alarms go on working.
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->
+<!-- SPDX-FileCopyrightText: 2026 Andrea Mattera -->
 
 <p align="center">
-<img src="docs/images/night.png" width="400" alt="The night screen: Alfred asleep in his nightcap, the dimmed clock at 23:48 and the next alarm at 07:00"> <!-- state: night -->
-<img src="docs/images/offline.png" width="400" alt="Home Assistant is not answering: Alfred on a deckchair under a beach umbrella, the card says he retries by himself and that timers and alarms work"> <!-- state: offline -->
+  <a href="DESIGN.md">
+    <img src="brand/quack-banner.png" width="820" alt="Quack — Open-source family voice hub" />
+  </a>
 </p>
-
-### 🗣️ Talk to it
-
-Say **"Okay Alfred"**, or tap Talk: the wake word is heard on the device, and no audio leaves it before that. Your
-question goes to Home Assistant's own voice pipeline (your speech-to-text, your AI agent, your voice) and Alfred
-answers on the screen and out loud. "Stop" or "basta" interrupts him; "repeat" says the last answer again; after a
-question of his, a "no thanks" closes it.
-
-If he woke up by mistake, **False alarm** next to Stop ends it and keeps that recording on the device, to train
-the wake word better. Stop pressed while he is still listening after his name counts the same way.
 
 <p align="center">
-<img src="docs/images/listening.png" width="400" alt="Alfred with a hand to his ear: I'm listening, with the Stop and False alarm buttons"> <!-- state: listening -->
-<img src="docs/images/speaking.png" width="400" alt="Alfred answering: how long do I boil eggs for"> <!-- state: speaking -->
+  <em>Invisible until it matters, and unmistakable when it does.</em>
 </p>
-
-**Reflexes**: the time, timers, alarms, the volume, the music and the screen ("what time is it", "set a timer for
-10 minutes", "next song", "turn off the screen") are understood **on the device** (Vosk with a closed grammar):
-instant, and they work with the Wi-Fi down. Their answers are spoken in Home Assistant's voice, kept on the device
-once heard. Anything else goes to Home Assistant.
-
-**Tools for your AI**: the device lends Home Assistant's agent its own tools over HA's built-in MCP client:
-memories, reminders, lists, timers and alarms, do not disturb, and the house **with safety gates**.
-
-More → **What to say** lists examples of each kind on the screen.
-
-### ⏱️ Timers, alarms and reminders, on the device
-
-Timers and alarms live **on the device**: "set a pasta timer for 10 minutes", "wake me up at 7", "what timers do I
-have", "how long is left for the pasta", "cancel the timer" are reflexes, understood locally and done at once, and
-they ring even with the Wi-Fi or Home Assistant down. Several timers at a time, each with its name, pause and
-resume, alarms on chosen days; the last ten seconds tick and a named timer says its name when it rings. Home
-Assistant sees them as the satellite's timers.
-
-Reminders come from your AI ("remind me to call mum at five"): Alfred keeps them on the device and, when one is
-due, shows it full screen with a chime until you tap OK, or say "stop", or put it off ten minutes.
 
 <p align="center">
-<img src="docs/images/timers.png" width="400" alt="Timers and alarms: two timers, one paused, and two alarms with their days"> <!-- state: timers -->
-<img src="docs/images/reminder-due.png" width="400" alt="A due reminder full screen: Call mum, at 14:25, with OK and In 10 minutes"> <!-- state: reminder-due -->
+  <a href="#how-to-start"><img src="https://img.shields.io/badge/Rust-1.85%2B-dab46e?style=flat-square&logo=rust&logoColor=efe9df&labelColor=0e1016" alt="Rust 1.85+" /></a>
+  <a href="docs/ui.md"><img src="https://img.shields.io/badge/UI-Slint_60_fps-efe9df?style=flat-square&labelColor=0e1016" alt="Slint 60 fps UI" /></a>
+  <a href="#target-audience--reference-hardware"><img src="https://img.shields.io/badge/Linux-ARM64-efe9df?style=flat-square&logo=linux&logoColor=efe9df&labelColor=0e1016" alt="Linux ARM64" /></a>
+  <a href="#main-features"><img src="https://img.shields.io/badge/Voice-Gemini_Live-dab46e?style=flat-square&logo=googlegemini&logoColor=d4ab63&labelColor=0e1016" alt="Gemini Live Voice" /></a>
+  <br />
+  <a href="#ethos--why-quack"><img src="https://img.shields.io/badge/Local--First-Zero_Cloud_Lock--In-82cfa9?style=flat-square&labelColor=0e1016" alt="Local-First, Zero Cloud Lock-In" /></a>
+  <a href="DESIGN.md"><img src="https://img.shields.io/badge/Design-DESIGN.md-dab46e?style=flat-square&labelColor=0e1016" alt="Design Language" /></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-SECURITY.md-82cfa9?style=flat-square&labelColor=0e1016" alt="Security Architecture" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-efe9df?style=flat-square&labelColor=0e1016" alt="GPL-3.0-or-later License" /></a>
 </p>
-
-### 💡 The house, with a safety net
-
-"Turn off the kitchen light", "close the living room blind to 30%": the AI uses the device's house tool, which
-finds the device by its words and checks it first. Lights and switches act at once, with a card and **Undo** that puts
-back what changed (a whole room at once). Covers and valves **ask first**, out loud and on the screen: answer yes
-or no by voice or with a tap; after a spoken yes you have two seconds to take it back, and the same window then
-says what was done, with Undo. Locks, alarms, doors and gates are never moved by voice.
 
 <p align="center">
-<img src="docs/images/house-ask.png" width="400" alt="Living room blind: close it? No and Yes, and the time left to answer"> <!-- state: house-ask -->
-<img src="docs/images/house-done-asked.png" width="400" alt="The same window after the yes: Living room blind, Closed, with Undo and its time"> <!-- state: house-done-asked -->
+  <a href="#ethos--why-quack">Ethos</a> &nbsp;&middot;&nbsp;
+  <a href="#target-audience--reference-hardware">Hardware</a> &nbsp;&middot;&nbsp;
+  <a href="#project-index">Index</a> &nbsp;&middot;&nbsp;
+  <a href="#main-features">Features</a> &nbsp;&middot;&nbsp;
+  <a href="#how-to-start">Quick Start</a> &nbsp;&middot;&nbsp;
+  <a href="#upstream-attribution--license">Upstream &amp; License</a>
 </p>
 
-### 🔕 The control centre and do not disturb
+---
 
-A pull from the top edge opens the control centre: Wi-Fi, AirPlay, the microphone, night mode, do not disturb and
-the link to Home Assistant, each a tile that says how it stands; under them the volume, the brightness (by hand or
-automatic) and what is playing. On a device with a camera (thinksmart-view-debian with `CAMERA=1`) a **Camera**
-tile opens the camera as a mirror, framed exactly as the photo will be: **Shoot** counts 3-2-1 (Cancel meanwhile)
-and takes it, and **Photos** shows the ones kept on the device (the last 20; each can be deleted). "Okay Alfred, take
-a photo" opens the camera and starts the countdown once he has answered. With the lens cover closed it says so.
+## Ethos & Why Quack
 
-**Do not disturb**, from its tile or by voice ("do not disturb for an hour", "good night"), silences the cards'
-sounds and the announcements; timers and alarms still ring. A bell asleep on a cushion at Alfred's feet shows it
-is on.
+> **Best part is no part.** Calm obsidian glass, plain household words, and local-first ownership—turning affordable Linux touchscreens into a multilingual family voice hub without cloud lock-in or noisy smart-display ads.
 
-The **microphone switch** on top of the ThinkSmart View cuts the microphones in hardware; the screen shows it with
-a red "Microphone off" over the clock, and the control centre's tile says who switched it off.
+- **Obsidian restraint:** Idle glass stays pure `#000000` with a borderless `Inter` Light clock and zero top-bar status chrome. Indicators appear only for real live states (live camera dot, hardware mic mute, running timers). Boot plays a soft harmonic chime—never a spoken greeting.
+- **Household-first clarity:** Every screen speaks in plain words (**App**, **Tool**, **Pack**, **Integration**). Protocol knobs, IP addresses, and debug switches stay off the countertop touchscreen and Phone Companion.
+- **Local-first, pluggable core:** Timers, alarms, wake words, offline reflexes, Sound Packs, Photo Screen Saver, Phone Companion PWA, and encrypted backups run on the device. Voice models, cameras, music, calendars, and Home Assistant plug in through narrow Rust traits configured in private TOML with `${ENV_VAR}` secrets.
+- **Deterministic Rust guardrails:** Voice transcripts and AI tool calls are treated as untrusted input. Rust enforces caller principals, family-safe checks, and smart-home safety gates (`Gate::Never` on locks, alarms, doors, gates, and cameras; `Gate::Confirm` on covers and valves) before any action runs.
 
-<p align="center">
-<img src="docs/images/control.png" width="400" alt="The control centre: tiles for Wi-Fi, Bluetooth, AirPlay, Microphone, Night, Do not disturb and HA, the volume and brightness bars, the song that is playing"> <!-- state: control-music -->
-<img src="docs/images/dnd.png" width="400" alt="The home with do not disturb on: Do not disturb until 07:00 over the clock and a bell on a red cushion at Alfred's feet"> <!-- state: dnd -->
-</p>
-
-### 🧠 Memories, reminders and lists
-
-What you tell Alfred to remember ("remember that the boiler is in the cellar") is kept **on the device** and tidied
-at night; "forget that…" or one tap on More → Memories forgets a memory, another tap forgets everything. Alfred keeps
-only standing facts said by you (never what was done today, nor dates), and a name he heard only once waits under
-"To confirm" until you tap Right. Conversations are kept on the screen too, if you want them (Settings → Keep
-conversations).
-
-So that the assistant knows these facts at every conversation, Alfred writes them (at most 1500 characters) into Home
-Assistant as the state `sensor.alfred_memory`, which his agent's instructions read. Like any state, every Home
-Assistant user can see it and its history is kept for the recorder's purge period (add it to `recorder: exclude:` to
-avoid that). Two devices with the same character name would share one state: give them different names. If you
-edited the agent's instructions yourself, add these lines at the end:
-
-```
-What you know about this home and the people in it:
-{{ state_attr('sensor.alfred_memory', 'text') or 'Nothing yet.' }}
-People registered in Home Assistant: {{ states.person | map(attribute='name') | join(', ') or 'none' }}
+```text
+  Linux Touchscreen Appliance (2 GB RAM budget)                 Optional Integrations
+  ┌────────────────────────────────────────────────────────┐    ┌─────────────────────────────┐
+  │  Slint UI (60 fps · 1280×800 / 800×1280)               │    │  Gemini Live / System-2     │
+  │  MixBus Audio · Wake Word · Offline Vosk Reflexes      │<-->│  Home Assistant (optional)  │
+  │  Quack Agent (18-tool Voice Facade · Policy · SQLite)  │    │  RTSP / go2rtc / HTTP NVR   │
+  │  On-Demand WPE Canvas (0 MiB idle) · AirPlay · btproxy │    │  Phone Companion (LAN/iOS)  │
+  └────────────────────────────────────────────────────────┘    └─────────────────────────────┘
 ```
 
-Lists and calendars are Home Assistant's: "add milk to the shopping list" writes to a `todo.*` list (Home
-Assistant's own, Bring!, ...), and the home's next card reads your `calendar.*` calendars. Home Assistant page →
-"Lists and calendars" has a switch for each; all of them are used until you switch some off, and several lists make
-a section each on the Shopping page.
+---
 
-### 📊 Home Assistant on the screen
+## Target Audience & Reference Hardware
 
-Your Home Assistant dashboard full screen, kept loaded in the background so it opens at once. The gold button, or
-a swipe from its edge, brings you back to Alfred; "Okay Alfred" still works over it. "Show me the front door
-camera", or the name of a dashboard, opens it by voice. When the page is still catching up after a while hidden, a
-gold arc turns around the home button; if the connection to Home Assistant is lost, the button shows a cloud and
-the time of the last data.
+Quack is built for families, self-hosters, and hardware tinkerers who want a fast, private countertop voice appliance that works immediately out of the box—**standalone with no Home Assistant required**, or **paired with Home Assistant** via standard WebSocket/REST, Wyoming, and built-in MCP (zero add-ons, zero MQTT).
 
-<p align="center">
-<img src="docs/images/home-assistant-3d.png" width="400" alt="A 3D floor plan of a house in Home Assistant, with its lights, covers, speaker and thermostat, and the gold home button">
-<img src="docs/images/home-assistant.png" width="400" alt="Home Assistant's dashboard on the device: weather, lights, a cover, a thermostat, with the gold home button">
-</p>
-<p align="center"><sub>A test Home Assistant with its demo devices.</sub></p>
+- **Linux-first, multi-board architecture:** Targets Linux touchscreen appliances broadly over standard kernel subsystems (`DRM/KMS` / `fbdev`, ALSA, `evdev`, `sysfs` / IIO, kernel HCI `btproxy`, `libcamera` / V4L2, `SLINT_SCALE_FACTOR`) and a declarative `[quack.orientation]` (`BoardOrientationProfile`) config—no vendor SDKs or board-specific branches in core crates.
+- **Reference Board #1 — Lenovo ThinkSmart View (`CD-18781Y`):** Snapdragon `msm8953` / Adreno 506, 2 GB RAM, 8″ `800×1280` panel, Bosch `bma253` accelerometer, `VCNL4200` proximity & ambient sensor, hardware mic switch, and physical camera shutter (`SW_CAMERA_LENS_COVER`) running [thinksmart-view-debian](https://github.com/m0s4ik/thinksmart-view-debian).
 
-### 🎵 AirPlay: music and screen mirroring
+| Mode | Requirements | Best For |
+|---|---|---|
+| **Standalone Counter Hub** | Linux touchscreen + private TOML + optional voice API key | Instant clock, voice, timers, Sound Packs, Play games, AirPlay, Photos, Cameras |
+| **Home Assistant Companion** | Add `[home_assistant] url` or scan on-screen QR | Governed smart-home voice control, dashboards, calendars, presence, nightly backups |
+| **Desktop & Docker Simulator** | Rust 1.85+ (or Docker for `./tools/quack-sim.sh e2e`) | Developing, theming, and running 0 dB automated visual QA without physical hardware |
 
-Pick the device in the AirPlay menu of an iPhone, an iPad or a Mac. **Music** shows its cover, title and artist,
-can be paused and skipped from the screen or by voice, and the phone's volume slider is the device's volume; the
-music goes quiet while Alfred listens, and a gramophone plays at his feet. **Screen mirroring** uses the hardware
-video decoder: upright, Alfred and the controls stay at the sides; sideways, the picture fills the screen and the
-controls come with a tap.
+---
 
-<p align="center">
-<img src="docs/images/airplay.png" width="400" alt="A phone mirrored over AirPlay: the home button and Alfred on the left, the phone in the middle, the time, the controls and the volume on the right"> <!-- state: mirror-portrait -->
-<img src="docs/images/music.png" width="400" alt="AirPlay music: the cover, the title and the artist under it, the bar with previous, pause and next, the gramophone at Alfred's feet"> <!-- state: music -->
-</p>
+## Project Index
 
-### 🔗 Set up from the screen
+| Path | Description |
+|---|---|
+| [`DESIGN.md`](DESIGN.md) | Visual, typography, color, motion, startup choreography, and sonic brand standards |
+| [`SECURITY.md`](SECURITY.md) | Threat model, 5-layer defense-in-depth architecture, and contributor security checklist |
+| [`brand/`](brand/) | Canonical [`tokens.json`](brand/tokens.json), Pure Monolith Duck SVGs, hero banner, avatar, and startup rig |
+| [`docs/design.md`](docs/design.md) | Core body architecture, audio pipeline, and 2 GB RAM resource discipline |
+| [`docs/ui.md`](docs/ui.md) | Quiet-desk screen layout, typography scale, and UI state specification |
+| [`docs/cameras-plugins.md`](docs/cameras-plugins.md) | Declarative multi-source Cameras and open HTTP plugin contract (Scrypted, Frigate, UniFi Protect) |
+| [`docs/companion-tailscale.md`](docs/companion-tailscale.md) | Optional end-to-end HTTPS Phone Companion access via `tailscale serve` |
+| [`docs/ha-backup-automation.md`](docs/ha-backup-automation.md) | Client-side encrypted `.quack-backup` archives with zero-churn `ETag` Home Assistant pulls |
+| [`ios/QuackCompanion/README.md`](ios/QuackCompanion/README.md) | Thin native iOS 17+ Companion shell (Bonjour discovery, iCloud PhotoKit, EventKit, Keychain) |
+| [`packaging/README.md`](packaging/README.md) | Device installer, systemd sandboxing, `nftables` rules, `btproxy`, and OTA updates |
+| [`AGENTS.md`](AGENTS.md) | Contributor & coding-assistant handbook, architecture invariants, and 0 dB visual QA workflow |
 
-At the first start the screen asks the language, finds Home Assistant on the network and shows a QR code: open it
-with a phone logged in to Home Assistant and the device sets itself up there: the Wyoming satellite, its tools
-over MCP, Alfred's agent under your AI and his voice pipeline. Nothing to type, nothing to copy.
+### Workspace Crate Map
 
-<p align="center">
-<img src="docs/images/setup-found.png" width="400" alt="Where is Home Assistant? Found on this network: two instances to tap, with Search again and Later"> <!-- state: first-ha-found -->
-<img src="docs/images/setup-qr.png" width="400" alt="Let's link Home Assistant: a QR code and three steps, scan, allow, done"> <!-- state: setup -->
-</p>
+| Crate | Responsibility |
+|---|---|
+| `crates/home-companion` | Body: state machine, Slint UI driver (`fbdev`/`gpu`/`window`/`headless`), auto-presence, auto-orientation, timers, AirPlay, WPE webview/canvas bridge |
+| `crates/quack-agent` | Pure-Rust `adk-rust` voice runtime, Slim Voice Facade, governed Tool Registry, SQLite FTS5 Pack index, Web Companion PWA, backups, loopback MCP (`:8765`), `quackctl` |
+| `crates/spike-ui` | Native Slint screens, obsidian tokens, and 60 fps components (`1280×800` & `800×1280`) |
+| `crates/audio` | Single-owner `MixBus`, ALSA/`cpal` I/O, 0 dB `AudioTap` QA lease, pulsed FMCW ultrasonic sonar |
+| `crates/character`, `crates/locale` | Character Packs, Option 1B streaming Animated WebP rig engine (`rig.rs`), UI locales |
+| `crates/wakeword`, `crates/reflex` | On-device multi-slot wake-word engine (`microWakeWord` / `rustpotter`) and offline Vosk reflexes |
+| `crates/brain`, `crates/wyoming` | Optional Home Assistant Wyoming satellite server and MCP brain bridge |
+| `crates/webview-proto`, `webview-viewer`, `webview-fake` | WPE WebKit helper protocol (v3 Canvas + Home Assistant view) |
 
-### 🎛️ The Home Assistant page
+---
 
-More → Home Assistant is where the link is looked after. Choose the AI Alfred thinks with, the speech-to-text, the
-text-to-speech and the voice among those your Home Assistant has; **Check and repair** looks at every step of the
-setup again and redoes what is missing; **Unlink** takes away what the device added to Home Assistant.
+## Main Features
 
-**AI use** shows what the conversations cost: today, this month and the last 30 days. It is an estimate from
-reference prices, or the real numbers if your AI in Home Assistant is the
-[OpenAI with Token & Cost Tracking](https://github.com/m0s4ik/ha-openai-usage) integration.
+### Calm Glass, Auto-Portrait & Built-In Presence
+- **Borderless clocks & obsidian dock:** `Inter` Light default clock (`QuackMinimalClock`) with a hairline obsidian pill dock, plus 60 fps animated `Flip` split-flap, `Analog`, and bedroom-safe still `Night` faces.
+- **Auto-Portrait (`1280×800` ↔ `800×1280`):** Pure-Rust accelerometer stance classifier (`BoardOrientationProfile`) with hysteresis, dwell, and flat/shake rejection for UI and front camera.
+- **Camera-free Auto-Presence:** Combines 16-bit `VCNL4200` IR Active Force sensing with pure-Rust pulsed FMCW ultrasonic sonar (`18.5–21.5 kHz` via `MixBus`) for 4-state `Away` / `Room` / `Near` / `Wave` wake, approach glance, and Sleep lockout.
 
-<p align="center">
-<img src="docs/images/ha-page.png" width="400" alt="The Home Assistant page: Intelligence, Speech-to-text, Text-to-speech and Voice with what is in use, the AI's cost today, Check and repair, Unlink"> <!-- state: ha -->
-<img src="docs/images/ai-use.png" width="400" alt="AI use: today's cost, this month's, requests and tokens, and a bar chart of the last 30 days"> <!-- state: usage-precise -->
-</p>
+### Multilingual Voice & Offline Reflexes
+- **Gemini Live + Slim Voice Facade:** Direct **English, Hebrew (RTL), and Russian** voice through an 18-tool consolidated Voice Facade (`~6.1 KB` wire schema) with concurrent tool cancellation, `VoiceInbox` idle delivery, and pluggable System-2 providers (`Gemini`, `OpenAI`-compatible, `Anthropic`, HTTP plugin).
+- **Local Wake Words & Reflexes:** Multi-slot on-device wake words and offline Vosk grammar handle timers, alarms, time, volume, and media instantly—even without Wi-Fi.
 
-### 🪶 Light
+### Characters, Packs & Interactive Play
+- **Option 1B Streaming WebP Character Rigs:** Security-hardened rig engine (`crates/character/src/rig.rs` + `web/rig-player.js`) streaming transparent Animated WebP clips within 2 GB RAM budgets, presence-driven Family Gathering scenes, and `< 1.8 s` chime-only boot choreography.
+- **Quack Voices & Sounds Packs:** Local SQLite FTS5 catalog (`packs/packs-catalog.toml`) for ambient soundscapes, kid audio, and custom packs by tap or voice.
+- **Interactive WPE Canvas & Play Mini-Games:** On-demand sandboxed WPE WebKit Canvas (`0 MiB` idle teardown, strict CSP) running offline Mint kid mini-games (quizzes, memory grids, spotlight stories) plus creative generation.
 
-Written in Rust for a 2 GB device. On the ThinkSmart View the body uses ~120 MB, the reflexes ~140 MB and the
-preloaded dashboard ~450 MB, on a system that uses 190 MB by itself.
+### Home Control, Cameras, Photos & Media
+- **Governed Home Control:** Optional Home Assistant integration with deterministic Rust safety gates (`Gate::Never` on locks, alarms, doors, gates, and cameras; `Gate::Confirm` on covers and valves; `Undo` cards for lights and switches).
+- **Multi-Source Cameras & Photo Screen Saver:** Declarative camera wall across RTSP/ONVIF, Home Assistant, `go2rtc`, and open HTTP plugins ([`docs/cameras-plugins.md`](docs/cameras-plugins.md)) with `MixBus` Solo/Hold-to-Mix audio and fail-closed hardware shutter gates, plus a multi-source Photo Screen Saver with EXIF stripping, Hide/Undo, and *On This Day*.
+- **AirPlay, Music & YouTube:** AirPlay audio and hardware-decoded screen mirroring (`UxPlay`), multi-source Music with synced lyrics, and YouTube TV (`wpe_tv` / DIAL).
 
-## From your automations
+### Phone Companion, Linked Units, Backups & BLE Proxy
+- **Embedded Local Web Companion PWA (`:8080`) + Thin iOS 17+ Shell:** Zero-cloud LAN companion with QR tap-to-approve pairing and optional `tailscale serve` HTTPS ([`docs/companion-tailscale.md`](docs/companion-tailscale.md)). The native iOS shell ([`ios/QuackCompanion`](ios/QuackCompanion/README.md)) adds Bonjour discovery, incremental iCloud PhotoKit sync, EventKit calendar/birthday sync, and Keychain auth.
+- **Linked Units & Encrypted Backups:** Connect displays across **My Home** and **Linked Homes** for shared family events, and protect settings, accounts, and packs with client-side `AES-256-GCM` `.quack-backup` archives and zero-churn `ETag` pulls ([`docs/ha-backup-automation.md`](docs/ha-backup-automation.md)).
+- **Always-On `btproxy` (BLE / Matter-BLE):** Sandboxed kernel HCI Bluetooth proxy (`TCP 6053`, LAN-scoped `nftables`) running continuously on `hci0`.
 
-An automation or a script can put a card on the home screen with Home Assistant's built-in `event` action, nothing
-to install:
+---
 
-```yaml
-action: event
-event: home_companion_card
-event_data:
-  id: washing          # optional: a card with the same id replaces the old one
-  title: Laundry       # optional
-  text: The washing machine is done
-  icon: mdi:washing-machine   # optional
-  seconds: 600         # optional: the card goes away by itself
-  device: Alfred       # optional: only the device with this name (default: every device)
-```
+## How to Start
 
-The card plays the soft reminder sound by day and goes away with its OK. `home_companion_card_dismiss` with an `id`
-takes a card away.
-
-The screen can be put to sleep and woken the same way, for example from a presence sensor:
-
-```yaml
-automation:
-  - alias: Kitchen display follows the room
-    triggers:
-      - trigger: state
-        entity_id: binary_sensor.kitchen_presence
-        to: "off"
-        for: "00:05:00"
-        id: empty
-      - trigger: state
-        entity_id: binary_sensor.kitchen_presence
-        to: "on"
-        id: present
-    actions:
-      - action: event
-        event: home_companion_screen
-        event_data:
-          state: "{{ \"off\" if trigger.id == \"empty\" else \"on\" }}"
-          device: Alfred   # optional, as for cards
-```
-
-`state: "off"` does what "screen off" does by voice (the backlight goes dark); `state: "on"` wakes it like a touch.
-Touching the screen or moving in front of it still wakes it, and the screen's own idle timeout still applies.
-
-Tapping **OK** on a card tells Home Assistant: the body fires `home_companion_card_ok` with the `id` the card was
-sent with (a card without an `id`, one that expires by itself, and one taken away with `home_companion_card_dismiss`
-fire nothing). An automation can then act on it. For example, one card per overdue to-do item, and the OK ticks
-the item off (the card's `id` is the item's uid, with a prefix so that the second automation can tell these cards
-from others):
-
-```yaml
-automation:
-  - alias: Overdue chores as cards
-    triggers:
-      - trigger: time_pattern
-        minutes: "/30"
-      - trigger: state
-        entity_id: todo.household
-    actions:
-      - action: todo.get_items
-        target: {entity_id: todo.household}
-        data: {status: needs_action}
-        response_variable: chores
-      - repeat:
-          for_each: >-
-            {{ (chores['todo.household']['items']
-                | selectattr('due', 'defined') | selectattr('due', 'string')
-                | selectattr('due', 'lt', (now() + timedelta(days=1)).date().isoformat())
-                | sort(attribute='due') | list)[:3] }}
-          sequence:
-            - action: event
-              event: home_companion_card
-              event_data:
-                id: "todo-{{ repeat.item.uid }}"
-                title: "{{ repeat.item.summary }}"
-                text: Overdue
-                seconds: 2700   # gone by itself if the item is done elsewhere
-                device: Alfred
-
-  - alias: OK on a chore card ticks it off
-    triggers:
-      - trigger: event
-        event_type: home_companion_card_ok
-        event_data: {device: Alfred}
-    conditions:
-      - "{{ trigger.event.data.id.startswith('todo-') }}"
-    actions:
-      - action: todo.update_item
-        target: {entity_id: todo.household}
-        data:
-          item: "{{ trigger.event.data.id[5:] }}"
-          status: completed
-```
-
-The body fires an event too, `home_companion_conversation`, when a conversation starts and when it ends, so an
-automation can make room for the voice (lower a speaker, dim a light, pause a TV):
-
-```yaml
-event_type: home_companion_conversation
-event_data:
-  device: Alfred          # the character's name
-  state: started          # started | ended
-  trigger: wake           # wake | talk (a touch) | follow_up (Alfred asked a question)
-  handled_by: reflex      # only on "ended": reflex | home_assistant | none
-```
-
-`started` comes as soon as the wake word (or the touch) opens the microphone, before anything is sent to Home Assistant,
-so it is there for reflexes too. Announcements do not fire it. Firing an event needs an administrator user (the one of
-the QR link normally is); if Home Assistant refuses, one line in the log says so and the conversation goes on.
-
-```yaml
-automation:
-  - alias: Lower the kitchen speaker while Alfred listens
-    mode: single
-    triggers:
-      - trigger: event
-        event_type: home_companion_conversation
-        event_data: {state: started, device: Alfred}
-    conditions:
-      - condition: state
-        entity_id: media_player.kitchen
-        state: "playing"
-    actions:
-      - variables:
-          before: "{{ state_attr('media_player.kitchen', 'volume_level') }}"
-      - action: media_player.volume_set
-        target: {entity_id: media_player.kitchen}
-        data: {volume_level: 0.15}
-      - wait_for_trigger:
-          - trigger: event
-            event_type: home_companion_conversation
-            event_data: {state: ended, device: Alfred}
-        timeout: "00:01:00"
-        continue_on_timeout: true
-      - action: media_player.volume_set
-        target: {entity_id: media_player.kitchen}
-        data: {volume_level: "{{ before }}"}
-```
-
-## How it works
-
-```
- the device (home-companion)                       Home Assistant
- ┌──────────────────────────────────┐              ┌─────────────────────────────────┐
- │ wake word, reflexes, timers,     │   Wyoming    │ voice pipeline: STT → agent →   │
- │ screen, audio, AirPlay           │ ───────────▶ │ TTS (yours, e.g. Gemini)        │
- │                                  │              │                                 │
- │ home-companion-brain             │  MCP (HTTP)  │ the agent "Alfred" uses the     │
- │ memory, reminders, gates         │ ◀─────────── │ device's tools                  │
- └──────────────────────────────────┘              └─────────────────────────────────┘
-```
-
-Home Assistant does the thinking; the device is its body. Only what a normal Home Assistant installation has is
-used: Wyoming, the MCP client, the WebSocket API with the token from the QR link, `ai_task`. No add-ons, no MQTT,
-no second key.
-
-Your scripts exposed to Assist work as tools. Your automations' sentence triggers still run first: Home Assistant
-checks them before the AI agent whenever the request comes through the voice pipeline, even with "prefer local
-intents" off. Only the answer to a follow-up question goes straight to the agent.
-
-## Install
-
-You need a **Lenovo ThinkSmart View with [thinksmart-view-debian](https://github.com/m0s4ik/thinksmart-view-debian)
-v0.5** (v0.3-rc3 or later works), built with `WEB=1` (the Home Assistant view), `AIRPLAY=1` (AirPlay) and `CAMERA=1` (the camera) if you want them. The
-system image is where the Wi-Fi and your ssh key are set. Then, on the device:
+### 1. Clone & Run the Simulator
 
 ```sh
-curl -LO https://github.com/m0s4ik/home-companion/releases/download/v0.3.1/home-companion-0.3.1-arm64.tar.gz
-tar xzf home-companion-0.3.1-arm64.tar.gz
-cd home-companion-0.3.1-arm64 && ./install.sh
+git clone https://github.com/Guydada/quack.git
+cd quack
+
+# Interactive desktop window (uses your machine's mic and speaker)
+cargo run -p home-companion -- --simulator
+
+# Headless render check (zero audio, writes a single frame and exits)
+cargo run -p home-companion -- --renderer headless --state home --exit-after 3 --screenshot /tmp/quack-home.png
+
+# Full 0 dB Docker simulator E2E suite (all Apps, landscape + portrait)
+./tools/quack-sim.sh e2e
 ```
 
-The installer asks nothing: it checks the system (it never lets apt replace the image's Mesa), installs the
-programs and the services, downloads the speech models of every language and starts. Then follow the screen:
-language → Home Assistant (found on the network) → QR code. Options (`--language`, `--ha-url`, `--no-airplay`,
-`--uninstall`, `--dry-run`…) and the manual steps are in [packaging/README.md](packaging/README.md).
+### 2. Configure Private TOML & Secrets
 
-**Updating**, from 0.3.0 on: Settings → Info says when a newer release is out, and **Install** installs it (the
-device restarts by itself, its settings stay; if the new version does not start, the one before comes back). It
-looks once a day at the releases of `[update] repo` in `/etc/home-companion/home-companion.toml`, this repository by
-default: point it at your fork to get your own builds. Release candidates are offered too with the switch on the same page. The
-repository is read from that root-owned file only, never from the screen. By hand it is the same three lines with
-the new version.
-
-To change the Wi-Fi later: `nmcli device wifi connect "<ssid>" password "<password>"` on the device.
-
-## Languages
-
-Italian, English, Dutch and German, complete: the screen (`locales/`), the reflexes' grammar
-(`characters/alfred/grammar/`) and the speech model the installer downloads. With any other language set in Home
-Assistant, the device still works (Home Assistant answers in its language) without the local reflexes.
-
-Adding a language: a `locales/<lang>.toml`, a `characters/alfred/grammar/<lang>.toml`, the number words in
-`crates/reflex/src/slots.rs`, and the [Vosk model](https://alphacephei.com/vosk/models) in the installer's
-`VOSK_MODELS` table (and `--language`). For the character and Home Assistant: `[phrases.<lang>]` and
-`persona.<lang>.md` in `characters/alfred/`, `crates/home-companion/src/ha/agent-prompt.<lang>.md` with its line in
-`agent_prompt()` and the OpenAI hints in `speech_hints()` (both in `ha/setup.rs`); the brain's own words (yes/no
-questions, the morning summary's fallback) in `Lang` of `crates/brain/src/house.rs`.
-
-## Build from source
-
-Cross-compiled from an amd64 Debian 13 with the arm64 multiarch libraries:
+Keep household configuration in `/etc/home-companion/home-companion.toml` (or `~/.config/home-companion/home-companion.toml` in simulator mode) and credentials strictly in a `0600` environment file (`/etc/home-companion/quack-secrets.env`):
 
 ```sh
-cargo build --release --target aarch64-unknown-linux-gnu -p home-companion --no-default-features --features fbdev,gpu
-cargo run -p home-companion -- --simulator          # the screen in a window on a laptop
-tools/release/build-bundle.sh 0.3.1                 # the release bundle
+umask 077
+cat <<'EOF' > /etc/home-companion/quack-secrets.env
+GEMINI_API_KEY=replace-with-your-key
+EOF
 ```
 
-Contributing, with or without a coding assistant: [AGENTS.md](AGENTS.md).
-Security architecture, threat model and vulnerability reporting: [SECURITY.md](SECURITY.md).
-The design: [docs/design.md](docs/design.md) and the screen: [docs/ui.md](docs/ui.md).
+```toml
+version = 1
 
-## Licences and credits
+[quack]
+enabled = true
+api_key_env = "GEMINI_API_KEY"
+companion_enabled = true
+companion_bind = "0.0.0.0:8080"
+companion_name = "Kitchen"
 
-- **home-companion**: GPL-3.0-or-later ([LICENSE](LICENSE)). The character Alfred (pictures, phrases, sounds):
-  CC0-1.0 ([characters/alfred](characters/alfred)).
-- Third parties, all listed in the release bundle's `THIRD-PARTY.md`: [UxPlay](https://github.com/FDH2/UxPlay)
-  (GPL-3.0, patched: `tools/airplay/`), [femtovg](https://github.com/femtovg/femtovg) (MIT/Apache-2.0, patched:
-  `third_party/`), [Slint](https://slint.dev) (GPL-3.0), [Vosk](https://alphacephei.com/vosk) (Apache-2.0),
-  TensorFlow Lite Micro (Apache-2.0).
-- Wake word "Okay Alfred": [Tater Totterson](https://github.com/TaterTotterson/Tater-Wake-Words) (MIT); "stop":
-  ESPHome's (Apache-2.0).
-- ⚠️ The stop words **"basta" and "stop_alfred"** were trained here on synthetic speech that includes some
-  [Piper](https://github.com/rhasspy/piper) voices whose datasets allow **non-commercial use only**. Fine for a
-  personal device; if you build something commercial, retrain them (see
-  [characters/alfred/stopword/README.md](characters/alfred/stopword/README.md)).
+[quack.locale]
+ui_language = "en"
+spoken_languages = ["en", "he", "ru"]
+follow_spoken_language = true
 
-An independent project, not affiliated with Home Assistant or Lenovo; ThinkSmart is a trademark of its owner.
+# Optional: omit for standalone operation, or connect an existing Home Assistant
+# [home_assistant]
+# url = "http://ha.example:8123"
+```
+
+Validate your configuration at any time:
+
+```sh
+cargo run -p home-companion -- check-config --config /etc/home-companion/home-companion.toml
+```
+
+### 3. Build for ARM64 & Deploy
+
+Cross-compile for a 64-bit ARM Linux appliance (such as the Lenovo ThinkSmart View on Debian 13 arm64):
+
+```sh
+cargo build --release --target aarch64-unknown-linux-gnu \
+  -p home-companion --no-default-features --features fbdev,gpu
+
+# Package a full device release bundle (see packaging/README.md)
+./tools/release/build-bundle.sh 0.3.1
+```
+
+### 4. Pair Your Phone Companion
+
+1. On the Quack touchscreen, open **Settings → Phone Companion** to display the pairing QR code.
+2. Scan it from your phone browser on the same Wi-Fi (or open `http://192.0.2.10:8080`)—or open [`ios/QuackCompanion`](ios/QuackCompanion/README.md) for automatic Bonjour discovery.
+3. Confirm the 6-digit code and tap **Approve** on the display. Add to Home Screen for the full-screen PWA, or follow [`docs/companion-tailscale.md`](docs/companion-tailscale.md) for optional remote HTTPS.
+
+---
+
+## Upstream Attribution & License
+
+Project Quack is a fork and evolution of Andrea Mattera's [**`m0s4ik/home-companion`**](https://github.com/m0s4ik/home-companion) and builds on [**`thinksmart-view-debian`**](https://github.com/m0s4ik/thinksmart-view-debian). We are grateful to Andrea Mattera for pioneering the lightweight Rust body, Slint UI foundation, Wyoming satellite, offline Vosk reflexes, AirPlay integration, and the reference Alfred character kit.
+
+- **Project Quack & `home-companion`:** Licensed under [**GPL-3.0-or-later**](LICENSE).
+- **Reference Character (`characters/alfred`):** CC0-1.0. Note the upstream Piper dataset caveat on the `basta` and `stop_alfred` stop-word models (non-commercial use only; see [`characters/alfred/stopword/README.md`](characters/alfred/stopword/README.md) if retraining for commercial builds).
+- **Core Open-Source Components:** [Slint](https://slint.dev) (GPL-3.0), [UxPlay](https://github.com/FDH2/UxPlay) (GPL-3.0), [femtovg](https://github.com/femtovg/femtovg) (MIT/Apache-2.0), [Vosk](https://alphacephei.com/vosk) (Apache-2.0), TensorFlow Lite Micro (Apache-2.0), [`btproxy`](https://github.com/yuzi-co/btproxy), and modular `adk-rust` crates.
+
+<br />
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/quack-mark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="brand/quack-mark-dark.svg" />
+    <img src="brand/quack-mark.svg" alt="Quack" width="36" />
+  </picture>
+</p>
+
+<p align="center">
+  <sub>An independent open-source project, not affiliated with Home Assistant, Lenovo, Google, or Apple.</sub>
+</p>
