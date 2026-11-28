@@ -86,7 +86,7 @@ Quack is built for families, self-hosters, and hardware tinkerers who want a fas
 
 | Mode | Requirements | Best For |
 |---|---|---|
-| **Standalone Counter Hub** | Linux touchscreen + private TOML + optional voice API key | Instant clock, voice, timers, Sound Packs, Play games, AirPlay, Photos, Cameras |
+| **Standalone Counter Hub** | Linux touchscreen + private TOML + optional voice API key | Instant clock, voice, timers, Sound Packs, Games, AirPlay, Photos, Cameras |
 | **Home Assistant Companion** | Add `[home_assistant] url` or scan on-screen QR | Governed smart-home voice control, dashboards, calendars, presence, nightly backups |
 | **Desktop & Docker Simulator** | Rust 1.85+ (or Docker for `./tools/quack-sim.sh e2e`) | Developing, theming, and running 0 dB automated visual QA without physical hardware |
 
@@ -134,10 +134,10 @@ Quack is built for families, self-hosters, and hardware tinkerers who want a fas
 - **Gemini Live + Slim Voice Facade:** Direct **English, Hebrew (RTL), and Russian** voice through an 18-tool consolidated Voice Facade (`~6.1 KB` wire schema) with concurrent tool cancellation, `VoiceInbox` idle delivery, and pluggable System-2 providers (`Gemini`, `OpenAI`-compatible, `Anthropic`, HTTP plugin).
 - **Local Wake Words & Reflexes:** Multi-slot on-device wake words and offline Vosk grammar handle timers, alarms, time, volume, and media instantly—even without Wi-Fi.
 
-### Characters, Packs & Interactive Play
+### Characters, Packs & Interactive Games
 - **Option 1B Streaming WebP Character Rigs:** Security-hardened rig engine (`crates/character/src/rig.rs` + `web/rig-player.js`) streaming transparent Animated WebP clips within 2 GB RAM budgets, presence-driven Family Gathering scenes, and `< 1.8 s` chime-only boot choreography.
 - **Quack Voices & Sounds Packs:** Local SQLite FTS5 catalog (`packs/packs-catalog.toml`) for ambient soundscapes, kid audio, and custom packs by tap or voice.
-- **Interactive WPE Canvas & Play Mini-Games:** On-demand sandboxed WPE WebKit Canvas (`0 MiB` idle teardown, strict CSP) running offline Mint kid mini-games (quizzes, memory grids, spotlight stories) plus creative generation.
+- **Interactive WPE Canvas & Mini-Games:** On-demand sandboxed WPE WebKit Canvas (`0 MiB` idle teardown, strict CSP) running offline kid mini-games (quizzes, memory grids, spotlight stories) plus creative generation.
 
 ### Home Control, Cameras, Photos & Media
 - **Governed Home Control:** Optional Home Assistant integration with deterministic Rust safety gates (`Gate::Never` on locks, alarms, doors, gates, and cameras; `Gate::Confirm` on covers and valves; `Undo` cards for lights and switches).

@@ -1998,12 +1998,16 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    let app = args
+                    let raw_app = args
                         .get("app")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .trim()
                         .to_ascii_lowercase();
+                    let app = match raw_app.as_str() {
+                        "games" | "game" => "play".to_string(),
+                        _ => raw_app,
+                    };
                     let allowed = c.available_apps();
                     if !allowed.contains(&app.as_str()) {
                         return Err(tool_err(format!(
@@ -7742,5 +7746,31 @@ mod tests {
             .await;
         assert!(undone.ok, "{:?}", undone.output);
         assert_eq!(undone.output["settings"]["accent"], "ivory");
+    }
+
+    #[tokio::test]
+    async fn app_open_accepts_games_alias_for_play() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        let opened = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "app.open",
+                json!({ "app": "games" }),
+            )
+            .await;
+        assert!(opened.ok, "{:?}", opened.output);
+        assert_eq!(opened.output["active_app"], "play");
+
+        let opened_play = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "app.open",
+                json!({ "app": "play" }),
+            )
+            .await;
+        assert!(opened_play.ok, "{:?}", opened_play.output);
+        assert_eq!(opened_play.output["active_app"], "play");
     }
 }

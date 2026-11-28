@@ -2819,7 +2819,7 @@ def run_workflows(
             apps_tree = client.call("qa.ui_tree")
             play_tile = next(
                 (el for el in apps_tree.get("elements", [])
-                 if el.get("label") == "Play" and el.get("role") == "Button"),
+                 if el.get("label") == "Games" and el.get("role") == "Button"),
                 None,
             )
             play_overflow = [w for w in apps_tree.get("warnings", []) if "overflow" in str(w).lower()]
@@ -2829,7 +2829,7 @@ def run_workflows(
                 f"found={play_tile is not None} overflow={len(play_overflow)}",
             )
             if play_tile is None:
-                raise RuntimeError("Apps grid has no visible Play button")
+                raise RuntimeError("Apps grid has no visible Games button")
 
             client.call("qa.act", action="tap", dispatch=dispatch, ref=play_tile["ref"], settle_ms=320)
             play_snap = client.call("qa.wait_for", page="play", timeout_ms=3500)["snapshot"]
