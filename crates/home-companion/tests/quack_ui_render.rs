@@ -259,13 +259,27 @@ fn render_all<S: Screen>(w: &S) {
         "Alfred sprite should be visibly painted stage-left"
     );
 
-    // 3. 03-clock-minimal.png (#000000, Mint Light Minimal Clock)
+    // 3. 03-clock-minimal.png (#000000, Refined Minimal Light Clock + pill dock)
     w.set_character_visible(false);
     w.set_clock_face("minimal");
     let s3 = render_and_save(w, &out_dir, "03-clock-minimal.png");
     let bg3 = pixel_at(&s3, 16, 16);
     assert_eq!((bg3.r, bg3.g, bg3.b), (0, 0, 0));
-    assert!(count_bright_pixels(&s3, 400, 120, 880, 320, 160) > 4000);
+    assert!(count_bright_pixels(&s3, 340, 110, 940, 340, 160) > 4000);
+    assert!(find_gold_ring_center_x(&s3).abs_diff(640) <= 3, "clock-minimal ring cx");
+    assert_eq!(count_bright_pixels(&s3, 300, 772, 980, 798, 40), 0);
+
+    // 3b. 03b-clock-minimal-alfred.png (#03050d seamless with Alfred stage-left, axis x=840)
+    w.set_pose(alfred_idle.clone());
+    w.set_character_visible(true);
+    let s3b = render_and_save(w, &out_dir, "03b-clock-minimal-alfred.png");
+    let bg3b = pixel_at(&s3b, 4, 4);
+    assert_eq!((bg3b.r, bg3b.g, bg3b.b), (0x03, 0x05, 0x0d));
+    let ring3b_cx = find_gold_ring_center_x(&s3b);
+    assert!(ring3b_cx.abs_diff(840) <= 3, "clock-minimal alfred ring cx={ring3b_cx}");
+    assert!(count_bright_pixels(&s3b, 60, 80, 380, 740, 80) > 2500);
+    assert!(count_bright_pixels(&s3b, 560, 110, 1120, 340, 160) > 3000);
+    w.set_character_visible(false);
 
     // 4. 04-clock-night.png (#000000, dim #5c5750 clock + alarm 07:00, zero bright chrome)
     w.set_clock("23:48");
@@ -438,6 +452,80 @@ fn render_wake_words_portrait_800x1280() {
     w.set_character_visible(false);
     Screen::set_state(w, "home");
     render_wake_words(w, &out_dir, true);
+}
+
+#[test]
+fn render_refined_minimal_portrait_800x1280() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    }
+    render_refined_minimal_portrait(&prepared.screen, &root, &out_dir);
+}
+
+fn render_refined_minimal_portrait(w: &impl Screen, root: &Path, out_dir: &Path) {
+    w.set_still(true);
+    w.clear_sounds_fullbleed();
+    w.set_night(false, "", false);
+    w.set_clock("07:24");
+    w.set_date("Tuesday 24 November");
+    w.set_weather(Some(("partlycloudy", "Partly cloudy", "21°")));
+    w.set_cards(&[CardView {
+        kind: "timer",
+        title: "Pasta".into(),
+        text: String::new(),
+        left: "04:12".into(),
+        remaining: 0.68,
+        paused: false,
+    }]);
+    w.set_character_visible(false);
+    w.set_clock_face("minimal");
+    w.set_page("home");
+    w.set_state("home");
+
+    let sp = render_and_save_at_size(w, out_dir, "03c-clock-minimal-portrait.png", (800, 1280));
+    let bgp = pixel_at(&sp, 16, 16);
+    assert_eq!((bgp.r, bgp.g, bgp.b), (0, 0, 0));
+    assert!(count_bright_pixels(&sp, 180, 120, 620, 560, 160) > 4000);
+    // Verify centered gold ring in portrait pill dock (y=1146..1228, x=400).
+    let mut min_x = usize::MAX;
+    let mut max_x = 0usize;
+    let slice = sp.as_slice();
+    for y in 1150..1226usize {
+        for x in 320..480usize {
+            let p = slice[y * 800 + x];
+            if p.r > 155 && p.g > 110 && p.g < 200 && p.b < 130 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+    }
+    assert!(min_x < max_x, "portrait dock gold ring missing");
+    assert!(((min_x + max_x) / 2).abs_diff(400) <= 3);
+
+    // Portrait calm (no cards) + Alfred stage-lower.
+    let alfred_dir = root.join("characters/alfred");
+    let alfred = character::load(&alfred_dir).expect("load alfred character");
+    let (idle_rel, idle_crop) = alfred.pose(State::Idle);
+    let alfred_idle =
+        load_pose(&alfred_dir.join(idle_rel), idle_crop, alfred.background).expect("idle pose");
+    w.set_character_background(Color::from_rgb_u8(0x03, 0x05, 0x0d));
+    w.set_pose(alfred_idle);
+    w.set_cards(&[]);
+    w.set_character_visible(true);
+    let spa = render_and_save_at_size(
+        w,
+        out_dir,
+        "03d-clock-minimal-portrait-alfred.png",
+        (800, 1280),
+    );
+    let bgpa = pixel_at(&spa, 4, 4);
+    assert_eq!((bgpa.r, bgpa.g, bgpa.b), (0x03, 0x05, 0x0d));
+    assert!(count_bright_pixels(&spa, 200, 100, 600, 270, 160) > 2500);
 }
 
 fn render_gathering(w: &impl Screen) {

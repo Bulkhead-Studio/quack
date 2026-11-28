@@ -941,10 +941,10 @@ def run_workflows(
             skip("10-unit01-hw-telemetry", "kernel evdev, KMS, resource and journal audit require Unit 01")
             skip("08-gate5-cameras-wall-unit01", "live RTSP and go2rtc sources require Unit 01")
 
-        # Normalize clean starting surface: Landscape Flip Clock, Focus Off, Character Off.
+        # Normalize clean starting surface: Landscape Minimal Clock, Focus Off, Character Off.
         client.call("display.orientation_set", mode="landscape")
         client.call("focus.set", mode="off")
-        client.call("settings.patch", character_visible=False, clock_face="flip", launcher="grid")
+        client.call("settings.patch", character_visible=False, clock_face="minimal", launcher="grid")
         client.call("app.open", app="clock")
         client.call("qa.wait_for", page="home", portrait=False, character_visible=False,
                     stage_order=[], settled=True, timeout_ms=4000)
@@ -1166,7 +1166,11 @@ def run_workflows(
                     if not ready(fam):
                         raise RuntimeError(f"{label}: family rows changed before capture")
                     tree = client.call("qa.ui_tree")["elements"]
-                    clock_bounds = {tuple(elem["bounds"]) for elem in tree if elem.get("type") == "QuackFlipClock"}
+                    clock_bounds = {
+                        tuple(elem["bounds"])
+                        for elem in tree
+                        if elem.get("type") in ("QuackFlipClock", "QuackMinimalClock", "QuackAnalogClock")
+                    }
                     sprite_bounds = {tuple(elem["bounds"]) for elem in tree if elem.get("type") == "FamilyMember"}
                     if len(clock_bounds) != 1 or len(sprite_bounds) != len(order):
                         raise RuntimeError(f"{label}: visible clock bounds {clock_bounds}, sprite bounds {sprite_bounds}")

@@ -31,7 +31,7 @@ import { Theme, Grid } from "design/tokens.slint";
 import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
 import {
-    QuackCornerButton, QuackFlipClock, QuackAnalogClock, QuackClockEditorOverlay,
+    QuackCornerButton, QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackHomeDock, QuackClockEditorOverlay,
     QuackVoiceToolPill, QuackSoundsOverlay, QuackAppsLauncher,
     QuackSoundsLibrary, SoundPackTile, QuackCharacterLibrary, CharacterTile,
     JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet,
@@ -663,7 +663,7 @@ export component CompanionWindow inherits Window {
 
     // "home", "listening", "thinking", "speaking", "error" or "ringing".
     in-out property <string> state: "home";
-    // Project Quack shell state: pure #000000 default (character OFF), Flip clock default,
+    // Project Quack shell state: pure #000000 default (character OFF), Minimal clock default,
     // animated Apps launcher, Voice tool pill, and Full-bleed 1280x800 Quack Voices.
     in-out property <bool> character-visible: false;
     callback character-visible-changed(bool);
@@ -810,7 +810,7 @@ export component CompanionWindow inherits Window {
     callback quack-volume-changed(int);
     callback quack-brightness-changed(int);
     callback quack-settings-undo();
-    in-out property <string> clock-face: "flip";
+    in-out property <string> clock-face: "minimal";
     in property <string> clock-hours: "07";
     in property <string> clock-minutes: "24";
     in-out property <bool> clock-editor-open: false;
@@ -1618,6 +1618,7 @@ export component CompanionWindow inherits Window {
     // Unified desk geometry: landscape uses horizontal stage-left + desk-right split; portrait
     // flips to a vertical top-clock / mid-stage / bottom-dock stack on the full 800 px width.
     property <length> dock-y: root.portrait ? (root.height - 174px) : Grid.band-y;
+    property <length> home-dock-y: root.portrait ? (root.height - 134px) : 668px;
     property <length> desk-x: root.portrait ? 0px
         : (root.gathering-active ? 640px : root.stage-active ? 440px : 0px);
     property <length> desk-width: root.portrait ? root.width
@@ -1625,15 +1626,15 @@ export component CompanionWindow inherits Window {
     property <length> desk-cx: root.portrait ? (root.width / 2)
         : (root.gathering-active ? 940px : root.stage-active ? 840px : root.width / 2);
     animate desk-x {
-        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
+        duration: (root.portrait || root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     animate desk-width {
-        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
+        duration: (root.portrait || root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     animate desk-cx {
-        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
+        duration: (root.portrait || root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     property <length> desk-slot-left: root.desk-cx - Grid.slot-dx - Grid.slot-width / 2;
@@ -1722,7 +1723,7 @@ export component CompanionWindow inherits Window {
         x: root.desk-x + root.home-swipe-x;
         y: 56px;
         width: root.desk-width;
-        height: root.dock-y - 56px;
+        height: root.home-dock-y - 56px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 home-view.lp-armed = true;
@@ -2067,14 +2068,15 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Home: Flip Clock (default), Minimal, or Analog Clock, unified axis, quiet context cards,
-    // 3-slot bottom action band (Sounds · gold-ring Talk · Apps), top-right character toggle,
-    // long-press Clock Face Editor, and horizontal/upward Clock gestures.
+    // ---- Home: Refined Original Minimal Light (default), Flip, or Analog Clock, unified axis,
+    // quiet context cards, sleek obsidian hairline pill dock (Sounds · gold-ring Talk · Apps),
+    // top-right character toggle, long-press Clock Face Editor, and horizontal/upward Clock gestures.
     home-view := Rectangle {
         property <bool> home-active: root.desk && root.norm-page == "home" && !root.is-night;
         property <bool> peek-under: root.back-dragging && root.back-drag-x > 0px && root.desk && !root.is-night;
         property <bool> has-cards: (!root.notifications-hidden && root.cards.length > 0)
             || root.jobs.length > 0 || root.calendar-glance-shown;
+        property <bool> minimal-eyebrow: root.clock-face == "minimal" || root.clock-face == "night";
         property <length> card-w: min(640px, root.desk-width - 80px);
         property <bool> lp-armed: false;
         property <bool> clock-gesture-moved: false;
@@ -2129,43 +2131,26 @@ export component CompanionWindow inherits Window {
             } : { left: 0px, top: 0px, right: 0px, bottom: 0px };
         }
 
-        // Mint Minimal Light face: iconic 168px (144px with character) Inter Tnum Light;
-        // stacked 204px HH / MM in portrait without stage.
-        if (root.clock-face == "minimal" || root.clock-face == "night") && (!root.portrait || root.stage-active): Text {
-            x: root.desk-x;
-            y: root.portrait ? 104px : (home-view.has-cards ? (root.stage-active ? 124px : 112px) : (root.stage-active ? 184px : 168px));
-            width: root.desk-width;
-            text: root.display-clock;
-            font-family: "Inter Tnum";
-            font-size: root.portrait ? 136px : (root.stage-active ? 144px : 168px);
-            font-weight: 300;
-            letter-spacing: -3px;
-            color: root.clock-face == "night" ? Theme.night : Theme.text;
-            horizontal-alignment: center;
-        }
-        if (root.clock-face == "minimal" || root.clock-face == "night") && root.portrait && !root.stage-active: Text {
-            x: 0px;
-            y: home-view.has-cards ? 144px : 284px;
-            width: root.width;
-            text: root.display-hours;
-            font-family: "Inter Tnum";
-            font-size: 204px;
-            font-weight: 300;
-            letter-spacing: -4px;
-            color: root.clock-face == "night" ? Theme.night : Theme.text;
-            horizontal-alignment: center;
-        }
-        if (root.clock-face == "minimal" || root.clock-face == "night") && root.portrait && !root.stage-active: Text {
-            x: 0px;
-            y: home-view.has-cards ? 348px : 488px;
-            width: root.width;
-            text: root.clock-minutes;
-            font-family: "Inter Tnum";
-            font-size: 204px;
-            font-weight: 300;
-            letter-spacing: -4px;
-            color: root.clock-face == "night" ? Theme.night : Theme.text;
-            horizontal-alignment: center;
+        // Refined Original Minimal Light face: crisp 224px (196px stage-left / 168px gathering) Inter Tnum Light
+        // with circular optical colon dots; stacked 204px HH / MM with warm-gold hairline in calm portrait.
+        if root.clock-face == "minimal" || root.clock-face == "night": QuackMinimalClock {
+            x: root.desk-cx - self.width / 2;
+            y: root.portrait
+                ? (root.stage-active ? 108px : (home-view.has-cards ? 142px : 284px))
+                : (home-view.has-cards
+                    ? (root.gathering-active ? 132px : root.stage-active ? 124px : 114px)
+                    : (root.gathering-active ? 240px : root.stage-active ? 226px : 208px));
+            hours: root.display-hours;
+            minutes: root.clock-minutes;
+            stacked: root.portrait && !root.stage-active;
+            dim: root.clock-face == "night";
+            digit-size: root.portrait
+                ? 148px
+                : (home-view.has-cards
+                    ? (root.gathering-active ? 150px : root.stage-active ? 168px : 192px)
+                    : (root.gathering-active ? 168px : root.stage-active ? 196px : 224px));
+            stacked-size: home-view.has-cards ? 186px : 204px;
+            still: root.is-night || root.still;
         }
 
         // Obsidian & Gold Analog Clock face.
@@ -2180,53 +2165,56 @@ export component CompanionWindow inherits Window {
             still: root.is-night || root.still;
         }
 
-        // Quiet date + optional weather line aligned to the unified desk axis.
+        // Quiet date + optional weather line aligned to the unified desk axis
+        // (calm eyebrow above clock on Minimal/Night, lower line below clock on Flip/Analog).
         if root.clock-show-date || root.weather-shown: HorizontalLayout {
             x: root.desk-cx - self.width / 2;
-            y: root.portrait
-                ? (root.stage-active
-                    ? (root.clock-face == "minimal" || root.clock-face == "night" ? 284px
-                        : root.clock-face == "analog" ? 316px : 298px)
-                    : home-view.has-cards
-                        ? (root.clock-face == "minimal" || root.clock-face == "night" ? 592px
-                            : root.clock-face == "analog" ? 452px : 636px)
-                        : (root.clock-face == "minimal" || root.clock-face == "night" ? 736px
-                            : root.clock-face == "analog" ? 632px : 792px))
-                : (home-view.has-cards
-                    ? (root.clock-face == "minimal" ? (root.stage-active ? 312px : 324px)
-                        : root.clock-face == "analog" ? (root.stage-active ? 334px : 352px)
-                        : (root.stage-active ? 330px : 346px))
-                    : (root.clock-face == "minimal" ? (root.stage-active ? 372px : 384px)
-                        : root.clock-face == "analog" ? (root.stage-active ? 394px : 412px)
-                        : (root.stage-active ? 392px : 408px)));
+            y: home-view.minimal-eyebrow
+                ? (root.portrait
+                    ? (root.stage-active ? 66px : (home-view.has-cards ? 96px : 232px))
+                    : (home-view.has-cards
+                        ? (root.gathering-active ? 88px : root.stage-active ? 82px : 72px)
+                        : (root.gathering-active ? 196px : root.stage-active ? 182px : 164px)))
+                : (root.portrait
+                    ? (root.stage-active
+                        ? (root.clock-face == "analog" ? 316px : 298px)
+                        : home-view.has-cards
+                            ? (root.clock-face == "analog" ? 452px : 636px)
+                            : (root.clock-face == "analog" ? 632px : 792px))
+                    : (home-view.has-cards
+                        ? (root.clock-face == "analog" ? (root.stage-active ? 334px : 352px)
+                            : (root.stage-active ? 330px : 346px))
+                        : (root.clock-face == "analog" ? (root.stage-active ? 394px : 412px)
+                            : (root.stage-active ? 392px : 408px))));
             width: min(self.preferred-width, root.desk-width - 64px);
-            height: 40px;
-            spacing: 12px;
+            height: home-view.minimal-eyebrow ? 32px : 40px;
+            spacing: home-view.minimal-eyebrow ? 10px : 12px;
             if root.clock-show-date: Text {
                 text: root.date;
-                font-size: 28px;
-                color: Theme.text-2;
+                font-size: home-view.minimal-eyebrow ? 22px : 28px;
+                letter-spacing: home-view.minimal-eyebrow ? 1.5px : 0px;
+                color: home-view.minimal-eyebrow ? Theme.text-3 : Theme.text-2;
                 vertical-alignment: center;
                 overflow: elide;
             }
             if root.clock-show-date && root.weather-shown: Rectangle {
-                width: 6px;
+                width: home-view.minimal-eyebrow ? 5px : 6px;
                 Rectangle {
-                    y: 17px;
-                    width: 6px;
-                    height: 6px;
-                    border-radius: 3px;
+                    y: home-view.minimal-eyebrow ? 13px : 17px;
+                    width: parent.width;
+                    height: parent.width;
+                    border-radius: parent.width / 2;
                     background: Theme.accent;
                 }
             }
             if root.weather-shown: Rectangle {
-                width: 28px;
+                width: home-view.minimal-eyebrow ? 22px : 28px;
                 accessible-role: text;
                 accessible-label: root.weather-condition;
                 Icon {
-                    y: 6px;
-                    width: 28px;
-                    height: 28px;
+                    y: home-view.minimal-eyebrow ? 5px : 6px;
+                    width: parent.width;
+                    height: parent.width;
                     color: Theme.text;
                     source: root.weather-kind == "sunny" ? Icons.weather-sunny-32
                         : root.weather-kind == "clear-night" ? Icons.weather-night-32
@@ -2247,7 +2235,7 @@ export component CompanionWindow inherits Window {
             }
             if root.weather-shown: Text {
                 text: root.temperature;
-                font-size: 28px;
+                font-size: home-view.minimal-eyebrow ? 22px : 28px;
                 color: Theme.text;
                 vertical-alignment: center;
             }
@@ -2256,9 +2244,15 @@ export component CompanionWindow inherits Window {
         // A tap on the weather opens its page.
         if root.weather-shown: TouchArea {
             x: root.desk-x + 40px;
-            y: root.portrait
-                ? (root.stage-active ? 286px : (home-view.has-cards ? 620px : 704px))
-                : (home-view.has-cards ? 320px : 372px);
+            y: home-view.minimal-eyebrow
+                ? (root.portrait
+                    ? (root.stage-active ? 50px : (home-view.has-cards ? 80px : 216px))
+                    : (home-view.has-cards
+                        ? (root.gathering-active ? 72px : root.stage-active ? 66px : 56px)
+                        : (root.gathering-active ? 180px : root.stage-active ? 166px : 148px)))
+                : (root.portrait
+                    ? (root.stage-active ? 286px : (home-view.has-cards ? 620px : 704px))
+                    : (home-view.has-cards ? 320px : 372px));
             width: root.desk-width - 80px;
             height: 72px;
             clicked => {
@@ -2271,10 +2265,14 @@ export component CompanionWindow inherits Window {
         if home-view.has-cards: VerticalLayout {
             x: root.desk-cx - home-view.card-w / 2;
             y: root.portrait
-                ? (root.stage-active ? 356px : 704px)
-                : (root.clock-face == "minimal" ? 396px : 412px);
+                ? (root.stage-active
+                    ? (root.clock-face == "minimal" ? 296px : 356px)
+                    : (root.clock-face == "minimal" ? 644px : 704px))
+                : (root.clock-face == "minimal" ? 364px : 412px);
             width: home-view.card-w;
-            height: root.portrait ? (root.stage-active ? 104px : 356px) : 196px;
+            height: root.portrait
+                ? (root.stage-active ? 92px : 380px)
+                : (root.clock-face == "minimal" ? 276px : 228px);
             spacing: Grid.card-gap;
             alignment: start;
             if root.calendar-glance-shown: QuackCalendarGlanceCard {
@@ -2409,31 +2407,22 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // Bottom 3-slot action band aligned on the unified desk axis with ~42px bottom margin.
-        BareButton {
-            x: root.desk-slot-left;
-            y: root.dock-y;
-            icon: QuackIcons.sounds-note;
-            label: "Sounds";
-            clicked => {
+        // Sleek obsidian hairline pill dock aligned on the unified desk axis.
+        QuackHomeDock {
+            x: root.desk-cx - self.width / 2;
+            y: root.home-dock-y;
+            sounds-label: "Sounds";
+            talk-label: root.t.talk;
+            apps-label: "Apps";
+            compact: !root.portrait && root.gathering-active;
+            still: root.is-night || root.still || root.orient-snapping;
+            sounds-clicked => {
                 root.sounds-clicked();
             }
-        }
-        PrimaryButton {
-            x: root.desk-slot-mid;
-            y: root.dock-y;
-            icon: Icons.microphone-44;
-            label: root.t.talk;
-            clicked => {
+            talk-clicked => {
                 root.talk-clicked();
             }
-        }
-        BareButton {
-            x: root.desk-slot-right;
-            y: root.dock-y;
-            icon: QuackIcons.view-switch;
-            label: "Apps";
-            clicked => {
+            apps-clicked => {
                 root.page = "apps";
             }
         }

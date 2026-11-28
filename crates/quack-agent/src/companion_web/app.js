@@ -190,7 +190,8 @@
     document.querySelectorAll("[data-orient]").forEach((b) => {
       b.classList.toggle("active", b.dataset.orient === orient);
     });
-    const clockFace = settings.clock_face || "flip";
+    const rawClock = settings.clock_face || "mint_light";
+    const clockFace = rawClock === "mint_light" ? "minimal" : rawClock;
     document.querySelectorAll("[data-clock]").forEach((b) => {
       b.classList.toggle("active", b.dataset.clock === clockFace);
     });

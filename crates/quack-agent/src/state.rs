@@ -424,7 +424,7 @@ impl Default for DeviceSettings {
             night_mode: false,
             focus_mode: FocusMode::Off,
             speech_pace: 1.0,
-            clock_face: ClockFace::Flip,
+            clock_face: ClockFace::MintLight,
             launcher: LauncherMode::Grid,
             active_character_id: default_character_id(),
             disabled_characters: BTreeSet::new(),
@@ -2919,7 +2919,7 @@ mod tests {
         let reopened = SettingsStore::open(dir.path()).unwrap();
         let undone = reopened.undo().unwrap();
         assert_eq!(undone.volume, 65);
-        assert_eq!(undone.clock_face, ClockFace::Flip);
+        assert_eq!(undone.clock_face, ClockFace::MintLight);
         assert_eq!(undone.revision, 3);
     }
 

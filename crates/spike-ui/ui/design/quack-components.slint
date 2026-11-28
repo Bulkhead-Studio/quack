@@ -348,11 +348,285 @@ export component QuackAnalogClock inherits Rectangle {
     }
 }
 
+// Refined Minimal Light clock face: crisp tabular light numerals with two circular optical colon dots
+// in horizontal mode, or a monumental stacked HH / MM composition with a subtle gold hairline in portrait.
+export component QuackMinimalClock inherits Rectangle {
+    in property <string> hours: "07";
+    in property <string> minutes: "24";
+    in property <bool> stacked: false;
+    in property <bool> dim: false;
+    in property <length> digit-size: 224px;
+    in property <length> stacked-size: 204px;
+    in property <bool> still: false;
+
+    property <length> colon-w: round(root.digit-size * 0.22 / 1px) * 1px;
+    property <length> dot-sz: max(7px, round(root.digit-size * 0.056 / 1px) * 1px);
+    property <length> dot-gap: round(root.digit-size * 0.19 / 1px) * 1px;
+
+    width: root.stacked ? 340px : horiz.preferred-width;
+    height: root.stacked ? root.stacked-size * 2 + 24px : round(root.digit-size * 1.06 / 1px) * 1px;
+
+    horiz := HorizontalLayout {
+        visible: !root.stacked;
+        x: 0;
+        y: 0;
+        width: self.preferred-width;
+        height: root.height;
+        spacing: 0px;
+        alignment: center;
+
+        Text {
+            text: root.hours;
+            font-family: "Inter Tnum";
+            font-size: root.digit-size;
+            font-weight: 300;
+            letter-spacing: -5px;
+            color: root.dim ? Theme.night : Theme.text;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            width: root.colon-w;
+            height: root.height;
+
+            Rectangle {
+                x: (parent.width - root.dot-sz) / 2;
+                y: parent.height / 2 - root.dot-gap / 2 - root.dot-sz;
+                width: root.dot-sz;
+                height: root.dot-sz;
+                border-radius: root.dot-sz / 2;
+                background: root.dim ? Theme.night : Theme.text.with-alpha(0.42);
+            }
+
+            Rectangle {
+                x: (parent.width - root.dot-sz) / 2;
+                y: parent.height / 2 + root.dot-gap / 2;
+                width: root.dot-sz;
+                height: root.dot-sz;
+                border-radius: root.dot-sz / 2;
+                background: root.dim ? Theme.night : Theme.text.with-alpha(0.42);
+            }
+        }
+
+        Text {
+            text: root.minutes;
+            font-family: "Inter Tnum";
+            font-size: root.digit-size;
+            font-weight: 300;
+            letter-spacing: -5px;
+            color: root.dim ? Theme.night : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.stacked: Text {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: root.stacked-size;
+        text: root.hours;
+        font-family: "Inter Tnum";
+        font-size: root.stacked-size;
+        font-weight: 300;
+        letter-spacing: -4px;
+        color: root.dim ? Theme.night : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.stacked: Rectangle {
+        x: (parent.width - 56px) / 2;
+        y: root.stacked-size + 11px;
+        width: 56px;
+        height: 2px;
+        border-radius: 1px;
+        background: root.dim ? Theme.night.with-alpha(0.5) : Theme.accent.with-alpha(0.55);
+    }
+
+    if root.stacked: Text {
+        x: 0;
+        y: root.stacked-size + 24px;
+        width: parent.width;
+        height: root.stacked-size;
+        text: root.minutes;
+        font-family: "Inter Tnum";
+        font-size: root.stacked-size;
+        font-weight: 300;
+        letter-spacing: -4px;
+        color: root.dim ? Theme.night : Theme.text.with-alpha(0.86);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Sleek obsidian hairline pill dock for the home screen (Sounds · gold-ring Talk · Apps).
+// The center Talk ring is mathematically centered at width / 2 so it aligns with desk-cx.
+export component QuackHomeDock inherits Rectangle {
+    in property <string> sounds-label: "Sounds";
+    in property <string> talk-label: "Talk";
+    in property <string> apps-label: "Apps";
+    in property <bool> compact: false;
+    in property <bool> still: false;
+    callback sounds-clicked();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    width: root.compact ? 452px : 484px;
+    height: 82px;
+    border-radius: 41px;
+    background: #0c0e14;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    animate width {
+        duration: root.still ? 0ms : 260ms;
+        easing: ease-out;
+    }
+
+    // Left wing: Sounds
+    Rectangle {
+        x: 6px;
+        y: 6px;
+        width: (parent.width - 96px) / 2;
+        height: 70px;
+        border-radius: 35px;
+        background: sounds-touch.pressed ? Theme.surface-2 : transparent;
+
+        animate background {
+            duration: root.still ? 0ms : 140ms;
+            easing: ease-out;
+        }
+
+        HorizontalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: 10px;
+            alignment: center;
+
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    width: 24px;
+                    height: 24px;
+                    source: QuackIcons.sounds-note;
+                    color: sounds-touch.pressed ? Theme.text : Theme.text-2;
+                }
+            }
+
+            Text {
+                text: root.sounds-label;
+                font-size: 20px;
+                font-weight: 500;
+                color: sounds-touch.pressed ? Theme.text : Theme.text-2;
+                vertical-alignment: center;
+            }
+        }
+
+        sounds-touch := TouchArea {
+            accessible-role: button;
+            accessible-label: root.sounds-label;
+            clicked => {
+                Feedback.tap();
+                root.sounds-clicked();
+            }
+        }
+    }
+
+    // Right wing: Apps
+    Rectangle {
+        x: parent.width - 6px - self.width;
+        y: 6px;
+        width: (parent.width - 96px) / 2;
+        height: 70px;
+        border-radius: 35px;
+        background: apps-touch.pressed ? Theme.surface-2 : transparent;
+
+        animate background {
+            duration: root.still ? 0ms : 140ms;
+            easing: ease-out;
+        }
+
+        HorizontalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: 10px;
+            alignment: center;
+
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    width: 24px;
+                    height: 24px;
+                    source: QuackIcons.view-switch;
+                    color: apps-touch.pressed ? Theme.text : Theme.text-2;
+                }
+            }
+
+            Text {
+                text: root.apps-label;
+                font-size: 20px;
+                font-weight: 500;
+                color: apps-touch.pressed ? Theme.text : Theme.text-2;
+                vertical-alignment: center;
+            }
+        }
+
+        apps-touch := TouchArea {
+            accessible-role: button;
+            accessible-label: root.apps-label;
+            clicked => {
+                Feedback.tap();
+                root.apps-clicked();
+            }
+        }
+    }
+
+    // Center gold-ring primary: Talk (mathematically centered at root.width / 2)
+    Rectangle {
+        x: (parent.width - 66px) / 2;
+        y: 8px;
+        width: 66px;
+        height: 66px;
+        border-radius: 33px;
+        background: talk-touch.pressed ? Theme.accent-deep.brighter(0.5) : Theme.accent-deep;
+        border-width: 2px;
+        border-color: Theme.accent.with-alpha(0.92);
+        transform-scale: talk-touch.pressed ? 0.96 : 1.0;
+
+        animate transform-scale {
+            duration: root.still ? 0ms : 140ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        Icon {
+            x: 18px;
+            y: 18px;
+            width: 30px;
+            height: 30px;
+            source: Icons.microphone-44;
+            color: Theme.text;
+        }
+    }
+
+    talk-touch := TouchArea {
+        x: (parent.width - 84px) / 2;
+        y: 0;
+        width: 84px;
+        height: 82px;
+        accessible-role: button;
+        accessible-label: root.talk-label;
+        clicked => {
+            Feedback.tap();
+            root.talk-clicked();
+        }
+    }
+}
+
 // Visual Clock Face Gallery & Editor overlay (opened by long-pressing the Clock or Settings -> Clock Face).
-// Swipe horizontally across Flip, Minimal, Analog, and Night with live preview + simple household toggles.
+// Swipe horizontally across Minimal, Flip, Analog, and Night with live preview + simple household toggles.
 export component QuackClockEditorOverlay inherits Rectangle {
     in-out property <bool> open: false;
-    in-out property <string> clock-face: "flip";
+    in-out property <string> clock-face: "minimal";
     in property <string> clock-text: "07:24";
     in property <string> clock-hours: "07";
     in property <string> clock-minutes: "24";
@@ -365,7 +639,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
     callback use-24h-changed(bool);
     callback closed();
 
-    property <int> selected-index: root.clock-face == "minimal" ? 1
+    property <int> selected-index: root.clock-face == "flip" ? 1
         : root.clock-face == "analog" ? 2
         : root.clock-face == "night" ? 3 : 0;
     property <length> drag-x: 0px;
@@ -383,9 +657,9 @@ export component QuackClockEditorOverlay inherits Rectangle {
 
     function select-face(idx: int) {
         if (idx <= 0) {
-            root.clock-face = "flip";
-        } else if (idx == 1) {
             root.clock-face = "minimal";
+        } else if (idx == 1) {
+            root.clock-face = "flip";
         } else if (idx == 2) {
             root.clock-face = "analog";
         } else {
@@ -489,7 +763,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
         }
     }
 
-    // Horizontal swipe gallery of 4 real faces (Flip, Minimal, Analog, Night).
+    // Horizontal swipe gallery of 4 real faces (Minimal, Flip, Analog, Night).
     Rectangle {
         x: 0;
         y: 100px;
@@ -537,28 +811,24 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
             }
 
-            // Live Face 0: Flip
-            if face-idx == 0: QuackFlipClock {
+            // Live Face 0: Minimal (default)
+            if face-idx == 0: QuackMinimalClock {
+                x: (parent.width - self.width) / 2;
+                y: root.show-date ? 62px : 90px;
+                hours: root.disp-hours;
+                minutes: root.clock-minutes;
+                digit-size: 136px;
+                still: root.still;
+            }
+
+            // Live Face 1: Flip
+            if face-idx == 1: QuackFlipClock {
                 x: (parent.width - self.width) / 2;
                 y: root.show-date ? 46px : 74px;
                 hours: root.disp-hours;
                 minutes: root.clock-minutes;
                 compact-stage: true;
                 still: root.still;
-            }
-
-            // Live Face 1: Minimal
-            if face-idx == 1: Text {
-                x: 0;
-                y: root.show-date ? 64px : 92px;
-                width: parent.width;
-                text: root.disp-clock;
-                font-family: "Inter Tnum";
-                font-size: 136px;
-                font-weight: 300;
-                letter-spacing: -3px;
-                color: Theme.text;
-                horizontal-alignment: center;
             }
 
             // Live Face 2: Analog
@@ -602,8 +872,8 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 x: 24px;
                 y: parent.height - 76px;
                 width: parent.width - 48px;
-                text: face-idx == 0 ? "Flip"
-                    : face-idx == 1 ? "Minimal"
+                text: face-idx == 0 ? "Minimal"
+                    : face-idx == 1 ? "Flip"
                     : face-idx == 2 ? "Analog" : "Night";
                 font-size: 24px;
                 font-weight: 500;
@@ -614,8 +884,8 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 x: 24px;
                 y: parent.height - 42px;
                 width: parent.width - 48px;
-                text: face-idx == 0 ? "Obsidian split-flap tiles"
-                    : face-idx == 1 ? "Quiet Inter light numerals"
+                text: face-idx == 0 ? "Quiet Inter light numerals"
+                    : face-idx == 1 ? "Obsidian split-flap tiles"
                     : face-idx == 2 ? "Obsidian & gold dial"
                     : "Dim and still for bedtime";
                 font-size: 16px;
@@ -4424,7 +4694,7 @@ export component QuackToggleSwitch inherits Rectangle {
 export component QuackSettingsPage inherits Rectangle {
     in property <bool> presence-auto-sync: true;
     callback presence-auto-sync-changed(bool);
-    in-out property <string> clock-face: "flip";
+    in-out property <string> clock-face: "minimal";
     in-out property <string> apps-layout: "grid";
     in property <string> active-character: "Alfred";
     in-out property <string> speech-pace: "normal";
@@ -4635,18 +4905,18 @@ export component QuackSettingsPage inherits Rectangle {
                 x: 18px;
                 y: 44px;
                 width: parent.width - 36px;
-                opt0: "Flip";
-                opt1: "Minimal";
+                opt0: "Minimal";
+                opt1: "Flip";
                 opt2: "Analog";
                 opt3: "Night";
                 still: root.still;
-                selected: root.clock-face == "minimal" ? 1
+                selected: root.clock-face == "flip" ? 1
                     : root.clock-face == "analog" ? 2
                     : root.clock-face == "night" ? 3 : 0;
                 picked(i) => {
-                    root.clock-face = i == 1 ? "minimal"
+                    root.clock-face = i == 1 ? "flip"
                         : i == 2 ? "analog"
-                        : i == 3 ? "night" : "flip";
+                        : i == 3 ? "night" : "minimal";
                     root.clock-face-changed(root.clock-face);
                 }
             }

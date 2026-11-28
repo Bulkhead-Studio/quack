@@ -228,7 +228,7 @@ fn scenario_1_clean_no_ha_boot(screen: &CompanionWindow) {
         !screen.get_character_visible(),
         "Character must stay off by default on clean boot"
     );
-    assert_eq!(screen.get_clock_face(), "flip");
+    assert_eq!(screen.get_clock_face(), "minimal");
 
     let app_list = controller.invoke_sync(CallerPrincipal::TouchUi, "app.list", json!({}));
     assert!(app_list.ok, "app.list must succeed without HA");
@@ -250,7 +250,7 @@ fn scenario_1_clean_no_ha_boot(screen: &CompanionWindow) {
     assert_eq!(
         (corner.r, corner.g, corner.b),
         (0, 0, 0),
-        "default Flip Clock background must be pure #000000"
+        "default Minimal Clock background must be pure #000000"
     );
 
     let _ = std::fs::remove_dir_all(&state_dir);
@@ -258,7 +258,7 @@ fn scenario_1_clean_no_ha_boot(screen: &CompanionWindow) {
 
 /// Test 2 — Direct Voice -> Tool Registry -> Slint UI (Zero Wyoming, Zero Vosk Reflex):
 /// Scripted in-process `VoiceSession` emits `sounds_play("duck")`, `character_set("alex", visible=true)`,
-/// `timer_set(180)`, `settings_patch(clock_face="minimal")`, and `settings_undo`, plus a barge-in
+/// `timer_set(180)`, `settings_patch(clock_face="flip")`, and `settings_undo`, plus a barge-in
 /// fencing check. Verifies tool execution, tool responses, turn traces, and Slint UI projection.
 fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow) {
     let state_dir = fresh_temp_dir("voice");
@@ -271,7 +271,7 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
     let mock_session = ScriptedVoiceSession::new(vec![
         VoiceEvent::SessionReady,
         VoiceEvent::InputTranscript(
-            "Play a duck, show Alex, set a 3 minute timer, switch to minimal clock, then undo".into(),
+            "Play a duck, show Alex, set a 3 minute timer, switch to flip clock, then undo".into(),
         ),
         VoiceEvent::ToolCall {
             call_id: "call-1".into(),
@@ -291,7 +291,7 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
         VoiceEvent::ToolCall {
             call_id: "call-4".into(),
             name: "settings_patch".into(),
-            arguments: json!({ "clock_face": "minimal" }),
+            arguments: json!({ "clock_face": "flip" }),
         },
         VoiceEvent::ToolCall {
             call_id: "call-5".into(),
@@ -299,7 +299,7 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
             arguments: json!({}),
         },
         VoiceEvent::AudioPcm24k(vec![0u8; 960]),
-        VoiceEvent::OutputTranscript("Quack! Done and restored your flip clock.".into()),
+        VoiceEvent::OutputTranscript("Quack! Done and restored your minimal clock.".into()),
         VoiceEvent::TurnComplete,
     ]);
 
@@ -349,8 +349,8 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
     assert!(screen.get_character_visible());
     assert_eq!(
         screen.get_clock_face(),
-        "flip",
-        "Flip Clock must be restored after settings_undo"
+        "minimal",
+        "Minimal Clock must be restored after settings_undo"
     );
 
     let snap = screen
@@ -496,7 +496,7 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
     assert_eq!(resp["result"]["isError"], false);
     assert_eq!(resp["result"]["structuredContent"]["active_count"], 0);
 
-    // 6. tools/call: settings.patch (clock_face="minimal", launcher="grid")
+    // 6. tools/call: settings.patch (clock_face="flip", launcher="grid")
     let (status, resp) = mcp_http_post(
         addr,
         &json!({
@@ -505,7 +505,7 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
             "method": "tools/call",
             "params": {
                 "name": "settings.patch",
-                "arguments": { "clock_face": "minimal", "launcher": "grid" }
+                "arguments": { "clock_face": "flip", "launcher": "grid" }
             }
         }),
     );
@@ -519,10 +519,10 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
 
     assert_eq!(screen.get_character_id(), "sam");
     assert!(screen.get_character_visible());
-    assert_eq!(screen.get_clock_face(), "minimal");
+    assert_eq!(screen.get_clock_face(), "flip");
     assert_eq!(screen.get_apps_layout(), "grid");
 
-    // 7. tools/call: settings.undo -> restores flip clock & carousel launcher
+    // 7. tools/call: settings.undo -> restores minimal clock & carousel launcher
     let (status, resp) = mcp_http_post(
         addr,
         &json!({
@@ -539,7 +539,7 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
     assert_eq!(resp["result"]["isError"], false);
 
     controller.sync_runtime_to_screen(screen, Some(&mut switcher));
-    assert_eq!(screen.get_clock_face(), "flip");
+    assert_eq!(screen.get_clock_face(), "minimal");
     // Apps UI is intentionally Grid-only while settings.undo still restores persisted launcher state.
     assert_eq!(screen.get_apps_layout(), "grid");
     assert_eq!(screen.get_character_id(), "sam");

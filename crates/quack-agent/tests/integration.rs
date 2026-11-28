@@ -284,7 +284,7 @@ fn quackctl_cli_subcommands_roundtrip() {
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
-    assert_eq!(v["output"]["clock_face"], "flip");
+    assert_eq!(v["output"]["clock_face"], "mint_light");
 
     // 3. quackctl prompt preview
     let out = Command::new(bin)

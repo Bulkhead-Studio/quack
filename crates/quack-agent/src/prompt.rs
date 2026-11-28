@@ -488,7 +488,7 @@ mod tests {
         let snap = PromptContextSnapshot {
             local_time: "2026-11-24T21:00:00Z".into(),
             active_app: "clock".into(),
-            clock_face: "flip".into(),
+            clock_face: "mint_light".into(),
             active_character: "alfred".into(),
             character_visible: false,
             focus_mode: FocusMode::Off,
