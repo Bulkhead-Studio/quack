@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# QuackOS terminal banner & system summary (Warm Ivory Pure Monolith Duck).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+NO_COLOR_FLAG=0
+LOGO_ONLY=0
+
+usage() {
+    cat <<'EOF'
+Usage: quackfetch [options]
+
+Options:
+  --no-color    Disable ANSI colors (also honored via NO_COLOR=1)
+  --logo-only   Print only the Pure Monolith Duck silhouette
+  -h, --help    Show this help text
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-color)
+            NO_COLOR_FLAG=1
+            shift
+            ;;
+        --logo-only)
+            LOGO_ONLY=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'quackfetch: unknown argument: %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+# Security invariant: ignore test-fixture root overrides when running as root.
+ROOT=""
+if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${QUACK_FETCH_ROOT:-}" ]; then
+    ROOT="${QUACK_FETCH_ROOT%/}"
+fi
+
+# Locate duck.ascii from target rootfs first, then repo-relative fallback.
+LOGO_PATH=""
+for candidate in \
+    "${ROOT}/usr/share/quack/os/duck.ascii" \
+    "${SCRIPT_DIR}/../brand/duck.ascii"; do
+    if [ -r "$candidate" ]; then
+        LOGO_PATH="$candidate"
+        break
+    fi
+done
+
+if [ -z "$LOGO_PATH" ]; then
+    printf 'quackfetch: duck.ascii not found\n' >&2
+    exit 1
+fi
+
+USE_COLOR=1
+if [ "$NO_COLOR_FLAG" -eq 1 ] || [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = "dumb" ]; then
+    USE_COLOR=0
+fi
+
+C_IVORY=""
+C_BOLD=""
+C_MUTED=""
+C_RESET=""
+if [ "$USE_COLOR" -eq 1 ]; then
+    colorterm_lc="${COLORTERM:-}"
+    colorterm_lc="${colorterm_lc,,}"
+    if [ "$colorterm_lc" = "truecolor" ] || [ "$colorterm_lc" = "24bit" ]; then
+        C_IVORY=$'\033[38;2;239;233;223m'
+        C_BOLD=$'\033[1;38;2;239;233;223m'
+        C_MUTED=$'\033[38;2;142;137;130m'
+    else
+        C_IVORY=$'\033[38;5;254m'
+        C_BOLD=$'\033[1;38;5;254m'
+        C_MUTED=$'\033[38;5;244m'
+    fi
+    C_RESET=$'\033[0m'
+fi
+
+mapfile -t logo_lines < "$LOGO_PATH"
+
+if [ "$LOGO_ONLY" -eq 1 ]; then
+    for line in "${logo_lines[@]}"; do
+        printf '%s%s%s\n' "$C_IVORY" "$line" "$C_RESET"
+    done
+    exit 0
+fi
+
+read_trimmed_first_line() {
+    local path="$1"
+    local line=""
+    if [ -r "$path" ]; then
+        IFS= read -r line < "$path" || true
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+    fi
+    printf '%s' "$line"
+}
+
+# Identity
+user_name="${USER:-}"
+if [ -z "$user_name" ]; then
+    user_name="$(id -un 2>/dev/null || printf 'quack')"
+fi
+host_name=""
+if [ -n "$ROOT" ]; then
+    host_name="$(read_trimmed_first_line "${ROOT}/etc/hostname")"
+fi
+if [ -z "$host_name" ]; then
+    host_name="$(read_trimmed_first_line "/etc/hostname")"
+fi
+if [ -z "$host_name" ]; then
+    host_name="$(uname -n 2>/dev/null || printf 'localhost')"
+fi
+title="${user_name}@${host_name}"
+hairline=""
+for ((i = 0; i < ${#title}; i++)); do
+    hairline+="─"
+done
+
+# OS
+os_name="QuackOS"
+if [ -r "${ROOT}/etc/os-release" ]; then
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+        v="${v%$'\r'}"
+        if [ "$k" = "PRETTY_NAME" ]; then
+            v="${v#\"}" ; v="${v%\"}"
+            v="${v#\'}" ; v="${v%\'}"
+            [ -n "$v" ] && os_name="$v"
+            break
+        fi
+    done < "${ROOT}/etc/os-release"
+fi
+
+# Board
+board_name="$(read_trimmed_first_line "${ROOT}/etc/quack-board")"
+[ -n "$board_name" ] || board_name="generic-linux"
+
+# Kernel
+kernel_ver=""
+if [ -n "$ROOT" ]; then
+    kernel_ver="$(read_trimmed_first_line "${ROOT}/proc/sys/kernel/osrelease")"
+fi
+if [ -z "$kernel_ver" ]; then
+    kernel_ver="$(uname -r 2>/dev/null || printf 'unknown')"
+fi
+
+# Uptime
+uptime_str="0m"
+if [ -r "${ROOT}/proc/uptime" ]; then
+    IFS=' .' read -r up_secs _ < "${ROOT}/proc/uptime" || up_secs=0
+    if [[ "$up_secs" =~ ^[0-9]+$ ]]; then
+        days=$((up_secs / 86400))
+        hours=$(((up_secs % 86400) / 3600))
+        mins=$(((up_secs % 3600) / 60))
+        parts=()
+        [ "$days" -gt 0 ] && parts+=("${days}d")
+        [ "$hours" -gt 0 ] && parts+=("${hours}h")
+        if [ "$mins" -gt 0 ] || [ "${#parts[@]}" -eq 0 ]; then
+            parts+=("${mins}m")
+        fi
+        uptime_str="${parts[*]}"
+    fi
+fi
+
+# Memory (+ zram swap if active)
+mem_str="unknown"
+if [ -r "${ROOT}/proc/meminfo" ]; then
+    mem_total=0
+    mem_avail=""
+    mem_free=0
+    swap_total=0
+    swap_free=0
+    while read -r key val _; do
+        case "$key" in
+            MemTotal:) mem_total="$val" ;;
+            MemAvailable:) mem_avail="$val" ;;
+            MemFree:) mem_free="$val" ;;
+            SwapTotal:) swap_total="$val" ;;
+            SwapFree:) swap_free="$val" ;;
+        esac
+    done < "${ROOT}/proc/meminfo"
+    if [[ "$mem_total" =~ ^[0-9]+$ ]] && [ "$mem_total" -gt 0 ]; then
+        [ -n "$mem_avail" ] || mem_avail="$mem_free"
+        used_kib=$((mem_total - mem_avail))
+        [ "$used_kib" -lt 0 ] && used_kib=0
+        used_mib=$((used_kib / 1024))
+        total_mib=$((mem_total / 1024))
+        mem_str="${used_mib} / ${total_mib} MiB"
+        if [[ "$swap_total" =~ ^[0-9]+$ ]] && [ "$swap_total" -gt 0 ]; then
+            swap_used_mib=$(((swap_total - swap_free) / 1024))
+            swap_total_mib=$((swap_total / 1024))
+            swap_label="swap"
+            if [ -r "${ROOT}/proc/swaps" ]; then
+                while IFS= read -r sline; do
+                    if [[ "$sline" == *zram* ]]; then
+                        swap_label="zram"
+                        break
+                    fi
+                done < "${ROOT}/proc/swaps"
+            fi
+            mem_str+=" (${swap_label} ${swap_used_mib}/${swap_total_mib} MiB)"
+        fi
+    fi
+fi
+
+# Stance
+stance="$(read_trimmed_first_line "${ROOT}/var/lib/home-companion/settled-orientation")"
+if [ -z "$stance" ]; then
+    stance="$(read_trimmed_first_line "${ROOT}/run/quack-camera/orientation")"
+fi
+[ -n "$stance" ] || stance="landscape"
+
+# Quack service status
+quack_status="offline"
+if [ -z "$ROOT" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    svc_state="$(systemctl is-active home-companion.service 2>/dev/null || true)"
+    [ -n "$svc_state" ] && quack_status="$svc_state"
+elif [ -n "$ROOT" ] && [ -r "${ROOT}/run/quack-service-state" ]; then
+    svc_state="$(read_trimmed_first_line "${ROOT}/run/quack-service-state")"
+    [ -n "$svc_state" ] && quack_status="$svc_state"
+fi
+
+info_lines=(
+    "${C_BOLD}${title}${C_RESET}"
+    "${C_MUTED}${hairline}${C_RESET}"
+    "${C_BOLD}OS:${C_RESET} ${C_IVORY}${os_name}${C_RESET}"
+    "${C_BOLD}Board:${C_RESET} ${C_IVORY}${board_name}${C_RESET}"
+    "${C_BOLD}Kernel:${C_RESET} ${C_IVORY}${kernel_ver}${C_RESET}"
+    "${C_BOLD}Uptime:${C_RESET} ${C_IVORY}${uptime_str}${C_RESET}"
+    "${C_BOLD}Memory:${C_RESET} ${C_IVORY}${mem_str}${C_RESET}"
+    "${C_BOLD}Stance:${C_RESET} ${C_IVORY}${stance}${C_RESET}"
+    "${C_BOLD}Quack:${C_RESET} ${C_IVORY}${quack_status}${C_RESET}"
+)
+
+max_w=0
+for line in "${logo_lines[@]}"; do
+    [ "${#line}" -gt "$max_w" ] && max_w="${#line}"
+done
+
+info_offset=2
+total_rows="${#logo_lines[@]}"
+needed_rows=$((info_offset + ${#info_lines[@]}))
+[ "$needed_rows" -gt "$total_rows" ] && total_rows="$needed_rows"
+
+for ((row = 0; row < total_rows; row++)); do
+    logo_text=""
+    if [ "$row" -lt "${#logo_lines[@]}" ]; then
+        logo_text="${logo_lines[$row]}"
+    fi
+    pad=$((max_w - ${#logo_text} + 3))
+    spaces=""
+    for ((s = 0; s < pad; s++)); do
+        spaces+=" "
+    done
+
+    info_idx=$((row - info_offset))
+    if [ "$info_idx" -ge 0 ] && [ "$info_idx" -lt "${#info_lines[@]}" ]; then
+        printf '%s%s%s%s%s\n' "$C_IVORY" "$logo_text" "$C_RESET" "$spaces" "${info_lines[$info_idx]}"
+    else
+        printf '%s%s%s\n' "$C_IVORY" "$logo_text" "$C_RESET"
+    fi
+done

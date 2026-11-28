@@ -712,6 +712,174 @@ def check_quackos_migrate_and_boards(tmp: Path) -> CheckResult:
     )
 
 
+def check_quackfetch_and_ssh_motd(tmp: Path) -> str:
+    duck_path = REPO_ROOT / "os" / "common" / "brand" / "duck.ascii"
+    quackfetch_bin = REPO_ROOT / "os" / "common" / "bin" / "quackfetch"
+    motd_script = REPO_ROOT / "os" / "common" / "profile.d" / "90-quack-ssh-motd.sh"
+    neofetch_conf = REPO_ROOT / "os" / "common" / "neofetch" / "config.conf"
+    migration_0005 = REPO_ROOT / "os" / "migrations" / "0005-install-quack-motd-fetch.sh"
+
+    for req in (duck_path, quackfetch_bin, motd_script, neofetch_conf, migration_0005):
+        if not req.is_file():
+            raise AssertionError(f"missing required asset: {req}")
+    if not os.access(quackfetch_bin, os.X_OK):
+        raise AssertionError("quackfetch must be executable")
+    if (migration_0005.stat().st_mode & 0o111) != 0:
+        raise AssertionError("0005-install-quack-motd-fetch.sh must have mode 0644 (non-executable)")
+    if migration_0005.read_text().startswith("#!"):
+        raise AssertionError("0005-install-quack-motd-fetch.sh must not have a shebang")
+
+    # 1. Verify duck.ascii silhouette bounds & purity (<= 40 cols, <= 18 lines, no ANSI/SPDX)
+    duck_text = duck_path.read_text(encoding="utf-8")
+    if "SPDX-" in duck_text or "\x1b" in duck_text:
+        raise AssertionError("duck.ascii must contain plain silhouette art only (no SPDX or ANSI)")
+    duck_lines = duck_text.splitlines()
+    if not (1 <= len(duck_lines) <= 18):
+        raise AssertionError(f"duck.ascii line count {len(duck_lines)} out of range 1..18")
+    max_cols = max(len(line) for line in duck_lines)
+    if max_cols > 40:
+        raise AssertionError(f"duck.ascii width {max_cols} exceeds 40 cols")
+
+    # 2. Shell syntax checks
+    syntax_res = subprocess.run(
+        ["bash", "-n", str(quackfetch_bin), str(motd_script), str(migration_0005)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if syntax_res.returncode != 0:
+        raise AssertionError(f"bash -n failed: {syntax_res.stderr}")
+
+    # 3. Mock QUACK_FETCH_ROOT verification (colored + --no-color + --logo-only)
+    mock_root = tmp / "quackfetch-root"
+    (mock_root / "etc").mkdir(parents=True, exist_ok=True)
+    (mock_root / "proc").mkdir(parents=True, exist_ok=True)
+    (mock_root / "var" / "lib" / "home-companion").mkdir(parents=True, exist_ok=True)
+    (mock_root / "usr" / "share" / "quack" / "os").mkdir(parents=True, exist_ok=True)
+
+    (mock_root / "usr" / "share" / "quack" / "os" / "duck.ascii").write_text(duck_text, encoding="utf-8")
+    (mock_root / "etc" / "os-release").write_text(
+        'PRETTY_NAME="QuackOS 1.0 (thinksmart-view)"\nID=quackos\n',
+        encoding="utf-8",
+    )
+    (mock_root / "etc" / "quack-board").write_text("thinksmart-view\n", encoding="utf-8")
+    (mock_root / "etc" / "hostname").write_text("quack-test\n", encoding="utf-8")
+    (mock_root / "proc" / "uptime").write_text("90061.42 180000.00\n", encoding="utf-8")
+    (mock_root / "proc" / "meminfo").write_text(
+        "MemTotal:        1966080 kB\n"
+        "MemFree:          524288 kB\n"
+        "MemAvailable:    1441792 kB\n"
+        "SwapTotal:        524288 kB\n"
+        "SwapFree:         512000 kB\n",
+        encoding="utf-8",
+    )
+    (mock_root / "proc" / "swaps").write_text(
+        "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t524284\t12288\t100\n",
+        encoding="utf-8",
+    )
+    (mock_root / "var" / "lib" / "home-companion" / "settled-orientation").write_text(
+        "portrait\n",
+        encoding="utf-8",
+    )
+
+    base_env = os.environ.copy()
+    base_env.pop("NO_COLOR", None)
+    base_env["QUACK_FETCH_ROOT"] = str(mock_root)
+    base_env["TERM"] = "xterm-256color"
+
+    # 3a. --no-color
+    r_plain = subprocess.run(
+        [str(quackfetch_bin), "--no-color"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_plain.returncode != 0:
+        raise AssertionError(f"quackfetch --no-color failed ({r_plain.returncode}): {r_plain.stderr}")
+    if "\x1b" in r_plain.stdout:
+        raise AssertionError("quackfetch --no-color emitted ANSI escape codes")
+    for token in (
+        "@quack-test",
+        "QuackOS 1.0 (thinksmart-view)",
+        "thinksmart-view",
+        "1d 1h 1m",
+        "512 / 1920 MiB (zram 12/512 MiB)",
+        "portrait",
+        "offline",
+    ):
+        if token not in r_plain.stdout:
+            raise AssertionError(f"quackfetch --no-color missing {token!r} in:\n{r_plain.stdout}")
+
+    # 3b. 24-bit truecolor ivory (#efe9df -> 38;2;239;233;223)
+    env_24 = dict(base_env, COLORTERM="truecolor")
+    r_24 = subprocess.run(
+        [str(quackfetch_bin)],
+        env=env_24,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_24.returncode != 0:
+        raise AssertionError(f"quackfetch (24-bit) failed ({r_24.returncode}): {r_24.stderr}")
+    if "\x1b[38;2;239;233;223m" not in r_24.stdout:
+        raise AssertionError("quackfetch (truecolor) missing Warm Ivory #efe9df ANSI sequence")
+
+    # 3c. 256-color fallback (38;5;254)
+    env_256 = dict(base_env)
+    env_256.pop("COLORTERM", None)
+    r_256 = subprocess.run(
+        [str(quackfetch_bin)],
+        env=env_256,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_256.returncode != 0:
+        raise AssertionError(f"quackfetch (256-color) failed ({r_256.returncode}): {r_256.stderr}")
+    if "\x1b[38;5;254m" not in r_256.stdout:
+        raise AssertionError("quackfetch (256-color fallback) missing ANSI 254 sequence")
+
+    # 3d. --logo-only --no-color
+    r_logo = subprocess.run(
+        [str(quackfetch_bin), "--logo-only", "--no-color"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_logo.returncode != 0 or r_logo.stdout.splitlines() != duck_lines:
+        raise AssertionError("quackfetch --logo-only --no-color output mismatch")
+
+    # 4. Non-interactive shell guard for 90-quack-ssh-motd.sh (must emit 0 bytes!)
+    motd_env = os.environ.copy()
+    motd_env["PATH"] = f"{quackfetch_bin.parent}:{motd_env.get('PATH', '')}"
+    motd_env["SSH_TTY"] = "/dev/pts/0"
+    motd_env["SSH_CONNECTION"] = "192.0.2.1 12345 192.0.2.2 22"
+    motd_env.pop("QUACK_NO_MOTD", None)
+
+    for shell_cmd in (
+        ["bash", "-c", f"source {shlex.quote(str(motd_script))}"],
+        ["sh", "-c", f". {shlex.quote(str(motd_script))}"],
+    ):
+        r_motd = subprocess.run(
+            shell_cmd,
+            env=motd_env,
+            capture_output=True,
+            check=False,
+        )
+        if r_motd.returncode != 0 or r_motd.stdout != b"" or r_motd.stderr != b"":
+            raise AssertionError(
+                f"non-interactive {shell_cmd[0]} emitted output or failed: "
+                f"rc={r_motd.returncode} stdout={r_motd.stdout!r} stderr={r_motd.stderr!r}"
+            )
+
+    return (
+        f"duck.ascii {len(duck_lines)}x{max_cols}, quackfetch (plain/24bit/256), "
+        "90-quack-ssh-motd.sh 0 B non-interactive"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -753,6 +921,7 @@ def main() -> int:
             results.append(check_quackos_migrate_and_boards(tmp))
         except Exception as exc:
             results.append(CheckResult("6. QuackOS migrate + board dry-run", "FAIL", 0.0, str(exc)))
+        run_check("7. quackfetch + SSH MOTD guard", lambda: check_quackfetch_and_ssh_motd(tmp))
     finally:
         if args.keep_tmp:
             print(f"[info] kept tmpdir: {tmp}")

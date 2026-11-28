@@ -72,3 +72,18 @@ bash -n os/build-quackos.sh os/common/bin/quack-os-migrate os/boards/*/apply.sh 
 # Full offline splash + unit simulation suite
 python3 tools/test-quackos-offline.py
 ```
+
+## SSH Duck MOTD & `quackfetch` / `neofetch`
+
+- `os/common/brand/duck.ascii` (14×32 Warm Ivory `#efe9df` Pure Monolith Duck derived from `brand/startup/rig/duck.webp`).
+- `os/common/bin/quackfetch` (zero-dependency bash fetch tool, symlinked as `/usr/local/bin/neofetch` when real `neofetch` is absent, plus `/etc/xdg/neofetch/config.conf` if real `neofetch` is installed).
+- `os/common/profile.d/90-quack-ssh-motd.sh` prints the duck on interactive SSH TTY logins only (strictly 0 bytes on non-interactive `ssh host cmd`, `scp`, and `rsync`).
+
+## Offline Validation & Evaluation Roadmap (Omarchy-Inspired)
+
+`tools/test-quackos-offline.py` runs **7 offline checks** (multi-board RLE24/BGRX splash generation, live BMA253 IIO + `/dev/fb0` simulation, 1 MiB `splash` partition preserve/sync/restore + allowlist, `quack-fw-loader` 160-blob benchmark, `systemd-analyze verify`, `quack-os-migrate` + both board `--dry-run` builds, and `quackfetch` + non-interactive SSH MOTD silence).
+
+Next planned validation upgrades adapted from `basecamp/omarchy`:
+1. **Real migration replay + `EUID == 0` root-safety proof:** Replay `os/migrations/*.sh` against a staged rootfs with stubbed `systemctl`/`sysctl`/`udevadm`, test `flock` contention & stdin isolation, and run `unshare --user --map-root-user` to prove root ignores `QUACK_*_ROOT` env overrides.
+2. **Disposable `qemu-virt` ARM64 VM boot gate:** Boot a throwaway `qemu-img` QCOW2 overlay with SMBIOS Type 11 systemd credential SSH key injection (`io.systemd.credential.binary:tmpfiles.extra`) and assert zero `systemctl --failed`, active `512M` `zram0`, clean `journalctl -k -b`, and `systemd-analyze blame` capture.
+3. **Static shell & privilege guards:** Run `shellcheck`, unquoted privileged-heredoc scans, and `LD_PRELOAD` zero-fork verification on `quack-fw-loader`.

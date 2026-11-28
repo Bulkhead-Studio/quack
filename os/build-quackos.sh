@@ -111,6 +111,28 @@ source "$BOARD_DIR/board.env"
 # 1. Install os/common/ base configs and manifest
 install -D -m 0644 "$OS_DIR/common/packages.txt" \
     "$ROOTFS/usr/share/quack/os/packages.txt"
+install -D -m 0644 "$OS_DIR/common/brand/duck.ascii" \
+    "$ROOTFS/usr/share/quack/os/duck.ascii"
+install -D -m 0755 "$OS_DIR/common/bin/quackfetch" \
+    "$ROOTFS/usr/local/bin/quackfetch"
+install -D -m 0755 "$OS_DIR/common/bin/quackfetch" \
+    "$ROOTFS/usr/share/quack/os/quackfetch"
+if [ ! -e "$ROOTFS/usr/bin/neofetch" ] && [ ! -e "$ROOTFS/usr/local/bin/neofetch" ]; then
+    mkdir -p "$ROOTFS/usr/local/bin"
+    ln -sf quackfetch "$ROOTFS/usr/local/bin/neofetch"
+fi
+install -D -m 0644 "$OS_DIR/common/profile.d/90-quack-ssh-motd.sh" \
+    "$ROOTFS/etc/profile.d/90-quack-ssh-motd.sh"
+install -D -m 0644 "$OS_DIR/common/profile.d/90-quack-ssh-motd.sh" \
+    "$ROOTFS/usr/share/quack/os/90-quack-ssh-motd.sh"
+install -D -m 0644 "$OS_DIR/common/neofetch/config.conf" \
+    "$ROOTFS/etc/xdg/neofetch/config.conf"
+install -D -m 0644 "$OS_DIR/common/neofetch/config.conf" \
+    "$ROOTFS/etc/skel/.config/neofetch/config.conf"
+install -D -m 0644 "$OS_DIR/common/neofetch/config.conf" \
+    "$ROOTFS/root/.config/neofetch/config.conf"
+install -D -m 0644 "$OS_DIR/common/neofetch/config.conf" \
+    "$ROOTFS/usr/share/quack/os/neofetch/config.conf"
 install -D -m 0644 "$OS_DIR/common/dpkg/90-quack-nodoc" \
     "$ROOTFS/etc/dpkg/dpkg.cfg.d/90-quack-nodoc"
 install -D -m 0644 "$OS_DIR/common/udev/60-quack-io-scheduler.rules" \
@@ -237,7 +259,16 @@ required_files=(
     "$ROOTFS/usr/local/sbin/quack-boot-splash"
     "$ROOTFS/usr/local/sbin/quack-splash-sync"
     "$ROOTFS/usr/local/sbin/quack-os-migrate"
+    "$ROOTFS/usr/local/bin/quackfetch"
     "$ROOTFS/usr/share/quack/os/packages.txt"
+    "$ROOTFS/usr/share/quack/os/duck.ascii"
+    "$ROOTFS/usr/share/quack/os/quackfetch"
+    "$ROOTFS/etc/profile.d/90-quack-ssh-motd.sh"
+    "$ROOTFS/usr/share/quack/os/90-quack-ssh-motd.sh"
+    "$ROOTFS/etc/xdg/neofetch/config.conf"
+    "$ROOTFS/etc/skel/.config/neofetch/config.conf"
+    "$ROOTFS/root/.config/neofetch/config.conf"
+    "$ROOTFS/usr/share/quack/os/neofetch/config.conf"
 )
 
 if [ "$BOARD" = "thinksmart-view" ]; then
@@ -250,6 +281,10 @@ fi
 for rf in "${required_files[@]}"; do
     [ -e "$rf" ] || die "verification failed: missing $rf"
 done
+
+if [ ! -e "$ROOTFS/usr/local/bin/neofetch" ] && [ ! -e "$ROOTFS/usr/bin/neofetch" ]; then
+    die "verification failed: missing neofetch command or fallback symlink"
+fi
 
 required_symlinks=(
     "$ROOTFS/etc/systemd/system/getty@tty1.service"
