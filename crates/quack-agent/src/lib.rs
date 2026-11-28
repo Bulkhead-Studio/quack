@@ -7,6 +7,7 @@
 //! Built on cherry-picked modular `adk-rust 2.3.0` crates (`adk-core`, `adk-realtime`,
 //! `adk-tool`, `adk-plugin`, `adk-session`, `adk-eval`) with zero WebRTC/LiveKit/Opus bloat.
 
+pub mod backup;
 pub mod calendar_ical;
 pub mod cameras;
 pub mod cameras_providers;
@@ -33,6 +34,7 @@ pub mod trace;
 pub mod voice;
 pub mod youtube;
 
+pub use backup::{BackupOptions, BackupStatus, ExportedBackup, RestoreSummary};
 pub use calendar_ical::{CalendarEvent, CalendarService, NextCalendarEvent, next_event, parse_ics};
 pub use character::{CharacterCatalog, CharacterListItem, CharacterPack, CharacterSwitchResult};
 pub use character_pipeline::{

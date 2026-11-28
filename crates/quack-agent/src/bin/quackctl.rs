@@ -65,6 +65,7 @@ USAGE:
   quackctl mcp-stdio [--principal mcp|maintainer] [--mock-home]
   quackctl mcp-http [--bind 127.0.0.1:0] [--principal mcp|maintainer] [--mock-home]
   quackctl cameras <sources|list|test <id>|presets [list|save|delete]> [--config <path>]
+  quackctl backup <keygen|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
   quackctl live-spike [--model <id>] [--out-dir <path>]
 "
     );
@@ -215,6 +216,7 @@ async fn run_cli() -> Result<(), String> {
                 .map_err(|e| format!("mcp-http error: {e}"))
         }
         "cameras" => run_cameras_cli(&args[1..]).await,
+        "backup" => run_backup_cli(&args[1..]),
         "live-spike" => {
             let api_key = std::env::var("GEMINI_API_KEY")
                 .ok()
@@ -491,5 +493,98 @@ async fn run_cameras_cli(args: &[String]) -> Result<(), String> {
         other => Err(format!(
             "unknown cameras subcommand '{other}' (expected sources, list, test, or presets)"
         )),
+    }
+}
+
+fn run_backup_cli(args: &[String]) -> Result<(), String> {
+    use quack_agent::backup::{
+        BackupOptions, backup_status, ensure_recovery_key, export_encrypted_backup,
+        restore_encrypted_backup, write_file_atomic_durable,
+    };
+
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let state_dir = parse_flag(args, "--state-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    let config_path = parse_flag(args, "--config").map(PathBuf::from);
+    let include_packs = !has_flag(args, "--no-packs");
+
+    match sub {
+        "keygen" => {
+            let key = ensure_recovery_key(&state_dir)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "state_dir": state_dir.display().to_string(),
+                    "recovery_key_file": state_dir.join("backup-recovery.key").display().to_string(),
+                    "recovery_key": key,
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+        "hash" => {
+            let opts = BackupOptions {
+                include_packs,
+                config_path,
+            };
+            let status = backup_status(&state_dir, &opts)?;
+            println!("{}", serde_json::to_string_pretty(&status).unwrap());
+            Ok(())
+        }
+        "export" => {
+            let out_path = parse_flag(args, "--out")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    "usage: quackctl backup export --out <file> [--state-dir <dir>] [--config <path>] [--no-packs]"
+                        .to_string()
+                })?;
+            let opts = BackupOptions {
+                include_packs,
+                config_path,
+            };
+            let exported = export_encrypted_backup(&state_dir, &opts)?;
+            write_file_atomic_durable(&out_path, &exported.bytes, 0o600)
+                .map_err(|e| format!("write {}: {e}", out_path.display()))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "out": out_path.display().to_string(),
+                    "etag": exported.etag,
+                    "created_at_unix": exported.created_at_unix,
+                    "include_packs": exported.include_packs,
+                    "file_count": exported.file_count,
+                    "bytes": exported.bytes.len(),
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+        "restore" => {
+            let in_path = parse_flag(args, "--in")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    "usage: quackctl backup restore --in <file> --key <recovery_key> [--state-dir <dir>] [--config <path>]"
+                        .to_string()
+                })?;
+            let key = parse_flag(args, "--key")
+                .or_else(|| std::env::var("QUACK_BACKUP_KEY").ok())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "missing --key <recovery_key> (or QUACK_BACKUP_KEY env)".to_string())?;
+            let encrypted_bytes = std::fs::read(&in_path)
+                .map_err(|e| format!("read {}: {e}", in_path.display()))?;
+            let summary = restore_encrypted_backup(
+                &state_dir,
+                &encrypted_bytes,
+                &key,
+                config_path.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            Ok(())
+        }
+        _ => Err(
+            "usage: quackctl backup <keygen|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]"
+                .to_string(),
+        ),
     }
 }

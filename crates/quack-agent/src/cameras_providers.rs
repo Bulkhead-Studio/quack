@@ -2612,6 +2612,8 @@ impl CameraPresetStore {
                 .map_err(|e| format!("create camera preset db dir: {e}"))?;
         }
         let conn = Connection::open(path).map_err(|e| format!("open cameras.db: {e}"))?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+            .map_err(|e| format!("configure cameras.db WAL/FULL: {e}"))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS camera_presets (
                 id TEXT PRIMARY KEY,
@@ -3247,6 +3249,16 @@ mod tests {
         assert_eq!(list, vec![preset]);
         assert!(reopened.delete("nursery_entrance").unwrap());
         assert!(reopened.list().unwrap().is_empty());
+
+        let conn = reopened.conn.lock().unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        let sync_level: i64 = conn
+            .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        assert_eq!(sync_level, 2, "PRAGMA synchronous=FULL must be 2");
     }
 
     #[tokio::test]

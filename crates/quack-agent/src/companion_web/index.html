@@ -236,6 +236,71 @@
           </div>
           <div id="paired-devices-list" class="stack-sm"></div>
         </div>
+
+        <div class="card" id="backup-card">
+          <div class="card-head">
+            <h2>Backup &amp; Restore</h2>
+            <span class="pill" id="backup-ha-badge">Manual</span>
+          </div>
+          <div class="row between wrap gap-sm">
+            <p id="backup-status-summary" class="muted small m-0">Checking backup status...</p>
+            <button id="btn-backup-download" class="btn btn-ghost btn-sm" type="button">Download Now</button>
+          </div>
+
+          <div class="backup-section mt-md">
+            <div class="row between wrap gap-sm">
+              <div>
+                <div class="label-text">Emergency Recovery Key</div>
+                <p class="muted small m-0">Required to decrypt backups on a new display.</p>
+              </div>
+              <button id="btn-backup-recovery-key" class="btn btn-secondary btn-sm" type="button">Show / Save Emergency Kit</button>
+            </div>
+            <div id="backup-recovery-panel" class="backup-secret-box hidden mt-sm">
+              <div class="muted small">Save this key somewhere safe. Never share it.</div>
+              <code id="backup-recovery-value" class="secret-code"></code>
+              <div class="row gap-xs wrap mt-xs">
+                <button id="btn-backup-copy-key" class="btn btn-secondary btn-sm" type="button">Copy Key</button>
+                <button id="btn-backup-save-key" class="btn btn-primary btn-sm" type="button">Save quack-recovery-key.txt</button>
+                <button id="btn-backup-hide-key" class="btn btn-ghost btn-sm" type="button">Hide</button>
+              </div>
+            </div>
+          </div>
+
+          <details id="backup-ha-details" class="backup-section mt-md">
+            <summary class="ha-summary">Automatic Home Assistant Backup</summary>
+            <p class="muted small mt-xs">
+              Generate a scoped read-only token so Home Assistant can pull encrypted backups nightly with ETag caching.
+            </p>
+            <button id="btn-backup-pull-token" class="btn btn-secondary btn-sm mt-xs" type="button">Generate HA Pull Token</button>
+            <div id="backup-ha-token-panel" class="backup-secret-box hidden mt-sm">
+              <div class="muted small">One-time read-only pull token (rotates any previous token):</div>
+              <code id="backup-pull-token-value" class="secret-code"></code>
+              <div class="row gap-xs wrap mt-xs">
+                <button id="btn-backup-copy-token" class="btn btn-secondary btn-sm" type="button">Copy Token</button>
+                <button id="btn-backup-copy-snippet" class="btn btn-primary btn-sm" type="button">Copy HA Snippet</button>
+              </div>
+              <pre id="backup-ha-snippet" class="code-snippet mt-sm"></pre>
+            </div>
+          </details>
+
+          <div class="backup-section mt-md">
+            <h3 class="subhead">Restore from Backup</h3>
+            <p class="muted small m-0 mb-sm">
+              Restore settings, timers, accounts, camera presets, and packs from a <code>.quack-backup</code> file.
+            </p>
+            <div class="field">
+              <label for="backup-restore-key">Recovery Key</label>
+              <input id="backup-restore-key" type="password" autocomplete="off" placeholder="Paste Emergency Kit Recovery Key">
+            </div>
+            <div class="row gap-sm wrap">
+              <label class="btn btn-secondary file-btn" for="backup-restore-file">Choose .quack-backup</label>
+              <input id="backup-restore-file" type="file" accept=".quack-backup,application/octet-stream" class="sr-only">
+              <span id="backup-restore-filename" class="muted small">No file selected</span>
+            </div>
+            <button id="btn-backup-restore" class="btn btn-primary btn-block mt-sm" type="button">Restore Backup</button>
+            <p id="backup-restore-result" class="small mt-xs hidden" role="status"></p>
+          </div>
+        </div>
       </section>
     </div>
 

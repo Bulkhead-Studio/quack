@@ -5,6 +5,7 @@
     info: null,
     paired: false,
     snapshot: null,
+    backupStatus: null,
     pollTimer: null,
     activeTab: "home",
   };
@@ -583,6 +584,244 @@
     ));
   }
 
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  function formatBackupTime(unixSecs) {
+    if (!unixSecs) return "Not backed up yet";
+    try {
+      return "Last backup: " + new Date(unixSecs * 1000).toLocaleString();
+    } catch (_) {
+      return "Last backup recorded";
+    }
+  }
+
+  async function copyText(text, label) {
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast((label || "Text") + " copied");
+        return;
+      }
+    } catch (_) {
+      // Fallback below for plain-HTTP LAN origins.
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (_) {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+    showToast(ok ? (label || "Text") + " copied" : "Select and copy manually");
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function hideRecoveryKeyPanel() {
+    const val = $("backup-recovery-value");
+    const panel = $("backup-recovery-panel");
+    if (val) val.textContent = "";
+    if (panel) panel.classList.add("hidden");
+  }
+
+  function buildHaSnippet(pullUrl, token) {
+    const safeUrl = pullUrl || (window.location.origin + "/api/backup/latest");
+    const safeTok = token || "<PASTE_PULL_TOKEN>";
+    return [
+      "# /config/configuration.yaml",
+      "shell_command:",
+      "  pull_quack_backup: >-",
+      "    sh -c '",
+      "    mkdir -p /config/quack_backups &&",
+      "    ETAG_FILE=/config/quack_backups/quack.etag &&",
+      "    OLD_ETAG=$(cat \"$ETAG_FILE\" 2>/dev/null || true) &&",
+      "    HDR_FILE=/config/quack_backups/.headers.tmp &&",
+      "    OUT_TMP=/config/quack_backups/.quack-backup.tmp &&",
+      "    CODE=$(curl -fsS -D \"$HDR_FILE\" -o \"$OUT_TMP\" -w \"%{http_code}\"",
+      "    -H \"Authorization: Bearer " + safeTok + "\"",
+      "    ${OLD_ETAG:+-H \"If-None-Match: $OLD_ETAG\"}",
+      "    \"" + safeUrl + "\" || echo \"000\") &&",
+      "    if [ \"$CODE\" = \"200\" ]; then",
+      "      mv \"$OUT_TMP\" /config/quack_backups/quack-latest.quack-backup &&",
+      "      grep -i \"^etag:\" \"$HDR_FILE\" | sed -E \"s/^[^:]+:[[:space:]]*//; s/\\r$//\" > \"$ETAG_FILE\";",
+      "    elif [ \"$CODE\" = \"304\" ]; then",
+      "      rm -f \"$OUT_TMP\";",
+      "    else",
+      "      rm -f \"$OUT_TMP\"; exit 1;",
+      "    fi &&",
+      "    rm -f \"$HDR_FILE\"",
+      "    '",
+    ].join("\n");
+  }
+
+  function renderBackupStatus(status) {
+    state.backupStatus = status;
+    const badge = $("backup-ha-badge");
+    const summary = $("backup-status-summary");
+    if (!badge || !summary) return;
+
+    if (status.pull_token_configured) {
+      badge.textContent = "HA Auto-Pull";
+      badge.className = "pill pill-sage";
+    } else if (status.recovery_key_initialized) {
+      badge.textContent = "Key Ready";
+      badge.className = "pill pill-gold";
+    } else {
+      badge.textContent = "Manual";
+      badge.className = "pill";
+    }
+
+    const parts = [
+      formatBackupTime(status.last_backup_at_unix),
+      (status.tracked_files ?? 0) + " files (~" + formatBytes(status.estimated_bytes) + ")",
+      "HA auto-pull: " + (status.pull_token_configured ? "Configured" : "Not configured"),
+    ];
+    summary.textContent = parts.join(" · ");
+  }
+
+  async function loadBackupStatus() {
+    try {
+      const status = await apiFetch("/api/backup/status");
+      renderBackupStatus(status);
+    } catch (_) {
+      const summary = $("backup-status-summary");
+      if (summary) summary.textContent = "Backup status unavailable";
+    }
+  }
+
+  async function revealRecoveryKey() {
+    const btn = $("btn-backup-recovery-key");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/backup/recovery-key", { method: "POST" });
+      $("backup-recovery-value").textContent = res.recovery_key || "";
+      $("backup-recovery-panel").classList.remove("hidden");
+      await loadBackupStatus();
+    } catch (err) {
+      showToast("Failed to load Recovery Key: " + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function generateHaPullToken() {
+    const btn = $("btn-backup-pull-token");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/backup/pull-token", { method: "POST" });
+      $("backup-pull-token-value").textContent = res.pull_token || "";
+      $("backup-ha-snippet").textContent = buildHaSnippet(res.pull_url, res.pull_token);
+      $("backup-ha-token-panel").classList.remove("hidden");
+      await loadBackupStatus();
+      showToast("HA pull token generated");
+    } catch (err) {
+      showToast("Token generation failed: " + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function downloadBackupNow() {
+    const btn = $("btn-backup-download");
+    btn.disabled = true;
+    try {
+      const res = await fetch("/api/backup/latest", { credentials: "same-origin" });
+      if (!res.ok) {
+        let msg = "HTTP " + res.status;
+        try {
+          const j = await res.json();
+          if (j && j.error) msg = j.error;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      triggerBlobDownload(blob, "quack-backup.quack-backup");
+      await loadBackupStatus();
+      showToast("Encrypted backup downloaded");
+    } catch (err) {
+      showToast("Download failed: " + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function restoreBackupFromFile() {
+    const keyInput = $("backup-restore-key");
+    const fileInput = $("backup-restore-file");
+    const resultEl = $("backup-restore-result");
+    const btn = $("btn-backup-restore");
+
+    const key = (keyInput.value || "").trim();
+    const file = fileInput.files && fileInput.files[0];
+    resultEl.classList.remove("hidden", "error-text", "success-text");
+
+    if (!key) {
+      resultEl.classList.add("error-text");
+      resultEl.textContent = "Enter your Emergency Kit Recovery Key first.";
+      return;
+    }
+    if (!file) {
+      resultEl.classList.add("error-text");
+      resultEl.textContent = "Choose a .quack-backup file to restore.";
+      return;
+    }
+
+    btn.disabled = true;
+    resultEl.classList.add("muted");
+    resultEl.textContent = "Decrypting and restoring backup...";
+    try {
+      const buf = await file.arrayBuffer();
+      const res = await apiFetch("/api/backup/restore", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Quack-Recovery-Key": key,
+        },
+        body: buf,
+      });
+      keyInput.value = "";
+      fileInput.value = "";
+      $("backup-restore-filename").textContent = "No file selected";
+      const summary = res.summary || {};
+      const count = summary.restored_files ?? 0;
+      const restartNote = summary.restart_recommended ? " Restart unit service to apply restored config." : "";
+      resultEl.classList.remove("muted");
+      resultEl.classList.add("success-text");
+      resultEl.textContent = "Restored " + count + " files." + restartNote;
+      showToast("Backup restored (" + count + " files)");
+      await loadAppState();
+    } catch (err) {
+      resultEl.classList.remove("muted");
+      resultEl.classList.add("error-text");
+      resultEl.textContent = "Restore failed: " + err.message;
+      showToast("Restore failed: " + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function loadAppState() {
     try {
       const info = await apiFetch("/api/info");
@@ -599,6 +838,7 @@
       const data = await apiFetch("/api/state");
       setPairedUi(true);
       renderState(data);
+      loadBackupStatus();
     } catch (err) {
       if (err.status === 401) {
         setPairedUi(false);
@@ -616,10 +856,15 @@
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === name);
     });
+    if (name !== "accounts") {
+      hideRecoveryKeyPanel();
+    }
     if (name === "photos") {
       loadSyncedPhotos();
     } else if (name === "stage") {
       searchSounds();
+    } else if (name === "accounts") {
+      loadBackupStatus();
     }
   }
 
@@ -752,6 +997,41 @@
     $("btn-sounds-close").addEventListener("click", async () => {
       await invokeTool("sounds.close", {});
     });
+
+    $("btn-backup-download").addEventListener("click", downloadBackupNow);
+    $("btn-backup-recovery-key").addEventListener("click", revealRecoveryKey);
+    $("btn-backup-hide-key").addEventListener("click", hideRecoveryKeyPanel);
+    $("btn-backup-copy-key").addEventListener("click", () => {
+      copyText($("backup-recovery-value").textContent, "Recovery Key");
+    });
+    $("btn-backup-save-key").addEventListener("click", () => {
+      const key = $("backup-recovery-value").textContent.trim();
+      if (!key) return;
+      const unit = (state.info && state.info.name) || "Quack";
+      const content = [
+        "Project Quack Emergency Recovery Kit",
+        "Unit: " + unit,
+        "Created: " + new Date().toISOString(),
+        "",
+        "RECOVERY_KEY=" + key,
+        "",
+        "Keep this key safe. It is required to decrypt .quack-backup archives.",
+      ].join("\n");
+      triggerBlobDownload(new Blob([content], { type: "text/plain;charset=utf-8" }), "quack-recovery-key.txt");
+      showToast("Saved quack-recovery-key.txt");
+    });
+    $("btn-backup-pull-token").addEventListener("click", generateHaPullToken);
+    $("btn-backup-copy-token").addEventListener("click", () => {
+      copyText($("backup-pull-token-value").textContent, "HA Pull Token");
+    });
+    $("btn-backup-copy-snippet").addEventListener("click", () => {
+      copyText($("backup-ha-snippet").textContent, "HA Snippet");
+    });
+    $("backup-restore-file").addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      $("backup-restore-filename").textContent = f ? (f.name + " (" + formatBytes(f.size) + ")") : "No file selected";
+    });
+    $("btn-backup-restore").addEventListener("click", restoreBackupFromFile);
   }
 
   async function init() {

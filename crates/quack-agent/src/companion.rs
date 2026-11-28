@@ -36,6 +36,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
 
+use crate::backup::{
+    self, BackupOptions, BackupStatus, ExportedBackup, MAX_BACKUP_ARCHIVE_BYTES, RestoreSummary,
+};
 use crate::policy::{CallerPrincipal, sanitize_text};
 use crate::screensaver::{DEFAULT_MAX_LONG_EDGE, LocalPhotoMeta, process_and_strip_photo};
 use crate::tools::QuackRuntime;
@@ -47,8 +50,10 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_JSON_BODY: usize = 256 * 1024;
 const MAX_UPLOAD_BODY: usize = 10 * 1024 * 1024;
+const MAX_BACKUP_RESTORE_BODY: usize = 64 * 1024 * 1024;
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const UPLOAD_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const BACKUP_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_CONNS: usize = 24;
 
 const QR_PAIR_TTL_SECS: u64 = 300;
@@ -775,9 +780,14 @@ async fn handle_connection(
     }
 
     let resp = dispatch_request(&state, &parsed, peer).await;
+    let write_timeout = if resp.body.len() > MAX_UPLOAD_BODY {
+        BACKUP_IO_TIMEOUT
+    } else {
+        DEFAULT_IO_TIMEOUT
+    };
     tokio::time::timeout(
-        DEFAULT_IO_TIMEOUT,
-        write_simple_response(
+        write_timeout,
+        write_http_response(
             &mut stream,
             resp.status,
             resp.content_type,
@@ -785,6 +795,7 @@ async fn handle_connection(
             resp.is_api,
             resp.is_html,
             resp.set_cookie.as_deref(),
+            &resp.extra_headers,
         ),
     )
     .await
@@ -905,12 +916,17 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, Read
     }
 
     let is_photo_upload = method == "POST" && path == "/api/photos/upload";
-    let max_body = if is_photo_upload {
+    let is_backup_restore = method == "POST" && path == "/api/backup/restore";
+    let max_body = if is_backup_restore {
+        MAX_BACKUP_RESTORE_BODY
+    } else if is_photo_upload {
         MAX_UPLOAD_BODY
     } else {
         MAX_JSON_BODY
     };
-    let io_timeout = if is_photo_upload {
+    let io_timeout = if is_backup_restore {
+        BACKUP_IO_TIMEOUT
+    } else if is_photo_upload {
         UPLOAD_IO_TIMEOUT
     } else {
         DEFAULT_IO_TIMEOUT
@@ -1036,6 +1052,7 @@ struct HttpResponse {
     is_api: bool,
     is_html: bool,
     set_cookie: Option<String>,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl HttpResponse {
@@ -1047,6 +1064,7 @@ impl HttpResponse {
             is_api: true,
             is_html: false,
             set_cookie: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -1058,6 +1076,7 @@ impl HttpResponse {
             is_api: false,
             is_html,
             set_cookie: None,
+            extra_headers: Vec::new(),
         }
     }
 }
@@ -1090,14 +1109,32 @@ async fn write_simple_response<W: AsyncWriteExt + Unpin>(
     is_html: bool,
     set_cookie: Option<&str>,
 ) -> std::io::Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {status}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         X-Content-Type-Options: nosniff\r\n\
+    write_http_response(w, status, content_type, body, is_api, is_html, set_cookie, &[]).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_http_response<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    is_api: bool,
+    is_html: bool,
+    set_cookie: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> std::io::Result<()> {
+    let is_304 = status.starts_with("304 ");
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    if !is_304 {
+        head.push_str(&format!(
+            "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    head.push_str(
+        "X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\n",
-        body.len()
     );
     if is_api {
         head.push_str("Cache-Control: no-store\r\n");
@@ -1108,9 +1145,17 @@ async fn write_simple_response<W: AsyncWriteExt + Unpin>(
     if let Some(cookie) = set_cookie {
         head.push_str(&format!("Set-Cookie: {cookie}\r\n"));
     }
+    for (k, v) in extra_headers {
+        if !k.is_empty()
+            && !k.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b':')
+            && !v.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+        {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
     head.push_str("Connection: close\r\n\r\n");
     w.write_all(head.as_bytes()).await?;
-    if !body.is_empty() {
+    if !is_304 && !body.is_empty() {
         w.write_all(body).await?;
     }
     w.flush().await
@@ -1186,6 +1231,7 @@ async fn dispatch_request(
                         "photos": true,
                         "oauth": true,
                         "tools": true,
+                        "backup": true,
                     },
                 }),
             );
@@ -1206,6 +1252,21 @@ async fn dispatch_request(
     if !req.path.starts_with("/api/") {
         return HttpResponse::json("404 Not Found", json!({ "error": "not found" }));
     }
+
+    // Scoped read-only backup pull endpoint: accepts EITHER paired session OR pull token.
+    // Pull tokens are NEVER accepted on any other route.
+    if req.method == "GET" && req.path == "/api/backup/latest" {
+        let pull_authorized = authenticated_device.is_none()
+            && extract_bearer_token(&req.headers).is_some_and(|tok| {
+                !tok.bytes().any(|b| b.is_ascii_control())
+                    && backup::verify_pull_token(&state.config.state_dir, &tok)
+            });
+        if authenticated_device.is_none() && !pull_authorized {
+            return HttpResponse::json("401 Unauthorized", json!({ "error": "authentication required" }));
+        }
+        return handle_backup_latest(state, req).await;
+    }
+
     let Some(_device) = authenticated_device else {
         return HttpResponse::json("401 Unauthorized", json!({ "error": "authentication required" }));
     };
@@ -1214,6 +1275,10 @@ async fn dispatch_request(
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/state") => handle_get_state(state).await,
         ("POST", "/api/tool") => handle_post_tool(state, req).await,
+        ("GET", "/api/backup/status") => handle_backup_status(state, req, peer).await,
+        ("POST", "/api/backup/recovery-key") => handle_backup_recovery_key(state).await,
+        ("POST", "/api/backup/pull-token") => handle_backup_pull_token(state, req, peer).await,
+        ("POST", "/api/backup/restore") => handle_backup_restore(state, req).await,
         ("GET", "/api/pair/devices") => {
             let devices = state.paired_device_summaries();
             HttpResponse::json("200 OK", json!({ "devices": devices }))
@@ -2395,6 +2460,248 @@ async fn handle_auth_oauth_exchange(state: &Arc<CompanionState>, req: &ParsedReq
     )
 }
 
+fn parse_include_packs(query: &str) -> bool {
+    let params = parse_query(query);
+    params
+        .get("include_packs")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true)
+}
+
+fn normalize_etag(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("W/").or_else(|| s.strip_prefix("w/")) {
+        s = rest.trim();
+    }
+    s.strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .unwrap_or(s)
+}
+
+fn if_none_match_hits(header_val: &str, current_etag: &str) -> bool {
+    let target = normalize_etag(current_etag);
+    if target.is_empty() {
+        return false;
+    }
+    header_val.split(',').any(|part| {
+        let trimmed = part.trim();
+        trimmed == "*" || normalize_etag(trimmed) == target
+    })
+}
+
+fn sanitize_header_value(raw: &str) -> String {
+    raw.chars().filter(|&c| !c.is_control()).collect()
+}
+
+fn backup_pull_url(state: &CompanionState, req: &ParsedRequest, peer: SocketAddr) -> String {
+    if is_loopback_https_proxy(req, peer) {
+        let forwarded: Vec<&str> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "x-forwarded-host")
+            .map(|(_, v)| v.trim())
+            .collect();
+        if forwarded.len() == 1
+            && let Some((fwd_host, _)) = split_host_and_port(forwarded[0])
+            && is_valid_ts_net_host(&fwd_host)
+        {
+            return format!("https://{}/api/backup/latest", forwarded[0]);
+        }
+    }
+    format!("{}/api/backup/latest", state.friendly_url)
+}
+
+async fn handle_backup_latest(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let mut opts = BackupOptions::default();
+    opts.include_packs = parse_include_packs(&req.query);
+
+    let state_dir = state.config.state_dir.clone();
+    let etag_opts = opts.clone();
+    let etag = match tokio::task::spawn_blocking(move || {
+        backup::compute_backup_etag(&state_dir, &etag_opts)
+    })
+    .await
+    {
+        Ok(Ok(tag)) => tag,
+        Ok(Err(e)) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+        Err(e) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                json!({ "error": format!("backup etag worker: {e}") }),
+            );
+        }
+    };
+
+    if let Some(inm) = read_header(&req.headers, "if-none-match")
+        && if_none_match_hits(inm, &etag)
+    {
+        return HttpResponse {
+            status: "304 Not Modified",
+            content_type: "application/octet-stream",
+            body: Vec::new(),
+            is_api: true,
+            is_html: false,
+            set_cookie: None,
+            extra_headers: vec![("ETag".to_string(), sanitize_header_value(&etag))],
+        };
+    }
+
+    let state_dir = state.config.state_dir.clone();
+    let exported: ExportedBackup = match tokio::task::spawn_blocking(move || {
+        backup::export_encrypted_backup(&state_dir, &opts)
+    })
+    .await
+    {
+        Ok(Ok(exp)) => exp,
+        Ok(Err(e)) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+        Err(e) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                json!({ "error": format!("backup export worker: {e}") }),
+            );
+        }
+    };
+
+    HttpResponse {
+        status: "200 OK",
+        content_type: "application/octet-stream",
+        body: exported.bytes,
+        is_api: true,
+        is_html: false,
+        set_cookie: None,
+        extra_headers: vec![
+            (
+                "Content-Disposition".to_string(),
+                "attachment; filename=\"quack-backup.quack-backup\"".to_string(),
+            ),
+            ("ETag".to_string(), sanitize_header_value(&exported.etag)),
+        ],
+    }
+}
+
+async fn handle_backup_status(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    peer: SocketAddr,
+) -> HttpResponse {
+    let mut opts = BackupOptions::default();
+    opts.include_packs = parse_include_packs(&req.query);
+    let state_dir = state.config.state_dir.clone();
+    let status: BackupStatus = match tokio::task::spawn_blocking(move || {
+        backup::backup_status(&state_dir, &opts)
+    })
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+        Err(e) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                json!({ "error": format!("backup status worker: {e}") }),
+            );
+        }
+    };
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "recovery_key_initialized": status.recovery_key_initialized,
+            "pull_token_configured": status.pull_token_configured,
+            "content_etag": status.content_etag,
+            "last_backup_at_unix": status.last_backup_at_unix,
+            "tracked_files": status.tracked_files,
+            "estimated_bytes": status.estimated_bytes,
+            "pull_url": backup_pull_url(state, req, peer),
+        }),
+    )
+}
+
+async fn handle_backup_recovery_key(state: &Arc<CompanionState>) -> HttpResponse {
+    let state_dir = state.config.state_dir.clone();
+    match tokio::task::spawn_blocking(move || backup::ensure_recovery_key(&state_dir)).await {
+        Ok(Ok(recovery_key)) => HttpResponse::json("200 OK", json!({ "recovery_key": recovery_key })),
+        Ok(Err(e)) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+        Err(e) => HttpResponse::json(
+            "500 Internal Server Error",
+            json!({ "error": format!("recovery key worker: {e}") }),
+        ),
+    }
+}
+
+async fn handle_backup_pull_token(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    peer: SocketAddr,
+) -> HttpResponse {
+    let state_dir = state.config.state_dir.clone();
+    match tokio::task::spawn_blocking(move || backup::rotate_pull_token(&state_dir)).await {
+        Ok(Ok(pull_token)) => HttpResponse::json(
+            "200 OK",
+            json!({
+                "pull_token": pull_token,
+                "pull_url": backup_pull_url(state, req, peer),
+            }),
+        ),
+        Ok(Err(e)) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+        Err(e) => HttpResponse::json(
+            "500 Internal Server Error",
+            json!({ "error": format!("pull token worker: {e}") }),
+        ),
+    }
+}
+
+async fn handle_backup_restore(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    if req.body.is_empty() {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "empty backup archive" }));
+    }
+    if req.body.len() > MAX_BACKUP_RESTORE_BODY || req.body.len() > MAX_BACKUP_ARCHIVE_BYTES {
+        return HttpResponse::json(
+            "413 Payload Too Large",
+            json!({ "error": "backup archive exceeds size limit" }),
+        );
+    }
+    let Some(raw_key) = read_header(&req.headers, "x-quack-recovery-key") else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "missing X-Quack-Recovery-Key header" }),
+        );
+    };
+    if raw_key.chars().any(char::is_control) {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "invalid recovery key format" }),
+        );
+    }
+    let recovery_key = raw_key.trim().to_string();
+    if recovery_key.is_empty() {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "missing X-Quack-Recovery-Key header" }),
+        );
+    }
+
+    let state_dir = state.config.state_dir.clone();
+    let archive = req.body.clone();
+    match tokio::task::spawn_blocking(move || {
+        backup::restore_encrypted_backup(&state_dir, &archive, &recovery_key, None)
+    })
+    .await
+    {
+        Ok(Ok(summary)) => {
+            let summary: RestoreSummary = summary;
+            state.mark_ui_dirty();
+            HttpResponse::json("200 OK", json!({ "ok": true, "summary": summary }))
+        }
+        Ok(Err(_)) => HttpResponse::json(
+            "400 Bad Request",
+            json!({ "ok": false, "error": "invalid recovery key or backup archive" }),
+        ),
+        Err(_) => HttpResponse::json(
+            "500 Internal Server Error",
+            json!({ "ok": false, "error": "backup restore worker failed" }),
+        ),
+    }
+}
+
 fn extract_bearer_token(headers: &[(String, String)]) -> Option<String> {
     let (_, auth) = headers.iter().find(|(k, _)| k == "authorization")?;
     let trimmed = auth.trim();
@@ -3498,6 +3805,307 @@ mod tests {
             &headers,
             non_loopback,
         ));
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn backup_endpoints_require_auth_and_scope_pull_token_strictly() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // Unauthenticated requests to all backup endpoints MUST fail closed with 401.
+        assert_eq!(
+            client
+                .get(format!("{base}/api/backup/latest"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/backup/status"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/backup/recovery-key"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/backup/pull-token"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/backup/restore"))
+                .body(b"QBK1dummy".to_vec())
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            401
+        );
+
+        // Pair via QR and mint a read-only pull token.
+        let session_tok = pair_via_qr(&handle, &client).await;
+        let session_hdr = format!("Bearer {session_tok}");
+        let tok_resp = client
+            .post(format!("{base}/api/backup/pull-token"))
+            .header("Authorization", &session_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tok_resp.status().as_u16(), 200);
+        assert_eq!(
+            tok_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let tok_json: Value = tok_resp.json().await.unwrap();
+        let pull_tok = tok_json["pull_token"].as_str().unwrap().to_string();
+        assert!(!pull_tok.is_empty());
+        assert!(
+            tok_json["pull_url"]
+                .as_str()
+                .unwrap()
+                .ends_with("/api/backup/latest")
+        );
+        let pull_hdr = format!("Bearer {pull_tok}");
+
+        // Pull token MUST be rejected with 401 on every other endpoint.
+        for path in [
+            "/api/state",
+            "/api/backup/status",
+        ] {
+            let r = client
+                .get(format!("{base}{path}"))
+                .header("Authorization", &pull_hdr)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 401, "pull token must fail on GET {path}");
+        }
+        let tool_rej = client
+            .post(format!("{base}/api/tool"))
+            .header("Authorization", &pull_hdr)
+            .json(&json!({ "tool": "settings.get" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tool_rej.status().as_u16(), 401);
+        for path in [
+            "/api/backup/recovery-key",
+            "/api/backup/pull-token",
+            "/api/backup/restore",
+        ] {
+            let r = client
+                .post(format!("{base}{path}"))
+                .header("Authorization", &pull_hdr)
+                .body(b"QBK1test".to_vec())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 401, "pull token must fail on POST {path}");
+        }
+
+        // Pull token works on GET /api/backup/latest -> 200 + ETag + QBK1 magic.
+        let dl = client
+            .get(format!("{base}/api/backup/latest"))
+            .header("Authorization", &pull_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status().as_u16(), 200);
+        assert_eq!(
+            dl.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let disp = dl
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(disp.contains("quack-backup.quack-backup"));
+        let etag = dl
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(!etag.is_empty());
+        let bytes = dl.bytes().await.unwrap();
+        assert!(bytes.len() > 4);
+        assert_eq!(&bytes[..4], b"QBK1");
+
+        // Matching If-None-Match (exact and weak/quoted) returns 304 Not Modified with empty body.
+        let not_mod = client
+            .get(format!("{base}/api/backup/latest"))
+            .header("Authorization", &pull_hdr)
+            .header("If-None-Match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status().as_u16(), 304);
+        assert_eq!(
+            not_mod.headers().get("etag").unwrap().to_str().unwrap(),
+            etag
+        );
+        assert!(not_mod.bytes().await.unwrap().is_empty());
+
+        let weak_etag = format!("W/\"{}\"", etag.trim_matches('"'));
+        let not_mod_weak = client
+            .get(format!("{base}/api/backup/latest"))
+            .header("Authorization", &pull_hdr)
+            .header("If-None-Match", &weak_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_mod_weak.status().as_u16(), 304);
+
+        // ?include_packs=false also succeeds with pull token.
+        let slim = client
+            .get(format!("{base}/api/backup/latest?include_packs=false"))
+            .header("Authorization", &pull_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(slim.status().as_u16(), 200);
+        let slim_bytes = slim.bytes().await.unwrap();
+        assert_eq!(&slim_bytes[..4], b"QBK1");
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn backup_recovery_key_download_and_restore_roundtrip() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+        let tok = pair_via_qr(&handle, &client).await;
+        let auth_hdr = format!("Bearer {tok}");
+
+        // Seed state in companion_state via AI auth endpoint so there is user state to roundtrip.
+        let secret_val = ["backup", "roundtrip", "9876", "wxyz"].join("-");
+        let save_auth = client
+            .post(format!("{base}/api/auth/provider"))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "provider": "openai", "api_key": secret_val }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_auth.status().as_u16(), 200);
+
+        // Fetch recovery key.
+        let key_resp = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(key_resp.status().as_u16(), 200);
+        assert_eq!(
+            key_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let key_json: Value = key_resp.json().await.unwrap();
+        let recovery_key = key_json["recovery_key"].as_str().unwrap().to_string();
+        assert!(!recovery_key.is_empty());
+
+        // Download encrypted backup as paired session.
+        let dl = client
+            .get(format!("{base}/api/backup/latest"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status().as_u16(), 200);
+        let archive = dl.bytes().await.unwrap();
+        assert_eq!(&archive[..4], b"QBK1");
+
+        // Status reflects initialized key and tracked files.
+        let status: Value = client
+            .get(format!("{base}/api/backup/status"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["recovery_key_initialized"], true);
+        assert!(status["tracked_files"].as_u64().unwrap() >= 1);
+        assert!(!status["content_etag"].as_str().unwrap().is_empty());
+
+        // Delete ai-auth.json to verify restore brings it back.
+        let ai_auth_path = dir.path().join("companion_state/ai-auth.json");
+        std::fs::remove_file(&ai_auth_path).unwrap();
+        assert!(!ai_auth_path.exists());
+
+        // Wrong recovery key MUST fail with 400 without leaking secrets/internals.
+        let wrong_restore = client
+            .post(format!("{base}/api/backup/restore"))
+            .header("Authorization", &auth_hdr)
+            .header("X-Quack-Recovery-Key", "wrong-recovery-key")
+            .body(archive.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_restore.status().as_u16(), 400);
+        let wrong_text = wrong_restore.text().await.unwrap();
+        assert!(!wrong_text.contains(&recovery_key));
+
+        // Correct recovery key restores the archive cleanly.
+        dirty.store(false, Ordering::SeqCst);
+        let ok_restore = client
+            .post(format!("{base}/api/backup/restore"))
+            .header("Authorization", &auth_hdr)
+            .header("X-Quack-Recovery-Key", &recovery_key)
+            .body(archive)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_restore.status().as_u16(), 200);
+        let ok_json: Value = ok_restore.json().await.unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert!(ok_json["summary"]["restored_files"].as_u64().unwrap() >= 1);
+        assert!(dirty.load(Ordering::SeqCst));
+        assert!(ai_auth_path.exists());
+        let restored_auth = std::fs::read_to_string(&ai_auth_path).unwrap();
+        assert!(restored_auth.contains(&secret_val));
 
         handle.shutdown();
     }

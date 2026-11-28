@@ -564,42 +564,67 @@ pub struct SettingsStore {
     staged_preview: Mutex<Option<(String, LayoutProposal)>>,
 }
 
+fn migrate_focus(settings: &mut Value) {
+    if let Some(fields) = settings.as_object_mut() {
+        let sleep = match fields.get("focus_mode") {
+            Some(mode) => mode.as_str() == Some("sleep"),
+            None => {
+                let sleep = fields.get("night_mode").and_then(Value::as_bool) == Some(true);
+                fields.insert("focus_mode".into(), json!(if sleep { "sleep" } else { "off" }));
+                sleep
+            }
+        };
+        fields.insert("night_mode".into(), json!(sleep));
+    }
+}
+
+fn load_persisted_settings_file(path: &Path) -> Result<PersistedSettings, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut json: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    if let Some(current) = json.get_mut("current") {
+        migrate_focus(current);
+    }
+    if let Some(history) = json.get_mut("undo_stack").and_then(Value::as_array_mut) {
+        history.iter_mut().for_each(migrate_focus);
+    }
+    let mut persisted: PersistedSettings =
+        serde_json::from_value(json).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    sanitize_character_selection(&mut persisted.current);
+    for prev in &mut persisted.undo_stack {
+        sanitize_character_selection(prev);
+    }
+    Ok(persisted)
+}
+
 impl SettingsStore {
     pub fn open(dir: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create settings dir: {e}"))?;
         let path = dir.join("settings.json");
+        let bak_path = crate::backup::backup_sidecar_path(&path).ok();
         let persisted = if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|e| format!("read settings.json: {e}"))?;
-            let mut json: Value =
-                serde_json::from_str(&raw).map_err(|e| format!("parse settings.json: {e}"))?;
-            // Migrate current settings and every undo entry, then mirror the legacy field.
-            fn migrate_focus(settings: &mut Value) {
-                if let Some(fields) = settings.as_object_mut() {
-                    let sleep = match fields.get("focus_mode") {
-                        Some(mode) => mode.as_str() == Some("sleep"),
-                        None => {
-                            let sleep = fields.get("night_mode").and_then(Value::as_bool) == Some(true);
-                            fields.insert("focus_mode".into(), json!(if sleep { "sleep" } else { "off" }));
-                            sleep
+            match load_persisted_settings_file(&path) {
+                Ok(p) => p,
+                Err(primary_err) => {
+                    tracing::warn!(error = %primary_err, "settings.json unreadable; checking .bak fallback");
+                    match bak_path.as_deref().filter(|p| p.exists()).map(load_persisted_settings_file) {
+                        Some(Ok(bak)) => bak,
+                        Some(Err(bak_err)) => {
+                            tracing::warn!(error = %bak_err, "settings.json.bak also unreadable; falling back to defaults");
+                            PersistedSettings {
+                                current: DeviceSettings::default(),
+                                undo_stack: Vec::new(),
+                            }
                         }
-                    };
-                    fields.insert("night_mode".into(), json!(sleep));
+                        None => PersistedSettings {
+                            current: DeviceSettings::default(),
+                            undo_stack: Vec::new(),
+                        },
+                    }
                 }
             }
-            if let Some(current) = json.get_mut("current") {
-                migrate_focus(current);
-            }
-            if let Some(history) = json.get_mut("undo_stack").and_then(Value::as_array_mut) {
-                history.iter_mut().for_each(migrate_focus);
-            }
-            let mut persisted: PersistedSettings =
-                serde_json::from_value(json).map_err(|e| format!("parse settings.json: {e}"))?;
-            sanitize_character_selection(&mut persisted.current);
-            for prev in &mut persisted.undo_stack {
-                sanitize_character_selection(prev);
-            }
-            persisted
+        } else if let Some(Ok(bak)) = bak_path.as_deref().filter(|p| p.exists()).map(load_persisted_settings_file) {
+            bak
         } else {
             PersistedSettings {
                 current: DeviceSettings::default(),
@@ -618,29 +643,8 @@ impl SettingsStore {
 
     fn persist(&self, settings: &PersistedSettings) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| format!("open settings tmp: {e}"))?;
-            file.write_all(&bytes)
-                .map_err(|e| format!("write settings tmp: {e}"))?;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("chmod settings tmp: {e}"))?;
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&tmp, &bytes).map_err(|e| format!("write settings tmp: {e}"))?;
-        }
-        std::fs::rename(&tmp, &self.path).map_err(|e| format!("rename settings: {e}"))?;
-        Ok(())
+        crate::backup::write_file_atomic_durable_with_bak(&self.path, &bytes, 0o600)
+            .map_err(|e| format!("persist settings: {e}"))
     }
 
     fn update(
@@ -2710,7 +2714,7 @@ mod tests {
     fn failed_focus_write_leaves_current_and_undo_intact() {
         let dir = tempdir().unwrap();
         let store = SettingsStore::open(dir.path()).unwrap();
-        std::fs::create_dir(dir.path().join("settings.json.tmp")).unwrap();
+        std::fs::create_dir(dir.path().join("settings.json.bak")).unwrap();
 
         assert!(store.patch(SettingsPatch {
             focus_mode: Some(FocusMode::Sleep),
@@ -3329,5 +3333,29 @@ path = "take.wav"
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "settings.json must be mode 0600, got {mode:o}");
+    }
+
+    #[test]
+    fn corrupt_primary_settings_recovers_from_bak() {
+        let dir = tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        store
+            .patch(SettingsPatch {
+                volume: Some(33),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .patch(SettingsPatch {
+                volume: Some(77),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+
+        // Corrupt primary settings.json; .bak still holds the prior good state (volume = 33).
+        std::fs::write(dir.path().join("settings.json"), b"{corrupt-json").unwrap();
+        let recovered = SettingsStore::open(dir.path()).unwrap();
+        assert_eq!(recovered.get().volume, 33);
     }
 }

@@ -324,17 +324,12 @@ impl Timers {
         Some(t)
     }
 
-    /// Written on every change: to `.tmp`, then renamed.
+    /// Written on every change: atomically with fsync + parent-dir sync.
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let r = (|| -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = path.with_extension("json.tmp");
             let text = serde_json::to_string_pretty(&self.list).map_err(std::io::Error::other)?;
-            std::fs::write(&tmp, text)?;
-            std::fs::rename(&tmp, path)
+            quack_agent::backup::write_file_atomic_durable(path, text.as_bytes(), 0o600)
         })();
         if let Err(e) = r {
             log::warn!("{}: {e}: timers not saved", path.display());

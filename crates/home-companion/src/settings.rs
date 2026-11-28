@@ -332,26 +332,12 @@ impl Settings {
             .and_then(|t| toml::from_str(&t).ok())
             .unwrap_or_default();
         table.insert(key.into(), value);
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("toml.new");
-        std::fs::write(&tmp, toml::to_string(&table).unwrap_or_default())?;
-        std::fs::rename(&tmp, &self.path)
+        let text = toml::to_string(&table).unwrap_or_default();
+        quack_agent::backup::write_file_atomic_durable(&self.path, text.as_bytes(), 0o600)
     }
 
     pub fn save_language(&self, lang: &str) {
-        let mut table: toml::Table = std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|t| toml::from_str(&t).ok())
-            .unwrap_or_default();
-        table.insert("language".into(), lang.into());
-        let result = self
-            .path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&self.path, toml::to_string(&table).unwrap_or_default()));
-        match result {
+        match self.save("language", lang.into()) {
             Ok(()) => {
                 log::info!(event = "language", language = lang; "language {lang} saved in {}", self.path.display())
             }

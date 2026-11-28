@@ -35,6 +35,7 @@ CapabilityBoundingSet=CAP_SYS_TTY_CONFIG
 # SCHED_FIFO for the audio threads ([audio] realtime = true)
 LimitRTPRIO=10
 StateDirectory=home-companion
+CacheDirectory=home-companion
 # UxPlay's debug log, in RAM (crates/home-companion/src/airplay.rs)
 RuntimeDirectory=home-companion
 RuntimeDirectoryPreserve=yes

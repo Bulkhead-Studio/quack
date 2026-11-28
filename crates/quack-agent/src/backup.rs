@@ -1,0 +1,1417 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Power-loss durable file persistence and encrypted `.quack-backup` engine (ADR 0026).
+//!
+//! Provides:
+//! - [`write_file_atomic_durable`] and [`write_file_atomic_durable_with_bak`] (`write_all` ->
+//!   `file.sync_all` -> `mode` -> `rename` -> parent directory `sync_all`).
+//! - Household Recovery Key (`backup-recovery.key`, `0600`) and hashed pull token
+//!   (`backup-pull-token.json`, `0600`) management using OS CSPRNG and constant-time comparison.
+//! - Deterministic, gzip-compressed, `HKDF-SHA256` + `AES-256-GCM` (`QBK1`) backup export
+//!   with hot SQLite `VACUUM INTO` snapshots and read-only `ETag` fingerprinting.
+//! - Fail-closed restore with archive size caps, bounded decompression, canonical path
+//!   containment, symlink/hardlink rejection, and manifest SHA-256 verification.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::hkdf::{HKDF_SHA256, Salt};
+use ring::rand::{SecureRandom, SystemRandom};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const BACKUP_MAGIC: &[u8; 4] = b"QBK1";
+pub const MAX_BACKUP_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+
+const BACKUP_FORMAT_VERSION: u32 = 1;
+const RECOVERY_KEY_FILE: &str = "backup-recovery.key";
+const PULL_TOKEN_FILE: &str = "backup-pull-token.json";
+const BACKUP_META_FILE: &str = "backup-meta.json";
+const HKDF_INFO: &[u8] = b"quack-backup-v1";
+const HEADER_LEN: usize = 4 + 16 + 12;
+const TAG_LEN: usize = 16;
+const MAX_UNCOMPRESSED_BACKUP_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BACKUP_ENTRIES: usize = 2000;
+
+const TRACKED_ROOT_FILES: &[&str] = &[
+    "settings.json",
+    "settings.toml",
+    "timers.json",
+    "alarms.json",
+    "ha-setup.json",
+    "ha-auth.json",
+    "music-accounts.json",
+    "companion-sessions.json",
+    "ai-auth.json",
+    PULL_TOKEN_FILE,
+];
+
+const TRACKED_DIRS_ALWAYS: &[&str] = &[
+    "prompts",
+    "wake",
+    "wake_models",
+    "companion-photos",
+];
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Default)]
+pub struct BackupOptions {
+    pub include_packs: bool,
+    pub config_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupStatus {
+    pub recovery_key_initialized: bool,
+    pub pull_token_configured: bool,
+    pub content_etag: String,
+    pub last_backup_at_unix: Option<u64>,
+    pub tracked_files: usize,
+    pub estimated_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportedBackup {
+    pub etag: String,
+    pub created_at_unix: u64,
+    pub include_packs: bool,
+    pub file_count: usize,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreSummary {
+    pub format_version: u32,
+    pub created_at_unix: u64,
+    pub restored_files: usize,
+    pub include_packs: bool,
+    pub restart_recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PullTokenRecord {
+    token_sha256: String,
+    created_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupMetaRecord {
+    last_backup_at_unix: u64,
+    #[serde(default)]
+    last_etag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ManifestFileEntry {
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupManifest {
+    format_version: u32,
+    created_at_unix: u64,
+    include_packs: bool,
+    content_etag: String,
+    files: Vec<ManifestFileEntry>,
+}
+
+struct TempPathGuard(Option<PathBuf>);
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+struct TempDirGuard(Option<PathBuf>);
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    read_bytes: u64,
+    limit: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read_bytes: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        if self.read_bytes > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompressed backup exceeds size limit",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
+    let mut os = OsString::from(name);
+    os.push(suffix);
+    Ok(path.with_file_name(os))
+}
+
+/// Companion `.bak` path (`<path>.bak`) used by [`write_file_atomic_durable_with_bak`].
+pub fn backup_sidecar_path(path: &Path) -> io::Result<PathBuf> {
+    append_suffix(path, ".bak")
+}
+
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir_file = match File::open(dir) {
+        Ok(f) => f,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::Unsupported
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    match dir_file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically write `bytes` to `path` with `write_all` -> `sync_all` -> `mode` -> `rename` ->
+/// parent-directory `sync_all`.
+pub fn write_file_atomic_durable(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = append_suffix(path, &format!(".tmp.{}.{seq}", std::process::id()))?;
+    let mut guard = TempPathGuard::new(tmp.clone());
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+
+    {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    fs::rename(&tmp, path)?;
+    guard.disarm();
+    sync_parent_dir(path)?;
+    Ok(())
+}
+
+/// Atomically copy any existing regular non-empty `path` to `<path>.bak` (`0600`) before
+/// atomically writing `bytes` to `path`.
+pub fn write_file_atomic_durable_with_bak(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+        && meta.len() > 0
+    {
+        let existing = fs::read(path)?;
+        if !existing.is_empty() {
+            let bak = backup_sidecar_path(path)?;
+            write_file_atomic_durable(&bak, &existing, 0o600)?;
+        }
+    }
+    write_file_atomic_durable(path, bytes, mode)
+}
+
+fn decode_recovery_key(raw: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("recovery key is empty".into());
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(trimmed.as_bytes())
+        .map_err(|_| "recovery key is not valid base64url".to_string())?;
+    let arr: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| "recovery key must decode to 32 bytes".to_string())?;
+    Ok(arr)
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; N];
+    rng.fill(&mut buf)
+        .map_err(|_| "system CSPRNG failure".to_string())?;
+    Ok(buf)
+}
+
+/// Read an existing valid recovery key from `<state_dir>/backup-recovery.key` or create and
+/// durably persist a new 256-bit key (`0600`).
+pub fn ensure_recovery_key(state_dir: &Path) -> Result<String, String> {
+    let key_path = state_dir.join(RECOVERY_KEY_FILE);
+    match fs::symlink_metadata(&key_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err("backup-recovery.key is not a regular file".into());
+            }
+            let raw = fs::read_to_string(&key_path)
+                .map_err(|e| format!("read backup-recovery.key: {e}"))?;
+            let _ = decode_recovery_key(&raw)?;
+            Ok(raw.trim().to_string())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(state_dir)
+                .map_err(|e| format!("create state_dir: {e}"))?;
+            let raw_bytes = random_bytes::<32>()?;
+            let encoded = URL_SAFE_NO_PAD.encode(raw_bytes);
+            write_file_atomic_durable(&key_path, encoded.as_bytes(), 0o600)
+                .map_err(|e| format!("write backup-recovery.key: {e}"))?;
+            Ok(encoded)
+        }
+        Err(e) => Err(format!("stat backup-recovery.key: {e}")),
+    }
+}
+
+/// Rotate the scoped backup pull bearer token, persisting only its SHA-256 digest in
+/// `<state_dir>/backup-pull-token.json` (`0600`) and returning the raw token once.
+pub fn rotate_pull_token(state_dir: &Path) -> Result<String, String> {
+    fs::create_dir_all(state_dir).map_err(|e| format!("create state_dir: {e}"))?;
+    let raw_bytes = random_bytes::<32>()?;
+    let token = URL_SAFE_NO_PAD.encode(raw_bytes);
+    let record = PullTokenRecord {
+        token_sha256: sha256_hex(token.as_bytes()),
+        created_at_unix: now_unix_secs(),
+    };
+    let payload = serde_json::to_vec_pretty(&record)
+        .map_err(|e| format!("serialize backup-pull-token.json: {e}"))?;
+    let path = state_dir.join(PULL_TOKEN_FILE);
+    write_file_atomic_durable(&path, &payload, 0o600)
+        .map_err(|e| format!("write backup-pull-token.json: {e}"))?;
+    Ok(token)
+}
+
+fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[i] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Verify a candidate bearer token against `<state_dir>/backup-pull-token.json` in constant time.
+pub fn verify_pull_token(state_dir: &Path, candidate: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    let path = state_dir.join(PULL_TOKEN_FILE);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_str::<PullTokenRecord>(&raw) else {
+        return false;
+    };
+    let Some(expected) = decode_hex_32(&record.token_sha256) else {
+        return false;
+    };
+    let actual: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
+    let mut diff = 0u8;
+    for (a, b) in actual.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn is_disposable_filename(name: &str) -> bool {
+    name.ends_with(".tmp")
+        || name.contains(".tmp.")
+        || name.ends_with(".bak")
+        || name.ends_with(".wal")
+        || name.ends_with(".shm")
+}
+
+fn collect_dir_files(
+    dir: &Path,
+    archive_prefix: &str,
+    out: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![(dir.to_path_buf(), archive_prefix.to_string())];
+    while let Some((cur_dir, cur_prefix)) = stack.pop() {
+        let entries = fs::read_dir(&cur_dir)
+            .map_err(|e| format!("read dir {}: {e}", cur_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("stat {}: {e}", path.display()))?;
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name == "." || name == ".." {
+                continue;
+            }
+            let rel = format!("{cur_prefix}/{name}");
+            if file_type.is_dir() {
+                stack.push((path, rel));
+            } else if file_type.is_file() && !is_disposable_filename(&name) {
+                out.insert(rel, path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_tracked_paths(
+    state_dir: &Path,
+    opts: &BackupOptions,
+) -> Result<(BTreeMap<String, PathBuf>, Option<PathBuf>), String> {
+    let mut files = BTreeMap::new();
+    for name in TRACKED_ROOT_FILES {
+        let path = state_dir.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
+        {
+            files.insert(format!("state/{name}"), path);
+        }
+    }
+    for dir_name in TRACKED_DIRS_ALWAYS {
+        collect_dir_files(&state_dir.join(dir_name), &format!("state/{dir_name}"), &mut files)?;
+    }
+    if opts.include_packs {
+        collect_dir_files(&state_dir.join("packs"), "state/packs", &mut files)?;
+    }
+    if let Some(cfg_path) = &opts.config_path
+        && let Ok(meta) = fs::symlink_metadata(cfg_path)
+        && meta.file_type().is_file()
+    {
+        files.insert("config/home-companion.toml".into(), cfg_path.clone());
+    }
+    let cameras_db = state_dir.join("cameras.db");
+    let has_cameras_db = fs::symlink_metadata(&cameras_db)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    Ok((files, has_cameras_db.then_some(cameras_db)))
+}
+
+fn mtime_nanos(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn compute_etag_and_stats(
+    state_dir: &Path,
+    opts: &BackupOptions,
+) -> Result<(String, usize, u64), String> {
+    let (files, cameras_db) = collect_tracked_paths(state_dir, opts)?;
+    let mut hasher = Sha256::new();
+    hasher.update(if opts.include_packs { b"packs=1;" } else { b"packs=0;" });
+
+    let mut tracked_files = files.len();
+    let mut estimated_bytes = 0u64;
+
+    for (rel, path) in &files {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("read tracked file {rel}: {e}"))?;
+        let digest = Sha256::digest(&bytes);
+        estimated_bytes = estimated_bytes.saturating_add(bytes.len() as u64);
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(digest);
+    }
+
+    if let Some(db_path) = &cameras_db {
+        tracked_files += 1;
+        if let Ok(meta) = fs::symlink_metadata(db_path)
+            && meta.file_type().is_file()
+        {
+            estimated_bytes = estimated_bytes.saturating_add(meta.len());
+            hasher.update(b"state/cameras.db\0");
+            hasher.update(meta.len().to_le_bytes());
+            hasher.update(mtime_nanos(&meta).to_le_bytes());
+        }
+        let wal_path = append_suffix(db_path, "-wal")
+            .map_err(|e| format!("cameras.db-wal path: {e}"))?;
+        if let Ok(wal_meta) = fs::symlink_metadata(&wal_path)
+            && wal_meta.file_type().is_file()
+        {
+            estimated_bytes = estimated_bytes.saturating_add(wal_meta.len());
+            hasher.update(b"state/cameras.db-wal\0");
+            hasher.update(wal_meta.len().to_le_bytes());
+            hasher.update(mtime_nanos(&wal_meta).to_le_bytes());
+        }
+    }
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut etag = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(etag, "{b:02x}");
+    }
+    Ok((etag, tracked_files, estimated_bytes))
+}
+
+/// Fast, read-only content fingerprint over tracked backup state.
+pub fn compute_backup_etag(state_dir: &Path, opts: &BackupOptions) -> Result<String, String> {
+    let (etag, _, _) = compute_etag_and_stats(state_dir, opts)?;
+    Ok(etag)
+}
+
+/// Inspect current backup readiness, ETag, last backup timestamp, and estimated payload size.
+pub fn backup_status(state_dir: &Path, opts: &BackupOptions) -> Result<BackupStatus, String> {
+    let key_path = state_dir.join(RECOVERY_KEY_FILE);
+    let recovery_key_initialized = fs::symlink_metadata(&key_path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_file())
+        && fs::read_to_string(&key_path)
+            .ok()
+            .is_some_and(|raw| decode_recovery_key(&raw).is_ok());
+
+    let token_path = state_dir.join(PULL_TOKEN_FILE);
+    let pull_token_configured = fs::symlink_metadata(&token_path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_file())
+        && fs::read_to_string(&token_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PullTokenRecord>(&raw).ok())
+            .is_some_and(|rec| decode_hex_32(&rec.token_sha256).is_some());
+
+    let meta_path = state_dir.join(BACKUP_META_FILE);
+    let last_backup_at_unix = fs::symlink_metadata(&meta_path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .and_then(|_| fs::read_to_string(&meta_path).ok())
+        .and_then(|raw| serde_json::from_str::<BackupMetaRecord>(&raw).ok())
+        .map(|rec| rec.last_backup_at_unix);
+
+    let (content_etag, tracked_files, estimated_bytes) = compute_etag_and_stats(state_dir, opts)?;
+
+    Ok(BackupStatus {
+        recovery_key_initialized,
+        pull_token_configured,
+        content_etag,
+        last_backup_at_unix,
+        tracked_files,
+        estimated_bytes,
+    })
+}
+
+fn snapshot_sqlite_bytes(db_path: &Path) -> Result<Vec<u8>, String> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = append_suffix(
+        db_path,
+        &format!(".vacuum.{}.{seq}.tmp", std::process::id()),
+    )
+    .map_err(|e| format!("sqlite snapshot path: {e}"))?;
+    let _guard = TempPathGuard::new(tmp_path.clone());
+
+    let conn = Connection::open(db_path)
+        .map_err(|e| format!("open {} for backup: {e}", db_path.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+    let tmp_str = tmp_path
+        .to_str()
+        .ok_or_else(|| "non-UTF8 temp path for SQLite snapshot".to_string())?;
+    conn.execute("VACUUM INTO ?1", [tmp_str])
+        .map_err(|e| format!("VACUUM INTO {}: {e}", db_path.display()))?;
+    drop(conn);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+
+    fs::read(&tmp_path).map_err(|e| format!("read SQLite snapshot: {e}"))
+}
+
+fn derive_aead_key(raw_key: &[u8; 32], salt: &[u8; 16]) -> Result<LessSafeKey, String> {
+    let salt = Salt::new(HKDF_SHA256, salt);
+    let prk = salt.extract(raw_key);
+    let okm = prk
+        .expand(&[HKDF_INFO], &AES_256_GCM)
+        .map_err(|_| "HKDF expand failed".to_string())?;
+    let mut key_bytes = [0u8; 32];
+    okm.fill(&mut key_bytes)
+        .map_err(|_| "HKDF fill failed".to_string())?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        .map_err(|_| "AES-256-GCM key init failed".to_string())?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+fn append_tar_bytes(
+    builder: &mut tar::Builder<GzEncoder<Vec<u8>>>,
+    rel_path: &str,
+    bytes: &[u8],
+    mode: u32,
+    mtime: u64,
+) -> Result<(), String> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(bytes.len() as u64);
+    header.set_mode(mode);
+    header.set_mtime(mtime);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, rel_path, Cursor::new(bytes))
+        .map_err(|e| format!("append tar entry {rel_path}: {e}"))
+}
+
+fn is_root_sensitive_state_rel(rel: &str) -> bool {
+    TRACKED_ROOT_FILES.contains(&rel) || rel == "cameras.db"
+}
+
+fn mode_for_archive_path(archive_path: &str) -> u32 {
+    if let Some(rel) = archive_path.strip_prefix("state/")
+        && is_root_sensitive_state_rel(rel)
+    {
+        return 0o600;
+    }
+    if archive_path == "config/home-companion.toml" {
+        return 0o600;
+    }
+    0o644
+}
+
+/// Export a deterministically archived, gzip-compressed, `QBK1`-encrypted `.quack-backup` blob.
+pub fn export_encrypted_backup(
+    state_dir: &Path,
+    opts: &BackupOptions,
+) -> Result<ExportedBackup, String> {
+    let recovery_key = ensure_recovery_key(state_dir)?;
+    let raw_key = decode_recovery_key(&recovery_key)?;
+    let created_at_unix = now_unix_secs();
+    let etag = compute_backup_etag(state_dir, opts)?;
+    let (files, cameras_db) = collect_tracked_paths(state_dir, opts)?;
+
+    let mut payloads: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (rel, path) in files {
+        let bytes = fs::read(&path).map_err(|e| format!("read {rel}: {e}"))?;
+        payloads.insert(rel, bytes);
+    }
+    if let Some(db_path) = cameras_db {
+        let db_bytes = snapshot_sqlite_bytes(&db_path)?;
+        payloads.insert("state/cameras.db".into(), db_bytes);
+    }
+
+    let manifest_files: Vec<ManifestFileEntry> = payloads
+        .iter()
+        .map(|(path, bytes)| ManifestFileEntry {
+            path: path.clone(),
+            size: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+        })
+        .collect();
+    let file_count = manifest_files.len();
+
+    let manifest = BackupManifest {
+        format_version: BACKUP_FORMAT_VERSION,
+        created_at_unix,
+        include_packs: opts.include_packs,
+        content_etag: etag.clone(),
+        files: manifest_files,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("serialize manifest.json: {e}"))?;
+
+    let gz = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(gz);
+    append_tar_bytes(
+        &mut builder,
+        "manifest.json",
+        &manifest_bytes,
+        0o600,
+        created_at_unix,
+    )?;
+    for (rel, bytes) in &payloads {
+        let mode = mode_for_archive_path(rel);
+        append_tar_bytes(&mut builder, rel, bytes, mode, created_at_unix)?;
+    }
+    let gz = builder
+        .into_inner()
+        .map_err(|e| format!("finalize tar archive: {e}"))?;
+    let mut plaintext = gz
+        .finish()
+        .map_err(|e| format!("finalize gzip stream: {e}"))?;
+
+    let salt = random_bytes::<16>()?;
+    let nonce_bytes = random_bytes::<12>()?;
+    let key = derive_aead_key(&raw_key, &salt)?;
+
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(BACKUP_MAGIC);
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&nonce_bytes);
+
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_bytes),
+        Aad::from(&header[..HEADER_LEN]),
+        &mut plaintext,
+    )
+    .map_err(|_| "encrypt backup archive failed".to_string())?;
+
+    let total_len = header.len().saturating_add(plaintext.len());
+    if total_len > MAX_BACKUP_ARCHIVE_BYTES {
+        return Err(format!(
+            "encrypted backup ({total_len} bytes) exceeds MAX_BACKUP_ARCHIVE_BYTES ({MAX_BACKUP_ARCHIVE_BYTES})"
+        ));
+    }
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&plaintext);
+
+    let meta = BackupMetaRecord {
+        last_backup_at_unix: created_at_unix,
+        last_etag: etag.clone(),
+    };
+    let meta_bytes = serde_json::to_vec_pretty(&meta)
+        .map_err(|e| format!("serialize backup-meta.json: {e}"))?;
+    write_file_atomic_durable(&state_dir.join(BACKUP_META_FILE), &meta_bytes, 0o600)
+        .map_err(|e| format!("write backup-meta.json: {e}"))?;
+
+    Ok(ExportedBackup {
+        etag,
+        created_at_unix,
+        include_packs: opts.include_packs,
+        file_count,
+        bytes: out,
+    })
+}
+
+fn validate_archive_rel_path(path: &Path, is_dir: bool) -> Result<String, String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| "archive entry path is not valid UTF-8".to_string())?;
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.contains('\r') || raw.contains('\n') {
+        return Err(format!("invalid archive entry path: {raw:?}"));
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| "non-UTF8 archive path segment".to_string())?;
+                if s.is_empty() || s == "." || s == ".." {
+                    return Err(format!("unsafe archive path segment in {raw:?}"));
+                }
+                parts.push(s.to_string());
+            }
+            Component::RootDir | Component::Prefix(_) | Component::ParentDir | Component::CurDir => {
+                return Err(format!("disallowed path component in archive entry: {raw:?}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("empty archive entry path".into());
+    }
+    let normalized = parts.join("/");
+    if is_dir {
+        let allowed_dir = normalized == "state"
+            || normalized == "config"
+            || normalized == "state/prompts"
+            || normalized.starts_with("state/prompts/")
+            || normalized == "state/wake"
+            || normalized.starts_with("state/wake/")
+            || normalized == "state/wake_models"
+            || normalized.starts_with("state/wake_models/")
+            || normalized == "state/companion-photos"
+            || normalized.starts_with("state/companion-photos/")
+            || normalized == "state/packs"
+            || normalized.starts_with("state/packs/");
+        if !allowed_dir {
+            return Err(format!("disallowed directory in archive: {normalized}"));
+        }
+        return Ok(normalized);
+    }
+
+    if normalized == "manifest.json" || normalized == "config/home-companion.toml" {
+        return Ok(normalized);
+    }
+
+    let Some(state_rel) = normalized.strip_prefix("state/") else {
+        return Err(format!("path outside allowed backup roots: {normalized}"));
+    };
+    let last_name = parts.last().map(String::as_str).unwrap_or("");
+    if is_disposable_filename(last_name)
+        || state_rel == RECOVERY_KEY_FILE
+        || state_rel == BACKUP_META_FILE
+    {
+        return Err(format!("forbidden file in backup archive: {normalized}"));
+    }
+    let allowed_file = is_root_sensitive_state_rel(state_rel)
+        || state_rel.starts_with("prompts/")
+        || state_rel.starts_with("wake/")
+        || state_rel.starts_with("wake_models/")
+        || state_rel.starts_with("companion-photos/")
+        || state_rel.starts_with("packs/");
+    if !allowed_file {
+        return Err(format!("unrecognized file in backup archive: {normalized}"));
+    }
+    Ok(normalized)
+}
+
+fn commit_path_inside_root(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut dst = root.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\0') {
+            return Err(format!("invalid restore path segment: {rel}"));
+        }
+        dst.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&dst)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("refusing to write through symlink: {}", dst.display()));
+        }
+    }
+    Ok(dst)
+}
+
+/// Decrypt, verify, and atomically restore a `.quack-backup` archive into `state_dir`.
+///
+/// Fails closed on size violations, AEAD tampering, wrong recovery key, path traversal,
+/// symlinks/hardlinks, decompression bombs, or manifest SHA-256 mismatches before touching
+/// any live file in `state_dir`.
+pub fn restore_encrypted_backup(
+    state_dir: &Path,
+    encrypted_bytes: &[u8],
+    recovery_key: &str,
+    config_restore_path: Option<&Path>,
+) -> Result<RestoreSummary, String> {
+    if encrypted_bytes.len() > MAX_BACKUP_ARCHIVE_BYTES {
+        return Err(format!(
+            "backup archive exceeds MAX_BACKUP_ARCHIVE_BYTES ({MAX_BACKUP_ARCHIVE_BYTES})"
+        ));
+    }
+    if encrypted_bytes.len() < HEADER_LEN + TAG_LEN {
+        return Err("backup archive is too small to contain valid QBK1 header and tag".into());
+    }
+    if &encrypted_bytes[..4] != BACKUP_MAGIC {
+        return Err("invalid backup magic header (expected QBK1)".into());
+    }
+
+    let raw_key = decode_recovery_key(recovery_key)?;
+    let salt: [u8; 16] = encrypted_bytes[4..20]
+        .try_into()
+        .map_err(|_| "invalid salt slice".to_string())?;
+    let nonce_bytes: [u8; 12] = encrypted_bytes[20..32]
+        .try_into()
+        .map_err(|_| "invalid nonce slice".to_string())?;
+    let key = derive_aead_key(&raw_key, &salt)?;
+
+    let mut ciphertext = encrypted_bytes[HEADER_LEN..].to_vec();
+    let plaintext = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(&encrypted_bytes[..HEADER_LEN]),
+            &mut ciphertext,
+        )
+        .map_err(|_| "backup decryption failed (wrong recovery key or tampered archive)".to_string())?;
+
+    fs::create_dir_all(state_dir).map_err(|e| format!("create state_dir: {e}"))?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = state_dir.join(format!(".restore-staging.{}.{seq}", std::process::id()));
+    fs::create_dir_all(&stage_dir).map_err(|e| format!("create restore staging dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700));
+    }
+    let _stage_guard = TempDirGuard::new(stage_dir.clone());
+
+    let gz = GzDecoder::new(Cursor::new(plaintext));
+    let bounded = BoundedReader::new(gz, MAX_UNCOMPRESSED_BACKUP_BYTES);
+    let mut archive = tar::Archive::new(bounded);
+
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut extracted_files: BTreeMap<String, (PathBuf, u64, String)> = BTreeMap::new();
+    let mut entry_count = 0usize;
+
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("read backup tar entries: {e}"))?;
+    for entry_res in entries {
+        entry_count += 1;
+        if entry_count > MAX_BACKUP_ENTRIES {
+            return Err(format!(
+                "backup archive exceeds MAX_BACKUP_ENTRIES ({MAX_BACKUP_ENTRIES})"
+            ));
+        }
+
+        let mut entry = entry_res.map_err(|e| format!("read tar entry: {e}"))?;
+        let entry_type = entry.header().entry_type();
+        let is_dir = match entry_type {
+            tar::EntryType::Regular => false,
+            tar::EntryType::Directory => true,
+            other => {
+                return Err(format!("disallowed tar entry type: {other:?}"));
+            }
+        };
+
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("read tar entry path: {e}"))?
+            .into_owned();
+        let rel = validate_archive_rel_path(&raw_path, is_dir)?;
+        if is_dir {
+            continue;
+        }
+
+        let mut content = Vec::new();
+        entry
+            .read_to_end(&mut content)
+            .map_err(|e| format!("extract {rel}: {e}"))?;
+
+        if rel == "manifest.json" {
+            if manifest_bytes.is_some() {
+                return Err("duplicate manifest.json in archive".into());
+            }
+            manifest_bytes = Some(content);
+            continue;
+        }
+
+        if extracted_files.contains_key(&rel) {
+            return Err(format!("duplicate archive entry: {rel}"));
+        }
+
+        let staged_path = commit_path_inside_root(&stage_dir, &rel)?;
+        write_file_atomic_durable(&staged_path, &content, 0o600)
+            .map_err(|e| format!("stage {rel}: {e}"))?;
+        let digest = sha256_hex(&content);
+        extracted_files.insert(rel, (staged_path, content.len() as u64, digest));
+    }
+
+    let manifest_raw = manifest_bytes
+        .ok_or_else(|| "backup archive is missing manifest.json".to_string())?;
+    let manifest: BackupManifest = serde_json::from_slice(&manifest_raw)
+        .map_err(|e| format!("parse manifest.json: {e}"))?;
+    if manifest.format_version != BACKUP_FORMAT_VERSION {
+        return Err(format!(
+            "unsupported backup format_version {}",
+            manifest.format_version
+        ));
+    }
+
+    let mut manifested_paths = BTreeSet::new();
+    for item in &manifest.files {
+        if !manifested_paths.insert(item.path.clone()) {
+            return Err(format!("duplicate path in manifest.json: {}", item.path));
+        }
+        let Some((_, actual_size, actual_sha)) = extracted_files.get(&item.path) else {
+            return Err(format!(
+                "manifest lists missing file {}",
+                item.path
+            ));
+        };
+        if *actual_size != item.size || *actual_sha != item.sha256 {
+            return Err(format!(
+                "manifest SHA-256 mismatch for {}",
+                item.path
+            ));
+        }
+    }
+    for rel in extracted_files.keys() {
+        if !manifested_paths.contains(rel) {
+            return Err(format!("archive contains unmanifested file {rel}"));
+        }
+    }
+
+    let mut restored_files = 0usize;
+    for (rel, (staged_path, _, _)) in &extracted_files {
+        let bytes = fs::read(staged_path)
+            .map_err(|e| format!("read staged {rel}: {e}"))?;
+        if rel == "config/home-companion.toml" {
+            if let Some(cfg_dst) = config_restore_path {
+                write_file_atomic_durable(cfg_dst, &bytes, 0o600)
+                    .map_err(|e| format!("restore {}: {e}", cfg_dst.display()))?;
+                restored_files += 1;
+            }
+            continue;
+        }
+        if let Some(state_rel) = rel.strip_prefix("state/") {
+            let dst = commit_path_inside_root(state_dir, state_rel)?;
+            if state_rel == "cameras.db" {
+                for suffix in ["-wal", "-shm"] {
+                    if let Ok(sidecar) = append_suffix(&dst, suffix) {
+                        let _ = fs::remove_file(sidecar);
+                    }
+                }
+            }
+            let mode = mode_for_archive_path(rel);
+            write_file_atomic_durable(&dst, &bytes, mode)
+                .map_err(|e| format!("restore {state_rel}: {e}"))?;
+            restored_files += 1;
+        }
+    }
+
+    Ok(RestoreSummary {
+        format_version: manifest.format_version,
+        created_at_unix: manifest.created_at_unix,
+        restored_files,
+        include_packs: manifest.include_packs,
+        restart_recommended: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn build_custom_encrypted_archive(
+        raw_key: &[u8; 32],
+        entries: &[(&str, tar::EntryType, &[u8], Option<&str>)],
+    ) -> Vec<u8> {
+        let gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        for (path, kind, data, link_target) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_mode(0o644);
+            header.set_mtime(1_700_000_000);
+            if let Some(target) = link_target {
+                header.set_size(0);
+                // Write raw path directly into header bytes to bypass tar crate's safe path check.
+                let mut raw = [0u8; 100];
+                let bytes = path.as_bytes();
+                raw[..bytes.len()].copy_from_slice(bytes);
+                header.as_gnu_mut().unwrap().name = raw;
+                let mut link_raw = [0u8; 100];
+                let lb = target.as_bytes();
+                link_raw[..lb.len()].copy_from_slice(lb);
+                header.as_gnu_mut().unwrap().linkname = link_raw;
+                header.set_cksum();
+                builder.append(&header, Cursor::new(&[][..])).unwrap();
+            } else {
+                header.set_size(data.len() as u64);
+                let mut raw = [0u8; 100];
+                let bytes = path.as_bytes();
+                raw[..bytes.len()].copy_from_slice(bytes);
+                header.as_gnu_mut().unwrap().name = raw;
+                header.set_cksum();
+                builder.append(&header, Cursor::new(*data)).unwrap();
+            }
+        }
+        let gz = builder.into_inner().unwrap();
+        let mut plaintext = gz.finish().unwrap();
+        let salt = [7u8; 16];
+        let nonce_bytes = [9u8; 12];
+        let key = derive_aead_key(raw_key, &salt).unwrap();
+        let mut header = Vec::with_capacity(HEADER_LEN);
+        header.extend_from_slice(BACKUP_MAGIC);
+        header.extend_from_slice(&salt);
+        header.extend_from_slice(&nonce_bytes);
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(&header[..HEADER_LEN]),
+            &mut plaintext,
+        )
+        .unwrap();
+        header.extend_from_slice(&plaintext);
+        header
+    }
+
+    #[test]
+    fn round_trip_export_and_restore_with_wal_db_prompts_and_packs() {
+        let src_dir = tempdir().unwrap();
+        let state = src_dir.path();
+        fs::write(state.join("settings.json"), br#"{"volume":55}"#).unwrap();
+        fs::write(state.join("settings.toml"), b"language = \"en\"\n").unwrap();
+        fs::create_dir_all(state.join("prompts")).unwrap();
+        fs::write(state.join("prompts/custom.md"), b"Be concise.").unwrap();
+        fs::create_dir_all(state.join("packs/sounds/rain")).unwrap();
+        fs::write(state.join("packs/sounds/rain/pack.toml"), b"id = \"rain\"\n").unwrap();
+        // Disposable files that must NEVER be archived.
+        fs::create_dir_all(state.join("update")).unwrap();
+        fs::write(state.join("update/blob.tar"), b"disposable").unwrap();
+        fs::write(state.join("settings.json.bak"), b"old-bak").unwrap();
+        fs::write(state.join("settings.json.tmp"), b"tmp").unwrap();
+
+        // Create a WAL-mode cameras.db with uncommitted WAL frames to verify VACUUM INTO.
+        let db_path = state.join("cameras.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             CREATE TABLE presets (id TEXT PRIMARY KEY, name TEXT);
+             INSERT INTO presets (id, name) VALUES ('p1', 'Front');",
+        )
+        .unwrap();
+
+        let cfg_src = src_dir.path().join("home-companion.toml");
+        fs::write(&cfg_src, b"[quack]\nenabled = true\n").unwrap();
+
+        let key = ensure_recovery_key(state).unwrap();
+        assert_eq!(key.len(), 43);
+        assert_eq!(ensure_recovery_key(state).unwrap(), key);
+
+        let opts = BackupOptions {
+            include_packs: true,
+            config_path: Some(cfg_src.clone()),
+        };
+        let exported = export_encrypted_backup(state, &opts).unwrap();
+        assert!(exported.bytes.starts_with(BACKUP_MAGIC));
+        assert!(exported.file_count >= 5);
+
+        let dst_dir = tempdir().unwrap();
+        let dst_cfg = dst_dir.path().join("restored-home-companion.toml");
+        let summary = restore_encrypted_backup(
+            dst_dir.path(),
+            &exported.bytes,
+            &key,
+            Some(&dst_cfg),
+        )
+        .unwrap();
+        assert_eq!(summary.format_version, 1);
+        assert!(summary.include_packs);
+        assert!(summary.restart_recommended);
+        assert_eq!(
+            fs::read_to_string(dst_dir.path().join("settings.json")).unwrap(),
+            r#"{"volume":55}"#
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir.path().join("prompts/custom.md")).unwrap(),
+            "Be concise."
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir.path().join("packs/sounds/rain/pack.toml")).unwrap(),
+            "id = \"rain\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&dst_cfg).unwrap(),
+            "[quack]\nenabled = true\n"
+        );
+        assert!(!dst_dir.path().join("update/blob.tar").exists());
+        assert!(!dst_dir.path().join("settings.json.bak").exists());
+        assert!(!dst_dir.path().join("settings.json.tmp").exists());
+        assert!(!dst_dir.path().join("backup-recovery.key").exists());
+
+        let restored_conn = Connection::open(dst_dir.path().join("cameras.db")).unwrap();
+        let name: String = restored_conn
+            .query_row("SELECT name FROM presets WHERE id = 'p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "Front");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let s_mode = fs::metadata(dst_dir.path().join("settings.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let p_mode = fs::metadata(dst_dir.path().join("packs/sounds/rain/pack.toml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(s_mode, 0o600);
+            assert_eq!(p_mode, 0o644);
+        }
+    }
+
+    #[test]
+    fn wrong_key_and_tampered_ciphertext_fail_closed_without_modifying_state() {
+        let src_dir = tempdir().unwrap();
+        fs::write(src_dir.path().join("settings.json"), br#"{"volume":30}"#).unwrap();
+        let key = ensure_recovery_key(src_dir.path()).unwrap();
+        let exported = export_encrypted_backup(
+            src_dir.path(),
+            &BackupOptions::default(),
+        )
+        .unwrap();
+
+        let target_dir = tempdir().unwrap();
+        fs::write(target_dir.path().join("settings.json"), br#"{"volume":99}"#).unwrap();
+
+        let wrong_key = URL_SAFE_NO_PAD.encode([42u8; 32]);
+        assert!(
+            restore_encrypted_backup(target_dir.path(), &exported.bytes, &wrong_key, None)
+                .is_err()
+        );
+
+        let mut tampered = exported.bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(
+            restore_encrypted_backup(target_dir.path(), &tampered, &key, None).is_err()
+        );
+
+        assert_eq!(
+            fs::read_to_string(target_dir.path().join("settings.json")).unwrap(),
+            r#"{"volume":99}"#
+        );
+    }
+
+    #[test]
+    fn crafted_malicious_archives_are_rejected_without_touching_state() {
+        let dir = tempdir().unwrap();
+        let key_bytes = [11u8; 32];
+        let key = URL_SAFE_NO_PAD.encode(key_bytes);
+        fs::write(dir.path().join("settings.json"), br#"{"volume":50}"#).unwrap();
+
+        // 1. Path traversal `../escape`
+        let manifest_trav = serde_json::to_vec(&BackupManifest {
+            format_version: 1,
+            created_at_unix: 100,
+            include_packs: false,
+            content_etag: "abc".into(),
+            files: vec![ManifestFileEntry {
+                path: "../escape".into(),
+                size: 3,
+                sha256: sha256_hex(b"bad"),
+            }],
+        })
+        .unwrap();
+        let trav_blob = build_custom_encrypted_archive(
+            &key_bytes,
+            &[
+                ("manifest.json", tar::EntryType::Regular, &manifest_trav, None),
+                ("../escape", tar::EntryType::Regular, b"bad", None),
+            ],
+        );
+        assert!(restore_encrypted_backup(dir.path(), &trav_blob, &key, None).is_err());
+
+        // 2. Symlink entry
+        let manifest_sym = serde_json::to_vec(&BackupManifest {
+            format_version: 1,
+            created_at_unix: 100,
+            include_packs: false,
+            content_etag: "abc".into(),
+            files: vec![],
+        })
+        .unwrap();
+        let sym_blob = build_custom_encrypted_archive(
+            &key_bytes,
+            &[
+                ("manifest.json", tar::EntryType::Regular, &manifest_sym, None),
+                ("state/link", tar::EntryType::Symlink, &[], Some("/etc/passwd")),
+            ],
+        );
+        assert!(restore_encrypted_backup(dir.path(), &sym_blob, &key, None).is_err());
+
+        // 3. Manifest SHA-256 mismatch
+        let manifest_bad_sha = serde_json::to_vec(&BackupManifest {
+            format_version: 1,
+            created_at_unix: 100,
+            include_packs: false,
+            content_etag: "abc".into(),
+            files: vec![ManifestFileEntry {
+                path: "state/settings.json".into(),
+                size: 4,
+                sha256: sha256_hex(b"good"),
+            }],
+        })
+        .unwrap();
+        let sha_blob = build_custom_encrypted_archive(
+            &key_bytes,
+            &[
+                ("manifest.json", tar::EntryType::Regular, &manifest_bad_sha, None),
+                ("state/settings.json", tar::EntryType::Regular, b"evil", None),
+            ],
+        );
+        assert!(restore_encrypted_backup(dir.path(), &sha_blob, &key, None).is_err());
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("settings.json")).unwrap(),
+            r#"{"volume":50}"#
+        );
+    }
+
+    #[test]
+    fn etag_is_stable_across_exports_and_changes_on_mutation() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), br#"{"volume":65}"#).unwrap();
+        let opts = BackupOptions::default();
+
+        let etag1 = compute_backup_etag(dir.path(), &opts).unwrap();
+        let etag2 = compute_backup_etag(dir.path(), &opts).unwrap();
+        assert_eq!(etag1, etag2);
+
+        let exported = export_encrypted_backup(dir.path(), &opts).unwrap();
+        assert_eq!(exported.etag, etag1);
+        let etag_after_export = compute_backup_etag(dir.path(), &opts).unwrap();
+        assert_eq!(etag_after_export, etag1);
+
+        let status = backup_status(dir.path(), &opts).unwrap();
+        assert!(status.recovery_key_initialized);
+        assert_eq!(status.content_etag, etag1);
+        assert!(status.last_backup_at_unix.is_some());
+
+        // Same byte length, different content -> must change ETag!
+        fs::write(dir.path().join("settings.json"), br#"{"volume":70}"#).unwrap();
+        let etag_changed = compute_backup_etag(dir.path(), &opts).unwrap();
+        assert_ne!(etag_changed, etag1);
+    }
+
+    #[test]
+    fn include_packs_false_excludes_packs() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), br#"{"volume":50}"#).unwrap();
+        fs::create_dir_all(dir.path().join("packs/characters/hero")).unwrap();
+        fs::write(dir.path().join("packs/characters/hero/character.toml"), b"id = \"hero\"\n").unwrap();
+        let key = ensure_recovery_key(dir.path()).unwrap();
+
+        let exported = export_encrypted_backup(
+            dir.path(),
+            &BackupOptions {
+                include_packs: false,
+                config_path: None,
+            },
+        )
+        .unwrap();
+        assert!(!exported.include_packs);
+        assert_eq!(exported.file_count, 1);
+
+        let dst = tempdir().unwrap();
+        let summary = restore_encrypted_backup(dst.path(), &exported.bytes, &key, None).unwrap();
+        assert!(!summary.include_packs);
+        assert!(!dst.path().join("packs/characters/hero/character.toml").exists());
+    }
+
+    #[test]
+    fn rotate_and_verify_pull_token() {
+        let dir = tempdir().unwrap();
+        assert!(!verify_pull_token(dir.path(), "anything"));
+        let tok1 = rotate_pull_token(dir.path()).unwrap();
+        assert!(verify_pull_token(dir.path(), &tok1));
+        assert!(!verify_pull_token(dir.path(), "wrong-token"));
+
+        let tok2 = rotate_pull_token(dir.path()).unwrap();
+        assert_ne!(tok1, tok2);
+        assert!(!verify_pull_token(dir.path(), &tok1));
+        assert!(verify_pull_token(dir.path(), &tok2));
+    }
+
+    #[test]
+    fn write_file_atomic_durable_with_bak_preserves_prior_good_bytes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        write_file_atomic_durable_with_bak(&path, br#"{"v":1}"#, 0o600).unwrap();
+        let bak = backup_sidecar_path(&path).unwrap();
+        assert!(!bak.exists());
+
+        write_file_atomic_durable_with_bak(&path, br#"{"v":2}"#, 0o600).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), br#"{"v":2}"#);
+        assert_eq!(fs::read(&bak).unwrap(), br#"{"v":1}"#);
+    }
+}

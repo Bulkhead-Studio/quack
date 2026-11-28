@@ -606,15 +606,8 @@ impl MusicAccountStore {
     fn persist_locked(&self, accounts: &[MusicAccount]) -> Result<(), MusicError> {
         let payload =
             serde_json::to_string_pretty(accounts).map_err(|e| MusicError::Storage(e.to_string()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, payload.as_bytes()).map_err(|e| MusicError::Storage(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &self.path).map_err(|e| MusicError::Storage(e.to_string()))?;
-        Ok(())
+        crate::backup::write_file_atomic_durable(&self.path, payload.as_bytes(), 0o600)
+            .map_err(|e| MusicError::Storage(e.to_string()))
     }
 }
 

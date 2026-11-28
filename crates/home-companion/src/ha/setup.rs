@@ -313,9 +313,8 @@ impl State {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, path)
+        let bytes = serde_json::to_vec_pretty(self)?;
+        quack_agent::backup::write_file_atomic_durable(path, &bytes, 0o600)
     }
 }
 
