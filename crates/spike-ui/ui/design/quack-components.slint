@@ -74,11 +74,39 @@ export component QuackCornerButton inherits Rectangle {
 // Single obsidian split-flap tile for the Flip Clock face.
 // Uses solid rounded upper/lower halves instead of a clipped gradient so software & GPU renderers
 // both produce razor-clean rounded corners with zero corner bleed.
+// Every clip: true container keeps border-radius: 0px so FemtoVG uses zero-allocation scissor clipping.
 export component QuackFlipTile inherits Rectangle {
     in property <string> digits: "07";
     in property <bool> compact-stage: false;
     in property <bool> stacked-portrait: false;
     in property <bool> still: false;
+    in property <bool> gpu-transforms: false;
+    in property <float> debug-flip-t: -1.0;
+    in property <string> debug-prev-digits: "";
+
+    property <string> prev-digits: root.digits;
+    property <string> shown-digits: root.digits;
+    property <bool> flipping: false;
+    property <float> flip-t: 1.0;
+    property <bool> debug-active: root.debug-flip-t >= 0.0 && root.debug-flip-t < 0.999;
+    property <float> active-t: root.debug-active ? clamp(root.debug-flip-t, 0.0, 1.0) : root.flip-t;
+    property <bool> is-flipping: !root.still && (root.debug-active || (root.flipping && root.flip-t < 0.999));
+    property <string> from-digits: (root.debug-active && root.debug-prev-digits != "") ? root.debug-prev-digits : root.prev-digits;
+    property <string> to-digits: root.shown-digits;
+
+    property <length> inner-w: root.width - 4px;
+    property <length> mid-y: round(root.height / 2 / 1px) * 1px;
+    property <length> top-h: root.mid-y - 3px;
+    property <length> bot-y: root.mid-y + 2px;
+    property <length> bot-h: root.height - root.bot-y - 2px;
+    property <length> inner-r: max(0px, root.border-radius - 2px);
+
+    property <float> p1: clamp(root.active-t * 2.0, 0.0, 1.0);
+    property <float> e1: root.p1 * root.p1;
+    property <float> scale1: max(0.02, cos(root.e1 * 90deg));
+    property <float> p2: clamp((root.active-t - 0.5) * 2.0, 0.0, 1.0);
+    property <float> e2: 1.0 - (1.0 - root.p2) * (1.0 - root.p2);
+    property <float> scale2: max(0.02, cos((1.0 - root.e2) * 90deg));
 
     width: root.stacked-portrait ? 316px : root.compact-stage ? 210px : 248px;
     height: root.stacked-portrait ? 236px : root.compact-stage ? 194px : 228px;
@@ -86,6 +114,46 @@ export component QuackFlipTile inherits Rectangle {
     background: #101218;
     border-width: 1.5px;
     border-color: #262420;
+
+    changed digits => {
+        if (root.still || root.digits == root.shown-digits) {
+            root.prev-digits = root.digits;
+            root.shown-digits = root.digits;
+            root.flipping = false;
+            flip-kick.running = false;
+            root.flip-t = 1.0;
+        } else {
+            root.prev-digits = root.shown-digits;
+            root.shown-digits = root.digits;
+            root.flipping = true;
+            flip-kick.running = true;
+            root.flip-t = 0.0;
+        }
+    }
+
+    changed still => {
+        if (root.still) {
+            root.prev-digits = root.digits;
+            root.shown-digits = root.digits;
+            root.flipping = false;
+            flip-kick.running = false;
+            root.flip-t = 1.0;
+        }
+    }
+
+    flip-kick := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.flip-t = 1.0;
+        }
+    }
+
+    animate flip-t {
+        duration: (root.still || !root.flipping || flip-kick.running) ? 0ms : 440ms;
+        easing: linear;
+    }
 
     animate width {
         duration: root.still ? 0ms : 320ms;
@@ -100,42 +168,325 @@ export component QuackFlipTile inherits Rectangle {
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
-    // Subtle upper-flap obsidian lift (cleanly rounded inside border).
-    Rectangle {
-        x: 2px;
-        y: 2px;
-        width: parent.width - 4px;
-        height: round(parent.height / 2 / 1px) * 1px - 3px;
-        border-top-left-radius: parent.border-radius - 2px;
-        border-top-right-radius: parent.border-radius - 2px;
-        background: #14161f;
+    // Resting state (unchanged, zero extra clip/layer cost when idle).
+    if !root.is-flipping: Rectangle {
+        width: root.width;
+        height: root.height;
+
+        // Subtle upper-flap obsidian lift (cleanly rounded inside border).
+        Rectangle {
+            x: 2px;
+            y: 2px;
+            width: root.inner-w;
+            height: root.top-h;
+            border-top-left-radius: root.inner-r;
+            border-top-right-radius: root.inner-r;
+            background: #14161f;
+        }
+
+        // Subtle lower-flap deeper obsidian plate.
+        Rectangle {
+            x: 2px;
+            y: root.bot-y;
+            width: root.inner-w;
+            height: root.bot-h;
+            border-bottom-left-radius: root.inner-r;
+            border-bottom-right-radius: root.inner-r;
+            background: #0c0e14;
+        }
+
+        Text {
+            width: root.width;
+            height: root.height;
+            text: root.shown-digits;
+            font-family: "Inter Tnum";
+            font-size: root.compact-stage ? 126px : 152px;
+            font-weight: 300;
+            letter-spacing: -3px;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
 
-    // Subtle lower-flap deeper obsidian plate.
-    Rectangle {
-        x: 2px;
-        y: round(parent.height / 2 / 1px) * 1px + 2px;
-        width: parent.width - 4px;
-        height: parent.height - self.y - 2px;
-        border-bottom-left-radius: parent.border-radius - 2px;
-        border-bottom-right-radius: parent.border-radius - 2px;
-        background: #0c0e14;
+    // Active split-flap transition state.
+    if root.is-flipping: Rectangle {
+        width: root.width;
+        height: root.height;
+
+        // 1. Static Upper Half (reveals incoming to-digits).
+        Rectangle {
+            x: 2px;
+            y: 2px;
+            width: root.inner-w;
+            height: root.top-h;
+            clip: true;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #14161f;
+            }
+
+            Text {
+                x: -2px;
+                y: -2px;
+                width: root.width;
+                height: root.height;
+                text: root.to-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #000000.with-alpha(root.active-t < 0.5 ? 0.30 * (1.0 - root.p1) : 0.0);
+            }
+        }
+
+        // 2. Static Lower Half (holds outgoing from-digits under cast hinge shadow).
+        Rectangle {
+            x: 2px;
+            y: root.bot-y;
+            width: root.inner-w;
+            height: root.bot-h;
+            clip: true;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #0c0e14;
+            }
+
+            Text {
+                x: -2px;
+                y: -root.bot-y;
+                width: root.width;
+                height: root.height;
+                text: root.from-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #000000.with-alpha(root.active-t < 0.5 ? 0.52 * root.e1 : 0.52 * (1.0 - root.e2));
+            }
+        }
+
+        // 3a. Phase 1 Falling Upper Flap — FemtoVG GPU transform-scale-y path.
+        if root.active-t < 0.5 && root.gpu-transforms: Rectangle {
+            x: 2px;
+            y: 2px;
+            width: root.inner-w;
+            height: root.top-h;
+            clip: true;
+            transform-origin: { x: root.inner-w / 2, y: root.top-h };
+            transform-scale-y: root.scale1;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #14161f;
+            }
+
+            Text {
+                x: -2px;
+                y: -2px;
+                width: root.width;
+                height: root.height;
+                text: root.from-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #000000.with-alpha(0.45 * (1.0 - root.scale1));
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: #efe9df.with-alpha(0.14);
+            }
+        }
+
+        // 3b. Phase 1 Falling Upper Flap — software/headless clipped hinge-fold fallback.
+        if root.active-t < 0.5 && !root.gpu-transforms: Rectangle {
+            property <length> flap-h: max(2px, round(root.top-h * root.scale1 / 1px) * 1px);
+            property <length> bevel-inset: (root.top-h - self.flap-h) < root.inner-r ? (root.inner-r - (root.top-h - self.flap-h)) * 0.6 : 0px;
+            x: 2px;
+            y: 2px + root.top-h - self.flap-h;
+            width: root.inner-w;
+            height: self.flap-h;
+            clip: true;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #14161f;
+            }
+
+            Text {
+                x: -2px;
+                y: parent.flap-h - root.top-h - 2px;
+                width: root.width;
+                height: root.height;
+                text: root.from-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #000000.with-alpha(0.42 * (1.0 - root.scale1));
+            }
+
+            Rectangle {
+                x: parent.bevel-inset;
+                y: 0px;
+                width: parent.width - 2 * parent.bevel-inset;
+                height: 2px;
+                background: #d4ab63.with-alpha(0.28 * clamp((1.0 - root.scale1) * 16.0, 0.0, 1.0));
+            }
+        }
+
+        // 4a. Phase 2 Unfolding Lower Flap — FemtoVG GPU transform-scale-y path.
+        if root.active-t >= 0.5 && root.gpu-transforms: Rectangle {
+            x: 2px;
+            y: root.bot-y;
+            width: root.inner-w;
+            height: root.bot-h;
+            clip: true;
+            transform-origin: { x: root.inner-w / 2, y: 0px };
+            transform-scale-y: root.scale2;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #0c0e14;
+            }
+
+            Text {
+                x: -2px;
+                y: -root.bot-y;
+                width: root.width;
+                height: root.height;
+                text: root.to-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #efe9df.with-alpha(0.08 * (1.0 - root.scale2));
+            }
+        }
+
+        // 4b. Phase 2 Unfolding Lower Flap — software/headless clipped hinge-fold fallback.
+        if root.active-t >= 0.5 && !root.gpu-transforms: Rectangle {
+            property <length> flap-h: max(2px, round(root.bot-h * root.scale2 / 1px) * 1px);
+            property <length> bevel-inset: (root.bot-h - self.flap-h) < root.inner-r ? (root.inner-r - (root.bot-h - self.flap-h)) * 0.6 : 0px;
+            x: 2px;
+            y: root.bot-y;
+            width: root.inner-w;
+            height: self.flap-h;
+            clip: true;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #0c0e14;
+            }
+
+            Text {
+                x: -2px;
+                y: -root.bot-y;
+                width: root.width;
+                height: root.height;
+                text: root.to-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #efe9df.with-alpha(0.08 * (1.0 - root.scale2));
+            }
+
+            Rectangle {
+                x: parent.bevel-inset;
+                y: parent.height - 2px;
+                width: parent.width - 2 * parent.bevel-inset;
+                height: 2px;
+                background: #d4ab63.with-alpha(0.26 * (1.0 - root.scale2));
+            }
+        }
     }
 
-    Text {
-        width: parent.width;
-        height: parent.height;
-        text: root.digits;
-        font-family: "Inter Tnum";
-        font-size: root.compact-stage ? 126px : 152px;
-        font-weight: 300;
-        letter-spacing: -3px;
-        color: Theme.text;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    // Tactile split-flap horizontal seam across the middle of the tile.
+    // Tactile split-flap horizontal seam across the middle of the tile (drawn above resting & active flaps).
     Rectangle {
         x: 2px;
         y: round((parent.height - 3px) / 2 / 1px) * 1px;
@@ -167,6 +518,9 @@ export component QuackFlipClock inherits Rectangle {
     in property <bool> compact-stage: false;
     in property <bool> stacked: false;
     in property <bool> still: false;
+    in property <bool> gpu-transforms: false;
+    in property <float> debug-flip-t: -1.0;
+    in property <string> debug-prev-minutes: "";
     // An opaque rectangle in this clock's coordinates. Its default empty area covers nothing.
     in property <FlipClockCover> opaque-cover;
 
@@ -200,6 +554,7 @@ export component QuackFlipClock inherits Rectangle {
         compact-stage: root.compact-stage;
         stacked-portrait: root.stacked;
         still: root.still;
+        gpu-transforms: root.gpu-transforms;
     }
 
     // Two subtle 8px separator dots centered between the hour and minute tiles (horizontal mode).
@@ -228,6 +583,9 @@ export component QuackFlipClock inherits Rectangle {
         compact-stage: root.compact-stage;
         stacked-portrait: root.stacked;
         still: root.still;
+        gpu-transforms: root.gpu-transforms;
+        debug-flip-t: root.debug-flip-t;
+        debug-prev-digits: root.debug-prev-minutes;
     }
 }
 
@@ -634,6 +992,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
     in-out property <bool> show-date: true;
     in-out property <bool> use-24h: true;
     in property <bool> still: false;
+    in property <bool> gpu-transforms: false;
     callback clock-face-changed(string);
     callback show-date-changed(bool);
     callback use-24h-changed(bool);
@@ -829,6 +1188,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 minutes: root.clock-minutes;
                 compact-stage: true;
                 still: root.still;
+                gpu-transforms: root.gpu-transforms;
             }
 
             // Live Face 2: Analog

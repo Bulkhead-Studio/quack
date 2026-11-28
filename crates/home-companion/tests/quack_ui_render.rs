@@ -2032,3 +2032,137 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
     }
     w.set_wake_enroll(&WakeEnrollView::default());
 }
+
+#[test]
+fn render_flip_card_transition_frames() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    render_flip_frames(&prepared.screen, &out_dir);
+}
+
+fn render_flip_frames(w: &impl Screen, out_dir: &Path) {
+    w.clear_sounds_fullbleed();
+    w.set_night(false, "", false);
+    w.set_cards(&[]);
+    w.set_character_visible(false);
+    w.set_clock_face("flip");
+    w.set_page("home");
+    w.set_state("home");
+    w.set_still(true);
+    w.set_clock("07:25");
+    w.set_still(false);
+
+    let key_ts = [0.0_f32, 0.25, 0.50, 0.75, 1.0];
+    let mut frames = Vec::with_capacity(key_ts.len());
+    for &t in &key_ts {
+        w.set_flip_debug(t, "24");
+        let snap = w.window().take_snapshot().expect("snapshot flip frame");
+        assert_eq!((snap.width(), snap.height()), (1280, 800));
+        frames.push(snap);
+    }
+
+    // Build a 5-panel horizontal cropped contact strip of the Flip Clock region (x=340..940, y=130..400).
+    let crop_x = 340usize;
+    let crop_y = 130usize;
+    let crop_w = 600usize;
+    let crop_h = 270usize;
+    let gap = 8usize;
+    let strip_w = crop_w * key_ts.len() + gap * (key_ts.len() - 1);
+    let mut strip = vec![0u8; strip_w * crop_h * 4];
+    for (idx, frame) in frames.iter().enumerate() {
+        let src = frame.as_slice();
+        let src_w = frame.width() as usize;
+        let dst_x0 = idx * (crop_w + gap);
+        for y in 0..crop_h {
+            for x in 0..crop_w {
+                let p = src[(crop_y + y) * src_w + (crop_x + x)];
+                let di = (y * strip_w + dst_x0 + x) * 4;
+                strip[di] = p.r;
+                strip[di + 1] = p.g;
+                strip[di + 2] = p.b;
+                strip[di + 3] = p.a;
+            }
+        }
+    }
+    let strip_path = out_dir.join("flip-transition-strip.png");
+    let file = std::fs::File::create(&strip_path)
+        .unwrap_or_else(|e| panic!("create {}: {e}", strip_path.display()));
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), strip_w as u32, crop_h as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().expect("png header");
+    writer.write_image_data(&strip).expect("png data");
+
+    // Resting frame (debug disabled) and still=true guard frame.
+    w.set_flip_debug(-1.0, "");
+    let resting = w.window().take_snapshot().expect("snapshot resting");
+
+    w.set_still(true);
+    w.set_flip_debug(0.25, "24");
+    let still_guard = w.window().take_snapshot().expect("snapshot still guard");
+
+    let count_diff_minutes_tile =
+        |a: &SharedPixelBuffer<Rgba8Pixel>, b: &SharedPixelBuffer<Rgba8Pixel>, min_delta: u8| -> usize {
+            // Right tile (minutes) in unstacked landscape 1280x800: x=658..906, y=152..380.
+            let sa = a.as_slice();
+            let sb = b.as_slice();
+            let mut changed = 0usize;
+            for y in 152..380usize {
+                for x in 658..906usize {
+                    let pa = sa[y * 1280 + x];
+                    let pb = sb[y * 1280 + x];
+                    if pa.r.abs_diff(pb.r) >= min_delta
+                        || pa.g.abs_diff(pb.g) >= min_delta
+                        || pa.b.abs_diff(pb.b) >= min_delta
+                    {
+                        changed += 1;
+                    }
+                }
+            }
+            changed
+        };
+
+    // 1. Frame t=0.25 differs meaningfully from t=0.0 AND t=1.0 (Phase 1 upper flap actively folding).
+    assert!(
+        count_diff_minutes_tile(&frames[1], &frames[0], 2) > 400,
+        "t=0.25 must differ meaningfully from t=0.0"
+    );
+    assert!(
+        count_diff_minutes_tile(&frames[1], &frames[4], 8) > 800,
+        "t=0.25 must differ meaningfully from t=1.0"
+    );
+
+    // 2. Frame t=0.75 differs meaningfully from t=0.0 AND t=1.0 (Phase 2 lower flap actively unfolding).
+    assert!(
+        count_diff_minutes_tile(&frames[3], &frames[0], 8) > 800,
+        "t=0.75 must differ meaningfully from t=0.0"
+    );
+    assert!(
+        count_diff_minutes_tile(&frames[3], &frames[4], 2) > 400,
+        "t=0.75 must differ meaningfully from t=1.0"
+    );
+
+    // Also verify midpoint (t=0.50) has upper "25" and lower "24", differing from both 07:24 and 07:25.
+    assert!(
+        count_diff_minutes_tile(&frames[2], &frames[0], 20) > 600
+            && count_diff_minutes_tile(&frames[2], &frames[4], 20) > 600,
+        "t=0.50 midpoint must show split 25/24 differing from both 24 and 25"
+    );
+
+    // 3. Frame t=1.0 equals resting frame pixel-for-pixel.
+    assert_eq!(
+        frames[4].as_bytes(),
+        resting.as_bytes(),
+        "t=1.0 must match resting frame pixel-for-pixel"
+    );
+
+    // 4. With still(true), debug t=0.25 stays pixel-identical to resting 07:25.
+    assert_eq!(
+        still_guard.as_bytes(),
+        resting.as_bytes(),
+        "still(true) must suppress split-flap animation"
+    );
+}

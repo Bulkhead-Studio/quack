@@ -543,6 +543,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_mouth(&self, x: f32, y: f32, w: f32, h: f32);
     fn set_clock(&self, s: &str);
     fn get_clock(&self) -> String;
+    fn set_gpu_renderer(&self, gpu: bool);
+    fn set_flip_debug(&self, t: f32, prev_minutes: &str);
     fn set_date(&self, s: &str);
     /// The weather on the date line: (Home Assistant's condition, its words, "14°"); `None`
     /// removes it.
@@ -1540,6 +1542,13 @@ macro_rules! impl_screen {
             }
             fn get_clock(&self) -> String {
                 $m::CompanionWindow::get_clock(self).into()
+            }
+            fn set_gpu_renderer(&self, gpu: bool) {
+                $m::CompanionWindow::set_gpu_renderer(self, gpu)
+            }
+            fn set_flip_debug(&self, t: f32, prev_minutes: &str) {
+                $m::CompanionWindow::set_flip_debug_t(self, t);
+                $m::CompanionWindow::set_flip_debug_prev_minutes(self, prev_minutes.into());
             }
             fn set_date(&self, s: &str) {
                 $m::CompanionWindow::set_date(self, s.into())

@@ -249,6 +249,7 @@ pub fn prepare_fb(
     window.set_size(out.window_size());
     let screen =
         <super::sw::CompanionWindow as Screen>::create().map_err(|e| format!("window: {e}"))?;
+    screen.set_gpu_renderer(false);
     Ok(Prepared {
         screen,
         kind,
@@ -297,6 +298,7 @@ pub fn prepare_gpu(rotation: u32) -> Result<Prepared<super::gpu::CompanionWindow
         .map_err(|e| format!("linuxkms + femtovg: {e}"))?;
     let screen = <super::gpu::CompanionWindow as Screen>::create()
         .map_err(|e| format!("linuxkms + femtovg window: {e}"))?;
+    screen.set_gpu_renderer(true);
     let size = screen.window().size();
     let panel_size = panel_size().unwrap_or_else(|| {
         if rotation % 180 == 90 {

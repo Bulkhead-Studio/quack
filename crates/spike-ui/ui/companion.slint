@@ -814,6 +814,9 @@ export component CompanionWindow inherits Window {
     in-out property <string> clock-face: "minimal";
     in property <string> clock-hours: "07";
     in property <string> clock-minutes: "24";
+    in property <bool> gpu-renderer: false;
+    in property <float> flip-debug-t: -1.0;
+    in property <string> flip-debug-prev-minutes: "";
     in-out property <bool> clock-editor-open: false;
     in-out property <bool> clock-show-date: true;
     in-out property <bool> clock-24h: true;
@@ -2146,6 +2149,9 @@ export component CompanionWindow inherits Window {
             compact-stage: root.stage-active;
             stacked: root.portrait && !root.stage-active;
             still: root.is-night || root.still;
+            gpu-transforms: root.gpu-renderer;
+            debug-flip-t: root.flip-debug-t;
+            debug-prev-minutes: root.flip-debug-prev-minutes;
             opaque-cover: self.has-opaque-cover ? {
                 left: control.x - home-view.x - self.x,
                 top: -self.y,
@@ -6769,6 +6775,7 @@ export component CompanionWindow inherits Window {
         show-date <=> root.clock-show-date;
         use-24h <=> root.clock-24h;
         still: root.is-night || root.still;
+        gpu-transforms: root.gpu-renderer;
         clock-face-changed(face) => {
             root.quack-clock-face-changed(face);
         }
