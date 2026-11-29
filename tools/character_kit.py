@@ -447,6 +447,12 @@ def validate_character(char_dir: Path, *, installed: bool = False) -> Tuple[bool
             errors.append(f"Unstripped raw source files in installed pack: {raws}")
         if (char_dir / "art").exists():
             errors.append("Unshipped art/ directory present in installed pack")
+        legacy_personas = sorted(p.name for p in char_dir.glob("persona.*.md"))
+        if legacy_personas:
+            errors.append(
+                f"Legacy localized persona files present in installed pack: {legacy_personas} "
+                "(consolidate to a single persona.md with no language code)"
+            )
 
     if (char_dir / "rig.json").is_file():
         import rig_character
@@ -483,9 +489,10 @@ def install_character(char_dir: Path, target_root: Path, *, builtin: bool = Fals
     shutil.copy2(char_dir / "character.toml", dest / "character.toml")
     if (char_dir / "README.md").is_file():
         shutil.copy2(char_dir / "README.md", dest / "README.md")
-    for persona_file in sorted(char_dir.glob("persona.*.md")):
-        if persona_file.is_file():
-            shutil.copy2(persona_file, dest / persona_file.name)
+    if (char_dir / "persona.md").is_file():
+        shutil.copy2(char_dir / "persona.md", dest / "persona.md")
+    elif (char_dir / "persona.en.md").is_file():
+        shutil.copy2(char_dir / "persona.en.md", dest / "persona.md")
 
     (dest / "poses").mkdir()
     for p in sorted((char_dir / "poses").glob("*.png")):

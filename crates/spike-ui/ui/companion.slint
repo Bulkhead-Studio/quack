@@ -836,6 +836,7 @@ export component CompanionWindow inherits Window {
     in property <bool> presence-auto-sync: true;
     callback presence-auto-sync-changed(bool);
     callback family-group-toggled(string, bool);
+    callback character-lead-selected(string);
     in property <int> quack-settings-revision: 4;
     in property <bool> quack-settings-can-undo: true;
     callback quack-clock-face-changed(string);
@@ -2676,6 +2677,9 @@ export component CompanionWindow inherits Window {
             talk-label: root.t.talk;
             character-selected(id) => {
                 root.character-switch-requested(id);
+            }
+            character-lead-selected(id) => {
+                root.character-lead-selected(id);
             }
             family-group-toggled(id, included) => {
                 root.family-group-toggled(id, included);

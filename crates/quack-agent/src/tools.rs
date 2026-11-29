@@ -1139,11 +1139,15 @@ impl QuackRuntime {
                 None
             }
         };
+        let lead_character = settings.effective_lead_character_id().to_string();
+        let lead_character_persona = self.ctx.characters.load_persona(&lead_character);
         let snap = PromptContextSnapshot {
             local_time: Local::now().to_rfc3339(),
             active_app: settings.active_app,
             clock_face: settings.clock_face.as_str().to_string(),
             active_character: settings.active_character_id,
+            lead_character,
+            lead_character_persona,
             character_visible: settings.character_visible,
             focus_mode: settings.focus_mode,
             muted: settings.muted,
@@ -1177,8 +1181,9 @@ impl QuackRuntime {
             "timestamp": Utc::now().to_rfc3339(),
             "settings": settings,
             "stage_background": stage_background,
-            "characters": self.ctx.characters.list(
+            "characters": self.ctx.characters.list_with_lead(
                 &settings.active_character_id,
+                settings.effective_lead_character_id(),
                 settings.character_visible,
                 &settings.disabled_characters,
             ),
@@ -1565,6 +1570,21 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .get("active_character_id")
                             .and_then(Value::as_str)
                             .map(String::from),
+                        lead_character_id: match args.get("lead_character_id").and_then(Value::as_str) {
+                            Some(raw) => {
+                                let trimmed = raw.trim();
+                                if !trimmed.is_empty() && c.characters.get(trimmed).is_none() {
+                                    c.characters.refresh();
+                                    if c.characters.get(trimmed).is_none() {
+                                        return Err(tool_err(format!(
+                                            "lead character pack '{trimmed}' not found"
+                                        )));
+                                    }
+                                }
+                                Some(trimmed.to_string())
+                            }
+                            None => None,
+                        },
                         disabled_characters: None,
                         presence_auto_sync: args.get("presence_auto_sync").and_then(Value::as_bool),
                         custom_family_group,
@@ -1687,7 +1707,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         || patch.weather_fahrenheit.is_some();
                     let screensaver_scheduler_dirty = patch.screensaver_on_this_day.is_some()
                         || patch.screensaver_album_mix.is_some();
+                    let prev_lead = c.settings.get().effective_lead_character_id().to_string();
                     let updated = c.settings.patch(patch).map_err(tool_err)?;
+                    if updated.effective_lead_character_id() != prev_lead {
+                        c.sessions.clear_resume_token();
+                    }
                     if weather_location_dirty {
                         match (updated.weather_latitude, updated.weather_longitude) {
                             (Some(latitude), Some(longitude)) => {
@@ -1746,6 +1770,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "accent": { "type": "string", "enum": ["ivory", "sage", "glacier", "amber", "terracotta"], "description": "Curated hardware UI accent preset." },
                     "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                     "character_visible": { "type": "boolean", "description": "Toggle stage-left character visibility." },
+                    "lead_character_id": { "type": "string", "description": "Dedicated Assistant Lead voice & persona character ID (empty string reverts to active character)." },
                     "presence_auto_sync": { "type": "boolean", "description": "Use Home Assistant presence for Family Gathering." },
                     "custom_family_group": { "type": "array", "items": { "type": "string" }, "description": "Replace the pinned character IDs for Family Gathering." },
                     "character_order": { "type": "array", "items": { "type": "string" }, "description": "Back-to-front stage depth order of character IDs (index 0 = back)." },
@@ -2602,8 +2627,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     c.characters.refresh();
                     let s = c.settings.get();
-                    let items = c.characters.list(
+                    let lead_id = s.effective_lead_character_id().to_string();
+                    let lead_voice = c.characters.resolve_voice(
+                        &lead_id,
+                        crate::voice::GEMINI_LIVE_VOICES,
+                        crate::voice::DEFAULT_GEMINI_LIVE_VOICE,
+                    );
+                    let items = c.characters.list_with_lead(
                         &s.active_character_id,
+                        &lead_id,
                         s.character_visible,
                         &s.disabled_characters,
                     );
@@ -2612,6 +2644,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .effective_stage_background(&s.active_character_id, s.character_visible);
                     Ok(json!({
                         "active_id": s.active_character_id,
+                        "lead_id": lead_id,
+                        "lead_voice": lead_voice,
                         "visible": s.character_visible,
                         "stage_background": stage_bg,
                         "characters": items,
@@ -2644,27 +2678,76 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| tool_err("character.set requires id"))?;
                     let cur = c.settings.get();
+                    let prev_lead = cur.effective_lead_character_id().to_string();
+                    let lead_only = args
+                        .get("lead_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let expected_revision = args.get("expected_revision").and_then(Value::as_u64);
+
+                    if lead_only {
+                        let pack = c
+                            .characters
+                            .get(id)
+                            .ok_or_else(|| tool_err(format!("character pack '{id}' not found")))?;
+                        let updated = c
+                            .settings
+                            .patch(SettingsPatch {
+                                expected_revision,
+                                lead_character_id: Some(pack.id.clone()),
+                                ..Default::default()
+                            })
+                            .map_err(tool_err)?;
+                        if updated.effective_lead_character_id() != prev_lead {
+                            c.sessions.clear_resume_token();
+                        }
+                        let voice = c.characters.resolve_voice(
+                            &pack.id,
+                            crate::voice::GEMINI_LIVE_VOICES,
+                            crate::voice::DEFAULT_GEMINI_LIVE_VOICE,
+                        );
+                        return Ok(json!({
+                            "id": pack.id,
+                            "name": pack.name,
+                            "lead_id": updated.effective_lead_character_id(),
+                            "lead_voice": voice,
+                            "lead_only": true,
+                            "revision": updated.revision,
+                        }));
+                    }
+
                     let visible = args
                         .get("visible")
                         .and_then(Value::as_bool)
                         .unwrap_or(cur.character_visible);
-                    let expected_revision = args.get("expected_revision").and_then(Value::as_u64);
 
                     // Validate target pack exists BEFORE patching settings.
                     let switch = c.characters.activate(id, visible).map_err(tool_err)?;
+                    let next_lead = cur.lead_character_id.as_ref().map(|_| switch.id.clone());
                     let updated = c
                         .settings
                         .patch(SettingsPatch {
                             expected_revision,
                             active_character_id: Some(switch.id.clone()),
+                            lead_character_id: next_lead,
                             character_visible: Some(visible),
                             ..Default::default()
                         })
                         .map_err(tool_err)?;
+                    if updated.effective_lead_character_id() != prev_lead {
+                        c.sessions.clear_resume_token();
+                    }
+                    let lead_voice = c.characters.resolve_voice(
+                        updated.effective_lead_character_id(),
+                        crate::voice::GEMINI_LIVE_VOICES,
+                        crate::voice::DEFAULT_GEMINI_LIVE_VOICE,
+                    );
 
                     Ok(json!({
                         "id": switch.id,
                         "name": switch.name,
+                        "lead_id": updated.effective_lead_character_id(),
+                        "lead_voice": lead_voice,
                         "background": switch.background,
                         "effective_stage_background": switch.effective_stage_background,
                         "visible": switch.visible,
@@ -2681,6 +2764,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "properties": {
                 "id": { "type": "string", "description": "Character Pack id (e.g. alfred)." },
                 "visible": { "type": "boolean", "description": "Optional visibility toggle (characters default off on #000000)." },
+                "lead_only": { "type": "boolean", "description": "When true, only sets the Dedicated Assistant Lead voice & persona without altering the current stage group." },
                 "expected_revision": { "type": "integer", "description": "Optional optimistic revision check." }
             },
             "required": ["id"]

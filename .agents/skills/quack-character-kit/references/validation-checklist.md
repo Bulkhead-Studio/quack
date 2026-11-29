@@ -8,7 +8,7 @@ Every built-in pack under `characters/<id>/` is checked by `cargo test -p charac
 <id>/
   character.toml          # required
   README.md               # recommended (SPDX + summary)
-  persona.en.md           # recommended (spoken-voice persona; optional localized persona.<lang>.md)
+  persona.md              # recommended (single language-neutral spoken-voice persona; no persona.<lang>.md)
   poses/
     idle.png              # required, 1024x1024 8-bit RGB/RGBA on #03050d
     listening.png         # required, 1024x1024
@@ -31,7 +31,7 @@ Every built-in pack under `characters/<id>/` is checked by `cargo test -p charac
     sleep.webp            # MUST be fps_cap = 0 (single-frame still)
 ```
 
-**Do not include in installed packs:** `poses/*_raw.png`, retired floating props (`poses/dnd.png`, `poses/music.png`), legacy delta sheets (`animations/*.png`), or unshipped concept art (`art/`). System-default `grammar/`, `sounds/`, `wakeword/`, and `stopword/` live strictly on `characters/alfred/`.
+**Do not include in installed packs:** `poses/*_raw.png`, legacy localized `persona.<lang>.md` files (use unified `persona.md`), retired floating props (`poses/dnd.png`, `poses/music.png`), legacy delta sheets (`animations/*.png`), or unshipped concept art (`art/`). System-default `grammar/`, `sounds/`, `wakeword/`, and `stopword/` live strictly on `characters/alfred/`.
 
 ## Exact Pose Alignment Rules (`check_alignment`)
 
@@ -52,6 +52,7 @@ Every built-in pack under `characters/<id>/` is checked by `cargo test -p charac
 - Every `[crop_override.<state>]` rectangle has the **exact same height** as `crop` (`y1 - y0 == 1024`).
 - `[colors]` defines `background`, `idle`, `listening`, `thinking`, `speaking`, `error` as `"#rrggbb"`.
 - Phrases and `wake_word` use Latin-1 (`U+0020..U+00FF`) plus `…`, `–`, `—`, `•` (avoid curly quotes).
+- `[voice]` sets `prefer = [...]` with preferred provider voice names (include at least one Gemini Live voice from `Puck, Charon, Kore, Fenrir, Aoede, Leda, Orus, Zephyr` and optional OpenAI Realtime names); matched case-insensitively at voice-turn start when this character is the Main / Lead Voice Agent (`lead_character_id`).
 - `[presence]` sets `role` (`adult` 140–210 cm, `child` 50–150 cm, `pet` 25–160 cm, `extra` 100–280 cm), integer `height_cm`, and optional `sleep_scale` (`0 < s <= 1`).
 
 ## Streaming Transparent WebP Rig Rules (`rig.json` + `rig/*.webp`)

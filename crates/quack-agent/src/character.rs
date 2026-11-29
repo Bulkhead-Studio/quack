@@ -103,9 +103,17 @@ pub struct CharacterListItem {
     pub animations_count: usize,
     #[serde(default)]
     pub has_rig: bool,
+    #[serde(default)]
+    pub has_persona: bool,
+    #[serde(default)]
+    pub voices: Vec<String>,
+    #[serde(default)]
+    pub resolved_voice: String,
     pub thumb_path: Option<String>,
     pub enabled: bool,
     pub active: bool,
+    #[serde(default)]
+    pub is_lead: bool,
     pub visible: bool,
 }
 
@@ -198,23 +206,75 @@ impl CharacterCatalog {
         visible: bool,
         disabled: &BTreeSet<String>,
     ) -> Vec<CharacterListItem> {
+        self.list_with_lead(active_id, active_id, visible, disabled)
+    }
+
+    pub fn list_with_lead(
+        &self,
+        active_id: &str,
+        lead_id: &str,
+        visible: bool,
+        disabled: &BTreeSet<String>,
+    ) -> Vec<CharacterListItem> {
         self.packs
             .lock()
             .unwrap()
             .values()
-            .map(|p| CharacterListItem {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                background: p.background.clone(),
-                poses_count: p.poses_count,
-                animations_count: p.animations_count,
-                has_rig: p.has_rig,
-                thumb_path: p.thumb_path.clone(),
-                enabled: !disabled.contains(&p.id),
-                active: p.id == active_id,
-                visible: visible && p.id == active_id,
+            .map(|p| {
+                let resolved_voice = match_voice_preference(
+                    &p.voices,
+                    crate::voice::GEMINI_LIVE_VOICES,
+                    crate::voice::DEFAULT_GEMINI_LIVE_VOICE,
+                );
+                let has_persona =
+                    p.dir.join("persona.md").is_file() || p.dir.join("persona.en.md").is_file();
+                CharacterListItem {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    background: p.background.clone(),
+                    poses_count: p.poses_count,
+                    animations_count: p.animations_count,
+                    has_rig: p.has_rig,
+                    has_persona,
+                    voices: p.voices.clone(),
+                    resolved_voice,
+                    thumb_path: p.thumb_path.clone(),
+                    enabled: !disabled.contains(&p.id),
+                    active: p.id == active_id,
+                    is_lead: p.id == lead_id,
+                    visible: visible && p.id == active_id,
+                }
             })
             .collect()
+    }
+
+    /// Load a character pack's spoken persona brief (`persona.md`, falling back to legacy
+    /// `persona.en.md`), stripping HTML license comments and bounding size for prompt safety.
+    pub fn load_persona(&self, id: &str) -> Option<String> {
+        let dir = self.get(id)?.dir;
+        let raw = std::fs::read_to_string(dir.join("persona.md"))
+            .or_else(|_| std::fs::read_to_string(dir.join("persona.en.md")))
+            .ok()?;
+        let cleaned = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("<!--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(trimmed.chars().take(2048).collect())
+    }
+
+    /// Pick the first preferred voice from `character.toml` (`[voice] prefer`) that matches
+    /// the active voice provider's `supported` voice catalog (case-insensitive), falling back
+    /// to `fallback`.
+    pub fn resolve_voice(&self, id: &str, supported: &[&str], fallback: &str) -> String {
+        let Some(pack) = self.get(id) else {
+            return fallback.to_string();
+        };
+        match_voice_preference(&pack.voices, supported, fallback)
     }
 
     /// IDs of all installed characters that are currently enabled for rotation.
@@ -401,6 +461,19 @@ pub fn parse_character_pack(dir: &Path) -> Result<CharacterPack, String> {
     })
 }
 
+fn match_voice_preference(prefer: &[String], supported: &[&str], fallback: &str) -> String {
+    for want in prefer {
+        let want = want.trim();
+        if want.is_empty() {
+            continue;
+        }
+        if let Some(canon) = supported.iter().find(|s| s.eq_ignore_ascii_case(want)) {
+            return (*canon).to_string();
+        }
+    }
+    fallback.to_string()
+}
+
 fn count_rig_clips(rig_path: &Path) -> usize {
     let Ok(meta) = std::fs::symlink_metadata(rig_path) else {
         return 0;
@@ -499,5 +572,69 @@ mod tests {
         let pack_corrupt = parse_character_pack(&pack_dir).unwrap();
         assert!(pack_corrupt.has_rig);
         assert_eq!(pack_corrupt.animations_count, 0);
+    }
+
+    #[test]
+    fn loads_persona_md_with_legacy_fallback_and_resolves_voice_preferences() {
+        let dir = tempdir().unwrap();
+        let png = encode_solid_png(32, 32, [3, 5, 13]).unwrap();
+
+        let modern = dir.path().join("bramble");
+        std::fs::create_dir_all(modern.join("poses")).unwrap();
+        std::fs::write(modern.join("poses/idle.png"), &png).unwrap();
+        std::fs::write(
+            modern.join("character.toml"),
+            "format = 1\nid = \"bramble\"\nname = \"Bramble\"\n[colors]\nbackground = \"#03050d\"\n[voice]\nprefer = [\"onyx\", \"charon\", \"orus\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            modern.join("persona.md"),
+            "<!-- SPDX-License-Identifier: CC0-1.0 -->\nYou are Bramble, a gentle woodland storyteller.\n",
+        )
+        .unwrap();
+        std::fs::write(modern.join("persona.en.md"), "Legacy fallback should not win.").unwrap();
+
+        let legacy = dir.path().join("legacy");
+        std::fs::create_dir_all(legacy.join("poses")).unwrap();
+        std::fs::write(legacy.join("poses/idle.png"), &png).unwrap();
+        std::fs::write(
+            legacy.join("character.toml"),
+            "format = 1\nid = \"legacy\"\nname = \"Legacy\"\n[colors]\nbackground = \"#03050d\"\n[voice]\nprefer = [\"unknown_voice\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            legacy.join("persona.en.md"),
+            "<!-- SPDX-License-Identifier: CC0-1.0 -->\nYou are Legacy.\n",
+        )
+        .unwrap();
+
+        let catalog = CharacterCatalog::scan(dir.path());
+        assert_eq!(
+            catalog.load_persona("bramble").as_deref(),
+            Some("You are Bramble, a gentle woodland storyteller.")
+        );
+        assert_eq!(
+            catalog.load_persona("legacy").as_deref(),
+            Some("You are Legacy.")
+        );
+        assert_eq!(
+            catalog.resolve_voice("bramble", crate::voice::GEMINI_LIVE_VOICES, "Puck"),
+            "Charon"
+        );
+        assert_eq!(
+            catalog.resolve_voice("bramble", crate::voice::OPENAI_REALTIME_VOICES, "alloy"),
+            "onyx"
+        );
+        assert_eq!(
+            catalog.resolve_voice("legacy", crate::voice::GEMINI_LIVE_VOICES, "Puck"),
+            "Puck"
+        );
+
+        let listed = catalog.list_with_lead("legacy", "bramble", true, &BTreeSet::new());
+        let bramble_item = listed.iter().find(|i| i.id == "bramble").unwrap();
+        assert!(bramble_item.is_lead);
+        assert!(!bramble_item.active);
+        assert!(bramble_item.has_persona);
+        assert_eq!(bramble_item.resolved_voice, "Charon");
     }
 }

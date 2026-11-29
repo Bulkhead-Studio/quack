@@ -277,6 +277,12 @@ pub struct PromptContextSnapshot {
     pub active_app: String,
     pub clock_face: String,
     pub active_character: String,
+    /// Dedicated Assistant Lead character ID (voice & persona). Empty falls back to `active_character`.
+    #[serde(default)]
+    pub lead_character: String,
+    /// Active character's spoken persona brief (`characters/<lead>/persona.md`), if present.
+    #[serde(default)]
+    pub lead_character_persona: Option<String>,
     pub character_visible: bool,
     pub focus_mode: FocusMode,
     pub muted: bool,
@@ -348,9 +354,27 @@ impl PromptAssembler {
         let spoken_names = locale.spoken_language_display_names().join(", ");
         let spoken_codes = locale.spoken_languages.join(", ");
 
+        let lead_char = if snapshot.lead_character.trim().is_empty() {
+            snapshot.active_character.as_str()
+        } else {
+            snapshot.lead_character.as_str()
+        };
+
         let mut out = String::new();
         out.push_str("# Persona\n");
         out.push_str(persona.trim());
+        if let Some(char_persona) = snapshot
+            .lead_character_persona
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(&format!(
+                "\n\n## Lead Character ({})\n{}",
+                sanitize_text(lead_char, 64),
+                char_persona,
+            ));
+        }
         out.push_str("\n\n# Language & Locale\n");
         out.push_str(&format!(
             "- ui_language: {}\n- spoken_languages: {} ({})\n- follow_spoken_language: {}\n",
@@ -387,12 +411,13 @@ impl PromptAssembler {
         out.push_str("\n\n# Family Safety\n- This is a shared family countertop display used around children. Keep all spoken replies, stories, searches, and generated visuals/audio strictly family-safe (G/PG): never generate, describe, depict, or search for nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous/illegal instructions. If asked, decline calmly in one brief sentence.");
         out.push_str("\n\n# Live Device State\n");
         out.push_str(&format!(
-            "- session_started_at: {} (call `clock_now` for exact current local date/time)\n- active_app: {}\n- clock_face: {}\n- active_character: {} (visible={})\n- focus_mode: {}\n- muted: {}\n",
+            "- session_started_at: {} (call `clock_now` for exact current local date/time)\n- active_app: {}\n- clock_face: {}\n- active_character: {} (visible={})\n- lead_character: {}\n- focus_mode: {}\n- muted: {}\n",
             sanitize_text(&snapshot.local_time, 64),
             sanitize_text(&snapshot.active_app, 64),
             sanitize_text(&snapshot.clock_face, 64),
             sanitize_text(&snapshot.active_character, 64),
             snapshot.character_visible,
+            sanitize_text(lead_char, 64),
             snapshot.focus_mode.as_str(),
             snapshot.muted,
         ));
@@ -490,6 +515,8 @@ mod tests {
             active_app: "clock".into(),
             clock_face: "mint_light".into(),
             active_character: "alfred".into(),
+            lead_character: "alfred".into(),
+            lead_character_persona: None,
             character_visible: false,
             focus_mode: FocusMode::Off,
             muted: false,
@@ -524,10 +551,16 @@ mod tests {
             follow_spoken_language: true,
         };
         multi.wake_language_hint = Some("he".into());
+        multi.lead_character = "bramble".into();
+        multi.lead_character_persona =
+            Some("You are Bramble, a gentle woodland storyteller.".into());
         let multi_prompt = assembler.assemble(&multi, &mem, None);
         assert!(multi_prompt.contains("English, Hebrew (עברית), Russian (Русский)"));
         assert!(multi_prompt.contains("wake_language_hint: Hebrew (עברית) (he)"));
         assert!(multi_prompt.contains("[en, he, ru]"));
+        assert!(multi_prompt.contains("## Lead Character (bramble)"));
+        assert!(multi_prompt.contains("You are Bramble, a gentle woodland storyteller."));
+        assert!(multi_prompt.contains("- lead_character: bramble"));
     }
 
     #[test]

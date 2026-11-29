@@ -2720,9 +2720,10 @@ fn background(cfg: &SetupConfig, st: &mut State, at_start: bool, ev: &Sender<Set
     }
 }
 
-/// The agent's instructions: the character's persona (`persona.<lang>.md`, comments dropped)
-/// and how to use the tools, in the character's language (English if there is none), reading
-/// the memory state of the character `name` (ha/memory.rs).
+/// The agent's instructions: the character's persona (`persona.md`, falling back to legacy
+/// `persona.<lang>.md` / `persona.en.md`, comments dropped) and how to use the tools, in the
+/// character's language (English if there is none), reading the memory state of the character
+/// `name` (ha/memory.rs).
 pub fn agent_prompt(character_dir: &Path, language: &str, name: &str) -> String {
     let tools = match language {
         "it" => include_str!("agent-prompt.it.md"),
@@ -2730,9 +2731,13 @@ pub fn agent_prompt(character_dir: &Path, language: &str, name: &str) -> String 
         "de" => include_str!("agent-prompt.de.md"),
         _ => include_str!("agent-prompt.en.md"),
     };
-    let persona = [language, "en"]
-        .iter()
-        .find_map(|l| std::fs::read_to_string(character_dir.join(format!("persona.{l}.md"))).ok())
+    let persona = std::fs::read_to_string(character_dir.join("persona.md"))
+        .ok()
+        .or_else(|| {
+            [language, "en"]
+                .iter()
+                .find_map(|l| std::fs::read_to_string(character_dir.join(format!("persona.{l}.md"))).ok())
+        })
         .unwrap_or_default();
     let text = |t: &str| {
         t.lines()
@@ -2763,6 +2768,27 @@ mod tests {
         ));
         assert!(!prompt_is_ours(&ours, ""));
         assert!(!prompt_is_ours("You are a pirate.", ""));
+    }
+
+    #[test]
+    fn agent_prompt_prefers_unified_persona_md_over_legacy_localized() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("persona.en.md"),
+            "<!-- SPDX -->\nLegacy English persona.",
+        )
+        .unwrap();
+        let legacy = agent_prompt(dir.path(), "en", "Alfred");
+        assert!(legacy.contains("Legacy English persona."));
+
+        std::fs::write(
+            dir.path().join("persona.md"),
+            "<!-- SPDX-License-Identifier: CC0-1.0 -->\nUnified persona.",
+        )
+        .unwrap();
+        let unified = agent_prompt(dir.path(), "it", "Alfred");
+        assert!(unified.contains("Unified persona."));
+        assert!(!unified.contains("Legacy English persona."));
     }
     use std::collections::HashMap;
 
@@ -4088,8 +4114,8 @@ mod tests {
     fn the_agents_instructions() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters/alfred");
         let it = agent_prompt(&dir, "it", "Alfred");
-        assert!(it.starts_with("Sei Alfred"), "{it}");
-        assert!(it.contains("home_control") && !it.contains("<!--"));
+        assert!(it.starts_with("You are Alfred"), "{it}");
+        assert!(it.contains("Strumenti:") && it.contains("home_control") && !it.contains("<!--"));
         assert!(agent_prompt(&dir, "xx", "Alfred").contains("Tools:"));
         // P3: the memory state of the character, and Home Assistant's people.
         for l in ["en", "it", "nl", "de"] {
@@ -4105,12 +4131,12 @@ mod tests {
         let old = "Usa home_control.\n{{ state_attr('sensor.alfred_memoria', 'profile') or 'ancora niente' }}";
         assert!(prompt_is_ours(old, ""));
         let nl = agent_prompt(&dir, "nl", "Alfred");
-        assert!(nl.starts_with("Je bent Alfred"), "{nl}");
+        assert!(nl.starts_with("You are Alfred"), "{nl}");
         assert!(
             nl.contains("Hulpmiddelen:") && nl.contains("home_control") && !nl.contains("<!--")
         );
         let de = agent_prompt(&dir, "de", "Alfred");
-        assert!(de.starts_with("Du bist Alfred"), "{de}");
+        assert!(de.starts_with("You are Alfred"), "{de}");
         assert!(de.contains("Werkzeuge:") && de.contains("home_control") && !de.contains("<!--"));
     }
 

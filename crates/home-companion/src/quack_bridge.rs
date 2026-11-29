@@ -1212,13 +1212,25 @@ impl QuackApplianceController {
             }
 
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
+            let lead_id = runtime
+                .ctx
+                .settings
+                .get()
+                .effective_lead_character_id()
+                .to_string();
+            let voice = runtime.ctx.characters.resolve_voice(
+                &lead_id,
+                quack_agent::voice::GEMINI_LIVE_VOICES,
+                quack_agent::voice::DEFAULT_GEMINI_LIVE_VOICE,
+            );
             let system_instruction =
                 runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint.as_deref());
             let tools = voice_tool_definitions(&runtime);
+            log::info!("quack voice turn {turn_id}: lead={lead_id} voice={voice}");
             let cfg = VoiceSessionConfig {
                 model: model.clone(),
                 system_instruction,
-                voice: "Puck".to_string(),
+                voice,
                 tools,
                 manual_vad: false,
             };
@@ -2243,8 +2255,10 @@ impl QuackApplianceController {
             }
         }
 
-        let mut characters = ctx.characters.list(
+        let lead_id = settings.effective_lead_character_id().to_string();
+        let mut characters = ctx.characters.list_with_lead(
             &settings.active_character_id,
+            &lead_id,
             settings.character_visible,
             &settings.disabled_characters,
         );
@@ -2282,6 +2296,8 @@ impl QuackApplianceController {
                     bg: Color::from_rgb_u8(r, g, b),
                     thumb,
                     active: c.active,
+                    is_lead: c.is_lead,
+                    voice_name: c.resolved_voice,
                     enabled: c.enabled,
                     generating: false,
                     stage: String::new(),
@@ -2764,6 +2780,12 @@ impl QuackApplianceController {
                     "settings.patch",
                     json!({ "family_group_member": { "id": id, "included": included } }),
                 );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_character_lead_selected(move |id| {
+                c.invoke_touch("settings.patch", json!({ "lead_character_id": id }));
             });
         }
         {

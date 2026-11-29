@@ -217,6 +217,8 @@ pub struct CharacterTileView {
     pub bg: Color,
     pub thumb: Image,
     pub active: bool,
+    pub is_lead: bool,
+    pub voice_name: String,
     pub enabled: bool,
     pub generating: bool,
     pub stage: String,
@@ -845,6 +847,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_character_ready_text(&self, text: &str);
     fn on_presence_auto_sync_changed(&self, f: impl Fn(bool) + 'static);
     fn on_family_group_toggled(&self, f: impl Fn(String, bool) + 'static);
+    fn on_character_lead_selected(&self, f: impl Fn(String) + 'static);
     fn on_character_depth_move(&self, f: impl Fn(String, i32) + 'static);
     fn on_character_height_changed(&self, f: impl Fn(String, i32) + 'static);
     fn on_character_enabled_toggled(&self, f: impl Fn(String, bool) + 'static);
@@ -2656,6 +2659,8 @@ macro_rules! impl_screen {
                         bg: t.bg,
                         thumb: t.thumb.clone(),
                         active: t.active,
+                        is_lead: t.is_lead,
+                        voice_name: t.voice_name.as_str().into(),
                         enabled: t.enabled,
                         generating: t.generating,
                         stage: t.stage.as_str().into(),
@@ -2677,6 +2682,8 @@ macro_rules! impl_screen {
                                 && old.bg == rows[idx].bg
                                 && old.thumb == rows[idx].thumb
                                 && old.active == rows[idx].active
+                                && old.is_lead == rows[idx].is_lead
+                                && old.voice_name == rows[idx].voice_name
                                 && old.enabled == rows[idx].enabled
                                 && old.generating == rows[idx].generating
                                 && old.stage == rows[idx].stage
@@ -2707,6 +2714,8 @@ macro_rules! impl_screen {
                     bg: tile.bg,
                     thumb: tile.thumb,
                     active: tile.active,
+                    is_lead: tile.is_lead,
+                    voice_name: tile.voice_name.as_str().into(),
                     enabled: tile.enabled,
                     generating: tile.generating,
                     stage: tile.stage.as_str().into(),
@@ -2743,6 +2752,9 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::on_family_group_toggled(self, move |id, included| {
                     f(id.into(), included)
                 })
+            }
+            fn on_character_lead_selected(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_character_lead_selected(self, move |id| f(id.into()))
             }
             fn on_character_depth_move(&self, f: impl Fn(String, i32) + 'static) {
                 $m::CompanionWindow::on_character_depth_move(self, move |id, rank| f(id.into(), rank))

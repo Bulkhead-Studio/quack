@@ -14,7 +14,7 @@ pub struct Config {
     pub listen: String,
     /// Addresses allowed to connect (Home Assistant's); empty = anyone (tests only).
     pub allow: Vec<String>,
-    /// The character: its name and `persona.<lang>.md` (optional).
+    /// The character: its name and `persona.md` (optional, with legacy `persona.<lang>.md` fallback).
     pub character_dir: String,
     /// Language when Home Assistant does not say ("it", "en"); the language chosen on the body's
     /// screen (handed over with `ha.token`) wins.

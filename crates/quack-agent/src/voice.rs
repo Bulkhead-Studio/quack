@@ -41,6 +41,20 @@ pub use crate::voice_facade::ToolDefinition;
 /// Default Gemini Live model tested in the spike.
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-2.5-flash-native-audio-latest";
 
+/// Default fallback prebuilt voice name for Gemini Live sessions.
+pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Puck";
+
+/// Supported prebuilt voice names for Gemini Live native-audio sessions.
+pub const GEMINI_LIVE_VOICES: &[&str] = &[
+    "Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr",
+];
+
+/// Supported prebuilt voice names for OpenAI Realtime voice sessions.
+pub const OPENAI_REALTIME_VOICES: &[&str] = &[
+    "cedar", "onyx", "ash", "echo", "shimmer", "coral", "sage", "ballad", "verse", "alloy",
+    "marin",
+];
+
 /// 16 kHz mono PCM16 bytes per millisecond of audio.
 pub const PCM16_16K_BYTES_PER_MS: usize = 32;
 

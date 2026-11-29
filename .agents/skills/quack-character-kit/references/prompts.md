@@ -60,7 +60,9 @@ Derived directly from <path/to/poses/idle.png>: keep exact face, hair, outfit, a
 The character is joyfully playing <instrument> (or adopting a warm musical stance), with lighting and linework on the instrument matching the character. Zero detached floating music notes (or minimal notes only if not generating a Veo loop). Completely flat solid #03050d background, zero floor shadow, zero text.
 ```
 
-## 5. Spoken Voice Persona (`persona.en.md`)
+## 5. Spoken Voice Persona (`persona.md`)
+
+Use a single language-neutral `persona.md` (no `.en` or other language suffix). Modern multilingual voice models follow this brief in whatever language the household speaks; `quack-agent` injects it live whenever this character is selected as the Main / Lead Voice Agent.
 
 ```markdown
 <!-- SPDX-License-Identifier: CC0-1.0 -->

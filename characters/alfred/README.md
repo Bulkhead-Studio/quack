@@ -7,5 +7,5 @@ Alfred the butler — the first built-in character for Project Quack, illustrate
 
 - **Poses (`1024x1024` RGB):** `idle`, `listening`, `thinking`, `speaking`, `error`, plus optional `muted`, `offline` (deck chair), and `sleeping` (dimmed ~60%).
 - **Rig (`rig.json` + `rig/*.webp`):** 8 zero-slicing transparent WebP clips (`idle`, `listening`, `speaking` animated loops; `thinking`, `music`, `error`, `dnd`, `sleep` static stills).
-- **Personas:** `persona.{en,it,nl,de}.md`.
+- **Persona:** `persona.md`.
 - **System defaults:** Ships the default `grammar/`, `sounds/`, `wakeword/`, and `stopword/` packs (whose individual licenses live alongside their models).

@@ -429,14 +429,25 @@
     const list = charsData.characters || [];
     list.forEach((c) => {
       const card = document.createElement("div");
-      card.className = "char-card" + (c.active ? " active" : "");
+      card.className = "char-card" + (c.is_lead || c.active ? " active" : "");
       const title = document.createElement("div");
-      title.textContent = c.name || c.id;
+      title.textContent = (c.name || c.id) + (c.is_lead ? " · Main" : "");
       const meta = document.createElement("div");
       meta.className = "muted small";
-      meta.textContent = (c.poses_count ?? 0) + " poses";
+      const voicePart = c.resolved_voice ? " · Voice: " + c.resolved_voice : "";
+      meta.textContent = (c.poses_count ?? 0) + " poses" + voicePart;
       const actions = document.createElement("div");
       actions.className = "row gap-xs wrap";
+
+      const leadBtn = document.createElement("button");
+      leadBtn.className = "btn btn-sm " + (c.is_lead ? "btn-primary" : "btn-secondary");
+      leadBtn.type = "button";
+      leadBtn.textContent = c.is_lead ? "Main Voice" : "Set Lead";
+      leadBtn.disabled = Boolean(c.is_lead);
+      leadBtn.addEventListener("click", async () => {
+        await invokeTool("settings.patch", { lead_character_id: c.id });
+        await loadAppState();
+      });
 
       const useBtn = document.createElement("button");
       useBtn.className = "btn btn-sm " + (c.active ? "btn-primary" : "btn-secondary");
@@ -456,7 +467,7 @@
         await loadAppState();
       });
 
-      actions.append(useBtn, enBtn);
+      actions.append(leadBtn, useBtn, enBtn);
       card.append(title, meta, actions);
       grid.appendChild(card);
     });

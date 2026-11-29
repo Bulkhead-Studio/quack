@@ -2590,6 +2590,8 @@ export struct CharacterTile {
     bg: color,
     thumb: image,
     active: bool,
+    is-lead: bool,
+    voice-name: string,
     enabled: bool,
     generating: bool,
     stage: string,
@@ -2675,8 +2677,8 @@ component CharacterLibraryCard inherits Rectangle {
             opacity: root.card-lit ? 1.0 : 0.38;
         }
 
-        // Small corner active dot (top-left).
-        if root.item.active: Rectangle {
+        // Small corner Main Voice lead dot (top-left, strictly one character).
+        if root.item.is-lead: Rectangle {
             x: 12px;
             y: 12px;
             width: 10px;
@@ -2686,7 +2688,7 @@ component CharacterLibraryCard inherits Rectangle {
         }
     }
 
-    // Clean lower metadata: 21px name + simple status (`On stage` / `When home` / `Off`).
+    // Clean lower metadata: 21px name + simple status (`On stage` / `When home` / `Off` + `Main`).
     if !root.item.generating: Text {
         x: 14px;
         y: 254px;
@@ -2694,7 +2696,7 @@ component CharacterLibraryCard inherits Rectangle {
         text: root.item.name;
         font-size: 21px;
         font-weight: 500;
-        color: root.card-lit ? Theme.text : Theme.text-2;
+        color: root.card-lit || root.item.is-lead ? Theme.text : Theme.text-2;
         overflow: elide;
     }
 
@@ -2703,11 +2705,17 @@ component CharacterLibraryCard inherits Rectangle {
         y: 284px;
         width: parent.width - 28px;
         text: root.presence-auto-sync
-            ? (root.presence-state == 2 ? "On stage" : root.presence-state == 1 ? "When home" : "Off")
-            : (root.manual-on ? "On stage" : "Off");
+            ? (root.presence-state == 2
+                ? (root.item.is-lead ? "On stage · Main" : "On stage")
+                : root.presence-state == 1
+                    ? (root.item.is-lead ? "When home · Main" : "When home")
+                    : (root.item.is-lead ? "Main voice" : "Off"))
+            : (root.manual-on
+                ? (root.item.is-lead ? "On stage · Main" : "On stage")
+                : (root.item.is-lead ? "Main voice" : "Off"));
         font-size: 15px;
         font-weight: 500;
-        color: root.item.active ? Theme.accent : (root.card-lit ? Theme.text-2 : Theme.text-3);
+        color: root.item.is-lead ? Theme.accent : (root.card-lit ? Theme.text-2 : Theme.text-3);
         overflow: elide;
     }
 
@@ -2886,6 +2894,7 @@ export component QuackCharacterLibrary inherits Rectangle {
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
     callback character-selected(string);
+    callback character-lead-selected(string);
     callback character-enabled-toggled(string, bool);
     callback family-group-toggled(string, bool);
     callback character-depth-move(string, int);
@@ -3042,7 +3051,7 @@ export component QuackCharacterLibrary inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: min(460px, parent.width - 48px);
-            height: 356px;
+            height: 454px;
             border-radius: 20px;
             background: Theme.surface;
             border-width: 1px;
@@ -3093,11 +3102,11 @@ export component QuackCharacterLibrary inherits Rectangle {
                 }
             }
 
-            // Layer section
+            // Main Voice Lead section (Dedicated Assistant Lead in Group & Solo mode)
             Text {
                 x: 24px;
                 y: 86px;
-                text: "LAYER";
+                text: "MAIN VOICE";
                 font-size: 13px;
                 font-weight: 600;
                 letter-spacing: 1.2px;
@@ -3106,6 +3115,56 @@ export component QuackCharacterLibrary inherits Rectangle {
             Text {
                 x: parent.width - 24px - self.preferred-width;
                 y: 86px;
+                text: c.voice-name != "" ? c.voice-name : "Default";
+                font-size: 14px;
+                color: c.is-lead ? Theme.accent : Theme.text-2;
+            }
+
+            Rectangle {
+                x: 24px;
+                y: 114px;
+                width: parent.width - 48px;
+                height: 56px;
+                border-radius: 12px;
+                background: lead-touch.pressed
+                    ? (c.is-lead ? Theme.accent.darker(0.12) : Theme.surface-3)
+                    : (c.is-lead ? Theme.accent : Theme.surface-2);
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: c.is-lead ? "Main voice · Active" : "Set as main voice";
+                    font-size: 20px;
+                    font-weight: 500;
+                    color: c.is-lead ? Theme.on-accent : Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                lead-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: c.is-lead ? "Main voice active" : "Set as main voice";
+                    enabled: !c.is-lead;
+                    clicked => {
+                        Feedback.tap();
+                        root.character-lead-selected(c.id);
+                    }
+                }
+            }
+
+            // Layer section
+            Text {
+                x: 24px;
+                y: 192px;
+                text: "LAYER";
+                font-size: 13px;
+                font-weight: 600;
+                letter-spacing: 1.2px;
+                color: Theme.text-3;
+            }
+            Text {
+                x: parent.width - 24px - self.preferred-width;
+                y: 192px;
                 text: "Order " + (c.depth-index + 1);
                 font-family: "Inter Tnum";
                 font-size: 14px;
@@ -3114,7 +3173,7 @@ export component QuackCharacterLibrary inherits Rectangle {
 
             HorizontalLayout {
                 x: 24px;
-                y: 114px;
+                y: 220px;
                 width: parent.width - 48px;
                 height: 56px;
                 spacing: 12px;
@@ -3177,7 +3236,7 @@ export component QuackCharacterLibrary inherits Rectangle {
             // Height section
             Text {
                 x: 24px;
-                y: 194px;
+                y: 298px;
                 text: "HEIGHT";
                 font-size: 13px;
                 font-weight: 600;
@@ -3186,7 +3245,7 @@ export component QuackCharacterLibrary inherits Rectangle {
             }
             Text {
                 x: parent.width - 24px - self.preferred-width;
-                y: 190px;
+                y: 294px;
                 text: (c.height-cm > 0 ? c.height-cm : 170) + " cm";
                 font-family: "Inter Tnum";
                 font-size: 20px;
@@ -3196,7 +3255,7 @@ export component QuackCharacterLibrary inherits Rectangle {
 
             HorizontalLayout {
                 x: 24px;
-                y: 224px;
+                y: 328px;
                 width: parent.width - 48px;
                 height: 56px;
                 spacing: 12px;
@@ -3259,7 +3318,7 @@ export component QuackCharacterLibrary inherits Rectangle {
             // Secondary button: Set as Primary / Select on Stage
             Rectangle {
                 x: 24px;
-                y: 296px;
+                y: 398px;
                 width: parent.width - 48px;
                 height: 40px;
                 border-radius: 10px;

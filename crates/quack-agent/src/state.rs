@@ -384,6 +384,10 @@ pub struct DeviceSettings {
     pub launcher: LauncherMode,
     #[serde(default = "default_character_id")]
     pub active_character_id: String,
+    /// Dedicated Assistant Lead voice character ID (persists across group / presence mode).
+    /// `None` follows `active_character_id`.
+    #[serde(default)]
+    pub lead_character_id: Option<String>,
     #[serde(default)]
     pub disabled_characters: BTreeSet<String>,
     pub character_visible: bool,
@@ -523,6 +527,7 @@ impl Default for DeviceSettings {
             accent: AccentPreset::default(),
             launcher: LauncherMode::Grid,
             active_character_id: default_character_id(),
+            lead_character_id: None,
             disabled_characters: BTreeSet::new(),
             character_visible: false, // Alfred off by default on pure #000000 black
             presence_auto_sync: true,
@@ -577,6 +582,8 @@ pub struct SettingsPatch {
     pub accent: Option<AccentPreset>,
     pub launcher: Option<LauncherMode>,
     pub active_character_id: Option<String>,
+    /// Set dedicated Assistant Lead voice character ID; empty string `""` reverts to following `active_character_id`.
+    pub lead_character_id: Option<String>,
     pub disabled_characters: Option<BTreeSet<String>>,
     pub character_visible: Option<bool>,
     pub presence_auto_sync: Option<bool>,
@@ -649,6 +656,17 @@ fn default_clock_scale() -> f32 {
 
 fn default_true() -> bool {
     true
+}
+
+impl DeviceSettings {
+    /// Dedicated Assistant Lead voice character ID (falls back to `active_character_id` when unset).
+    pub fn effective_lead_character_id(&self) -> &str {
+        self.lead_character_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.active_character_id.as_str())
+    }
 }
 
 /// Keeps `custom_family_group` and `disabled_characters` disjoint so a character explicitly
@@ -906,6 +924,10 @@ impl SettingsStore {
                 if !cur.presence_auto_sync && !had_explicit_group && !had_member_toggle {
                     cur.custom_family_group = vec![v];
                 }
+            }
+            if let Some(v) = patch.lead_character_id {
+                let trimmed = v.trim();
+                cur.lead_character_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
             }
             if let Some(v) = patch.disabled_characters {
                 cur.disabled_characters = v;
@@ -3802,5 +3824,49 @@ path = "take.wav"
         let undone = store.undo().unwrap();
         assert_eq!(undone.weather_location_name.as_deref(), Some("Tokyo, Japan"));
         assert_eq!(undone.weather_latitude, Some(35.6895));
+    }
+
+    #[test]
+    fn dedicated_lead_character_persists_across_group_and_supports_undo() {
+        let dir = tempdir().unwrap();
+        let store = SettingsStore::open(&dir.path().join("settings.json")).unwrap();
+        assert_eq!(store.get().effective_lead_character_id(), "alfred");
+
+        // Build a 2-character manual group; active_character_id starts as "bramble".
+        let grouped = store
+            .patch(SettingsPatch {
+                presence_auto_sync: Some(false),
+                active_character_id: Some("bramble".into()),
+                custom_family_group: Some(vec!["bramble".into(), "tumble".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(grouped.effective_lead_character_id(), "bramble");
+        assert_eq!(grouped.custom_family_group, vec!["bramble", "tumble"]);
+
+        // Pin Dedicated Assistant Lead to "alfred" (not even on stage) without collapsing group.
+        let pinned = store
+            .patch(SettingsPatch {
+                lead_character_id: Some("alfred".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pinned.lead_character_id.as_deref(), Some("alfred"));
+        assert_eq!(pinned.effective_lead_character_id(), "alfred");
+        assert_eq!(pinned.custom_family_group, vec!["bramble", "tumble"]);
+
+        // Clearing via empty string reverts to active_character_id.
+        let cleared = store
+            .patch(SettingsPatch {
+                lead_character_id: Some(String::new()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cleared.lead_character_id, None);
+        assert_eq!(cleared.effective_lead_character_id(), "bramble");
+
+        let undone = store.undo().unwrap();
+        assert_eq!(undone.lead_character_id.as_deref(), Some("alfred"));
+        assert_eq!(undone.effective_lead_character_id(), "alfred");
     }
 }

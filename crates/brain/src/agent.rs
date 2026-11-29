@@ -531,15 +531,16 @@ fn date_of(ts: i64) -> String {
     )
 }
 
-/// The character's name (`character.toml`) and persona (`persona.<lang>.md`, optional).
+/// The character's name (`character.toml`) and persona (`persona.md`, with legacy `persona.<lang>.md` fallback).
 pub fn persona(dir: &Path, lang: &str) -> (String, String) {
     let name = std::fs::read_to_string(dir.join("character.toml"))
         .ok()
         .and_then(|s| s.parse::<toml::Table>().ok())
         .and_then(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string))
         .unwrap_or_else(|| "Alfred".into());
-    let short = lang.split(['-', '_']).next().unwrap_or("it");
-    let text = std::fs::read_to_string(dir.join(format!("persona.{short}.md")))
+    let short = lang.split(['-', '_']).next().unwrap_or("en");
+    let text = std::fs::read_to_string(dir.join("persona.md"))
+        .or_else(|_| std::fs::read_to_string(dir.join(format!("persona.{short}.md"))))
         .or_else(|_| std::fs::read_to_string(dir.join("persona.en.md")))
         .unwrap_or_else(|_| {
             format!(

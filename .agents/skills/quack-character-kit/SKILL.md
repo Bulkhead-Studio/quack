@@ -27,7 +27,7 @@ Build drop-in character packs for **Project Quack** that match Alfred's 2D hand-
 <pack-id>/
   character.toml        # format = 1, [colors], [phrases.<lang>], [voice], [presence]
   README.md             # SPDX header + pose/clip summary
-  persona.en.md         # optional spoken-voice persona consumed by brain & HA setup
+  persona.md            # single language-neutral spoken-voice persona (used live by quack-agent)
   poses/
     idle.png            # required 1024x1024 RGB on #03050d
     listening.png       # required
@@ -62,8 +62,9 @@ Pass the approved `poses/idle.png` as the primary reference so face, outfit, sca
 
 Save raw outputs as `poses/<state>_raw.png`. Keep concurrent image-generation workers to 2–3 to avoid API rate-limit bursts.
 
-### 3. Author `persona.en.md` and `README.md`, then normalize
-- Add a concise `persona.en.md` (3–5 spoken sentences, no lists, `<!-- SPDX-License-Identifier: CC0-1.0 -->`) and `README.md`.
+### 3. Author `persona.md`, `[voice]`, and `README.md`, then normalize
+- Add a single language-neutral `persona.md` (3–5 spoken sentences in English, no language suffix, no lists, `<!-- SPDX-License-Identifier: CC0-1.0 -->`) and `README.md`. Do **not** create per-language `persona.<lang>.md` copies—multilingual voice models follow one brief in any household language.
+- Set `[voice] prefer = [...]` in `character.toml` (include at least one Gemini Live voice from `Puck, Charon, Kore, Fenrir, Aoede, Leda, Orus, Zephyr` alongside OpenAI Realtime voices like `cedar, onyx, ash, echo, shimmer, coral, sage, ballad, verse, alloy`). When this character is the **Main / Lead Voice Agent** (`lead_character_id`, independent of who stands on stage in Group/Auto-Presence mode), `quack-agent` injects `persona.md` into the system prompt and automatically selects the first matching provider voice.
 - Re-run normalization (passing `--spec /path/to/spec.json` for private overrides, or `--builtin` for allowlisted OSS built-ins). For curled/wide sleep poses that need smaller stage framing, add `[presence] sleep_scale` (e.g. `0.48`) after visual review; reruns preserve it.
   ```bash
   uv run --with numpy --with pillow python tools/character_kit.py normalize \
