@@ -1743,9 +1743,22 @@ def run_workflows(
                         if opened:
                             grab(f"09-climate-{orientation}", annotate=False,
                                  expected_size=(800, 1280) if portrait else (1280, 800))
-                            client.call("qa.act", action="tap", dispatch=dispatch, x=32, y=32, settle_ms=300)
-                            check(f"04-gate3-climate-dismiss-{orientation}",
-                                  client.call("qa.snapshot").get("home_sheet_open") is False, "backdrop tap")
+                            if portrait:
+                                # Live swipe-down on the Portrait grabber pill dismisses MintDeviceSheet.
+                                client.call(
+                                    "qa.act",
+                                    action="swipe",
+                                    dispatch=dispatch,
+                                    points=[[400, 515], [400, 715]],
+                                    duration_ms=220,
+                                    settle_ms=260,
+                                )
+                                check(f"04-gate3-climate-dismiss-{orientation}",
+                                      client.call("qa.snapshot").get("home_sheet_open") is False, "portrait grabber swipe-down")
+                            else:
+                                client.call("qa.act", action="tap", dispatch=dispatch, x=32, y=32, settle_ms=300)
+                                check(f"04-gate3-climate-dismiss-{orientation}",
+                                      client.call("qa.snapshot").get("home_sheet_open") is False, "backdrop tap")
                     client.call("display.orientation_set", mode="landscape")
                     client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
                 else:
@@ -3887,6 +3900,77 @@ def run_workflows(
                     "12-clock-editor-long-press",
                     ed_done is not None and ed_closed,
                     f"opened={ed_done is not None} closed={ed_closed}",
+                )
+
+                # Edge-swipe cancel proof: drag past 84px then slide back left before releasing -> stays on Settings.
+                client.call("app.open", app="settings")
+                client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
+                client.call(
+                    "qa.act",
+                    action="swipe",
+                    dispatch=dispatch,
+                    points=[[30, 400], [160, 400], [52, 400]],
+                    duration_ms=260,
+                    settle_ms=240,
+                )
+                cancel_snap = client.call("qa.snapshot")
+                check(
+                    "12-edge-swipe-cancel",
+                    cancel_snap.get("page") == "quack-settings",
+                    f"stayed_on={cancel_snap.get('page')}",
+                )
+                reset_clock()
+
+                # Control Tray top-z bottom grabber pill swipe-up-to-close proof.
+                client.call(
+                    "qa.act",
+                    action="swipe",
+                    dispatch=dispatch,
+                    points=[[640, 18], [640, 310]],
+                    duration_ms=220,
+                    settle_ms=240,
+                )
+                tray_open_snap = client.call("qa.wait_for", control_open=True, settled=True, timeout_ms=3000)["snapshot"]
+                client.call(
+                    "qa.act",
+                    action="swipe",
+                    dispatch=dispatch,
+                    points=[[640, 776], [640, 520]],
+                    duration_ms=200,
+                    settle_ms=240,
+                )
+                tray_closed_snap = client.call("qa.wait_for", control_open=False, settled=True, timeout_ms=3000)["snapshot"]
+                check(
+                    "12-control-tray-grabber-swipe-close",
+                    tray_open_snap.get("control_open") is True and tray_closed_snap.get("control_open") is False,
+                    f"opened={tray_open_snap.get('control_open')} closed={not tray_closed_snap.get('control_open')}",
+                )
+
+                # Voice Mode opaque zero-flash proof (20 fps clip across simulated turn).
+                film_voice = record_clip(
+                    "08d-voice-mode-no-flash",
+                    "08d · Voice Mode Zero-Flash Proof",
+                    lambda: (
+                        client.call(
+                            "qa.voice_turn",
+                            utterance="Good morning Quack",
+                            reply="Good morning! Everything is calm and ready.",
+                            speech_ms=320,
+                            end_conversation=True,
+                        ),
+                        client.call("qa.wait_for", state="home", settled=True, timeout_ms=4000),
+                    ),
+                    fps=20,
+                    max_frames=28,
+                )
+                v_audit = audit_transition_frames(film_voice.get("frames_png_base64") or [])
+                check(
+                    "12-voice-mode-no-flash",
+                    film_voice.get("black_frames", 1) == 0
+                    and float(film_voice.get("max_ui_tick_ms", 99.0)) < 16.6
+                    and v_audit["black_dips"] == 0
+                    and v_audit["flicker_reversals"] == 0,
+                    f"black_frames={film_voice.get('black_frames')} tick={film_voice.get('max_ui_tick_ms')}ms audit={v_audit}",
                 )
 
         if unit01:

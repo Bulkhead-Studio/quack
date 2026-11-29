@@ -833,6 +833,8 @@ component MintDeviceSheet inherits Rectangle {
     property <bool> is-cover: root.sheet.kind == "cover" || root.sheet.kind == "blinds";
 
     // Optimistic local state while HA confirms.
+    property <bool> opt-on: root.sheet.on;
+    property <bool> on-dirty: false;
     property <float> opt-temp: root.sheet.target-temp;
     property <bool> temp-dirty: false;
     property <string> opt-hvac: root.sheet.hvac-mode;
@@ -843,32 +845,62 @@ component MintDeviceSheet inherits Rectangle {
     property <bool> swing-dirty: false;
     property <int> opt-level: root.sheet.level;
     property <bool> level-dirty: false;
+    property <int> opt-kelvin: root.sheet.color-temp-kelvin;
+    property <bool> kelvin-dirty: false;
+    property <int> opt-rgb-idx: -1;
+    property <length> card-drag-y: 0px;
+    property <bool> card-dragging: false;
 
     property <string> watched-id: root.sheet.id;
+    property <bool> watched-on: root.sheet.on;
     property <float> watched-temp: root.sheet.target-temp;
     property <string> watched-hvac: root.sheet.hvac-mode;
     property <string> watched-fan: root.sheet.fan-mode;
     property <string> watched-swing: root.sheet.swing-mode;
     property <int> watched-level: root.sheet.level;
+    property <int> watched-kelvin: root.sheet.color-temp-kelvin;
 
     changed watched-id => {
+        root.on-dirty = false;
         root.temp-dirty = false;
         root.hvac-dirty = false;
         root.fan-dirty = false;
         root.swing-dirty = false;
         root.level-dirty = false;
+        root.kelvin-dirty = false;
+        root.opt-rgb-idx = -1;
+        root.card-drag-y = 0px;
+        root.card-dragging = false;
     }
+    changed watched-on => { root.on-dirty = false; }
     changed watched-temp => { root.temp-dirty = false; }
     changed watched-hvac => { root.hvac-dirty = false; }
     changed watched-fan => { root.fan-dirty = false; }
     changed watched-swing => { root.swing-dirty = false; }
     changed watched-level => { root.level-dirty = false; }
+    changed watched-kelvin => { root.kelvin-dirty = false; }
+
+    Timer {
+        interval: 2500ms;
+        running: root.on-dirty || root.temp-dirty || root.hvac-dirty || root.fan-dirty
+            || root.swing-dirty || root.level-dirty || root.kelvin-dirty;
+        triggered => {
+            root.on-dirty = false;
+            root.temp-dirty = false;
+            root.hvac-dirty = false;
+            root.fan-dirty = false;
+            root.swing-dirty = false;
+            root.level-dirty = false;
+            root.kelvin-dirty = false;
+        }
+    }
 
     property <float> shown-temp: root.temp-dirty ? root.opt-temp : root.sheet.target-temp;
     property <string> active-hvac: root.hvac-dirty ? root.opt-hvac : root.sheet.hvac-mode;
     property <string> active-fan: root.fan-dirty ? root.opt-fan : root.sheet.fan-mode;
     property <string> active-swing: root.swing-dirty ? root.opt-swing : root.sheet.swing-mode;
     property <int> shown-level: root.level-dirty ? root.opt-level : clamp(root.sheet.level, 0, 100);
+    property <int> shown-kelvin: root.kelvin-dirty ? root.opt-kelvin : root.sheet.color-temp-kelvin;
 
     property <float> effective-step: root.sheet.temp-step > 0.0 ? root.sheet.temp-step : 0.5;
     property <float> effective-min: root.sheet.max-temp > root.sheet.min-temp ? root.sheet.min-temp : 16.0;
@@ -889,7 +921,7 @@ component MintDeviceSheet inherits Rectangle {
         : Theme.accent;
     property <bool> sheet-lit: root.is-climate
         ? (root.active-hvac != "" && root.active-hvac != "off")
-        : root.sheet.on;
+        : (root.on-dirty ? root.opt-on : root.sheet.on);
 
     property <string> status-pill-text: root.is-climate
         ? (root.sheet.current-temp != "" && root.sheet.hvac-action != ""
@@ -953,23 +985,60 @@ component MintDeviceSheet inherits Rectangle {
         width: root.portrait ? parent.width - 48px : 780px;
         height: root.portrait ? 760px : 520px;
         x: root.portrait ? 24px : (parent.width - self.width) / 2;
-        y: root.portrait ? parent.height - self.height - 24px : (parent.height - self.height) / 2;
+        y: (root.portrait ? parent.height - self.height - 24px : (parent.height - self.height) / 2)
+            + (root.portrait ? root.card-drag-y : 0px);
         border-radius: 20px;
         background: Theme.surface;
         border-width: 1px;
         border-color: Theme.line;
 
+        animate y {
+            duration: (root.still || root.card-dragging) ? 0ms : 200ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
         // Swallow taps on the modal surface so they don't dismiss via backdrop.
         TouchArea {}
 
-        // Portrait drag-handle pill.
+        // Portrait interactive drag-handle pill (live swipe-down to dismiss).
         if root.portrait: Rectangle {
-            x: (parent.width - 48px) / 2;
-            y: 12px;
-            width: 48px;
-            height: 4px;
-            border-radius: 2px;
-            background: Theme.surface-3;
+            x: 0px;
+            y: 0px;
+            width: parent.width - 84px;
+            height: 64px;
+
+            Rectangle {
+                x: (card.width - 48px) / 2;
+                y: 12px;
+                width: 48px;
+                height: 4px;
+                border-radius: 2px;
+                background: sheet-drag.pressed ? Theme.accent : Theme.surface-3;
+            }
+            sheet-drag := TouchArea {
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.card-dragging = false;
+                        root.card-drag-y = 0px;
+                    } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                        if (ev.kind == PointerEventKind.up && root.card-drag-y > 76px) {
+                            Feedback.back();
+                            root.card-dragging = false;
+                            root.card-drag-y = 0px;
+                            root.closed();
+                        } else {
+                            root.card-dragging = false;
+                            root.card-drag-y = 0px;
+                        }
+                    }
+                }
+                moved => {
+                    if (self.pressed && (self.mouse-y - self.pressed-y) > 10px) {
+                        root.card-dragging = true;
+                        root.card-drag-y = clamp(self.mouse-y - self.pressed-y, 0px, 320px);
+                    }
+                }
+            }
         }
 
         // ---- Header ----
@@ -1244,6 +1313,8 @@ component MintDeviceSheet inherits Rectangle {
                             }
                             if ev.kind == PointerEventKind.up {
                                 Feedback.tap();
+                                root.opt-on = root.opt-level > 0;
+                                root.on-dirty = true;
                                 root.command(root.sheet.id, "on_brightness", "" + root.opt-level);
                             }
                         }
@@ -1262,10 +1333,12 @@ component MintDeviceSheet inherits Rectangle {
                     y: root.portrait ? 188px : 264px;
                     width: root.portrait ? 220px : parent.width - 48px;
                     height: 52px;
-                    border-radius: 10px;
+                    border-radius: 12px;
+                    transform-scale: light-pwr.pressed ? 0.96 : 1.0;
                     background: root.sheet-lit
                         ? (light-pwr.pressed ? Theme.accent.darker(0.15) : Theme.accent)
                         : (light-pwr.pressed ? Theme.surface : Theme.surface-3);
+                    animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
 
                     Text {
                         width: parent.width;
@@ -1281,7 +1354,9 @@ component MintDeviceSheet inherits Rectangle {
                         enabled: root.sheet.available;
                         clicked => {
                             Feedback.tap();
-                            root.command(root.sheet.id, root.sheet-lit ? "off" : "on", "");
+                            root.opt-on = !root.sheet-lit;
+                            root.on-dirty = true;
+                            root.command(root.sheet.id, root.opt-on ? "on" : "off", "");
                         }
                     }
                 }
@@ -1317,10 +1392,12 @@ component MintDeviceSheet inherits Rectangle {
                     y: root.portrait ? 174px : 264px;
                     width: root.portrait ? 220px : parent.width - 48px;
                     height: 52px;
-                    border-radius: 10px;
+                    border-radius: 12px;
+                    transform-scale: fan-pwr.pressed ? 0.96 : 1.0;
                     background: root.sheet-lit
                         ? (fan-pwr.pressed ? Theme.accent.darker(0.15) : Theme.accent)
                         : (fan-pwr.pressed ? Theme.surface : Theme.surface-3);
+                    animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
 
                     Text {
                         width: parent.width;
@@ -1336,7 +1413,9 @@ component MintDeviceSheet inherits Rectangle {
                         enabled: root.sheet.available;
                         clicked => {
                             Feedback.tap();
-                            root.command(root.sheet.id, root.sheet-lit ? "off" : "on", "");
+                            root.opt-on = !root.sheet-lit;
+                            root.on-dirty = true;
+                            root.command(root.sheet.id, root.opt-on ? "on" : "off", "");
                         }
                     }
                 }
@@ -1568,8 +1647,8 @@ component MintDeviceSheet inherits Rectangle {
                     }
                     for kelvin[i] in root.kelvin-presets: k-swatch := Rectangle {
                         property <int> target-k: root.clamp-kelvin(kelvin, root.sheet.min-kelvin, root.sheet.max-kelvin);
-                        property <bool> selected: root.sheet.color-temp-kelvin > 0
-                            && abs(root.sheet.color-temp-kelvin - self.target-k) <= 250;
+                        property <bool> selected: root.opt-rgb-idx < 0 && root.shown-kelvin > 0
+                            && abs(root.shown-kelvin - self.target-k) <= 250;
                         x: i * (52px + (parent.width - 5 * 52px) / 4);
                         y: 28px;
                         width: 52px;
@@ -1583,6 +1662,11 @@ component MintDeviceSheet inherits Rectangle {
                         k-touch := TouchArea {
                             clicked => {
                                 Feedback.tap();
+                                root.opt-rgb-idx = -1;
+                                root.opt-kelvin = k-swatch.target-k;
+                                root.kelvin-dirty = true;
+                                root.opt-on = true;
+                                root.on-dirty = true;
                                 root.command(root.sheet.id, "on_kelvin", "" + k-swatch.target-k);
                             }
                         }
@@ -1614,11 +1698,16 @@ component MintDeviceSheet inherits Rectangle {
                         height: 52px;
                         border-radius: 12px;
                         background: c;
+                        border-width: root.opt-rgb-idx == i ? 3px : 0px;
+                        border-color: Theme.text;
                         transform-scale: rgb-touch.pressed ? 0.92 : 1.0;
 
                         rgb-touch := TouchArea {
                             clicked => {
                                 Feedback.tap();
+                                root.opt-rgb-idx = i;
+                                root.opt-on = true;
+                                root.on-dirty = true;
                                 root.command(root.sheet.id, "on_rgb", root.rgb-args[i]);
                             }
                         }
@@ -1657,6 +1746,8 @@ component MintDeviceSheet inherits Rectangle {
                     clicked => {
                         root.opt-level = pct;
                         root.level-dirty = true;
+                        root.opt-on = pct > 0;
+                        root.on-dirty = true;
                         if pct == 0 {
                             root.command(root.sheet.id, "off", "");
                         } else {
@@ -2043,6 +2134,7 @@ export component QuackMintHomeApp inherits Rectangle {
                     active: root.selected-room == "";
                     clicked => {
                         root.page-index = 0;
+                        root.grid-scroll-y = 0px;
                         root.selected-room = "";
                         root.room-selected("");
                     }
@@ -2052,6 +2144,7 @@ export component QuackMintHomeApp inherits Rectangle {
                     active: root.selected-room == "__active__";
                     clicked => {
                         root.page-index = 0;
+                        root.grid-scroll-y = 0px;
                         root.selected-room = "__active__";
                         root.room-selected("__active__");
                     }
@@ -2061,6 +2154,7 @@ export component QuackMintHomeApp inherits Rectangle {
                     active: root.selected-room == "__recent__";
                     clicked => {
                         root.page-index = 0;
+                        root.grid-scroll-y = 0px;
                         root.selected-room = "__recent__";
                         root.room-selected("__recent__");
                     }
@@ -2070,6 +2164,7 @@ export component QuackMintHomeApp inherits Rectangle {
                     active: root.selected-room == r.id;
                     clicked => {
                         root.page-index = 0;
+                        root.grid-scroll-y = 0px;
                         root.selected-room = r.id;
                         root.room-selected(r.id);
                     }
@@ -2078,11 +2173,14 @@ export component QuackMintHomeApp inherits Rectangle {
         }
     }
 
+    property <length> grid-scroll-y: 0px;
+
     if root.ready && root.page-tile-count > 0: Flickable {
         x: root.band-x;
         y: root.grid-y;
         width: root.band-w;
         height: root.grid-h;
+        viewport-y <=> root.grid-scroll-y;
         content-height: max(self.height, ceil(root.page-tile-count / root.grid-cols) * (root.tile-h + root.tile-gap) - root.tile-gap);
         for slot in (root.mount-device-tiles ? root.page-tile-count : 0): MintDeviceTile {
             property <int> dev-idx: root.page-start + slot;

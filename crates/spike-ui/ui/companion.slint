@@ -1537,8 +1537,8 @@ export component CompanionWindow inherits Window {
     // the same way when it closes or the user goes home.
     property <float> mirror-in: root.mirroring ? 1 : 0;
     animate mirror-in {
-        duration: 400ms;
-        easing: cubic-bezier(0.05, 0.7, 0.1, 1.0);
+        duration: (root.is-night || root.still) ? 0ms : 240ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     property <float> mirror-t: root.mirror-freeze >= 0 ? root.mirror-freeze : root.mirror-in;
     // The video centred, as large as it fits without distortion (whole pixels).
@@ -1597,9 +1597,15 @@ export component CompanionWindow inherits Window {
     // Global 4-direction gesture live tracking state.
     property <bool> back-dragging: false;
     property <length> back-drag-x: 0px;
+    property <length> back-drag-y: 0px;
     property <length> back-max-x: 0px;
+    property <length> apps-drag-y: 0px;
     animate back-drag-x {
-        duration: (root.back-dragging || root.is-night || root.still) ? 0ms : 260ms;
+        duration: (root.back-dragging || root.is-night || root.still) ? 0ms : 220ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate apps-drag-y {
+        duration: (root.is-night || root.still) ? 0ms : 180ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -2543,8 +2549,8 @@ export component CompanionWindow inherits Window {
         // Sleek obsidian hairline pill dock aligned on the unified desk axis.
         QuackHomeDock {
             x: root.desk-cx - self.width / 2;
-            y: root.home-dock-y + (1.0 - home-view.boot-dock) * 40px;
-            opacity: home-view.boot-dock;
+            y: root.home-dock-y + (1.0 - home-view.boot-dock) * 40px - clamp(root.apps-drag-y * 0.25, 0px, 24px);
+            opacity: home-view.boot-dock * (root.clock-face == "night" ? 0.35 : 1.0);
             sounds-label: "Sounds";
             talk-label: root.t.talk;
             apps-label: "Apps";
@@ -2565,7 +2571,7 @@ export component CompanionWindow inherits Window {
         if !root.control-open: QuackCornerButton {
             x: root.width - 86px;
             y: 18px - (1.0 - home-view.boot-switcher) * 8px;
-            opacity: home-view.boot-switcher;
+            opacity: home-view.boot-switcher * (root.clock-face == "night" ? 0.35 : 1.0);
             icon: QuackIcons.person;
             active: root.character-visible;
             still: root.is-night || root.still;
@@ -2574,16 +2580,29 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // Swipe Up from Bottom Edge (on Clock): opens Apps Launcher cleanly (safe-area strip below band).
+        // Swipe Up from Bottom Edge (on Clock): 52px hot zone (27px usable past 25px bezel)
+        // with live dock-lift feedback and vertical-dominance guard.
         if home-view.home-active && !root.control-open && !root.clock-editor-open: TouchArea {
             x: 0;
-            y: root.height - 44px;
+            y: root.height - 52px;
             width: root.width;
-            height: 44px;
+            height: 52px;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    root.apps-drag-y = 0px;
+                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                    if (ev.kind == PointerEventKind.up
+                        && (self.pressed-y - self.mouse-y) > 42px
+                        && (self.pressed-y - self.mouse-y) > abs(self.mouse-x - self.pressed-x) * 1.1) {
+                        Feedback.tap();
+                        root.page = "apps";
+                    }
+                    root.apps-drag-y = 0px;
+                }
+            }
             moved => {
-                if (self.pressed && self.pressed-y - self.mouse-y > 42px) {
-                    Feedback.tap();
-                    root.page = "apps";
+                if (self.pressed) {
+                    root.apps-drag-y = clamp(max(0px, self.pressed-y - self.mouse-y), 0px, 120px);
                 }
             }
         }
@@ -3116,21 +3135,16 @@ export component CompanionWindow inherits Window {
         interact(cmd, arg) => { root.quack-canvas-interact(cmd, arg); }
     }
 
-    // ---- Voice Mode: fluid 60 fps sound waves on the unified desk axis, crisp RTL/LTR utterance
-    // and reply text, quiet hairline tool-result pill with Undo, thin-ring Stop primary button,
-    // and consistent quiet top-right character toggle.
+    // ---- Voice Mode: opaque zero-flash layer with fluid 60 fps sound waves on the unified desk axis,
+    // crisp RTL/LTR utterance and reply text, quiet hairline tool-result pill with Undo, and Stop button.
     voice-view := Rectangle {
         width: root.width;
         height: root.height;
-        opacity: root.conversation ? 1.0 : 0.0;
-        transform-scale: root.conversation ? 1.0 : 0.98;
-        visible: self.opacity > 0.01;
-        animate opacity {
-            duration: (root.is-night || root.still) ? 0ms : 240ms;
-            easing: ease-out;
-        }
+        background: #000000;
+        transform-scale: root.conversation ? 1.0 : 0.985;
+        visible: root.conversation;
         animate transform-scale {
-            duration: (root.is-night || root.still) ? 0ms : 280ms;
+            duration: (root.is-night || root.still) ? 0ms : 200ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
@@ -3145,7 +3159,7 @@ export component CompanionWindow inherits Window {
         property <length> text-w: min(760px, root.desk-width - 80px);
 
         animate wave-w {
-            duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 300ms;
+            duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 220ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
         animate wave-cy {
@@ -6729,14 +6743,49 @@ export component CompanionWindow inherits Window {
                 root.control-open-notified = false;
             }
         }
-        // Subtle tactile drag-handle pill at the bottom edge of the Control Tray.
+        // Top-z bottom drag-handle pill + swipe-up-to-close TouchArea (never blocked by tray controls).
         Rectangle {
-            x: (parent.width - 56px) / 2;
-            y: parent.height - 14px;
-            width: 56px;
-            height: 5px;
-            border-radius: 2.5px;
-            background: Theme.surface-3;
+            x: (parent.width - 240px) / 2;
+            y: parent.height - 64px;
+            width: 240px;
+            height: 64px;
+
+            Rectangle {
+                x: (parent.width - 56px) / 2;
+                y: parent.height - 14px;
+                width: 56px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: handle-swipe.pressed ? Theme.accent : Theme.surface-3;
+            }
+            handle-swipe := TouchArea {
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.control-dragging = false;
+                        root.control-close-max-dy = 0px;
+                        root.control-drag-y = 0px;
+                    } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                        if (root.control-dragging) {
+                            if (ev.kind == PointerEventKind.up
+                                && max(root.control-close-max-dy, max(0px, self.pressed-y - self.mouse-y)) > 56px) {
+                                root.control-open = false;
+                            } else {
+                                root.control-open = true;
+                            }
+                        }
+                        root.control-dragging = false;
+                        root.control-close-max-dy = 0px;
+                        root.control-drag-y = -control.height;
+                    }
+                }
+                moved => {
+                    if (self.pressed && self.pressed-y - self.mouse-y > 12px) {
+                        root.control-dragging = true;
+                        root.control-close-max-dy = max(root.control-close-max-dy, max(0px, self.pressed-y - self.mouse-y));
+                        root.control-drag-y = clamp(min(0px, self.mouse-y - self.pressed-y), -control.height, 0px);
+                    }
+                }
+            }
         }
     }
 
@@ -7108,10 +7157,11 @@ export component CompanionWindow inherits Window {
 
     // ---- The volume HUD, next to the keys (top right at 270 degrees), over everything.
     // ---- Global Left-Edge Swipe-to-Go-Back (x: 0..64px full height across every app & overlay).
-    // Full 64px hot zone (39px usable past ThinkSmart's 25px bezel deadzone) including the top-left
-    // corner (y=0..88): dragging right >84px triggers perform-swipe-back(), while a short tap in the
-    // top-left corner (where QuackPageHeader's Back button or modal backdrop sits) also steps back.
-    // Tracks peak horizontal drag `back-max-x` to defeat ThinkSmart's stray release point near x=0.
+    // Full 64px hot zone (39px usable past ThinkSmart's 25px bezel deadzone) with:
+    // - horizontal angle-lock (ignores accidental vertical scroll drift near x=34..64px),
+    // - clean swipe-cancel when sliding back left before release (while still tolerating
+    //   ThinkSmart's stray-release-near-0 hardware quirk when drag-x drops <= 8px),
+    // - finger-following tactile back-pill indicator.
     if root.can-swipe-back: TouchArea {
         x: 0px;
         y: 0px;
@@ -7119,14 +7169,17 @@ export component CompanionWindow inherits Window {
         height: 88px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
-                root.back-dragging = true;
+                root.back-dragging = false;
                 root.back-drag-x = 0px;
+                root.back-drag-y = clamp(self.pressed-y - 28px, 88px, root.height - 144px);
                 root.back-max-x = 0px;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                 if (ev.kind == PointerEventKind.up) {
-                    if (max(root.back-max-x, root.back-drag-x) > 84px) {
+                    if (root.back-dragging
+                        && (root.back-drag-x > 84px || (root.back-drag-x <= 8px && root.back-max-x > 84px))) {
                         root.perform-swipe-back();
-                    } else if (max(root.back-max-x, root.back-drag-x) <= 12px
+                    } else if (!root.back-dragging
+                        && max(root.back-max-x, root.back-drag-x) <= 12px
                         && abs(self.mouse-y - self.pressed-y) <= 12px
                         && !root.quack-canvas-active) {
                         root.perform-swipe-back();
@@ -7139,8 +7192,16 @@ export component CompanionWindow inherits Window {
         }
         moved => {
             if (self.pressed) {
-                root.back-drag-x = clamp(max(0px, self.mouse-x - self.pressed-x), 0px, root.width);
-                root.back-max-x = max(root.back-max-x, root.back-drag-x);
+                if (!root.back-dragging
+                    && (self.mouse-x - self.pressed-x) > 12px
+                    && (self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y) * 1.15) {
+                    root.back-dragging = true;
+                }
+                if (root.back-dragging) {
+                    root.back-drag-x = clamp(max(0px, self.mouse-x - self.pressed-x), 0px, root.width);
+                    root.back-drag-y = clamp(self.mouse-y - 28px, 88px, root.height - 144px);
+                    root.back-max-x = max(root.back-max-x, root.back-drag-x);
+                }
             }
         }
     }
@@ -7151,11 +7212,13 @@ export component CompanionWindow inherits Window {
         height: root.height - 88px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
-                root.back-dragging = true;
+                root.back-dragging = false;
                 root.back-drag-x = 0px;
+                root.back-drag-y = clamp(88px + self.pressed-y - 28px, 88px, root.height - 144px);
                 root.back-max-x = 0px;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                if (ev.kind == PointerEventKind.up && max(root.back-max-x, root.back-drag-x) > 84px) {
+                if (ev.kind == PointerEventKind.up && root.back-dragging
+                    && (root.back-drag-x > 84px || (root.back-drag-x <= 8px && root.back-max-x > 84px))) {
                     root.perform-swipe-back();
                 }
                 root.back-dragging = false;
@@ -7165,16 +7228,24 @@ export component CompanionWindow inherits Window {
         }
         moved => {
             if (self.pressed) {
-                root.back-drag-x = clamp(max(0px, self.mouse-x - self.pressed-x), 0px, root.width);
-                root.back-max-x = max(root.back-max-x, root.back-drag-x);
+                if (!root.back-dragging
+                    && (self.mouse-x - self.pressed-x) > 12px
+                    && (self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y) * 1.15) {
+                    root.back-dragging = true;
+                }
+                if (root.back-dragging) {
+                    root.back-drag-x = clamp(max(0px, self.mouse-x - self.pressed-x), 0px, root.width);
+                    root.back-drag-y = clamp(88px + self.mouse-y - 28px, 88px, root.height - 144px);
+                    root.back-max-x = max(root.back-max-x, root.back-drag-x);
+                }
             }
         }
     }
-    // Live tactile left-edge back pill indicator during swipe-to-go-back.
+    // Live tactile finger-following left-edge back pill indicator during swipe-to-go-back.
     if root.back-drag-x > 12px: back-pill := Rectangle {
         property <float> prog: clamp(root.back-drag-x / 84px, 0.0, 1.0);
         x: 10px + 14px * self.prog;
-        y: (root.height - 56px) / 2;
+        y: root.back-drag-y;
         width: 56px;
         height: 56px;
         border-radius: 28px;

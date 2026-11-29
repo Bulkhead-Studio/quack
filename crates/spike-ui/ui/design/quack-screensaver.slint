@@ -146,8 +146,8 @@ export component QuackScreensaverOverlay inherits Rectangle {
     callback open-setup();
 
     animate open-progress {
-        duration: (root.still || root.orient-snapping) ? 0ms : (root.active ? 650ms : 360ms);
-        easing: root.active ? ease-out : ease-in-out;
+        duration: (root.still || root.orient-snapping) ? 0ms : (root.active ? 260ms : 220ms);
+        easing: root.active ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : ease-in-out;
     }
 
     property <bool> portrait: root.width < root.height;

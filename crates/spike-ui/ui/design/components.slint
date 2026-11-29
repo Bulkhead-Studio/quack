@@ -104,11 +104,13 @@ export component PrimaryButton inherits Rectangle {
         width: Grid.primary-size;
         height: Grid.primary-size;
         border-radius: self.width / 2;
+        transform-scale: touch.pressed ? 0.94 : 1.0;
         background: touch.pressed
             ? (root.custom-fill ? root.fill.brighter(0.5) : root.fill.darker(0.14))
             : root.fill;
         border-width: root.custom-fill ? 2px : 0px;
         border-color: root.tint.with-alpha(0.9);
+        animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
         animate border-color { duration: root.still ? 0ms : 160ms; }
         if !root.stop: Icon {
             x: 26px;
@@ -154,13 +156,16 @@ export component PillButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
     in property <bool> enabled-touch: true;
+    in property <bool> still: false;
     callback clicked();
     height: 64px;
     border-radius: self.height / 2;
+    transform-scale: touch.pressed ? 0.96 : 1.0;
     background: root.primary ? (touch.pressed ? Theme.accent.darker(0.15) : Theme.accent)
         : (touch.pressed ? Theme.surface-2 : transparent);
     border-width: root.primary ? 0 : 2px;
     border-color: Theme.text.with-alpha(0.28);
+    animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
     Text {
         text: root.label;
         font-size: 24px;
@@ -920,13 +925,17 @@ export component Stepper inherits Rectangle {
 export component Chip inherits Rectangle {
     in property <string> label;
     in property <bool> chosen: false;
+    in property <bool> still: false;
     callback clicked();
     height: 64px;
     border-radius: 12px;
+    transform-scale: touch.pressed ? 0.96 : 1.0;
     background: root.chosen
         ? (touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
         : (touch.pressed ? Theme.surface-3 : Theme.surface-2);
     border-width: 0px;
+    animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
+    animate background { duration: root.still ? 0ms : 140ms; easing: ease-out; }
     Text {
         text: root.label;
         font-size: 24px;
