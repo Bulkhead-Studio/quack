@@ -386,7 +386,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         ctx.opts.demo.is_none() && ctx.opts.screen.animations && ctx.screenshot.is_none();
     let ui = Ui::new(screen, ctx.character.clone(), ctx.opts, ctx.core.clone())?;
     // Wire Project Quack UI driver AFTER `Ui::new` (`ui.wire`) so Quack callbacks are active.
-    let mut quack_driver = ctx.quack.map(|(controller, player)| {
+    let quack_driver = ctx.quack.map(|(controller, player)| {
         let (lw, lh) = orientation.logical_size();
         controller.runtime().ctx.set_orientation_snapshot(
             quack_agent::state::DisplayOrientationSnapshot {

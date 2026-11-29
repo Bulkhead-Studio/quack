@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import platform
@@ -158,6 +159,156 @@ def run_quackos_offline_gate(case_substr: str | None) -> GateResult:
         details=details,
         repro_cmd=repro_cmd,
         subchecks=subchecks,
+    )
+
+
+def _locate_quack_init() -> Path | None:
+    target_cache = Path(
+        os.environ.get("QUACK_TARGET_CACHE") or (Path.home() / ".cache" / "quack-target")
+    )
+    candidates = [
+        target_cache / "release" / "quack-init",
+        REPO_ROOT / "target" / "release" / "quack-init",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _locate_arm64_kernel() -> Path | None:
+    env_kernel = os.environ.get("QUACK_QEMU_KERNEL")
+    if env_kernel:
+        kp = Path(env_kernel)
+        if kp.is_file() and os.access(kp, os.R_OK):
+            return kp
+        return None
+
+    for pattern in ("/boot/vmlinuz-*-arm64", "/boot/vmlinuz*", "/boot/Image"):
+        for match in sorted(glob.glob(pattern)):
+            kp = Path(match)
+            if kp.is_file() and os.access(kp, os.R_OK):
+                return kp
+    return None
+
+
+def _docker_image_present(image: str) -> bool:
+    if not shutil.which("docker"):
+        return False
+    res = subprocess.run(
+        ["docker", "image", "inspect", image],
+        capture_output=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def run_quack_init_qemu_gate() -> GateResult:
+    repro_cmd = "./tools/test-quack-init-qemu.sh"
+    t0 = time.perf_counter()
+
+    init_bin = _locate_quack_init()
+    if init_bin is None:
+        return GateResult(
+            id="quack-init-qemu",
+            status="skip",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            details="quack-init binary not found in release target cache",
+            repro_cmd=repro_cmd,
+        )
+
+    kernel_path = _locate_arm64_kernel()
+    if kernel_path is None:
+        return GateResult(
+            id="quack-init-qemu",
+            status="skip",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            details="readable ARM64 kernel not found ($QUACK_QEMU_KERNEL or /boot)",
+            repro_cmd=repro_cmd,
+        )
+
+    qemu_image = os.environ.get("QUACK_QEMU_IMAGE") or "quack-ops-thinksmart-qemu:trixie"
+    if not shutil.which("qemu-system-aarch64") and not _docker_image_present(qemu_image):
+        return GateResult(
+            id="quack-init-qemu",
+            status="skip",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            details=f"neither qemu-system-aarch64 nor docker image {qemu_image} is available",
+            repro_cmd=repro_cmd,
+        )
+
+    res = subprocess.run(
+        ["./tools/test-quack-init-qemu.sh", "--init-bin", str(init_bin)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    details = _tail_line(combined, f"exit {res.returncode}")
+    if res.returncode == 0:
+        return GateResult(
+            id="quack-init-qemu",
+            status="pass",
+            duration_ms=elapsed_ms,
+            details=details,
+            repro_cmd=repro_cmd,
+        )
+    return GateResult(
+        id="quack-init-qemu",
+        status="fail",
+        duration_ms=elapsed_ms,
+        details=f"rc={res.returncode}: {details}",
+        repro_cmd=repro_cmd,
+    )
+
+
+def run_gpu_gles3_gate() -> GateResult:
+    repro_cmd = "./tools/test-gpu-gles3.sh"
+    t0 = time.perf_counter()
+
+    if not _docker_image_present("quack-gate2-builder:trixie"):
+        return GateResult(
+            id="gpu-gles3",
+            status="skip",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            details="docker image quack-gate2-builder:trixie not available",
+            repro_cmd=repro_cmd,
+        )
+
+    env = os.environ.copy()
+    env.setdefault(
+        "QUACK_GLES3_TARGET_CACHE",
+        str(Path.home() / ".cache" / "quack-target-gles3"),
+    )
+    env.setdefault("QUACK_GLES3_KEEP_TARGET", "1")
+
+    res = subprocess.run(
+        ["./tools/test-gpu-gles3.sh"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    details = _tail_line(combined, f"exit {res.returncode}")
+    if res.returncode == 0:
+        return GateResult(
+            id="gpu-gles3",
+            status="pass",
+            duration_ms=elapsed_ms,
+            details=details,
+            repro_cmd=repro_cmd,
+        )
+    return GateResult(
+        id="gpu-gles3",
+        status="fail",
+        duration_ms=elapsed_ms,
+        details=f"rc={res.returncode}: {details}",
+        repro_cmd=repro_cmd,
     )
 
 
@@ -334,7 +485,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--scope",
-        choices=["hygiene", "os", "voice", "ui", "all"],
+        choices=["hygiene", "os", "gpu", "voice", "ui", "all"],
         default="os",
         help="Evaluation scope to execute (default: os)",
     )
@@ -366,6 +517,10 @@ def main() -> int:
                 "./os/boards/qemu-virt/run-qemu-test.sh --dry-run",
             )
         )
+        gates.append(run_quack_init_qemu_gate())
+
+    if args.scope in ("gpu", "all"):
+        gates.append(run_gpu_gles3_gate())
 
     if args.scope in ("voice", "all"):
         gates.append(run_voice_gate())

@@ -10,6 +10,7 @@
 ## Voice, AI & Agentic Decisions
 
 - **Direct Rust voice (`TungsteniteGeminiLiveSession` primary + `adk-realtime` fallback) over Wyoming / HA Assist / Vosk reflexes:** Rejected Wyoming/HA Assist (3.4–5.8 s latency, HA lock-in), Vosk utterance buffering (adds latency, breaks EN/HE/RU switching, ~100–300 MiB RAM), and `adk-rust` `"enterprise"`/`"full"` features (LiveKit/RAG/browser bloat). *(2026-11-25, 2026-11-28)*
+- **Feature-gated legacy `adk-realtime-legacy` (off by default) over bundling `adk-realtime`:** Eliminated dual TLS (`aws-lc-rs`/`aws-lc-sys`), dual `reqwest 0.12`, `async-openai`, and `adk-gemini` from default builds (−1.75 MiB `home-companion`, −17.2% `quackctl`); direct `TungsteniteGeminiLiveSession` is the sole default voice transport. *(2026-11-29)*
 - **Native duplex audio over cascaded STT → LLM → TTS:** Rejected cascaded pipelines for primary voice (adds 1.0–3.5 s latency and degrades EN/HE/RU code-switching and barge-in prosody). *(2026-11-28)*
 - **Consolidated `VoiceFacade` (`<= 6,800 B`) + Rust `VoiceInbox` (`WHEN_IDLE`) over `NON_BLOCKING` / `defer_loading`:** Rejected Gemini Live `NON_BLOCKING` scheduling (WS `1007` on preview models, premature hallucinations, cannot carry Canvas touch taps) and Anthropic-style `defer_loading` tool search (500–1500 ms discovery latency unnecessary when 18–19 tools fit in `<6.8 KB`). *(2026-11-28)*
 - **Single governed `QuackRuntime` registry over split voice/UI/CLI/MCP handlers:** Rejected parallel handlers (causes state drift and policy bypasses). *(2026-11-25)*
@@ -26,6 +27,7 @@
 - **Pure Monolith Duck (`DESIGN.md` + `brand/tokens.json`) & chime-only boot over illustrated logos / spoken greetings:** Rejected multi-color/eyed marks (unreadable at 16 px), spoken boot TTS (startles quiet rooms), and inlining full design specs into `AGENTS.md` (context rot). *(2026-11-28)*
 - **Quiet Hardware tonal surfaces + Warm Ivory default + 5 curated presets over Alfred gold / freeform RGB / persistent dock:** Rejected keeping Alfred `#d4ab63` default, freeform color pickers (clutter, contrast bugs), bottom dock on sub-apps (steals ~150 px in portrait), and Night/Sleep ambient motion. *(2026-11-28)*
 - **On-demand WPE WebKit Canvas (`0 MiB` idle) over resident 24/7 WebKit or separate Slint game engine:** Rejected 24/7 WPE (100–160 MiB continuous RAM) and building a parallel Slint mini-game framework. *(2026-11-28)*
+- **GLES 3.0 + lazy FemtoVG shader compilation + `glInvalidateFramebuffer` + event-driven `UiDirtyWake` over eager GLES 2.0 / polling:** Compiles 5 core shaders at startup (vs 15 eager), discards tiled Adreno depth/stencil buffers to avoid system-RAM writeback, shadows GL state, and wakes Slint via `invoke_from_event_loop` instead of 100 ms polling. *(2026-11-29)*
 
 ## Hardware, OS & Sensors
 
@@ -34,6 +36,7 @@
 - **Dual-modality VCNL4200 IR + pulsed FMCW ultrasonic sonar over CW ultrasound / camera CV / external mmWave:** Rejected CW Doppler (misses stationary people, harsher on pets), always-on camera CV (fails in dark/shutter-closed rooms, breaks green-dot trust), and extra external mmWave parts. *(2026-11-28)*
 - **Unsigned `SPLASH!!` RLE24 + `/dev/fb0` oneshot over Plymouth:** Rejected Plymouth daemon/initramfs bloat for boot continuity. *(2026-11-28)*
 - **Stock `mesa-freedreno` + `libcamera` SoftISP + MediaMTX over GStreamer `v4l2h264enc` / bare `h264_v4l2m2m`:** Rejected replacing `mesa-freedreno` (breaks GPU), GStreamer `v4l2h264enc` on `qcom-venus` (stepwise 1×1 caps loop), and bare `h264_v4l2m2m` without repeated SPS/PPS (drops late-joining RTSP clients). *(2026-11-25)*
+- **Layered Debian 13 derivative OS (QuackOS overlay + idempotent `0001..0008` migrations) over immutable A/B custom distro:** Preserves upstream Debian security/Mesa/kernel updates without maintaining a custom package repo while owning PID-1 initramfs (`quack-init`, 500 KiB), zero-fork Rust `quack-boot-splash` (5.1 ms), parallel `quack-fw-loader`, `quack-perf-tune`, `defer-boot.conf`, and out-of-tree `quack_input_boost.ko`. *(2026-11-29)*
 
 ## Integrations, Media, Companion & Durability
 
