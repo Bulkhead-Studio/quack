@@ -305,13 +305,24 @@ impl Drop for VoiceActivity {
     }
 }
 
+/// Bounded 20 ms PCM16 frame buffer between the capture/wake thread and the Gemini Live uplink.
+/// 256 frames = 5.12 s (~160 KiB peak), ensuring one-shot wake-word + continuous prompt audio
+/// never drops frames even during slow/cold TLS + WebSocket handshakes.
+pub const LIVE_VOICE_PCM_CHANNEL_CAPACITY: usize = 256;
+
+/// Maximum PCM16 bytes coalesced into a single uplink burst when draining queued connect backlog
+/// (16,000 B = 500 ms at 16 kHz mono PCM16). Steady-state live frames flush immediately at 40 ms.
+pub const LIVE_VOICE_MAX_BURST_BYTES: usize = 16_000;
+
 /// Active live direct-voice turn handle held by `Core` for streaming 16 kHz mic PCM16
 /// and instant (<1 ms) local Stop / barge-in cancellation.
 pub struct LiveVoiceTurnHandle {
     pcm_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     cancel: Arc<AtomicBool>,
+    preserve_resume: Arc<AtomicBool>,
     cancel_wake: Arc<tokio::sync::Notify>,
-    voice_stream: Arc<Mutex<Option<Stream>>>,
+    voice_stream: Arc<Mutex<Option<Arc<Stream>>>>,
+    dropped_pcm_frames: Arc<AtomicU64>,
     turn_id: u64,
 }
 
@@ -325,11 +336,20 @@ impl LiveVoiceTurnHandle {
         for &s in samples {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        let _ = self.pcm_tx.try_send(bytes);
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.pcm_tx.try_send(bytes) {
+            self.dropped_pcm_frames.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    /// Immediately cancels the turn, bumps `turn_id` fencing, and flushes/aborts speaker audio.
+    /// Number of capture frames dropped due to uplink channel saturation.
+    pub fn dropped_pcm_frames(&self) -> u64 {
+        self.dropped_pcm_frames.load(Ordering::Relaxed)
+    }
+
+    /// Immediately cancels the turn, bumps `turn_id` fencing, clears session resumption, and
+    /// flushes/aborts speaker audio.
     pub fn cancel(&self, controller: &QuackApplianceController) {
+        self.preserve_resume.store(false, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
         self.cancel_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
@@ -342,8 +362,30 @@ impl LiveVoiceTurnHandle {
         controller.mark_ui_dirty();
         log::info!(
             event = "quack_voice_cancelled",
-            turn_id = self.turn_id;
+            turn_id = self.turn_id,
+            dropped_pcm_frames = self.dropped_pcm_frames();
             "Project Quack direct voice turn {} cancelled",
+            self.turn_id
+        );
+    }
+
+    /// Quietly closes an idle multi-turn session after follow-up timeout while preserving the
+    /// latest `ResumeToken` so a follow-up wake retains conversational context.
+    pub fn finish_idle(&self, controller: &QuackApplianceController) {
+        self.preserve_resume.store(true, Ordering::Release);
+        self.cancel.store(true, Ordering::Release);
+        self.cancel_wake.notify_one();
+        controller.voice_sound_boundary.store(0, Ordering::Release);
+        if let Some(stream) = self.voice_stream.lock().unwrap().take() {
+            let _ = stream.flush();
+            stream.abort();
+        }
+        controller.mark_ui_dirty();
+        log::info!(
+            event = "quack_voice_idle_closed",
+            turn_id = self.turn_id,
+            dropped_pcm_frames = self.dropped_pcm_frames();
+            "Project Quack direct voice turn {} closed quietly (resume token preserved)",
             self.turn_id
         );
     }
@@ -1172,20 +1214,25 @@ impl QuackApplianceController {
             .ok_or_else(|| format!("missing voice API key in env {}", self.api_key_env))?
         };
 
-        let (pcm_tx, mut pcm_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let (pcm_tx, mut pcm_rx) =
+            tokio::sync::mpsc::channel::<Vec<u8>>(LIVE_VOICE_PCM_CHANNEL_CAPACITY);
         let cancel = Arc::new(AtomicBool::new(false));
+        let preserve_resume = Arc::new(AtomicBool::new(false));
         let cancel_wake = Arc::new(tokio::sync::Notify::new());
         let wake_bg = Arc::clone(&cancel_wake);
-        let voice_stream: Arc<Mutex<Option<Stream>>> = Arc::new(Mutex::new(None));
+        let voice_stream: Arc<Mutex<Option<Arc<Stream>>>> = Arc::new(Mutex::new(None));
+        let dropped_pcm_frames = Arc::new(AtomicU64::new(0));
 
         let runtime = Arc::clone(&self.runtime);
-        let turn_id = runtime.ctx.sessions.begin_turn();
+        let initial_turn_id = runtime.ctx.sessions.begin_turn();
         let presentation_id = runtime.ctx.sessions.current_presentation_id();
         let model = self.model.clone();
         let ui_dirty = self.ui_dirty.clone();
         let sound_boundary = Arc::clone(&self.voice_sound_boundary);
         let cancel_bg = Arc::clone(&cancel);
+        let preserve_resume_bg = Arc::clone(&preserve_resume);
         let stream_bg = Arc::clone(&voice_stream);
+        let dropped_bg = Arc::clone(&dropped_pcm_frames);
 
         let activity = VoiceActivity {
             speaking: Arc::clone(&self.voice_speaking),
@@ -1204,13 +1251,19 @@ impl QuackApplianceController {
                 arguments: Value,
                 res: ToolInvocationResult,
             }
+            struct VoiceAudioFeeder {
+                tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+                task: tokio::task::JoinHandle<()>,
+            }
             enum LoopAction {
                 Voice(Result<Option<VoiceEvent>, String>),
                 ToolDone(CompletedToolCall),
+                AudioDrained,
                 InboxWake,
                 Cancelled,
             }
 
+            let mut turn_id = initial_turn_id;
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
             let lead_id = runtime
                 .ctx
@@ -1261,13 +1314,37 @@ impl QuackApplianceController {
                 }
             };
             timer.mark_ws_ready();
+            runtime.ctx.sessions.mark_connected();
 
+            // Gate audio uplink on `setupComplete` (`SessionReady` or first non-error server
+            // event for mocks), then coalesce queued one-shot connect backlog into bursts up to
+            // `LIVE_VOICE_MAX_BURST_BYTES` (500 ms) so opening words never drop or crawl.
+            let setup_ready = Arc::new(AtomicBool::new(false));
+            let setup_ready_notify = Arc::new(tokio::sync::Notify::new());
             let uplink_session = Arc::clone(&session);
             let uplink_cancel = Arc::clone(&cancel_bg);
+            let uplink_cancel_wake = Arc::clone(&wake_bg);
+            let uplink_ready = Arc::clone(&setup_ready);
+            let uplink_ready_notify = Arc::clone(&setup_ready_notify);
             let uplink_task = tokio::spawn(async move {
-                while let Some(chunk) = pcm_rx.recv().await {
+                while !uplink_ready.load(Ordering::Acquire) {
+                    if uplink_cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = uplink_ready_notify.notified() => {}
+                        _ = uplink_cancel_wake.notified() => return,
+                    }
+                }
+                while let Some(mut chunk) = pcm_rx.recv().await {
                     if uplink_cancel.load(Ordering::Acquire) {
                         break;
+                    }
+                    while chunk.len() < LIVE_VOICE_MAX_BURST_BYTES {
+                        match pcm_rx.try_recv() {
+                            Ok(next) => chunk.extend_from_slice(&next),
+                            Err(_) => break,
+                        }
                     }
                     if uplink_session.send_pcm16_16k(&chunk).await.is_err() {
                         break;
@@ -1292,6 +1369,11 @@ impl QuackApplianceController {
             let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
             let inbox_notify = runtime.ctx.voice_inbox.notify_handle();
 
+            let mut audio_feeder: Option<VoiceAudioFeeder> = None;
+            let mut audio_drain_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
+            let mut audio_drain_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut go_away_received = false;
+
             let mut heard = String::new();
             let mut answer = String::new();
             let mut speaking_notified = false;
@@ -1300,18 +1382,31 @@ impl QuackApplianceController {
             let mut outcome_ok = true;
             let mut outcome_err: Option<String> = None;
 
+            let mark_setup_ready = || {
+                if !setup_ready.swap(true, Ordering::AcqRel) {
+                    setup_ready_notify.notify_waiters();
+                }
+            };
+
             loop {
                 if cancel_bg.load(Ordering::Acquire)
                     || !runtime.ctx.sessions.is_turn_current(turn_id)
                 {
                     break;
                 }
-                let turn_idle =
-                    !thinking_notified && !speaking_notified && in_flight_tools.is_empty();
+                let turn_idle = !thinking_notified
+                    && !speaking_notified
+                    && audio_drain_rx.is_none()
+                    && in_flight_tools.is_empty();
                 let has_pending_inbox = runtime.ctx.voice_inbox.pending_count() > 0;
                 let action = tokio::select! {
                     event = session.next_event(Duration::from_secs(25)) => LoopAction::Voice(event),
                     Some(completed) = tool_res_rx.recv() => LoopAction::ToolDone(completed),
+                    _ = async {
+                        if let Some(rx) = audio_drain_rx.as_mut() {
+                            let _ = rx.await;
+                        }
+                    }, if audio_drain_rx.is_some() => LoopAction::AudioDrained,
                     _ = inbox_notify.notified(), if turn_idle => LoopAction::InboxWake,
                     _ = tokio::time::sleep(Duration::from_millis(80)), if turn_idle && has_pending_inbox => LoopAction::InboxWake,
                     _ = wake_bg.notified() => LoopAction::Cancelled,
@@ -1321,9 +1416,56 @@ impl QuackApplianceController {
                 }
                 match action {
                     LoopAction::Cancelled => break,
+                    LoopAction::AudioDrained => {
+                        audio_drain_rx = None;
+                        audio_drain_task = None;
+                        if cancel_bg.load(Ordering::Acquire)
+                            || !runtime.ctx.sessions.is_turn_current(turn_id)
+                        {
+                            break;
+                        }
+                        timer.trace.reply_summary = (!answer.is_empty()).then(|| answer.clone());
+                        runtime.ctx.traces.push(timer.finish("ok"));
+                        timer = ActiveTurnTimer::start(
+                            turn_id,
+                            runtime.ctx.sessions.current_presentation_id(),
+                        );
+                        timer.mark_ws_ready();
+                        heard.clear();
+                        answer.clear();
+                        thinking_notified = false;
+                        speaking_notified = false;
+                        if let Some(id) = pending_sound.take().filter(|id| {
+                            runtime.ctx.sounds.active().is_some_and(|sound| {
+                                sound.playing && sound.presentation_id == *id
+                            })
+                        }) {
+                            let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                            sound_boundary.store(id, Ordering::Release);
+                        } else if !go_away_received {
+                            let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                        }
+                        if go_away_received {
+                            log::info!(
+                                event = "quack_voice_go_away_rotate",
+                                turn_id = turn_id;
+                                "rotating Gemini Live session cleanly at idle boundary after GoAway"
+                            );
+                            break;
+                        }
+                        if in_flight_tools.is_empty()
+                            && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
+                                runtime.ctx.settings.get().focus_mode,
+                                Some(turn_id),
+                            )
+                        {
+                            let _ = session.send_text(&msg).await;
+                        }
+                    }
                     LoopAction::InboxWake => {
                         if !thinking_notified
                             && !speaking_notified
+                            && audio_drain_rx.is_none()
                             && in_flight_tools.is_empty()
                             && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
                                 runtime.ctx.settings.get().focus_mode,
@@ -1380,16 +1522,20 @@ impl QuackApplianceController {
                     LoopAction::Voice(event) => match event {
                         Ok(Some(VoiceEvent::SessionReady)) => {
                             timer.mark_ws_ready();
+                            mark_setup_ready();
                         }
                         Ok(Some(VoiceEvent::ResumeToken(tok))) => {
+                            mark_setup_ready();
                             runtime.ctx.sessions.set_resume_token(tok);
                         }
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
+                            mark_setup_ready();
                             heard.push_str(&delta);
                             timer.trace.utterance_summary = Some(heard.clone());
                             let _ = ui_tx.send(UiCommand::Heard(heard.clone()));
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
+                            mark_setup_ready();
                             if let Some(transcript) = transcript {
                                 heard = transcript;
                                 timer.trace.utterance_summary = Some(heard.clone());
@@ -1402,6 +1548,7 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(event)) if event.spoken_caption_delta().is_some() => {
+                            mark_setup_ready();
                             if !runtime.ctx.sessions.is_turn_current(turn_id) {
                                 continue;
                             }
@@ -1414,27 +1561,46 @@ impl QuackApplianceController {
                             let _ = ui_tx.send(UiCommand::Answer(answer.clone()));
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
+                            mark_setup_ready();
                             if cancel_bg.load(Ordering::Acquire)
                                 || !runtime.ctx.sessions.is_turn_current(turn_id)
                             {
                                 runtime.ctx.traces.record_dropped_stale_audio(1);
                                 continue;
                             }
+                            // If a previous reply's audio drain was still finishing when new
+                            // speech audio arrives, cancel the stale drain immediately.
+                            if let Some(handle) = audio_drain_task.take() {
+                                handle.abort();
+                            }
+                            audio_drain_rx = None;
                             timer.mark_first_audio();
                             if !speaking_notified {
                                 speaking_notified = true;
                                 let _ = core_tx.send(CoreEvent::QuackVoiceSpeaking);
                             }
-                            let mut guard = stream_bg.lock().unwrap();
-                            if guard.is_none() {
-                                *guard = Some(player.open_voice_stream(StreamFormat {
+                            if audio_feeder.is_none() {
+                                let st = Arc::new(player.open_voice_stream(StreamFormat {
                                     rate: 24_000,
                                     width: 2,
                                     channels: 1,
                                 }));
+                                *stream_bg.lock().unwrap() = Some(Arc::clone(&st));
+                                let (tx, mut rx) =
+                                    tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                                let task = tokio::task::spawn_blocking(move || {
+                                    while let Some(chunk) = rx.blocking_recv() {
+                                        if st.push(&chunk).is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                audio_feeder = Some(VoiceAudioFeeder { tx: Some(tx), task });
                             }
-                            if let Some(ref st) = *guard {
-                                let _ = st.push(&bytes);
+                            if let Some(ref feeder) = audio_feeder
+                                && let Some(ref tx) = feeder.tx
+                            {
+                                let _ = tx.send(bytes);
                             }
                         }
                         Ok(Some(VoiceEvent::ToolCall {
@@ -1442,6 +1608,7 @@ impl QuackApplianceController {
                             name,
                             mut arguments,
                         })) => {
+                            mark_setup_ready();
                             if cancel_bg.load(Ordering::Acquire)
                                 || !runtime.ctx.sessions.is_turn_current(turn_id)
                             {
@@ -1454,7 +1621,7 @@ impl QuackApplianceController {
                             }
                             timer.mark_tool_call();
                             let started_ms = timer.elapsed_ms();
-                            if matches!(
+                            let needs_sound_lang = matches!(
                                 name.as_str(),
                                 "sounds_play"
                                     | "sounds.play"
@@ -1462,7 +1629,13 @@ impl QuackApplianceController {
                                     | "sounds.create"
                                     | "sounds_different"
                                     | "sounds.different"
-                            ) && let Some(args) = arguments.as_object_mut()
+                            ) || (name == "sounds"
+                                && arguments
+                                    .get("action")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|a| matches!(a, "play" | "create" | "different")));
+                            if needs_sound_lang
+                                && let Some(args) = arguments.as_object_mut()
                             {
                                 args.entry("lang").or_insert_with(|| {
                                     json!(runtime.ctx.language_for_transcript_with_hint(
@@ -1501,51 +1674,121 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(VoiceEvent::GoAway { time_left_ms })) => {
+                            go_away_received = true;
                             log::warn!(
                                 event = "quack_voice_go_away",
                                 time_left_ms = time_left_ms;
-                                "Gemini Live GoAway received (time_left_ms={time_left_ms:?})"
+                                "Gemini Live GoAway received (time_left_ms={time_left_ms:?}); will rotate cleanly at next idle boundary"
                             );
                         }
                         Ok(Some(VoiceEvent::Interrupted)) => {
+                            // Full-duplex server barge-in: abort tools and flush speaker audio in
+                            // <1 ms, advance monotonic turn fencing, and keep the live WebSocket
+                            // session open so Gemini answers the user's interruption seamlessly.
                             timer.mark_barge_in();
                             for (_, handle) in in_flight_tools.drain() {
                                 handle.abort();
+                            }
+                            if let Some(handle) = audio_drain_task.take() {
+                                handle.abort();
+                            }
+                            audio_drain_rx = None;
+                            if let Some(mut feeder) = audio_feeder.take() {
+                                feeder.tx.take();
+                                feeder.task.abort();
                             }
                             if let Some(st) = stream_bg.lock().unwrap().take() {
                                 let _ = st.flush();
                                 st.abort();
                             }
-                            break;
-                        }
-                        Ok(Some(VoiceEvent::TurnComplete)) => {
-                            drain_voice_audio(&stream_bg, &player, &cancel_bg).await;
-                            if cancel_bg.load(Ordering::Acquire) || !runtime.ctx.sessions.is_turn_current(turn_id) {
-                                break;
-                            }
                             timer.trace.reply_summary = (!answer.is_empty()).then(|| answer.clone());
-                            runtime.ctx.traces.push(timer.finish("ok"));
-                            timer = ActiveTurnTimer::start(turn_id, runtime.ctx.sessions.current_presentation_id());
+                            runtime.ctx.traces.push(timer.finish("interrupted"));
+                            turn_id = runtime.ctx.sessions.barge_in();
+                            timer = ActiveTurnTimer::start(
+                                turn_id,
+                                runtime.ctx.sessions.current_presentation_id(),
+                            );
                             timer.mark_ws_ready();
                             heard.clear();
                             answer.clear();
                             thinking_notified = false;
                             speaking_notified = false;
-                            if let Some(id) = pending_sound.take().filter(|id| {
-                                runtime.ctx.sounds.active().is_some_and(|sound| sound.playing && sound.presentation_id == *id)
-                            }) {
-                                let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
-                                sound_boundary.store(id, Ordering::Release);
+                            pending_sound = None;
+                            let _ = ui_tx.send(UiCommand::Heard(String::new()));
+                            let _ = ui_tx.send(UiCommand::Answer(String::new()));
+                            let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                            ui_dirty.mark();
+                        }
+                        Ok(Some(VoiceEvent::TurnComplete)) => {
+                            mark_setup_ready();
+                            if audio_feeder.is_some() || stream_bg.lock().unwrap().is_some() {
+                                // Drain buffered playback asynchronously so `select!` stays 100%
+                                // responsive to barge-in (`Interrupted`) and `cancel` while the
+                                // tail of the spoken reply plays out.
+                                let feeder = audio_feeder.take();
+                                if let Some(prev) = audio_drain_task.take() {
+                                    prev.abort();
+                                }
+                                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                                let drain_stream = Arc::clone(&stream_bg);
+                                let drain_player = player.clone();
+                                let drain_cancel = Arc::clone(&cancel_bg);
+                                let handle = tokio::spawn(async move {
+                                    if let Some(mut f) = feeder {
+                                        f.tx.take();
+                                        let _ = f.task.await;
+                                    }
+                                    drain_voice_audio(&drain_stream, &drain_player, &drain_cancel)
+                                        .await;
+                                    let _ = done_tx.send(());
+                                });
+                                audio_drain_task = Some(handle);
+                                audio_drain_rx = Some(done_rx);
                             } else {
-                                let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
-                            }
-                            if in_flight_tools.is_empty()
-                                && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
-                                    runtime.ctx.settings.get().focus_mode,
-                                    Some(turn_id),
-                                )
-                            {
-                                let _ = session.send_text(&msg).await;
+                                // Silent/tool-only turn: complete immediately on the hot path.
+                                if cancel_bg.load(Ordering::Acquire)
+                                    || !runtime.ctx.sessions.is_turn_current(turn_id)
+                                {
+                                    break;
+                                }
+                                timer.trace.reply_summary =
+                                    (!answer.is_empty()).then(|| answer.clone());
+                                runtime.ctx.traces.push(timer.finish("ok"));
+                                timer = ActiveTurnTimer::start(
+                                    turn_id,
+                                    runtime.ctx.sessions.current_presentation_id(),
+                                );
+                                timer.mark_ws_ready();
+                                heard.clear();
+                                answer.clear();
+                                thinking_notified = false;
+                                speaking_notified = false;
+                                if let Some(id) = pending_sound.take().filter(|id| {
+                                    runtime.ctx.sounds.active().is_some_and(|sound| {
+                                        sound.playing && sound.presentation_id == *id
+                                    })
+                                }) {
+                                    let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                                    sound_boundary.store(id, Ordering::Release);
+                                } else if !go_away_received {
+                                    let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                                }
+                                if go_away_received {
+                                    log::info!(
+                                        event = "quack_voice_go_away_rotate",
+                                        turn_id = turn_id;
+                                        "rotating Gemini Live session cleanly at idle boundary after GoAway"
+                                    );
+                                    break;
+                                }
+                                if in_flight_tools.is_empty()
+                                    && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
+                                        runtime.ctx.settings.get().focus_mode,
+                                        Some(turn_id),
+                                    )
+                                {
+                                    let _ = session.send_text(&msg).await;
+                                }
                             }
                         }
                         Ok(None) => break,
@@ -1571,23 +1814,56 @@ impl QuackApplianceController {
             for (_, handle) in in_flight_tools.drain() {
                 handle.abort();
             }
+            let preserve_idle = preserve_resume_bg.load(Ordering::Acquire);
             if runtime.ctx.sessions.is_turn_current(turn_id) {
                 if !outcome_ok
-                    || cancel_bg.load(Ordering::Acquire)
+                    || (cancel_bg.load(Ordering::Acquire) && !preserve_idle)
                     || runtime.ctx.is_conversation_ended(turn_id)
                 {
                     runtime.ctx.clear_resume_token();
                 }
                 sound_boundary.store(0, Ordering::Release);
             }
+            runtime.ctx.sessions.mark_closed();
             let _ = session.close().await;
 
-            drain_voice_audio(&stream_bg, &player, &cancel_bg).await;
+            if cancel_bg.load(Ordering::Acquire) {
+                if let Some(handle) = audio_drain_task.take() {
+                    handle.abort();
+                }
+                if let Some(mut f) = audio_feeder.take() {
+                    f.tx.take();
+                    f.task.abort();
+                }
+                if let Some(st) = stream_bg.lock().unwrap().take() {
+                    let _ = st.flush();
+                    st.abort();
+                }
+            } else {
+                if let Some(handle) = audio_drain_task.take() {
+                    let _ = handle.await;
+                }
+                if let Some(mut f) = audio_feeder.take() {
+                    f.tx.take();
+                    let _ = f.task.await;
+                }
+                drain_voice_audio(&stream_bg, &player, &cancel_bg).await;
+            }
+
+            let dropped = dropped_bg.load(Ordering::Relaxed);
+            if dropped > 0 {
+                log::warn!(
+                    event = "quack_voice_pcm_dropped",
+                    turn_id = turn_id,
+                    dropped_frames = dropped;
+                    "Project Quack voice turn {turn_id} dropped {dropped} mic PCM frame(s)"
+                );
+            }
 
             timer.trace.reply_summary = outcome_err
                 .clone()
                 .or_else(|| (!answer.is_empty()).then_some(answer));
-            let status = if cancel_bg.load(Ordering::Acquire) {
+            let status = if cancel_bg.load(Ordering::Acquire) && !preserve_idle {
                 "interrupted"
             } else if outcome_ok {
                 "ok"
@@ -1608,9 +1884,11 @@ impl QuackApplianceController {
         Ok(LiveVoiceTurnHandle {
             pcm_tx,
             cancel,
+            preserve_resume,
             cancel_wake,
             voice_stream,
-            turn_id,
+            dropped_pcm_frames,
+            turn_id: initial_turn_id,
         })
     }
 
@@ -7447,7 +7725,7 @@ fn resolve_packs_dir(cfg: &Config) -> PathBuf {
 }
 
 async fn drain_voice_audio(
-    stream: &Mutex<Option<Stream>>,
+    stream: &Mutex<Option<Arc<Stream>>>,
     player: &Player,
     cancel: &AtomicBool,
 ) {
@@ -7460,7 +7738,7 @@ async fn drain_voice_audio(
                 stream.abort();
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 }
@@ -9127,6 +9405,7 @@ mod voice_canvas_tests {
         events: AsyncMutex<mpsc::UnboundedReceiver<VoiceEvent>>,
         tool_responses: std::sync::Mutex<Vec<(String, String, Value)>>,
         sent_texts: std::sync::Mutex<Vec<String>>,
+        sent_pcm_chunks: std::sync::Mutex<Vec<Vec<u8>>>,
         closed: AtomicBool,
     }
 
@@ -9138,6 +9417,7 @@ mod voice_canvas_tests {
                 events: AsyncMutex::new(rx),
                 tool_responses: std::sync::Mutex::default(),
                 sent_texts: std::sync::Mutex::default(),
+                sent_pcm_chunks: std::sync::Mutex::default(),
                 closed: AtomicBool::new(false),
             }
         }
@@ -9159,6 +9439,14 @@ mod voice_canvas_tests {
         fn sent_texts(&self) -> Vec<String> {
             self.sent_texts.lock().unwrap().clone()
         }
+
+        fn sent_pcm_chunks(&self) -> Vec<Vec<u8>> {
+            self.sent_pcm_chunks.lock().unwrap().clone()
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::Acquire)
+        }
     }
 
     #[async_trait::async_trait]
@@ -9166,7 +9454,8 @@ mod voice_canvas_tests {
         fn backend_name(&self) -> &'static str {
             "recording-mock"
         }
-        async fn send_pcm16_16k(&self, _: &[u8]) -> Result<(), String> {
+        async fn send_pcm16_16k(&self, pcm: &[u8]) -> Result<(), String> {
+            self.sent_pcm_chunks.lock().unwrap().push(pcm.to_vec());
             Ok(())
         }
         async fn commit_audio(&self) -> Result<(), String> {
@@ -9475,6 +9764,195 @@ mod voice_canvas_tests {
             Some("resume-handle-42"),
             "clean turn EOF must preserve resume token"
         );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_turn_buffers_oneshot_until_session_ready_and_coalesces_backlog() {
+        let dir = TestDir::new("live-oneshot-burst");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        // Push 200 × 20 ms = 4.0 s of one-shot audio (well above the old 64-frame cap) BEFORE
+        // `SessionReady` arrives. Zero frames must be dropped and zero sent before setupComplete.
+        let frame = vec![42i16; audio::FRAME_SAMPLES];
+        for _ in 0..200 {
+            handle.push_pcm(&frame);
+        }
+        assert_eq!(handle.dropped_pcm_frames(), 0);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            session.sent_pcm_chunks().is_empty(),
+            "no realtimeInput audio may be sent before SessionReady"
+        );
+
+        // Now deliver SessionReady: backlog must flush in coalesced bursts with zero byte loss.
+        session.push(VoiceEvent::SessionReady);
+        let expected_bytes = 200 * audio::FRAME_SAMPLES * 2;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let total: usize = session.sent_pcm_chunks().iter().map(Vec::len).sum();
+            if total >= expected_bytes {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let chunks = session.sent_pcm_chunks();
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(total, expected_bytes, "every one-shot PCM byte must arrive");
+        assert!(
+            chunks.len() <= 20,
+            "200 queued frames must coalesce into <=20 bursts, got {}",
+            chunks.len()
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_turn_interrupted_flushes_audio_and_keeps_session_open_for_barge_in_reply() {
+        let dir = TestDir::new("live-barge-in-duplex");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::OutputTranscript("Let me tell you a long story...".into()));
+        session.push(VoiceEvent::AudioPcm24k(vec![0u8; 24_000 * 2]));
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, None)
+            .unwrap();
+
+        let turn_before = controller.runtime().ctx.sessions.current_turn_id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_speaking = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceSpeaking)) {
+                saw_speaking = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_speaking, "expected QuackVoiceSpeaking");
+
+        // User talks over Quack -> Gemini emits Interrupted. Session must stay open, advance
+        // turn fencing, resume listening, and cleanly serve the next reply on the same socket.
+        session.push(VoiceEvent::Interrupted);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_resume = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceResumeListening)) {
+                saw_resume = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_resume, "Interrupted must resume listening rather than closing the session");
+        assert!(!session.is_closed(), "session must stay alive after Interrupted");
+        assert!(controller.runtime().ctx.sessions.current_turn_id() > turn_before);
+
+        // Follow-up reply arrives on the same live WebSocket and finishes cleanly.
+        session.push(VoiceEvent::OutputTranscript("Timer set for 5 minutes.".into()));
+        session.push(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_followup_resume = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceResumeListening)) {
+                saw_followup_resume = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_followup_resume, "follow-up turn after barge-in must complete on same session");
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_finish_idle_and_go_away_preserve_resume_token_while_cancel_clears_it() {
+        let dir = TestDir::new("live-idle-resume");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+
+        // 1. Quiet idle timeout (`finish_idle`) preserves resume token.
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::ResumeToken("keep-me-idle".into()));
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while controller.runtime().ctx.sessions.resume_token().as_deref() != Some("keep-me-idle")
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        handle.finish_idle(&controller);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.is_closed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("keep-me-idle"),
+            "finish_idle must preserve resume token for follow-up wakes"
+        );
+
+        // 2. GoAway rotates cleanly at TurnComplete while preserving resume token.
+        let (core_tx2, core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(RecordingMockVoiceSession::new());
+        session2.push(VoiceEvent::SessionReady);
+        session2.push(VoiceEvent::ResumeToken("rotate-handle-99".into()));
+        session2.push(VoiceEvent::GoAway { time_left_ms: Some(15_000) });
+        session2.push(VoiceEvent::TurnComplete);
+        controller.inject_qa_voice(session2.clone());
+        let _handle2 = controller
+            .start_live_voice_turn(audio.player(), core_tx2, ui_tx2, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut done_ok = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx2.try_recv(), Ok(CoreEvent::QuackVoiceDone { ok: true, .. })) {
+                done_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done_ok, "GoAway must rotate cleanly at TurnComplete");
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("rotate-handle-99")
+        );
+
+        // 3. Explicit cancel clears resume token.
+        let (core_tx3, _core_rx3) = std::sync::mpsc::channel();
+        let (ui_tx3, _ui_rx3) = std::sync::mpsc::channel();
+        let session3 = Arc::new(RecordingMockVoiceSession::new());
+        session3.push(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session3.clone());
+        let handle3 = controller
+            .start_live_voice_turn(audio.player(), core_tx3, ui_tx3, None)
+            .unwrap();
+        handle3.cancel(&controller);
+        assert!(controller.runtime().ctx.sessions.resume_token().is_none());
     }
 }
 

@@ -121,9 +121,9 @@ pub use trace::{DiagnosticsSnapshot, TraceStore, TurnTrace};
 #[cfg(feature = "adk-realtime-legacy")]
 pub use voice::AdkRealtimeVoiceSession;
 pub use voice::{
-    DEFAULT_GEMINI_LIVE_MODEL, LiveSpikeReport, TungsteniteGeminiLiveSession, VoiceEvent,
-    VoiceSession, VoiceSessionConfig, granular_voice_tool_definitions, run_live_spike,
-    voice_tool_definitions,
+    DEFAULT_GEMINI_LIVE_MODEL, LiveSpikeReport, TungsteniteGeminiLiveSession, VoiceConnectOptions,
+    VoiceEvent, VoiceSession, VoiceSessionConfig, VoiceVadConfig, granular_voice_tool_definitions,
+    run_live_spike, voice_tool_definitions,
 };
 pub use voice_facade::{
     MAX_FACADE_SCHEMA_BYTES, ToolDefinition, VoiceToolMetrics, measure_tool_definitions,

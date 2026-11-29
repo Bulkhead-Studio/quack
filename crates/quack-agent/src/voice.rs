@@ -10,8 +10,8 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "adk-realtime-legacy")]
@@ -30,7 +30,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
+use tokio_tungstenite::{Connector, connect_async_tls_with_config, tungstenite::Message};
 
 use crate::policy::CallerPrincipal;
 use crate::sounds_pipeline::encode_pcm16_wav;
@@ -121,6 +121,41 @@ impl Default for PcmUplinkBatcher {
     }
 }
 
+/// Tuned Gemini Live server-side VAD (`realtimeInputConfig.automaticActivityDetection`)
+/// for snappy smart-display turn-taking and immediate barge-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceVadConfig {
+    /// `START_SENSITIVITY_HIGH` captures immediate post-wake and soft kitchen speech cleanly.
+    pub start_of_speech_sensitivity: &'static str,
+    /// `END_SENSITIVITY_HIGH` triggers model response promptly after the user stops speaking.
+    pub end_of_speech_sensitivity: &'static str,
+    /// Leading audio kept before detected speech start (preserves hard initial consonants).
+    pub prefix_padding_ms: u32,
+    /// Trailing silence required for end-of-speech (450 ms saves ~500–800 ms over default ~1 s+).
+    pub silence_duration_ms: u32,
+    /// Server-side barge-in handling (`START_OF_ACTIVITY_INTERRUPTS`).
+    pub activity_handling: &'static str,
+}
+
+impl VoiceVadConfig {
+    /// Low-latency kitchen smart-display preset (snappy end-of-speech + immediate barge-in).
+    pub const fn snappy() -> Self {
+        Self {
+            start_of_speech_sensitivity: "START_SENSITIVITY_HIGH",
+            end_of_speech_sensitivity: "END_SENSITIVITY_HIGH",
+            prefix_padding_ms: 120,
+            silence_duration_ms: 450,
+            activity_handling: "START_OF_ACTIVITY_INTERRUPTS",
+        }
+    }
+}
+
+impl Default for VoiceVadConfig {
+    fn default() -> Self {
+        Self::snappy()
+    }
+}
+
 /// Connection options beyond [`VoiceSessionConfig`] (kept separate so existing struct-literal
 /// call sites keep compiling).
 #[derive(Debug, Clone)]
@@ -134,6 +169,10 @@ pub struct VoiceConnectOptions {
     /// Gemini Live `generationConfig.thinkingConfig.thinkingBudget`. Defaults to `Some(0)` so
     /// native-audio voice turns never stall on internal thinking; `None` omits `thinkingConfig`.
     pub thinking_budget: Option<u32>,
+    /// Tuned server-side VAD (`realtimeInputConfig.automaticActivityDetection`) when
+    /// `VoiceSessionConfig::manual_vad` is `false`. Defaults to `Some(VoiceVadConfig::snappy())`;
+    /// `None` defers to server defaults.
+    pub vad: Option<VoiceVadConfig>,
 }
 
 impl Default for VoiceConnectOptions {
@@ -142,6 +181,7 @@ impl Default for VoiceConnectOptions {
             resume_handle: None,
             uplink_batch_ms: DEFAULT_UPLINK_BATCH_MS,
             thinking_budget: Some(0),
+            vad: Some(VoiceVadConfig::snappy()),
         }
     }
 }
@@ -161,6 +201,12 @@ impl VoiceConnectOptions {
     /// Override `generationConfig.thinkingConfig.thinkingBudget` (`None` omits `thinkingConfig`).
     pub fn with_thinking_budget(mut self, budget: Option<u32>) -> Self {
         self.thinking_budget = budget;
+        self
+    }
+
+    /// Override server-side VAD tuning (`None` omits `realtimeInputConfig` when `!manual_vad`).
+    pub fn with_vad(mut self, vad: Option<VoiceVadConfig>) -> Self {
+        self.vad = vad;
         self
     }
 }
@@ -510,9 +556,42 @@ pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOpti
         setup["realtimeInputConfig"] = json!({
             "automaticActivityDetection": { "disabled": true }
         });
+    } else if let Some(ref vad) = opts.vad {
+        setup["realtimeInputConfig"] = json!({
+            "automaticActivityDetection": {
+                "disabled": false,
+                "startOfSpeechSensitivity": vad.start_of_speech_sensitivity,
+                "endOfSpeechSensitivity": vad.end_of_speech_sensitivity,
+                "prefixPaddingMs": vad.prefix_padding_ms,
+                "silenceDurationMs": vad.silence_duration_ms,
+            },
+            "activityHandling": vad.activity_handling,
+        });
     }
     setup
 }
+
+/// Process-wide cached `rustls::ClientConfig` with WebPKI roots and built-in TLS 1.3
+/// session-ticket memory cache (`ClientSessionMemoryCache`).
+///
+/// Reusing one `ClientConfig` across voice turns avoids rebuilding 140+ trust anchors on
+/// every wake and enables abbreviated TLS 1.3 session resumption on reconnects.
+fn shared_tls_config() -> Arc<rustls::ClientConfig> {
+    static TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(TLS_CONFIG.get_or_init(|| {
+        ensure_rustls_crypto_provider();
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        )
+    }))
+}
+
+/// Maximum time to wait for Gemini Live's `setupComplete` acknowledgement after sending `setup`.
+const SETUP_COMPLETE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Parse Gemini Live `goAway.timeLeft` (e.g. `"120s"`, `"45.5s"`, `"500ms"`, or integer ms).
 fn parse_go_away_time_left_ms(value: &Value) -> Option<u64> {
@@ -566,25 +645,39 @@ impl TungsteniteGeminiLiveSession {
         Self::connect_with_options(api_key, cfg, VoiceConnectOptions::default()).await
     }
 
-    /// Connect with uplink batching and optional session resumption.
+    /// Connect with uplink batching, cached TLS 1.3 session resumption, tuned VAD, and
+    /// `setupComplete` verification before returning.
     pub async fn connect_with_options(
         api_key: &str,
         cfg: VoiceSessionConfig,
         opts: VoiceConnectOptions,
     ) -> Result<Self, String> {
-        ensure_rustls_crypto_provider();
         let url = format!(
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
         );
-        let (ws, _) = connect_async_with_config(url, None, true)
+        Self::connect_to_url_with_options(&url, api_key, cfg, opts).await
+    }
+
+    async fn connect_to_url_with_options(
+        url: &str,
+        secret_to_redact: &str,
+        cfg: VoiceSessionConfig,
+        opts: VoiceConnectOptions,
+    ) -> Result<Self, String> {
+        let connector = if url.starts_with("wss://") {
+            Connector::Rustls(shared_tls_config())
+        } else {
+            Connector::Plain
+        };
+        let (ws, _) = connect_async_tls_with_config(url, None, true, Some(connector))
             .await
             .map_err(|e| {
-            format!(
-                "tungstenite connect error: {}",
-                redact_secret_from_error(&e.to_string(), api_key)
-            )
-        })?;
-        let (mut sink, source) = ws.split();
+                format!(
+                    "tungstenite connect error: {}",
+                    redact_secret_from_error(&e.to_string(), secret_to_redact)
+                )
+            })?;
+        let (mut sink, mut source) = ws.split();
 
         let setup = build_gemini_live_setup(&cfg, &opts);
         let setup_msg = json!({ "setup": setup }).to_string();
@@ -593,14 +686,73 @@ impl TungsteniteGeminiLiveSession {
             .map_err(|e| {
                 format!(
                     "tungstenite send setup: {}",
-                    redact_secret_from_error(&e.to_string(), api_key)
+                    redact_secret_from_error(&e.to_string(), secret_to_redact)
                 )
             })?;
+
+        // Wait for `setupComplete` before exposing the session so:
+        // 1. No `realtimeInput` audio is ever transmitted before the server finishes setup.
+        // 2. Expired `sessionResumption.handle` rejections fail here so `connect_voice_session`
+        //    automatically retries fresh instead of failing the live turn.
+        // We queue `SessionReady` (and any piggybacked events) so callers still observe them.
+        let mut initial_queue = VecDeque::new();
+        let deadline = Instant::now() + SETUP_COMPLETE_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("tungstenite setupComplete timed out".into());
+            }
+            let frame = tokio::time::timeout(remaining, source.next())
+                .await
+                .map_err(|_| "tungstenite setupComplete timed out".to_string())?;
+            let text = match frame {
+                Some(Ok(Message::Text(t))) => t.to_string(),
+                Some(Ok(Message::Binary(b))) => String::from_utf8(b.to_vec())
+                    .map_err(|e| format!("invalid utf8 binary ws frame during setup: {e}"))?,
+                Some(Ok(Message::Close(cf))) => {
+                    let detail = cf
+                        .map(|c| format!("{}:{}", u16::from(c.code), c.reason))
+                        .unwrap_or_else(|| "close".into());
+                    return Err(format!(
+                        "tungstenite closed before setupComplete ({})",
+                        redact_secret_from_error(&detail, secret_to_redact)
+                    ));
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => {
+                    return Err(format!(
+                        "tungstenite recv error before setupComplete: {}",
+                        redact_secret_from_error(&e.to_string(), secret_to_redact)
+                    ));
+                }
+                None => return Err("tungstenite closed before setupComplete (eof)".into()),
+            };
+            let parsed = Self::parse_frame(&text)?;
+            let mut ready = false;
+            for ev in parsed {
+                match ev {
+                    VoiceEvent::SessionReady => {
+                        ready = true;
+                        initial_queue.push_back(VoiceEvent::SessionReady);
+                    }
+                    VoiceEvent::Error(err) => {
+                        return Err(format!(
+                            "tungstenite setup error: {}",
+                            redact_secret_from_error(&err, secret_to_redact)
+                        ));
+                    }
+                    other => initial_queue.push_back(other),
+                }
+            }
+            if ready {
+                break;
+            }
+        }
 
         Ok(Self {
             sink: Mutex::new(sink),
             source: Mutex::new(source),
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(initial_queue),
             manual_vad: cfg.manual_vad,
             connected: AtomicBool::new(true),
             uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
@@ -608,23 +760,26 @@ impl TungsteniteGeminiLiveSession {
     }
 
     async fn send_audio_now(&self, pcm_bytes: &[u8]) -> Result<(), String> {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(pcm_bytes);
-        self.send_json(&json!({
-            "realtimeInput": {
-                "audio": {
-                    "mimeType": "audio/pcm;rate=16000",
-                    "data": b64
-                }
-            }
-        }))
-        .await
+        const PREFIX: &str =
+            r#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":""#;
+        const SUFFIX: &str = r#""}}}"#;
+        let b64_len = pcm_bytes.len().div_ceil(3) * 4;
+        let mut payload = String::with_capacity(PREFIX.len() + b64_len + SUFFIX.len());
+        payload.push_str(PREFIX);
+        base64::engine::general_purpose::STANDARD.encode_string(pcm_bytes, &mut payload);
+        payload.push_str(SUFFIX);
+        self.send_text_frame(payload).await
+    }
+
+    async fn send_text_frame(&self, text: String) -> Result<(), String> {
+        let mut sink = self.sink.lock().await;
+        sink.send(Message::Text(text.into()))
+            .await
+            .map_err(|e| format!("tungstenite send: {e}"))
     }
 
     async fn send_json(&self, val: &Value) -> Result<(), String> {
-        let mut sink = self.sink.lock().await;
-        sink.send(Message::Text(val.to_string().into()))
-            .await
-            .map_err(|e| format!("tungstenite send: {e}"))
+        self.send_text_frame(val.to_string()).await
     }
 
     fn parse_frame(text: &str) -> Result<Vec<VoiceEvent>, String> {
@@ -904,9 +1059,22 @@ pub async fn connect_voice_session(
     cfg: VoiceSessionConfig,
     opts: VoiceConnectOptions,
 ) -> Result<ConnectedVoiceSession, String> {
+    let url = format!(
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
+    );
+    connect_voice_session_to_url(&url, api_key, cfg, opts).await
+}
+
+async fn connect_voice_session_to_url(
+    url: &str,
+    api_key: &str,
+    cfg: VoiceSessionConfig,
+    opts: VoiceConnectOptions,
+) -> Result<ConnectedVoiceSession, String> {
     let resume_requested = opts.resume_handle.is_some();
     let mut resumed = resume_requested;
-    let primary = match TungsteniteGeminiLiveSession::connect_with_options(
+    let primary = match TungsteniteGeminiLiveSession::connect_to_url_with_options(
+        url,
         api_key,
         cfg.clone(),
         opts.clone(),
@@ -917,13 +1085,40 @@ pub async fn connect_voice_session(
         Err(e) if resume_requested => {
             tracing::warn!(error = %e, "direct voice connect with resume handle failed; retrying fresh");
             resumed = false;
-            TungsteniteGeminiLiveSession::connect_with_options(
+            let fresh_opts = opts.clone().with_resume_handle(None);
+            match TungsteniteGeminiLiveSession::connect_to_url_with_options(
+                url,
                 api_key,
                 cfg.clone(),
-                opts.clone().with_resume_handle(None),
+                fresh_opts.clone(),
             )
             .await
-            .map_err(|e2| format!("{e} / fresh: {e2}"))
+            {
+                Ok(s) => Ok(s),
+                Err(e2) if !cfg.manual_vad && fresh_opts.vad.is_some() && e2.contains("1007") => {
+                    tracing::warn!(error = %e2, "fresh voice connect hit 1007 with custom VAD; retrying with server-default VAD");
+                    TungsteniteGeminiLiveSession::connect_to_url_with_options(
+                        url,
+                        api_key,
+                        cfg.clone(),
+                        fresh_opts.with_vad(None),
+                    )
+                    .await
+                    .map_err(|e3| format!("{e} / fresh: {e2} / default-vad: {e3}"))
+                }
+                Err(e2) => Err(format!("{e} / fresh: {e2}")),
+            }
+        }
+        Err(e) if !cfg.manual_vad && opts.vad.is_some() && e.contains("1007") => {
+            tracing::warn!(error = %e, "direct voice connect hit 1007 with custom VAD; retrying with server-default VAD");
+            TungsteniteGeminiLiveSession::connect_to_url_with_options(
+                url,
+                api_key,
+                cfg.clone(),
+                opts.clone().with_vad(None),
+            )
+            .await
+            .map_err(|e2| format!("{e} / default-vad: {e2}"))
         }
         Err(e) => Err(e),
     };
@@ -1678,16 +1873,49 @@ mod tests {
         assert_eq!(fresh["sessionResumption"], json!({}));
         assert_eq!(fresh["contextWindowCompression"], json!({ "slidingWindow": {} }));
         assert_eq!(fresh["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
-        assert!(fresh.get("realtimeInputConfig").is_none());
+        assert_eq!(
+            fresh["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
+            false
+        );
+        assert_eq!(
+            fresh["realtimeInputConfig"]["automaticActivityDetection"]["startOfSpeechSensitivity"],
+            "START_SENSITIVITY_HIGH"
+        );
+        assert_eq!(
+            fresh["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"],
+            "END_SENSITIVITY_HIGH"
+        );
+        assert_eq!(
+            fresh["realtimeInputConfig"]["automaticActivityDetection"]["prefixPaddingMs"],
+            120
+        );
+        assert_eq!(
+            fresh["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
+            450
+        );
+        assert_eq!(
+            fresh["realtimeInputConfig"]["activityHandling"],
+            "START_OF_ACTIVITY_INTERRUPTS"
+        );
         assert_eq!(fresh["tools"][0]["functionDeclarations"][0]["name"], "sounds_play");
 
         let opts = VoiceConnectOptions::default()
             .with_resume_handle(Some("handle-123".into()))
-            .with_thinking_budget(None);
+            .with_thinking_budget(None)
+            .with_vad(None);
         let resumed = build_gemini_live_setup(&cfg, &opts);
         assert_eq!(resumed["sessionResumption"]["handle"], "handle-123");
         assert_eq!(resumed["contextWindowCompression"], json!({ "slidingWindow": {} }));
         assert!(resumed["generationConfig"].get("thinkingConfig").is_none());
+        assert!(resumed.get("realtimeInputConfig").is_none());
+
+        let mut manual_cfg = cfg.clone();
+        manual_cfg.manual_vad = true;
+        let manual = build_gemini_live_setup(&manual_cfg, &VoiceConnectOptions::default());
+        assert_eq!(
+            manual["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
+            true
+        );
 
         let blank = VoiceConnectOptions::default().with_resume_handle(Some("  ".into()));
         assert!(blank.resume_handle.is_none());
@@ -2078,5 +2306,150 @@ mod tests {
         let literal_err = format!("handshake rejected credential {key} during upgrade");
         let cleaned_lit = redact_secret_from_error(&literal_err, key);
         assert_eq!(cleaned_lit, "handshake rejected credential [REDACTED] during upgrade");
+    }
+
+    #[test]
+    fn shared_tls_config_is_cached_across_connections_for_tls13_resumption() {
+        let a = shared_tls_config();
+        let b = shared_tls_config();
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[tokio::test]
+    async fn connect_waits_for_setup_complete_retries_stale_resume_and_streams_valid_audio_json() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let received_audio = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let attempts_srv = Arc::clone(&attempts);
+        let audio_srv = Arc::clone(&received_audio);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let attempt = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let Some(Ok(Message::Text(setup_txt))) = ws.next().await else {
+                    panic!("expected setup frame");
+                };
+                let setup_json: Value = serde_json::from_str(&setup_txt).unwrap();
+                if attempt == 0 {
+                    assert_eq!(
+                        setup_json["setup"]["sessionResumption"]["handle"],
+                        "expired-handle"
+                    );
+                    let _ = ws
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Policy,
+                            reason: "expired resumption handle".into(),
+                        })))
+                        .await;
+                    continue;
+                }
+                assert_eq!(setup_json["setup"]["sessionResumption"], json!({}));
+                ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                    .await
+                    .unwrap();
+                if let Some(Ok(Message::Text(audio_txt))) = ws.next().await {
+                    let parsed: Value = serde_json::from_str(&audio_txt).unwrap();
+                    audio_srv.lock().unwrap().push(parsed);
+                }
+                let _ = ws.close(None).await;
+            }
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            system_instruction: "be brief".into(),
+            voice: "Puck".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let opts = VoiceConnectOptions::default()
+            .with_resume_handle(Some("expired-handle".into()))
+            .with_uplink_batch_ms(0);
+        let url = format!("ws://{addr}");
+        let connected = connect_voice_session_to_url(&url, "secret", cfg, opts)
+            .await
+            .expect("stale resume handle must auto-recover via fresh retry");
+        assert!(!connected.resumed, "retried session must be marked fresh");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            connected.session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+
+        let sample_pcm = vec![0x11u8, 0x22, 0x33, 0x44];
+        connected.session.send_pcm16_16k(&sample_pcm).await.unwrap();
+        let _ = connected.session.close().await;
+        server.await.unwrap();
+
+        let frames = received_audio.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["realtimeInput"]["audio"]["mimeType"], "audio/pcm;rate=16000");
+        assert_eq!(
+            frames[0]["realtimeInput"]["audio"]["data"],
+            base64::engine::general_purpose::STANDARD.encode(&sample_pcm)
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_falls_back_to_server_default_vad_on_1007() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let attempt = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let Some(Ok(Message::Text(setup_txt))) = ws.next().await else {
+                    panic!("expected setup frame");
+                };
+                let setup_json: Value = serde_json::from_str(&setup_txt).unwrap();
+                if attempt == 0 {
+                    assert!(setup_json["setup"].get("realtimeInputConfig").is_some());
+                    let _ = ws
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Invalid,
+                            reason: "1007 unknown VAD field".into(),
+                        })))
+                        .await;
+                    continue;
+                }
+                assert!(setup_json["setup"].get("realtimeInputConfig").is_none());
+                ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                    .await
+                    .unwrap();
+                let _ = ws.close(None).await;
+            }
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            system_instruction: "be brief".into(),
+            voice: "Puck".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let url = format!("ws://{addr}");
+        let connected = connect_voice_session_to_url(&url, "", cfg, VoiceConnectOptions::default())
+            .await
+            .expect("1007 with custom VAD must auto-recover with server-default VAD");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let _ = connected.session.close().await;
+        server.await.unwrap();
     }
 }
