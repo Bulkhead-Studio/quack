@@ -6033,8 +6033,7 @@ export component CompanionWindow inherits Window {
         stage-background: root.character-background;
         // Swipe in from the home button's edge, as over Home Assistant's view (the same edge,
         // CasaBridge.edge): far enough in, home; the mirroring goes on.
-        mirror-swipe := TouchArea {
-            enabled: root.page == "mirror";
+        if root.mirroring: TouchArea {
             property <string> e: CasaBridge.edge;
             property <length> d: self.e == "right" ? self.pressed-x - self.mouse-x
                 : self.e == "left" ? self.mouse-x - self.pressed-x
