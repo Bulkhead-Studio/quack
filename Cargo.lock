@@ -36,26 +36,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "adk-eval"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bad4e3b4ff1c792181fd6641ff27aa7ebef78981ce79e3fb2544fccd26d00bf"
-dependencies = [
- "adk-core",
- "adk-model",
- "adk-runner",
- "adk-session",
- "async-trait",
- "chrono",
- "futures",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "adk-gemini"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -94,26 +74,6 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "adk-model"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "719d5c9867218440e64c9b2b7df20444e40c2d34ddf9208cc46bcb54eacfd6ff"
-dependencies = [
- "adk-core",
- "adk-telemetry",
- "anyhow",
- "async-stream",
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "futures",
- "serde",
- "serde_json",
- "tokio",
  "tracing",
 ]
 
@@ -159,26 +119,6 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "url",
- "uuid",
-]
-
-[[package]]
-name = "adk-runner"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f359e6760f53e27d35d70a15b469eb4401341e6a96897d564262f59524b597ad"
-dependencies = [
- "adk-core",
- "adk-session",
- "async-stream",
- "async-trait",
- "futures",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
  "uuid",
 ]
 
@@ -4368,7 +4308,6 @@ name = "quack-agent"
 version = "0.3.1"
 dependencies = [
  "adk-core",
- "adk-eval",
  "adk-plugin",
  "adk-realtime",
  "adk-tool",
