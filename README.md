@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <em>Invisible until it matters, and unmistakable when it does.</em>
+  <em>Quack!</em>
 </p>
 
 <p align="center">
@@ -85,17 +85,13 @@ Compile live `/llms.txt`, crate SVG, and launch the read-only Docs MCP / grounde
 
 ## Upstream Attribution & License
 
-Project Quack forks and evolves Andrea Mattera's [**`m0s4ik/home-companion`**](https://github.com/m0s4ik/home-companion) on [**`thinksmart-view-debian`**](https://github.com/m0s4ik/thinksmart-view-debian).
+Project Quack originally forked Andrea Mattera's [**`m0s4ik/home-companion`**](https://github.com/m0s4ik/home-companion) (at `v0.3.1`, built for [**`thinksmart-view-debian`**](https://github.com/m0s4ik/thinksmart-view-debian)). Since then, Project Quack has detached and diverged onto its own independent path—replacing the voice/AI stack, UX, companion layer, and OS tooling while remaining deeply grateful for the original appliance foundation.
 
-- **Project Quack & `home-companion`:** [**GPL-3.0-or-later**](LICENSE).
+- **Project Quack & inherited `home-companion` code:** [**GPL-3.0-or-later**](LICENSE).
 - **Reference Character (`characters/alfred`):** CC0-1.0 (see [`characters/alfred/stopword/README.md`](characters/alfred/stopword/README.md) for the upstream non-commercial Piper dataset note on `basta`/`stop_alfred`).
 - **Core OSS Components:** Slint (GPL-3.0), femtovg (MIT/Apache-2.0), WPE WebKit, UxPlay (GPL-3.0), TensorFlow Lite Micro (Apache-2.0) + Rustpotter (pluggable wakeword), `btproxy`, MediaMTX, and modular `adk-rust` + `tokio-tungstenite`/`rustls` voice crates.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/quack-mark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="brand/quack-mark-dark.svg" />
-    <img src="brand/quack-mark.svg" alt="Quack" width="36" />
-  </picture>
+  <img src="brand/quack-mark-gold.svg" alt="Quack" width="36">
 </p>
 <p align="center"><sub>An independent open-source project, not affiliated with Home Assistant, Lenovo, Google, or Apple.</sub></p>

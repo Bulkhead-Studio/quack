@@ -65,7 +65,8 @@ ARM64 build: `cargo build --release --target aarch64-unknown-linux-gnu -p home-c
 
 ## Repo Hygiene
 
-- **English only**, SPDX headers required (`crates/home-companion/` keeps `2026 Andrea Mattera`; character assets CC0). Justify any new dependency with binary size impact.
+- **Upstream lineage (`m0s4ik/home-companion`):** Project Quack is a detached independent hard fork of [`m0s4ik/home-companion`](https://github.com/m0s4ik/home-companion) (`v0.3.1`). Never merge or rebase upstream; keep GPL-3.0-or-later attribution on inherited files, and check `m0s4ik/home-companion` periodically (last reviewed: `v0.4.0`) strictly for ThinkSmart View hardware, ALSA, DRM/KMS, or HA WebSocket reliability fixes to backport selectively.
+- **English only**, SPDX headers required (inherited upstream files preserve `2026 Andrea Mattera`; character assets CC0). Justify any new dependency with binary size impact.
 - **Zero private data:** No real IPs, family names, household entity IDs, or tokens (`ha.example`, `192.0.2.x` only); keep only built-in `characters/{alfred,bramble,truffle,tumble}/` in public releases (`check-private.sh`).
 - **Regression-first:** Every bug fix ships with a failing-then-passing test (and `tools/quack-e2e.py` + `quack-visual-qa/SKILL.md` coverage for UI/UX/hardware bugs).
 - **Pre-merge bar:** All hygiene, test, and `0 dB` visual gates green with concrete verification proof on referenced issues/PRs.
