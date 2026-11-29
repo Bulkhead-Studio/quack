@@ -8,11 +8,60 @@
 //! while keeping canonical `QuackRuntime` tools, `CallerPrincipal::FamilyVoice` policy
 //! enforcement, and `"confirmed"` stripping intact.
 
-use adk_realtime::config::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::tools::QuackRuntime;
+
+/// Tool/function declaration for Realtime voice sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// Tool name.
+    pub name: String,
+    /// Tool description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// JSON Schema for parameters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Value>,
+}
+
+impl ToolDefinition {
+    /// Create a new tool definition.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: None,
+            parameters: None,
+        }
+    }
+
+    /// Set the tool description.
+    pub fn with_description(mut self, desc: impl Into<String>) -> Self {
+        self.description = Some(desc.into());
+        self
+    }
+
+    /// Set the parameters schema.
+    pub fn with_parameters(mut self, schema: Value) -> Self {
+        self.parameters = Some(schema);
+        self
+    }
+}
+
+#[cfg(feature = "adk-realtime-legacy")]
+impl From<&ToolDefinition> for adk_realtime::config::ToolDefinition {
+    fn from(def: &ToolDefinition) -> Self {
+        let mut out = Self::new(&def.name);
+        if let Some(ref desc) = def.description {
+            out = out.with_description(desc);
+        }
+        if let Some(ref params) = def.parameters {
+            out = out.with_parameters(params.clone());
+        }
+        out
+    }
+}
 
 /// Hard upper bound on compact `functionDeclarations` JSON wire bytes for the Voice Facade.
 pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800;

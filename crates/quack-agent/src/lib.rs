@@ -4,8 +4,9 @@
 //! Project Quack pure-Rust voice agent, unified tool registry, MCP server, Character catalog,
 //! SQLite FTS5 Pack index, and Sounds Pack pipeline.
 //!
-//! Built on cherry-picked modular `adk-rust 2.3.0` crates (`adk-core`, `adk-realtime`,
-//! `adk-tool`, `adk-plugin`, `adk-session`, `adk-eval`) with zero WebRTC/LiveKit/Opus bloat.
+//! Built on cherry-picked modular `adk-rust 2.3.0` crates (`adk-core`, `adk-tool`,
+//! `adk-plugin`, `adk-session`, `adk-eval`, and optional `adk-realtime` via `adk-realtime-legacy`)
+//! with zero WebRTC/LiveKit/Opus bloat.
 
 pub mod backup;
 pub mod calendar_ical;
@@ -110,14 +111,16 @@ pub use system2::{
 };
 pub use tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
 pub use trace::{DiagnosticsSnapshot, TraceStore, TurnTrace};
+#[cfg(feature = "adk-realtime-legacy")]
+pub use voice::AdkRealtimeVoiceSession;
 pub use voice::{
-    AdkRealtimeVoiceSession, DEFAULT_GEMINI_LIVE_MODEL, LiveSpikeReport,
-    TungsteniteGeminiLiveSession, VoiceEvent, VoiceSession, VoiceSessionConfig,
-    granular_voice_tool_definitions, run_live_spike, voice_tool_definitions,
+    DEFAULT_GEMINI_LIVE_MODEL, LiveSpikeReport, TungsteniteGeminiLiveSession, VoiceEvent,
+    VoiceSession, VoiceSessionConfig, granular_voice_tool_definitions, run_live_spike,
+    voice_tool_definitions,
 };
 pub use voice_facade::{
-    MAX_FACADE_SCHEMA_BYTES, VoiceToolMetrics, measure_tool_definitions, resolve_voice_facade_call,
-    voice_facade_tool_definitions,
+    MAX_FACADE_SCHEMA_BYTES, ToolDefinition, VoiceToolMetrics, measure_tool_definitions,
+    resolve_voice_facade_call, voice_facade_tool_definitions,
 };
 pub use voice_inbox::{CanvasStateSnapshot, DEFAULT_PROMPT_DEBOUNCE, VoiceInbox, VoiceInboxEvent};
 pub use youtube::{

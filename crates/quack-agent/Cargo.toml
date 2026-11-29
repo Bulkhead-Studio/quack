@@ -10,9 +10,13 @@ rust-version.workspace = true
 publish = false
 description = "Project Quack pure-Rust voice agent, unified tool registry, MCP server, and Sounds Pack pipeline"
 
+[features]
+default = []
+adk-realtime-legacy = ["dep:adk-realtime"]
+
 [dependencies]
 adk-core = "2.3.0"
-adk-realtime = { version = "2.3.0", default-features = false, features = ["gemini", "openai", "integration"] }
+adk-realtime = { version = "2.3.0", optional = true, default-features = false, features = ["gemini", "openai", "integration"] }
 adk-tool = { version = "2.3.0", default-features = false }
 adk-plugin = "2.3.0"
 adk-session = { version = "2.3.0", default-features = false }
@@ -24,7 +28,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 flate2 = "1.1"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider"] }
 ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
