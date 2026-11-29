@@ -42,6 +42,7 @@ pub struct OpenGl {
     debug: bool,
     antialias: bool,
     is_opengles_2_0: bool,
+    supports_invalidate_framebuffer: bool,
     view: [f32; 2],
     screen_view: [f32; 2],
     // All types of the vertex/fragment shader, indexed by shader_type when has_glyph_texture is true
@@ -50,6 +51,10 @@ pub struct OpenGl {
     main_programs_without_glyph_texture: [Option<MainProgram>; 11],
     current_program: u8,
     current_program_needs_glyph_texture: bool,
+    cached_blend: Option<CompositeOperationState>,
+    cached_tex0: Option<(u32, Option<<glow::Context as glow::HasContext>::Texture>)>,
+    cached_tex1: Option<Option<<glow::Context as glow::HasContext>::Texture>>,
+    active_tex_unit: Option<u32>,
     vert_arr: Option<<glow::Context as glow::HasContext>::VertexArray>,
     vert_buff: Option<<glow::Context as glow::HasContext>::Buffer>,
     framebuffers: FnvHashMap<ImageId, Result<Framebuffer, ErrorKind>>,
@@ -118,101 +123,112 @@ impl OpenGl {
         Self::new_from_context(context, true)
     }
 
+    const DEFAULT_SHADER: ShaderType = ShaderType::FillColor;
+    const EAGER_SHADERS_WITHOUT_GLYPH: [ShaderType; 3] =
+        [ShaderType::FillColor, ShaderType::FillImage, ShaderType::Stencil];
+    const EAGER_SHADERS_WITH_GLYPH: [ShaderType; 2] = [ShaderType::FillColor, ShaderType::FillImage];
+
+    fn detect_invalidate_framebuffer(
+        is_opengles_2_0: bool,
+        version: &glow::Version,
+        has_arb_invalidate_subdata: bool,
+    ) -> bool {
+        if is_opengles_2_0 {
+            return false;
+        }
+        if version.is_embedded {
+            version.major >= 3
+        } else {
+            version.major > 4 || (version.major == 4 && version.minor >= 3) || has_arb_invalidate_subdata
+        }
+    }
+
+    fn invalidate_attachments_for_target(
+        target: RenderTarget,
+        has_external_screen_target: bool,
+    ) -> &'static [u32] {
+        match (target, has_external_screen_target) {
+            // Per Khronos OpenGL ES 3.0 §4.5, default framebuffer 0 uses DEPTH/STENCIL (never *_ATTACHMENT).
+            (RenderTarget::Screen, false) => &[glow::DEPTH, glow::STENCIL],
+            // External FBO passed via set_screen_target() has depth + stencil attachments.
+            (RenderTarget::Screen, true) => &[glow::DEPTH_ATTACHMENT, glow::STENCIL_ATTACHMENT],
+            // FemtoVG offscreen image FBOs attach only color + STENCIL_ATTACHMENT (framebuffer.rs).
+            (RenderTarget::Image(_), _) => &[glow::STENCIL_ATTACHMENT],
+        }
+    }
+
+    fn invalidate_ephemeral_attachments(&self) {
+        if !self.supports_invalidate_framebuffer {
+            return;
+        }
+        let attachments = Self::invalidate_attachments_for_target(
+            self.current_render_target,
+            self.screen_target.is_some(),
+        );
+        unsafe {
+            self.context.invalidate_framebuffer(glow::FRAMEBUFFER, attachments);
+        }
+    }
+
+    fn reset_state_cache(&mut self) {
+        self.cached_blend = None;
+        self.cached_tex0 = None;
+        self.cached_tex1 = None;
+        self.active_tex_unit = None;
+    }
+
+    fn invalidate_texture_cache(&mut self) {
+        self.cached_tex0 = None;
+        self.cached_tex1 = None;
+    }
+
+    fn set_active_texture(&mut self, unit: u32) {
+        if self.active_tex_unit != Some(unit) {
+            unsafe {
+                self.context.active_texture(unit);
+            }
+            self.active_tex_unit = Some(unit);
+        }
+    }
+
     fn new_from_context(context: glow::Context, is_opengles_2_0: bool) -> Result<Self, ErrorKind> {
         let debug = cfg!(debug_assertions);
         let antialias = true;
 
+        let version = context.version();
+        let has_arb_invalidate = context.supported_extensions().contains("GL_ARB_invalidate_subdata");
+        let supports_invalidate_framebuffer =
+            Self::detect_invalidate_framebuffer(is_opengles_2_0, version, has_arb_invalidate);
+
         let context = Rc::new(context);
 
-        let generate_shader_program_variants = |with_glyph_texture| -> Result<_, ErrorKind> {
-            Ok([
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillGradient,
-                    with_glyph_texture,
-                )?),
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillImage,
-                    with_glyph_texture,
-                )?),
-                if with_glyph_texture {
-                    // No stencil fill with glyph texture
-                    None
-                } else {
-                    Some(MainProgram::new(&context, antialias, ShaderType::Stencil, false)?)
-                },
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillImageGradient,
-                    with_glyph_texture,
-                )?),
-                if with_glyph_texture {
-                    // Image filter is unrelated to glyph rendering
-                    None
-                } else {
-                    Some(MainProgram::new(&context, antialias, ShaderType::FilterImage, false)?)
-                },
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillColor,
-                    with_glyph_texture,
-                )?),
-                if with_glyph_texture {
-                    // Texture blitting is unrelated to glyph rendering
-                    None
-                } else {
-                    Some(MainProgram::new(
-                        &context,
-                        antialias,
-                        ShaderType::TextureCopyUnclipped,
-                        false,
-                    )?)
-                },
-                None,
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillGradientConic,
-                    with_glyph_texture,
-                )?),
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillImageGradientConic,
-                    with_glyph_texture,
-                )?),
-                if with_glyph_texture {
-                    // Image filter is unrelated to glyph rendering
-                    None
-                } else {
-                    Some(MainProgram::new(
-                        &context,
-                        antialias,
-                        ShaderType::FilterImageColorMatrix,
-                        false,
-                    )?)
-                },
-            ])
-        };
+        let mut main_programs_with_glyph_texture: [Option<MainProgram>; 11] = std::array::from_fn(|_| None);
+        let mut main_programs_without_glyph_texture: [Option<MainProgram>; 11] = std::array::from_fn(|_| None);
 
-        let main_programs_with_glyph_texture = generate_shader_program_variants(true)?;
-        let main_programs_without_glyph_texture = generate_shader_program_variants(false)?;
+        for shader_type in Self::EAGER_SHADERS_WITHOUT_GLYPH {
+            main_programs_without_glyph_texture[shader_type.to_u8() as usize] =
+                Some(MainProgram::new(&context, antialias, shader_type, false)?);
+        }
+        for shader_type in Self::EAGER_SHADERS_WITH_GLYPH {
+            main_programs_with_glyph_texture[shader_type.to_u8() as usize] =
+                Some(MainProgram::new(&context, antialias, shader_type, true)?);
+        }
 
         let mut opengl = Self {
             debug,
             antialias,
-            is_opengles_2_0: false,
+            is_opengles_2_0,
+            supports_invalidate_framebuffer,
             view: [0.0, 0.0],
             screen_view: [0.0, 0.0],
             main_programs_with_glyph_texture,
             main_programs_without_glyph_texture,
-            current_program: 0,
-            current_program_needs_glyph_texture: true,
+            current_program: Self::DEFAULT_SHADER.to_u8(),
+            current_program_needs_glyph_texture: false,
+            cached_blend: None,
+            cached_tex0: None,
+            cached_tex1: None,
+            active_tex_unit: None,
             vert_arr: None,
             vert_buff: None,
             framebuffers: HashMap::default(),
@@ -222,8 +238,6 @@ impl OpenGl {
         };
 
         unsafe {
-            opengl.is_opengles_2_0 = is_opengles_2_0;
-
             opengl.vert_arr = opengl.context.create_vertex_array().ok();
             opengl.vert_buff = opengl.context.create_buffer().ok();
         }
@@ -275,7 +289,10 @@ impl OpenGl {
         }
     }
 
-    fn set_composite_operation(&self, blend_state: CompositeOperationState) {
+    fn set_composite_operation(&mut self, blend_state: CompositeOperationState) {
+        if self.cached_blend == Some(blend_state) {
+            return;
+        }
         unsafe {
             self.context.blend_func_separate(
                 Self::gl_factor(blend_state.src_rgb),
@@ -284,6 +301,7 @@ impl OpenGl {
                 Self::gl_factor(blend_state.dst_alpha),
             );
         }
+        self.cached_blend = Some(blend_state);
     }
 
     fn convex_fill(&mut self, images: &ImageStore<GlTexture>, cmd: &Command, gpu_paint: &Params) {
@@ -490,31 +508,33 @@ impl OpenGl {
         self.main_program().set_config(arr.as_slice());
         self.check_error("set_uniforms uniforms");
 
-        let tex = image_tex.and_then(|id| images.get(id)).map(GlTexture::id);
-        let is_external = image_tex
-            .and_then(|id| images.get(id))
-            .map(|t| t.external)
-            .unwrap_or(false);
+        let tex_info = image_tex.and_then(|id| images.get(id));
+        let tex = tex_info.map(GlTexture::id);
+        let is_external = tex_info.map(|t| t.external).unwrap_or(false);
 
         const TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
+        let target0 = if is_external {
+            TEXTURE_EXTERNAL_OES
+        } else {
+            glow::TEXTURE_2D
+        };
 
-        unsafe {
-            self.context.active_texture(glow::TEXTURE0);
-            self.context.bind_texture(
-                if is_external {
-                    TEXTURE_EXTERNAL_OES
-                } else {
-                    glow::TEXTURE_2D
-                },
-                tex,
-            );
+        if self.cached_tex0 != Some((target0, tex)) {
+            self.set_active_texture(glow::TEXTURE0);
+            unsafe {
+                self.context.bind_texture(target0, tex);
+            }
+            self.cached_tex0 = Some((target0, tex));
         }
 
         let glyphtex = glyph_tex.image_id().and_then(|id| images.get(id).map(GlTexture::id));
 
-        unsafe {
-            self.context.active_texture(glow::TEXTURE0 + 1);
-            self.context.bind_texture(glow::TEXTURE_2D, glyphtex);
+        if self.cached_tex1 != Some(glyphtex) {
+            self.set_active_texture(glow::TEXTURE0 + 1);
+            unsafe {
+                self.context.bind_texture(glow::TEXTURE_2D, glyphtex);
+            }
+            self.cached_tex1 = Some(glyphtex);
         }
 
         self.check_error("set_uniforms texture");
@@ -536,6 +556,9 @@ impl OpenGl {
     }
 
     fn set_target(&mut self, images: &ImageStore<GlTexture>, target: RenderTarget) {
+        if target != self.current_render_target && matches!(self.current_render_target, RenderTarget::Image(_)) {
+            self.invalidate_ephemeral_attachments();
+        }
         self.current_render_target = target;
         match (target, &self.screen_target) {
             (RenderTarget::Screen, None) => unsafe {
@@ -754,28 +777,35 @@ impl OpenGl {
             .expect("internal error: invalid shader program selected for given paint")
     }
 
+    fn ensure_program(&mut self, shader_type: ShaderType, with_glyph_texture: bool) -> &MainProgram {
+        let idx = shader_type.to_u8() as usize;
+        let programs = if with_glyph_texture {
+            &mut self.main_programs_with_glyph_texture
+        } else {
+            &mut self.main_programs_without_glyph_texture
+        };
+        let antialias = self.antialias;
+        let context = &self.context;
+        programs[idx].get_or_insert_with(|| {
+            MainProgram::new(context, antialias, shader_type, with_glyph_texture)
+                .expect("internal error: failed to compile shader program")
+        })
+    }
+
     fn select_main_program(&mut self, params: &Params) {
         let program_index = params.shader_type.to_u8();
-        if program_index != self.current_program
-            || params.uses_glyph_texture() != self.current_program_needs_glyph_texture
-        {
-            unsafe {
-                self.context.active_texture(glow::TEXTURE0);
-                self.context.bind_texture(glow::TEXTURE_2D, None);
-                self.context.active_texture(glow::TEXTURE0 + 1);
-                self.context.bind_texture(glow::TEXTURE_2D, None);
-            }
-
-            self.main_program().unbind();
+        let needs_glyph = params.uses_glyph_texture();
+        if program_index != self.current_program || needs_glyph != self.current_program_needs_glyph_texture {
             self.current_program = program_index;
-            self.current_program_needs_glyph_texture = params.uses_glyph_texture();
+            self.current_program_needs_glyph_texture = needs_glyph;
 
-            let program = self.main_program();
+            let view = self.view;
+            let program = self.ensure_program(params.shader_type, needs_glyph);
             program.bind();
             // Bind the two uniform samplers to texture units
             program.set_tex(0);
             program.set_glyphtex(1);
-            program.set_view(self.view);
+            program.set_view(view);
         }
     }
 }
@@ -842,8 +872,14 @@ impl Renderer for OpenGl {
             }
             render_qa::note(counts);
         }
-        self.current_program = 0;
-        self.main_program().bind();
+        self.reset_state_cache();
+        self.current_program = Self::DEFAULT_SHADER.to_u8();
+        self.current_program_needs_glyph_texture = false;
+        let program = self.main_program();
+        program.bind();
+        program.set_tex(0);
+        program.set_glyphtex(1);
+        program.set_view(self.view);
 
         unsafe {
             self.context.enable(glow::CULL_FACE);
@@ -884,6 +920,10 @@ impl Renderer for OpenGl {
                 2 * mem::size_of::<f32>() as i32,
             );
         }
+
+        self.cached_tex0 = Some((glow::TEXTURE_2D, None));
+        self.cached_tex1 = Some(None);
+        self.active_tex_unit = Some(glow::TEXTURE0 + 1);
 
         self.check_error("render prepare");
 
@@ -932,6 +972,8 @@ impl Renderer for OpenGl {
         }
 
         self.main_program().unbind();
+        self.invalidate_ephemeral_attachments();
+        self.reset_state_cache();
 
         self.check_error("render done");
     }
@@ -946,6 +988,7 @@ impl Renderer for OpenGl {
             counts[Counter::TextureAllocPixels as usize] = (info.width() * info.height()) as u64;
             render_qa::note(counts);
         }
+        self.invalidate_texture_cache();
         Self::Image::new(&self.context, info, self.is_opengles_2_0)
     }
 
@@ -986,10 +1029,12 @@ impl Renderer for OpenGl {
             }
             render_qa::note(counts);
         }
+        self.invalidate_texture_cache();
         image.update(&self.context, data, x, y, self.is_opengles_2_0)
     }
 
     fn delete_image(&mut self, image: Self::Image, image_id: ImageId) {
+        self.invalidate_texture_cache();
         self.framebuffers.remove(&image_id);
         image.delete(&self.context);
     }
@@ -1055,6 +1100,125 @@ impl Drop for OpenGl {
             unsafe {
                 self.context.delete_buffer(vert_buff);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{renderer::Void, ImageFlags, PixelFormat};
+
+    fn gl_version(major: u32, minor: u32, is_embedded: bool) -> glow::Version {
+        glow::Version {
+            major,
+            minor,
+            is_embedded,
+            revision: None,
+            vendor_info: String::new(),
+        }
+    }
+
+    #[test]
+    fn detect_invalidate_framebuffer_respects_gles_and_gl_versions() {
+        assert!(!OpenGl::detect_invalidate_framebuffer(
+            true,
+            &gl_version(2, 0, true),
+            false
+        ));
+        assert!(!OpenGl::detect_invalidate_framebuffer(
+            true,
+            &gl_version(3, 0, true),
+            true
+        ));
+        assert!(!OpenGl::detect_invalidate_framebuffer(
+            false,
+            &gl_version(2, 0, true),
+            true
+        ));
+        assert!(OpenGl::detect_invalidate_framebuffer(
+            false,
+            &gl_version(3, 0, true),
+            false
+        ));
+        assert!(OpenGl::detect_invalidate_framebuffer(
+            false,
+            &gl_version(3, 2, true),
+            false
+        ));
+        assert!(!OpenGl::detect_invalidate_framebuffer(
+            false,
+            &gl_version(4, 2, false),
+            false
+        ));
+        assert!(OpenGl::detect_invalidate_framebuffer(
+            false,
+            &gl_version(4, 2, false),
+            true
+        ));
+        assert!(OpenGl::detect_invalidate_framebuffer(
+            false,
+            &gl_version(4, 3, false),
+            false
+        ));
+        assert!(OpenGl::detect_invalidate_framebuffer(
+            false,
+            &gl_version(4, 6, false),
+            false
+        ));
+    }
+
+    #[test]
+    fn invalidate_attachments_follow_khronos_fbo_rules() {
+        assert_eq!(
+            OpenGl::invalidate_attachments_for_target(RenderTarget::Screen, false),
+            &[glow::DEPTH, glow::STENCIL]
+        );
+        assert_eq!(
+            OpenGl::invalidate_attachments_for_target(RenderTarget::Screen, true),
+            &[glow::DEPTH_ATTACHMENT, glow::STENCIL_ATTACHMENT]
+        );
+
+        let mut store = ImageStore::new();
+        let mut void_renderer = Void;
+        let image_id = store
+            .alloc(
+                &mut void_renderer,
+                ImageInfo::new(ImageFlags::empty(), 1, 1, PixelFormat::Rgba8),
+            )
+            .unwrap();
+        assert_eq!(
+            OpenGl::invalidate_attachments_for_target(RenderTarget::Image(image_id), false),
+            &[glow::STENCIL_ATTACHMENT]
+        );
+        assert_eq!(
+            OpenGl::invalidate_attachments_for_target(RenderTarget::Image(image_id), true),
+            &[glow::STENCIL_ATTACHMENT]
+        );
+    }
+
+    #[test]
+    fn eager_startup_shaders_cover_default_and_five_core_variants() {
+        assert_eq!(
+            OpenGl::EAGER_SHADERS_WITHOUT_GLYPH.len() + OpenGl::EAGER_SHADERS_WITH_GLYPH.len(),
+            5
+        );
+        assert!(OpenGl::EAGER_SHADERS_WITHOUT_GLYPH.contains(&OpenGl::DEFAULT_SHADER));
+        assert!(OpenGl::EAGER_SHADERS_WITH_GLYPH.contains(&OpenGl::DEFAULT_SHADER));
+        for shader in [
+            ShaderType::FillGradient,
+            ShaderType::FillImage,
+            ShaderType::Stencil,
+            ShaderType::FillImageGradient,
+            ShaderType::FilterImage,
+            ShaderType::FillColor,
+            ShaderType::TextureCopyUnclipped,
+            ShaderType::FillColorUnclipped,
+            ShaderType::FillGradientConic,
+            ShaderType::FillImageGradientConic,
+            ShaderType::FilterImageColorMatrix,
+        ] {
+            assert!((shader.to_u8() as usize) < 11);
         }
     }
 }

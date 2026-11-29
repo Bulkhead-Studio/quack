@@ -229,10 +229,10 @@ impl DrmOutput {
                     Err(e)
                         if (e.kind() == std::io::ErrorKind::ResourceBusy
                             || e.raw_os_error() == Some(16))
-                            && attempt < 8 =>
+                            && attempt < 32 =>
                     {
                         attempt += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(8));
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     Err(e) => {
                         return Err(format!("Error presenting framebuffer on screen: {e}").into());

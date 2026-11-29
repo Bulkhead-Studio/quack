@@ -75,7 +75,14 @@ impl GlContextWrapper {
                 .ok_or("Unable to find suitable GL config")?
         };
 
-        let gles_context_attributes = ContextAttributesBuilder::new()
+        let gles3_context_attributes = ContextAttributesBuilder::new()
+            .with_context_api(ContextApi::Gles(Some(glutin::context::Version {
+                major: 3,
+                minor: 0,
+            })))
+            .build(Some(window_handle.as_raw()));
+
+        let gles2_context_attributes = ContextAttributesBuilder::new()
             .with_context_api(ContextApi::Gles(Some(glutin::context::Version {
                 major: 2,
                 minor: 0,
@@ -87,7 +94,8 @@ impl GlContextWrapper {
 
         let not_current_gl_context = unsafe {
             gl_display
-                .create_context(&config, &gles_context_attributes)
+                .create_context(&config, &gles3_context_attributes)
+                .or_else(|_| gl_display.create_context(&config, &gles2_context_attributes))
                 .or_else(|_| gl_display.create_context(&config, &fallback_context_attributes))
                 .map_err(|e| format!("Error creating EGL context: {e}"))?
         };
