@@ -78,11 +78,11 @@ Every capability is implemented once inside `QuackRuntime` (`crates/quack-agent`
 
 ---
 
-## 6. Live Maps & Charts (Generated or On-Demand)
+## 6. Live Maps, `/llms.txt` & Docs Agent (Generated or On-Demand)
 
-Never hand-edit static diagrams of volatile internals. Inspect or generate live views directly from truth:
-- **Crate graph:** `cargo metadata --no-deps --format-version 1` (or `cargo depgraph`)
+Never hand-edit static diagrams of volatile internals. Compile or inspect live views directly from truth:
+- **All projections (`llms.txt`, `llms-full.txt`, `knowledge.json`, `crates.svg`, `architecture.mmd`, `skills.json`):** `./tools/build-knowledge.py --out out/knowledge`
+- **Grounded Quack Docs Agent & read-only Docs MCP:** `./tools/quack-docs-agent.py --bundle out/knowledge` (`--mcp-stdio` or HTTP `/api/ask` + `/mcp`)
 - **Voice & tool schemas:** `quackctl eval --compare-facade` and `quackctl prompt preview`
 - **Brand tokens:** [`brand/tokens.json`](brand/tokens.json) (`./tools/sync-brand-assets.py --check`)
 - **Boards & OS migrations:** `os/boards/*`, `os/migrations/*`, `./tools/quack-eval.py --scope os --json`
-- **Visual architecture charts:** Ask any agent to read live source and render an on-demand Mermaid/HTML diagram.

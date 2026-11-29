@@ -107,6 +107,11 @@ def run_hygiene_gates() -> list[GateResult]:
             [sys.executable, "./tools/sync-brand-assets.py", "--check"],
             "./tools/sync-brand-assets.py --check",
         ),
+        run_simple_gate(
+            "knowledge-stack",
+            [sys.executable, "./tools/test-knowledge-stack.py"],
+            "./tools/test-knowledge-stack.py",
+        ),
     ]
 
 

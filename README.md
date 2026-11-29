@@ -74,7 +74,14 @@ Code, Rust schemas, `brand/tokens.json`, and `boards/*.toml` are the source of t
 | [`DECISIONS.md`](DECISIONS.md) | Append-only ledger of rejected alternatives and why |
 | [`DESIGN.md`](DESIGN.md) | Visual, typography, motion, and brand standards (`brand/tokens.json`) |
 | [`SECURITY.md`](SECURITY.md) | Threat model, 5-layer defense-in-depth architecture, vulnerability reporting |
-| [`.agents/skills/`](.agents/skills/) | Executable skills: `quack-visual-qa`, `quack-integrations`, `quack-os-board`, `quack-packs-and-canvas` |
+| [`.agents/skills/`](.agents/skills/) | Executable skills: `quack-setup`, `quack-arch-view`, `quack-visual-qa`, `quack-integrations`, `quack-os-board`, `quack-packs-and-canvas` |
+
+Compile live `/llms.txt`, crate SVG, and launch the read-only Docs MCP / grounded Q&A agent directly from Git:
+
+```sh
+./tools/build-knowledge.py --out out/knowledge
+./tools/quack-docs-agent.py --bundle out/knowledge --mcp-stdio
+```
 
 ## Upstream Attribution & License
 

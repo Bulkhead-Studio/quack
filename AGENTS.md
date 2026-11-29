@@ -30,16 +30,21 @@ Never create a `docs/` folder or explain *how* current code works in markdown. W
 | [`DECISIONS.md`](DECISIONS.md) | Architectural choices—check the append-only rejected-alternatives graveyard before proposing changes |
 | [`DESIGN.md`](DESIGN.md) | Any UI, icon, palette, typography, startup welcome, or brand asset (`brand/tokens.json` + `sync-brand-assets.py`) |
 | [`SECURITY.md`](SECURITY.md) | Auth, listeners, outbound fetchers, plugins, tools, camera privacy gates, sandboxing, or parsers |
-| [`.agents/skills/`](.agents/skills/) | Executable workflows: `quack-visual-qa`, `quack-integrations`, `quack-os-board`, `quack-packs-and-canvas` |
+| [`.agents/skills/`](.agents/skills/) | Executable skills: `quack-setup`, `quack-arch-view`, `quack-visual-qa`, `quack-integrations`, `quack-os-board`, `quack-packs-and-canvas` |
 
 ## Commands & Verification Gates
 
 ```sh
-# Fast hygiene & doc-budget gates (always run before commit)
+# Fast hygiene, doc-budget & knowledge-stack gates (always run before commit)
 ./tools/check-docs.sh
 ./tools/check-spdx.sh
 ./tools/check-private.sh
 ./tools/sync-brand-assets.py --check
+./tools/test-knowledge-stack.py
+
+# Compile live llms.txt, crate SVG & run grounded Docs Agent / read-only MCP
+./tools/build-knowledge.py --out out/knowledge
+./tools/quack-docs-agent.py --bundle out/knowledge --mcp-stdio
 
 # Rust tests & desktop simulator
 cargo test -p home-companion --lib
