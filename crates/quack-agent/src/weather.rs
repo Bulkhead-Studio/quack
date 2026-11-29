@@ -27,7 +27,10 @@ pub const MIN_WEATHER_REFRESH_SECS: u64 = 60;
 pub const MAX_WEATHER_REFRESH_SECS: u64 = 86_400;
 pub const MAX_WEATHER_RESPONSE_BYTES: usize = 256 * 1024;
 const WEATHER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTO_LOCATION_TIMEOUT: Duration = Duration::from_secs(8);
+const AUTO_LOCATION_MAX_BYTES: usize = 64 * 1024;
 const OPEN_METEO_ENDPOINT: &str = "https://api.open-meteo.com/v1/forecast";
+const GEOJS_ENDPOINT: &str = "https://get.geojs.io/v1/ip/geo.json";
 
 const fn default_true() -> bool {
     true
@@ -969,18 +972,240 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Geographic coordinates, display label, and temperature unit preference discovered automatically.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscoveredLocation {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub location_name: String,
+    pub fahrenheit: bool,
+}
+
+fn valid_coordinates(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && lon.is_finite()
+        && (-180.0..=180.0).contains(&lon)
+}
+
+fn json_f64_or_str(val: &Value) -> Option<f64> {
+    val.as_f64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|f| f.is_finite())
+}
+
+fn clean_location_name(raw: Option<&str>) -> String {
+    let cleaned = raw
+        .map(|s| sanitize_text(s.trim(), 64))
+        .unwrap_or_default();
+    if cleaned.is_empty() {
+        "Home".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Parse Home Assistant `/api/config` JSON into a [`DiscoveredLocation`].
+pub fn parse_ha_config_location(raw: &Value) -> Option<DiscoveredLocation> {
+    let latitude = raw.get("latitude").and_then(Value::as_f64)?;
+    let longitude = raw.get("longitude").and_then(Value::as_f64)?;
+    if !valid_coordinates(latitude, longitude) {
+        return None;
+    }
+    let location_name = clean_location_name(raw.get("location_name").and_then(Value::as_str));
+    let fahrenheit = raw
+        .get("unit_system")
+        .and_then(|u| u.get("temperature"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|t| t == "°F" || t.eq_ignore_ascii_case("f"));
+    Some(DiscoveredLocation {
+        latitude,
+        longitude,
+        location_name,
+        fahrenheit,
+    })
+}
+
+/// Parse GeoJS `/v1/ip/geo.json` payload into a [`DiscoveredLocation`].
+pub fn parse_geojs_location(raw: &Value) -> Option<DiscoveredLocation> {
+    let latitude = raw.get("latitude").and_then(json_f64_or_str)?;
+    let longitude = raw.get("longitude").and_then(json_f64_or_str)?;
+    if !valid_coordinates(latitude, longitude) {
+        return None;
+    }
+    let location_name = clean_location_name(raw.get("city").and_then(Value::as_str));
+    let fahrenheit = raw
+        .get("country_code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|cc| {
+            cc.eq_ignore_ascii_case("US")
+                || cc.eq_ignore_ascii_case("LR")
+                || cc.eq_ignore_ascii_case("MM")
+        });
+    Some(DiscoveredLocation {
+        latitude,
+        longitude,
+        location_name,
+        fahrenheit,
+    })
+}
+
+/// Zero-config Open-Meteo weather provider that resolves location once via Home Assistant
+/// `/api/config` (if configured) and falls back to GeoJS IP geolocation.
+pub struct AutoLocationWeatherProvider {
+    ha_url: Option<String>,
+    ha_token: Option<String>,
+    cached: tokio::sync::RwLock<Option<DiscoveredLocation>>,
+}
+
+impl fmt::Debug for AutoLocationWeatherProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutoLocationWeatherProvider")
+            .field("ha_url", &self.ha_url)
+            .field("has_ha_token", &self.ha_token.is_some())
+            .finish()
+    }
+}
+
+impl AutoLocationWeatherProvider {
+    pub fn new(ha_url: Option<String>, ha_token: Option<String>) -> Self {
+        let ha_url = ha_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        let ha_token = ha_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        Self {
+            ha_url,
+            ha_token,
+            cached: tokio::sync::RwLock::new(None),
+        }
+    }
+
+    async fn fetch_ha_location(&self, client: &Client) -> Result<DiscoveredLocation, String> {
+        let (Some(base), Some(token)) = (self.ha_url.as_deref(), self.ha_token.as_deref()) else {
+            return Err("Home Assistant URL/token not configured".to_string());
+        };
+        let endpoint = format!("{base}/api/config");
+        let url = Url::parse(&endpoint)
+            .map_err(|_| "invalid Home Assistant URL for weather location".to_string())?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("Home Assistant URL must use http or https".to_string());
+        }
+        let resp = client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("Home Assistant /api/config request failed: {e}"))?;
+        let bytes = read_bounded_bytes(resp, AUTO_LOCATION_MAX_BYTES).await?;
+        let raw: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid Home Assistant /api/config JSON: {e}"))?;
+        parse_ha_config_location(&raw)
+            .ok_or_else(|| "Home Assistant /api/config missing valid latitude/longitude".to_string())
+    }
+
+    async fn fetch_geojs_location(client: &Client) -> Result<DiscoveredLocation, String> {
+        let resp = client
+            .get(GEOJS_ENDPOINT)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("GeoJS request failed: {e}"))?;
+        let bytes = read_bounded_bytes(resp, AUTO_LOCATION_MAX_BYTES).await?;
+        let raw: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid GeoJS JSON: {e}"))?;
+        parse_geojs_location(&raw)
+            .ok_or_else(|| "GeoJS payload missing valid latitude/longitude".to_string())
+    }
+
+    async fn resolve_location(&self) -> Result<DiscoveredLocation, String> {
+        if let Some(loc) = self.cached.read().await.clone() {
+            return Ok(loc);
+        }
+
+        ensure_rustls_crypto_provider();
+        let client = Client::builder()
+            .timeout(AUTO_LOCATION_TIMEOUT)
+            .build()
+            .map_err(|e| format!("failed to build auto-location HTTP client: {e}"))?;
+
+        let mut errors = Vec::new();
+        if self.ha_url.is_some() && self.ha_token.is_some() {
+            match self.fetch_ha_location(&client).await {
+                Ok(loc) => {
+                    *self.cached.write().await = Some(loc.clone());
+                    return Ok(loc);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "auto weather location via HA failed, falling back to GeoJS: {err}"
+                    );
+                    errors.push(err);
+                }
+            }
+        }
+
+        match Self::fetch_geojs_location(&client).await {
+            Ok(loc) => {
+                *self.cached.write().await = Some(loc.clone());
+                Ok(loc)
+            }
+            Err(err) => {
+                errors.push(err);
+                Err(format!(
+                    "auto weather location discovery failed: {}",
+                    errors.join("; ")
+                ))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl WeatherProvider for AutoLocationWeatherProvider {
+    fn id(&self) -> &str {
+        "auto_open_meteo"
+    }
+
+    fn priority(&self) -> u8 {
+        200
+    }
+
+    async fn fetch(&self) -> Result<WeatherSnapshot, String> {
+        let loc = self.resolve_location().await?;
+        let provider = OpenMeteoWeatherProvider::new(
+            self.id(),
+            self.priority(),
+            loc.latitude,
+            loc.longitude,
+            &loc.location_name,
+            loc.fahrenheit,
+        );
+        provider.fetch().await
+    }
+}
+
 /// Priority-ordered weather service with snapshot cache (held in `RuntimeContext`).
 pub struct WeatherService {
     config: WeatherConfig,
-    providers: Vec<Arc<dyn WeatherProvider>>,
+    providers: RwLock<Vec<Arc<dyn WeatherProvider>>>,
     cached: RwLock<Option<WeatherSnapshot>>,
 }
 
 impl fmt::Debug for WeatherService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let provider_count = self
+            .providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         f.debug_struct("WeatherService")
             .field("config", &self.config)
-            .field("provider_count", &self.providers.len())
+            .field("provider_count", &provider_count)
             .field("has_cached_snapshot", &self.snapshot().is_some())
             .finish()
     }
@@ -1050,7 +1275,7 @@ impl WeatherService {
         providers.sort_by_key(|p| p.priority());
         Self {
             config,
-            providers,
+            providers: RwLock::new(providers),
             cached: RwLock::new(None),
         }
     }
@@ -1059,8 +1284,21 @@ impl WeatherService {
         &self.config
     }
 
+    /// Append a fallback provider (e.g. zero-config [`AutoLocationWeatherProvider`]) and keep
+    /// providers ordered by priority.
+    pub fn add_fallback_provider(&self, provider: Arc<dyn WeatherProvider>) {
+        let mut providers = self.providers.write().unwrap_or_else(|e| e.into_inner());
+        providers.push(provider);
+        providers.sort_by_key(|p| p.priority());
+    }
+
     pub fn has_configured_sources(&self) -> bool {
-        self.config.sources.iter().any(WeatherSourceConfig::enabled) || !self.providers.is_empty()
+        let has_providers = !self
+            .providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        self.config.sources.iter().any(WeatherSourceConfig::enabled) || has_providers
     }
 
     pub fn snapshot(&self) -> Option<WeatherSnapshot> {
@@ -1082,12 +1320,18 @@ impl WeatherService {
     /// Query enabled providers ordered by `priority` ascending, caching and returning the first
     /// successful snapshot.
     pub async fn refresh(&self) -> Result<WeatherSnapshot, String> {
-        if self.providers.is_empty() {
+        let ordered = {
+            let mut providers = self
+                .providers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            providers.sort_by_key(|p| p.priority());
+            providers
+        };
+        if ordered.is_empty() {
             return Err("no weather providers configured".to_string());
         }
-
-        let mut ordered = self.providers.clone();
-        ordered.sort_by_key(|p| p.priority());
 
         let mut errors = Vec::new();
         for provider in ordered {
@@ -1375,5 +1619,147 @@ mod tests {
         let default_demo = WeatherSnapshot::demo();
         assert_eq!(default_demo.condition, "partlycloudy");
         assert!(default_demo.is_day);
+    }
+
+    #[test]
+    fn parse_ha_config_location_parses_valid_and_rejects_invalid() {
+        let us_cfg = json!({
+            "latitude": 37.7749,
+            "longitude": -122.4194,
+            "location_name": "Bay House",
+            "unit_system": { "temperature": "°F" }
+        });
+        assert_eq!(
+            parse_ha_config_location(&us_cfg),
+            Some(DiscoveredLocation {
+                latitude: 37.7749,
+                longitude: -122.4194,
+                location_name: "Bay House".to_string(),
+                fahrenheit: true,
+            })
+        );
+
+        let fallback_name_f = json!({
+            "latitude": 51.5074,
+            "longitude": -0.1278,
+            "location_name": "   ",
+            "unit_system": { "temperature": "F" }
+        });
+        assert_eq!(
+            parse_ha_config_location(&fallback_name_f),
+            Some(DiscoveredLocation {
+                latitude: 51.5074,
+                longitude: -0.1278,
+                location_name: "Home".to_string(),
+                fahrenheit: true,
+            })
+        );
+
+        let metric_cfg = json!({
+            "latitude": 32.0853,
+            "longitude": 34.7818,
+            "unit_system": { "temperature": "°C" }
+        });
+        assert_eq!(
+            parse_ha_config_location(&metric_cfg),
+            Some(DiscoveredLocation {
+                latitude: 32.0853,
+                longitude: 34.7818,
+                location_name: "Home".to_string(),
+                fahrenheit: false,
+            })
+        );
+
+        assert!(parse_ha_config_location(&json!({ "latitude": 32.0 })).is_none());
+        assert!(
+            parse_ha_config_location(&json!({ "latitude": 91.0, "longitude": 10.0 })).is_none()
+        );
+        assert!(
+            parse_ha_config_location(&json!({ "latitude": 10.0, "longitude": -181.0 })).is_none()
+        );
+        assert!(
+            parse_ha_config_location(&json!({ "latitude": "32.0", "longitude": "34.7" })).is_none()
+        );
+    }
+
+    #[test]
+    fn parse_geojs_location_parses_strings_floats_and_units() {
+        let str_us = json!({
+            "latitude": "40.7128",
+            "longitude": "-74.0060",
+            "city": "New York",
+            "country_code": "US"
+        });
+        assert_eq!(
+            parse_geojs_location(&str_us),
+            Some(DiscoveredLocation {
+                latitude: 40.7128,
+                longitude: -74.0060,
+                location_name: "New York".to_string(),
+                fahrenheit: true,
+            })
+        );
+
+        let float_metric = json!({
+            "latitude": 48.8566,
+            "longitude": 2.3522,
+            "city": "Paris",
+            "country_code": "FR"
+        });
+        assert_eq!(
+            parse_geojs_location(&float_metric),
+            Some(DiscoveredLocation {
+                latitude: 48.8566,
+                longitude: 2.3522,
+                location_name: "Paris".to_string(),
+                fahrenheit: false,
+            })
+        );
+
+        for cc in ["US", "LR", "MM"] {
+            let payload = json!({
+                "latitude": 10.0,
+                "longitude": 20.0,
+                "country_code": cc
+            });
+            let parsed = parse_geojs_location(&payload).expect("valid geojs");
+            assert_eq!(parsed.location_name, "Home");
+            assert!(parsed.fahrenheit, "expected fahrenheit for {cc}");
+        }
+
+        assert!(parse_geojs_location(&json!({ "latitude": "abc", "longitude": "1.0" })).is_none());
+        assert!(parse_geojs_location(&json!({ "latitude": -95.0, "longitude": 10.0 })).is_none());
+        assert!(parse_geojs_location(&json!({ "latitude": 10.0, "longitude": 190.0 })).is_none());
+    }
+
+    #[tokio::test]
+    async fn weather_service_add_fallback_provider_attaches_in_priority_order() {
+        let svc = WeatherService::new(WeatherConfig::default());
+        assert!(!svc.has_configured_sources());
+
+        let auto = AutoLocationWeatherProvider::new(None, None);
+        assert_eq!(auto.id(), "auto_open_meteo");
+        assert_eq!(auto.priority(), 200);
+
+        let snap_fallback = WeatherSnapshot::demo_for_condition("sunny", true);
+        svc.add_fallback_provider(Arc::new(StubProvider {
+            id: "auto_stub",
+            priority: 200,
+            result: Ok(snap_fallback.clone()),
+        }));
+        assert!(svc.has_configured_sources());
+
+        let fetched = svc.refresh().await.expect("fallback succeeds");
+        assert_eq!(fetched.condition, "sunny");
+        assert_eq!(svc.snapshot(), Some(snap_fallback));
+
+        let snap_primary = WeatherSnapshot::demo_for_condition("rainy", true);
+        svc.add_fallback_provider(Arc::new(StubProvider {
+            id: "higher_prio",
+            priority: 10,
+            result: Ok(snap_primary),
+        }));
+        let fetched2 = svc.refresh().await.expect("higher priority wins");
+        assert_eq!(fetched2.condition, "rainy");
     }
 }

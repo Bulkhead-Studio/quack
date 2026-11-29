@@ -130,8 +130,9 @@ pub use voice_facade::{
 };
 pub use voice_inbox::{CanvasStateSnapshot, DEFAULT_PROMPT_DEBOUNCE, VoiceInbox, VoiceInboxEvent};
 pub use weather::{
-    DailyForecast, HourlyForecast, OpenMeteoWeatherProvider, WeatherConfig, WeatherProvider,
-    WeatherService, WeatherSnapshot, WeatherSourceConfig, parse_open_meteo_json,
+    AutoLocationWeatherProvider, DailyForecast, DiscoveredLocation, HourlyForecast,
+    OpenMeteoWeatherProvider, WeatherConfig, WeatherProvider, WeatherService, WeatherSnapshot,
+    WeatherSourceConfig, parse_geojs_location, parse_ha_config_location, parse_open_meteo_json,
     wmo_code_to_condition,
 };
 pub use youtube::{

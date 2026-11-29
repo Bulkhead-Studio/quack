@@ -514,7 +514,30 @@ impl QuackApplianceController {
         });
         controller.start_home_refresh(production.then(|| cfg.clone()));
         controller.start_camera_discovery(cfg, production);
-        if controller.runtime.ctx.weather.has_configured_sources() {
+        if (std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some()
+            || cfg!(feature = "simulator"))
+            && !controller.runtime.ctx.weather.has_configured_sources()
+        {
+            controller
+                .runtime
+                .ctx
+                .weather
+                .set_snapshot(quack_agent::WeatherSnapshot::demo());
+        } else {
+            if !controller.runtime.ctx.weather.has_configured_sources() {
+                let (ha_url, ha_token) = if production {
+                    discover_ha_weather_credentials(cfg)
+                } else {
+                    (None, None)
+                };
+                controller
+                    .runtime
+                    .ctx
+                    .weather
+                    .add_fallback_provider(Arc::new(
+                        quack_agent::AutoLocationWeatherProvider::new(ha_url, ha_token),
+                    ));
+            }
             let ctx = Arc::clone(&controller.runtime.ctx);
             let dirty = controller.ui_dirty.clone();
             let interval_secs = ctx.weather.config().effective_refresh_interval_secs();
@@ -537,14 +560,6 @@ impl QuackApplianceController {
                     tokio::time::sleep(Duration::from_secs(interval_secs)).await;
                 }
             });
-        } else if std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some()
-            || cfg!(feature = "simulator")
-        {
-            controller
-                .runtime
-                .ctx
-                .weather
-                .set_snapshot(quack_agent::WeatherSnapshot::demo());
         }
         screensaver_ui::spawn_periodic_sync(
             &controller.tokio_rt,
@@ -7598,6 +7613,36 @@ fn discover_ha_camera_auth(cfg: &Config) -> Option<quack_agent::cameras::HaCamer
             auth.force_refresh().map_err(|err| err.to_string())
         })),
     })
+}
+
+fn discover_ha_weather_credentials(cfg: &Config) -> (Option<String>, Option<String>) {
+    let auth = cfg.ha_auth();
+    let linked = crate::ha::auth::load(auth.auth_file()).ok().flatten();
+    let url = if cfg.home_assistant.url.trim().is_empty() {
+        linked
+            .as_ref()
+            .map(|tokens| tokens.hass_url.trim().to_string())
+            .filter(|u| !u.is_empty())
+    } else {
+        Some(cfg.home_assistant.url.trim().to_string())
+    };
+    let Some(ha_url) = url else {
+        return (None, None);
+    };
+    let env_token = std::env::var("QUACK_HA_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    if !auth.has_token() && env_token.is_none() {
+        return (Some(ha_url), None);
+    }
+    let token = if !auth.is_linked() {
+        env_token.or_else(|| auth.access_token().ok())
+    } else {
+        auth.access_token().ok().or(env_token)
+    };
+    let ha_token = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    (Some(ha_url), ha_token)
 }
 
 fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRuntimeConfig, String> {
