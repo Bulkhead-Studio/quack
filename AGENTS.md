@@ -15,7 +15,7 @@ Read this first. Operate with **high agent autonomy (maintainer-at-the-wheel)**:
 - **Technical details live strictly in code** (Rust types, constants, tests, inline doc-comments, `Cargo.toml`, `brand/tokens.json`, `os/boards/*`, and `quackctl` introspection) because technical details change constantly and rot immediately when copied into prose.
 - **Why:** Empirical studies (*Evaluating AGENTS.md*, arXiv:2602.11988) and Harness Engineering show duplicating code details in Markdown drifts on every PR and inflates agent cost >20% without improving accuracy.
 - **Knowledge layers by decay rate:**
-  - **Roadmap & tasks** → GitHub Milestones & Issues (never in Markdown).
+  - **Roadmap & tasks** → [GitHub Milestones, Issues & Sub-issues](https://github.com/Guydada/quack/issues) (never in Markdown; milestones `v1.x Active`, `V2 / Deferred`; labels `P0`–`P2`, `bug`, `enhancement`, `security`; keep issues & comments 100% free of personal data, private paths, or hostnames).
   - **Thesis & direction** → Thin root constitutional docs below (loaded **on demand**, never repeated here).
   - **Workflows & verification** → `.agents/skills/*/SKILL.md` (progressive disclosure; point to code for exact schemas/constants).
   - **Architecture maps & `/llms.txt`** → Compiled from live code via `./tools/build-knowledge.py` or rendered on demand—never hand-drawn.
