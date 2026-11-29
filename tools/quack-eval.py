@@ -88,6 +88,11 @@ def run_simple_gate(gate_id: str, cmd: list[str], repro_cmd: str) -> GateResult:
 def run_hygiene_gates() -> list[GateResult]:
     return [
         run_simple_gate(
+            "docs-check",
+            ["./tools/check-docs.sh"],
+            "./tools/check-docs.sh",
+        ),
+        run_simple_gate(
             "spdx-check",
             ["./tools/check-spdx.sh"],
             "./tools/check-spdx.sh",

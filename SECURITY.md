@@ -70,7 +70,7 @@ public internet) while defending against realistic in-home and software threats:
     credential storage.
   - Optional end-to-end HTTPS (LAN or remote) via private Tailscale Serve (`tailscale serve`,
     loopback-only `X-Forwarded-Host: *.ts.net` + automatic `Secure` cookie flag) — see
-    [docs/companion-tailscale.md](docs/companion-tailscale.md).
+    [.agents/skills/quack-integrations/SKILL.md](.agents/skills/quack-integrations/SKILL.md).
 
 ### Layer 2 — OS Sandboxing, Least Privilege & Fail-Closed Hardware Privacy
 - **Systemd sandboxing across all services:**

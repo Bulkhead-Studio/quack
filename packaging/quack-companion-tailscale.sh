@@ -58,7 +58,7 @@ if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
 fi
 
 if ! command -v tailscale >/dev/null 2>&1; then
-    echo "error: tailscale CLI not installed (Tailscale is optional; see docs/companion-tailscale.md)" >&2
+    echo "error: tailscale CLI not installed (Tailscale is optional; see .agents/skills/quack-integrations/SKILL.md)" >&2
     exit 1
 fi
 
