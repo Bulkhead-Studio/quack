@@ -227,7 +227,7 @@ def run_quack_init_qemu_gate() -> GateResult:
             repro_cmd=repro_cmd,
         )
 
-    qemu_image = os.environ.get("QUACK_QEMU_IMAGE") or "quack-ops-thinksmart-qemu:trixie"
+    qemu_image = os.environ.get("QUACK_QEMU_IMAGE") or "quack-thinksmart-qemu:trixie"
     if not shutil.which("qemu-system-aarch64") and not _docker_image_present(qemu_image):
         return GateResult(
             id="quack-init-qemu",

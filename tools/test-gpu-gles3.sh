@@ -22,7 +22,7 @@ KEEP_TARGET=${QUACK_GLES3_KEEP_TARGET:-0}
 
 TFLM_MOUNT=()
 if [[ ! -f "crates/wakeword/third_party/tflite-micro/tensorflow/lite/micro/micro_interpreter.cc" ]]; then
-    for candidate in "${QUACK_TFLM_THIRD_PARTY:-}" "$PWD/../../quack/crates/wakeword/third_party" "/opt/quack/crates/wakeword/third_party"; do
+    for candidate in "${QUACK_TFLM_THIRD_PARTY:-}" "$PWD/../../quack/crates/wakeword/third_party"; do
         if [[ -n "$candidate" && -f "$candidate/tflite-micro/tensorflow/lite/micro/micro_interpreter.cc" ]]; then
             TFLM_MOUNT=(-v "$(realpath "$candidate"):/tflm-ro:ro")
             break

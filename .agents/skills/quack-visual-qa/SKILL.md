@@ -18,7 +18,7 @@ Use at least one fixture or starting state that exercises the changed behavior. 
 
 ## Guardrails
 1. **`0 dB` Speaker Silence by Default:** Never pass `--allow-speaker-audio` unless explicitly requested by the user. `qa.lease` engages digital zeroing in `MixBus` plus hardware amplifier shadow mute while capturing rendered audio in `AudioTap` (`.wav` + `rms_dbfs`).
-2. **Simulator Gate Blocks Flashing:** `./tools/deploy-unit01.sh` enforces `./tools/quack-sim.sh e2e` before staging binaries to hardware.
+2. **Simulator Gate Blocks Flashing:** Always pass `./tools/quack-sim.sh e2e` before staging binaries to hardware.
 3. **Real Touch Over Teleporting:** Exercise real user journeys with `qa.ui_tree` + `qa.act` (`tap`, `swipe`, `drag`, `long_press`) in both Landscape (`1280×800`) and Portrait (`800×1280`).
 
 ## Commands
@@ -27,8 +27,8 @@ Use at least one fixture or starting state that exercises the changed behavior. 
 # Layer 1: Headless Docker Simulator E2E (fast parallel build, 0 dB, demo fixtures)
 ./tools/quack-sim.sh e2e --out /tmp/quack-sim-e2e
 
-# Layer 2: Simulator-gated hardware deploy + live 120 Hz evdev E2E & HW telemetry audit
-./tools/deploy-unit01.sh --qa
+# Layer 2: Live hardware 120 Hz evdev E2E & HW telemetry audit (over SSH loopback tunnel)
+./tools/quack-e2e.py --unit01 --dispatch evdev
 ```
 
 ## Required Visual & Telemetry Review

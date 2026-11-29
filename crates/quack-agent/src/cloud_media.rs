@@ -45,7 +45,7 @@ pub const DEFAULT_INATURALIST_TAXA_ENDPOINT: &str = "https://api.inaturalist.org
 pub const DEFAULT_FREESOUND_SEARCH_ENDPOINT: &str = "https://freesound.org/apiv2/search/text/";
 pub const DEFAULT_ELEVENLABS_SFX_ENDPOINT: &str = "https://api.elevenlabs.io/v1/sound-generation";
 pub const DEFAULT_GEMINI_IMAGEN_MODEL: &str = "imagen-3.0-generate-002";
-const QUACK_MEDIA_USER_AGENT: &str = "ProjectQuack/1.0 (https://github.com/quack-ops/quack)";
+const QUACK_MEDIA_USER_AGENT: &str = "ProjectQuack/1.0 (https://github.com/Guydada/quack)";
 
 /// Visual backend configuration for `HttpVisualProvider`.
 #[derive(Clone)]
