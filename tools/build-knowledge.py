@@ -30,26 +30,6 @@ CONSTITUTIONAL_DOCS = (
 INSTALL_DOC = "packaging/INSTALL.md"
 USER_INTEGRATOR_SKILLS = frozenset({"quack-setup", "quack-integrations", "quack-arch-view"})
 
-CRATE_COLUMN_OVERRIDES: dict[str, int] = {
-    "home-companion": 0,
-    "quack-agent": 0,
-    "brain": 0,
-    "quack-init": 0,
-    "quack-fw-loader": 0,
-    "spike-ui": 1,
-    "audio": 1,
-    "character": 1,
-    "locale": 1,
-    "wakeword": 1,
-    "reflex": 1,
-    "wyoming": 1,
-    "webview-proto": 2,
-    "webview-fake": 2,
-    "webview-viewer": 2,
-    "spike-audio": 2,
-    "spike-native": 2,
-}
-
 
 def run_git(repo_root: pathlib.Path, *args: str) -> str:
     res = subprocess.run(
@@ -521,12 +501,10 @@ def build_code_extracted_chunks(
 
 
 def crate_column(name: str) -> int:
-    if name in CRATE_COLUMN_OVERRIDES:
-        return CRATE_COLUMN_OVERRIDES[name]
-    if name.startswith(("webview-", "spike-")):
-        return 2
-    if name in ("home-companion", "quack-agent", "brain") or name.startswith("quack-"):
+    if name == "home-companion" or name.startswith("quack-"):
         return 0
+    if name != "spike-ui" and name.startswith(("webview-", "spike-")):
+        return 2
     return 1
 
 
@@ -600,9 +578,8 @@ def generate_crates_svg(
         cols[crate_column(c["name"])].append(c)
 
     order_hint = {
-        0: ["home-companion", "quack-agent", "brain", "quack-init", "quack-fw-loader"],
-        1: ["audio", "wakeword", "wyoming", "reflex", "locale", "character", "spike-ui"],
-        2: ["webview-proto", "webview-fake", "webview-viewer", "spike-audio", "spike-native"],
+        0: ["home-companion", "quack-agent", "quack-init", "quack-fw-loader"],
+        1: ["audio", "wakeword", "locale", "character", "spike-ui"],
     }
     for col_idx, items in cols.items():
         hints = {name: i for i, name in enumerate(order_hint.get(col_idx, []))}

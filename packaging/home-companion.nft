@@ -6,9 +6,9 @@
 # /etc/nftables.d/home-companion.nft, then `nft -c -f /etc/nftables.conf && systemctl reload nftables`.
 # Only from the LAN; a port nobody listens on answers nothing.
 
-# The Home Assistant link (QR, [home_assistant] link_port), the Wyoming satellite, home-companion-brain's MCP.
-ip saddr $LAN_V4 tcp dport { 8124, 10700, 10701 } accept comment "home-companion: link, satellite, brain"
-ip6 saddr $LAN_V6 tcp dport { 8124, 10700, 10701 } accept comment "home-companion: link, satellite, brain (IPv6)"
+# Home Assistant QR pairing ([home_assistant] link_port).
+ip saddr $LAN_V4 tcp dport 8124 accept comment "home-companion: link"
+ip6 saddr $LAN_V6 tcp dport 8124 accept comment "home-companion: link (IPv6)"
 
 # AirPlay ([airplay], only while it is on): UxPlay with `-p 6010` ([airplay] port). TCP 6010 is the
 # mirrored screen's video, TCP 6011 the RTSP/HTTP server the sender connects to; UDP 6010, 6011 and

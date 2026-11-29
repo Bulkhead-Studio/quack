@@ -189,7 +189,7 @@ cargo build --locked --release -p home-companion -p quack-agent \
 
 echo "==> [Stage 2/3] Running ARM64 PGO training workloads"
 export LLVM_PROFILE_FILE="/pgo-prof/quack-%p-%m.profraw"
-export LD_LIBRARY_PATH="/webrtc-cache/prefix/lib:/work/crates/spike-native/third_party/vosk/aarch64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="/webrtc-cache/prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export QUACK_DATA_DIR="/tmp/quack-pgo-train-data"
 mkdir -p "$QUACK_DATA_DIR"
 
