@@ -1335,13 +1335,34 @@ pub struct TimerStore {
 
 impl TimerStore {
     pub fn set(&self, duration_secs: u64, label: Option<String>) -> Result<LocalTimer, String> {
+        self.set_at(duration_secs, label, Utc::now())
+    }
+
+    /// Create a local timer anchored at a Unix timestamp (seconds), avoiding `chrono` imports for callers.
+    pub fn set_at_unix(
+        &self,
+        duration_secs: u64,
+        label: Option<String>,
+        created_unix_secs: i64,
+    ) -> Result<LocalTimer, String> {
+        let ts = DateTime::from_timestamp(created_unix_secs, 0)
+            .ok_or_else(|| format!("invalid unix timestamp {created_unix_secs}"))?;
+        self.set_at(duration_secs, label, ts)
+    }
+
+    /// Create a local timer anchored at `now` (used by [`Self::set`] and deterministic tests).
+    pub fn set_at(
+        &self,
+        duration_secs: u64,
+        label: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<LocalTimer, String> {
         if duration_secs == 0 || duration_secs > 86_400 {
             return Err("duration_secs must be between 1 and 86400".into());
         }
         let mut nid = self.next_id.lock().unwrap();
         *nid += 1;
         let id = format!("timer-{}", *nid);
-        let now = Utc::now();
         let fires_at = now + chrono::Duration::seconds(duration_secs as i64);
         let timer = LocalTimer {
             id: id.clone(),
@@ -1358,6 +1379,43 @@ impl TimerStore {
 
     pub fn list(&self) -> Vec<LocalTimer> {
         self.timers.lock().unwrap().values().cloned().collect()
+    }
+
+    /// Drain all timers whose `fires_at <= Utc::now()`, ordered soonest-due first.
+    pub fn take_due(&self) -> Vec<LocalTimer> {
+        self.take_due_at(Utc::now())
+    }
+
+    /// Drain all timers whose `fires_at <= now`, ordered soonest-due first.
+    pub fn take_due_at(&self, now: DateTime<Utc>) -> Vec<LocalTimer> {
+        let mut map = self.timers.lock().unwrap();
+        let due_ids: Vec<String> = map
+            .iter()
+            .filter(|(_, t)| t.fires_at <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut due = Vec::with_capacity(due_ids.len());
+        for id in due_ids {
+            if let Some(t) = map.remove(&id) {
+                due.push(t);
+            }
+        }
+        due.sort_by_key(|t| t.fires_at);
+        due
+    }
+
+    /// True while any active timer is within its final `window_secs` seconds (strictly before firing).
+    pub fn in_final_seconds(&self, window_secs: u64) -> bool {
+        self.in_final_seconds_at(Utc::now(), window_secs)
+    }
+
+    /// Deterministic version of [`Self::in_final_seconds`].
+    pub fn in_final_seconds_at(&self, now: DateTime<Utc>, window_secs: u64) -> bool {
+        let max_ms = (window_secs as i64).saturating_mul(1_000);
+        self.timers.lock().unwrap().values().any(|t| {
+            let left_ms = t.fires_at.signed_duration_since(now).num_milliseconds();
+            left_ms > 0 && left_ms <= max_ms
+        })
     }
 
     pub fn cancel(&self, id_or_label: &str) -> Result<LocalTimer, String> {
@@ -3868,5 +3926,39 @@ path = "take.wav"
         let undone = store.undo().unwrap();
         assert_eq!(undone.lead_character_id.as_deref(), Some("alfred"));
         assert_eq!(undone.effective_lead_character_id(), "alfred");
+    }
+
+    #[test]
+    fn timer_store_drains_due_timers_and_detects_final_seconds() {
+        let store = TimerStore::default();
+        let t0 = Utc::now();
+        let pasta = store.set_at(30, Some("Pasta".into()), t0).unwrap();
+        let tea = store.set_at(10, Some("Tea".into()), t0).unwrap();
+
+        // At t0 + 5s: tea has 5s left (in 10s final window), none due yet.
+        let t5 = t0 + chrono::Duration::seconds(5);
+        assert!(store.in_final_seconds_at(t5, 10));
+        assert!(store.take_due_at(t5).is_empty());
+        assert_eq!(store.list().len(), 2);
+
+        // At t0 + 10s: tea is due and drained; pasta still has 20s left (not in 10s final window).
+        let t10 = t0 + chrono::Duration::seconds(10);
+        let due = store.take_due_at(t10);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, tea.id);
+        assert_eq!(due[0].label, "Tea");
+        assert!(!store.in_final_seconds_at(t10, 10));
+        assert_eq!(store.list().len(), 1);
+
+        // Second drain at same timestamp does not double-fire.
+        assert!(store.take_due_at(t10).is_empty());
+
+        // At t0 + 25s: pasta enters final 10s window; at t0 + 35s: pasta drains.
+        let t25 = t0 + chrono::Duration::seconds(25);
+        assert!(store.in_final_seconds_at(t25, 10));
+        let due2 = store.take_due_at(t0 + chrono::Duration::seconds(35));
+        assert_eq!(due2.len(), 1);
+        assert_eq!(due2[0].id, pasta.id);
+        assert!(store.list().is_empty());
     }
 }

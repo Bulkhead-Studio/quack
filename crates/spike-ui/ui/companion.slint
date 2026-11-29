@@ -149,6 +149,7 @@ export struct Words {
     plus_minute: string,
     timer_finished: string,
     touch_to_stop: string,
+    say_or_touch_to_stop: string,
     section_device: string,
     brains: string,
     save_conversations: string,
@@ -869,7 +870,9 @@ export component CompanionWindow inherits Window {
         timers-section: "TIMERS", alarms-section: "ALARMS",
         timers-empty: "No timers: say \"set a timer for 5 minutes\".", alarms-empty: "No alarms.",
         minutes: "min", undo: "Undo", plus-minute: "+1 minute", timer-finished: "Timer finished",
-        touch-to-stop: "Touch anywhere to stop", section-device: "DEVICE", brains: "Brains",
+        touch-to-stop: "Touch anywhere to stop",
+        say-or-touch-to-stop: "Say «Stop» or touch anywhere",
+        section-device: "DEVICE", brains: "Brains",
         save-conversations: "Keep conversations", volume: "Volume", screen: "Screen",
         info: "About", suspend-row: "Suspend Quack",
         suspend-hint: "wakes with Vol+ / Vol–",
@@ -930,6 +933,8 @@ export component CompanionWindow inherits Window {
     in property <string> ringing-since: "";
     // An alarm rings, not a timer.
     in property <bool> ringing-alarm: false;
+    // Local stop-word models ("Stop" without wake word) are active when the mic is on.
+    in property <bool> stop-word-enabled: false;
     // A reminder that is due, full screen (the card stays on the home until its OK).
     in property <bool> notice-shown: false;
     // An announcement plays (a reminder said by Home Assistant): over a due reminder, the
@@ -2931,7 +2936,9 @@ export component CompanionWindow inherits Window {
             x: root.desk-x;
             y: root.portrait ? (root.dock-y - 56px) : 548px;
             width: root.desk-width;
-            text: root.t.touch-to-stop;
+            text: root.stop-word-enabled && !root.mic-off
+                ? root.t.say-or-touch-to-stop
+                : root.t.touch-to-stop;
             font-size: 24px;
             color: Theme.text-3;
             horizontal-alignment: center;
@@ -5387,7 +5394,7 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.sounds-title != "" && root.sounds-fullbleed: QuackSoundsOverlay {
+    if root.sounds-title != "" && root.sounds-fullbleed && !root.ringing: QuackSoundsOverlay {
         x: 0;
         y: 0;
         width: root.width;
@@ -5417,7 +5424,7 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.sounds-title != "" && !root.sounds-fullbleed: Rectangle {
+    if root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing: Rectangle {
         background: root.sounds-background;
         width: parent.width;
         height: parent.height;

@@ -709,12 +709,23 @@ impl WakeManager {
     /// Builds a multi-engine [`WakeManager`] from up to [`MAX_ACTIVE_WAKE_WORDS`] slot specs.
     /// Individual corrupt/missing slots are logged and skipped without failing healthy slots.
     pub fn from_slots(slots: &[WakeSlotSpec], refractory: Duration) -> Result<Self, Error> {
-        let capped = &slots[..slots.len().min(MAX_ACTIVE_WAKE_WORDS)];
-        if slots.len() > MAX_ACTIVE_WAKE_WORDS {
+        Self::from_slots_with_limit(slots, refractory, MAX_ACTIVE_WAKE_WORDS)
+    }
+
+    /// Builds a multi-engine [`WakeManager`] from up to `max_slots` slot specs (used by stop-word
+    /// groups that combine bundled neural models with multilingual user `.rpw` drop-ins).
+    pub fn from_slots_with_limit(
+        slots: &[WakeSlotSpec],
+        refractory: Duration,
+        max_slots: usize,
+    ) -> Result<Self, Error> {
+        let cap = max_slots.max(1);
+        let capped = &slots[..slots.len().min(cap)];
+        if slots.len() > cap {
             log::warn!(
-                "requested {} active wake words; capping to MAX_ACTIVE_WAKE_WORDS={}",
+                "requested {} active slots; capping to limit={}",
                 slots.len(),
-                MAX_ACTIVE_WAKE_WORDS
+                cap
             );
         }
         let mww_specs: Vec<WakeSlotSpec> = capped

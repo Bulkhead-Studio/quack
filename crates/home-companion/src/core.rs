@@ -231,6 +231,8 @@ pub enum UiCommand {
     DoNotDisturb(Option<u64>),
     /// "Stop" or "basta" over a due reminder: its OK.
     NoticeStop,
+    /// Whether local voice stop-word detection ("Stop" without wake word) is active.
+    StopWordEnabled(bool),
     /// What AirPlay plays (None: nothing); `playing` false while paused or muted here.
     Music(Option<crate::airplay::NowPlaying>),
     /// The music page's spectrum: band levels and peaks, 0..1.
@@ -401,6 +403,8 @@ pub struct CoreConfig {
     /// True when playback-gated WebRTC AEC3 (`[audio] aec = true`) is active on capture, enabling
     /// full-duplex voice barge-in during `Phase::Speaking` without speaker echo feedback.
     pub aec_enabled: bool,
+    /// True when local stop-word models (e.g. "Stop") are loaded on the wake thread.
+    pub stop_word_enabled: bool,
 }
 
 impl Default for CoreConfig {
@@ -414,6 +418,7 @@ impl Default for CoreConfig {
             screenshot_dir: PathBuf::from("."),
             sounds_dir: None,
             aec_enabled: false,
+            stop_word_enabled: false,
         }
     }
 }
@@ -492,6 +497,9 @@ pub struct Core {
     /// True while mic frames are temporarily paused during an active Quack multi-turn session
     /// (e.g. while a Sound Pack or model speech is playing).
     quack_mic_paused: bool,
+    /// True while quietly awaiting an optional follow-up turn (`QUACK_FOLLOWUP_IDLE_TIMEOUT`),
+    /// so a due timer/alarm can preempt the idle window and ring immediately on time.
+    quack_followup: bool,
     /// Active Sound Pack audio `SourceId` tracked for multi-turn follow-up resume on finish.
     quack_active_sound: Option<SourceId>,
     /// Pending background `sounds.create` ready announcements (`(subject, title)`).
@@ -538,6 +546,7 @@ impl Core {
             core_tx,
             quack_voice: None,
             quack_mic_paused: false,
+            quack_followup: false,
             quack_active_sound: None,
             quack_pending_ready: VecDeque::new(),
         }
@@ -546,6 +555,7 @@ impl Core {
     /// The event loop; returns when asked to quit (or every sender is gone).
     pub fn run(mut self, rx: Receiver<CoreEvent>) -> Summary {
         self.ui(UiCommand::View(self.phase));
+        self.ui(UiCommand::StopWordEnabled(self.cfg.stop_word_enabled));
         self.summary.phases.push(self.phase);
         if let Some(s) = &self.d.settings {
             self.mic_muted = s.mic_muted();
@@ -669,6 +679,7 @@ impl Core {
                 if quack_voice_thinking_applies(self.phase, self.quack_voice.is_some()) {
                     // No `mic_idle()` here: the turn is still live and the realtime session
                     // keeps receiving microphone audio until the model starts speaking.
+                    self.quack_followup = false;
                     self.listen_deadline = None;
                     self.wave.clear();
                     self.set_phase(Phase::Thinking);
@@ -676,6 +687,7 @@ impl Core {
             }
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
+                    self.quack_followup = false;
                     if self.cfg.aec_enabled {
                         // WebRTC AEC3 cancels speaker echo from capture: keep full-duplex
                         // streaming open so the user can talk over Quack naturally for instant
@@ -695,6 +707,7 @@ impl Core {
             CoreEvent::QuackVoicePauseMic => {
                 if self.quack_voice.is_some() {
                     self.quack_mic_paused = true;
+                    self.quack_followup = false;
                     self.listen_deadline = None;
                     self.d.mic.set(MicMode::Off);
                     self.wave.clear();
@@ -709,6 +722,7 @@ impl Core {
                 self.quack_active_sound = Some(source_id);
                 if self.quack_voice.is_some() {
                     self.quack_mic_paused = true;
+                    self.quack_followup = false;
                     self.listen_deadline = None;
                     self.d.mic.set(MicMode::Off);
                     self.wave.clear();
@@ -729,6 +743,7 @@ impl Core {
             CoreEvent::QuackVoiceDone { ok, error } => {
                 self.quack_voice = None;
                 self.quack_mic_paused = false;
+                self.quack_followup = false;
                 self.mic_idle();
                 self.d.mic.request_reset();
                 self.listen_deadline = None;
@@ -835,6 +850,7 @@ impl Core {
             Ok(handle) => {
                 self.quack_voice = Some(handle);
                 self.quack_mic_paused = false;
+                self.quack_followup = false;
                 self.d.mic.set(MicMode::Stream);
                 self.listen_deadline = Some(Instant::now() + Duration::from_secs(45));
                 self.wave.clear();
@@ -871,7 +887,16 @@ impl Core {
     fn on_stop_word(&mut self, d: wakeword::Detection) {
         log::info!(event = "stop_word", name = d.name.as_str(), probability = d.probability as f64, phase = self.phase.name(); "stop word {} ({:.3}) in {}", d.name, d.probability, self.phase.name());
         match self.phase {
-            Phase::Thinking | Phase::Speaking | Phase::Ringing => self.on_stop(),
+            Phase::Ringing => {
+                log::info!(
+                    event = "bell_stopped",
+                    by = "stop_word",
+                    word = d.name.as_str();
+                    "bell stopped by voice stop word {}" , d.name
+                );
+                self.on_stop();
+            }
+            Phase::Thinking | Phase::Speaking => self.on_stop(),
             Phase::Home | Phase::Offline if self.noticing => self.ui(UiCommand::NoticeStop),
             _ => {}
         }
@@ -1029,13 +1054,48 @@ impl Core {
             }
             self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
         }
+        // Voice / Web Companion / MCP timers (`quack-agent` TimerStore) hand off into the
+        // local ringing engine the moment they expire so they ring the bell and accept "Stop".
+        let quack_due = self.quack.runtime().ctx.timers.take_due();
+        if !quack_due.is_empty() {
+            let now = now_unix();
+            for t in quack_due {
+                log::info!(
+                    event = "quack_timer_due",
+                    id = t.id.as_str(),
+                    label = t.label.as_str();
+                    "quack timer {} ({}) due",
+                    t.id,
+                    t.label
+                );
+                self.d.timers.start_local(Some(t.label), 0, now);
+            }
+            self.quack.mark_ui_dirty();
+        }
+        let due = self.d.timers.due(now_unix());
+        if due.is_empty() {
+            return;
+        }
+        // If only waiting quietly in post-turn follow-up listening, close the idle follow-up
+        // immediately so short timers (e.g. "set a 5-second timer") ring right on time and
+        // activate local "Stop" listening.
+        if self.quack_followup && self.phase == Phase::Listening {
+            log::info!(
+                event = "quack_followup_preempted_by_timer";
+                "closing idle follow-up to ring due timer"
+            );
+            if self.quack_voice.is_some() {
+                self.finish_quack_idle();
+            } else {
+                self.quack_followup = false;
+                self.go_idle();
+            }
+            return;
+        }
         if self.phase.in_conversation() {
             return;
         }
-        let due = self.d.timers.due(now_unix());
-        if !due.is_empty() {
-            self.ring(due);
-        }
+        self.ring(due);
     }
 
     fn ring(&mut self, ids: Vec<String>) {
@@ -1282,6 +1342,7 @@ impl Core {
     /// Resume multi-turn Quack listening cleanly with the ~10 s follow-up idle timer.
     fn resume_quack_listening(&mut self) {
         self.quack_mic_paused = false;
+        self.quack_followup = true;
         self.d.mic.set(MicMode::Stream);
         self.listen_deadline = Some(Instant::now() + QUACK_FOLLOWUP_IDLE_TIMEOUT);
         self.wave.clear();
@@ -1291,6 +1352,7 @@ impl Core {
     /// Quietly end an idle Quack follow-up session while preserving `ResumeToken` for context
     /// continuity on the next wake.
     fn finish_quack_idle(&mut self) {
+        self.quack_followup = false;
         if let Some(handle) = self.quack_voice.take() {
             handle.finish_idle(&self.quack);
             if let Some(sid) = self.quack_active_sound.take() {
@@ -1309,6 +1371,7 @@ impl Core {
 
     fn on_stop(&mut self) {
         log::info!(event = "stop", phase = self.phase.name(); "Stop pressed in {}", self.phase.name());
+        self.quack_followup = false;
         if let Some(sid) = self.quack_active_sound.take() {
             self.d.player.stop(sid);
         }
@@ -1558,7 +1621,13 @@ impl Core {
             self.set_dnd(None);
             self.ui(UiCommand::DoNotDisturb(None));
         }
-        if self.d.timers.in_final_seconds(unix)
+        if (self.d.timers.in_final_seconds(unix)
+            || self
+                .quack
+                .runtime()
+                .ctx
+                .timers
+                .in_final_seconds(crate::timers::FINAL_SECONDS))
             && final_tick_allowed(self.phase, self.speaker_busy(), self.dnd(), self.night())
         {
             self.cue("tick");
@@ -1836,6 +1905,175 @@ mod tests {
         core.handle(CoreEvent::Ui(UiEvent::Stop));
         assert_eq!(core.phase, Phase::Home);
         assert!(core.d.timers.is_empty());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn quack_agent_voice_timer_rings_and_stops_on_stop_word_without_wake_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, commands) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                stop_word_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: player.clone(),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // Schedule a voice/agent timer that is already due in `TimerStore`.
+        let past_unix = now_unix() as i64 - 10;
+        quack
+            .runtime()
+            .ctx
+            .timers
+            .set_at_unix(5, Some("Pasta".into()), past_unix)
+            .unwrap();
+        assert!(!mic.stop_listening());
+
+        core.tick();
+
+        assert!(
+            quack.runtime().ctx.timers.list().is_empty(),
+            "due agent timer should be drained into core ringing"
+        );
+        assert_eq!(core.phase, Phase::Ringing);
+        assert!(
+            mic.stop_listening(),
+            "stop-word listening must turn on while timer rings"
+        );
+        assert_eq!(mic.mode(), MicMode::Wake);
+        let cmds: Vec<UiCommand> = commands.try_iter().collect();
+        assert!(cmds.contains(&UiCommand::View(Phase::Ringing)));
+        assert!(cmds.contains(&UiCommand::Messages(vec![(
+            "Pasta".into(),
+            "timer".into()
+        )])));
+        assert!(
+            player
+                .render_frames(12_000, 1)
+                .iter()
+                .any(|sample| *sample != 0),
+            "expected audible bell samples on headless mixer"
+        );
+
+        // Saying simply "stop" (without wake word) silences the bell and returns to idle home.
+        core.handle(CoreEvent::StopWord(wakeword::Detection {
+            name: "stop".into(),
+            probability: 0.94,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(
+            !mic.stop_listening(),
+            "stop-word listening must turn off once bell stops"
+        );
+        assert!(core.bell.is_none());
+        assert!(core.ringing.is_empty());
+        assert!(core.d.timers.is_empty());
+        let after: Vec<UiCommand> = commands.try_iter().collect();
+        assert!(after.contains(&UiCommand::View(Phase::Home)));
+        assert!(after.contains(&UiCommand::Messages(Vec::new())));
+
+        // Negative control: stray StopWord while idle home is a no-op.
+        core.handle(CoreEvent::StopWord(wakeword::Detection {
+            name: "stop".into(),
+            probability: 0.91,
+            at: Duration::from_secs(2),
+            at_samples: 32_000,
+        }));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(!mic.stop_listening());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn due_quack_timer_preempts_idle_followup_listening_to_ring_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // Simulate sitting in post-turn 10 s idle follow-up listening after setting a short timer.
+        core.resume_quack_listening();
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(core.quack_followup);
+        assert_eq!(mic.mode(), MicMode::Stream);
+
+        let past_unix = now_unix() as i64 - 6;
+        quack
+            .runtime()
+            .ctx
+            .timers
+            .set_at_unix(5, Some("Eggs".into()), past_unix)
+            .unwrap();
+
+        core.tick();
+
+        assert_eq!(core.phase, Phase::Ringing);
+        assert!(!core.quack_followup);
+        assert_eq!(mic.mode(), MicMode::Wake);
+        assert!(mic.stop_listening());
+
+        core.handle(CoreEvent::StopWord(wakeword::Detection {
+            name: "stop".into(),
+            probability: 0.92,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(!mic.stop_listening());
     }
 
     #[test]

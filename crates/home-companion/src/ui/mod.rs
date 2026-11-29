@@ -546,6 +546,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_answer(&self, s: &str);
     fn set_wave(&self, bars: &[f32]);
     fn set_ringing(&self, name: &str, since: &str, alarm: bool);
+    fn set_stop_word_enabled(&self, enabled: bool);
     /// The due reminder full screen (shown, title, its words, when it was for, "in 10 min").
     fn set_notice(&self, shown: bool, title: &str, text: &str, when: &str, later: &str);
     /// (kind, text): "sep", "user", "character".
@@ -1246,6 +1247,7 @@ macro_rules! impl_screen {
                     obj.insert("timer_count".into(), serde_json::json!(
                         self.get_timer_rows().row_count() + self.get_quack_timer_rows().row_count()
                     ));
+                    obj.insert("stop_word_enabled".into(), serde_json::json!(self.get_stop_word_enabled()));
                     let active_slot_obj = if self.get_quack_screensaver_active_slot() == 0 {
                         self.get_quack_screensaver_slot_a()
                     } else {
@@ -1417,6 +1419,7 @@ macro_rules! impl_screen {
                     plus_minute,
                     timer_finished,
                     touch_to_stop,
+                    say_or_touch_to_stop,
                     section_device,
                     brains,
                     save_conversations,
@@ -1594,6 +1597,9 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_ringing_name(self, name.into());
                 $m::CompanionWindow::set_ringing_since(self, since.into());
                 $m::CompanionWindow::set_ringing_alarm(self, alarm);
+            }
+            fn set_stop_word_enabled(&self, enabled: bool) {
+                $m::CompanionWindow::set_stop_word_enabled(self, enabled);
             }
             fn set_chat(&self, rows: &[(String, String)]) {
                 let v: Vec<$m::ChatRow> = rows

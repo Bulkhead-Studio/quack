@@ -470,6 +470,121 @@ pub fn next_wake_model(
     models.get(idx).cloned()
 }
 
+/// Normalize a locale tag (e.g. `"he-IL"`, `"it_IT"`) to its lowercase base ISO-639-1 code.
+fn base_lang(tag: &str) -> Option<String> {
+    let base = tag
+        .trim()
+        .to_ascii_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    match base.as_str() {
+        "" => None,
+        "iw" => Some("he".into()),
+        _ => Some(base),
+    }
+}
+
+/// Discover active local stop-word models (`microWakeWord v2` `.json` + `.tflite` and
+/// `Rustpotter` `.rpw` / `.quack-wake.json`), supporting both built-in English `"Stop"` (with
+/// fallback to `alfred/stopword` for characters without their own `stopword/` pack) and
+/// multilingual stop words matching the household's configured languages or dropped into
+/// `<state_dir>/stopwords/`.
+#[allow(clippy::too_many_arguments)]
+pub fn discover_stop_models(
+    state_dir: &Path,
+    character_dir: &Path,
+    characters_dir: &Path,
+    configured_stop_model: &str,
+    spoken_languages: &[String],
+    ui_language: &str,
+    character_language: &str,
+) -> Vec<WakeWordModelInfo> {
+    let trimmed = configured_stop_model.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return Vec::new();
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    // Explicit comma-separated manifest / `.rpw` paths win verbatim.
+    if !trimmed.is_empty() {
+        for raw in trimmed.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let p = Path::new(raw);
+            if let Some(meta) = inspect_mww_manifest(p, true)
+                .or_else(|| inspect_rustpotter_entry(p, false, true))
+            {
+                if seen.insert(meta.id.clone()) {
+                    out.push(WakeWordModelInfo::from_meta(meta));
+                }
+            } else {
+                log::warn!(event = "stop_model_error"; "stop word {raw}: invalid manifest: skipped");
+            }
+        }
+        return out;
+    }
+
+    // 1. User-writable multilingual drop-ins (`<state_dir>/stopwords/`, mWW or Rustpotter .rpw).
+    scan_dir(&state_dir.join("stopwords"), false, &mut seen, &mut out);
+
+    // 2. Active character's own stopword pack.
+    scan_dir(&character_dir.join("stopword"), true, &mut seen, &mut out);
+
+    // 3. Shared built-in stopword fallback (`<characters_dir>/alfred/stopword/`) so non-Alfred
+    //    characters (`bramble`, `truffle`, `tumble`, BYOC) always get local "Stop" support.
+    if !characters_dir.as_os_str().is_empty() {
+        scan_dir(
+            &characters_dir.join("alfred").join("stopword"),
+            true,
+            &mut seen,
+            &mut out,
+        );
+    }
+
+    // 4. System-wide stopwords directory beside `characters/` or in `/opt/home-companion/stopwords`.
+    if let Some(opt_root) = character_dir.parent().and_then(|p| p.parent()) {
+        scan_dir(&opt_root.join("stopwords"), true, &mut seen, &mut out);
+    }
+    let system_dir = Path::new("/opt/home-companion/stopwords");
+    if system_dir.is_dir() {
+        scan_dir(system_dir, true, &mut seen, &mut out);
+    }
+
+    // 5. Repo dev-tree fallback when running with a custom/temporary character dir.
+    let repo_stop = character::repo_characters().join("alfred").join("stopword");
+    if repo_stop.is_dir() {
+        scan_dir(&repo_stop, true, &mut seen, &mut out);
+    }
+
+    let mut active_langs: HashSet<String> = spoken_languages
+        .iter()
+        .filter_map(|s| base_lang(s))
+        .collect();
+    if let Some(lang) = base_lang(ui_language) {
+        active_langs.insert(lang);
+    }
+    if let Some(lang) = base_lang(character_language) {
+        active_langs.insert(lang);
+    }
+
+    // Keep all user drop-ins (`!read_only`), all universal/English/multilingual built-ins, and
+    // single-language built-ins (e.g. Italian `basta`) only when that language is configured.
+    out.retain(|m| {
+        if !m.read_only {
+            return true;
+        }
+        match m.language_hint.as_deref().and_then(base_lang) {
+            None => true,
+            Some(ref lang) if lang == "en" => true,
+            Some(ref lang) => active_langs.contains(lang),
+        }
+    });
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +659,130 @@ mod tests {
 
         let cycled = next_wake_model(&models, "okay_nabu").unwrap();
         assert_eq!(cycled.id, "quack_he");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discovers_stop_models_across_non_alfred_characters_languages_and_rpw_dropins() {
+        let base = std::env::temp_dir().join(format!("quack-stop-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        let chars_dir = base.join("opt/characters");
+        let bramble_dir = chars_dir.join("bramble");
+        let alfred_stop = chars_dir.join("alfred/stopword");
+        std::fs::create_dir_all(state_dir.join("stopwords")).unwrap();
+        std::fs::create_dir_all(&bramble_dir).unwrap();
+        std::fs::create_dir_all(&alfred_stop).unwrap();
+
+        let write_mww = |dir: &Path, stem: &str, phrase: &str, langs: &str| {
+            std::fs::write(dir.join(format!("{stem}.tflite")), b"dummy").unwrap();
+            std::fs::write(
+                dir.join(format!("{stem}.json")),
+                format!(
+                    r#"{{"type":"micro","wake_word":"{phrase}","model":"{stem}.tflite","trained_languages":{langs},"version":2,"micro":{{"probability_cutoff":0.8,"sliding_window_size":10}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write_mww(&alfred_stop, "stop", "Stop", r#"["en"]"#);
+        write_mww(&alfred_stop, "stop_alfred", "Stop", r#"["it","en"]"#);
+        write_mww(&alfred_stop, "basta", "Basta", r#"["it"]"#);
+
+        // 1. Non-Alfred character (`bramble`, no `stopword/` dir) still falls back to shared `alfred/stopword/`.
+        //    Non-Italian household (`en`, `he`, `ru`) gets `stop` + `stop_alfred` and skips Italian `basta`.
+        let en_he_ru = discover_stop_models(
+            &state_dir,
+            &bramble_dir,
+            &chars_dir,
+            "",
+            &["en".into(), "he".into(), "ru".into()],
+            "en",
+            "en",
+        );
+        let ids: Vec<&str> = en_he_ru.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"stop"), "expected universal stop model: {ids:?}");
+        assert!(
+            ids.contains(&"stop_alfred"),
+            "expected multilingual stop_alfred model: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"basta"),
+            "Italian-only basta should not load for en/he/ru household: {ids:?}"
+        );
+
+        // 2. Italian household includes `basta` automatically.
+        let it_models = discover_stop_models(
+            &state_dir,
+            &bramble_dir,
+            &chars_dir,
+            "",
+            &["en".into(), "it".into()],
+            "en",
+            "",
+        );
+        let it_ids: Vec<&str> = it_models.iter().map(|m| m.id.as_str()).collect();
+        assert!(it_ids.contains(&"basta"), "expected basta for Italian household: {it_ids:?}");
+
+        // 3. User-dropped Rustpotter `.rpw` + sidecar in `<state_dir>/stopwords/` (e.g. Hebrew "עצור")
+        //    loads alongside built-in mWW models regardless of language filter.
+        let pcm: Vec<i16> = (0..12_800)
+            .map(|i| (8000.0 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / 16000.0).sin()) as i16)
+            .collect();
+        let rpw =
+            WakewordRef::build_from_pcm_takes("stop_he".into(), &[&pcm], Some(0.68), None, 16)
+                .unwrap();
+        save_enrolled_wakeword(
+            &state_dir.join("stopwords"),
+            "stop_he",
+            "עצור",
+            Some("he".into()),
+            &rpw,
+            false,
+            1_700_000_000,
+        )
+        .unwrap();
+
+        let with_dropin = discover_stop_models(
+            &state_dir,
+            &bramble_dir,
+            &chars_dir,
+            "",
+            &["en".into()],
+            "en",
+            "en",
+        );
+        let he = with_dropin
+            .iter()
+            .find(|m| m.id == "stop_he")
+            .expect("expected user Rustpotter stopword in <state_dir>/stopwords/");
+        assert_eq!(he.engine, WakeEngineKind::Rustpotter);
+        assert_eq!(he.language_hint.as_deref(), Some("he"));
+        assert!(!he.read_only);
+
+        // 4. Explicit `"off"` disables all stop-word models.
+        assert!(
+            discover_stop_models(&state_dir, &bramble_dir, &chars_dir, "off", &["en".into()], "en", "en")
+                .is_empty()
+        );
+
+        // 5. Explicit comma-separated paths accept both mWW `.json` and Rustpotter `.quack-wake.json`.
+        let explicit_cfg = format!(
+            "{},{}",
+            alfred_stop.join("stop.json").display(),
+            state_dir.join("stopwords/stop_he.quack-wake.json").display()
+        );
+        let explicit = discover_stop_models(
+            &state_dir,
+            &bramble_dir,
+            &chars_dir,
+            &explicit_cfg,
+            &["en".into()],
+            "en",
+            "en",
+        );
+        let explicit_ids: Vec<&str> = explicit.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(explicit_ids, vec!["stop", "stop_he"]);
 
         let _ = std::fs::remove_dir_all(&base);
     }

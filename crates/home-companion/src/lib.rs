@@ -202,5 +202,63 @@ pub fn build_quack_wake_manager(
     Ok((manager, active, sensitivity))
 }
 
+/// Short startup cool-off for stop words so saying "Stop!" right as a timer bell begins works
+/// immediately instead of dropping the first full second (empirically verified: 0 false triggers
+/// on repeated bell audio and negative fixtures).
+pub const STOP_WORD_COOLOFF: std::time::Duration = std::time::Duration::from_millis(250);
+/// Refractory window for stop words so a single "Stop" utterance fires once.
+pub const STOP_WORD_REFRACTORY: std::time::Duration = std::time::Duration::from_secs(1);
+/// Maximum concurrent stop-word slots (bundled `microWakeWord v2` + user multilingual `.rpw`).
+pub const MAX_ACTIVE_STOP_WORDS: usize = 8;
+
+/// Builds the local multi-engine stop-word [`wakeword::WakeManager`] (`microWakeWord v2` +
+/// optional `Rustpotter` `.rpw` drop-ins) active only while ringing, speaking, thinking, or
+/// showing a due reminder.
+pub fn build_quack_stop_manager(cfg: &config::Config) -> Option<wakeword::WakeManager> {
+    let models = wake_models::discover_stop_models(
+        &cfg.state_dir(),
+        std::path::Path::new(&cfg.character.dir),
+        std::path::Path::new(&cfg.quack.characters_dir),
+        &cfg.wake_word.stop_model,
+        &cfg.quack.locale.spoken_languages,
+        &cfg.quack.locale.ui_language,
+        &cfg.character.language,
+    );
+    if models.is_empty() {
+        return None;
+    }
+    let mut base_cfg = cfg.detector_config();
+    base_cfg.cutoff = None;
+    base_cfg.cooloff = base_cfg.cooloff.min(STOP_WORD_COOLOFF);
+    base_cfg.refractory = STOP_WORD_REFRACTORY;
+    let specs: Vec<wakeword::WakeSlotSpec> = models
+        .iter()
+        .map(|m| m.to_slot_spec(&base_cfg, wakeword::WakeSensitivityLevel::Normal))
+        .collect();
+    match wakeword::WakeManager::from_slots_with_limit(
+        &specs,
+        STOP_WORD_REFRACTORY,
+        MAX_ACTIVE_STOP_WORDS,
+    ) {
+        Ok(mgr) if mgr.active_count() > 0 => {
+            let ids: Vec<&str> = mgr.active_metas().iter().map(|m| m.id.as_str()).collect();
+            log::info!(
+                event = "stop_group",
+                count = mgr.active_count() as u64,
+                models = ids.join(",").as_str();
+                "stop word manager active ({} model(s): [{}])",
+                mgr.active_count(),
+                ids.join(", ")
+            );
+            Some(mgr)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!(event = "stop_model_error"; "stop word manager init failed: {e}");
+            None
+        }
+    }
+}
+
 #[cfg(feature = "qa")]
 pub mod quack_qa;
