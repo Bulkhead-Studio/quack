@@ -40,6 +40,7 @@ ExecStartPre=-+/bin/sh -c '\
 ExecStart=/opt/home-companion/home-companion --config /etc/home-companion/home-companion.toml
 # give the console back to text mode if home-companion died while drawing
 ExecStopPost=-/opt/home-companion/home-companion --reset-console
+ExecStopPost=-+/opt/home-companion/home-companion-audio-reboot.sh ${STATE_DIRECTORY}/audio-reboot
 # KDSETMODE on /dev/tty0 (graphics mode while drawing) needs CAP_SYS_TTY_CONFIG
 AmbientCapabilities=CAP_SYS_TTY_CONFIG
 CapabilityBoundingSet=CAP_SYS_TTY_CONFIG
