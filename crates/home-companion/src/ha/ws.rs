@@ -15,10 +15,13 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Larger messages are refused. Most are a few KiB (a filtered `subscribe_entities`, a
+/// Larger messages are skipped. Most are a few KiB (a filtered `subscribe_entities`, a
 /// forecast), but the entity registry and the states of a large installation are megabytes: 8,000
 /// entities make a registry of about 6 MiB.
 pub const MAX_MESSAGE: usize = 32 << 20;
+
+/// A single frame larger than this is rejected without reading its payload.
+const MAX_FRAME: u64 = 1 << 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -32,7 +35,18 @@ pub struct WebSocket<S: Read + Write> {
     /// Received bytes not yet consumed (a partial frame after a timeout).
     rbuf: Vec<u8>,
     /// The fragments of a message split over several frames.
-    partial: Option<Vec<u8>>,
+    partial: Option<Fragmented>,
+    max: usize,
+    /// Payload bytes still to discard across reads, and whether this frame ends the message.
+    skip: Option<(u64, bool)>,
+    dropped: u32,
+}
+
+enum Fragmented {
+    Text(Vec<u8>),
+    /// Home Assistant only uses text, so only the binary message length is tracked.
+    Binary(usize),
+    Dropping,
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -220,10 +234,20 @@ pub struct Frame {
     pub payload: Vec<u8>,
     /// Bytes of the buffer it took.
     pub used: usize,
+    /// Payload bytes following an oversized frame header that the reader must discard.
+    pub skip: u64,
 }
 
-/// A complete frame at the start of `buf`; None = more bytes needed.
+/// A complete frame or an oversized frame's header; None = more bytes needed.
 pub fn decode_frame(buf: &[u8]) -> io::Result<Option<Frame>> {
+    decode_frame_max(buf, MAX_MESSAGE, MAX_MESSAGE)
+}
+
+fn decode_frame_max(
+    buf: &[u8],
+    max: usize,
+    continuation_budget: usize,
+) -> io::Result<Option<Frame>> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -250,7 +274,7 @@ pub fn decode_frame(buf: &[u8]) -> io::Result<Option<Frame>> {
         }
         n => (n as u64, 2),
     };
-    if len > MAX_MESSAGE as u64 {
+    if len > MAX_FRAME {
         return Err(invalid(format!("websocket: frame of {len} bytes")));
     }
     let mask = if masked {
@@ -263,6 +287,25 @@ pub fn decode_frame(buf: &[u8]) -> io::Result<Option<Frame>> {
     } else {
         None
     };
+    let budget = match opcode {
+        0x0 => continuation_budget,
+        0x1 | 0x2 => max,
+        _ => MAX_MESSAGE,
+    };
+    if len > budget as u64 {
+        if opcode > 0x2 {
+            return Err(invalid(format!(
+                "websocket: unexpected frame of {len} bytes"
+            )));
+        }
+        return Ok(Some(Frame {
+            fin,
+            opcode,
+            payload: Vec::new(),
+            used: at,
+            skip: len,
+        }));
+    }
     let end = at + len as usize;
     if buf.len() < end {
         return Ok(None);
@@ -278,6 +321,7 @@ pub fn decode_frame(buf: &[u8]) -> io::Result<Option<Frame>> {
         opcode,
         payload,
         used: end,
+        skip: 0,
     }))
 }
 
@@ -402,6 +446,9 @@ impl<S: Read + Write> WebSocket<S> {
             stream,
             rbuf,
             partial: None,
+            max: MAX_MESSAGE,
+            skip: None,
+            dropped: 0,
         })
     }
 
@@ -422,40 +469,73 @@ impl<S: Read + Write> WebSocket<S> {
         let _ = self.send(0x8, &1000u16.to_be_bytes());
     }
 
+    /// Number of oversized messages fully discarded since the last call.
+    pub fn take_dropped(&mut self) -> u32 {
+        std::mem::take(&mut self.dropped)
+    }
+
     /// The next message; `Ok(None)` when the read timed out first. Pings are answered here.
+    /// Oversized messages are skipped as they arrive (see [`Self::take_dropped`]).
     pub fn read(&mut self) -> io::Result<Option<Message>> {
         loop {
-            while let Some(Frame {
-                fin,
-                opcode,
-                payload,
-                used,
-            }) = decode_frame(&self.rbuf)?
+            if let Some((remaining, fin)) = self.skip {
+                let n = remaining.min(self.rbuf.len() as u64) as usize;
+                self.rbuf.drain(..n);
+                let remaining = remaining - n as u64;
+                self.skip = (remaining > 0).then_some((remaining, fin));
+                if remaining == 0 && fin {
+                    self.partial = None;
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+            }
+            let continuation_budget = match &self.partial {
+                Some(Fragmented::Dropping) => 0,
+                Some(Fragmented::Text(p)) => self.max - p.len(),
+                Some(Fragmented::Binary(len)) => self.max - len,
+                None => self.max,
+            };
+            if self.skip.is_none()
+                && let Some(Frame {
+                    fin,
+                    opcode,
+                    payload,
+                    used,
+                    skip,
+                }) = decode_frame_max(&self.rbuf, self.max, continuation_budget)?
             {
                 self.rbuf.drain(..used);
-                match opcode {
-                    0x0 => {
-                        let Some(p) = self.partial.as_mut() else {
-                            return Err(invalid("websocket: continuation without a message"));
-                        };
+                if opcode == 0 && self.partial.is_none() {
+                    return Err(invalid("websocket: continuation without a message"));
+                }
+                if skip > 0 || (opcode == 0 && matches!(self.partial, Some(Fragmented::Dropping))) {
+                    self.partial = Some(Fragmented::Dropping);
+                    self.skip = Some((skip, fin));
+                    continue;
+                }
+                match (opcode, &mut self.partial) {
+                    (0x0, Some(Fragmented::Text(p))) => {
                         p.extend_from_slice(&payload);
-                        if p.len() > MAX_MESSAGE {
-                            return Err(invalid("websocket: message too large"));
-                        }
                         if fin {
-                            let p = self.partial.take().unwrap_or_default();
+                            let p = std::mem::take(p);
+                            self.partial = None;
                             return text(p).map(Some);
                         }
                     }
-                    0x1 if fin => return text(payload).map(Some),
-                    0x1 => self.partial = Some(payload),
-                    // Binary: Home Assistant sends none; skipped.
-                    0x2 => {}
-                    0x8 => return Ok(Some(Message::Close)),
-                    0x9 => self.send(0xA, &payload)?,
-                    0xA => {}
-                    op => return Err(invalid(format!("websocket: opcode {op}"))),
+                    (0x0, Some(Fragmented::Binary(len))) => {
+                        *len += payload.len();
+                        if fin {
+                            self.partial = None;
+                        }
+                    }
+                    (0x1, _) if fin => return text(payload).map(Some),
+                    (0x1, _) => self.partial = Some(Fragmented::Text(payload)),
+                    (0x2, _) if !fin => self.partial = Some(Fragmented::Binary(payload.len())),
+                    (0x2 | 0xA, _) => {}
+                    (0x8, _) => return Ok(Some(Message::Close)),
+                    (0x9, _) => self.send(0xA, &payload)?,
+                    (op, _) => return Err(invalid(format!("websocket: opcode {op}"))),
                 }
+                continue;
             }
             let mut chunk = [0u8; 4096];
             match self.stream.read(&mut chunk) {
@@ -526,7 +606,11 @@ mod tests {
         assert_eq!(frame.payload.len(), payload.len());
         let mut f = vec![0x81, 127];
         f.extend_from_slice(&((MAX_MESSAGE as u64) + 1).to_be_bytes());
-        assert!(decode_frame(&f).is_err());
+        let fr = decode_frame(&f).unwrap().unwrap();
+        assert_eq!(
+            (fr.used, fr.skip, fr.payload.len()),
+            (10, MAX_MESSAGE as u64 + 1, 0)
+        );
     }
 
     /// An in-memory stream: what the "server" sent, what the client wrote.
@@ -559,6 +643,89 @@ mod tests {
         let mut f = vec![if fin { 0x80 } else { 0 } | opcode, payload.len() as u8];
         f.extend_from_slice(payload);
         f
+    }
+
+    fn socket_with_limit(max: usize) -> WebSocket<Pipe> {
+        let pipe = Pipe {
+            input: io::Cursor::new(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".to_vec(),
+            ),
+            output: Vec::new(),
+        };
+        let mut ws = WebSocket::handshake(pipe, "ha.example", "/api/websocket").unwrap();
+        ws.stream.output.clear();
+        ws.max = max;
+        ws
+    }
+
+    #[test]
+    fn oversized_frame_streams_across_timeouts_and_delivers_next_text() {
+        let mut ws = socket_with_limit(8);
+        // Only part of the payload has arrived when the first read times out.
+        let frame = server_frame(true, 1, &[b'x'; 100]);
+        let input = &mut ws.stream.input;
+        input.get_mut().extend_from_slice(&frame[..32]);
+        assert_eq!(ws.read().unwrap(), None);
+        assert!(ws.rbuf.is_empty());
+        assert_eq!(ws.take_dropped(), 0);
+        let input = ws.stream.input.get_mut();
+        input.extend_from_slice(&frame[32..]);
+        input.extend(server_frame(true, 1, b"12345678"));
+        assert_eq!(ws.read().unwrap(), Some(Message::Text("12345678".into())));
+        assert_eq!(ws.take_dropped(), 1);
+        assert_eq!(ws.take_dropped(), 0);
+    }
+
+    #[test]
+    fn oversized_fragmented_messages_preserve_ping_and_next_text() {
+        let mut ws = socket_with_limit(8);
+        let input = ws.stream.input.get_mut();
+        input.extend(server_frame(false, 1, b"123456"));
+        let continuation = server_frame(false, 0, b"789");
+        input.extend_from_slice(&continuation[..2]);
+        assert_eq!(ws.read().unwrap(), None);
+        assert!(matches!(ws.partial, Some(Fragmented::Dropping)));
+        assert_eq!(ws.take_dropped(), 0);
+        let input = ws.stream.input.get_mut();
+        input.extend_from_slice(&continuation[2..]);
+        input.extend(server_frame(true, 9, b"ping"));
+        input.extend(server_frame(false, 0, b"tail"));
+        input.extend(server_frame(true, 0, b""));
+        // Cross the aggregate limit in the final continuation, too.
+        input.extend(server_frame(false, 1, b"12345678"));
+        input.extend(server_frame(true, 0, b"9"));
+        input.extend(server_frame(true, 1, b"ok"));
+        assert_eq!(ws.read().unwrap(), Some(Message::Text("ok".into())));
+        let pong = decode_frame(&ws.stream.output).unwrap().unwrap();
+        assert_eq!((pong.opcode, pong.payload.as_slice()), (0xA, &b"ping"[..]));
+        assert_eq!(ws.take_dropped(), 2);
+        assert_eq!(ws.take_dropped(), 0);
+    }
+
+    #[test]
+    fn oversized_fragmented_binary_is_counted_and_skipped() {
+        let mut ws = socket_with_limit(8);
+        let input = ws.stream.input.get_mut();
+        input.extend(server_frame(false, 2, &[0xff; 4]));
+        input.extend(server_frame(false, 0, &[0xff; 4]));
+        input.extend(server_frame(true, 0, &[0xff]));
+        input.extend(server_frame(true, 1, b"ok"));
+        assert_eq!(ws.read().unwrap(), Some(Message::Text("ok".into())));
+        assert_eq!(ws.take_dropped(), 1);
+    }
+
+    #[test]
+    fn frames_over_one_gib_are_rejected_from_the_header() {
+        let mut header = vec![0x81, 127];
+        header.extend((1_u64 << 30).to_be_bytes());
+        let frame = decode_frame(&header).unwrap().unwrap();
+        assert_eq!(frame.skip, 1 << 30);
+        assert!(frame.payload.is_empty());
+        let mut ws = socket_with_limit(8);
+        let input = ws.stream.input.get_mut();
+        input.extend([0x81, 127]);
+        input.extend(((1_u64 << 30) + 1).to_be_bytes());
+        assert_eq!(ws.read().unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
