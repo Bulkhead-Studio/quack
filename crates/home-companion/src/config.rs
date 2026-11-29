@@ -329,9 +329,11 @@ pub struct CharacterCfg {
 pub struct WakeWordCfg {
     /// "" = <character.dir>/wakeword/<first *.json>; else the path of a manifest.
     pub model: String,
-    /// The stop words ("basta", "stop"), heard only while the character thinks, speaks, rings or makes an
-    /// announcement: "" = every `*.json` in <character.dir>/stopword/ (any of them stops); "off" =
-    /// none; else manifest paths separated by commas.
+    /// Local stop words ("stop", plus language-matched built-ins like "basta" and any
+    /// `<state_dir>/stopwords/` mWW `.json` or Rustpotter `.rpw` drop-ins), heard only while
+    /// ringing, thinking, speaking, or showing a due reminder: "" = auto-discover (falling back
+    /// to `alfred/stopword/` for characters without their own pack); "off" = none; else manifest
+    /// or `.rpw` paths separated by commas.
     pub stop_model: String,
     /// 0.0 = the manifest's.
     pub cutoff: f32,
@@ -818,14 +820,6 @@ impl Config {
                 self.wake_word.model = m.to_string_lossy().into_owned();
             }
         }
-        if self.wake_word.stop_model.is_empty() {
-            let all = all_manifests(&Path::new(&self.character.dir).join("stopword"));
-            self.wake_word.stop_model = all
-                .iter()
-                .map(|m| m.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(",");
-        }
         if self.quack.characters_dir.is_empty() {
             let parent = Path::new(&self.character.dir)
                 .parent()
@@ -839,6 +833,22 @@ impl Config {
                     format!("{SHARE_DIR}/characters")
                 }
             });
+        }
+        if self.wake_word.stop_model.is_empty() {
+            let models = crate::wake_models::discover_stop_models(
+                &self.state_dir(),
+                Path::new(&self.character.dir),
+                Path::new(&self.quack.characters_dir),
+                "",
+                &self.quack.locale.spoken_languages,
+                &self.quack.locale.ui_language,
+                &self.character.language,
+            );
+            self.wake_word.stop_model = models
+                .iter()
+                .map(|m| m.manifest_path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(",");
         }
         if self.quack.packs_dir.is_empty() {
             self.quack.packs_dir = Path::new(&self.paths.state_dir)
@@ -1231,20 +1241,6 @@ fn clean(p: &Path) -> String {
         .unwrap_or_else(|_| p.to_path_buf())
         .to_string_lossy()
         .into_owned()
-}
-
-/// Every `*.json` of a directory, alphabetically (none if it does not exist).
-fn all_manifests(dir: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|r| {
-            r.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "json"))
-                .collect()
-        })
-        .unwrap_or_default();
-    v.sort();
-    v
 }
 
 /// The first `*.json` of a directory, alphabetically.

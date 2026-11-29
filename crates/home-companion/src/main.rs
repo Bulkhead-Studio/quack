@@ -430,56 +430,15 @@ fn go<S: Screen>(
         active_ids.join(", "),
         sensitivity.as_str()
     );
-    // Shared-frontend stop-word group (`stop.json` + `basta.json` share 1 MwwFrontend).
-    let mut stop_specs = Vec::new();
-    if cfg.wake_word.stop_model != "off" {
-        for path in cfg
-            .wake_word
-            .stop_model
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            if let Some(meta) = wakeword::inspect_mww_manifest(std::path::Path::new(path), true) {
-                let mut dc = cfg.detector_config();
-                dc.cutoff = None;
-                stop_specs.push(wakeword::WakeSlotSpec {
-                    meta,
-                    detector_cfg: dc,
-                    sensitivity: wakeword::WakeSensitivityLevel::Normal,
-                });
-            } else {
-                log::warn!(event = "stop_model_error"; "stop word {path}: invalid manifest: skipped");
-            }
-        }
-    }
-    let stop_group = if stop_specs.is_empty() {
-        None
-    } else {
-        use wakeword::WakeDetectorGroup as _;
-        match wakeword::MicroWakeWordGroup::new(&stop_specs) {
-            Ok(g) if g.slot_count() > 0 => {
-                log::info!(
-                    event = "stop_group",
-                    count = g.slot_count() as u64;
-                    "stop word group active ({} shared-frontend model(s))",
-                    g.slot_count()
-                );
-                Some(g)
-            }
-            Ok(_) => None,
-            Err(e) => {
-                log::warn!(event = "stop_model_error"; "stop word group init failed: {e}");
-                None
-            }
-        }
-    };
+    // Multi-engine stop-word manager (shared MwwFrontend + optional Rustpotter .rpw drop-ins).
+    let stop_manager = home_companion::build_quack_stop_manager(cfg);
+    let stop_word_enabled = stop_manager.is_some();
     let (enroll_tx, enroll_rx) = mpsc::sync_channel::<audio::CaptureFrame>(32);
     let refractory = Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
     let wake = match wake_thread::spawn_manager(
         frames,
         Some(manager),
-        stop_group,
+        stop_manager,
         refractory,
         mic.clone(),
         core_tx.clone(),
@@ -516,6 +475,7 @@ fn go<S: Screen>(
         screenshot_dir: cfg.ui.screenshot_dir.clone().into(),
         sounds_dir: Some(std::path::Path::new(&cfg.character.dir).join("sounds")),
         aec_enabled: cfg.audio.aec,
+        stop_word_enabled,
         ..Default::default()
     };
     let quack_controller = match home_companion::quack_bridge::QuackApplianceController::from_config(

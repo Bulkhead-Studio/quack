@@ -14,7 +14,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use audio::CaptureFrame;
-use wakeword::WakeDetectorGroup;
 
 use crate::core::{CoreEvent, MicControl, MicMode};
 
@@ -168,14 +167,15 @@ pub fn spawn(
 }
 
 /// Pluggable multi-slot wake thread: runs up to 4 concurrent `microWakeWord v2`
-/// and/or `Rustpotter` wake words via [`wakeword::WakeManager`], shares a single `MwwFrontend`
-/// across stop words, supports zero-restart atomic slot swaps, and routes `MicMode::Enroll`
-/// frames non-blockingly to the on-device enrollment worker.
+/// and/or `Rustpotter` wake words via [`wakeword::WakeManager`], runs a multi-engine
+/// stop-word [`wakeword::WakeManager`] (`microWakeWord v2` + `Rustpotter`) only while
+/// ringing/speaking/thinking/noticing, supports zero-restart atomic slot swaps, and routes
+/// `MicMode::Enroll` frames non-blockingly to the on-device enrollment worker.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_manager(
     frames: Receiver<CaptureFrame>,
     mut manager: Option<wakeword::WakeManager>,
-    mut stop_group: Option<wakeword::MicroWakeWordGroup>,
+    mut stop_manager: Option<wakeword::WakeManager>,
     refractory: Duration,
     mic: Arc<MicControl>,
     core: Sender<CoreEvent>,
@@ -274,17 +274,18 @@ pub fn spawn_manager(
                     }
                 }
 
-                // Stop words (shared MwwFrontend across stop/basta) only while speaking/thinking/ringing.
+                // Local stop words (microWakeWord v2 + Rustpotter) only while ringing/speaking/thinking/noticing.
                 let stop_on = mic.stop_listening() && mic.mode() == MicMode::Wake;
                 let mut gone = false;
+                let mut stop_fired = false;
                 if stop_on {
-                    if let Some(sg) = &mut stop_group {
+                    if let Some(sm) = &mut stop_manager {
                         if !stop_was_on {
-                            sg.reset();
+                            sm.reset();
                         }
-                        let at_samples = frame.index.saturating_mul(audio::FRAME_SAMPLES as u64);
-                        match sg.feed(&frame.samples, at_samples) {
+                        match sm.feed(&frame.samples) {
                             Ok(Some(det)) => {
+                                stop_fired = true;
                                 let legacy = wakeword::Detection {
                                     name: det.id,
                                     probability: det.score,
@@ -296,7 +297,7 @@ pub fn spawn_manager(
                                 }
                             }
                             Ok(None) => {}
-                            Err(e) => log::warn!("stop word group: {e}"),
+                            Err(e) => log::warn!("stop word manager: {e}"),
                         }
                     }
                 }
@@ -305,49 +306,56 @@ pub fn spawn_manager(
                 }
                 stop_was_on = stop_on;
 
-                match mic.mode() {
-                    MicMode::Wake => {
-                        let Some(m) = &mut manager else { continue };
-                        let result = m.feed(&frame.samples);
-                        recent.push_back(frame);
-                        while recent.len() > pre_roll_limit {
-                            recent.pop_front();
-                        }
-                        match result {
-                            Ok(Some(det)) => {
-                                mic.set(MicMode::Stream);
-                                if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
-                                    break;
-                                }
-                                let mut gone = false;
-                                for f in recent.drain(..) {
-                                    if core.send(CoreEvent::MicFrame(f)).is_err() {
-                                        gone = true;
+                if stop_fired {
+                    if let Some(m) = &mut manager {
+                        m.reset();
+                    }
+                    recent.clear();
+                } else {
+                    match mic.mode() {
+                        MicMode::Wake => {
+                            let Some(m) = &mut manager else { continue };
+                            let result = m.feed(&frame.samples);
+                            recent.push_back(frame);
+                            while recent.len() > pre_roll_limit {
+                                recent.pop_front();
+                            }
+                            match result {
+                                Ok(Some(det)) => {
+                                    mic.set(MicMode::Stream);
+                                    if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
+                                        break;
+                                    }
+                                    let mut gone = false;
+                                    for f in recent.drain(..) {
+                                        if core.send(CoreEvent::MicFrame(f)).is_err() {
+                                            gone = true;
+                                            break;
+                                        }
+                                    }
+                                    if gone {
                                         break;
                                     }
                                 }
-                                if gone {
-                                    break;
-                                }
+                                Ok(None) => {}
+                                Err(e) => log::warn!("wake manager: {e}"),
                             }
-                            Ok(None) => {}
-                            Err(e) => log::warn!("wake manager: {e}"),
                         }
-                    }
-                    MicMode::Stream => {
-                        recent.clear();
-                        if core.send(CoreEvent::MicFrame(frame)).is_err() {
-                            break;
+                        MicMode::Stream => {
+                            recent.clear();
+                            if core.send(CoreEvent::MicFrame(frame)).is_err() {
+                                break;
+                            }
                         }
-                    }
-                    MicMode::Enroll => {
-                        recent.clear();
-                        if let Some(tx) = &enroll_tx {
-                            // Never block capture thread during enrollment.
-                            let _ = tx.try_send(frame);
+                        MicMode::Enroll => {
+                            recent.clear();
+                            if let Some(tx) = &enroll_tx {
+                                // Never block capture thread during enrollment.
+                                let _ = tx.try_send(frame);
+                            }
                         }
+                        MicMode::Off => recent.clear(),
                     }
-                    MicMode::Off => recent.clear(),
                 }
 
                 if last_stats.elapsed() >= Duration::from_secs(1) {

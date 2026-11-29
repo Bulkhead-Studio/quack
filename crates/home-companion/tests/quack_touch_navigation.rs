@@ -831,3 +831,90 @@ fn test_home_climate_sheet_opens_controls_and_closes() {
     );
     assert_eq!(app.snap()["home_sheet_open"], false);
 }
+
+#[test]
+fn test_ringing_screen_hint_honors_mic_and_hides_sounds_overlay() {
+    let mut app = Appliance::new(true);
+    app.sound_fixture("duck");
+    app.ui.apply(UiCommand::StopWordEnabled(true));
+    app.ui.apply(UiCommand::Control {
+        airplay: None,
+        mic_on: true,
+        mic_switch_off: false,
+    });
+    assert_eq!(app.snap()["stop_word_enabled"], true);
+
+    // Open a full-bleed Sound Pack, then trigger a ringing timer over it.
+    app.call("sounds.play", json!({"subject": "duck"}));
+    assert!(app.wait(Duration::from_secs(3), |a| a.snap()["sounds_image_ready"] == true));
+
+    app.ui.apply(UiCommand::Messages(vec![("Pasta".into(), "timer".into())]));
+    app.ui.apply(UiCommand::View(home_companion::core::Phase::Ringing));
+    app.settle(ANIMATE);
+
+    assert_eq!(app.snap()["state"], "ringing");
+    let tree_on = app.ui.screen.qa_ui_tree().0;
+    let labels_on: Vec<String> = tree_on["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|el| el["label"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        labels_on.iter().any(|l| l.contains("Say «Stop»")),
+        "expected voice stop hint while mic is on: {labels_on:?}"
+    );
+    assert!(
+        !labels_on.iter().any(|l| l.contains("Touch anywhere to stop")),
+        "did not expect touch-only hint while stop-word is active and mic is on: {labels_on:?}"
+    );
+    if let Ok(out_dir) = std::env::var("QUACK_STOP_VISUAL_DIR") {
+        let out = std::path::PathBuf::from(out_dir);
+        let _ = std::fs::create_dir_all(&out);
+        app.save(&out.join("ringing-landscape-mic-on.png"));
+    }
+
+    // Muting the microphone must honestly switch the hint back to touch-only.
+    app.ui.apply(UiCommand::Control {
+        airplay: None,
+        mic_on: false,
+        mic_switch_off: false,
+    });
+    app.settle(Duration::from_millis(120));
+    let tree_off = app.ui.screen.qa_ui_tree().0;
+    let labels_off: Vec<String> = tree_off["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|el| el["label"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        labels_off.iter().any(|l| l.contains("Touch anywhere to stop")),
+        "expected touch-only hint while mic is muted: {labels_off:?}"
+    );
+    if let Ok(out_dir) = std::env::var("QUACK_STOP_VISUAL_DIR") {
+        let out = std::path::PathBuf::from(out_dir);
+        app.save(&out.join("ringing-landscape-mic-off.png"));
+    }
+
+    // Re-enable mic and verify portrait ringing layout fits cleanly.
+    app.ui.apply(UiCommand::Control {
+        airplay: None,
+        mic_on: true,
+        mic_switch_off: false,
+    });
+    app.call("display.orientation_set", json!({"mode": "portrait"}));
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["portrait"], true);
+    assert_eq!(app.snap()["state"], "ringing");
+    if let Ok(out_dir) = std::env::var("QUACK_STOP_VISUAL_DIR") {
+        let out = std::path::PathBuf::from(out_dir);
+        app.save(&out.join("ringing-portrait-mic-on.png"));
+    }
+
+    // Stopping returns cleanly from ringing.
+    app.ui.apply(UiCommand::Messages(Vec::new()));
+    app.ui.apply(UiCommand::View(home_companion::core::Phase::Home));
+    app.settle(Duration::from_millis(120));
+    assert_eq!(app.snap()["state"], "home");
+}

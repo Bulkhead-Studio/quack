@@ -2802,6 +2802,9 @@ impl<S: Screen> Ui<S> {
                 log::info!(event = "reminder_notice"; "reminder: stop word, as its OK");
                 self.notice_done(false);
             }
+            UiCommand::StopWordEnabled(on) => {
+                self.screen.set_stop_word_enabled(on);
+            }
             UiCommand::MirrorAspect(a) => {
                 self.mirror_aspect.set(Some(a));
                 if let Some(m) = self.mirror.borrow_mut().as_mut() {
