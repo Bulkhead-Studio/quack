@@ -6,6 +6,11 @@
 
 set -euo pipefail
 
+# Ensure UTF-8 character-cell counting for the block-art duck silhouette even under LC_ALL=C.
+if [ "${LC_ALL:-}" = "C" ] || [ "${LC_ALL:-}" = "POSIX" ] || { [ -z "${LC_ALL:-}" ] && [[ "${LC_CTYPE:-${LANG:-}}" != *UTF-8* && "${LC_CTYPE:-${LANG:-}}" != *utf8* ]]; }; then
+    export LC_ALL=C.UTF-8 2>/dev/null || true
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 NO_COLOR_FLAG=0

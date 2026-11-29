@@ -18,7 +18,7 @@ Runs entirely offline without Unit 01 hardware:
   6. Exercises quack-os-migrate ordering/75-defer/idempotency/--first-install
      and build-quackos.sh --dry-run across boards.
   7. Verifies duck.ascii, quackfetch (plain/24-bit/256-color), and SSH MOTD guard.
-  8. Replays real migrations 0001..0007 against staged QUACK_TARGET_ROOT, tests
+  8. Replays real migrations 0001..0008 against staged QUACK_TARGET_ROOT, tests
      flock/filename/symlink/stdin-isolation safety, and checks root EUID guard.
   9. Scans os/ and packaging/quack-* for unsafe heredoc expansions, verifies
      thinksmart-view vs qemu-virt overlay divergence, and runs shellcheck.
@@ -26,6 +26,8 @@ Runs entirely offline without Unit 01 hardware:
      1280x800 fb0-only payload delivery.
  11. Exercises turbo OS stack (quack-perf-tune, quack-wifi-tune, quack-bench --json)
      against synthetic sysfs/zoneinfo fixtures and verifies EUID==0 root safety.
+ 12. Verifies Wave 2 boot deferral (defer-boot.conf + 0008 migration), lean iwd +
+     systemd-networkd profile, and benchmarks native Rust quack-boot-splash when compiled.
 """
 
 from __future__ import annotations
@@ -1120,6 +1122,10 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
         REPO_ROOT / "packaging" / "home-companion-turbo.conf",
         share_os / "home-companion.service.d" / "10-quack-turbo.conf",
     )
+    shutil.copy2(
+        REPO_ROOT / "os" / "common" / "systemd" / "defer-boot.conf",
+        share_os / "defer-boot.conf",
+    )
     for bin_name in ("quackfetch", "quack-perf-tune", "quack-wifi-tune", "quack-bench"):
         shutil.copy2(REPO_ROOT / "os" / "common" / "bin" / bin_name, share_os / bin_name)
         (share_os / bin_name).chmod(0o755)
@@ -1169,8 +1175,8 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
         )
 
     real_migrations = sorted(p.name for p in migrations_src.glob("*.sh"))
-    if len(real_migrations) < 7:
-        raise AssertionError(f"expected >= 7 real migrations, found {real_migrations}")
+    if len(real_migrations) < 8:
+        raise AssertionError(f"expected >= 8 real migrations, found {real_migrations}")
     for mname in real_migrations:
         if not (state_dir / mname).is_file():
             raise AssertionError(f"missing marker for replayed migration: {mname}")
@@ -1186,6 +1192,9 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
         target_root / "etc" / "systemd" / "system" / "quack-zram.service",
         target_root / "etc" / "systemd" / "system" / "quack-perf-tune.service",
         target_root / "etc" / "systemd" / "system" / "home-companion.service.d" / "10-quack-turbo.conf",
+        target_root / "etc" / "systemd" / "system" / "btproxy.service.d" / "10-quack-defer.conf",
+        target_root / "etc" / "systemd" / "system" / "mediamtx.service.d" / "10-quack-defer.conf",
+        target_root / "etc" / "systemd" / "system" / "quack-camera-gate.service.d" / "10-quack-defer.conf",
         target_root / "usr" / "local" / "sbin" / "quack-wifi-tune",
         target_root / "usr" / "local" / "sbin" / "quack-perf-tune",
         target_root / "usr" / "local" / "bin" / "quack-bench",
@@ -1376,7 +1385,7 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
             unshare_note = "unshare-euid0=ok"
 
     return (
-        f"replay 0001..0007 + idempotent ({len(calls_after_1)} calls), "
+        f"replay 0001..0008 + idempotent ({len(calls_after_1)} calls), "
         f"flock/badname/symlink/stdin-iso ok, {unshare_note}"
     )
 
@@ -1854,6 +1863,207 @@ def check_turbo_os_stack(tmp: Path) -> str:
     return f"quack-perf-tune (500/20000/10), quack-wifi-tune (IL/US + ac/bat), quack-bench (18 keys), {unshare_note}"
 
 
+def find_native_boot_splash() -> Path | None:
+    env_bin = os.environ.get("QUACK_BOOT_SPLASH_BIN")
+    candidates: list[Path] = []
+    if env_bin:
+        candidates.append(Path(env_bin))
+    candidates.extend(
+        [
+            REPO_ROOT / "target" / "release" / "quack-boot-splash",
+            REPO_ROOT / "target" / "debug" / "quack-boot-splash",
+            Path("/tmp/quack-target-splash/release/quack-boot-splash"),
+            Path("/tmp/quack-target-splash/debug/quack-boot-splash"),
+            Path.home() / ".cache" / "quack-target" / "release" / "quack-boot-splash",
+            Path.home() / ".cache" / "quack-target" / "debug" / "quack-boot-splash",
+        ]
+    )
+    for bin_path in candidates:
+        if bin_path.is_file() and os.access(bin_path, os.X_OK):
+            return bin_path
+    return None
+
+
+def check_wave2_boot_defer_and_splash(tmp: Path) -> str:
+    defer_conf = REPO_ROOT / "os" / "common" / "systemd" / "defer-boot.conf"
+    iwd_conf = REPO_ROOT / "os" / "common" / "network" / "iwd-main.conf"
+    net_conf = REPO_ROOT / "os" / "common" / "network" / "20-quack-wireless.network"
+    mig_0008 = REPO_ROOT / "os" / "migrations" / "0008-defer-non-ui-boot-units.sh"
+
+    for req in (defer_conf, iwd_conf, net_conf, mig_0008):
+        if not req.is_file():
+            raise AssertionError(f"missing Wave 2 asset: {req}")
+
+    # 1. Verify defer-boot.conf INI directives
+    cp_defer = configparser.ConfigParser(interpolation=None)
+    cp_defer.optionxform = str
+    cp_defer.read(defer_conf, encoding="utf-8")
+    if cp_defer.get("Unit", "After") != "home-companion.service":
+        raise AssertionError("defer-boot.conf Unit.After != home-companion.service")
+    if cp_defer.get("Service", "Nice") != "10":
+        raise AssertionError("defer-boot.conf Service.Nice != 10")
+    if cp_defer.get("Service", "IOSchedulingClass") != "idle":
+        raise AssertionError("defer-boot.conf Service.IOSchedulingClass != idle")
+
+    # 2. Verify Omarchy lean iwd + systemd-networkd profile
+    cp_iwd = configparser.ConfigParser(interpolation=None)
+    cp_iwd.optionxform = str
+    cp_iwd.read(iwd_conf, encoding="utf-8")
+    if cp_iwd.get("General", "EnableNetworkConfiguration") != "false":
+        raise AssertionError("iwd-main.conf General.EnableNetworkConfiguration != false")
+    if cp_iwd.get("Scan", "DisablePeriodicScan") != "false":
+        raise AssertionError("iwd-main.conf Scan.DisablePeriodicScan != false")
+    if cp_iwd.get("Network", "NameResolvingService") != "systemd":
+        raise AssertionError("iwd-main.conf Network.NameResolvingService != systemd")
+
+    cp_net = configparser.ConfigParser(interpolation=None)
+    cp_net.optionxform = str
+    cp_net.read(net_conf, encoding="utf-8")
+    if cp_net.get("Match", "Name") != "wl*":
+        raise AssertionError("20-quack-wireless.network Match.Name != wl*")
+    if cp_net.get("Network", "DHCP") != "yes":
+        raise AssertionError("20-quack-wireless.network Network.DHCP != yes")
+    if cp_net.get("Network", "MulticastDNS") != "no":
+        raise AssertionError("20-quack-wireless.network Network.MulticastDNS != no")
+    if cp_net.get("Network", "LLMNR") != "no":
+        raise AssertionError("20-quack-wireless.network Network.LLMNR != no")
+    if cp_net.get("DHCPv4", "RouteMetric") != "600":
+        raise AssertionError("20-quack-wireless.network DHCPv4.RouteMetric != 600")
+
+    # 3. Verify 0008 migration contract (0644, no shebang, bash -n, EUID guard, idempotency)
+    if (mig_0008.stat().st_mode & 0o111) != 0:
+        raise AssertionError("0008-defer-non-ui-boot-units.sh must have mode 0644 (non-executable)")
+    mig_text = mig_0008.read_text(encoding="utf-8")
+    if mig_text.startswith("#!"):
+        raise AssertionError("0008-defer-non-ui-boot-units.sh must not have a shebang")
+    if "EUID" not in mig_text or "unset QUACK_TARGET_ROOT" not in mig_text:
+        raise AssertionError("0008-defer-non-ui-boot-units.sh missing EUID == 0 root guard")
+
+    r_syntax = subprocess.run(["bash", "-n", str(mig_0008)], capture_output=True, text=True, check=False)
+    if r_syntax.returncode != 0:
+        raise AssertionError(f"bash -n 0008 failed: {r_syntax.stderr}")
+
+    mig_root = tmp / "wave2-mig-root"
+    (mig_root / "usr" / "share" / "quack" / "os").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(defer_conf, mig_root / "usr" / "share" / "quack" / "os" / "defer-boot.conf")
+    mig_env = dict(os.environ, QUACK_TARGET_ROOT=str(mig_root))
+
+    for run_idx in (1, 2):
+        r_mig = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f"source {shlex.quote(str(mig_0008))}"],
+            env=mig_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_mig.returncode != 0:
+            raise AssertionError(f"0008 migration run #{run_idx} failed ({r_mig.returncode}): {r_mig.stderr}")
+
+    want_defer_bytes = defer_conf.read_bytes()
+    for unit in ("btproxy", "mediamtx", "quack-camera-gate"):
+        dropin = mig_root / "etc" / "systemd" / "system" / f"{unit}.service.d" / "10-quack-defer.conf"
+        if not dropin.is_file():
+            raise AssertionError(f"0008 did not install {dropin}")
+        if dropin.read_bytes() != want_defer_bytes:
+            raise AssertionError(f"0008 drop-in content mismatch for {unit}")
+
+    # 4. Benchmark & verify native Rust quack-boot-splash binary when compiled
+    splash_bin = find_native_boot_splash()
+    if splash_bin is None:
+        return "defer-boot + iwd/networkd + 0008 idempotent ok (native quack-boot-splash binary absent)"
+
+    boot_dir = tmp / "boot"
+    want_landscape = gzip.decompress((boot_dir / "fb0-landscape.bgrx.gz").read_bytes())
+    want_portrait = gzip.decompress((boot_dir / "fb0-portrait.bgrx.gz").read_bytes())
+    assert len(want_landscape) == FB0_BYTES and len(want_portrait) == FB0_BYTES
+
+    sim_dir = tmp / "wave2-native-splash"
+    iio_dir = sim_dir / "iio"
+    (iio_dir / "iio:device0").mkdir(parents=True, exist_ok=True)
+    dev1 = iio_dir / "iio:device1"
+    dev1.mkdir(parents=True, exist_ok=True)
+    fb_dev = sim_dir / "fb0"
+    state_file = sim_dir / "last-orientation"
+    blink_file = sim_dir / "cursor_blink"
+
+    def run_native(accel: tuple[str, str], saved: str | None, fb_path: Path = fb_dev) -> tuple[subprocess.CompletedProcess[str], float]:
+        (dev1 / "in_accel_x_raw").write_text(f"{accel[0]}\n", encoding="utf-8")
+        (dev1 / "in_accel_y_raw").write_text(f"{accel[1]}\n", encoding="utf-8")
+        if saved is None:
+            state_file.unlink(missing_ok=True)
+        else:
+            state_file.write_text(f"{saved}\n", encoding="utf-8")
+        env = dict(
+            os.environ,
+            QUACK_BOOT_DIR=str(boot_dir),
+            QUACK_IIO_DIR=str(iio_dir),
+            QUACK_FB_DEV=str(fb_path),
+            QUACK_ORIENT_STATE=str(state_file),
+            QUACK_FBCON_BLINK=str(blink_file),
+            QUACK_FB_POLL_MS="0",
+        )
+        t_start = time.perf_counter()
+        proc = subprocess.run([str(splash_bin)], env=env, capture_output=True, text=True, check=False)
+        return proc, (time.perf_counter() - t_start) * 1000.0
+
+    # Portrait live override + cursor_blink zeroed + timing benchmark
+    fb_dev.write_bytes(b"")
+    blink_file.write_text("1\n", encoding="utf-8")
+    r_port, port_ms = run_native(("0", "-480"), "landscape")
+    if r_port.returncode != 0 or fb_dev.read_bytes() != want_portrait:
+        raise AssertionError(f"native quack-boot-splash portrait mismatch: rc={r_port.returncode} err={r_port.stderr!r}")
+    if blink_file.read_text(encoding="utf-8") != "0":
+        raise AssertionError("native quack-boot-splash did not clear cursor_blink")
+
+    # Landscape live + timing benchmark
+    fb_dev.write_bytes(b"")
+    r_land, land_ms = run_native(("478", "-7"), "portrait")
+    if r_land.returncode != 0 or fb_dev.read_bytes() != want_landscape:
+        raise AssertionError(f"native quack-boot-splash landscape mismatch: rc={r_land.returncode}")
+
+    # Flat fallback -> saved portrait, else landscape
+    fb_dev.write_bytes(b"")
+    r_flat_p, _ = run_native(("10", "-12"), "portrait")
+    if r_flat_p.returncode != 0 or fb_dev.read_bytes() != want_portrait:
+        raise AssertionError("native quack-boot-splash flat fallback did not use saved portrait")
+
+    fb_dev.write_bytes(b"")
+    r_flat_d, _ = run_native(("10", "-12"), None)
+    if r_flat_d.returncode != 0 or fb_dev.read_bytes() != want_landscape:
+        raise AssertionError("native quack-boot-splash flat fallback without state did not default to landscape")
+
+    # Malformed IIO fails closed without touching fb0
+    fb_dev.write_bytes(b"SENTINEL_UNTOUCHED")
+    r_bad, _ = run_native(("notanumber", "0"), None)
+    if r_bad.returncode == 0 or fb_dev.read_bytes() != b"SENTINEL_UNTOUCHED":
+        raise AssertionError(f"native quack-boot-splash malformed IIO did not fail closed: rc={r_bad.returncode}")
+
+    # Missing fb0 exits 0 cleanly without creating node
+    missing_fb = sim_dir / "missing-fb0"
+    r_miss, _ = run_native(("0", "-480"), None, fb_path=missing_fb)
+    if r_miss.returncode != 0 or missing_fb.exists():
+        raise AssertionError("native quack-boot-splash missing fb0 failed or created file")
+
+    # Read-only fb0 exits 0 cleanly without modifying content
+    ro_fb = sim_dir / "ro-fb0"
+    ro_fb.write_bytes(b"RO_SENTINEL")
+    ro_fb.chmod(0o444)
+    try:
+        r_ro, _ = run_native(("0", "-480"), None, fb_path=ro_fb)
+        if r_ro.returncode != 0 or ro_fb.read_bytes() != b"RO_SENTINEL":
+            raise AssertionError(
+                f"native quack-boot-splash read-only fb0 failed: rc={r_ro.returncode}"
+            )
+    finally:
+        ro_fb.chmod(0o644)
+
+    size_kib = splash_bin.stat().st_size / 1024.0
+    return (
+        f"defer-boot + iwd/networkd + 0008 ok; native quack-boot-splash "
+        f"({size_kib:.1f} KiB) 4MiB blit {min(port_ms, land_ms):.1f} ms"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2005,6 +2215,16 @@ def main() -> int:
                 "turbo-os-stack",
                 "11. Turbo OS stack & bench",
                 lambda: check_turbo_os_stack(tmp),
+            ),
+        ),
+        (
+            "wave2-boot-defer-and-splash",
+            "12. Wave 2 boot defer + native splash",
+            make_simple_runner(
+                "wave2-boot-defer-and-splash",
+                "12. Wave 2 boot defer + native splash",
+                lambda: check_wave2_boot_defer_and_splash(tmp),
+                needs_boot_fixtures=True,
             ),
         ),
     ]

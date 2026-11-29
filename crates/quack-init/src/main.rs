@@ -413,7 +413,10 @@ mod linux_pid1 {
 
     fn log_kmsg(msg: &str) {
         if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/kmsg") {
-            let _ = writeln!(f, "<6>quack-init: {msg}");
+            // /dev/kmsg treats each write() syscall as a separate log record; format into one
+            // buffer so priority, prefix, and body stay together as a single kmsg entry.
+            let line = format!("<6>quack-init: {msg}\n");
+            let _ = f.write_all(line.as_bytes());
         } else {
             eprintln!("quack-init: {msg}");
         }

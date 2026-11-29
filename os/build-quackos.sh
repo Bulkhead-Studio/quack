@@ -177,6 +177,18 @@ install -D -m 0644 "$OS_DIR/common/systemd/journald.conf.d/10-quack-journald.con
     "$ROOTFS/etc/systemd/journald.conf.d/10-quack-journald.conf"
 install -D -m 0644 "$OS_DIR/common/systemd/resolved.conf.d/10-quack-nomcast.conf" \
     "$ROOTFS/etc/systemd/resolved.conf.d/10-quack-nomcast.conf"
+install -D -m 0644 "$OS_DIR/common/systemd/defer-boot.conf" \
+    "$ROOTFS/usr/share/quack/os/defer-boot.conf"
+install -D -m 0644 "$OS_DIR/common/systemd/defer-boot.conf" \
+    "$ROOTFS/etc/systemd/system/btproxy.service.d/10-quack-defer.conf"
+install -D -m 0644 "$OS_DIR/common/systemd/defer-boot.conf" \
+    "$ROOTFS/etc/systemd/system/mediamtx.service.d/10-quack-defer.conf"
+install -D -m 0644 "$OS_DIR/common/systemd/defer-boot.conf" \
+    "$ROOTFS/etc/systemd/system/quack-camera-gate.service.d/10-quack-defer.conf"
+install -D -m 0644 "$OS_DIR/common/network/iwd-main.conf" \
+    "$ROOTFS/usr/share/quack/os/network/iwd-main.conf"
+install -D -m 0644 "$OS_DIR/common/network/20-quack-wireless.network" \
+    "$ROOTFS/usr/share/quack/os/network/20-quack-wireless.network"
 
 # 2. Install packaging/ appliance units and boot splash helpers
 install -D -m 0644 "$REPO_ROOT/packaging/99-quack-appliance.conf" \
@@ -307,6 +319,12 @@ required_files=(
     "$ROOTFS/etc/systemd/system/quack-zram.service"
     "$ROOTFS/etc/systemd/system/quack-perf-tune.service"
     "$ROOTFS/etc/systemd/system/home-companion.service.d/10-quack-turbo.conf"
+    "$ROOTFS/etc/systemd/system/btproxy.service.d/10-quack-defer.conf"
+    "$ROOTFS/etc/systemd/system/mediamtx.service.d/10-quack-defer.conf"
+    "$ROOTFS/etc/systemd/system/quack-camera-gate.service.d/10-quack-defer.conf"
+    "$ROOTFS/usr/share/quack/os/defer-boot.conf"
+    "$ROOTFS/usr/share/quack/os/network/iwd-main.conf"
+    "$ROOTFS/usr/share/quack/os/network/20-quack-wireless.network"
     "$ROOTFS/etc/systemd/system/quack-boot-splash.service"
     "$ROOTFS/etc/systemd/system/quack-splash-sync.path"
     "$ROOTFS/etc/systemd/system/quack-splash-sync.service"

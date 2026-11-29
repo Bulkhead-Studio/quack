@@ -220,7 +220,7 @@ fi
 QEMU_CMD+=(
     -drive "if=virtio,file=${OVERLAY_FILE},format=qcow2"
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
-    -device virtio-net-pci,netdev=net0
+    -device virtio-net-pci,netdev=net0,romfile=
     -device virtio-rng-pci
     -smbios "type=11,value=${SMBIOS_CRED}"
 )
