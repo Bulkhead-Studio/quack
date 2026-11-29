@@ -39,6 +39,7 @@
 - **Unsigned `SPLASH!!` RLE24 + `/dev/fb0` oneshot over Plymouth:** Rejected Plymouth daemon/initramfs bloat for boot continuity. *(2026-11-28)*
 - **Stock `mesa-freedreno` + `libcamera` SoftISP + MediaMTX over GStreamer `v4l2h264enc` / bare `h264_v4l2m2m`:** Rejected replacing `mesa-freedreno` (breaks GPU), GStreamer `v4l2h264enc` on `qcom-venus` (stepwise 1×1 caps loop), and bare `h264_v4l2m2m` without repeated SPS/PPS (drops late-joining RTSP clients). *(2026-11-25)*
 - **Layered Debian 13 derivative OS (QuackOS overlay + idempotent `0001..0008` migrations) over immutable A/B custom distro:** Preserves upstream Debian security/Mesa/kernel updates without maintaining a custom package repo while owning PID-1 initramfs (`quack-init`, 500 KiB), zero-fork Rust `quack-boot-splash` (5.1 ms), parallel `quack-fw-loader`, `quack-perf-tune`, `defer-boot.conf`, and out-of-tree `quack_input_boost.ko`. *(2026-11-29)*
+- **Locked 60 Hz display refresh + Tier-1 touch DSP over `>60 Hz` MIPI-DSI TDDI panel overclocking:** Rejected pushing ThinkSmart View TDDI panels (Himax HX83100A / FocalTech FT8201) above 60 Hz (risks DSI timing instability, touch-scan coupling, and panel damage) in favor of locked 60 Hz with sub-frame touch/render latency budgeting. *(2026-11-29)*
 
 ## Integrations, Media, Companion & Durability
 
