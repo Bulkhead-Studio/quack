@@ -542,7 +542,7 @@ impl QuackApplianceController {
             spotify: Mutex::new(None),
             camera_touch: Mutex::new(HashMap::new()),
             active_home_sheet: Mutex::new(None),
-            camera: if production && cfg.quack.enabled {
+            camera: if production {
                 CameraPrivacyMonitor::start()
                     .map_err(|err| log::warn!("camera monitor: {err}"))
                     .ok()
@@ -2130,8 +2130,7 @@ impl QuackApplianceController {
         self.companion_avahi.lock().unwrap().take()
     }
 
-    /// Execute one direct voice turn bypassing Wyoming and Alfred's blocking Vosk `crates/reflex`
-    /// pipeline completely.
+    /// Executes one direct voice turn.
     ///
     /// Streams optional 16 kHz PCM16 audio chunks and/or a text prompt directly to `session`,
     /// dispatches any `VoiceEvent::ToolCall` against `QuackRuntime` (`CallerPrincipal::FamilyVoice`),
@@ -8523,19 +8522,8 @@ mod tests {
         image::RgbaImage::from_pixel(32, 20, image::Rgba([255, 221, 55, 255]))
             .save(pack.join("visual.png"))
             .unwrap();
-        let speech = crate::voice::Speech {
-            format: StreamFormat {
-                rate: 24_000,
-                width: 2,
-                channels: 1,
-            },
-            pcm: vec![0; 24_000],
-        };
-        std::fs::write(
-            pack.join("duck-take-1.wav"),
-            crate::voice::wav_bytes(&speech),
-        )
-        .unwrap();
+        audio::wav::write_mono(&pack.join("duck-take-1.wav"), 24_000, &vec![0; 12_000])
+            .unwrap();
 
         let runtime = QuackRuntimeConfig::new(temp.0.clone());
         let controller =
@@ -8692,17 +8680,9 @@ path = "duck-2.wav"
 "#,
         )
         .unwrap();
-        let speech = crate::voice::Speech {
-            format: StreamFormat {
-                rate: 24_000,
-                width: 2,
-                channels: 1,
-            },
-            pcm: vec![0u8; 24_000],
-        };
-        let wav = crate::voice::wav_bytes(&speech);
-        std::fs::write(pack.join("duck-1.wav"), &wav).unwrap();
-        std::fs::write(pack.join("duck-2.wav"), &wav).unwrap();
+        let samples = vec![0; 12_000];
+        audio::wav::write_mono(&pack.join("duck-1.wav"), 24_000, &samples).unwrap();
+        audio::wav::write_mono(&pack.join("duck-2.wav"), 24_000, &samples).unwrap();
         let make_png = |path: &Path, r: u8| {
             let file = std::fs::File::create(path).unwrap();
             let mut enc = png::Encoder::new(file, 4, 4);

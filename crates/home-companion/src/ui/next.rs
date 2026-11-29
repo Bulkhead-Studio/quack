@@ -4,7 +4,15 @@
 //! The home's "next" card: the next calendar event merged with the next reminder, whichever
 //! comes first. Pure: times are unix seconds, days are whatever `day_of` says (local days).
 
-use crate::brain_link::Upcoming;
+/// A calendar occurrence displayed in the home card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upcoming {
+    pub start: i64,
+    pub end: i64,
+    pub all_day: bool,
+    pub title: String,
+    pub calendar: String,
+}
 
 /// All-day events count as this long after their day's start when ordering them against
 /// reminders (a reminder at 07:00 comes before "today", one at 15:00 after it).

@@ -1,14 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! Local timers (design section 5): Home Assistant's timers are mirrored from the Wyoming
-//! timer events and rung by the body with its own clock, whether or not `timer-finished`
-//! arrives. Kept in `<state_dir>/timers.json`, so they survive a restart.
+//! Local timers stored in the state directory so they survive a restart.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimerStarted {
+    pub id: String,
+    pub total_seconds: u64,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimerUpdated {
+    pub id: String,
+    pub is_active: bool,
+    /// Time remaining, in seconds.
+    pub total_seconds: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Timer {
@@ -141,8 +154,8 @@ impl Timers {
         self.list.len()
     }
 
-    /// `timer-started`: a new timer (or a restart of a known id).
-    pub fn start(&mut self, t: &wyoming::TimerStarted, now: f64) {
+    /// Starts a new timer or restarts an existing id.
+    pub fn start(&mut self, t: &TimerStarted, now: f64) {
         self.list.retain(|x| x.id != t.id);
         self.list.push(Timer {
             id: t.id.clone(),
@@ -158,7 +171,7 @@ impl Timers {
 
     /// `timer-updated`: `total_seconds` is the time left. An unknown id is created (Home
     /// Assistant restarted before us). Returns true when it was created.
-    pub fn update(&mut self, u: &wyoming::TimerUpdated, now: f64) -> bool {
+    pub fn update(&mut self, u: &TimerUpdated, now: f64) -> bool {
         let left = u.total_seconds as f64;
         let created = match self.list.iter_mut().find(|x| x.id == u.id) {
             Some(t) => {
@@ -278,29 +291,24 @@ impl Timers {
             .collect()
     }
 
-    /// A timer of the body's own (set by touch, "+1 minuto", an alarm): `local-<n>` ids, never
-    /// sent to Home Assistant.
+    /// Starts a timer with an appliance-generated id.
     pub fn start_local(&mut self, name: Option<String>, seconds: u64, now: f64) -> String {
         let n = (0..)
             .find(|n| !self.list.iter().any(|t| t.id == format!("local-{n}")))
             .unwrap_or(0);
         let id = format!("local-{n}");
         self.start(
-            &wyoming::TimerStarted {
+            &TimerStarted {
                 id: id.clone(),
                 total_seconds: seconds,
                 name,
-                start_hours: None,
-                start_minutes: None,
-                start_seconds: None,
             },
             now,
         );
         id
     }
 
-    /// Pauses a running timer or resumes a paused one (by touch). For Home Assistant's timers
-    /// this is local only: Wyoming has no way to tell Home Assistant.
+    /// Pauses a running timer or resumes a paused one.
     pub fn toggle_pause(&mut self, id: &str, now: f64) {
         let Some(t) = self.list.iter_mut().find(|t| t.id == id) else {
             return;
@@ -341,14 +349,11 @@ impl Timers {
 mod tests {
     use super::*;
 
-    fn started(id: &str, secs: u64) -> wyoming::TimerStarted {
-        wyoming::TimerStarted {
+    fn started(id: &str, secs: u64) -> TimerStarted {
+        TimerStarted {
             id: id.into(),
             total_seconds: secs,
             name: Some("Pasta".into()),
-            start_hours: None,
-            start_minutes: None,
-            start_seconds: Some(secs as u32),
         }
     }
 
@@ -381,7 +386,7 @@ mod tests {
     fn updates_pause_and_unknown_ids() {
         let mut t = Timers::in_memory();
         t.start(&started("a", 60), 0.0);
-        let paused = wyoming::TimerUpdated {
+        let paused = TimerUpdated {
             id: "a".into(),
             is_active: false,
             total_seconds: 42,
@@ -390,14 +395,14 @@ mod tests {
         assert_eq!(t.rows(500.0)[0].left, "00:42", "frozen while paused");
         assert!(t.rows(500.0)[0].paused);
         assert!(t.due(500.0).is_empty());
-        let resumed = wyoming::TimerUpdated {
+        let resumed = TimerUpdated {
             id: "a".into(),
             is_active: true,
             total_seconds: 42,
         };
         t.update(&resumed, 500.0);
         assert_eq!(t.due(542.0), vec!["a".to_string()]);
-        let unknown = wyoming::TimerUpdated {
+        let unknown = TimerUpdated {
             id: "z".into(),
             is_active: true,
             total_seconds: 3700,

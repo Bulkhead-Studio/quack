@@ -17,23 +17,12 @@ pub const AMP: f32 = 0.5;
 pub struct Cues {
     /// Wake word heard (or Talk): "I'm listening".
     pub wake: Arc<Clip>,
-    /// Something went wrong, or Home Assistant does not answer.
+    /// A local operation or live voice turn failed.
     pub error: Arc<Clip>,
-    /// Not a reflex and nobody else to ask (no Home Assistant).
-    pub not_understood: Arc<Clip>,
     /// One ring of the timer bell (repeated with a gap).
     pub bell: Arc<Clip>,
-    /// A volume key: one short tick at the new level.
-    pub volume: Arc<Clip>,
-    /// Reflexes, each with its own sound so it is clear the body did it.
-    pub timer_set: Arc<Clip>,
-    pub alarm_set: Arc<Clip>,
-    pub cancelled: Arc<Clip>,
-    pub time: Arc<Clip>,
-    pub done: Arc<Clip>,
     /// Something done that the user waited for (linked to Home Assistant).
     pub success: Arc<Clip>,
-    pub silence: Arc<Clip>,
     /// A reminder or a message card.
     pub reminder: Arc<Clip>,
     /// A control of the screen pressed: a very soft tick.
@@ -50,20 +39,12 @@ impl Cues {
         Cues {
             wake: Clip::tones(&[(660.0, 120), (880.0, 160)], 0, AMP),
             error: Clip::tones(&[(880.0, 120), (660.0, 160)], 0, AMP),
-            not_understood: Clip::tones(&[(330.0, 90), (330.0, 120)], 60, AMP),
             bell: Clip::tones(&[(1319.0, 150), (1319.0, 150), (1319.0, 400)], 80, AMP),
-            volume: Clip::tones(&[(880.0, 90)], 0, AMP),
-            timer_set: Clip::tones(&[(1319.0, 60), (1319.0, 60), (1760.0, 200)], 50, AMP),
-            alarm_set: Clip::tones(&[(523.0, 200), (784.0, 300)], 30, AMP),
-            cancelled: Clip::tones(&[(784.0, 100), (659.0, 100), (523.0, 180)], 20, AMP),
-            time: Clip::tones(&[(784.0, 200), (1047.0, 300)], 60, AMP),
-            done: Clip::tones(&[(523.0, 90), (659.0, 90), (784.0, 160)], 10, AMP),
             success: Clip::tones(
                 &[(523.0, 70), (659.0, 70), (784.0, 70), (1047.0, 300)],
                 10,
                 AMP,
             ),
-            silence: Clip::tones(&[(262.0, 150)], 0, AMP),
             reminder: Clip::tones(&[(659.0, 120), (784.0, 120), (1047.0, 200)], 30, AMP),
             tap: Clip::tones(&[(1200.0, 15)], 0, AMP * 0.3),
             home: Clip::tones(&[(784.0, 90), (523.0, 160)], 10, AMP * 0.6),
@@ -78,16 +59,8 @@ impl Cues {
         for (name, slot) in [
             ("wake", &mut c.wake),
             ("error", &mut c.error),
-            ("not-understood", &mut c.not_understood),
             ("bell", &mut c.bell),
-            ("volume", &mut c.volume),
-            ("timer-set", &mut c.timer_set),
-            ("alarm-set", &mut c.alarm_set),
-            ("cancelled", &mut c.cancelled),
-            ("time", &mut c.time),
-            ("done", &mut c.done),
             ("success", &mut c.success),
-            ("silence", &mut c.silence),
             ("reminder", &mut c.reminder),
             ("tap", &mut c.tap),
             ("home", &mut c.home),

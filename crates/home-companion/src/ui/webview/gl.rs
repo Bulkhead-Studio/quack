@@ -12,9 +12,6 @@
 //! 1.18 it breaks the rotated output (renderer.rs); the current context is checked before
 //! every import instead.
 //!
-//! The EGL/GLES code is the test viewer's (crates/webview-viewer/src/egl.rs, shared by path).
-
-#[path = "../../../../webview-viewer/src/egl.rs"]
 pub(crate) mod egl;
 
 use std::ffi::{CStr, c_void};

@@ -1,33 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! home-companion's body, `home-companion`: a Wyoming satellite for Home Assistant with the wake
-//! word on the device, the companion screen and local timers. The binary (src/main.rs) wires
-//! the threads; the pieces live here so the tests can drive them.
+//! Project Quack's touchscreen appliance and the components wired up by the binary.
 
 pub mod airplay;
 pub mod alarms;
 pub mod args;
 pub mod audio_recovery;
 pub mod boost;
-pub mod brain_link;
 pub mod camera_ui;
 pub mod cameras;
 pub mod companion_ui;
-pub mod dial;
 pub mod config;
-pub mod conversation;
 pub mod core;
 pub mod cues;
+pub mod dial;
 pub mod ha;
 pub mod history;
 pub mod logger;
 pub mod music;
+mod net;
 pub mod preload;
 pub mod presence;
 pub mod quack_bridge;
-pub mod reflex;
-pub mod repeat;
 pub mod settings;
 pub mod spectrum;
 pub mod subcommands;
@@ -36,7 +31,6 @@ pub mod timers;
 pub mod ui;
 pub mod update;
 pub mod usage;
-pub mod voice;
 pub mod volume;
 pub mod wake_enroll;
 pub mod wake_models;
@@ -44,7 +38,7 @@ pub mod wake_thread;
 
 pub mod signals {
     //! SIGINT, SIGTERM and SIGHUP only set a flag; every loop checks it and leaves normally,
-    //! so the console mode, the audio and the Wyoming server are restored and closed. SIGUSR1
+    //! so audio shuts down and the console mode is restored. SIGUSR1
     //! wakes the screen as a touch would (a test hook: `systemctl kill -s USR1 home-companion`); SIGUSR2
     //! saves the screen as it is now as PNG in `[ui] screenshot_dir`
     //! (`systemctl kill -s USR2 home-companion`: Home Assistant's view included).
@@ -124,37 +118,34 @@ pub mod exit {
     pub const RESTART: u8 = 5;
 }
 
-/// Loads the wake model named by the configuration (honoring persisted Quack `wake_word` choice
-/// when `[quack] enabled = true`) and builds the `Info` Home Assistant gets.
+/// Loads the microWakeWord model for the wake-test diagnostic.
 pub fn wake_model(cfg: &config::Config) -> Result<wakeword::Model, String> {
-    if cfg.quack.enabled {
-        let persisted = quack_agent::state::SettingsStore::open(&cfg.state_dir())
-            .ok()
-            .map(|store| store.get());
-        let models = wake_models::discover_wake_models_with_config(
-            &cfg.state_dir(),
-            std::path::Path::new(&cfg.character.dir),
-            &cfg.wake_word.model,
-            &cfg.quack.wake,
-        );
-        let mww_only: Vec<_> = models
-            .into_iter()
-            .filter(|m| m.engine == wakeword::WakeEngineKind::MicroWakeWord)
-            .collect();
-        let active = wake_models::resolve_active_wake_models(
-            &mww_only,
-            persisted
-                .as_ref()
-                .map(|s| s.active_wake_words.as_slice())
-                .unwrap_or(&[]),
-            persisted.as_ref().and_then(|s| s.wake_word.as_deref()),
-            &cfg.quack.wake.active,
-            &cfg.wake_word.model,
-            1,
-        );
-        if let Some(chosen) = active.first() {
-            return wakeword::Model::load(&chosen.manifest_path).map_err(|e| e.to_string());
-        }
+    let persisted = quack_agent::state::SettingsStore::open(&cfg.state_dir())
+        .ok()
+        .map(|store| store.get());
+    let models = wake_models::discover_wake_models_with_config(
+        &cfg.state_dir(),
+        std::path::Path::new(&cfg.character.dir),
+        &cfg.wake_word.model,
+        &cfg.quack.wake,
+    );
+    let mww_only: Vec<_> = models
+        .into_iter()
+        .filter(|m| m.engine == wakeword::WakeEngineKind::MicroWakeWord)
+        .collect();
+    let active = wake_models::resolve_active_wake_models(
+        &mww_only,
+        persisted
+            .as_ref()
+            .map(|s| s.active_wake_words.as_slice())
+            .unwrap_or(&[]),
+        persisted.as_ref().and_then(|s| s.wake_word.as_deref()),
+        &cfg.quack.wake.active,
+        &cfg.wake_word.model,
+        1,
+    );
+    if let Some(chosen) = active.first() {
+        return wakeword::Model::load(&chosen.manifest_path).map_err(|e| e.to_string());
     }
     if cfg.wake_word.model.is_empty() {
         return Err(format!(
@@ -209,36 +200,9 @@ pub fn build_quack_wake_manager(
         .map(|m| m.to_slot_spec(&base_cfg, sensitivity))
         .collect();
     let refractory = std::time::Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
-    let manager = wakeword::WakeManager::from_slots(&specs, refractory).map_err(|e| e.to_string())?;
+    let manager =
+        wakeword::WakeManager::from_slots(&specs, refractory).map_err(|e| e.to_string())?;
     Ok((manager, active, sensitivity))
-}
-
-pub fn satellite_info(cfg: &config::Config, model: &wakeword::Model) -> wyoming::Info {
-    let m = &model.manifest;
-    let attribution = wyoming::Attribution {
-        name: m.author.clone().unwrap_or_else(|| "unknown".into()),
-        url: m.website.clone().unwrap_or_default(),
-    };
-    wyoming::Info::for_satellite(wyoming::SatelliteInfo {
-        name: cfg.satellite.name.clone(),
-        area: Some(cfg.satellite.area.clone()).filter(|a| !a.is_empty()),
-        description: Some("home-companion".into()),
-        version: env!("CARGO_PKG_VERSION").into(),
-        attribution: wyoming::Attribution {
-            name: "home-companion".into(),
-            url: "https://github.com/m0s4ik/home-companion".into(),
-        },
-        has_vad: false,
-        wake_program_name: "home-companion-microwakeword".into(),
-        wake_models: vec![wyoming::WakeModelInfo {
-            name: model.name.clone(),
-            phrase: model.phrase().to_string(),
-            languages: model.languages(),
-            attribution,
-            description: Some(model.phrase().to_string()),
-            version: Some(m.version.to_string()),
-        }],
-    })
 }
 
 #[cfg(feature = "qa")]

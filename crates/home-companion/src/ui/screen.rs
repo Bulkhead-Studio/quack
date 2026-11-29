@@ -32,14 +32,13 @@ use super::{
     UpdateView,
 };
 use crate::alarms::Alarm;
-use crate::brain_link::{self, BrainLink, BrainMsg, Upcoming};
+use super::next::Upcoming;
 use crate::core::{CoreEvent, MirrorInfo, Phase, UiCommand, UiEvent};
 use crate::ha::hub::{HubCmd, HubMsg};
 use crate::ha::weather::Weather;
 use crate::history::History;
 use crate::settings::{Settings, WakeSensitivity};
 use crate::timers::{TimerView, now_unix};
-use serde_json::json;
 
 static USER_ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -144,50 +143,12 @@ fn word(t: &Locale, key: &str, name: &str) -> String {
     word_with_wake(t, key, name, None)
 }
 
-/// The brain's `memory.list` as the "Ricordi" page shows it: what Alfred knows (in the order the
-/// assistant reads it; past `shown` dimmed), what is to confirm, and how many known facts the
-/// assistant finds only when asked.
-fn memory_lines(
-    a: &serde_json::Value,
-    date: impl Fn(i64) -> String,
-) -> (Vec<MemoryLine>, Vec<MemoryLine>, usize) {
-    let shown = a["shown"].as_u64().map_or(usize::MAX, |n| n as usize);
-    let (mut facts, mut confirm) = (Vec::new(), Vec::new());
-    for f in a["facts"].as_array().into_iter().flatten() {
-        let line = MemoryLine {
-            id: f["id"].as_i64().unwrap_or(0),
-            text: f["text"].as_str().unwrap_or("").to_string(),
-            date: date(f["updated"].as_i64().unwrap_or(0)),
-            dim: false,
-        };
-        if f["status"] == "candidate" {
-            confirm.push(line);
-        } else {
-            facts.push(MemoryLine {
-                dim: facts.len() >= shown,
-                ..line
-            });
-        }
-    }
-    let over = facts.len().saturating_sub(shown);
-    (facts, confirm, over)
-}
-
 /// The note under the known facts: how many the assistant finds only when asked ("" = none).
 fn more_line(l: &Locale, over: usize) -> String {
     match over {
         0 => String::new(),
         1 => l.text("memories_more_one").to_string(),
         n => l.text("memories_more").replace("{n}", &n.to_string()),
-    }
-}
-
-/// "Right" (`yes`) or "Wrong"/delete on a fact of the "Ricordi" page, for the brain.
-fn memory_answer(id: i64, yes: bool) -> serde_json::Value {
-    if yes {
-        json!({"cmd": "memory.confirm", "id": id})
-    } else {
-        json!({"cmd": "memory.delete", "id": id})
     }
 }
 
@@ -1010,7 +971,6 @@ pub const NOTICE_AGAIN: Duration = Duration::from_secs(15);
 pub const NOTICE_AGAIN_FOR: Duration = Duration::from_secs(5 * 60);
 pub const NOTICE_AGAIN_LATER: Duration = Duration::from_secs(3 * 60);
 /// "In 10 min".
-pub const NOTICE_SNOOZE_MIN: i64 = 10;
 
 /// What the desk shows besides the core's phase.
 #[derive(Default)]
@@ -1038,11 +998,9 @@ struct Desk {
     /// The due reminder shown full screen (one of `reminders`), until OK or "in 10 min"
     /// (sounding again every NOTICE_AGAIN).
     notice: Option<Notice>,
-    /// The "Ricordi" page as last received.
-    memories: MemoriesView,
     /// The shopping list's open items (uid, text); None = not configured or not received yet.
     shopping: Option<Vec<ShopList>>,
-    /// Calendar events from the brain (`BrainMsg::Upcoming`), soonest first.
+    /// Calendar events, soonest first.
     events: Vec<Upcoming>,
     /// Cards sent by Home Assistant (`home_companion_card`).
     ha_cards: cards::HaCards,
@@ -1162,8 +1120,6 @@ pub struct Ui<S: Screen> {
     link_done: Cell<Option<Instant>>,
     /// The Wi-Fi network's name, read when the setup page opens.
     wifi_name: RefCell<Option<String>>,
-    /// home-companion-brain's control socket (None in demos).
-    brain: Option<BrainLink>,
     /// Ticks of the shopping lists and the choice of lists, to Home Assistant's thread
     /// (crate::ha::hub).
     hub_tx: RefCell<Option<Sender<HubCmd>>>,
@@ -1191,8 +1147,6 @@ pub struct Ui<S: Screen> {
     restart_timer: Timer,
     /// v0.2: the "done" and Yes/No cards of the brain's house commands.
     house: RefCell<HouseCards>,
-    /// The Yes/No question open, as last told to the core (UiEvent::Question).
-    asking: Cell<Option<i64>>,
     /// Its Yes button blinks (a spoken yes in its confirming second), as last drawn.
     /// The countdown's length last put on screen (it is set again when it moved enough).
     ask_left: Cell<f32>,
@@ -1225,22 +1179,6 @@ struct HaPage {
     demo_configured: bool,
 }
 
-/// The nightly tidy-up's line on the "Ricordi" page.
-fn tidy_line(l: &Locale, tidy: &serde_json::Value) -> String {
-    match tidy.get("at").and_then(serde_json::Value::as_i64) {
-        Some(at) if tidy["skipped"].as_str().unwrap_or("").is_empty() => {
-            let n = |k: &str| tidy[k].as_u64().unwrap_or(0).to_string();
-            l.text("tidy_line")
-                .replace("{t}", &local_hm(at).0)
-                .replace("{merged}", &n("merged"))
-                .replace("{updated}", &n("updated"))
-                .replace("{retired}", &n("invalidated"))
-        }
-        _ => l.text("tidy_none").to_string(),
-    }
-}
-
-/// "5 nov" (the locale's month, three letters).
 /// The calendar events of today and tomorrow as rows of the reminders page: ("today 15:00 ·
 /// Family", what); all-day ones say "all day".
 /// The sample calendar of the demos: a dentist this afternoon, a holiday and a dinner tomorrow.
@@ -1331,20 +1269,6 @@ fn local_offset(t: i64) -> i64 {
     }
 }
 
-/// A house event of the brain, gathered while its messages are read (BrainMsg).
-enum HouseEvent {
-    Done(i64, String, bool),
-    /// A question: id, text, the devices' names, expires_at.
-    Ask(i64, String, Vec<String>, i64),
-    /// A spoken yes received: id, until_ms.
-    Pending(i64, i64),
-    /// The question is over: id, answered (yes/no) or not, via, the devices that failed.
-    AskOver(i64, Option<bool>, String, Vec<String>),
-    /// A new subscription: the question on screen is forgotten (the brain replays it).
-    Resubscribed,
-    View(brain_link::View),
-    Photo,
-}
 
 /// Whether `hour` is in the night hours `start..end` (they may cross midnight).
 pub fn is_night(hour: u32, on: bool, start: u32, end: u32) -> bool {
@@ -1502,7 +1426,6 @@ impl<S: Screen> Ui<S> {
             link: RefCell::new(None),
             link_done: Cell::new(None),
             wifi_name: RefCell::new(None),
-            brain: (!demo).then(BrainLink::start),
             hub_tx: RefCell::new(None),
             choice: RefCell::new(Choice::default()),
             card_kinds: RefCell::new(Vec::new()),
@@ -1517,7 +1440,6 @@ impl<S: Screen> Ui<S> {
             find: RefCell::new(None),
             restart_timer: Timer::default(),
             house: RefCell::new(HouseCards::default()),
-            asking: Cell::new(None),
             ask_left: Cell::new(0.0),
             dnd: Cell::new(Dnd::default()),
             this: RefCell::new(Weak::new()),
@@ -1693,24 +1615,6 @@ impl<S: Screen> Ui<S> {
             let _ = tx.send(CoreEvent::Ui(UiEvent::MessageOk(i)));
         });
         let ui = Rc::downgrade(self);
-        self.screen.on_memory_delete(move |id| {
-            if let Some(ui) = ui.upgrade() {
-                ui.brain_do(memory_answer(id, false));
-            }
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_memory_confirm(move |id| {
-            if let Some(ui) = ui.upgrade() {
-                ui.brain_do(memory_answer(id, true));
-            }
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_memories_forget(move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.brain_do(json!({"cmd": "memory.forget_all", "confirm": true}));
-            }
-        });
-        let ui = Rc::downgrade(self);
         self.screen.on_choice_toggled(move |id| {
             if let Some(ui) = ui.upgrade() {
                 ui.choice_toggled(&id);
@@ -1726,7 +1630,6 @@ impl<S: Screen> Ui<S> {
         self.screen.on_job_cancel(move |id| {
             if let Some(ui) = ui.upgrade() {
                 ui.desk.borrow_mut().reminders.retain(|r| r.0 != id);
-                ui.brain_do(json!({"cmd": "jobs.cancel", "id": id}));
                 ui.refresh_home();
             }
         });
@@ -1837,7 +1740,6 @@ impl<S: Screen> Ui<S> {
                 match c {
                     house::Cancel::No(id) => {
                         log::info!(event = "house_answer", id = id, yes = false; "house: cancel = no to {id}");
-                        ui.send(UiEvent::QuestionAnswer { id, yes: false });
                     }
                     house::Cancel::Later => {
                         log::info!(event = "house_cancel"; "house: cancel, undone when done");
@@ -1859,11 +1761,9 @@ impl<S: Screen> Ui<S> {
         let ui = Rc::downgrade(self);
         self.screen.on_ask_answered(move |yes| {
             if let Some(ui) = ui.upgrade() {
-                // The core sends it to the brain; the card stays until the brain closes it.
                 let id = ui.house.borrow_mut().answer(ui.now(), yes);
                 if let Some(id) = id {
                     log::info!(event = "house_answer", id = id, yes = yes; "house: {} to {id}", if yes { "yes" } else { "no" });
-                    ui.send(UiEvent::QuestionAnswer { id, yes });
                     ui.render_house();
                 }
             }
@@ -1967,9 +1867,6 @@ impl<S: Screen> Ui<S> {
                     app.set_clock("");
                     ui.tick_clock();
                     ui.refresh_desk();
-                    // The brain's texts ("6 memories", the reminders' tile) are written when its
-                    // answers come: asked again so they come in the new language.
-                    ui.refresh_memories();
                     ui.show(ui.view.get());
                     ui.send(UiEvent::Language(code));
                     if app.get_page() == "welcome" {
@@ -2417,7 +2314,6 @@ impl<S: Screen> Ui<S> {
     pub fn poll(&self) {
         self.poll_link();
         self.poll_find();
-        self.poll_brain();
         self.poll_ha();
         self.poll_house();
         let mut added = false;
@@ -3629,7 +3525,6 @@ impl<S: Screen> Ui<S> {
                 self.refresh_ringing();
             }
             UiCommand::Wave(bars) => self.screen.set_wave(&bars),
-            UiCommand::Volume(p) => self.show_volume(p),
             UiCommand::VolumeNow(p) => {
                 self.volume.set(p);
                 if self.opts.quack_managed_character {
@@ -3676,28 +3571,9 @@ impl<S: Screen> Ui<S> {
                 self.step();
             }
             UiCommand::PackReady(announcement) => self.screen.show_pack_ready(&announcement),
-            UiCommand::ScreenOff => self.screen_off(),
-            UiCommand::TakePhoto => {
-                if let Some(me) = self.this.borrow().upgrade() {
-                    me.open_camera(true);
-                }
-            }
             UiCommand::DoNotDisturb(until) => {
                 if !self.opts.quack_managed_character {
                     self.set_dnd(until);
-                }
-            }
-            UiCommand::Announcing(on) => self.screen.set_announcing(on),
-            UiCommand::Conversation {
-                state,
-                trigger,
-                handled_by,
-            } => {
-                if let Some(tx) = self.hub_tx.borrow().as_ref() {
-                    let _ = tx.send(HubCmd::Fire {
-                        event_type: crate::ha::events::CONVERSATION_EVENT.into(),
-                        data: crate::ha::events::conversation_data(state, trigger, handled_by),
-                    });
                 }
             }
             UiCommand::Suspending => {
@@ -3910,11 +3786,6 @@ impl<S: Screen> Ui<S> {
         let (wday, day, month, hour, minute) = local_now();
         let clock = format!("{hour:02}:{minute:02}");
         if self.screen.get_clock() != clock {
-            // Once a minute: the reminders still to come (set by voice through Home Assistant,
-            // the brain does not tell), for the home's "next reminder" card.
-            if let Some(b) = &self.brain {
-                b.ask("jobs.list");
-            }
             self.screen.set_clock(&clock);
             self.night_sheets();
             if self.motion.borrow().loading_until.is_none() && !self.trimmed.replace(true) {
@@ -5190,7 +5061,6 @@ impl<S: Screen> Ui<S> {
             "timers" => self.refresh_timers(),
             "settings" | "screen" | "language" => self.refresh_settings(),
             "altro" => self.refresh_tiles(),
-            "memories" => self.refresh_memories(),
             "what" => self.refresh_what(),
             "ha" => {
                 self.ha_send(crate::ha::setup::SetupCmd::Check, false);
@@ -5602,21 +5472,7 @@ impl<S: Screen> Ui<S> {
         let l = self.locale.borrow();
         let name = &self.character.name;
         let p = self.ha_page.borrow();
-        let rows = if p.rows.is_empty() {
-            crate::ha::setup::ROWS
-                .iter()
-                .map(|id| crate::ha::setup::Row {
-                    id: id.to_string(),
-                    level: Level::Unknown,
-                    key: format!("ha_{id}_unknown"),
-                    args: Vec::new(),
-                    repair: false,
-                })
-                .collect()
-        } else {
-            p.rows.clone()
-        };
-        let lines = rows
+        let lines = p.rows
             .iter()
             .filter(|r| r.id != "link" || r.level != Level::Ok)
             .map(|r| super::HaLine {
@@ -5709,9 +5565,7 @@ impl<S: Screen> Ui<S> {
                             p.done = true;
                             drop(p);
                             self.motion.borrow_mut().seq.done(Instant::now());
-                            let said =
-                                word(&self.locale.borrow(), "ha_ready_say", &self.character.name);
-                            self.send(UiEvent::Say(said));
+                            self.send(UiEvent::Success);
                         }
                     }
                 }
@@ -5917,26 +5771,6 @@ impl<S: Screen> Ui<S> {
         }
     }
 
-    // ---- home-companion-brain: the "Ricordi" page and the reminder cards ------------------------------
-
-    /// A change on the page, then the page again.
-    fn brain_do(&self, req: serde_json::Value) {
-        if let Some(b) = &self.brain {
-            b.send(req);
-            b.ask("status");
-            b.ask("memory.list");
-            b.ask("jobs.list");
-        }
-    }
-
-    fn refresh_memories(&self) {
-        if let Some(b) = &self.brain {
-            b.ask("status");
-            b.ask("memory.list");
-            b.ask("jobs.list");
-        }
-    }
-
     /// The OK on the first reminder card: acknowledged (no voice after it). False: no reminder.
     fn ack_reminder(&self) -> bool {
         let first = self.desk.borrow_mut().reminders.first().cloned();
@@ -5950,11 +5784,6 @@ impl<S: Screen> Ui<S> {
                 d.notice = None;
             }
         }
-        if id > 0
-            && let Some(b) = &self.brain
-        {
-            b.send(json!({"cmd": "job.ack", "id": id}));
-        }
         self.refresh_notice();
         self.refresh_home();
         true
@@ -5966,15 +5795,6 @@ impl<S: Screen> Ui<S> {
             return;
         };
         self.desk.borrow_mut().reminders.retain(|r| r.0 != n.id);
-        if n.id > 0
-            && let Some(b) = &self.brain
-        {
-            if snooze {
-                b.send(json!({"cmd": "job.snooze", "id": n.id, "minutes": NOTICE_SNOOZE_MIN}));
-            } else {
-                b.send(json!({"cmd": "job.ack", "id": n.id}));
-            }
-        }
         log::info!(event = "reminder_notice", id = n.id, snooze = snooze, shown_s = n.since.elapsed().as_secs(); "reminder: {}", if snooze { "again in 10 minutes" } else { "OK" });
         self.wake(WakeSource::Touch);
         self.refresh_notice();
@@ -6013,345 +5833,6 @@ impl<S: Screen> Ui<S> {
         }
     }
 
-    fn poll_brain(&self) {
-        let Some(b) = &self.brain else { return };
-        let mut changed = false;
-        let mut home = false;
-        let mut events_seen = false;
-        let mut upcoming_seen: Option<Vec<(i64, String)>> = None;
-        let mut timers: Vec<(u64, Option<String>)> = Vec::new();
-        let mut cancels: Vec<String> = Vec::new();
-        let mut dnd: Option<Option<u64>> = None;
-        let mut alarms: Vec<(u8, u8, u8)> = Vec::new();
-        let mut house_cards: Vec<HouseEvent> = Vec::new();
-        while let Some(m) = b.try_recv() {
-            let l = self.locale.borrow();
-            let name = self.character.name.clone();
-            let mut d = self.desk.borrow_mut();
-            let mv = &mut d.memories;
-            match m {
-                BrainMsg::Present(p) => {
-                    if p {
-                        house_cards.push(HouseEvent::Resubscribed);
-                    }
-                    mv.present = p;
-                    if !p {
-                        mv.status = word(&l, "brain_off", &name);
-                        mv.tile = mv.status.clone();
-                    }
-                    changed = true;
-                    if p {
-                        b.ask("status");
-                    }
-                }
-                BrainMsg::Reply { answer: None, .. } => {
-                    mv.status = word(&l, "brain_off", &name);
-                    changed = true;
-                }
-                BrainMsg::Reply {
-                    cmd,
-                    answer: Some(a),
-                } => {
-                    changed = true;
-                    match cmd.as_str() {
-                        "status" => {
-                            mv.present = true;
-                            let facts = a["facts"].as_i64().unwrap_or(0);
-                            mv.tile_known =
-                                l.text("tile_memories").replace("{n}", &facts.to_string());
-                            mv.tile = memories_tile(&l, &mv.tile_known, mv.confirm.len());
-                            let mut lines = Vec::new();
-                            if a["key"] != true {
-                                lines.push(word(&l, "brain_no_key", &name));
-                            } else {
-                                lines.push(
-                                    l.text("brain_status")
-                                        .replace("{facts}", &facts.to_string())
-                                        .replace("{model}", a["model"].as_str().unwrap_or("")),
-                                );
-                            }
-                            lines.push(tidy_line(&l, &a["tidy"]));
-                            mv.status = lines.join(" · ");
-                        }
-                        "memory.list" => {
-                            let (facts, confirm, over) = memory_lines(&a, |ts| short_date(&l, ts));
-                            mv.sent = if facts.is_empty() {
-                                String::new()
-                            } else {
-                                word(&l, "memories_sent", &name)
-                            };
-                            mv.more = more_line(&l, over);
-                            mv.facts = facts;
-                            mv.confirm = confirm;
-                            mv.tile = memories_tile(&l, &mv.tile_known, mv.confirm.len());
-                        }
-                        "jobs.list" => {
-                            let mut up: Vec<(i64, String)> = a["jobs"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .map(|j| {
-                                    (
-                                        j["due_at"].as_i64().unwrap_or(0),
-                                        j["text"].as_str().unwrap_or("").to_string(),
-                                    )
-                                })
-                                .collect();
-                            up.sort_by_key(|(at, _)| *at);
-                            upcoming_seen = Some(up);
-                            mv.reminders_tile = match a["jobs"].as_array().map_or(0, Vec::len) {
-                                0 => l.text("tile_reminders_none").to_string(),
-                                n => l.text("tile_reminders").replace("{n}", &n.to_string()),
-                            };
-                            mv.jobs = a["jobs"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .map(|j| {
-                                    let at = j["due_at"].as_i64().unwrap_or(0);
-                                    let (hm, _) = local_hm(at);
-                                    (
-                                        j["id"].as_i64().unwrap_or(0),
-                                        format!("{} {hm}", short_date(&l, at)),
-                                        j["text"].as_str().unwrap_or("").to_string(),
-                                    )
-                                })
-                                .collect();
-                        }
-                        _ => {}
-                    }
-                }
-                BrainMsg::Timer(secs, name) => {
-                    log::info!(event = "brain_timer", seconds = secs, name = name.as_deref().unwrap_or(""); "timer from the brain: {secs} s");
-                    timers.push((secs, name));
-                }
-                BrainMsg::TimerCancel(all) => {
-                    // The one set last: local timers count up ("local-3" after "local-2").
-                    let n = |id: &str| {
-                        id.rsplit('-')
-                            .next()
-                            .and_then(|x| x.parse::<u64>().ok())
-                            .unwrap_or(0)
-                    };
-                    let mut ids: Vec<String> = d.timers.iter().map(|t| t.id.clone()).collect();
-                    ids.sort_by_key(|id| n(id));
-                    if !all {
-                        ids = ids.pop().into_iter().collect();
-                    }
-                    log::info!(event = "brain_timer_cancel", all = all; "timer cancel from the brain: {ids:?}");
-                    cancels.extend(ids);
-                }
-                BrainMsg::Dnd(on) => {
-                    // As the reflex: a length when said, else an hour by day or the morning.
-                    let now = now_unix() as i64;
-                    let until = on.map(|minutes| match minutes {
-                        Some(m) => now as u64 + m.min(24 * 60) * 60,
-                        None => crate::core::dnd_default_until(
-                            now,
-                            crate::core::local_seconds_of_day(now),
-                        ),
-                    });
-                    log::info!(event = "brain_dnd", on = until.is_some(); "do not disturb from the brain");
-                    dnd = Some(until);
-                }
-                BrainMsg::Alarm(h, m, days) => {
-                    log::info!(event = "brain_alarm"; "alarm from the brain: {h:02}:{m:02}");
-                    alarms.push((h, m, days));
-                }
-                BrainMsg::Changed(c) => {
-                    let word = |k: &str| {
-                        let w = l.text(k);
-                        (w != k).then(|| w.to_string())
-                    };
-                    let line = house::done_line(&c.name, c.state.as_deref(), &c.service, &word);
-                    log::info!(event = "house_done", id = c.id, entity = c.entity_id.as_str(), undo = c.undo; "house: {line}");
-                    house_cards.push(HouseEvent::Done(c.id, line, c.undo));
-                }
-                BrainMsg::Confirm {
-                    id,
-                    text,
-                    names,
-                    expires_at,
-                } => {
-                    log::info!(event = "house_confirm", id = id; "house: asks {text:?}");
-                    house_cards.push(HouseEvent::Ask(id, text, names, expires_at));
-                }
-                BrainMsg::ConfirmPending { id, until_ms } => {
-                    log::info!(event = "house_confirm_pending", id = id; "house: yes to {id} received");
-                    house_cards.push(HouseEvent::Pending(id, until_ms));
-                }
-                BrainMsg::ConfirmDone {
-                    id,
-                    yes,
-                    via,
-                    failed,
-                } => {
-                    log::info!(event = "house_confirm_done", id = id, answered = yes.is_some(), via = via.as_str(); "house: question {id} over");
-                    let failed = failed
-                        .iter()
-                        .map(|n| l.text("house_failed").replace("{name}", n))
-                        .collect();
-                    house_cards.push(HouseEvent::AskOver(id, yes, via, failed));
-                }
-                BrainMsg::ShowView(v) => house_cards.push(HouseEvent::View(v)),
-                BrainMsg::TakePhoto => house_cards.push(HouseEvent::Photo),
-                BrainMsg::Upcoming(items) => {
-                    d.memories.events = event_rows(&items, &l, now_unix() as i64);
-                    d.events = items;
-                    changed = true;
-                    events_seen = true;
-                }
-                BrainMsg::Notify(v) => {
-                    let id = v["id"].as_i64().unwrap_or(0);
-                    let kind = v["kind"].as_str().unwrap_or("reminder");
-                    let title = match kind {
-                        "briefing" => l.text("briefing_title").to_string(),
-                        "missed" => l.text("reminders_missed").to_string(),
-                        _ if v["late"] == true => l.text("reminder_late").to_string(),
-                        _ => l.text("reminder_title").to_string(),
-                    };
-                    let text = v["text"].as_str().unwrap_or("").to_string();
-                    if id == 0 || !d.reminders.iter().any(|r| r.0 == id) {
-                        log::info!(event = "reminder_card", id = id, kind = kind; "reminder card");
-                        d.reminders.push((id, title, text));
-                        home = true;
-                        // A reminder due now (not the morning summary, not a replay of an old
-                        // one): full screen, by day only.
-                        let due = v["due_at"].as_i64().unwrap_or(0);
-                        let fresh = (now_unix() as i64 - due).abs() < 15 * 60;
-                        if kind == "reminder"
-                            && id > 0
-                            && fresh
-                            && !d.night_now
-                            && d.notice.is_none()
-                        {
-                            d.notice = Some(Notice {
-                                id,
-                                since: Instant::now(),
-                                when: local_hm(due).0,
-                                sounded: Instant::now(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if changed {
-            let mv = self.desk.borrow().memories.clone();
-            self.screen.set_memories(&mv);
-        }
-        for (secs, name) in timers {
-            self.send(UiEvent::TimerStart(secs, name));
-        }
-        for id in cancels {
-            self.send(UiEvent::TimerCancel(id));
-        }
-        if let Some(until) = dnd {
-            self.send(UiEvent::DoNotDisturb(until));
-        }
-        for (h, m, days) in alarms {
-            self.send(UiEvent::AlarmSave(h, m, days));
-        }
-        if events_seen && !home {
-            self.refresh_home();
-        }
-        for e in house_cards {
-            self.house_event(e);
-        }
-        if let Some(up) = upcoming_seen {
-            let differs = self.desk.borrow().upcoming != up;
-            if differs {
-                self.desk.borrow_mut().upcoming = up;
-                if !home {
-                    self.refresh_home();
-                }
-            }
-        }
-        if home {
-            // The card shows with a soft wake (never the bell); at night only the card.
-            if !self.desk.borrow().night_now {
-                self.wake(WakeSource::Conversation);
-                self.send(UiEvent::Reminder);
-            }
-            self.refresh_notice();
-            self.refresh_home();
-        }
-    }
-
-    /// A house event of the brain on the screen.
-    fn house_event(&self, e: HouseEvent) {
-        let now = Instant::now();
-        match e {
-            HouseEvent::Done(id, line, undo) => {
-                // One sound and one bow for a group (one command per light).
-                if !self.house.borrow_mut().changed(id, line, undo, now) {
-                    self.send(UiEvent::HouseDone);
-                    self.motion.borrow_mut().seq.done(now);
-                }
-                // Cancel was touched while it was being carried out: put it back now.
-                if self.house.borrow_mut().take_undo_now() {
-                    self.undo_done();
-                    return;
-                }
-                // The card is seen: a soft wake (not the screen asleep by "spegni lo schermo"
-                // just before, nor the night's, that the touch is for).
-                self.wake(WakeSource::Conversation);
-            }
-            HouseEvent::Ask(id, text, names, expires_at) => {
-                if !self
-                    .house
-                    .borrow_mut()
-                    .confirm(id, text, names, expires_at, self.now())
-                {
-                    log::info!(event = "house_confirm", id = id; "house: question {id} over already");
-                    return;
-                }
-                // The question needs the screen, whatever it was doing.
-                self.motion.borrow_mut().awake.end_sleep();
-                self.wake(WakeSource::Conversation);
-                self.screen.set_control_open(false);
-            }
-            HouseEvent::Pending(id, until_ms) => {
-                if self.house.borrow_mut().pending(id, until_ms) {
-                    self.send(UiEvent::QuestionPending(id, until_ms.max(0) as u64));
-                }
-            }
-            HouseEvent::AskOver(id, yes, via, failed) => {
-                self.house
-                    .borrow_mut()
-                    .confirm_done(id, yes, &via, failed, now);
-            }
-            HouseEvent::Resubscribed => self.house.borrow_mut().clear_question(),
-            HouseEvent::View(v) => {
-                self.show_view(v);
-                return;
-            }
-            HouseEvent::Photo => {
-                if let Some(me) = self.this.borrow().upgrade() {
-                    me.open_camera(true);
-                }
-                return;
-            }
-        }
-        self.render_house();
-    }
-
-    /// Home Assistant's view at what the brain asked (a dashboard, a camera).
-    fn show_view(&self, v: brain_link::View) {
-        if !self.ha_linked.get() {
-            log::info!(event = "show_view", shown = false; "brain: {v:?} not shown: not linked to Home Assistant");
-            return;
-        }
-        if !super::webview::present() {
-            log::info!(event = "show_view", shown = false; "brain: {v:?} not shown: no Home Assistant view here");
-            return;
-        }
-        log::info!(event = "show_view", shown = true; "brain: open the view {v:?}");
-        self.wake(WakeSource::Conversation);
-        self.screen.set_control_open(false);
-        super::webview::request_view(v);
-    }
-
     /// The cards' time (every poll): the done card goes, the question expires, the countdown
     /// moves; do not disturb ends at its time.
     fn poll_house(&self) {
@@ -6381,32 +5862,10 @@ impl<S: Screen> Ui<S> {
 
     /// Both cards as they are now.
     fn render_house(&self) {
-        // The core hears of every question that comes and goes (it listens for a spoken yes
-        // or no as soon as one opens).
-        let closed = self.house.borrow_mut().take_closed();
-        let h = self.house.borrow().clone();
-        if let Some(c) = closed.filter(|c| self.asking.get() == Some(c.id)) {
-            self.asking.set(None);
-            self.send(UiEvent::QuestionClosed {
-                id: c.id,
-                yes: c.yes,
-                via: c.via,
-            });
-        }
-        let open = h.ask.as_ref().map(|a| a.id);
-        if open != self.asking.get() {
-            if let Some(old) = self.asking.get() {
-                self.send(UiEvent::QuestionClosed {
-                    id: old,
-                    yes: None,
-                    via: "screen".into(),
-                });
-            }
-            self.asking.set(open);
-            if let Some(a) = h.ask.as_ref() {
-                self.send(UiEvent::Question(a.id, a.text.clone()));
-            }
-        }
+        let mut house = self.house.borrow_mut();
+        house.take_closed();
+        let h = house.clone();
+        drop(house);
         match &h.done {
             Some(d) => {
                 let (line, name, state) = {
@@ -6446,7 +5905,6 @@ impl<S: Screen> Ui<S> {
         let ids = self.house.borrow_mut().undo();
         for id in ids.unwrap_or_default().into_iter().rev() {
             log::info!(event = "house_undo", id = id; "house: undo {id}");
-            self.brain_do(brain_link::undo(id));
         }
         self.render_house();
     }
@@ -6471,6 +5929,7 @@ impl<S: Screen> Ui<S> {
     /// "Spegni lo schermo": the backlight off until a touch, a key or the wake word (the
     /// panel stays on: only the backlight goes, as Vol+ and Vol− together do). Over Home
     /// Assistant's view the view closes first.
+    #[cfg(test)]
     fn screen_off(&self) {
         self.screen_off_by("voice");
     }
@@ -6937,6 +6396,7 @@ fn load_cover(path: &std::path::Path) -> Option<Image> {
 
 /// The memories tile in Altro: what waits to be confirmed comes first (the page is where it is
 /// done), else how many memories there are.
+#[cfg(test)]
 fn memories_tile(l: &Locale, known: &str, to_confirm: usize) -> String {
     match to_confirm {
         0 => known.to_string(),
@@ -6948,34 +6408,6 @@ fn memories_tile(l: &Locale, known: &str, to_confirm: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn u1_the_memories_page_reads_the_brain() {
-        let a = serde_json::json!({"ok": true, "shown": 1, "profile": "", "notes": "", "facts": [
-            {"id": 1, "text": "Il gatto si chiama Neve", "updated": 10, "status": "active"},
-            {"id": 2, "text": "La caldaia è in cantina", "updated": 20, "status": "active"},
-            {"id": 3, "text": "La vicina si chiama Greta", "updated": 30, "status": "candidate"}
-        ]});
-        let (facts, confirm, over) = super::memory_lines(&a, |t| t.to_string());
-        assert_eq!(
-            facts.iter().map(|f| (f.id, f.dim)).collect::<Vec<_>>(),
-            vec![(1, false), (2, true)]
-        );
-        assert_eq!(confirm.len(), 1);
-        assert_eq!((confirm[0].id, confirm[0].date.as_str()), (3, "30"));
-        assert_eq!(over, 1);
-        // An older brain (no shown, no status): every fact known, none dimmed.
-        let old = serde_json::json!({"facts": [{"id": 1, "text": "x", "updated": 1}]});
-        let (facts, confirm, over) = super::memory_lines(&old, |t| t.to_string());
-        assert_eq!(
-            (facts.len(), confirm.len(), over, facts[0].dim),
-            (1, 0, 0, false)
-        );
-        // Right confirms, Wrong rejects.
-        assert_eq!(super::memory_answer(3, true)["cmd"], "memory.confirm");
-        assert_eq!(super::memory_answer(3, false)["cmd"], "memory.delete");
-        assert_eq!(super::memory_answer(3, false)["id"], 3);
-    }
-
     use super::*;
 
     #[test]

@@ -127,25 +127,12 @@ pub fn check_config(cfg: &Config, source: &Source) -> Result<(), String> {
     let l = locale::load_or_english(Path::new(&cfg.paths.locales_dir), &cfg.character.language)
         .map_err(|e| format!("locale: {}", e.join("; ")))?;
     println!("locale: {} ({})", l.code, cfg.paths.locales_dir);
-    let m = crate::wake_model(cfg)?;
-    let d = wakeword::Detector::new(&m, &cfg.detector_config()).map_err(|e| e.to_string())?;
+    let (manager, models, sensitivity) = crate::build_quack_wake_manager(cfg)?;
     println!(
-        "wake word: {} \"{}\" ({}), arena {} of {} bytes",
-        m.name,
-        m.phrase(),
-        cfg.wake_word.model,
-        d.arena_used(),
-        d.arena_size()
-    );
-    let nets = cfg.allowed_nets()?;
-    println!(
-        "listen: {}, allowed: {}",
-        cfg.satellite.bind,
-        if nets.is_empty() {
-            "NOBODY (set satellite.allowed)".into()
-        } else {
-            cfg.satellite.allowed.join(", ")
-        }
+        "wake words: {} active ({}, sensitivity {})",
+        manager.active_count(),
+        crate::wake_models::format_active_wake_summary(&models),
+        sensitivity.as_str(),
     );
     println!(
         "audio: {} (playback {}, capture {} x{} {})",
@@ -241,8 +228,8 @@ pub fn presence_probe(
 
 /// `home-companion ha-setup check|repair [ROW]|unlink`: Settings → Home Assistant from the shell (each
 /// row printed in the configured language as it changes).
-pub fn ha_setup(cfg: &Config, action: &str, row: Option<&str>) -> Result<(), String> {
-    use crate::ha::setup::{self, Level, Row, Scope};
+pub fn ha_setup(cfg: &Config, action: &str, _row: Option<&str>) -> Result<(), String> {
+    use crate::ha::setup::{self, Level, Row};
     if cfg.home_assistant.url.is_empty() {
         return Err("no [home_assistant] url".into());
     }
@@ -269,48 +256,15 @@ pub fn ha_setup(cfg: &Config, action: &str, row: Option<&str>) -> Result<(), Str
         println!();
     };
     let auth = std::sync::Arc::new(cfg.ha_auth());
-    let sc = cfg.setup_config(auth.clone())?;
+    let sc = cfg.setup_config(auth.clone());
     let url = &cfg.home_assistant.url;
-    let ep = crate::ha::endpoint(url)?;
-    let host = crate::ha::link::local_address(&ep.host, ep.port).map_err(|e| e.to_string())?;
-    let body = setup::Body {
-        name: sc.name.clone(),
-        host: host.to_string(),
-        wyoming_port: sc.wyoming_port,
-        mcp_port: sc.mcp_port,
-        prompt: sc.prompt.clone(),
-        choice: sc.settings.assistant(),
-        voices: sc.voices.clone(),
-        language: sc.language.clone(),
-    };
     let token = auth.access_token().map_err(|e| e.to_string())?;
     let mut api = setup::HaApi::connect(url, &token)?;
-    let mut st = setup::State::load(&sc.state_file);
-    let brain = crate::brain_link::brain_info;
+    let st = setup::State::load(&sc.state_file);
     match action {
-        "check" => show(&setup::check(&mut api, &st, &body, brain)),
-        "repair" => {
-            let scope = row.map_or(Scope::Missing, |r| Scope::Row(r.to_string()));
-            let mut last = String::new();
-            let mut progress = |rows: &[Row]| {
-                let now = format!("{rows:?}");
-                if now != last {
-                    show(rows);
-                    last = now;
-                }
-            };
-            setup::repair(
-                &mut api,
-                &mut st,
-                &sc.state_file,
-                &body,
-                brain,
-                scope,
-                &mut progress,
-            )?;
-        }
+        "check" | "repair" => show(&[setup::check_link(&mut api)?]),
         "unlink" => {
-            let errors = setup::unlink(&mut api, &st, &body.name);
+            let errors = setup::unlink(&mut api, &st, &sc.name);
             if !errors.is_empty() {
                 return Err(errors.join("; "));
             }

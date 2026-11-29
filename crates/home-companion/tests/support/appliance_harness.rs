@@ -189,7 +189,6 @@ impl Appliance {
         character_fixtures::install(&chars, &repo().join("characters"));
         let mut cfg = Config::default();
         cfg.paths.state_dir = scratch.0.join("state").display().to_string();
-        cfg.quack.enabled = true;
         cfg.quack.packs_dir = scratch.0.join("packs").display().to_string();
         cfg.quack.characters_dir = chars.display().to_string();
         let mut runtime = QuackRuntimeConfig::new(scratch.0.join("runtime"));
@@ -250,14 +249,6 @@ impl Appliance {
         ui.tick_clock();
 
         let player = audio::Player::headless(48_000);
-        let server = wyoming::Server::start(
-            wyoming::ServerConfig {
-                bind: "127.0.0.1:0".parse().unwrap(),
-                ..Default::default()
-            },
-            Box::new(|_| {}),
-        )
-        .unwrap();
         let volume = Volume::with_output(
             Curve {
                 min_amp: 47,
@@ -270,26 +261,21 @@ impl Appliance {
         let core = Core::new(
             CoreConfig::default(),
             Deps {
-                sender: server.sender(),
                 player: player.clone(),
-                recorder: None,
                 ui: ui_tx,
                 mic: Arc::new(MicControl::default()),
                 audio: None,
-                server: Some(server),
                 timers: home_companion::timers::Timers::in_memory(),
                 alarms: home_companion::alarms::Alarms::in_memory(),
                 settings: None,
                 volume: Some(volume),
                 wake_stats: Arc::new(Mutex::new(None)),
                 stop_flag: None,
-                reflexes: None,
                 music: None,
-                voice: None,
-                brain: None,
             },
-        )
-        .with_quack(controller.clone(), core_tx.clone());
+            controller.clone(),
+            core_tx.clone(),
+        );
         let mut driver = QuackUiDriver::new(controller.clone(), player.clone(), core_tx.clone());
         driver.wire_callbacks(&ui.screen);
         driver.wire_brightness(&ui);

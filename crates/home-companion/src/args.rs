@@ -28,9 +28,8 @@ pub const USAGE: &str =
   web-login       print the login line for `home-companion-web --token-stdin` (pipe it, never log it)
   web-url         print the page for `home-companion-web --url` ([home_assistant] url + [web] path);
                   fails while [web] enabled is false
-  ha-setup        Home Assistant set up for the body, as Settings → Home Assistant does it:
-                  check (read only), repair (what is missing; ROW = also that row's choice),
-                  unlink (remove what the body made, then the link)";
+  ha-setup        Check, repair or unlink the Home Assistant connection.
+                  Unlink also cleans up entries created by earlier versions.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
