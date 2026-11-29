@@ -1,0 +1,1379 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Pluggable weather provider subsystem (`[[quack.weather.sources]]`).
+//!
+//! Provides:
+//! - Canonical weather data model (`WeatherSnapshot`, `HourlyForecast`, `DailyForecast`)
+//! - Declarative source config (`WeatherConfig`, `WeatherSourceConfig`)
+//! - Pure WMO code mapper and Open-Meteo JSON parser
+//! - Pluggable `WeatherProvider` trait with `OpenMeteoWeatherProvider` and `HttpPluginWeatherProvider`
+//! - Priority-ordered `WeatherService` with fallback and in-memory snapshot caching
+
+use std::fmt;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use reqwest::{Client, Url};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use crate::policy::sanitize_text;
+use crate::voice::ensure_rustls_crypto_provider;
+
+pub const DEFAULT_WEATHER_REFRESH_SECS: u64 = 900;
+pub const MIN_WEATHER_REFRESH_SECS: u64 = 60;
+pub const MAX_WEATHER_REFRESH_SECS: u64 = 86_400;
+pub const MAX_WEATHER_RESPONSE_BYTES: usize = 256 * 1024;
+const WEATHER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const OPEN_METEO_ENDPOINT: &str = "https://api.open-meteo.com/v1/forecast";
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_priority() -> u8 {
+    50
+}
+
+const fn default_refresh_interval_secs() -> u64 {
+    DEFAULT_WEATHER_REFRESH_SECS
+}
+
+fn deserialize_clamped_refresh_interval<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = u64::deserialize(deserializer)?;
+    Ok(raw.clamp(MIN_WEATHER_REFRESH_SECS, MAX_WEATHER_REFRESH_SECS))
+}
+
+/// One hourly forecast slot in [`WeatherSnapshot::hourly`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HourlyForecast {
+    pub time_label: String,
+    pub condition: String,
+    pub is_day: bool,
+    pub temperature: f64,
+    pub precipitation_probability: Option<u8>,
+}
+
+/// One daily forecast slot in [`WeatherSnapshot::daily`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DailyForecast {
+    pub date: String,
+    pub condition: String,
+    pub high: f64,
+    pub low: f64,
+    pub precipitation_probability: Option<u8>,
+    pub precipitation_mm: Option<f64>,
+}
+
+/// Normalized weather snapshot displayed on the Clock/Weather surfaces and read by tools.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeatherSnapshot {
+    pub location: String,
+    pub condition: String,
+    pub is_day: bool,
+    pub temperature: f64,
+    pub feels_like: Option<f64>,
+    pub unit: String,
+    pub humidity: Option<u8>,
+    pub wind_speed: Option<f64>,
+    pub wind_unit: String,
+    pub uv_index: Option<f64>,
+    pub sunrise: Option<String>,
+    pub sunset: Option<String>,
+    pub summary: String,
+    pub hourly: Vec<HourlyForecast>,
+    pub daily: Vec<DailyForecast>,
+    pub source: String,
+    pub fetched_at_epoch_ms: u64,
+}
+
+impl WeatherSnapshot {
+    /// Returns `true` if any of the next 6 hourly entries indicates rain/storms or `>= 40%`
+    /// precipitation probability.
+    pub fn rain_expected_soon(&self) -> bool {
+        self.hourly.iter().take(6).any(is_rain_expected_slot)
+    }
+
+    /// Build a concise 1-line human-readable summary for the current snapshot.
+    pub fn build_summary(&self) -> String {
+        let lead = if let Some(wet) = self.hourly.iter().take(6).find(|h| is_rain_expected_slot(h)) {
+            let kind = match wet.condition.as_str() {
+                "snowy" => "Snow",
+                "snowy-rainy" => "Sleet",
+                "hail" => "Hail",
+                "lightning" | "lightning-rainy" => "Storms",
+                _ => "Rain",
+            };
+            if wet.time_label.eq_ignore_ascii_case("now") {
+                format!("{kind} likely now")
+            } else {
+                format!("{kind} likely around {}", wet.time_label)
+            }
+        } else {
+            condition_display_label(&self.condition).to_string()
+        };
+
+        if let Some(today) = self.daily.first() {
+            let high = today.high.round() as i64;
+            let low = today.low.round() as i64;
+            format!("{lead} · High {high}°, Low {low}°")
+        } else {
+            lead
+        }
+    }
+
+    /// Generate a realistic 12-hour + 7-day synthetic snapshot for simulator & visual QA.
+    pub fn demo_for_condition(condition: &str, is_day: bool) -> Self {
+        let canonical = normalize_condition_slug(condition);
+        let (temp, feels_like, humidity, wind_speed, uv_index, precip_prob, precip_mm): (
+            f64,
+            f64,
+            u8,
+            f64,
+            f64,
+            u8,
+            f64,
+        ) =
+            match canonical {
+                "sunny" => (25.0, 25.5, 40, 11.0, 7.2, 5, 0.0),
+                "clear-night" => (16.0, 15.5, 58, 8.0, 0.0, 5, 0.0),
+                "partlycloudy" => (21.0, 21.0, 52, 14.0, 5.4, 15, 0.0),
+                "cloudy" => (17.5, 17.0, 68, 16.5, 2.5, 25, 0.0),
+                "rainy" => (14.0, 12.5, 86, 21.0, 1.4, 75, 4.8),
+                "pouring" => (13.0, 11.0, 94, 29.0, 1.0, 95, 18.5),
+                "snowy" => (-2.0, -6.5, 88, 18.0, 0.8, 80, 6.2),
+                "snowy-rainy" => (1.5, -2.5, 90, 20.0, 0.9, 75, 5.0),
+                "lightning" | "lightning-rainy" => (19.0, 18.5, 89, 34.0, 2.1, 90, 14.2),
+                "fog" => (11.5, 11.0, 96, 6.0, 1.2, 20, 0.0),
+                "hail" => (9.0, 6.5, 85, 30.0, 1.8, 85, 9.5),
+                "windy" => (18.0, 16.0, 48, 38.0, 4.6, 15, 0.0),
+                _ => (20.0, 20.0, 55, 12.0, 4.0, 15, 0.0),
+            };
+
+        let start_hour: u8 = if is_day { 14 } else { 21 };
+        let mut hourly = Vec::with_capacity(12);
+        for i in 0..12u8 {
+            let hour = (start_hour + i) % 24;
+            let h_is_day = (6..20).contains(&hour);
+            let time_label = if i == 0 {
+                "Now".to_string()
+            } else {
+                format!("{hour:02}:00")
+            };
+            let delta = match i {
+                0 => 0.0,
+                1 => 0.5,
+                2 => 0.5,
+                3 => 0.0,
+                4 => -0.8,
+                5 => -1.5,
+                6 => -2.2,
+                7 => -3.0,
+                8 => -3.5,
+                9 => -3.8,
+                10 => -3.5,
+                _ => -2.8,
+            };
+            let h_cond = if i < 4 {
+                if canonical == "sunny" && !h_is_day {
+                    "clear-night"
+                } else if canonical == "clear-night" && h_is_day {
+                    "sunny"
+                } else {
+                    canonical
+                }
+            } else if i < 8 {
+                match canonical {
+                    "pouring" => "rainy",
+                    "lightning-rainy" => "rainy",
+                    "sunny" if !h_is_day => "clear-night",
+                    "clear-night" if h_is_day => "sunny",
+                    _ => canonical,
+                }
+            } else if is_precip_or_storm_condition(canonical) {
+                "cloudy"
+            } else if h_is_day {
+                "partlycloudy"
+            } else {
+                "clear-night"
+            };
+            let h_prob = if i < 6 {
+                precip_prob
+            } else {
+                precip_prob.saturating_sub(25)
+            };
+
+            hourly.push(HourlyForecast {
+                time_label,
+                condition: h_cond.to_string(),
+                is_day: h_is_day,
+                temperature: ((temp + delta) * 10.0).round() / 10.0,
+                precipitation_probability: Some(h_prob),
+            });
+        }
+
+        let daily_base_cond = if canonical == "clear-night" {
+            "sunny"
+        } else {
+            canonical
+        };
+        let mut daily = Vec::with_capacity(7);
+        for d in 0..7u8 {
+            let day_num = 1 + d;
+            let d_cond = match d {
+                0 => daily_base_cond,
+                1 => daily_base_cond,
+                2 | 3 => "partlycloudy",
+                4 => {
+                    if is_precip_or_storm_condition(daily_base_cond) {
+                        "cloudy"
+                    } else {
+                        "partlycloudy"
+                    }
+                }
+                _ => "sunny",
+            };
+            let high_offset = match d {
+                0 => 2.0,
+                1 => 1.5,
+                2 => 2.5,
+                3 => 3.0,
+                4 => 1.0,
+                5 => 2.5,
+                _ => 3.5,
+            };
+            let low_offset = match d {
+                0 => -6.0,
+                1 => -6.5,
+                2 => -5.5,
+                3 => -5.0,
+                4 => -6.5,
+                5 => -5.5,
+                _ => -4.5,
+            };
+            let d_prob = if d <= 1 {
+                precip_prob
+            } else if d == 4 {
+                precip_prob.min(35)
+            } else {
+                10
+            };
+            let d_mm = if d <= 1 { precip_mm } else { 0.0 };
+            daily.push(DailyForecast {
+                date: format!("2026-04-{day_num:02}"),
+                condition: d_cond.to_string(),
+                high: ((temp + high_offset) * 10.0).round() / 10.0,
+                low: ((temp + low_offset) * 10.0).round() / 10.0,
+                precipitation_probability: Some(d_prob),
+                precipitation_mm: Some(d_mm),
+            });
+        }
+
+        let mut snap = Self {
+            location: "Home".to_string(),
+            condition: canonical.to_string(),
+            is_day,
+            temperature: temp,
+            feels_like: Some(feels_like),
+            unit: "°C".to_string(),
+            humidity: Some(humidity),
+            wind_speed: Some(wind_speed),
+            wind_unit: "km/h".to_string(),
+            uv_index: Some(uv_index),
+            sunrise: Some("06:42".to_string()),
+            sunset: Some("19:18".to_string()),
+            summary: String::new(),
+            hourly,
+            daily,
+            source: "demo".to_string(),
+            fetched_at_epoch_ms: 0,
+        };
+        snap.summary = snap.build_summary();
+        snap
+    }
+
+    /// Default demo snapshot (`partlycloudy`, daytime).
+    pub fn demo() -> Self {
+        Self::demo_for_condition("partlycloudy", true)
+    }
+}
+
+fn is_rain_expected_slot(h: &HourlyForecast) -> bool {
+    h.precipitation_probability.is_some_and(|p| p >= 40)
+        || is_precip_or_storm_condition(&h.condition)
+}
+
+fn is_precip_or_storm_condition(condition: &str) -> bool {
+    matches!(
+        condition,
+        "rainy" | "pouring" | "lightning" | "lightning-rainy" | "snowy-rainy" | "hail"
+    )
+}
+
+fn normalize_condition_slug(condition: &str) -> &str {
+    match condition.trim() {
+        "sunny" | "clear-night" | "partlycloudy" | "cloudy" | "rainy" | "pouring" | "snowy"
+        | "snowy-rainy" | "fog" | "hail" | "lightning" | "lightning-rainy" | "windy" => {
+            condition.trim()
+        }
+        _ => "partlycloudy",
+    }
+}
+
+fn condition_display_label(condition: &str) -> &'static str {
+    match condition {
+        "sunny" => "Sunny",
+        "clear-night" => "Clear night",
+        "partlycloudy" => "Partly cloudy",
+        "cloudy" => "Cloudy",
+        "rainy" => "Rainy",
+        "pouring" => "Heavy rain",
+        "snowy" => "Snowy",
+        "snowy-rainy" => "Sleet",
+        "fog" => "Foggy",
+        "hail" => "Hail",
+        "lightning" | "lightning-rainy" => "Thunderstorms",
+        "windy" => "Windy",
+        _ => "Fair",
+    }
+}
+
+/// One declarative entry inside `[[quack.weather.sources]]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WeatherSourceConfig {
+    OpenMeteo {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_priority")]
+        priority: u8,
+        latitude: f64,
+        longitude: f64,
+        #[serde(default)]
+        location_name: Option<String>,
+        #[serde(default)]
+        unit: Option<String>,
+    },
+    HomeAssistant {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_priority")]
+        priority: u8,
+        #[serde(default)]
+        entity_id: Option<String>,
+        #[serde(default)]
+        location_name: Option<String>,
+    },
+    HttpPlugin {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_priority")]
+        priority: u8,
+        endpoint: String,
+        #[serde(default)]
+        auth_env: Option<String>,
+    },
+}
+
+impl WeatherSourceConfig {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::OpenMeteo { id, .. }
+            | Self::HomeAssistant { id, .. }
+            | Self::HttpPlugin { id, .. } => id,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::OpenMeteo { label, .. }
+            | Self::HomeAssistant { label, .. }
+            | Self::HttpPlugin { label, .. } => label,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        match self {
+            Self::OpenMeteo { enabled, .. }
+            | Self::HomeAssistant { enabled, .. }
+            | Self::HttpPlugin { enabled, .. } => *enabled,
+        }
+    }
+
+    pub fn priority(&self) -> u8 {
+        match self {
+            Self::OpenMeteo { priority, .. }
+            | Self::HomeAssistant { priority, .. }
+            | Self::HttpPlugin { priority, .. } => *priority,
+        }
+    }
+}
+
+/// Declarative `[quack.weather]` configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeatherConfig {
+    pub sources: Vec<WeatherSourceConfig>,
+    #[serde(
+        default = "default_refresh_interval_secs",
+        deserialize_with = "deserialize_clamped_refresh_interval"
+    )]
+    pub refresh_interval_secs: u64,
+}
+
+impl Default for WeatherConfig {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            refresh_interval_secs: DEFAULT_WEATHER_REFRESH_SECS,
+        }
+    }
+}
+
+impl WeatherConfig {
+    /// Returns `refresh_interval_secs` clamped to `60..=86_400`.
+    pub fn effective_refresh_interval_secs(&self) -> u64 {
+        self.refresh_interval_secs
+            .clamp(MIN_WEATHER_REFRESH_SECS, MAX_WEATHER_REFRESH_SECS)
+    }
+}
+
+/// Map a WMO weather interpretation code (0–99) and day/night flag to a canonical slug.
+pub fn wmo_code_to_condition(code: u32, is_day: bool) -> &'static str {
+    match code {
+        0 => {
+            if is_day {
+                "sunny"
+            } else {
+                "clear-night"
+            }
+        }
+        1 | 2 => "partlycloudy",
+        3 => "cloudy",
+        45 | 48 => "fog",
+        51 | 53 | 55 | 56 | 57 | 61 | 63 | 80 | 81 => "rainy",
+        65 | 66 | 67 | 82 => "pouring",
+        71 | 73 | 75 | 77 | 85 | 86 => "snowy",
+        95 => "lightning",
+        96 | 99 => "lightning-rainy",
+        _ => "cloudy",
+    }
+}
+
+fn json_bool_or_int(val: &Value) -> Option<bool> {
+    val.as_bool()
+        .or_else(|| val.as_u64().map(|n| n != 0))
+        .or_else(|| val.as_i64().map(|n| n != 0))
+}
+
+fn json_u8_percent(val: &Value) -> Option<u8> {
+    val.as_u64()
+        .map(|n| n.min(100) as u8)
+        .or_else(|| val.as_f64().map(|f| f.round().clamp(0.0, 100.0) as u8))
+}
+
+fn json_u32(val: &Value) -> Option<u32> {
+    val.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| val.as_f64().map(|f| f.round().max(0.0) as u32))
+}
+
+fn extract_hh_mm(iso: &str) -> Option<String> {
+    let time_part = iso.split('T').nth(1).unwrap_or(iso).trim();
+    let hhmm = time_part.get(..5)?;
+    let bytes = hhmm.as_bytes();
+    if bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b':'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+    {
+        Some(hhmm.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_hour_label(iso: &str) -> Option<String> {
+    let time_part = iso.split('T').nth(1).unwrap_or(iso).trim();
+    let hh = time_part.get(..2)?;
+    if hh.bytes().all(|b| b.is_ascii_digit()) {
+        Some(format!("{hh}:00"))
+    } else {
+        None
+    }
+}
+
+fn hourly_start_index(times: &[Value], current_time: Option<&str>) -> usize {
+    let Some(cur_hour_prefix) = current_time.and_then(|t| t.get(..13)) else {
+        return 0;
+    };
+    times
+        .iter()
+        .position(|v| {
+            v.as_str()
+                .and_then(|s| s.get(..13))
+                .is_some_and(|prefix| prefix >= cur_hour_prefix)
+        })
+        .unwrap_or(0)
+}
+
+/// Pure parser turning an Open-Meteo `/v1/forecast` JSON response into a [`WeatherSnapshot`].
+pub fn parse_open_meteo_json(
+    raw: &Value,
+    location_name: &str,
+    fahrenheit: bool,
+    now_ms: u64,
+) -> Result<WeatherSnapshot, String> {
+    let current = raw
+        .get("current")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing 'current' object in Open-Meteo payload".to_string())?;
+
+    let temperature = current
+        .get("temperature_2m")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "missing 'current.temperature_2m' in Open-Meteo payload".to_string())?;
+
+    let is_day = current
+        .get("is_day")
+        .and_then(json_bool_or_int)
+        .unwrap_or(true);
+    let current_code = current
+        .get("weather_code")
+        .or_else(|| current.get("weathercode"))
+        .and_then(json_u32)
+        .unwrap_or(0);
+    let condition = wmo_code_to_condition(current_code, is_day).to_string();
+
+    let feels_like = current.get("apparent_temperature").and_then(Value::as_f64);
+    let humidity = current
+        .get("relative_humidity_2m")
+        .and_then(json_u8_percent);
+    let wind_speed = current
+        .get("wind_speed_10m")
+        .or_else(|| current.get("windspeed_10m"))
+        .and_then(Value::as_f64);
+    let current_time = current.get("time").and_then(Value::as_str);
+
+    let mut hourly = Vec::new();
+    if let Some(hourly_obj) = raw.get("hourly").and_then(Value::as_object)
+        && let Some(times) = hourly_obj.get("time").and_then(Value::as_array)
+    {
+        let temps = hourly_obj.get("temperature_2m").and_then(Value::as_array);
+        let probs = hourly_obj
+            .get("precipitation_probability")
+            .and_then(Value::as_array);
+        let codes = hourly_obj
+            .get("weather_code")
+            .or_else(|| hourly_obj.get("weathercode"))
+            .and_then(Value::as_array);
+        let day_flags = hourly_obj.get("is_day").and_then(Value::as_array);
+
+        let start = hourly_start_index(times, current_time);
+        for (offset, idx) in (start..times.len()).take(24).enumerate() {
+            let Some(temp) = temps.and_then(|arr| arr.get(idx)).and_then(Value::as_f64) else {
+                continue;
+            };
+            let h_is_day = day_flags
+                .and_then(|arr| arr.get(idx))
+                .and_then(json_bool_or_int)
+                .unwrap_or(is_day);
+            let h_code = codes
+                .and_then(|arr| arr.get(idx))
+                .and_then(json_u32)
+                .unwrap_or(current_code);
+            let h_prob = probs
+                .and_then(|arr| arr.get(idx))
+                .and_then(json_u8_percent);
+            let time_label = if offset == 0 {
+                "Now".to_string()
+            } else {
+                times[idx]
+                    .as_str()
+                    .and_then(extract_hour_label)
+                    .unwrap_or_else(|| format!("+{offset}h"))
+            };
+
+            hourly.push(HourlyForecast {
+                time_label,
+                condition: wmo_code_to_condition(h_code, h_is_day).to_string(),
+                is_day: h_is_day,
+                temperature: temp,
+                precipitation_probability: h_prob,
+            });
+        }
+    }
+
+    let mut daily = Vec::new();
+    let mut sunrise = None;
+    let mut sunset = None;
+    let mut uv_index = None;
+
+    if let Some(daily_obj) = raw.get("daily").and_then(Value::as_object) {
+        sunrise = daily_obj
+            .get("sunrise")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .and_then(extract_hh_mm);
+        sunset = daily_obj
+            .get("sunset")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .and_then(extract_hh_mm);
+        uv_index = daily_obj
+            .get("uv_index_max")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_f64);
+
+        if let Some(dates) = daily_obj.get("time").and_then(Value::as_array) {
+            let codes = daily_obj
+                .get("weather_code")
+                .or_else(|| daily_obj.get("weathercode"))
+                .and_then(Value::as_array);
+            let highs = daily_obj
+                .get("temperature_2m_max")
+                .and_then(Value::as_array);
+            let lows = daily_obj
+                .get("temperature_2m_min")
+                .and_then(Value::as_array);
+            let probs = daily_obj
+                .get("precipitation_probability_max")
+                .and_then(Value::as_array);
+            let sums = daily_obj
+                .get("precipitation_sum")
+                .and_then(Value::as_array);
+
+            for idx in 0..dates.len().min(7) {
+                let Some(date) = dates[idx].as_str() else {
+                    continue;
+                };
+                let Some(high) = highs.and_then(|arr| arr.get(idx)).and_then(Value::as_f64) else {
+                    continue;
+                };
+                let Some(low) = lows.and_then(|arr| arr.get(idx)).and_then(Value::as_f64) else {
+                    continue;
+                };
+                let d_code = codes
+                    .and_then(|arr| arr.get(idx))
+                    .and_then(json_u32)
+                    .unwrap_or(0);
+                let d_prob = probs
+                    .and_then(|arr| arr.get(idx))
+                    .and_then(json_u8_percent);
+                let d_mm = sums.and_then(|arr| arr.get(idx)).and_then(Value::as_f64);
+
+                daily.push(DailyForecast {
+                    date: sanitize_text(date, 32),
+                    condition: wmo_code_to_condition(d_code, true).to_string(),
+                    high,
+                    low,
+                    precipitation_probability: d_prob,
+                    precipitation_mm: d_mm,
+                });
+            }
+        }
+    }
+
+    if uv_index.is_none() {
+        uv_index = current.get("uv_index").and_then(Value::as_f64);
+    }
+
+    let clean_loc = sanitize_text(location_name.trim(), 64);
+    let location = if clean_loc.is_empty() {
+        "Home".to_string()
+    } else {
+        clean_loc
+    };
+
+    let mut snap = WeatherSnapshot {
+        location,
+        condition,
+        is_day,
+        temperature,
+        feels_like,
+        unit: if fahrenheit { "°F" } else { "°C" }.to_string(),
+        humidity,
+        wind_speed,
+        wind_unit: if fahrenheit { "mph" } else { "km/h" }.to_string(),
+        uv_index,
+        sunrise,
+        sunset,
+        summary: String::new(),
+        hourly,
+        daily,
+        source: "open_meteo".to_string(),
+        fetched_at_epoch_ms: now_ms,
+    };
+    snap.summary = snap.build_summary();
+    Ok(snap)
+}
+
+/// Pluggable weather data provider.
+#[async_trait]
+pub trait WeatherProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn priority(&self) -> u8;
+    async fn fetch(&self) -> Result<WeatherSnapshot, String>;
+}
+
+/// Open-Meteo HTTPS forecast provider (zero API key required).
+#[derive(Debug, Clone)]
+pub struct OpenMeteoWeatherProvider {
+    id: String,
+    priority: u8,
+    latitude: f64,
+    longitude: f64,
+    location_name: String,
+    fahrenheit: bool,
+}
+
+impl OpenMeteoWeatherProvider {
+    pub fn new(
+        id: impl Into<String>,
+        priority: u8,
+        latitude: f64,
+        longitude: f64,
+        location_name: impl Into<String>,
+        fahrenheit: bool,
+    ) -> Self {
+        let raw_id = id.into();
+        let id = if raw_id.trim().is_empty() {
+            "open_meteo".to_string()
+        } else {
+            raw_id
+        };
+        let raw_loc = location_name.into();
+        let location_name = if raw_loc.trim().is_empty() {
+            "Home".to_string()
+        } else {
+            raw_loc
+        };
+        Self {
+            id,
+            priority,
+            latitude,
+            longitude,
+            location_name,
+            fahrenheit,
+        }
+    }
+}
+
+#[async_trait]
+impl WeatherProvider for OpenMeteoWeatherProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn priority(&self) -> u8 {
+        self.priority
+    }
+
+    async fn fetch(&self) -> Result<WeatherSnapshot, String> {
+        if !self.latitude.is_finite() || !(-90.0..=90.0).contains(&self.latitude) {
+            return Err("invalid latitude for Open-Meteo provider".to_string());
+        }
+        if !self.longitude.is_finite() || !(-180.0..=180.0).contains(&self.longitude) {
+            return Err("invalid longitude for Open-Meteo provider".to_string());
+        }
+
+        ensure_rustls_crypto_provider();
+        let client = Client::builder()
+            .timeout(WEATHER_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| format!("failed to build weather HTTP client: {e}"))?;
+
+        let mut query: Vec<(&str, String)> = vec![
+            ("latitude", self.latitude.to_string()),
+            ("longitude", self.longitude.to_string()),
+            (
+                "current",
+                "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m".to_string(),
+            ),
+            (
+                "hourly",
+                "temperature_2m,precipitation_probability,weather_code,is_day".to_string(),
+            ),
+            (
+                "daily",
+                "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max".to_string(),
+            ),
+            ("timezone", "auto".to_string()),
+            ("forecast_days", "7".to_string()),
+        ];
+        if self.fahrenheit {
+            query.push(("temperature_unit", "fahrenheit".to_string()));
+            query.push(("wind_speed_unit", "mph".to_string()));
+        }
+
+        let resp = client
+            .get(OPEN_METEO_ENDPOINT)
+            .query(&query)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("Open-Meteo request failed: {e}"))?;
+
+        let bytes = read_bounded_bytes(resp, MAX_WEATHER_RESPONSE_BYTES).await?;
+        let raw: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid Open-Meteo JSON payload: {e}"))?;
+        parse_open_meteo_json(&raw, &self.location_name, self.fahrenheit, now_epoch_ms())
+    }
+}
+
+/// Generic HTTP+JSON weather plugin provider (`[[quack.weather.sources]]` with `type = "http_plugin"`).
+#[derive(Debug, Clone)]
+pub struct HttpPluginWeatherProvider {
+    id: String,
+    priority: u8,
+    endpoint: String,
+    auth_env: Option<String>,
+}
+
+impl HttpPluginWeatherProvider {
+    pub fn new(
+        id: impl Into<String>,
+        priority: u8,
+        endpoint: impl Into<String>,
+        auth_env: Option<String>,
+    ) -> Self {
+        let raw_id = id.into();
+        let id = if raw_id.trim().is_empty() {
+            "http_plugin".to_string()
+        } else {
+            raw_id
+        };
+        Self {
+            id,
+            priority,
+            endpoint: endpoint.into(),
+            auth_env,
+        }
+    }
+}
+
+#[async_trait]
+impl WeatherProvider for HttpPluginWeatherProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn priority(&self) -> u8 {
+        self.priority
+    }
+
+    async fn fetch(&self) -> Result<WeatherSnapshot, String> {
+        let url = Url::parse(self.endpoint.trim())
+            .map_err(|_| "invalid http_plugin weather endpoint URL".to_string())?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("http_plugin weather endpoint must use http or https".to_string());
+        }
+
+        ensure_rustls_crypto_provider();
+        let client = Client::builder()
+            .timeout(WEATHER_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| format!("failed to build weather HTTP client: {e}"))?;
+
+        let mut req = client.get(url);
+        if let Some(env_key) = self
+            .auth_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            let token = std::env::var(env_key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("missing weather auth env var {env_key}"))?;
+            req = req.bearer_auth(token);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("http_plugin weather request failed: {e}"))?;
+
+        let bytes = read_bounded_bytes(resp, MAX_WEATHER_RESPONSE_BYTES).await?;
+        let mut snap: WeatherSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid http_plugin weather snapshot JSON: {e}"))?;
+        if snap.summary.trim().is_empty() {
+            snap.summary = snap.build_summary();
+        }
+        if snap.fetched_at_epoch_ms == 0 {
+            snap.fetched_at_epoch_ms = now_epoch_ms();
+        }
+        Ok(snap)
+    }
+}
+
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(format!("weather response exceeds {max_bytes} byte limit"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading weather response body: {e}"))?
+    {
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(format!("weather response exceeds {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn is_fahrenheit_unit(unit: Option<&str>) -> bool {
+    unit.map(str::trim).is_some_and(|u| {
+        u.eq_ignore_ascii_case("fahrenheit")
+            || u.eq_ignore_ascii_case("imperial")
+            || u.eq_ignore_ascii_case("°f")
+            || u.eq_ignore_ascii_case("f")
+    })
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Priority-ordered weather service with snapshot cache (held in `RuntimeContext`).
+pub struct WeatherService {
+    config: WeatherConfig,
+    providers: Vec<Arc<dyn WeatherProvider>>,
+    cached: RwLock<Option<WeatherSnapshot>>,
+}
+
+impl fmt::Debug for WeatherService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WeatherService")
+            .field("config", &self.config)
+            .field("provider_count", &self.providers.len())
+            .field("has_cached_snapshot", &self.snapshot().is_some())
+            .finish()
+    }
+}
+
+impl WeatherService {
+    /// Build a [`WeatherService`] from declarative config, instantiating enabled pull providers.
+    pub fn new(config: WeatherConfig) -> Self {
+        let mut providers: Vec<Arc<dyn WeatherProvider>> = Vec::new();
+        for source in config.sources.iter().filter(|s| s.enabled()) {
+            match source {
+                WeatherSourceConfig::OpenMeteo {
+                    id,
+                    label,
+                    priority,
+                    latitude,
+                    longitude,
+                    location_name,
+                    unit,
+                    ..
+                } => {
+                    let loc = location_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let l = label.trim();
+                            (!l.is_empty()).then_some(l)
+                        })
+                        .unwrap_or("Home");
+                    providers.push(Arc::new(OpenMeteoWeatherProvider::new(
+                        id,
+                        *priority,
+                        *latitude,
+                        *longitude,
+                        loc,
+                        is_fahrenheit_unit(unit.as_deref()),
+                    )));
+                }
+                WeatherSourceConfig::HttpPlugin {
+                    id,
+                    priority,
+                    endpoint,
+                    auth_env,
+                    ..
+                } => {
+                    providers.push(Arc::new(HttpPluginWeatherProvider::new(
+                        id,
+                        *priority,
+                        endpoint,
+                        auth_env.clone(),
+                    )));
+                }
+                WeatherSourceConfig::HomeAssistant { .. } => {
+                    // Home Assistant updates are pushed into the cache via `set_snapshot`.
+                }
+            }
+        }
+        Self::with_providers(config, providers)
+    }
+
+    /// Build a [`WeatherService`] with explicit providers (useful for testing priority/fallback).
+    pub fn with_providers(
+        config: WeatherConfig,
+        mut providers: Vec<Arc<dyn WeatherProvider>>,
+    ) -> Self {
+        providers.sort_by_key(|p| p.priority());
+        Self {
+            config,
+            providers,
+            cached: RwLock::new(None),
+        }
+    }
+
+    pub fn config(&self) -> &WeatherConfig {
+        &self.config
+    }
+
+    pub fn has_configured_sources(&self) -> bool {
+        self.config.sources.iter().any(WeatherSourceConfig::enabled) || !self.providers.is_empty()
+    }
+
+    pub fn snapshot(&self) -> Option<WeatherSnapshot> {
+        self.cached
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Store a weather snapshot in the cache (e.g. from HA WebSocket bridge or QA demo seed).
+    pub fn set_snapshot(&self, snap: WeatherSnapshot) {
+        *self.cached.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+    }
+
+    pub fn clear_snapshot(&self) {
+        *self.cached.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Query enabled providers ordered by `priority` ascending, caching and returning the first
+    /// successful snapshot.
+    pub async fn refresh(&self) -> Result<WeatherSnapshot, String> {
+        if self.providers.is_empty() {
+            return Err("no weather providers configured".to_string());
+        }
+
+        let mut ordered = self.providers.clone();
+        ordered.sort_by_key(|p| p.priority());
+
+        let mut errors = Vec::new();
+        for provider in ordered {
+            match provider.fetch().await {
+                Ok(snap) => {
+                    self.set_snapshot(snap.clone());
+                    return Ok(snap);
+                }
+                Err(err) => errors.push(format!("{}: {err}", provider.id())),
+            }
+        }
+
+        Err(format!("all weather providers failed: {}", errors.join("; ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct StubProvider {
+        id: &'static str,
+        priority: u8,
+        result: Result<WeatherSnapshot, String>,
+    }
+
+    #[async_trait]
+    impl WeatherProvider for StubProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn priority(&self) -> u8 {
+            self.priority
+        }
+
+        async fn fetch(&self) -> Result<WeatherSnapshot, String> {
+            self.result.clone()
+        }
+    }
+
+    #[test]
+    fn wmo_code_to_condition_maps_day_night_and_precipitation() {
+        assert_eq!(wmo_code_to_condition(0, true), "sunny");
+        assert_eq!(wmo_code_to_condition(0, false), "clear-night");
+        assert_eq!(wmo_code_to_condition(1, true), "partlycloudy");
+        assert_eq!(wmo_code_to_condition(2, false), "partlycloudy");
+        assert_eq!(wmo_code_to_condition(3, true), "cloudy");
+        assert_eq!(wmo_code_to_condition(45, true), "fog");
+        assert_eq!(wmo_code_to_condition(48, false), "fog");
+        assert_eq!(wmo_code_to_condition(51, true), "rainy");
+        assert_eq!(wmo_code_to_condition(63, false), "rainy");
+        assert_eq!(wmo_code_to_condition(80, true), "rainy");
+        assert_eq!(wmo_code_to_condition(65, true), "pouring");
+        assert_eq!(wmo_code_to_condition(82, false), "pouring");
+        assert_eq!(wmo_code_to_condition(71, true), "snowy");
+        assert_eq!(wmo_code_to_condition(86, false), "snowy");
+        assert_eq!(wmo_code_to_condition(95, true), "lightning");
+        assert_eq!(wmo_code_to_condition(96, true), "lightning-rainy");
+        assert_eq!(wmo_code_to_condition(99, false), "lightning-rainy");
+        assert_eq!(wmo_code_to_condition(123, true), "cloudy");
+    }
+
+    #[test]
+    fn parse_open_meteo_json_parses_fixture_payload() {
+        let mut hourly_times = Vec::new();
+        let mut hourly_temps = Vec::new();
+        let mut hourly_probs = Vec::new();
+        let mut hourly_codes = Vec::new();
+        let mut hourly_day = Vec::new();
+        for h in 0..48 {
+            let day = 1 + (h / 24);
+            let hour = h % 24;
+            hourly_times.push(format!("2026-04-{day:02}T{hour:02}:00"));
+            hourly_temps.push(15.0 + (hour as f64) * 0.4);
+            // Make hour 17:00 rainy (index 17)
+            let (prob, code) = if h == 17 { (75, 61) } else { (15, 2) };
+            hourly_probs.push(prob);
+            hourly_codes.push(code);
+            hourly_day.push(if (6..20).contains(&hour) { 1 } else { 0 });
+        }
+
+        let payload = json!({
+            "current": {
+                "time": "2026-04-01T14:15",
+                "temperature_2m": 21.4,
+                "relative_humidity_2m": 54,
+                "apparent_temperature": 21.0,
+                "is_day": 1,
+                "weather_code": 2,
+                "wind_speed_10m": 13.8
+            },
+            "hourly": {
+                "time": hourly_times,
+                "temperature_2m": hourly_temps,
+                "precipitation_probability": hourly_probs,
+                "weather_code": hourly_codes,
+                "is_day": hourly_day
+            },
+            "daily": {
+                "time": [
+                    "2026-04-01", "2026-04-02", "2026-04-03", "2026-04-04",
+                    "2026-04-05", "2026-04-06", "2026-04-07", "2026-04-08"
+                ],
+                "weather_code": [2, 61, 3, 0, 1, 80, 0, 0],
+                "temperature_2m_max": [23.2, 19.0, 18.5, 24.0, 22.1, 17.8, 25.0, 26.0],
+                "temperature_2m_min": [14.8, 13.0, 12.2, 14.1, 13.5, 11.9, 15.0, 15.5],
+                "sunrise": ["2026-04-01T06:42"],
+                "sunset": ["2026-04-01T19:18"],
+                "uv_index_max": [6.3, 4.1, 3.0, 7.2, 6.0, 2.5, 7.5, 8.0],
+                "precipitation_sum": [1.2, 8.4, 0.0, 0.0, 0.0, 5.1, 0.0, 0.0],
+                "precipitation_probability_max": [75, 85, 20, 5, 10, 70, 5, 5]
+            }
+        });
+
+        let snap = parse_open_meteo_json(&payload, "Home", false, 1_775_000_000_000)
+            .expect("open-meteo payload parses");
+
+        assert_eq!(snap.location, "Home");
+        assert_eq!(snap.condition, "partlycloudy");
+        assert!(snap.is_day);
+        assert!((snap.temperature - 21.4).abs() < f64::EPSILON);
+        assert_eq!(snap.feels_like, Some(21.0));
+        assert_eq!(snap.unit, "°C");
+        assert_eq!(snap.humidity, Some(54));
+        assert_eq!(snap.wind_speed, Some(13.8));
+        assert_eq!(snap.wind_unit, "km/h");
+        assert_eq!(snap.uv_index, Some(6.3));
+        assert_eq!(snap.sunrise.as_deref(), Some("06:42"));
+        assert_eq!(snap.sunset.as_deref(), Some("19:18"));
+        assert_eq!(snap.source, "open_meteo");
+        assert_eq!(snap.fetched_at_epoch_ms, 1_775_000_000_000);
+
+        assert_eq!(snap.hourly.len(), 24);
+        assert_eq!(snap.hourly[0].time_label, "Now");
+        assert_eq!(snap.hourly[1].time_label, "15:00");
+        assert_eq!(snap.hourly[3].time_label, "17:00");
+        assert_eq!(snap.hourly[3].condition, "rainy");
+        assert_eq!(snap.hourly[3].precipitation_probability, Some(75));
+
+        assert_eq!(snap.daily.len(), 7);
+        assert_eq!(snap.daily[0].date, "2026-04-01");
+        assert_eq!(snap.daily[1].condition, "rainy");
+        assert_eq!(snap.daily[1].precipitation_mm, Some(8.4));
+
+        assert!(snap.rain_expected_soon());
+        assert_eq!(snap.summary, "Rain likely around 17:00 · High 23°, Low 15°");
+    }
+
+    #[test]
+    fn weather_config_toml_deserializes_all_sources_and_clamps_interval() {
+        let raw_toml = r#"
+            refresh_interval_secs = 10
+
+            [[sources]]
+            type = "open_meteo"
+            id = "om-main"
+            label = "Garden"
+            priority = 10
+            latitude = 32.0853
+            longitude = 34.7818
+            location_name = "Home"
+            unit = "celsius"
+
+            [[sources]]
+            type = "home_assistant"
+            id = "ha-weather"
+            priority = 20
+            entity_id = "weather.forecast_home"
+            location_name = "Home"
+
+            [[sources]]
+            type = "http_plugin"
+            id = "local-station"
+            enabled = false
+            priority = 30
+            endpoint = "http://127.0.0.1:8088/weather"
+            auth_env = "QUACK_WEATHER_TOKEN"
+        "#;
+
+        let cfg: WeatherConfig = toml::from_str(raw_toml).expect("valid WeatherConfig TOML");
+        assert_eq!(cfg.refresh_interval_secs, 60);
+        assert_eq!(cfg.effective_refresh_interval_secs(), 60);
+        assert_eq!(cfg.sources.len(), 3);
+
+        match &cfg.sources[0] {
+            WeatherSourceConfig::OpenMeteo {
+                id,
+                enabled,
+                priority,
+                latitude,
+                longitude,
+                ..
+            } => {
+                assert_eq!(id, "om-main");
+                assert!(*enabled);
+                assert_eq!(*priority, 10);
+                assert!((*latitude - 32.0853).abs() < 1e-6);
+                assert!((*longitude - 34.7818).abs() < 1e-6);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        assert!(matches!(
+            cfg.sources[1],
+            WeatherSourceConfig::HomeAssistant { .. }
+        ));
+        assert!(matches!(
+            cfg.sources[2],
+            WeatherSourceConfig::HttpPlugin { enabled: false, .. }
+        ));
+
+        let json_cfg: WeatherConfig =
+            serde_json::from_str(r#"{"refresh_interval_secs": 120000}"#).expect("JSON clamp");
+        assert_eq!(json_cfg.refresh_interval_secs, MAX_WEATHER_REFRESH_SECS);
+        assert_eq!(WeatherConfig::default().refresh_interval_secs, 900);
+    }
+
+    #[tokio::test]
+    async fn weather_service_refresh_respects_priority_and_falls_back() {
+        let failing_primary = Arc::new(StubProvider {
+            id: "primary",
+            priority: 10,
+            result: Err("timeout".to_string()),
+        });
+        let backup_snap = WeatherSnapshot::demo_for_condition("sunny", true);
+        let succeeding_backup = Arc::new(StubProvider {
+            id: "backup",
+            priority: 20,
+            result: Ok(backup_snap.clone()),
+        });
+        let lower_priority = Arc::new(StubProvider {
+            id: "tertiary",
+            priority: 50,
+            result: Ok(WeatherSnapshot::demo_for_condition("cloudy", true)),
+        });
+
+        // Deliberately pass providers out of priority order.
+        let svc = WeatherService::with_providers(
+            WeatherConfig::default(),
+            vec![lower_priority, succeeding_backup, failing_primary],
+        );
+        assert!(svc.has_configured_sources());
+        assert!(svc.snapshot().is_none());
+
+        let fetched = svc.refresh().await.expect("backup succeeds");
+        assert_eq!(fetched.condition, "sunny");
+        assert_eq!(svc.snapshot(), Some(backup_snap));
+
+        svc.clear_snapshot();
+        assert!(svc.snapshot().is_none());
+
+        let manual = WeatherSnapshot::demo_for_condition("fog", true);
+        svc.set_snapshot(manual.clone());
+        assert_eq!(svc.snapshot(), Some(manual));
+    }
+
+    #[test]
+    fn demo_for_condition_covers_all_key_conditions() {
+        let cases = [
+            ("sunny", true, false),
+            ("clear-night", false, false),
+            ("partlycloudy", true, false),
+            ("cloudy", true, false),
+            ("rainy", true, true),
+            ("pouring", true, true),
+            ("snowy", true, true),
+            ("lightning-rainy", false, true),
+            ("fog", true, false),
+        ];
+
+        for (cond, is_day, expected_rain) in cases {
+            let snap = WeatherSnapshot::demo_for_condition(cond, is_day);
+            assert_eq!(snap.location, "Home");
+            assert_eq!(snap.condition, cond);
+            assert_eq!(snap.is_day, is_day);
+            assert_eq!(snap.hourly.len(), 12);
+            assert_eq!(snap.daily.len(), 7);
+            assert_eq!(snap.hourly[0].time_label, "Now");
+            assert!(!snap.summary.is_empty());
+            assert_eq!(snap.rain_expected_soon(), expected_rain, "cond={cond}");
+        }
+
+        let default_demo = WeatherSnapshot::demo();
+        assert_eq!(default_demo.condition, "partlycloudy");
+        assert!(default_demo.is_day);
+    }
+}

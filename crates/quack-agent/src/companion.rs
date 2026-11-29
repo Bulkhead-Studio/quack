@@ -136,6 +136,9 @@ const ALLOWED_COMPANION_TOOLS: &[&str] = &[
     "link.sync",
     "link.unlink",
     "link.set_shared_albums",
+    "weather.get",
+    "weather.show",
+    "events.recent",
 ];
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);

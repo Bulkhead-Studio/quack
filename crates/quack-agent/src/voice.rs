@@ -1793,14 +1793,14 @@ mod tests {
         )
         .unwrap();
 
-        // 1. No-HA runtime: facade exposes 18 consolidated tools (<= MAX_FACADE_SCHEMA_BYTES),
-        //    omitting home_control, agent_turn, device_diagnostics, device_snapshot, and screensaver_*.
+        // 1. No-HA runtime: facade exposes 19 consolidated tools (<= MAX_FACADE_SCHEMA_BYTES),
+        //    omitting home_control, agent_turn, device_diagnostics, device_snapshot, events_*, and screensaver_*.
         let mut cfg = QuackRuntimeConfig::new(dir.path().join("no_ha"));
         cfg.characters_dir = Some(chars_dir.clone());
         let rt_no_ha = QuackRuntime::new(cfg).unwrap();
         let facade_defs = voice_tool_definitions(&rt_no_ha);
         let facade_metrics = crate::voice_facade::measure_tool_definitions(&facade_defs);
-        assert_eq!(facade_metrics.tool_count, 18);
+        assert_eq!(facade_metrics.tool_count, 19);
         assert!(
             facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
             "facade schema too large: {} > {}",
@@ -1818,6 +1818,7 @@ mod tests {
             "character",
             "device_control",
             "app_open",
+            "weather",
             "media_stop",
             "clock_now",
             "calendar_next",
@@ -1871,6 +1872,10 @@ mod tests {
         assert!(
             !names.iter().any(|n| n.starts_with("screensaver_")),
             "granular screensaver_* tools must be hidden from FamilyVoice: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.starts_with("events_")),
+            "granular events_* tools must be hidden from FamilyVoice: {names:?}"
         );
         assert!(!names.contains(&"agent_turn"));
         assert!(!names.contains(&"device_diagnostics"));
@@ -1949,14 +1954,14 @@ mod tests {
         assert_eq!(ph.output["matched_album"], "Landscapes");
         assert_eq!(ph.output["slide"]["primary"]["album_id"], "demo-landscapes");
 
-        // 2. With HA configured: facade exposes 19 tools including `home_control` & `family`,
+        // 2. With HA configured: facade exposes 20 tools including `home_control` & `family`,
         //    and granular generator exposes `home_set`, while `agent_turn` stays omitted.
         let mut cfg_ha = QuackRuntimeConfig::new(dir.path().join("with_ha"));
         cfg_ha.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
         let rt_ha = QuackRuntime::new(cfg_ha).unwrap();
         let ha_facade_defs = voice_tool_definitions(&rt_ha);
         let ha_facade_metrics = crate::voice_facade::measure_tool_definitions(&ha_facade_defs);
-        assert_eq!(ha_facade_metrics.tool_count, 19);
+        assert_eq!(ha_facade_metrics.tool_count, 20);
         assert!(
             ha_facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
             "HA facade schema too large: {} > {}",

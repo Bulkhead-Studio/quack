@@ -1599,7 +1599,7 @@ mod tests {
         );
         assert!(report.policy_parity_ok);
         assert!(report.total >= 24);
-        assert_eq!(report.facade_metrics.tool_count, 19);
+        assert_eq!(report.facade_metrics.tool_count, 20);
         assert!(
             report.facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
             "facade schema {} > {}",

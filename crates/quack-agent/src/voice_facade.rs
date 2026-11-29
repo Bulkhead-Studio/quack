@@ -98,12 +98,12 @@ pub fn measure_tool_definitions(defs: &[ToolDefinition]) -> VoiceToolMetrics {
     }
 }
 
-/// Build the consolidated Gemini Live `ToolDefinition` list (18 with HA, 17 without HA).
+/// Build the consolidated Gemini Live `ToolDefinition` list (20 with HA, 19 without HA).
 ///
 /// All parameter schemas strictly conform to Gemini Live's JSON Schema subset (no `oneOf`,
 /// `anyOf`, `allOf`, `additionalProperties`, `$schema`, or `default`; `enum` only on strings).
 pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(18);
+    let mut defs = Vec::with_capacity(20);
 
     defs.push(
         ToolDefinition::new("sounds")
@@ -112,9 +112,9 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["play", "replay", "different", "close", "create"] },
-                    "subject": { "type": "string", "description": "Subject in English, e.g. duck, lion." },
-                    "qualifier": { "type": "string", "description": "Optional variation." },
-                    "lang": { "type": "string", "description": "Optional ISO language tag." }
+                    "subject": { "type": "string", "description": "Subject in English, e.g. duck." },
+                    "qualifier": { "type": "string", "description": "Variation." },
+                    "lang": { "type": "string", "description": "ISO language tag." }
                 },
                 "required": ["action"]
             })),
@@ -127,7 +127,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["play", "pause", "resume", "next", "previous", "stop", "lyrics"] },
-                    "query": { "type": "string", "description": "Song/artist/playlist, or show/hide/toggle for lyrics." },
+                    "query": { "type": "string", "description": "Song/artist/playlist, or show/hide for lyrics." },
                     "provider": { "type": "string", "description": "spotify, youtube_music, apple_music, youtube." }
                 },
                 "required": ["action"]
@@ -141,7 +141,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "close"] },
-                    "query": { "type": "string", "description": "Search query or video topic." }
+                    "query": { "type": "string", "description": "Query or topic." }
                 },
                 "required": ["action"]
             })),
@@ -154,8 +154,8 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["show", "open", "mute", "unmute", "close"] },
-                    "camera": { "type": "string", "description": "Camera name or ID." },
-                    "layout": { "type": "integer", "description": "Tile count 1 to 4." }
+                    "camera": { "type": "string", "description": "Camera name/ID." },
+                    "layout": { "type": "integer", "description": "Tile count 1-4." }
                 },
                 "required": ["action"]
             })),
@@ -168,7 +168,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["show", "hide", "undo", "next", "previous", "close"] },
-                    "album": { "type": "string", "description": "Album name or 'all'." },
+                    "album": { "type": "string", "description": "Album or 'all'." },
                     "mode": { "type": "string", "enum": ["memories", "diptych", "classic"] }
                 },
                 "required": ["action"]
@@ -178,15 +178,15 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.home_configured() {
         defs.push(
             ToolDefinition::new("home_control")
-                .with_description("Read or control allowlisted smart-home devices and scenes.")
+                .with_description("Read or control smart-home devices and scenes.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["set", "scene", "list", "get"] },
-                        "entity_id": { "type": "string", "description": "Entity ID, e.g. light.kitchen." },
+                        "entity_id": { "type": "string", "description": "e.g. light.kitchen" },
                         "command": { "type": "string", "description": "on, off, toggle, set_temperature, set_percentage, set_position, set_hvac_mode." },
-                        "value": { "type": "string", "description": "Command value, e.g. brightness, temperature, mode." },
-                        "scene": { "type": "string", "description": "Scene ID for action=scene." }
+                        "value": { "type": "string", "description": "e.g. brightness, temperature, mode" },
+                        "scene": { "type": "string", "description": "Scene ID." }
                     },
                     "required": ["action"]
                 })),
@@ -200,9 +200,9 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["set", "list", "cancel"] },
-                    "duration_secs": { "type": "integer", "description": "Timer duration in seconds." },
-                    "label": { "type": "string", "description": "Optional timer label." },
-                    "id": { "type": "string", "description": "Timer ID or label to cancel." }
+                    "duration_secs": { "type": "integer", "description": "Duration in seconds." },
+                    "label": { "type": "string", "description": "Label." },
+                    "id": { "type": "string", "description": "Timer ID or label." }
                 },
                 "required": ["action"]
             })),
@@ -215,10 +215,10 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["set", "list", "create"] },
-                    "id": { "type": "string", "description": "Character ID." },
-                    "name": { "type": "string", "description": "Character name." },
-                    "visible": { "type": "boolean", "description": "Show or hide character." },
-                    "prompt": { "type": "string", "description": "Style prompt for creation." }
+                    "id": { "type": "string", "description": "ID." },
+                    "name": { "type": "string", "description": "Name." },
+                    "visible": { "type": "boolean", "description": "Show/hide." },
+                    "prompt": { "type": "string", "description": "Style prompt." }
                 },
                 "required": ["action"]
             })),
@@ -231,8 +231,8 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["volume", "brightness", "focus", "orientation", "status", "undo"] },
-                    "level": { "type": "integer", "description": "Level 0..100 for volume/brightness." },
-                    "mode": { "type": "string", "description": "Focus mode: off, do_not_disturb, sleep." },
+                    "level": { "type": "integer", "description": "Level 0..100." },
+                    "mode": { "type": "string", "description": "off, do_not_disturb, sleep." },
                     "orientation": { "type": "string", "enum": ["auto", "landscape", "portrait"] }
                 },
                 "required": ["action"]
@@ -247,10 +247,21 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "properties": {
                     "app": {
                         "type": "string",
-                        "enum": ["clock", "apps", "sounds", "home", "youtube", "airplay", "photos", "cameras", "play", "settings", "timers"]
+                        "enum": ["clock", "apps", "sounds", "home", "youtube", "airplay", "photos", "cameras", "weather", "play", "settings", "timers"]
                     }
                 },
                 "required": ["app"]
+            })),
+    );
+
+    defs.push(
+        ToolDefinition::new("weather")
+            .with_description("Get current weather and forecast, and optionally open the Weather screen.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["get", "show"] }
+                }
             })),
     );
 
@@ -279,7 +290,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "cancel"] },
-                    "job_id": { "type": "string", "description": "Job ID to cancel." }
+                    "job_id": { "type": "string", "description": "Job ID." }
                 },
                 "required": ["action"]
             })),
@@ -287,17 +298,17 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_show")
-            .with_description("Show or update an interactive visual quiz, game, or story on Play.")
+            .with_description("Show/update an interactive quiz, game, or story on Play.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "brief": { "type": "string", "description": "What to show or update." },
+                    "brief": { "type": "string", "description": "Topic/brief." },
                     "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"] },
-                    "pack_id": { "type": "string", "description": "Saved Play pack ID to reopen." },
-                    "lang": { "type": "string", "description": "Language tag." },
-                    "update_current": { "type": "boolean", "description": "Update active canvas in place." },
-                    "save_title": { "type": "string", "description": "Optional title to save pack." }
+                    "pack_id": { "type": "string", "description": "Saved pack ID." },
+                    "lang": { "type": "string", "description": "Lang tag." },
+                    "update_current": { "type": "boolean", "description": "Update in place." },
+                    "save_title": { "type": "string", "description": "Save title." }
                 },
                 "required": ["brief"]
             })),
@@ -305,11 +316,11 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_interact")
-            .with_description("Send a command or answer to the active Play canvas.")
+            .with_description("Send a command/answer to active Play canvas.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Command name, e.g. answer, next, flip, hint." },
+                    "command": { "type": "string", "description": "e.g. answer, next, flip, hint" },
                     "args": {
                         "type": "object",
                         "properties": {
@@ -317,7 +328,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                             "value": { "type": "string" }
                         }
                     },
-                    "round_id": { "type": "integer", "description": "Optional round identifier." }
+                    "round_id": { "type": "integer", "description": "Round ID." }
                 },
                 "required": ["command"]
             })),
@@ -331,7 +342,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("family")
-            .with_description("Check birthdays/events, add a birthday, send or dismiss family notes, or check linked units.")
+            .with_description("Birthdays/events, family notes, or linked units.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -353,7 +364,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("conversation_end")
-            .with_description("End the voice conversation when the user says goodbye.")
+            .with_description("End conversation on goodbye.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
@@ -741,6 +752,17 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             }
         }
         "app_open" => Ok(("app.open".into(), strip_confirmed(args))),
+        "weather" => {
+            let obj = as_object_clean(args)?;
+            let action = non_empty_str(&obj, "action")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "show".to_string());
+            match action.as_str() {
+                "get" => Ok(("weather.get".into(), json!({}))),
+                "show" => Ok(("weather.show".into(), json!({}))),
+                other => Err(format!("unsupported weather action '{other}'")),
+            }
+        }
         "media_stop" => Ok(("media.stop".into(), json!({}))),
         "clock_now" => Ok(("clock.now".into(), json!({}))),
         "calendar_next" => Ok(("calendar.next".into(), json!({}))),
@@ -930,11 +952,12 @@ mod tests {
 
         let rt_no_ha = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("no_ha"))).unwrap();
         let defs_no_ha = voice_facade_tool_definitions(&rt_no_ha);
-        assert_eq!(defs_no_ha.len(), 18);
+        assert_eq!(defs_no_ha.len(), 19);
         assert!(!defs_no_ha.iter().any(|d| d.name == "home_control"));
         assert!(defs_no_ha.iter().any(|d| d.name == "family"));
+        assert!(defs_no_ha.iter().any(|d| d.name == "weather"));
         let metrics_no_ha = measure_tool_definitions(&defs_no_ha);
-        assert_eq!(metrics_no_ha.tool_count, 18);
+        assert_eq!(metrics_no_ha.tool_count, 19);
         assert!(
             metrics_no_ha.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
             "no-HA schema_bytes {} > {}",
@@ -944,12 +967,13 @@ mod tests {
 
         let rt_ha = build_full_test_runtime(dir.path());
         let defs_ha = voice_facade_tool_definitions(&rt_ha);
-        assert_eq!(defs_ha.len(), 19);
+        assert_eq!(defs_ha.len(), 20);
         assert!(defs_ha.iter().any(|d| d.name == "home_control"));
         assert!(defs_ha.iter().any(|d| d.name == "family"));
+        assert!(defs_ha.iter().any(|d| d.name == "weather"));
 
         let metrics_ha = measure_tool_definitions(&defs_ha);
-        assert_eq!(metrics_ha.tool_count, 19);
+        assert_eq!(metrics_ha.tool_count, 20);
         assert_eq!(metrics_ha.estimated_tokens, metrics_ha.schema_bytes.div_ceil(4));
         assert!(
             metrics_ha.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
@@ -1053,6 +1077,9 @@ mod tests {
             ("device_control", json!({ "action": "status" }), "device.status"),
             ("device_control", json!({ "action": "undo" }), "settings.undo"),
             ("app_open", json!({ "app": "clock" }), "app.open"),
+            ("weather", json!({}), "weather.show"),
+            ("weather", json!({ "action": "show" }), "weather.show"),
+            ("weather", json!({ "action": "get" }), "weather.get"),
             ("media_stop", json!({}), "media.stop"),
             ("clock_now", json!({}), "clock.now"),
             ("calendar_next", json!({}), "calendar.next"),

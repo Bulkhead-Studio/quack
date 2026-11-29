@@ -144,6 +144,9 @@ pub struct QuackCfg {
     pub companion_bind: String,
     /// Friendly display name advertised by Local Web Companion (`""` -> system hostname or `"Quack"`).
     pub companion_name: String,
+    /// Declarative multi-source Weather providers (`[quack.weather]` + `[[quack.weather.sources]]`).
+    #[serde(default)]
+    pub weather: quack_agent::WeatherConfig,
 }
 
 /// Declarative pluggable wake-word settings (`[quack.wake]`, ADR 0018).
@@ -220,6 +223,7 @@ impl Default for QuackCfg {
             companion_enabled: true,
             companion_bind: "0.0.0.0:8080".into(),
             companion_name: String::new(),
+            weather: quack_agent::WeatherConfig::default(),
         }
     }
 }

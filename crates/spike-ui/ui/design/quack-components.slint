@@ -1928,8 +1928,8 @@ component GridAppTile inherits Rectangle {
     accessible-role: button;
     accessible-label: root.label;
 
-    width: 268px;
-    height: 196px;
+    width: 280px;
+    height: 184px;
     border-radius: 16px;
     transform-scale: touch.pressed ? 0.96 : 1.0;
     background: touch.pressed ? Theme.surface-2 : Theme.surface;
@@ -1942,7 +1942,7 @@ component GridAppTile inherits Rectangle {
 
     Icon {
         x: (parent.width - 44px) / 2;
-        y: 46px;
+        y: 42px;
         width: 44px;
         height: 44px;
         source: root.icon;
@@ -1951,7 +1951,7 @@ component GridAppTile inherits Rectangle {
 
     Text {
         x: 16px;
-        y: 118px;
+        y: 112px;
         width: parent.width - 32px;
         text: root.label;
         font-size: 24px;
@@ -1970,8 +1970,8 @@ component GridAppTile inherits Rectangle {
 }
 
 // Bounded Grid-Only Apps Launcher (pure #000000 canvas, NEVER shows character).
-// Strictly capped to 4×2 tiles in landscape (1132×412px centered) and 2×4 tiles in portrait
-// (556×844px centered) so apps can never overflow screen edges regardless of installed count.
+// Strictly capped to 3×3 tiles in landscape (876×588px centered) and 2×5 tiles in portrait
+// (554×992px centered) so all apps fit cleanly within safe stage bounds in both orientations.
 export component QuackAppsLauncher inherits Rectangle {
     in-out property <string> layout-mode: "grid";
     in-out property <int> focus-index: 0;
@@ -1986,10 +1986,10 @@ export component QuackAppsLauncher inherits Rectangle {
     callback talk-clicked();
 
     property <bool> portrait: root.width < root.height;
-    property <length> tile-w: 268px;
-    property <length> tile-h: 196px;
-    property <length> tile-gap: 20px;
-    property <int> max-cols: root.portrait ? 2 : 4;
+    property <length> tile-w: root.portrait ? 268px : 280px;
+    property <length> tile-h: 184px;
+    property <length> tile-gap: 18px;
+    property <int> max-cols: root.portrait ? 2 : 3;
     property <length> grid-max-w: root.max-cols * root.tile-w + (root.max-cols - 1) * root.tile-gap;
 
     width: 100%;
@@ -2002,7 +2002,7 @@ export component QuackAppsLauncher inherits Rectangle {
         back => { root.back(); }
     }
 
-    // ---- Bounded Centered Multi-Row Grid (Landscape: max 4×2 · Portrait: max 2×4) ----
+    // ---- Bounded Centered Multi-Row Grid (Landscape: 3×3 · Portrait: 2×≤5) ----
     Rectangle {
         x: (parent.width - min(root.grid-max-w, parent.width - 80px)) / 2;
         y: 104px;
@@ -2010,7 +2010,7 @@ export component QuackAppsLauncher inherits Rectangle {
         height: parent.height - 136px;
         clip: true;
 
-        // Landscape: strictly max 4 columns × 2 rows (each row centered inside 1132px safe stage).
+        // Landscape: 3 columns × 3 rows centered inside 1280×800 safe stage.
         if !root.portrait: VerticalLayout {
             width: parent.width;
             height: parent.height;
@@ -2022,31 +2022,30 @@ export component QuackAppsLauncher inherits Rectangle {
                 alignment: center;
 
                 GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.sounds-note;
                     label: "Sounds";
                     clicked => { root.app-opened("sounds"); }
                 }
 
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.weather;
+                    label: "Weather";
+                    clicked => { root.app-opened("weather"); }
+                }
+
                 if root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.home-house;
                     label: "Home";
                     clicked => { root.app-opened("home"); }
-                }
-
-                GridAppTile {
-                    still: root.still;
-                    icon: QuackIcons.youtube-play;
-                    label: "YouTube";
-                    clicked => { root.app-opened("youtube"); }
-                }
-
-                GridAppTile {
-                    still: root.still;
-                    icon: QuackIcons.airplay;
-                    label: "AirPlay";
-                    clicked => { root.app-opened("airplay"); }
                 }
             }
 
@@ -2055,13 +2054,40 @@ export component QuackAppsLauncher inherits Rectangle {
                 alignment: center;
 
                 GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.youtube-play;
+                    label: "YouTube";
+                    clicked => { root.app-opened("youtube"); }
+                }
+
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.airplay;
+                    label: "AirPlay";
+                    clicked => { root.app-opened("airplay"); }
+                }
+
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.dice;
                     label: "Games";
                     clicked => { root.app-opened("play"); }
                 }
+            }
+
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
 
                 GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.photos-frame;
                     label: "Photos";
@@ -2069,6 +2095,8 @@ export component QuackAppsLauncher inherits Rectangle {
                 }
 
                 if root.cameras-available: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.rtsp-cam;
                     label: "Cameras";
@@ -2076,6 +2104,8 @@ export component QuackAppsLauncher inherits Rectangle {
                 }
 
                 GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.settings-cog;
                     label: "Settings";
@@ -2084,7 +2114,7 @@ export component QuackAppsLauncher inherits Rectangle {
             }
         }
 
-        // Portrait: strictly max 2 columns × ≤4 rows (each row centered inside 556px safe stage).
+        // Portrait: 2 columns × ≤5 rows (5×184 + 4×18 = 992px <= 1144px safe stage).
         if root.portrait: VerticalLayout {
             width: parent.width;
             height: parent.height;
@@ -2095,40 +2125,44 @@ export component QuackAppsLauncher inherits Rectangle {
                 spacing: root.tile-gap;
                 alignment: center;
                 GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.sounds-note;
                     label: "Sounds";
                     clicked => { root.app-opened("sounds"); }
                 }
-                if root.ha-configured: GridAppTile {
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
-                    icon: QuackIcons.home-house;
-                    label: "Home";
-                    clicked => { root.app-opened("home"); }
-                }
-                if !root.ha-configured: GridAppTile {
-                    still: root.still;
-                    icon: QuackIcons.dice;
-                    label: "Games";
-                    clicked => { root.app-opened("play"); }
+                    icon: QuackIcons.weather;
+                    label: "Weather";
+                    clicked => { root.app-opened("weather"); }
                 }
             }
             HorizontalLayout {
                 spacing: root.tile-gap;
                 alignment: center;
                 if root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
-                    icon: QuackIcons.dice;
-                    label: "Games";
-                    clicked => { root.app-opened("play"); }
+                    icon: QuackIcons.home-house;
+                    label: "Home";
+                    clicked => { root.app-opened("home"); }
                 }
                 GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.youtube-play;
                     label: "YouTube";
                     clicked => { root.app-opened("youtube"); }
                 }
                 if !root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.airplay;
                     label: "AirPlay";
@@ -2139,40 +2173,64 @@ export component QuackAppsLauncher inherits Rectangle {
                 spacing: root.tile-gap;
                 alignment: center;
                 if root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.airplay;
                     label: "AirPlay";
                     clicked => { root.app-opened("airplay"); }
                 }
                 GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.dice;
+                    label: "Games";
+                    clicked => { root.app-opened("play"); }
+                }
+                if !root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.photos-frame;
                     label: "Photos";
                     clicked => { root.app-opened("photos"); }
                 }
-                if !root.ha-configured && root.cameras-available: GridAppTile {
+            }
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+                if root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.photos-frame;
+                    label: "Photos";
+                    clicked => { root.app-opened("photos"); }
+                }
+                if root.cameras-available: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.rtsp-cam;
                     label: "Cameras";
                     clicked => { root.app-opened("cameras"); }
                 }
-                if !root.ha-configured && !root.cameras-available: GridAppTile {
+                if !root.ha-configured || !root.cameras-available: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.settings-cog;
                     label: "Settings";
                     clicked => { root.app-opened("settings"); }
                 }
             }
-            if root.ha-configured || root.cameras-available: HorizontalLayout {
+            if root.ha-configured && root.cameras-available: HorizontalLayout {
                 spacing: root.tile-gap;
                 alignment: center;
-                if root.ha-configured && root.cameras-available: GridAppTile {
-                    still: root.still;
-                    icon: QuackIcons.rtsp-cam;
-                    label: "Cameras";
-                    clicked => { root.app-opened("cameras"); }
-                }
                 GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
                     still: root.still;
                     icon: QuackIcons.settings-cog;
                     label: "Settings";

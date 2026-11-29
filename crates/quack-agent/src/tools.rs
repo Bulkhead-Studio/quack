@@ -34,6 +34,7 @@ use crate::character::CharacterCatalog;
 use crate::character_pipeline::{
     CharacterKitProvider, CharacterPipeline, FixtureCharacterKitProvider,
 };
+use crate::events::QuackEventBus;
 use crate::family_link::{
     FamilyEventInput, FamilyEventKind, FamilyLinkService, LinkScope, PeerCapabilitiesPatch,
 };
@@ -59,6 +60,7 @@ use crate::system2::{System2Config, System2Error, System2Request, System2Role, S
 use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
 use crate::voice_facade::resolve_voice_facade_call;
 use crate::voice_inbox::VoiceInbox;
+use crate::weather::{WeatherConfig, WeatherService};
 
 /// Max age of the cached Home entity listing reused by [`QuackRuntime::prompt_preview`].
 pub const HOME_PROMPT_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -85,6 +87,8 @@ pub struct RuntimeContext {
     pub calendar: Arc<CalendarService>,
     pub screensaver: Arc<ScreensaverService>,
     pub family_link: Arc<FamilyLinkService>,
+    pub events: Arc<QuackEventBus>,
+    pub weather: Arc<WeatherService>,
     pub cameras: Arc<Mutex<crate::cameras::CamerasState>>,
     pub camera_aggregator: Arc<std::sync::RwLock<Option<Arc<crate::cameras::CameraAggregator>>>>,
     wake_backend: std::sync::RwLock<Option<Arc<dyn WakeToolBackend>>>,
@@ -479,6 +483,7 @@ pub struct QuackRuntimeConfig {
     pub allow_loopback_link_http: bool,
     pub system2_config: System2Config,
     pub canvas_dir: Option<PathBuf>,
+    pub weather: WeatherConfig,
 }
 
 impl QuackRuntimeConfig {
@@ -509,6 +514,7 @@ impl QuackRuntimeConfig {
             allow_loopback_link_http: false,
             system2_config: System2Config::default(),
             canvas_dir: None,
+            weather: WeatherConfig::default(),
         }
     }
 }
@@ -763,6 +769,8 @@ impl QuackRuntime {
             unit_name,
             cfg.allow_loopback_link_http,
         ));
+        let events = Arc::new(QuackEventBus::new());
+        let weather = Arc::new(WeatherService::new(cfg.weather));
 
         let mut initial_cameras = cfg.cameras;
         for cam in cfg.cameras_config.static_descriptors() {
@@ -828,6 +836,8 @@ impl QuackRuntime {
             calendar,
             screensaver,
             family_link,
+            events,
+            weather,
             cameras: Arc::new(Mutex::new(cameras_state)),
             camera_aggregator: Arc::clone(&camera_aggregator),
             wake_backend: std::sync::RwLock::new(None),
@@ -905,7 +915,8 @@ impl QuackRuntime {
                 if principal == CallerPrincipal::FamilyVoice
                     && (t.name().starts_with("screensaver.")
                         || t.name().starts_with("family.")
-                        || t.name().starts_with("link."))
+                        || t.name().starts_with("link.")
+                        || t.name().starts_with("events."))
                 {
                     return false;
                 }
@@ -1637,6 +1648,21 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .get("presence_empty_sleep_secs")
                             .and_then(Value::as_u64)
                             .map(|v| v.min(u32::MAX as u64) as u32),
+                        morning_weather_enabled: args
+                            .get("morning_weather_enabled")
+                            .and_then(Value::as_bool),
+                        morning_weather_start_hour: args
+                            .get("morning_weather_start_hour")
+                            .and_then(Value::as_u64)
+                            .map(|v| v.min(u8::MAX as u64) as u8),
+                        morning_weather_end_hour: args
+                            .get("morning_weather_end_hour")
+                            .and_then(Value::as_u64)
+                            .map(|v| v.min(u8::MAX as u64) as u8),
+                        morning_weather_dwell_secs: args
+                            .get("morning_weather_dwell_secs")
+                            .and_then(Value::as_u64)
+                            .map(|v| v.min(u32::MAX as u64) as u32),
                     };
                     let screensaver_scheduler_dirty = patch.screensaver_on_this_day.is_some()
                         || patch.screensaver_album_mix.is_some();
@@ -1665,68 +1691,77 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 }
             },
         )
-        .with_parameters_schema_value(json!({
-            "type": "object",
-            "properties": {
-                "expected_revision": { "type": "integer", "description": "Optimistic concurrency revision guard." },
-                "volume": { "type": "integer", "description": "Speaker volume 0..100." },
-                "brightness": { "type": "integer", "description": "Display brightness 0..100." },
-                "night_mode": { "type": "boolean", "description": "Legacy Sleep Focus toggle. focus_mode takes precedence." },
-                "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
-                "speech_pace": { "type": "number", "description": "Speech rate 0.5..2.0." },
-                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
-                "accent": { "type": "string", "enum": ["ivory", "sage", "glacier", "amber", "terracotta"], "description": "Curated hardware UI accent preset." },
-                "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
-                "character_visible": { "type": "boolean", "description": "Toggle stage-left character visibility." },
-                "presence_auto_sync": { "type": "boolean", "description": "Use Home Assistant presence for Family Gathering." },
-                "custom_family_group": { "type": "array", "items": { "type": "string" }, "description": "Replace the pinned character IDs for Family Gathering." },
-                "character_order": { "type": "array", "items": { "type": "string" }, "description": "Back-to-front stage depth order of character IDs (index 0 = back)." },
-                "character_order_move": {
-                    "type": "object",
-                    "properties": { "id": { "type": "string" }, "delta": { "type": "integer" } },
-                    "required": ["id", "delta"],
-                    "description": "Shift one character back (negative delta) or forward (positive delta) in stage depth order."
-                },
-                "character_heights_cm": {
-                    "type": "array",
-                    "items": {
+        .with_parameters_schema_value({
+            let mut schema = json!({
+                "type": "object",
+                "properties": {
+                    "expected_revision": { "type": "integer", "description": "Optimistic concurrency revision guard." },
+                    "volume": { "type": "integer", "description": "Speaker volume 0..100." },
+                    "brightness": { "type": "integer", "description": "Display brightness 0..100." },
+                    "night_mode": { "type": "boolean", "description": "Legacy Sleep Focus toggle. focus_mode takes precedence." },
+                    "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
+                    "speech_pace": { "type": "number", "description": "Speech rate 0.5..2.0." },
+                    "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
+                    "accent": { "type": "string", "enum": ["ivory", "sage", "glacier", "amber", "terracotta"], "description": "Curated hardware UI accent preset." },
+                    "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
+                    "character_visible": { "type": "boolean", "description": "Toggle stage-left character visibility." },
+                    "presence_auto_sync": { "type": "boolean", "description": "Use Home Assistant presence for Family Gathering." },
+                    "custom_family_group": { "type": "array", "items": { "type": "string" }, "description": "Replace the pinned character IDs for Family Gathering." },
+                    "character_order": { "type": "array", "items": { "type": "string" }, "description": "Back-to-front stage depth order of character IDs (index 0 = back)." },
+                    "character_order_move": {
                         "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "cm": { "type": "integer", "minimum": 1, "maximum": 999 }
-                        },
-                        "required": ["id"]
+                        "properties": { "id": { "type": "string" }, "delta": { "type": "integer" } },
+                        "required": ["id", "delta"],
+                        "description": "Shift one character back (negative delta) or forward (positive delta) in stage depth order."
                     },
-                    "description": "Set height overrides in centimeters. An item with only an ID resets that character."
-                },
-                "family_group_member": {
-                    "type": "object",
-                    "properties": { "id": { "type": "string" }, "included": { "type": "boolean" } },
-                    "required": ["id", "included"],
-                    "description": "Add or remove one pinned character."
-                },
-                "muted": { "type": "boolean", "description": "Software mute state." },
-                "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." },
-                "wake_word": { "type": "string", "description": "Legacy single wake word model ID or path (empty resets to default)." },
-                "active_wake_words": { "type": "array", "items": { "type": "string" }, "description": "Up to 4 simultaneously active wake word IDs." },
-                "wake_sensitivity": { "type": "string", "enum": ["less", "normal", "more"], "description": "Household wake sensitivity." },
-                "orientation_mode": { "type": "string", "enum": ["auto", "landscape", "portrait"] },
-                "screensaver_enabled": { "type": "boolean", "description": "Enable ambient photo screensaver after idle timeout." },
-                "screensaver_idle_seconds": { "type": "integer", "description": "Idle seconds before screensaver starts (0..3600)." },
-                "screensaver_slide_seconds": { "type": "integer", "description": "Seconds per photo slide (5..300)." },
-                "screensaver_style": { "type": "string", "enum": ["memories", "diptych", "classic"] },
-                "screensaver_album_mix": { "type": "string", "enum": ["alternate", "shuffle"] },
-                "screensaver_show_clock": { "type": "boolean", "description": "Show ambient clock overlay on screensaver." },
-                "screensaver_show_caption": { "type": "boolean", "description": "Show photo caption and album label on screensaver." },
-                "screensaver_on_this_day": { "type": "boolean", "description": "Prioritize and badge 'On This Day' anniversary memories in rotation." },
-                "presence_auto_wake": { "type": "boolean", "description": "Wake display on approach or bezel hand-wave." },
-                "presence_dark_sleep": { "type": "boolean", "description": "Fade display off when room is dark or empty." },
-                "presence_wave_gestures": { "type": "boolean", "description": "Allow touchless hand-wave gestures to snooze timers or pause media." },
-                "presence_ultrasonic": { "type": "boolean", "description": "Enable quiet 18.5-21.5 kHz ultrasonic approach sensing (off in Sleep Focus)." },
-                "presence_ultrasonic_pet_pause": { "type": "boolean", "description": "Pause ultrasonic approach sensing when only pets are home." },
-                "presence_empty_sleep_secs": { "type": "integer", "description": "Empty-room seconds before fading backlight off (30..3600)." }
+                    "character_heights_cm": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "cm": { "type": "integer", "minimum": 1, "maximum": 999 }
+                            },
+                            "required": ["id"]
+                        },
+                        "description": "Set height overrides in centimeters. An item with only an ID resets that character."
+                    },
+                    "family_group_member": {
+                        "type": "object",
+                        "properties": { "id": { "type": "string" }, "included": { "type": "boolean" } },
+                        "required": ["id", "included"],
+                        "description": "Add or remove one pinned character."
+                    },
+                    "muted": { "type": "boolean", "description": "Software mute state." },
+                    "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." },
+                    "wake_word": { "type": "string", "description": "Legacy single wake word model ID or path (empty resets to default)." },
+                    "active_wake_words": { "type": "array", "items": { "type": "string" }, "description": "Up to 4 simultaneously active wake word IDs." },
+                    "wake_sensitivity": { "type": "string", "enum": ["less", "normal", "more"], "description": "Household wake sensitivity." },
+                    "orientation_mode": { "type": "string", "enum": ["auto", "landscape", "portrait"] },
+                    "screensaver_enabled": { "type": "boolean", "description": "Enable ambient photo screensaver after idle timeout." },
+                    "screensaver_idle_seconds": { "type": "integer", "description": "Idle seconds before screensaver starts (0..3600)." },
+                    "screensaver_slide_seconds": { "type": "integer", "description": "Seconds per photo slide (5..300)." },
+                    "screensaver_style": { "type": "string", "enum": ["memories", "diptych", "classic"] },
+                    "screensaver_album_mix": { "type": "string", "enum": ["alternate", "shuffle"] },
+                    "screensaver_show_clock": { "type": "boolean", "description": "Show ambient clock overlay on screensaver." },
+                    "screensaver_show_caption": { "type": "boolean", "description": "Show photo caption and album label on screensaver." },
+                    "screensaver_on_this_day": { "type": "boolean", "description": "Prioritize and badge 'On This Day' anniversary memories in rotation." }
+                }
+            });
+            if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                props.insert("presence_auto_wake".into(), json!({ "type": "boolean", "description": "Wake display on approach or bezel hand-wave." }));
+                props.insert("presence_dark_sleep".into(), json!({ "type": "boolean", "description": "Fade display off when room is dark or empty." }));
+                props.insert("presence_wave_gestures".into(), json!({ "type": "boolean", "description": "Allow touchless hand-wave gestures to snooze timers or pause media." }));
+                props.insert("presence_ultrasonic".into(), json!({ "type": "boolean", "description": "Enable quiet 18.5-21.5 kHz ultrasonic approach sensing (off in Sleep Focus)." }));
+                props.insert("presence_ultrasonic_pet_pause".into(), json!({ "type": "boolean", "description": "Pause ultrasonic approach sensing when only pets are home." }));
+                props.insert("presence_empty_sleep_secs".into(), json!({ "type": "integer", "description": "Empty-room seconds before fading backlight off (30..3600)." }));
+                props.insert("morning_weather_enabled".into(), json!({ "type": "boolean", "description": "Enable silent First-Sight Morning Weather ambient reveals." }));
+                props.insert("morning_weather_start_hour".into(), json!({ "type": "integer", "description": "Inclusive local start hour for Morning Weather reveals (0..23)." }));
+                props.insert("morning_weather_end_hour".into(), json!({ "type": "integer", "description": "Exclusive local end hour for Morning Weather reveals (0..23)." }));
+                props.insert("morning_weather_dwell_secs".into(), json!({ "type": "integer", "description": "Auto-dismiss dwell seconds for Morning Weather reveals (5..180)." }));
             }
-        })));
+            schema
+        }));
     }
 
     {
@@ -2064,7 +2099,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "properties": {
                 "app": {
                     "type": "string",
-                    "enum": ["clock", "sounds", "home", "youtube", "airplay", "photos", "play", "settings", "timers", "characters", "apps", "cameras"],
+                    "enum": ["clock", "sounds", "home", "youtube", "airplay", "photos", "weather", "play", "settings", "timers", "characters", "apps", "cameras"],
                     "description": "App identifier to open."
                 }
             },
@@ -5554,6 +5589,160 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "required": ["action"]
         })));
     }
+
+    // weather.get
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "weather.get",
+            "Read current cached weather conditions and forecast, optionally opening the Weather screen.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let open = args.get("open").and_then(Value::as_bool).unwrap_or(false);
+                    match c.weather.snapshot() {
+                        Some(snap) => {
+                            if open {
+                                c.settings.set_active_app("weather").map_err(tool_err)?;
+                            }
+                            let mut val = serde_json::to_value(&snap)
+                                .map_err(|e| tool_err(e.to_string()))?;
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("available".into(), json!(true));
+                                if open {
+                                    obj.insert("opened".into(), json!(true));
+                                }
+                            }
+                            Ok(val)
+                        }
+                        None => Ok(json!({ "available": false })),
+                    }
+                }
+            },
+        )
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "open": {
+                    "type": "boolean",
+                    "description": "When true and weather is available, also open the Weather screen."
+                }
+            }
+        })));
+    }
+
+    // weather.show
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "weather.show",
+            "Open the Weather screen and return current cached weather conditions and forecast.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    c.settings.set_active_app("weather").map_err(tool_err)?;
+                    match c.weather.snapshot() {
+                        Some(snap) => {
+                            let mut val = serde_json::to_value(&snap)
+                                .map_err(|e| tool_err(e.to_string()))?;
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("available".into(), json!(true));
+                                obj.insert("opened".into(), json!(true));
+                            }
+                            Ok(val)
+                        }
+                        None => Ok(json!({ "available": false, "opened": true })),
+                    }
+                }
+            },
+        )
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
+
+    // events.recent (hidden from FamilyVoice)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "events.recent",
+            "Read recent published events, active ambient moment, and daily trigger history.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    serde_json::to_value(c.events.snapshot())
+                        .map_err(|e| tool_err(e.to_string()))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
+
+    // events.moment_action (hidden from FamilyVoice)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "events.moment_action",
+            "Engage or dismiss the active ambient moment, or reset daily ambient moment history.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let action = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .map(str::to_ascii_lowercase)
+                        .ok_or_else(|| tool_err("events.moment_action requires action"))?;
+                    match action.as_str() {
+                        "engage" => {
+                            let moment = c.events.engage_moment();
+                            Ok(json!({
+                                "ok": true,
+                                "action": "engage",
+                                "engaged": moment.is_some(),
+                                "active_moment": moment,
+                            }))
+                        }
+                        "dismiss" => {
+                            let dismissed = c.events.dismiss_moment();
+                            Ok(json!({
+                                "ok": true,
+                                "action": "dismiss",
+                                "dismissed": dismissed,
+                            }))
+                        }
+                        "reset_daily" => {
+                            c.events.reset_daily_history();
+                            Ok(json!({
+                                "ok": true,
+                                "action": "reset_daily",
+                            }))
+                        }
+                        other => Err(tool_err(format!("unknown events.moment_action '{other}'"))),
+                    }
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["engage", "dismiss", "reset_daily"],
+                    "description": "Ambient moment action."
+                }
+            },
+            "required": ["action"]
+        })));
+    }
 }
 
 fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<RuntimeContext>) {
@@ -7772,5 +7961,116 @@ mod tests {
             .await;
         assert!(opened_play.ok, "{:?}", opened_play.output);
         assert_eq!(opened_play.output["active_app"], "play");
+    }
+
+    #[tokio::test]
+    async fn weather_and_events_tools_wire_and_enforce_voice_boundaries() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        // 1. Weather unavailable initially; weather.get(open: true) does not switch active_app.
+        let miss = rt
+            .invoke(CallerPrincipal::TouchUi, "weather.get", json!({ "open": true }))
+            .await;
+        assert!(miss.ok, "{:?}", miss.output);
+        assert_eq!(miss.output["available"], false);
+        assert_eq!(rt.ctx.settings.get().active_app, "clock");
+
+        // 2. weather.show opens Weather screen even before snapshot is cached.
+        let show_miss = rt
+            .invoke(CallerPrincipal::TouchUi, "weather.show", json!({}))
+            .await;
+        assert!(show_miss.ok, "{:?}", show_miss.output);
+        assert_eq!(show_miss.output["available"], false);
+        assert_eq!(show_miss.output["opened"], true);
+        assert_eq!(rt.ctx.settings.get().active_app, "weather");
+
+        // 3. Seed weather snapshot and test weather.get(open: true) + app.open("weather").
+        rt.ctx
+            .settings
+            .set_active_app("clock")
+            .expect("reset active_app");
+        rt.ctx
+            .weather
+            .set_snapshot(crate::weather::WeatherSnapshot::demo());
+        let hit = rt
+            .invoke(CallerPrincipal::FamilyVoice, "weather", json!({ "action": "get" }))
+            .await;
+        assert!(hit.ok, "{:?}", hit.output);
+        assert_eq!(hit.tool, "weather.get");
+        assert_eq!(hit.output["available"], true);
+        assert_eq!(rt.ctx.settings.get().active_app, "clock");
+
+        let hit_open = rt
+            .invoke(CallerPrincipal::TouchUi, "weather.get", json!({ "open": true }))
+            .await;
+        assert!(hit_open.ok, "{:?}", hit_open.output);
+        assert_eq!(hit_open.output["opened"], true);
+        assert_eq!(rt.ctx.settings.get().active_app, "weather");
+
+        let app_open_weather = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "app.open",
+                json!({ "app": "weather" }),
+            )
+            .await;
+        assert!(app_open_weather.ok, "{:?}", app_open_weather.output);
+        assert_eq!(app_open_weather.output["active_app"], "weather");
+
+        // 4. events.recent and events.moment_action work for TouchUi and are hidden/denied for FamilyVoice.
+        rt.ctx
+            .events
+            .trigger_morning_weather_now("2026-11-29".into(), 25, 1_000, "test");
+        let recent = rt
+            .invoke(CallerPrincipal::TouchUi, "events.recent", json!({}))
+            .await;
+        assert!(recent.ok, "{:?}", recent.output);
+        assert_eq!(recent.output["last_morning_weather_date"], "2026-11-29");
+        assert!(recent.output["active_moment"].is_object());
+
+        let engaged = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "events.moment_action",
+                json!({ "action": "engage" }),
+            )
+            .await;
+        assert!(engaged.ok, "{:?}", engaged.output);
+        assert_eq!(engaged.output["engaged"], true);
+
+        let dismissed = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "events.moment_action",
+                json!({ "action": "dismiss" }),
+            )
+            .await;
+        assert!(dismissed.ok, "{:?}", dismissed.output);
+        assert_eq!(dismissed.output["dismissed"], true);
+
+        let reset = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "events.moment_action",
+                json!({ "action": "reset_daily" }),
+            )
+            .await;
+        assert!(reset.ok, "{:?}", reset.output);
+        assert!(rt.ctx.events.snapshot().last_morning_weather_date.is_none());
+
+        let voice_tool_names: Vec<String> = rt
+            .list_tools(CallerPrincipal::FamilyVoice)
+            .into_iter()
+            .map(|t| t.name().to_string())
+            .collect();
+        assert!(!voice_tool_names.contains(&"events.recent".to_string()));
+        assert!(!voice_tool_names.contains(&"events.moment_action".to_string()));
+
+        let denied_recent = rt
+            .invoke(CallerPrincipal::FamilyVoice, "events.recent", json!({}))
+            .await;
+        assert!(!denied_recent.ok);
+        assert_eq!(denied_recent.output["code"], "quack.policy.principal_denied");
     }
 }

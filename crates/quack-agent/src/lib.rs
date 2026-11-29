@@ -20,6 +20,7 @@ pub mod cloud_media;
 pub mod companion;
 pub mod decisions;
 pub mod eval;
+pub mod events;
 pub mod family_link;
 pub mod home_ha;
 pub mod jobs;
@@ -39,6 +40,7 @@ pub mod trace;
 pub mod voice;
 pub mod voice_facade;
 pub mod voice_inbox;
+pub mod weather;
 pub mod youtube;
 
 pub use backup::{BackupOptions, BackupStatus, ExportedBackup, RestoreSummary};
@@ -64,6 +66,10 @@ pub use cloud_media::{
 pub use companion::{
     CompanionConfig, CompanionServerHandle, CompanionUiSnapshot, PairedDeviceSummary,
     PendingPairRequest, mdns_fqdn, start_companion_server,
+};
+pub use events::{
+    AmbientMoment, AmbientMomentKind, EventBusSnapshot, EventEnvelope, MomentPolicy, QuackEvent,
+    QuackEventBus,
 };
 pub use family_link::{
     AcceptInviteRequest, AcceptInviteResponse, AuthenticatedPeer, ClockFamilyGlance,
@@ -123,6 +129,11 @@ pub use voice_facade::{
     resolve_voice_facade_call, voice_facade_tool_definitions,
 };
 pub use voice_inbox::{CanvasStateSnapshot, DEFAULT_PROMPT_DEBOUNCE, VoiceInbox, VoiceInboxEvent};
+pub use weather::{
+    DailyForecast, HourlyForecast, OpenMeteoWeatherProvider, WeatherConfig, WeatherProvider,
+    WeatherService, WeatherSnapshot, WeatherSourceConfig, parse_open_meteo_json,
+    wmo_code_to_condition,
+};
 pub use youtube::{
     FixtureYouTubeProvider, HttpInvidiousProvider, YOUTUBE_DEVICE_SCOPES, YOUTUBE_PAIR_URL,
     YOUTUBE_TV_URL,

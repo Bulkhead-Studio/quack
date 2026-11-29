@@ -48,6 +48,8 @@ import {
 } from "design/quack-screensaver.slint";
 export { ScreensaverAlbumRow, ScreensaverSlideSlot } from "design/quack-screensaver.slint";
 import { QuackCompanionOverlay, QuackCompanionPairBanner } from "design/quack-companion.slint";
+import { QuackWeatherApp, QuackWeatherHour, QuackWeatherDay } from "design/quack-weather.slint";
+export { QuackWeatherHour, QuackWeatherDay } from "design/quack-weather.slint";
 import { ScrollFade, MusicBar, CornerClock,
     Icon, BareButton, PrimaryButton, PillButton, InfoCard, TimerCard, NowPlayingCard, PageHeader,
     Tile, SectionTitle, Row, Group, TimerLine, AlarmLine, ChatUser, ChatCharacter, ChatSeparator,
@@ -971,6 +973,25 @@ export component CompanionWindow inherits Window {
     callback quack-canvas-close();
     callback quack-canvas-save-pack();
     callback quack-canvas-interact(string, string);
+    // Native Weather App & Morning Ambient Moment (QuackWeatherApp).
+    in property <bool> quack-weather-ready: false;
+    in property <bool> quack-weather-ambient-moment: false;
+    in property <string> quack-weather-location: "Home";
+    in property <string> quack-weather-condition-kind: "partlycloudy";
+    in property <string> quack-weather-condition-label: "Partly Cloudy";
+    in property <bool> quack-weather-is-day: true;
+    in property <string> quack-weather-temperature: "22°";
+    in property <string> quack-weather-high-low: "H: 25°  L: 16°";
+    in property <string> quack-weather-summary: "";
+    in property <string> quack-weather-feels-like: "";
+    in property <string> quack-weather-humidity: "";
+    in property <string> quack-weather-wind: "";
+    in property <string> quack-weather-uv-sun: "";
+    in property <string> quack-weather-ambient-hint: "Good morning · Tap to explore";
+    in property <[QuackWeatherHour]> quack-weather-hourly: [];
+    in property <[QuackWeatherDay]> quack-weather-daily: [];
+    callback quack-weather-engaged();
+    callback quack-weather-back();
     // Camera live streaming green dot (invisible when false) & 2-second shutter toast pill (Wave 2 camera_ui.rs).
     in property <[FamilySprite]> family-sprites: [];
     in-out property <string> stage-tap-pending: "";
@@ -1580,7 +1601,7 @@ export component CompanionWindow inherits Window {
         || root.norm-page == "sounds-library" || root.norm-page == "character-library"
         || root.norm-page == "home-app" || root.norm-page == "youtube" || root.norm-page == "cameras"
         || root.norm-page == "airplay" || root.norm-page == "quack-settings" || root.norm-page == "wake-words"
-        || root.norm-page == "play");
+        || root.norm-page == "play" || (root.quack-weather-ready && root.norm-page == "weather"));
     property <bool> has-back-overlay: root.quack-companion-open
         || root.quack-presence-setup-open
         || root.quack-screensaver-setup-open
@@ -1689,6 +1710,9 @@ export component CompanionWindow inherits Window {
         } else if (root.norm-page == "play") {
             root.quack-play-back();
             root.page = "apps";
+        } else if (root.norm-page == "weather" && root.quack-weather-ready) {
+            root.quack-weather-back();
+            root.page = "home";
         } else {
             root.page = "home";
         }
@@ -1708,7 +1732,8 @@ export component CompanionWindow inherits Window {
         && root.norm-page != "sounds-library" && root.norm-page != "character-library"
         && root.norm-page != "home-app" && root.norm-page != "youtube" && root.norm-page != "cameras"
         && root.norm-page != "airplay" && root.norm-page != "quack-settings" && root.norm-page != "wake-words"
-        && root.norm-page != "play" && root.norm-page != "timers" && !root.quack-canvas-active;
+        && root.norm-page != "play" && root.norm-page != "timers" && !root.quack-canvas-active
+        && !(root.quack-weather-ready && root.norm-page == "weather");
     property <bool> mood-stage-active: root.character-visible && root.norm-page == "home"
         && root.state == "home" && !root.conversation && root.family-sprites.length > 0;
     property <bool> gathering-active: root.mood-stage-active && root.family-sprites.length > 1;
@@ -2658,6 +2683,8 @@ export component CompanionWindow inherits Window {
                     root.page = "home";
                 } else if (id == "play") {
                     root.page = "play";
+                } else if (id == "weather") {
+                    root.page = "weather";
                 } else if (id == "sounds") {
                     root.sounds-clicked();
                 }
@@ -4409,9 +4436,46 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- The weather: the current condition and the daily forecast (Home Assistant).
+    // ---- The weather: native full-bleed QuackWeatherApp when ready, legacy WeatherPage fallback otherwise.
     if root.desk && root.desk-page == "weather": Rectangle {
-        WeatherPage {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+
+        if root.quack-weather-ready: QuackWeatherApp {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            active: true;
+            portrait: root.portrait;
+            sleep-mode: root.is-night;
+            ambient-moment: root.quack-weather-ambient-moment;
+            clock: root.clock;
+            location: root.quack-weather-location;
+            condition-kind: root.quack-weather-condition-kind;
+            condition-label: root.quack-weather-condition-label;
+            is-day: root.quack-weather-is-day;
+            temperature: root.quack-weather-temperature;
+            high-low: root.quack-weather-high-low;
+            summary: root.quack-weather-summary;
+            feels-like: root.quack-weather-feels-like;
+            humidity: root.quack-weather-humidity;
+            wind: root.quack-weather-wind;
+            uv-sun: root.quack-weather-uv-sun;
+            ambient-hint: root.quack-weather-ambient-hint;
+            hourly: root.quack-weather-hourly;
+            daily: root.quack-weather-daily;
+            back => {
+                root.page = "home";
+                root.quack-weather-back();
+            }
+            engaged => {
+                root.quack-weather-engaged();
+            }
+        }
+        if !root.quack-weather-ready: WeatherPage {
             title: root.t.weather-title;
             clock: root.clock;
             icon: root.weather-icon;
@@ -4426,7 +4490,7 @@ export component CompanionWindow inherits Window {
                 root.page = "home";
             }
         }
-        PrimaryButton {
+        if !root.quack-weather-ready: PrimaryButton {
             x: root.slot-mid;
             y: Grid.band-y;
             icon: Icons.microphone-44;

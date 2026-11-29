@@ -448,6 +448,18 @@ pub struct DeviceSettings {
     /// Seconds of empty/idle time before auto soft-sleep triggers (`30..=3600`).
     #[serde(default = "default_presence_empty_sleep_secs")]
     pub presence_empty_sleep_secs: u32,
+    /// Enable silent First-Sight Morning Weather ambient reveals.
+    #[serde(default = "default_true")]
+    pub morning_weather_enabled: bool,
+    /// Inclusive local start hour (`0..=23`) for Morning Weather ambient reveals.
+    #[serde(default = "default_morning_weather_start_hour")]
+    pub morning_weather_start_hour: u8,
+    /// Exclusive local end hour (`0..=23`) for Morning Weather ambient reveals.
+    #[serde(default = "default_morning_weather_end_hour")]
+    pub morning_weather_end_hour: u8,
+    /// Auto-dismiss dwell duration in seconds (`5..=180`) for Morning Weather reveals.
+    #[serde(default = "default_morning_weather_dwell_secs")]
+    pub morning_weather_dwell_secs: u32,
 }
 
 fn default_character_id() -> String {
@@ -472,6 +484,18 @@ fn default_screensaver_album_mix() -> String {
 
 fn default_presence_empty_sleep_secs() -> u32 {
     300
+}
+
+fn default_morning_weather_start_hour() -> u8 {
+    5
+}
+
+fn default_morning_weather_end_hour() -> u8 {
+    11
+}
+
+fn default_morning_weather_dwell_secs() -> u32 {
+    25
 }
 
 impl Default for DeviceSettings {
@@ -516,6 +540,10 @@ impl Default for DeviceSettings {
             presence_ultrasonic: false,
             presence_ultrasonic_pet_pause: true,
             presence_empty_sleep_secs: default_presence_empty_sleep_secs(),
+            morning_weather_enabled: true,
+            morning_weather_start_hour: default_morning_weather_start_hour(),
+            morning_weather_end_hour: default_morning_weather_end_hour(),
+            morning_weather_dwell_secs: default_morning_weather_dwell_secs(),
         }
     }
 }
@@ -569,6 +597,10 @@ pub struct SettingsPatch {
     pub presence_ultrasonic: Option<bool>,
     pub presence_ultrasonic_pet_pause: Option<bool>,
     pub presence_empty_sleep_secs: Option<u32>,
+    pub morning_weather_enabled: Option<bool>,
+    pub morning_weather_start_hour: Option<u8>,
+    pub morning_weather_end_hour: Option<u8>,
+    pub morning_weather_dwell_secs: Option<u32>,
 }
 
 /// Declarative layout proposal validated by `layout.preview` and committed by `layout.apply`.
@@ -772,6 +804,21 @@ impl SettingsStore {
                 && !(0.75..=1.5).contains(&scale)
             {
                 return Err("clock_scale must be within 0.75..=1.5 to prevent 1280x800 overflow".into());
+            }
+            if let Some(hour) = patch.morning_weather_start_hour
+                && hour > 23
+            {
+                return Err("morning_weather_start_hour must be within 0..=23".into());
+            }
+            if let Some(hour) = patch.morning_weather_end_hour
+                && hour > 23
+            {
+                return Err("morning_weather_end_hour must be within 0..=23".into());
+            }
+            if let Some(dwell) = patch.morning_weather_dwell_secs
+                && !(5..=180).contains(&dwell)
+            {
+                return Err("morning_weather_dwell_secs must be within 5..=180".into());
             }
             let validated_screensaver_style = match patch.screensaver_style {
                 Some(s) => {
@@ -1031,6 +1078,18 @@ impl SettingsStore {
             }
             if let Some(v) = patch.presence_empty_sleep_secs {
                 cur.presence_empty_sleep_secs = v.clamp(30, 3600);
+            }
+            if let Some(v) = patch.morning_weather_enabled {
+                cur.morning_weather_enabled = v;
+            }
+            if let Some(v) = patch.morning_weather_start_hour {
+                cur.morning_weather_start_hour = v;
+            }
+            if let Some(v) = patch.morning_weather_end_hour {
+                cur.morning_weather_end_hour = v;
+            }
+            if let Some(v) = patch.morning_weather_dwell_secs {
+                cur.morning_weather_dwell_secs = v;
             }
             cur.revision += 1;
             Ok(())
@@ -2765,6 +2824,7 @@ pub fn available_apps(home_configured: bool) -> Vec<&'static str> {
         "youtube",
         "airplay",
         "photos",
+        "weather",
         "play",
         "settings",
         "timers",
@@ -3561,5 +3621,77 @@ path = "take.wav"
         assert!(!after_second_undo.presence_ultrasonic);
         assert!(after_second_undo.presence_ultrasonic_pet_pause);
         assert_eq!(after_second_undo.presence_empty_sleep_secs, 300);
+    }
+
+    #[test]
+    fn morning_weather_settings_backwards_compat_bounds_and_undo() {
+        let dir = tempdir().unwrap();
+        let mut legacy = serde_json::to_value(DeviceSettings::default()).unwrap();
+        let legacy_obj = legacy.as_object_mut().unwrap();
+        for key in [
+            "morning_weather_enabled",
+            "morning_weather_start_hour",
+            "morning_weather_end_hour",
+            "morning_weather_dwell_secs",
+        ] {
+            legacy_obj.remove(key);
+        }
+        std::fs::write(
+            dir.path().join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({ "current": legacy, "undo_stack": [] })).unwrap(),
+        )
+        .unwrap();
+
+        let store = SettingsStore::open(dir.path()).unwrap();
+        let defaults = store.get();
+        assert!(defaults.morning_weather_enabled);
+        assert_eq!(defaults.morning_weather_start_hour, 5);
+        assert_eq!(defaults.morning_weather_end_hour, 11);
+        assert_eq!(defaults.morning_weather_dwell_secs, 25);
+
+        assert!(store
+            .patch(SettingsPatch {
+                morning_weather_start_hour: Some(24),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(store
+            .patch(SettingsPatch {
+                morning_weather_end_hour: Some(24),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(store
+            .patch(SettingsPatch {
+                morning_weather_dwell_secs: Some(4),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(store
+            .patch(SettingsPatch {
+                morning_weather_dwell_secs: Some(181),
+                ..Default::default()
+            })
+            .is_err());
+
+        let updated = store
+            .patch(SettingsPatch {
+                morning_weather_enabled: Some(false),
+                morning_weather_start_hour: Some(6),
+                morning_weather_end_hour: Some(10),
+                morning_weather_dwell_secs: Some(45),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!updated.morning_weather_enabled);
+        assert_eq!(updated.morning_weather_start_hour, 6);
+        assert_eq!(updated.morning_weather_end_hour, 10);
+        assert_eq!(updated.morning_weather_dwell_secs, 45);
+
+        let undone = store.undo().unwrap();
+        assert!(undone.morning_weather_enabled);
+        assert_eq!(undone.morning_weather_start_hour, 5);
+        assert_eq!(undone.morning_weather_end_hour, 11);
+        assert_eq!(undone.morning_weather_dwell_secs, 25);
     }
 }

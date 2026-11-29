@@ -445,6 +445,8 @@ impl EnhancedPlugin for QuackPolicyPlugin {
                         | "screensaver.remove_album"
                         | "screensaver.set_albums"
                         | "screensaver.sync_now"
+                        | "events.recent"
+                        | "events.moment_action"
                 ));
         if denied_for_principal {
             self.traces.record_policy_denial();

@@ -364,6 +364,50 @@ pub struct QuackAutoPresenceView {
     pub sensor_status: String,
 }
 
+/// One hourly forecast slot on the Apple Weather-grade `QuackWeatherApp` page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuackWeatherHourView {
+    pub time: String,
+    pub kind: String,
+    pub temp: String,
+    pub precip: String,
+}
+
+/// One daily forecast row on `QuackWeatherApp` with normalized 7-day range-bar fractions.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuackWeatherDayView {
+    pub day: String,
+    pub kind: String,
+    pub precip: String,
+    pub low: String,
+    pub high: String,
+    pub low_frac: f32,
+    pub high_frac: f32,
+    pub show_current_dot: bool,
+    pub current_frac: f32,
+}
+
+/// Full projected view state for `QuackWeatherApp` (`page == "weather"`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuackWeatherView {
+    pub ready: bool,
+    pub ambient_moment: bool,
+    pub location: String,
+    pub condition_kind: String,
+    pub condition_label: String,
+    pub is_day: bool,
+    pub temperature: String,
+    pub high_low: String,
+    pub summary: String,
+    pub feels_like: String,
+    pub humidity: String,
+    pub wind: String,
+    pub uv_sun: String,
+    pub ambient_hint: String,
+    pub hourly: Vec<QuackWeatherHourView>,
+    pub daily: Vec<QuackWeatherDayView>,
+}
+
 /// One wake-word card on Settings → Wake Words (`page == "wake-words"`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WakeWordItemView {
@@ -1030,6 +1074,11 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_presence_ultrasonic_pet_pause_changed(&self, f: impl Fn(bool) + 'static);
     fn on_quack_presence_empty_sleep_secs_changed(&self, f: impl Fn(i32) + 'static);
     fn on_quack_presence_glance_action_clicked(&self, f: impl Fn() + 'static);
+
+    // ---- Project Quack Weather & Morning Sight ----
+    fn set_quack_weather(&self, _v: &QuackWeatherView) {}
+    fn on_quack_weather_engaged(&self, _f: impl Fn() + 'static) {}
+    fn on_quack_weather_back(&self, _f: impl Fn() + 'static) {}
 }
 
 /// A fact on the "Ricordi" page.
@@ -1301,6 +1350,10 @@ macro_rules! impl_screen {
                     obj.insert("canvas_total_rounds".into(), serde_json::json!(self.get_quack_canvas_total_rounds()));
                     obj.insert("canvas_completed".into(), serde_json::json!(self.get_quack_canvas_completed()));
                     obj.insert("play_cards_count".into(), serde_json::json!(self.get_quack_play_cards().row_count()));
+                    obj.insert("weather_ready".into(), serde_json::json!(self.get_quack_weather_ready()));
+                    obj.insert("weather_ambient_moment".into(), serde_json::json!(self.get_quack_weather_ambient_moment()));
+                    obj.insert("weather_condition".into(), serde_json::json!(self.get_quack_weather_condition_kind().to_string()));
+                    obj.insert("weather_location".into(), serde_json::json!(self.get_quack_weather_location().to_string()));
                 }
                 snap
             }
@@ -3604,6 +3657,61 @@ macro_rules! impl_screen {
             }
             fn on_quack_presence_glance_action_clicked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_presence_glance_action_clicked(self, f)
+            }
+            fn set_quack_weather(&self, v: &QuackWeatherView) {
+                $m::CompanionWindow::set_quack_weather_ready(self, v.ready);
+                $m::CompanionWindow::set_quack_weather_ambient_moment(self, v.ambient_moment);
+                $m::CompanionWindow::set_quack_weather_location(self, v.location.as_str().into());
+                $m::CompanionWindow::set_quack_weather_condition_kind(self, v.condition_kind.as_str().into());
+                $m::CompanionWindow::set_quack_weather_condition_label(self, v.condition_label.as_str().into());
+                $m::CompanionWindow::set_quack_weather_is_day(self, v.is_day);
+                $m::CompanionWindow::set_quack_weather_temperature(self, v.temperature.as_str().into());
+                $m::CompanionWindow::set_quack_weather_high_low(self, v.high_low.as_str().into());
+                $m::CompanionWindow::set_quack_weather_summary(self, v.summary.as_str().into());
+                $m::CompanionWindow::set_quack_weather_feels_like(self, v.feels_like.as_str().into());
+                $m::CompanionWindow::set_quack_weather_humidity(self, v.humidity.as_str().into());
+                $m::CompanionWindow::set_quack_weather_wind(self, v.wind.as_str().into());
+                $m::CompanionWindow::set_quack_weather_uv_sun(self, v.uv_sun.as_str().into());
+                $m::CompanionWindow::set_quack_weather_ambient_hint(self, v.ambient_hint.as_str().into());
+                let hourly: Vec<$m::QuackWeatherHour> = v
+                    .hourly
+                    .iter()
+                    .map(|h| $m::QuackWeatherHour {
+                        time: h.time.as_str().into(),
+                        kind: h.kind.as_str().into(),
+                        temp: h.temp.as_str().into(),
+                        precip: h.precip.as_str().into(),
+                    })
+                    .collect();
+                $m::CompanionWindow::set_quack_weather_hourly(
+                    self,
+                    ModelRc::from(std::rc::Rc::new(VecModel::from(hourly))),
+                );
+                let daily: Vec<$m::QuackWeatherDay> = v
+                    .daily
+                    .iter()
+                    .map(|d| $m::QuackWeatherDay {
+                        day: d.day.as_str().into(),
+                        kind: d.kind.as_str().into(),
+                        precip: d.precip.as_str().into(),
+                        low: d.low.as_str().into(),
+                        high: d.high.as_str().into(),
+                        low_frac: d.low_frac,
+                        high_frac: d.high_frac,
+                        show_current_dot: d.show_current_dot,
+                        current_frac: d.current_frac,
+                    })
+                    .collect();
+                $m::CompanionWindow::set_quack_weather_daily(
+                    self,
+                    ModelRc::from(std::rc::Rc::new(VecModel::from(daily))),
+                );
+            }
+            fn on_quack_weather_engaged(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_weather_engaged(self, f)
+            }
+            fn on_quack_weather_back(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_weather_back(self, f)
             }
         }
     };

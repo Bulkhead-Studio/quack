@@ -1,0 +1,940 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+// Native GPU Slint Weather App & Morning Ambient Moment surface (1280x800 Landscape &
+// 800x1280 Portrait): dynamic atmospheric sky gradients with 0 fps when inactive or in Sleep
+// focus, Apple Weather-style hourly & 7-day temperature range cards, and 2x2 / 4-col metrics.
+
+import { Icons } from "icons.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, Feedback } from "components.slint";
+
+export struct QuackWeatherHour {
+    time: string,
+    kind: string,
+    temp: string,
+    precip: string,
+}
+
+export struct QuackWeatherDay {
+    day: string,
+    kind: string,
+    precip: string,
+    low: string,
+    high: string,
+    low_frac: float,
+    high_frac: float,
+    show_current_dot: bool,
+    current_frac: float,
+}
+
+component WeatherGlyph inherits Icon {
+    in property <string> kind;
+    in property <bool> night: false;
+    color: #ffffff;
+    source: root.kind == "sunny" ? (root.night ? Icons.weather-night-32 : Icons.weather-sunny-32)
+        : root.kind == "clear-night" ? Icons.weather-night-32
+        : root.kind == "partlycloudy" ? (root.night ? Icons.weather-night-partly-cloudy-32 : Icons.weather-partly-cloudy-32)
+        : root.kind == "cloudy" ? Icons.weather-cloudy-32
+        : root.kind == "rainy" ? Icons.weather-rainy-32
+        : root.kind == "pouring" ? Icons.weather-pouring-32
+        : root.kind == "snowy" ? Icons.weather-snowy-32
+        : root.kind == "snowy-rainy" ? Icons.weather-snowy-rainy-32
+        : root.kind == "fog" ? Icons.weather-fog-32
+        : root.kind == "hail" ? Icons.weather-hail-32
+        : root.kind == "lightning" ? Icons.weather-lightning-32
+        : root.kind == "lightning-rainy" ? Icons.weather-lightning-rainy-32
+        : root.kind == "windy" ? Icons.weather-windy-32
+        : root.kind == "windy-variant" ? Icons.weather-windy-variant-32
+        : Icons.weather-cloudy-32;
+}
+
+component WeatherDetailCard inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> compact: false;
+
+    background: #0a101d5c;
+    border-radius: 14px;
+
+    Text {
+        x: 16px;
+        y: 12px;
+        width: parent.width - 32px;
+        text: root.label;
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 0.8px;
+        color: #ffffff99;
+        overflow: elide;
+    }
+
+    Text {
+        x: 16px;
+        y: 36px;
+        width: parent.width - 32px;
+        height: parent.height - 44px;
+        text: root.value;
+        font-family: "Inter Tnum";
+        font-size: root.compact ? 21px : 24px;
+        font-weight: 500;
+        color: #ffffff;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component HourlyForecastCard inherits Rectangle {
+    in property <[QuackWeatherHour]> hourly: [];
+    in property <bool> is-day: true;
+    in property <bool> portrait: false;
+
+    property <int> max-items: root.portrait ? 7 : 8;
+    property <int> shown-count: min(root.hourly.length, root.max-items);
+
+    background: #0a101d5c;
+    border-radius: 16px;
+
+    Text {
+        x: 20px;
+        y: 14px;
+        width: parent.width - 40px;
+        text: "HOURLY FORECAST";
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: 1px;
+        color: #ffffff99;
+    }
+
+    Rectangle {
+        x: 20px;
+        y: 38px;
+        width: parent.width - 40px;
+        height: 1px;
+        background: #ffffff18;
+    }
+
+    if root.shown-count > 0: HorizontalLayout {
+        x: 12px;
+        y: 44px;
+        width: parent.width - 24px;
+        height: parent.height - 54px;
+
+        for i in root.shown-count: h-col := Rectangle {
+            property <QuackWeatherHour> h: root.hourly[i];
+            horizontal-stretch: 1;
+            height: parent.height;
+
+            Text {
+                x: 0;
+                y: 2px;
+                width: parent.width;
+                text: h-col.h.time;
+                font-family: "Inter Tnum";
+                font-size: 15px;
+                font-weight: 500;
+                color: i == 0 ? #ffffff : #ffffffcc;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            WeatherGlyph {
+                x: (parent.width - self.width) / 2;
+                y: 30px;
+                width: 28px;
+                height: 28px;
+                kind: h-col.h.kind;
+                night: !root.is-day && i == 0;
+            }
+
+            if h-col.h.precip != "": Text {
+                x: 0;
+                y: 62px;
+                width: parent.width;
+                text: h-col.h.precip;
+                font-family: "Inter Tnum";
+                font-size: 13px;
+                font-weight: 600;
+                color: #84b8e8;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                x: 0;
+                y: parent.height - 28px;
+                width: parent.width;
+                text: h-col.h.temp;
+                font-family: "Inter Tnum";
+                font-size: 20px;
+                font-weight: 500;
+                color: #ffffff;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+component DailyForecastCard inherits Rectangle {
+    in property <[QuackWeatherDay]> daily: [];
+    in property <bool> is-day: true;
+
+    property <int> shown-count: min(root.daily.length, 7);
+
+    background: #0a101d5c;
+    border-radius: 16px;
+
+    Text {
+        x: 20px;
+        y: 14px;
+        width: parent.width - 40px;
+        text: "7-DAY FORECAST";
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: 1px;
+        color: #ffffff99;
+    }
+
+    if root.shown-count > 0: VerticalLayout {
+        x: 20px;
+        y: 44px;
+        width: parent.width - 40px;
+        height: parent.height - 54px;
+
+        for i in root.shown-count: day-row := Rectangle {
+            property <QuackWeatherDay> d: root.daily[i];
+            vertical-stretch: 1;
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 1px;
+                background: #ffffff18;
+            }
+
+            HorizontalLayout {
+                x: 0;
+                y: 1px;
+                width: parent.width;
+                height: parent.height - 1px;
+                spacing: 10px;
+
+                Text {
+                    width: 110px;
+                    height: parent.height;
+                    text: day-row.d.day;
+                    font-size: 20px;
+                    font-weight: i == 0 ? 600 : 500;
+                    color: #ffffff;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    width: 28px;
+                    height: parent.height;
+                    WeatherGlyph {
+                        x: 1px;
+                        y: (parent.height - self.height) / 2;
+                        width: 26px;
+                        height: 26px;
+                        kind: day-row.d.kind;
+                        night: !root.is-day && i == 0;
+                    }
+                }
+
+                Text {
+                    width: 48px;
+                    height: parent.height;
+                    text: day-row.d.precip;
+                    font-family: "Inter Tnum";
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: #84b8e8;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    width: 48px;
+                    height: parent.height;
+                    text: day-row.d.low;
+                    font-family: "Inter Tnum";
+                    font-size: 20px;
+                    font-weight: 400;
+                    color: #ffffff99;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: parent.height;
+
+                    track := Rectangle {
+                        property <float> lo: clamp(day-row.d.low_frac, 0.0, 1.0);
+                        property <float> hi: clamp(day-row.d.high_frac, self.lo, 1.0);
+                        x: 6px;
+                        y: (parent.height - 6px) / 2;
+                        width: max(24px, parent.width - 12px);
+                        height: 6px;
+                        border-radius: 3px;
+                        background: #ffffff24;
+
+                        Rectangle {
+                            x: min(max(0px, parent.width - 8px), parent.width * track.lo);
+                            y: 0;
+                            width: max(8px, min(max(0px, parent.width - self.x), parent.width * (track.hi - track.lo)));
+                            height: 6px;
+                            border-radius: 3px;
+                            background: @linear-gradient(90deg, #6ec4e8 0%, #f2c15a 60%, #ee8358 100%);
+                        }
+
+                        if day-row.d.show_current_dot: Rectangle {
+                            x: clamp(parent.width * clamp(day-row.d.current_frac, 0.0, 1.0) - 5px, 0px, max(0px, parent.width - 10px));
+                            y: -2px;
+                            width: 10px;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: #ffffff;
+                            border-width: 2px;
+                            border-color: #0e1624cc;
+                        }
+                    }
+                }
+
+                Text {
+                    width: 48px;
+                    height: parent.height;
+                    text: day-row.d.high;
+                    font-family: "Inter Tnum";
+                    font-size: 20px;
+                    font-weight: 500;
+                    color: #ffffff;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+export component QuackWeatherApp inherits Rectangle {
+    in property <bool> active: false;
+    in property <bool> portrait: false;
+    in property <bool> sleep-mode: false;
+    in property <bool> ambient-moment: false;
+    in property <string> clock: "07:30";
+    in property <string> location: "Home";
+    in property <string> condition-kind: "partlycloudy";
+    in property <string> condition-label: "Partly Cloudy";
+    in property <bool> is-day: true;
+    in property <string> temperature: "22°";
+    in property <string> high-low: "H: 25°  L: 16°";
+    in property <string> summary: "Partly cloudy · Mild afternoon ahead";
+    in property <string> feels-like: "21°";
+    in property <string> humidity: "54%";
+    in property <string> wind: "14 km/h";
+    in property <string> uv-sun: "UV 5 · 17:18";
+    in property <string> ambient-hint: "Good morning · Tap to explore";
+    in property <[QuackWeatherHour]> hourly: [];
+    in property <[QuackWeatherDay]> daily: [];
+    callback back();
+    callback engaged();
+
+    // 0 fps when inactive or in Sleep mode: animation-tick() is not sampled.
+    property <float> anim-phase: root.active && !root.sleep-mode ? mod(animation-tick() / 1s, 60.0) : 0.0;
+
+    // Sky classification helpers.
+    property <bool> is-rainy: root.condition-kind == "rainy"
+        || root.condition-kind == "pouring"
+        || root.condition-kind == "lightning"
+        || root.condition-kind == "lightning-rainy"
+        || root.condition-kind == "hail";
+    property <bool> is-lightning: root.condition-kind == "lightning" || root.condition-kind == "lightning-rainy";
+    property <bool> is-snowy: root.condition-kind == "snowy" || root.condition-kind == "snowy-rainy";
+    property <bool> is-clear-night: root.condition-kind == "clear-night"
+        || (!root.is-day && (root.condition-kind == "sunny" || root.condition-kind == "partlycloudy" || root.condition-kind == "windy" || root.condition-kind == "windy-variant"));
+    property <bool> is-overcast: root.condition-kind == "cloudy" || root.condition-kind == "fog";
+    property <bool> is-sunny-day: root.condition-kind == "sunny" && root.is-day;
+    property <bool> is-partly-day: (root.condition-kind == "partlycloudy" || root.condition-kind == "windy" || root.condition-kind == "windy-variant") && root.is-day;
+    property <bool> show-ambient-pill: root.ambient-moment && root.ambient-hint != "";
+    property <float> flash-cycle: root.is-lightning && root.active && !root.sleep-mode ? mod(root.anim-phase, 7.5) : 7.0;
+
+    width: 100%;
+    height: 100%;
+    background: #000000;
+    clip: true;
+
+    // ---- Living Atmospheric Sky Backdrop ----------------------------------------------------
+    if !root.sleep-mode: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: root.is-clear-night
+            ? @linear-gradient(180deg, #060b1a 0%, #1a2b4d 100%)
+            : root.is-rainy
+                ? @linear-gradient(180deg, #16202e 0%, #304359 100%)
+                : root.is-snowy
+                    ? @linear-gradient(180deg, #263c54 0%, #68849e 100%)
+                    : root.is-overcast
+                        ? (root.is-day
+                            ? @linear-gradient(180deg, #2b3646 0%, #59687a 100%)
+                            : @linear-gradient(180deg, #141a24 0%, #222b38 100%))
+                        : root.is-sunny-day
+                            ? @linear-gradient(180deg, #1a5296 0%, #68a6d8 100%)
+                            : @linear-gradient(180deg, #1f4b7a 0%, #5c8bb3 100%);
+    }
+
+    // Sunny (or partly cloudy day) solar bloom in top-right.
+    if root.active && !root.sleep-mode && (root.is-sunny-day || root.is-partly-day): Rectangle {
+        width: 100%;
+        height: 100%;
+
+        Rectangle {
+            x: parent.width - 260px;
+            y: -120px;
+            width: 440px;
+            height: 440px;
+            border-radius: 220px;
+            background: #ffd98a.with-alpha(
+                (root.is-sunny-day ? 0.07 : 0.04) + 0.02 * sin(root.anim-phase * 0.4rad)
+            );
+        }
+
+        Rectangle {
+            x: parent.width - 170px;
+            y: -60px;
+            width: 260px;
+            height: 260px;
+            border-radius: 130px;
+            background: #ffd98a.with-alpha(
+                (root.is-sunny-day ? 0.14 : 0.08) + 0.03 * sin(root.anim-phase * 0.4rad + 0.5rad)
+            );
+        }
+    }
+
+    // Clear night: moon halo + 14 twinkling ivory stars.
+    if root.active && !root.sleep-mode && root.is-clear-night: Rectangle {
+        width: 100%;
+        height: 100%;
+
+        Rectangle {
+            x: parent.width - 220px;
+            y: -70px;
+            width: 320px;
+            height: 320px;
+            border-radius: 160px;
+            background: #dce8ff.with-alpha(0.06 + 0.015 * sin(root.anim-phase * 0.35rad));
+        }
+
+        Rectangle {
+            x: parent.width - 135px;
+            y: 22px;
+            width: 110px;
+            height: 110px;
+            border-radius: 55px;
+            background: #eef4ff.with-alpha(0.10);
+        }
+
+        for star in [
+            { x: 0.07, y: 0.09, s: 2px, ph: 0.0, sp: 0.9 },
+            { x: 0.15, y: 0.21, s: 3px, ph: 1.2, sp: 0.7 },
+            { x: 0.23, y: 0.11, s: 2px, ph: 2.4, sp: 1.1 },
+            { x: 0.31, y: 0.32, s: 2px, ph: 0.7, sp: 0.8 },
+            { x: 0.39, y: 0.16, s: 3px, ph: 3.1, sp: 0.6 },
+            { x: 0.46, y: 0.08, s: 2px, ph: 1.8, sp: 1.0 },
+            { x: 0.54, y: 0.27, s: 2px, ph: 4.0, sp: 0.75 },
+            { x: 0.61, y: 0.12, s: 3px, ph: 2.2, sp: 0.85 },
+            { x: 0.68, y: 0.37, s: 2px, ph: 0.5, sp: 1.15 },
+            { x: 0.74, y: 0.19, s: 2px, ph: 3.6, sp: 0.7 },
+            { x: 0.81, y: 0.07, s: 3px, ph: 1.4, sp: 0.95 },
+            { x: 0.87, y: 0.29, s: 2px, ph: 2.9, sp: 0.8 },
+            { x: 0.93, y: 0.15, s: 2px, ph: 4.7, sp: 1.05 },
+            { x: 0.11, y: 0.41, s: 2px, ph: 5.2, sp: 0.65 },
+        ]: Rectangle {
+            x: parent.width * star.x;
+            y: parent.height * star.y;
+            width: star.s;
+            height: star.s;
+            border-radius: star.s / 2;
+            background: #efe9df;
+            opacity: 0.30 + 0.58 * (0.5 + 0.5 * sin(root.anim-phase * star.sp * 1rad + star.ph * 1rad));
+        }
+    }
+
+    // Cloudy / Partly Cloudy / Fog: 3 soft drifting translucent pill cloud/mist bands.
+    if root.active && !root.sleep-mode && (root.is-overcast || root.is-partly-day): Rectangle {
+        width: 100%;
+        height: 100%;
+
+        for band in [
+            { y: 52px, w: 460px, h: 72px, off: 0.08, sp: 0.018, a: 0.07 },
+            { y: 136px, w: 540px, h: 86px, off: 0.46, sp: 0.012, a: 0.055 },
+            { y: 218px, w: 380px, h: 64px, off: 0.78, sp: 0.022, a: 0.06 },
+        ]: Rectangle {
+            property <float> p: mod(root.anim-phase * band.sp + band.off, 1.0);
+            x: (parent.width + band.w) * self.p - band.w;
+            y: band.y;
+            width: band.w;
+            height: band.h;
+            border-radius: band.h / 2;
+            background: (root.condition-kind == "fog" ? #dbe4ee : #ffffff).with-alpha(
+                root.is-day ? band.a : band.a * 0.65
+            );
+        }
+    }
+
+    // Rainy / Pouring / Lightning / Hail / Snowy-rainy: 14 raindrop streaks.
+    if root.active && !root.sleep-mode && (root.is-rainy || root.condition-kind == "snowy-rainy"): Rectangle {
+        width: 100%;
+        height: 100%;
+
+        for drop in [
+            { x: 0.06, off: 0.05, sp: 0.76 },
+            { x: 0.13, off: 0.42, sp: 0.88 },
+            { x: 0.20, off: 0.78, sp: 0.72 },
+            { x: 0.27, off: 0.21, sp: 0.94 },
+            { x: 0.34, off: 0.63, sp: 0.81 },
+            { x: 0.41, off: 0.11, sp: 0.85 },
+            { x: 0.48, off: 0.54, sp: 0.74 },
+            { x: 0.55, off: 0.89, sp: 0.91 },
+            { x: 0.62, off: 0.31, sp: 0.79 },
+            { x: 0.69, off: 0.71, sp: 0.86 },
+            { x: 0.76, off: 0.16, sp: 0.93 },
+            { x: 0.83, off: 0.49, sp: 0.75 },
+            { x: 0.90, off: 0.84, sp: 0.89 },
+            { x: 0.96, off: 0.28, sp: 0.82 },
+        ]: Rectangle {
+            property <float> p: mod(root.anim-phase * drop.sp * (root.condition-kind == "pouring" ? 1.25 : 1.0) + drop.off, 1.0);
+            x: parent.width * drop.x - self.p * 24px;
+            y: (parent.height + 40px) * self.p - 30px;
+            width: 2px;
+            height: root.condition-kind == "pouring" ? 28px : 22px;
+            border-radius: 1px;
+            background: #c8e2ff.with-alpha(
+                root.condition-kind == "snowy-rainy" ? 0.18 : (root.condition-kind == "pouring" ? 0.34 : 0.28)
+            );
+        }
+
+        if root.is-lightning: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #e6f0ff.with-alpha(
+                (root.flash-cycle < 0.14) ? 0.14 : (root.flash-cycle > 0.22 && root.flash-cycle < 0.32) ? 0.08 : 0.0
+            );
+        }
+    }
+
+    // Snowy / Snowy-rainy: 12 soft snow circles with gentle sway.
+    if root.active && !root.sleep-mode && root.is-snowy: Rectangle {
+        width: 100%;
+        height: 100%;
+
+        for flake in [
+            { x: 0.07, off: 0.10, sp: 0.12, sz: 6px, sway: 18px },
+            { x: 0.15, off: 0.58, sp: 0.15, sz: 5px, sway: 14px },
+            { x: 0.23, off: 0.29, sp: 0.11, sz: 7px, sway: 20px },
+            { x: 0.32, off: 0.81, sp: 0.14, sz: 5px, sway: 16px },
+            { x: 0.40, off: 0.44, sp: 0.13, sz: 6px, sway: 18px },
+            { x: 0.49, off: 0.04, sp: 0.16, sz: 7px, sway: 15px },
+            { x: 0.57, off: 0.69, sp: 0.12, sz: 5px, sway: 20px },
+            { x: 0.66, off: 0.22, sp: 0.14, sz: 6px, sway: 16px },
+            { x: 0.74, off: 0.91, sp: 0.11, sz: 7px, sway: 19px },
+            { x: 0.82, off: 0.37, sp: 0.15, sz: 5px, sway: 14px },
+            { x: 0.89, off: 0.74, sp: 0.13, sz: 6px, sway: 18px },
+            { x: 0.95, off: 0.51, sp: 0.12, sz: 6px, sway: 15px },
+        ]: Rectangle {
+            property <float> p: mod(root.anim-phase * flake.sp + flake.off, 1.0);
+            x: parent.width * flake.x + sin((root.anim-phase * 0.9 + flake.off * 6.28) * 1rad) * flake.sway;
+            y: (parent.height + 24px) * self.p - 12px;
+            width: flake.sz;
+            height: flake.sz;
+            border-radius: flake.sz / 2;
+            background: #eef5ff.with-alpha(0.45);
+        }
+    }
+
+    // Subtle readability scrim so typography always retains crisp contrast.
+    if !root.sleep-mode: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: @linear-gradient(180deg, #00000008 0%, #00000048 100%);
+    }
+
+    // Background TouchArea for Ambient Moment promotion (underneath the Back button).
+    if root.ambient-moment: TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => {
+            Feedback.tap();
+            root.engaged();
+        }
+    }
+
+    // Ambient Moment top accent line.
+    if root.ambient-moment: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 3px;
+        background: #efe9df80;
+    }
+
+    // ---- Top Bar (height: 68px) -------------------------------------------------------------
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 68px;
+
+        Rectangle {
+            x: 24px;
+            y: 10px;
+            width: 48px;
+            height: 48px;
+            border-radius: 12px;
+            background: back-touch.pressed ? #00000077 : #00000044;
+
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 24px;
+                height: 24px;
+                source: QuackIcons.arrow-left;
+                color: #ffffff;
+            }
+
+            back-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: "Back";
+                clicked => {
+                    Feedback.back();
+                    root.back();
+                }
+            }
+        }
+
+        Text {
+            x: 96px;
+            y: 0;
+            width: parent.width - 192px;
+            height: parent.height;
+            text: root.location;
+            font-size: 24px;
+            font-weight: 600;
+            color: #ffffff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            x: parent.width - 160px;
+            y: 0;
+            width: 136px;
+            height: parent.height;
+            text: root.clock;
+            font-family: "Inter Tnum";
+            font-size: 22px;
+            font-weight: 400;
+            color: #ffffffcc;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+
+    // ---- Landscape Layout (1280x800) --------------------------------------------------------
+    if !root.portrait: Rectangle {
+        property <length> col-h: parent.height - (root.show-ambient-pill ? 132px : 116px);
+
+        x: 0;
+        y: 84px;
+        width: parent.width;
+        height: self.col-h;
+
+        // Left Column: Hero & 2x2 Metrics.
+        Rectangle {
+            x: 32px;
+            y: 0;
+            width: 440px;
+            height: parent.height;
+
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                text: root.temperature;
+                font-family: "Inter Tnum";
+                font-size: 112px;
+                font-weight: 300;
+                color: #ffffff;
+            }
+
+            cond-label := Text {
+                x: 2px;
+                y: 126px;
+                width: parent.width - 4px;
+                text: root.condition-label;
+                font-size: 28px;
+                font-weight: 500;
+                color: #ffffffea;
+                overflow: elide;
+            }
+
+            hl-label := Text {
+                x: 2px;
+                y: cond-label.y + 38px;
+                width: parent.width - 4px;
+                text: root.high-low;
+                font-family: "Inter Tnum";
+                font-size: 22px;
+                font-weight: 400;
+                color: #ffffffcc;
+                overflow: elide;
+            }
+
+            Text {
+                x: 2px;
+                y: hl-label.y + 36px;
+                width: parent.width - 4px;
+                height: parent.height - 196px - (hl-label.y + 36px);
+                text: root.summary;
+                font-size: 19px;
+                font-weight: 400;
+                color: #ffffffb8;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+
+            // 2x2 translucent glass detail cards anchored cleanly to column bottom.
+            Rectangle {
+                x: 0;
+                y: parent.height - 184px;
+                width: parent.width;
+                height: 184px;
+
+                WeatherDetailCard {
+                    x: 0;
+                    y: 0;
+                    width: (parent.width - 12px) / 2;
+                    height: 86px;
+                    label: "FEELS LIKE";
+                    value: root.feels-like;
+                }
+
+                WeatherDetailCard {
+                    x: (parent.width - 12px) / 2 + 12px;
+                    y: 0;
+                    width: (parent.width - 12px) / 2;
+                    height: 86px;
+                    label: "HUMIDITY";
+                    value: root.humidity;
+                }
+
+                WeatherDetailCard {
+                    x: 0;
+                    y: 98px;
+                    width: (parent.width - 12px) / 2;
+                    height: 86px;
+                    label: "WIND";
+                    value: root.wind;
+                }
+
+                WeatherDetailCard {
+                    x: (parent.width - 12px) / 2 + 12px;
+                    y: 98px;
+                    width: (parent.width - 12px) / 2;
+                    height: 86px;
+                    label: "UV & SUN";
+                    value: root.uv-sun;
+                }
+            }
+        }
+
+        // Right Column: Hourly + 7-Day Forecast.
+        Rectangle {
+            x: 496px;
+            y: 0;
+            width: parent.width - 528px;
+            height: parent.height;
+
+            HourlyForecastCard {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 168px;
+                hourly: root.hourly;
+                is-day: root.is-day;
+                portrait: false;
+            }
+
+            DailyForecastCard {
+                x: 0;
+                y: 184px;
+                width: parent.width;
+                height: parent.height - 184px;
+                daily: root.daily;
+                is-day: root.is-day;
+            }
+        }
+    }
+
+    // ---- Portrait Layout (800x1280) ---------------------------------------------------------
+    if root.portrait: Rectangle {
+        property <length> body-h: parent.height - (root.show-ambient-pill ? 124px : 100px);
+
+        x: 24px;
+        y: 76px;
+        width: parent.width - 48px;
+        height: self.body-h;
+
+        // Centered Hero block.
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 252px;
+
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                text: root.temperature;
+                font-family: "Inter Tnum";
+                font-size: 116px;
+                font-weight: 300;
+                color: #ffffff;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                x: 0;
+                y: 130px;
+                width: parent.width;
+                text: root.condition-label;
+                font-size: 28px;
+                font-weight: 500;
+                color: #ffffffea;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                x: 0;
+                y: 166px;
+                width: parent.width;
+                text: root.high-low;
+                font-family: "Inter Tnum";
+                font-size: 22px;
+                font-weight: 400;
+                color: #ffffffcc;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                x: 24px;
+                y: 198px;
+                width: parent.width - 48px;
+                height: 54px;
+                text: root.summary;
+                font-size: 19px;
+                font-weight: 400;
+                color: #ffffffb8;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+
+        HourlyForecastCard {
+            x: 0;
+            y: 266px;
+            width: parent.width;
+            height: 172px;
+            hourly: root.hourly;
+            is-day: root.is-day;
+            portrait: true;
+        }
+
+        DailyForecastCard {
+            x: 0;
+            y: 454px;
+            width: parent.width;
+            height: parent.height - 454px - 104px;
+            daily: root.daily;
+            is-day: root.is-day;
+        }
+
+        // 4-column Detail Strip anchored to bottom.
+        HorizontalLayout {
+            x: 0;
+            y: parent.height - 88px;
+            width: parent.width;
+            height: 88px;
+            spacing: 12px;
+
+            WeatherDetailCard {
+                horizontal-stretch: 1;
+                height: 88px;
+                compact: true;
+                label: "FEELS LIKE";
+                value: root.feels-like;
+            }
+
+            WeatherDetailCard {
+                horizontal-stretch: 1;
+                height: 88px;
+                compact: true;
+                label: "HUMIDITY";
+                value: root.humidity;
+            }
+
+            WeatherDetailCard {
+                horizontal-stretch: 1;
+                height: 88px;
+                compact: true;
+                label: "WIND";
+                value: root.wind;
+            }
+
+            WeatherDetailCard {
+                horizontal-stretch: 1;
+                height: 88px;
+                compact: true;
+                label: "UV & SUN";
+                value: root.uv-sun;
+            }
+        }
+    }
+
+    // Quiet bottom pill for Ambient Moment (disappears once engaged).
+    if root.show-ambient-pill: Rectangle {
+        property <length> pill-w: min(parent.width - 48px, max(240px, hint-txt.preferred-width + 36px));
+        x: (parent.width - self.pill-w) / 2;
+        y: parent.height - 38px;
+        width: self.pill-w;
+        height: 28px;
+        border-radius: 14px;
+        background: #0a101da8;
+        border-width: 1px;
+        border-color: #efe9df30;
+
+        hint-txt := Text {
+            x: 18px;
+            y: 0;
+            width: parent.width - 36px;
+            height: parent.height;
+            text: root.ambient-hint;
+            font-size: 14px;
+            font-weight: 500;
+            color: #efe9df;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
