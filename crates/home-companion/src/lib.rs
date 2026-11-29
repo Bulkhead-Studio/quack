@@ -8,6 +8,7 @@
 pub mod airplay;
 pub mod alarms;
 pub mod args;
+pub mod audio_recovery;
 pub mod boost;
 pub mod brain_link;
 pub mod camera_ui;

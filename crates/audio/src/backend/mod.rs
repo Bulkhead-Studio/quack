@@ -151,10 +151,28 @@ pub(crate) fn open_with_capture_rate(
     }
 }
 
+impl Error {
+    /// True only for a PCM failure that restarting the appliance's DSP may clear.
+    pub fn is_device_unavailable(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "alsa"))]
+        if let Error::Io(source) = self
+            && let Some(alsa) = source
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<::alsa::Error>())
+        {
+            return matches!(
+                alsa.errno(),
+                libc::ETIMEDOUT | libc::EIO | libc::ENODEV | libc::ENXIO
+            );
+        }
+        false
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "alsa"))]
 fn open_alsa(cfg: &AudioConfig, prefer_48k_capture: bool) -> Result<Opened, Error> {
     let p = alsa::AlsaPlayback::new(&cfg.playback_device, playback_spec(cfg), true)
-        .map_err(|e| Error::Device(format!("playback {}: {e}", cfg.playback_device)))?;
+        .inspect_err(|e| log::error!("playback {}: {e}", cfg.playback_device))?;
     let c = if prefer_48k_capture {
         match alsa::AlsaCapture::new(
             &cfg.capture_device,
@@ -168,12 +186,12 @@ fn open_alsa(cfg: &AudioConfig, prefer_48k_capture: bool) -> Result<Opened, Erro
                     CAPTURE_RATE
                 );
                 alsa::AlsaCapture::new(&cfg.capture_device, capture_spec(cfg))
-                    .map_err(|e2| Error::Device(format!("capture {}: {e2}", cfg.capture_device)))?
+                    .inspect_err(|e| log::error!("capture {}: {e}", cfg.capture_device))?
             }
         }
     } else {
         alsa::AlsaCapture::new(&cfg.capture_device, capture_spec(cfg))
-            .map_err(|e| Error::Device(format!("capture {}: {e}", cfg.capture_device)))?
+            .inspect_err(|e| log::error!("capture {}: {e}", cfg.capture_device))?
     };
     let description = format!(
         "alsa {} period {} frames, {} {} Hz period {} frames",

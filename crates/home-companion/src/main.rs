@@ -436,29 +436,15 @@ fn go<S: Screen>(
 
     // Audio.
     let tx = core_tx.clone();
-    let audio_cfg = cfg.audio_config();
-    let audio_res = if cfg.quack.enabled {
-        audio::Audio::start_with_ultrasonic(
-            &audio_cfg,
-            Some(audio::UltrasonicConfig::default()),
-            Box::new(move |e| {
-                let _ = tx.send(CoreEvent::Audio(e));
-            }),
-        )
-    } else {
-        audio::Audio::start(
-            &audio_cfg,
-            Box::new(move |e| {
-                let _ = tx.send(CoreEvent::Audio(e));
-            }),
-        )
-    };
-    let audio = match audio_res {
-        Ok(a) => a,
-        Err(e) => {
-            log::error!(event = "audio_error", error = e.to_string().as_str(); "audio: {e}");
-            return ExitCode::from(exit::SUBSYSTEM);
-        }
+    let audio = match home_companion::audio_recovery::start(
+        &cfg.audio_config(),
+        cfg.quack.enabled.then(audio::UltrasonicConfig::default),
+        move |e| {
+            let _ = tx.send(CoreEvent::Audio(e));
+        },
+    ) {
+        Ok(audio) => audio,
+        Err(code) => return ExitCode::from(code),
     };
     if cfg.quack.enabled {
         audio.set_ultrasonic_active(false);

@@ -401,6 +401,7 @@ run install -d -m 0755 "$PREFIX" "$PREFIX/airplay"
 put "$HERE/opt/home-companion" "$PREFIX/home-companion" 0755
 # Updates from the screen (Settings -> Info): the root side (crates/home-companion/src/update.rs)
 put "$HERE/packaging/home-companion-update.sh" "$PREFIX/home-companion-update.sh" 0755
+put "$HERE/packaging/home-companion-audio-reboot.sh" "$PREFIX/home-companion-audio-reboot.sh" 0755
 if [ -f "$HERE/packaging/quack-companion-tailscale.sh" ]; then
     put "$HERE/packaging/quack-companion-tailscale.sh" "$PREFIX/quack-companion-tailscale.sh" 0755
 fi
