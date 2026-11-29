@@ -461,6 +461,9 @@ pub struct CoreConfig {
     pub sounds_dir: Option<PathBuf>,
     /// Prices for the cloud services' rough cost (usage.rs).
     pub usage_prices: crate::usage::Prices,
+    /// True when playback-gated WebRTC AEC3 (`[audio] aec = true`) is active on capture, enabling
+    /// full-duplex voice barge-in during `Phase::Speaking` without speaker echo feedback.
+    pub aec_enabled: bool,
 }
 
 impl Default for CoreConfig {
@@ -478,6 +481,7 @@ impl Default for CoreConfig {
             screenshot_dir: PathBuf::from("."),
             sounds_dir: None,
             usage_prices: Default::default(),
+            aec_enabled: false,
         }
     }
 }
@@ -1135,9 +1139,17 @@ impl Core {
             }
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
-                    self.quack_mic_paused = true;
-                    self.mic_idle();
-                    self.d.mic.request_reset();
+                    if self.cfg.aec_enabled {
+                        // WebRTC AEC3 cancels speaker echo from capture: keep full-duplex
+                        // streaming open so the user can talk over Quack naturally for instant
+                        // server-side barge-in (`VoiceEvent::Interrupted`).
+                        self.quack_mic_paused = false;
+                        self.d.mic.set(MicMode::Stream);
+                    } else {
+                        self.quack_mic_paused = true;
+                        self.mic_idle();
+                        self.d.mic.request_reset();
+                    }
                     self.listen_deadline = None;
                     self.think_deadline = None;
                     self.wave.clear();
@@ -1872,6 +1884,14 @@ impl Core {
                 self.stop_bell();
                 self.start_conversation_with_hint(Trigger::Wake, None, d.language_hint.clone());
             }
+            Phase::Speaking | Phase::Thinking if quack_wake_barge_in_allowed(self.phase, self.quack.is_some()) => {
+                // Wake-word barge-in: cut current speech/sound immediately and capture the new
+                // one-shot prompt + pre-roll with zero wait.
+                if let Some(sid) = self.quack_active_sound.take() {
+                    self.d.player.stop(sid);
+                }
+                self.start_conversation_with_hint(Trigger::Wake, None, d.language_hint.clone());
+            }
             _ => log::debug!("wake word {} ignored in {}", d.id, self.phase.name()),
         }
         if self.phase != Phase::Listening {
@@ -1884,14 +1904,16 @@ impl Core {
         if self.quack_mic_paused {
             return;
         }
-        // A Project Quack turn keeps streaming while Thinking (server VAD / barge-in).
-        let quack_thinking = self.phase == Phase::Thinking && self.quack_voice.is_some();
-        if self.phase != Phase::Listening && !quack_thinking {
+        // A Project Quack turn keeps streaming while Thinking (server VAD / barge-in), and also
+        // while Speaking when WebRTC AEC3 (`aec_enabled`) cancels speaker echo for full-duplex.
+        let quack_bg_stream =
+            quack_bg_mic_stream_allowed(self.phase, self.quack_voice.is_some(), self.cfg.aec_enabled);
+        if self.phase != Phase::Listening && !quack_bg_stream {
             return;
         }
         if let Some(ref handle) = self.quack_voice {
             handle.push_pcm(&f.samples);
-            if quack_thinking {
+            if quack_bg_stream {
                 return;
             }
             if self.wave.len() == BARS / 2 {
@@ -3972,6 +3994,29 @@ impl Core {
         self.set_phase(Phase::Listening);
     }
 
+    /// Quietly end an idle Quack follow-up session while preserving `ResumeToken` for context
+    /// continuity on the next wake.
+    fn finish_quack_idle(&mut self) {
+        if let Some(handle) = self.quack_voice.take() {
+            if let Some((ref controller, _)) = self.quack {
+                handle.finish_idle(controller);
+            }
+            if let Some(sid) = self.quack_active_sound.take() {
+                self.d.player.stop(sid);
+            }
+            self.quack_mic_paused = false;
+            self.mic_idle();
+            self.d.mic.request_reset();
+            self.listen_deadline = None;
+            self.think_deadline = None;
+            self.speak_deadline = None;
+            self.wave.clear();
+            self.ui(UiCommand::Heard(String::new()));
+            self.ui(UiCommand::Answer(String::new()));
+            self.go_idle();
+        }
+    }
+
     /// What Stop does to what is going on (no answer to the brain's question).
     fn stop_conversation(&mut self) {
         if let Some(handle) = self.quack_voice.take() {
@@ -4386,7 +4431,7 @@ impl Core {
         {
             if self.quack_voice.is_some() {
                 log::info!(event = "quack_followup_idle_timeout"; "Quack multi-turn follow-up timed out quietly");
-                self.stop_conversation();
+                self.finish_quack_idle();
             } else {
                 log::warn!(event = "timeout", stage = "listening"; "no answer from Home Assistant while listening");
                 self.send(&Message::AudioStop { timestamp: None });
@@ -4700,8 +4745,41 @@ fn quack_voice_thinking_applies(phase: Phase, live_turn: bool) -> bool {
     live_turn && phase == Phase::Listening
 }
 
+/// Whether `on_mic` keeps streaming mic frames outside `Phase::Listening` during a live Quack
+/// session: always while `Thinking` (server VAD / barge-in), and also while `Speaking` when
+/// playback-gated WebRTC AEC3 (`aec_enabled`) cancels speaker echo for full-duplex barge-in.
+fn quack_bg_mic_stream_allowed(phase: Phase, live_turn: bool, aec_enabled: bool) -> bool {
+    live_turn && (phase == Phase::Thinking || (phase == Phase::Speaking && aec_enabled))
+}
+
+/// Whether a wake word heard during `Speaking` or `Thinking` barges into a fresh Quack turn.
+fn quack_wake_barge_in_allowed(phase: Phase, quack_mode: bool) -> bool {
+    quack_mode && matches!(phase, Phase::Speaking | Phase::Thinking)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn quack_bg_mic_stream_enables_full_duplex_speaking_only_with_aec() {
+        // Without AEC: Thinking streams, Speaking stays paused to prevent speaker echo feedback.
+        assert!(quack_bg_mic_stream_allowed(Phase::Thinking, true, false));
+        assert!(!quack_bg_mic_stream_allowed(Phase::Speaking, true, false));
+        // With WebRTC AEC3: Speaking stays full-duplex for instant human-style barge-in.
+        assert!(quack_bg_mic_stream_allowed(Phase::Thinking, true, true));
+        assert!(quack_bg_mic_stream_allowed(Phase::Speaking, true, true));
+        // Never streams without an active live voice turn or in idle phases.
+        assert!(!quack_bg_mic_stream_allowed(Phase::Speaking, false, true));
+        assert!(!quack_bg_mic_stream_allowed(Phase::Home, true, true));
+    }
+
+    #[test]
+    fn quack_wake_word_barges_in_during_speaking_and_thinking() {
+        assert!(quack_wake_barge_in_allowed(Phase::Speaking, true));
+        assert!(quack_wake_barge_in_allowed(Phase::Thinking, true));
+        assert!(!quack_wake_barge_in_allowed(Phase::Speaking, false));
+        assert!(!quack_wake_barge_in_allowed(Phase::Listening, true));
+    }
 
     #[test]
     fn quack_voice_thinking_only_from_listening_with_a_live_turn() {

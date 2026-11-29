@@ -60,7 +60,7 @@ ARM64 build: `cargo build --release --target aarch64-unknown-linux-gnu -p home-c
 
 - **`0 dB` QA silence:** Never emit physical speaker sound during automated/interactive QA (`--allow-speaker-audio` is human opt-in only, blocked `20:00–09:00`). Always use `qa.lease` + `AudioTap` + visual contact sheet & motion MP4.
 - **Slint UI thread & rotation invariants:** Zero blocking I/O or image decoding on the UI thread; never swallow `invoke_sync` errors with `let _ =`; keep `orient-stage` opaque during rotation (parent `opacity` ghosts children); audit both Slint UI and WPE Canvas templates on design token changes.
-- **Voice, TLS & SSRF traps:** Install `rustls` ring provider before WSS connects; never use Gemini Live `NON_BLOCKING` scheduling (use Instant-Ack + Rust `VoiceInbox`); check IPv6 `is_loopback`/`is_unspecified` *before* `to_ipv4*` in SSRF guards; run `quackctl eval --compare-facade` on voice tool changes.
+- **Voice, TLS & SSRF traps:** Install `rustls` ring provider before WSS connects and reuse the shared `ClientConfig` (TLS 1.3 resumption); keep Gemini Live on `v1beta` (`v1alpha` fields like `enableAffectiveDialog`/`proactivity` throw `1007`) and never use `NON_BLOCKING` scheduling (use Instant-Ack + Rust `VoiceInbox`); never block Tokio workers on `Stream::push` or `TurnComplete` audio drain (breaks barge-in); check IPv6 `is_loopback`/`is_unspecified` *before* `to_ipv4*` in SSRF guards; run `quackctl eval --compare-facade` on voice tool changes.
 - **Device & build traps:** Use an isolated `CARGO_TARGET_DIR` per concurrent worktree; send systemd signals with `--kill-who=main` (otherwise systemd kills `uxplay`).
 
 ## Repo Hygiene

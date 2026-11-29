@@ -14,6 +14,14 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+/// Default maximum age for a saved Gemini Live resumption handle before starting fresh
+/// (15 min: well inside provider limits while avoiding wasted retries on stale handles).
+pub const DEFAULT_RESUME_TOKEN_MAX_AGE_SECS: u64 = 15 * 60;
+
+fn default_resume_token_max_age_secs() -> u64 {
+    DEFAULT_RESUME_TOKEN_MAX_AGE_SECS
+}
+
 /// Configuration for live voice session lifecycle thresholds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionLifecycleConfig {
@@ -23,6 +31,9 @@ pub struct SessionLifecycleConfig {
     pub max_session_age_secs: u64,
     /// Close an idle session after this many seconds without user/model activity.
     pub idle_close_after_secs: u64,
+    /// Maximum age in seconds for reusing a saved resumption token (default: 15 min).
+    #[serde(default = "default_resume_token_max_age_secs")]
+    pub resume_token_max_age_secs: u64,
 }
 
 impl Default for SessionLifecycleConfig {
@@ -31,6 +42,7 @@ impl Default for SessionLifecycleConfig {
             warm_reconnect_after_secs: 9 * 60,
             max_session_age_secs: 14 * 60,
             idle_close_after_secs: 120,
+            resume_token_max_age_secs: DEFAULT_RESUME_TOKEN_MAX_AGE_SECS,
         }
     }
 }
@@ -63,6 +75,7 @@ struct InnerState {
     connected_at: Option<Instant>,
     last_activity_at: Option<Instant>,
     resume_token: Option<String>,
+    resume_token_saved_at: Option<Instant>,
     reconnect_count: u64,
 }
 
@@ -85,6 +98,7 @@ impl SessionManager {
                 connected_at: None,
                 last_activity_at: None,
                 resume_token: None,
+                resume_token_saved_at: None,
                 reconnect_count: 0,
             }),
         }
@@ -169,19 +183,39 @@ impl SessionManager {
 
     /// Record latest Gemini/provider resumption token.
     pub fn set_resume_token(&self, token: impl Into<String>) {
+        self.set_resume_token_at(token, Instant::now());
+    }
+
+    pub fn set_resume_token_at(&self, token: impl Into<String>, now: Instant) {
         let mut g = self.inner.lock().unwrap();
         g.resume_token = Some(token.into());
+        g.resume_token_saved_at = Some(now);
     }
 
     pub fn clear_resume_token(&self) {
         let mut state = self.inner.lock().unwrap();
         state.resume_token = None;
+        state.resume_token_saved_at = None;
         state.connected = false;
     }
 
-    /// Retrieve current resumption token, if any.
+    /// Retrieve current resumption token if present and within `resume_token_max_age_secs`.
     pub fn resume_token(&self) -> Option<String> {
-        self.inner.lock().unwrap().resume_token.clone()
+        self.resume_token_at(Instant::now())
+    }
+
+    pub fn resume_token_at(&self, now: Instant) -> Option<String> {
+        let mut g = self.inner.lock().unwrap();
+        let token = g.resume_token.as_ref()?;
+        if let Some(saved_at) = g.resume_token_saved_at
+            && now.saturating_duration_since(saved_at)
+                >= Duration::from_secs(self.config.resume_token_max_age_secs)
+        {
+            g.resume_token = None;
+            g.resume_token_saved_at = None;
+            return None;
+        }
+        Some(token.clone())
     }
 
     /// Record user or model activity.
@@ -229,6 +263,11 @@ impl SessionManager {
             .last_activity_at
             .map(|t| now.saturating_duration_since(t).as_millis() as u64)
             .unwrap_or(0);
+        let has_resume_token = g.resume_token.is_some()
+            && g.resume_token_saved_at.is_none_or(|saved_at| {
+                now.saturating_duration_since(saved_at)
+                    < Duration::from_secs(self.config.resume_token_max_age_secs)
+            });
         SessionStatus {
             active_turn_id: self.current_turn_id(),
             active_presentation_id: self.current_presentation_id(),
@@ -236,7 +275,7 @@ impl SessionManager {
             session_age_ms,
             idle_ms,
             reconnect_count: g.reconnect_count,
-            has_resume_token: g.resume_token.is_some(),
+            has_resume_token,
             recommended_action: action,
         }
     }
@@ -275,6 +314,7 @@ mod tests {
             warm_reconnect_after_secs: 600,
             max_session_age_secs: 840,
             idle_close_after_secs: 120,
+            resume_token_max_age_secs: 900,
         });
         let t0 = Instant::now();
         sm.mark_connected_at(t0);
@@ -290,8 +330,14 @@ mod tests {
             LifecycleAction::WarmReconnect
         );
 
-        sm.set_resume_token("tok_abc123");
-        assert_eq!(sm.resume_token().as_deref(), Some("tok_abc123"));
+        sm.set_resume_token_at("tok_abc123", t0);
+        assert_eq!(
+            sm.resume_token_at(t0 + Duration::from_secs(60)).as_deref(),
+            Some("tok_abc123")
+        );
+        // Expired resume tokens clear themselves automatically instead of wasting a retry handshake.
+        assert_eq!(sm.resume_token_at(t0 + Duration::from_secs(901)), None);
+        assert!(!sm.status().has_resume_token);
         sm.record_reconnect();
         assert_eq!(sm.status().reconnect_count, 1);
     }

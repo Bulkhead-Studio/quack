@@ -701,6 +701,7 @@ fn go<S: Screen>(
         screenshot_dir: cfg.ui.screenshot_dir.clone().into(),
         sounds_dir: Some(std::path::Path::new(&cfg.character.dir).join("sounds")),
         usage_prices: cfg.usage,
+        aec_enabled: cfg.audio.aec,
         ..Default::default()
     };
     // Project Quack mode (when `[quack] enabled = true`): instantiate QuackApplianceController,
