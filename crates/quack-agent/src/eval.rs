@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Replayable Golden Eval Runner (`quackctl eval`) backed by `adk-eval`.
+//! Replayable Golden Eval Runner (`quackctl eval`) with self-contained trajectory scoring.
 //!
 //! Feeds golden EN/HE/RU utterances (and silent WAV fixtures) through `agent.turn` and
-//! scores tool trajectories via `adk_eval::ToolTrajectoryScorer` + `adk_eval::ToolUse`,
-//! verifying tool selection, safety-gate denials/confirmations, settings undo, and
-//! latency budgets — 100% silently.
+//! scores tool trajectories via `ToolTrajectoryScorer` + `ToolUse`, verifying tool
+//! selection, safety-gate denials/confirmations, settings undo, and latency budgets
+//! — 100% silently and without pulling `adk-eval`/`adk-runner`/`adk-model`/`adk-session`
+//! into the appliance dependency graph.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use adk_eval::{ToolTrajectoryConfig, ToolTrajectoryScorer, ToolUse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -28,6 +29,120 @@ use crate::voice_facade::{
     VoiceToolMetrics, measure_tool_definitions, resolve_voice_facade_call,
     voice_facade_tool_definitions,
 };
+
+/// Single expected or observed tool call in an evaluation trajectory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolUse {
+    pub name: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+impl ToolUse {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            args: Value::Object(Default::default()),
+        }
+    }
+
+    pub fn with_args(mut self, args: Value) -> Self {
+        self.args = args;
+        self
+    }
+
+    pub fn matches(&self, other: &ToolUse, strict_args: bool) -> bool {
+        if self.name != other.name {
+            return false;
+        }
+        if strict_args {
+            return self.args == other.args;
+        }
+        match (&self.args, &other.args) {
+            (Value::Object(expected), Value::Object(actual)) => {
+                expected.iter().all(|(k, v)| actual.get(k) == Some(v))
+            }
+            _ => self.args == other.args,
+        }
+    }
+}
+
+/// Configuration for `ToolTrajectoryScorer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolTrajectoryConfig {
+    pub strict_order: bool,
+    pub strict_args: bool,
+}
+
+impl Default for ToolTrajectoryConfig {
+    fn default() -> Self {
+        Self {
+            strict_order: true,
+            strict_args: false,
+        }
+    }
+}
+
+/// Scores observed tool-call trajectories against expected trajectories in `[0.0, 1.0]`.
+#[derive(Debug, Clone, Default)]
+pub struct ToolTrajectoryScorer {
+    config: ToolTrajectoryConfig,
+}
+
+impl ToolTrajectoryScorer {
+    pub fn with_config(config: ToolTrajectoryConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn score(&self, expected: &[ToolUse], actual: &[ToolUse]) -> f64 {
+        if expected.is_empty() && actual.is_empty() {
+            return 1.0;
+        }
+        if expected.is_empty() || actual.is_empty() {
+            return 0.0;
+        }
+        let matches = if self.config.strict_order {
+            self.count_ordered_matches(expected, actual)
+        } else {
+            self.count_unordered_matches(expected, actual)
+        };
+        matches as f64 / expected.len().max(actual.len()) as f64
+    }
+
+    fn count_ordered_matches(&self, expected: &[ToolUse], actual: &[ToolUse]) -> usize {
+        let mut matches = 0;
+        let mut act_start = 0;
+        for exp in expected {
+            if let Some(rel_idx) = actual[act_start..]
+                .iter()
+                .position(|act| exp.matches(act, self.config.strict_args))
+            {
+                matches += 1;
+                act_start += rel_idx + 1;
+                if act_start >= actual.len() {
+                    break;
+                }
+            }
+        }
+        matches
+    }
+
+    fn count_unordered_matches(&self, expected: &[ToolUse], actual: &[ToolUse]) -> usize {
+        let mut used = HashSet::with_capacity(actual.len());
+        let mut matches = 0;
+        for exp in expected {
+            if let Some((idx, _)) = actual
+                .iter()
+                .enumerate()
+                .find(|(idx, act)| !used.contains(idx) && exp.matches(act, self.config.strict_args))
+            {
+                used.insert(idx);
+                matches += 1;
+            }
+        }
+        matches
+    }
+}
 
 /// One golden evaluation case.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1568,6 +1683,46 @@ pub async fn run_facade_ab_eval() -> Result<FacadeAbReport, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_trajectory_scorer_handles_order_args_and_length_penalties() {
+        let strict_order = ToolTrajectoryScorer::with_config(ToolTrajectoryConfig {
+            strict_order: true,
+            strict_args: false,
+        });
+        assert_eq!(strict_order.score(&[], &[]), 1.0);
+        assert_eq!(strict_order.score(&[ToolUse::new("a")], &[]), 0.0);
+        assert_eq!(strict_order.score(&[], &[ToolUse::new("a")]), 0.0);
+
+        // Partial argument subset match succeeds when strict_args = false.
+        let exp = vec![ToolUse::new("home.set").with_args(json!({ "entity_id": "light.kitchen" }))];
+        let act = vec![ToolUse::new("home.set").with_args(json!({
+            "entity_id": "light.kitchen",
+            "action": "off",
+        }))];
+        assert_eq!(strict_order.score(&exp, &act), 1.0);
+
+        // Strict args rejects extra keys.
+        let strict_args = ToolTrajectoryScorer::with_config(ToolTrajectoryConfig {
+            strict_order: true,
+            strict_args: true,
+        });
+        assert_eq!(strict_args.score(&exp, &act), 0.0);
+
+        // Extra unexpected actual tool call penalizes score below 1.0.
+        let act_extra = vec![act[0].clone(), ToolUse::new("timer.list")];
+        assert_eq!(strict_order.score(&exp, &act_extra), 0.5);
+
+        // Swapped order scores 0.5 under strict_order and 1.0 under unordered.
+        let exp_two = vec![ToolUse::new("a"), ToolUse::new("b")];
+        let act_swapped = vec![ToolUse::new("b"), ToolUse::new("a")];
+        assert_eq!(strict_order.score(&exp_two, &act_swapped), 0.5);
+        let unordered = ToolTrajectoryScorer::with_config(ToolTrajectoryConfig {
+            strict_order: false,
+            strict_args: false,
+        });
+        assert_eq!(unordered.score(&exp_two, &act_swapped), 1.0);
+    }
 
     #[tokio::test]
     async fn golden_eval_suite_passes_all_cases() {

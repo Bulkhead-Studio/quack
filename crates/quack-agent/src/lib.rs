@@ -5,7 +5,7 @@
 //! SQLite FTS5 Pack index, and Sounds Pack pipeline.
 //!
 //! Built on cherry-picked modular `adk-rust 2.3.0` crates (`adk-core`, `adk-tool`,
-//! `adk-plugin`, `adk-eval`, and optional `adk-realtime` via `adk-realtime-legacy`)
+//! `adk-plugin`, and optional `adk-realtime` via `adk-realtime-legacy`)
 //! with zero WebRTC/LiveKit/Opus bloat.
 
 pub mod backup;
