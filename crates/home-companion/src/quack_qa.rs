@@ -369,8 +369,9 @@ pub fn interpolate_path(points: &[[f32; 2]], steps: usize) -> Vec<[f32; 2]> {
     (0..=steps)
         .map(|i| {
             let u = i as f32 / steps as f32;
-            // Smooth cubic ease-out: natural finger acceleration then gentle deceleration.
-            let ease = 1.0 - (1.0 - u).powi(3);
+            // Smoothstep blended with linear cruise: natural finger ramp without front-loaded snap or tail stall.
+            let smooth = u * u * (3.0 - 2.0 * u);
+            let ease = 0.35 * u + 0.65 * smooth;
             [x0 + (x1 - x0) * ease, y0 + (y1 - y0) * ease]
         })
         .collect()

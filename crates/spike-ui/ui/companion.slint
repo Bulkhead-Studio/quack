@@ -1600,18 +1600,22 @@ export component CompanionWindow inherits Window {
     property <length> back-drag-y: 0px;
     property <length> back-max-x: 0px;
     property <length> apps-drag-y: 0px;
+    property <bool> apps-dragging: false;
     animate back-drag-x {
         duration: (root.back-dragging || root.is-night || root.still) ? 0ms : 220ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     animate apps-drag-y {
-        duration: (root.is-night || root.still) ? 0ms : 180ms;
+        duration: (root.apps-dragging || root.is-night || root.still) ? 0ms : 180ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
     out property <bool> control-dragging: false;
+    property <bool> control-bg-dragging: false;
+    property <bool> control-handle-pressed: false;
     out property <bool> qa-control-visible: control.visible;
     out property <length> qa-control-y: control.y;
+    out property <length> qa-control-height: control.height;
     out property <bool> qa-gathering-active: root.gathering-active;
     out property <bool> qa-dnd-prop-visible: dnd-prop-image.visible && dnd-prop-image.opacity > 0.01;
     // Voice error text is strictly gated on `root.state == "error"` (never flashes during fade-out).
@@ -1710,16 +1714,21 @@ export component CompanionWindow inherits Window {
     property <bool> gathering-active: root.mood-stage-active && root.family-sprites.length > 1;
     property <bool> stage-active: root.character-visible && root.stage-allowed;
 
+    // Keep the Clock/Desk column anchored to the character-stage layout while a full-screen
+    // app covers the Clock so returning to Clock (or peeking under an edge-swipe) never drifts
+    // the Clock & Dock 300px sideways out from under a user's tap.
+    property <bool> desk-gathering: root.character-visible && !root.conversation && root.family-sprites.length > 1;
+    property <bool> desk-stage: root.character-visible && !root.chat-page-shown;
     // Unified desk geometry: landscape uses horizontal stage-left + desk-right split; portrait
     // flips to a vertical top-clock / mid-stage / bottom-dock stack on the full 800 px width.
     property <length> dock-y: root.portrait ? (root.height - 174px) : Grid.band-y;
     property <length> home-dock-y: root.portrait ? (root.height - 134px) : 668px;
     property <length> desk-x: root.portrait ? 0px
-        : (root.gathering-active ? 640px : root.stage-active ? 440px : 0px);
+        : (root.desk-gathering ? 640px : root.desk-stage ? 440px : 0px);
     property <length> desk-width: root.portrait ? root.width
-        : (root.gathering-active ? 600px : root.stage-active ? 800px : root.width);
+        : (root.desk-gathering ? 600px : root.desk-stage ? 800px : root.width);
     property <length> desk-cx: root.portrait ? (root.width / 2)
-        : (root.gathering-active ? 940px : root.stage-active ? 840px : root.width / 2);
+        : (root.desk-gathering ? 940px : root.desk-stage ? 840px : root.width / 2);
     animate desk-x {
         duration: (root.portrait || root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
@@ -1740,8 +1749,9 @@ export component CompanionWindow inherits Window {
     // landscape, or full-width centered vertically between the top date and bottom dock in portrait.
     out property <length> character-cx: root.portrait ? (root.width / 2) : 228px;
     // Where the pop-ups over everything are centred: on the desk column while the character is on
-    // the stage (they never cover it), on the screen over a full view (Home Assistant, mirroring).
-    property <length> dialog-cx: CasaBridge.visible || root.mirror-t > 0.001 ? root.width / 2 : root.desk-cx;
+    // the stage (they never cover it), on the screen over a full view (Home Assistant, mirroring, apps).
+    property <length> dialog-cx: (CasaBridge.visible || root.mirror-t > 0.001 || !root.stage-allowed)
+        ? root.width / 2 : root.desk-cx;
     out property <length> character-top: root.portrait ? 356px : 38px;
     out property <length> character-height: root.portrait ? 708px : 724px;
     // Declarative role scale for single-character stage: optically balanced vertically when solo
@@ -2554,7 +2564,7 @@ export component CompanionWindow inherits Window {
             sounds-label: "Sounds";
             talk-label: root.t.talk;
             apps-label: "Apps";
-            compact: !root.portrait && root.gathering-active;
+            compact: !root.portrait && root.desk-gathering;
             still: root.is-night || root.still || root.orient-snapping;
             sounds-clicked => {
                 root.sounds-clicked();
@@ -2589,6 +2599,7 @@ export component CompanionWindow inherits Window {
             height: 52px;
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
+                    root.apps-dragging = false;
                     root.apps-drag-y = 0px;
                 } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                     if (ev.kind == PointerEventKind.up
@@ -2597,11 +2608,15 @@ export component CompanionWindow inherits Window {
                         Feedback.tap();
                         root.page = "apps";
                     }
+                    root.apps-dragging = false;
                     root.apps-drag-y = 0px;
                 }
             }
             moved => {
                 if (self.pressed) {
+                    if ((self.pressed-y - self.mouse-y) > 8px) {
+                        root.apps-dragging = true;
+                    }
                     root.apps-drag-y = clamp(max(0px, self.pressed-y - self.mouse-y), 0px, 120px);
                 }
             }
@@ -6344,16 +6359,14 @@ export component CompanionWindow inherits Window {
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                 if (ev.kind == PointerEventKind.up && root.control-dragging
                     && max(root.control-max-dy, max(0px, self.mouse-y - self.pressed-y)) > 64px) {
+                    root.control-open = true;
                     root.control-dragging = false;
-                    root.control-drag-y = -control.height;
                     root.control-max-dy = 0px;
                     root.control-open-notified = false;
-                    root.control-open = true;
                     root.control-opened();
                 } else {
                     root.control-open = false;
                     root.control-dragging = false;
-                    root.control-drag-y = -control.height;
                     root.control-max-dy = 0px;
                     root.control-open-notified = false;
                 }
@@ -6361,14 +6374,14 @@ export component CompanionWindow inherits Window {
         }
         moved => {
             if (self.pressed) {
-                if (self.mouse-y - self.pressed-y > 14px) {
+                if (self.mouse-y - self.pressed-y > 12px) {
                     root.control-dragging = true;
                     root.control-max-dy = max(root.control-max-dy, max(0px, self.mouse-y - self.pressed-y));
                     if (!root.control-open-notified) {
                         root.control-open-notified = true;
                         root.control-refresh();
                     }
-                    root.control-drag-y = clamp(-control.height + max(0px, self.mouse-y - self.pressed-y), -control.height, 0px);
+                    root.control-drag-y = clamp(-control.height + max(0px, self.mouse-y - self.pressed-y) * 1.35, -control.height, 0px);
                 }
             }
         }
@@ -6389,16 +6402,14 @@ export component CompanionWindow inherits Window {
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                 if (ev.kind == PointerEventKind.up && root.control-dragging
                     && max(root.control-max-dy, max(0px, self.mouse-y - self.pressed-y)) > 64px) {
+                    root.control-open = true;
                     root.control-dragging = false;
-                    root.control-drag-y = -control.height;
                     root.control-max-dy = 0px;
                     root.control-open-notified = false;
-                    root.control-open = true;
                     root.control-opened();
                 } else {
                     root.control-open = false;
                     root.control-dragging = false;
-                    root.control-drag-y = -control.height;
                     root.control-max-dy = 0px;
                     root.control-open-notified = false;
                 }
@@ -6406,14 +6417,14 @@ export component CompanionWindow inherits Window {
         }
         moved => {
             if (self.pressed) {
-                if (self.mouse-y - self.pressed-y > 14px) {
+                if (self.mouse-y - self.pressed-y > 12px) {
                     root.control-dragging = true;
                     root.control-max-dy = max(root.control-max-dy, max(0px, self.mouse-y - self.pressed-y));
                     if (!root.control-open-notified) {
                         root.control-open-notified = true;
                         root.control-refresh();
                     }
-                    root.control-drag-y = clamp(-control.height + max(0px, self.mouse-y - self.pressed-y), -control.height, 0px);
+                    root.control-drag-y = clamp(-control.height + max(0px, self.mouse-y - self.pressed-y) * 1.35, -control.height, 0px);
                 }
             }
         }
@@ -6455,6 +6466,42 @@ export component CompanionWindow inherits Window {
             }
         }
     }
+    // Stationary swipe-up-to-close / surface-tap-swallow area directly behind `control`.
+    // Interactive children inside `control` (tiles, sliders, music buttons) sit above it in
+    // z-order; keeping this TouchArea stationary eliminates self-moving coordinate jitter.
+    if root.control-open || root.control-bg-dragging: TouchArea {
+        x: control.x;
+        y: 0px;
+        width: control.width;
+        height: control.height;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.control-dragging = false;
+                root.control-bg-dragging = true;
+                root.control-close-max-dy = 0px;
+                root.control-drag-y = 0px;
+            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                if (root.control-dragging) {
+                    if (ev.kind == PointerEventKind.up
+                        && max(root.control-close-max-dy, max(0px, self.pressed-y - self.mouse-y)) > 64px) {
+                        root.control-open = false;
+                    } else {
+                        root.control-open = true;
+                    }
+                }
+                root.control-dragging = false;
+                root.control-bg-dragging = false;
+                root.control-close-max-dy = 0px;
+            }
+        }
+        moved => {
+            if (self.pressed && (self.pressed-y - self.mouse-y) > 12px) {
+                root.control-dragging = true;
+                root.control-close-max-dy = max(root.control-close-max-dy, max(0px, self.pressed-y - self.mouse-y));
+                root.control-drag-y = clamp(min(0px, (self.mouse-y - self.pressed-y) * 1.25), -control.height, 0px);
+            }
+        }
+    }
     control := Rectangle {
         property <length> content-w: root.portrait ? (root.width - 48px) : Grid.col-width;
         property <length> bottom-radius: 24px;
@@ -6467,11 +6514,13 @@ export component CompanionWindow inherits Window {
         x: (root.width - self.width) / 2;
         y: root.control-dragging ? clamp(root.control-drag-y, -self.height, 0px) : (root.control-open ? 0px : -self.height);
         width: self.content-w + 48px;
-        height: root.portrait ? min(root.height, self.content-end + 174px) : root.height;
+        // Hug content cleanly in both Landscape and Portrait (~620px without music/cards) so
+        // sliders & tiles emerge immediately on pull-down with zero 250px empty black footer.
+        height: min(root.height, self.content-end + 76px);
         clip: true;
         visible: self.y > -self.height + 1px;
         animate y {
-            duration: (root.control-dragging || root.is-night || root.still || root.orient-snapping) ? 0ms : 220ms;
+            duration: (root.control-dragging || root.is-night || root.still || root.orient-snapping) ? 0ms : 190ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
         // The inset content never reaches the rounded bottom corners. Keep
@@ -6483,35 +6532,6 @@ export component CompanionWindow inherits Window {
             background: #08090d;
             border-bottom-left-radius: control.bottom-radius;
             border-bottom-right-radius: control.bottom-radius;
-        }
-        // Live finger-tracking swipe-up to close the Control Tray.
-        TouchArea {
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
-                    root.control-dragging = false;
-                    root.control-close-max-dy = 0px;
-                    root.control-drag-y = 0px;
-                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                    if (root.control-dragging) {
-                        if (ev.kind == PointerEventKind.up
-                            && max(root.control-close-max-dy, max(0px, self.pressed-y - self.mouse-y)) > 64px) {
-                            root.control-open = false;
-                        } else {
-                            root.control-open = true;
-                        }
-                    }
-                    root.control-dragging = false;
-                    root.control-close-max-dy = 0px;
-                    root.control-drag-y = -control.height;
-                }
-            }
-            moved => {
-                if (self.pressed && self.pressed-y - self.mouse-y > 14px) {
-                    root.control-dragging = true;
-                    root.control-close-max-dy = max(root.control-close-max-dy, max(0px, self.pressed-y - self.mouse-y));
-                    root.control-drag-y = clamp(min(0px, self.mouse-y - self.pressed-y), -control.height, 0px);
-                }
-            }
         }
         // Compact Control Tiles (centered 3-column grid; single orphan bottom tile spans full width).
         for t[i] in root.control-tiles: ControlTile {
@@ -6730,61 +6750,60 @@ export component CompanionWindow inherits Window {
                 overflow: elide;
             }
         }
-        BareButton {
-            x: (control.width - self.width) / 2;
-            y: root.portrait ? (control.height - 162px) : root.dock-y;
-            icon: Icons.chevron-up-48;
-            label: root.t.close;
-            clicked => {
-                root.control-open = false;
-                root.control-dragging = false;
-                root.control-drag-y = -control.height;
-                root.control-max-dy = 0px;
-                root.control-open-notified = false;
-            }
-        }
-        // Top-z bottom drag-handle pill + swipe-up-to-close TouchArea (never blocked by tray controls).
+        // Sleek compact bottom grabber pill & close chevron tucked cleanly below sliders.
         Rectangle {
             x: (parent.width - 240px) / 2;
-            y: parent.height - 64px;
+            y: parent.height - 56px;
             width: 240px;
-            height: 64px;
+            height: 56px;
 
             Rectangle {
                 x: (parent.width - 56px) / 2;
-                y: parent.height - 14px;
+                y: 26px;
                 width: 56px;
                 height: 5px;
                 border-radius: 2.5px;
-                background: handle-swipe.pressed ? Theme.accent : Theme.surface-3;
+                background: root.control-handle-pressed ? Theme.accent : Theme.surface-3;
             }
-            handle-swipe := TouchArea {
-                pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down) {
-                        root.control-dragging = false;
-                        root.control-close-max-dy = 0px;
-                        root.control-drag-y = 0px;
-                    } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                        if (root.control-dragging) {
-                            if (ev.kind == PointerEventKind.up
-                                && max(root.control-close-max-dy, max(0px, self.pressed-y - self.mouse-y)) > 56px) {
-                                root.control-open = false;
-                            } else {
-                                root.control-open = true;
-                            }
-                        }
-                        root.control-dragging = false;
-                        root.control-close-max-dy = 0px;
-                        root.control-drag-y = -control.height;
+        }
+    }
+    // Stationary top-z bottom grabber TouchArea (lives outside `control` so moving `control.y`
+    // never causes self-moving TouchArea coordinate oscillation during swipe-up-to-close).
+    if root.control-open || root.control-handle-pressed: TouchArea {
+        x: control.x + (control.width - 260px) / 2;
+        y: control.height - 64px;
+        width: 260px;
+        height: 64px;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.control-handle-pressed = true;
+                root.control-dragging = false;
+                root.control-close-max-dy = 0px;
+                root.control-drag-y = 0px;
+            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                root.control-handle-pressed = false;
+                if (root.control-dragging) {
+                    if (ev.kind == PointerEventKind.up
+                        && max(root.control-close-max-dy, max(0px, self.pressed-y - self.mouse-y)) > 56px) {
+                        root.control-open = false;
+                    } else {
+                        root.control-open = true;
                     }
+                } else if (ev.kind == PointerEventKind.up
+                    && abs(self.mouse-y - self.pressed-y) <= 12px
+                    && abs(self.mouse-x - self.pressed-x) <= 12px) {
+                    Feedback.tap();
+                    root.control-open = false;
                 }
-                moved => {
-                    if (self.pressed && self.pressed-y - self.mouse-y > 12px) {
-                        root.control-dragging = true;
-                        root.control-close-max-dy = max(root.control-close-max-dy, max(0px, self.pressed-y - self.mouse-y));
-                        root.control-drag-y = clamp(min(0px, self.mouse-y - self.pressed-y), -control.height, 0px);
-                    }
-                }
+                root.control-dragging = false;
+                root.control-close-max-dy = 0px;
+            }
+        }
+        moved => {
+            if (self.pressed && self.pressed-y - self.mouse-y > 10px) {
+                root.control-dragging = true;
+                root.control-close-max-dy = max(root.control-close-max-dy, max(0px, self.pressed-y - self.mouse-y));
+                root.control-drag-y = clamp(min(0px, (self.mouse-y - self.pressed-y) * 1.25), -control.height, 0px);
             }
         }
     }

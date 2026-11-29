@@ -1153,6 +1153,8 @@ macro_rules! impl_screen {
                     .get_family_sprites()
                     .iter()
                     .map(|s| {
+                        let base_sz = s.sprite.size();
+                        let motion_sz = s.motion_sprite.size();
                         serde_json::json!({
                             "id": s.id.as_str(),
                             "name": s.name.as_str(),
@@ -1160,6 +1162,12 @@ macro_rules! impl_screen {
                             "top": s.top,
                             "w": s.w,
                             "h": s.h,
+                            "sx": s.sx,
+                            "sy": s.sy,
+                            "sprite_w": base_sz.width,
+                            "sprite_h": base_sz.height,
+                            "motion_w": motion_sz.width,
+                            "motion_h": motion_sz.height,
                             "z_order": s.z_order,
                             "leaving": s.leaving,
                         })
@@ -1188,6 +1196,7 @@ macro_rules! impl_screen {
                     "control_drag_y": self.get_control_drag_y(),
                     "control_visible": self.get_qa_control_visible(),
                     "control_y": self.get_qa_control_y(),
+                    "control_height": self.get_qa_control_height(),
                     "focus_mode": self.get_quack_focus_mode().as_str(),
                     "night": self.get_quack_focus_mode() == "sleep",
                     "night_layout": self.get_night(),

@@ -310,6 +310,142 @@ def audit_transition_frames(frames_png_b64: list[str]) -> dict:
     }
 
 
+def audit_drag_smoothness(
+    frames_png_b64: list[str],
+    *,
+    max_step_path_share: float = 0.42,
+    max_top2_path_share: float = 0.68,
+    min_first_half_share: float = 0.22,
+    min_active_steps: int = 4,
+    max_oscillations: int = 0,
+    min_path_len: float = 2.0,
+) -> dict:
+    """Audit live drag/swipe filmstrip frames via arc-length pacing and triangle-inequality oscillation detection."""
+    imgs = [_to_rgb(base64.b64decode(b64)) for b64 in frames_png_b64]
+    if len(imgs) < 4:
+        return {
+            "ok": False,
+            "frames": len(imgs),
+            "path_len": 0.0,
+            "active_steps": 0,
+            "max_step_path_share": 0.0,
+            "top2_path_share": 0.0,
+            "first_half_share": 0.0,
+            "oscillations": 0,
+            "black_dips": 0,
+            "flicker_reversals": 0,
+            "shares": [],
+        }
+
+    step_diffs = [mean_abs_pixel_diff(imgs[i], imgs[i + 1]) for i in range(len(imgs) - 1)]
+    path_len = sum(step_diffs)
+    denom = max(0.01, path_len)
+    step_shares = [s / denom for s in step_diffs]
+    active_idx = [i for i, sh in enumerate(step_shares) if sh >= 0.025]
+    active_steps = len(active_idx)
+    max_step_val = max(step_shares)
+    top2_val = sum(sorted(step_shares, reverse=True)[:2])
+    if len(active_idx) >= 2:
+        mid = active_idx[0] + (active_idx[-1] - active_idx[0] + 1) // 2
+        first_half_share = sum(step_shares[active_idx[0]:mid])
+    else:
+        first_half_share = 0.0
+
+    oscillations = 0
+    for i in range(1, len(imgs) - 1):
+        dp = step_diffs[i - 1]
+        dn = step_diffs[i]
+        if dp >= 0.8 and dn >= 0.8:
+            dskip = mean_abs_pixel_diff(imgs[i - 1], imgs[i + 1])
+            if dskip < 0.80 * max(dp, dn):
+                oscillations += 1
+
+    flash = audit_transition_frames(frames_png_b64)
+    ok = (
+        path_len >= min_path_len
+        and active_steps >= min_active_steps
+        and max_step_val <= max_step_path_share
+        and top2_val <= max_top2_path_share
+        and first_half_share >= min_first_half_share
+        and oscillations <= max_oscillations
+        and flash["black_dips"] == 0
+        and flash["flicker_reversals"] == 0
+    )
+    return {
+        "ok": ok,
+        "frames": len(imgs),
+        "path_len": round(path_len, 3),
+        "active_steps": active_steps,
+        "max_step_path_share": round(max_step_val, 3),
+        "top2_path_share": round(top2_val, 3),
+        "first_half_share": round(first_half_share, 3),
+        "oscillations": oscillations,
+        "black_dips": flash["black_dips"],
+        "flicker_reversals": flash["flicker_reversals"],
+        "shares": [round(s, 3) for s in step_shares],
+    }
+
+
+def audit_stage_sprite_aspect(snapshot: dict, ui_tree: dict, *, max_rel_err: float = 0.04) -> dict:
+    """Verify rendered stage-sprite:<id> bounds preserve active sprite texture aspect ratio."""
+    rendered_by_id: dict[str, list] = {}
+    for el in ui_tree.get("elements", []):
+        if el.get("role") == "Image":
+            label = str(el.get("label") or "")
+            if label.startswith("stage-sprite:"):
+                rendered_by_id[label.split("stage-sprite:", 1)[1]] = el.get("bounds") or []
+
+    checked = 0
+    max_err = 0.0
+    distorted: list[dict] = []
+    for member in snapshot.get("family_sprites", []):
+        if member.get("leaving"):
+            continue
+        mid = str(member.get("id") or "")
+        bounds = rendered_by_id.get(mid)
+        if not bounds or len(bounds) < 4:
+            continue
+        rw = float(bounds[2])
+        rh = float(bounds[3])
+        if rw <= 0.0 or rh <= 0.0:
+            continue
+        motion_w = float(member.get("motion_w") or 0)
+        motion_h = float(member.get("motion_h") or 0)
+        if motion_w > 0.0 and motion_h > 0.0:
+            tex_w, tex_h = motion_w, motion_h
+        else:
+            tex_w = float(member.get("sprite_w") or 0)
+            tex_h = float(member.get("sprite_h") or 0)
+        sx = float(member.get("sx") or 1.0)
+        sy = float(member.get("sy") or 1.0)
+        if tex_w <= 0.0 or tex_h <= 0.0 or sx <= 0.0 or sy <= 0.0:
+            continue
+        expected_aspect = (tex_w / tex_h) * (sx / sy)
+        if expected_aspect <= 0.0:
+            continue
+        rendered_aspect = rw / rh
+        rel_err = abs(rendered_aspect / expected_aspect - 1.0)
+        checked += 1
+        if rel_err > max_err:
+            max_err = rel_err
+        if rel_err > max_rel_err:
+            distorted.append({
+                "id": mid,
+                "tex": [int(tex_w), int(tex_h)],
+                "bounds": [round(rw, 1), round(rh, 1)],
+                "expected_aspect": round(expected_aspect, 4),
+                "rendered_aspect": round(rendered_aspect, 4),
+                "rel_err": round(rel_err, 4),
+            })
+
+    return {
+        "ok": checked > 0 and not distorted,
+        "checked": checked,
+        "max_rel_err": round(max_err, 4),
+        "distorted": distorted,
+    }
+
+
 def collect_unit01_hw_snapshot(ssh_cmd_base: list[str], host: str) -> dict:
     """Read live home-companion RSS, FDs, threads, and zombie process count on Unit 01."""
     script = r"""
@@ -663,13 +799,20 @@ def encode_motion_proof_mp4(
                 _render_hud_frame(png_bytes, title, idx, total, elapsed, page, rms, audible)
             )
 
+        clip_fps = int(clip.get("fps") or 12)
+        if len(elapsed_list) >= 2:
+            span_ms = int(elapsed_list[-1]) - int(elapsed_list[0])
+            if span_ms >= 100:
+                clip_fps = max(12, min(30, round(1000.0 * (total - 1) / span_ms)))
+
         clip_path = clips_dir / f"{clip_id}.mp4"
-        _encode_png_frames_to_mp4(rendered, clip_path, ffmpeg_bin=ffmpeg_bin, framerate=12)
+        _encode_png_frames_to_mp4(rendered, clip_path, ffmpeg_bin=ffmpeg_bin, framerate=clip_fps)
         clip_records.append({
             "id": clip_id,
             "title": title,
             "path": str(clip_path),
             "frames": len(rendered),
+            "fps": clip_fps,
         })
         stitched_frames.extend(rendered)
         # Hold the final frame 3 ticks so transitions read clearly in the stitched proof video.
@@ -1082,7 +1225,11 @@ def run_workflows(
             enter()
         except Exception as exc:
             detail = str(exc).partition("last snapshot: ")[0].strip()
-            check(workflow, False, f"{route} failed ({type(exc).__name__}: {detail}). "
+            try:
+                cur_page = client.call("qa.snapshot").get("page")
+            except Exception:
+                cur_page = None
+            check(workflow, False, f"{route} failed ({type(exc).__name__}: {detail}; page={cur_page}). "
                   f"Recovering with app.open({app}) for page checks.")
             client.call("app.open", app=app)
             client.call("qa.wait_for", page=page, timeout_ms=4000)
@@ -1128,6 +1275,7 @@ def run_workflows(
         recorded_clips.append({
             "id": clip_id,
             "title": title,
+            "fps": fps,
             "frames_png_base64": film.get("frames_png_base64") or [],
             "frame_rms_dbfs": film.get("frame_rms_dbfs") or [],
             "frame_pages": film.get("frame_pages") or [],
@@ -1314,8 +1462,8 @@ def run_workflows(
                     "qa.act", action="swipe", dispatch=dispatch,
                     points=[[640, 18], [640, 310]], duration_ms=260, settle_ms=260,
                 ),
-                fps=14,
-                max_frames=24,
+                fps=24,
+                max_frames=36,
                 filmstrip_name="03-control-swipe-filmstrip.png",
             )
             snap, _ = grab("03-control-tray-open", annotate=True, expect_non_black=0.02)
@@ -1326,6 +1474,8 @@ def run_workflows(
                 and float(film_tray["max_ui_tick_ms"]) < 16.6,
                 f"control_open={snap['control_open']} frames={film_tray['frame_count']} max_tick={film_tray['max_ui_tick_ms']}ms",
             )
+            tray_smooth = audit_drag_smoothness(film_tray.get("frames_png_base64") or [])
+            check("01-control-tray-smoothness", tray_smooth["ok"], f"smooth={tray_smooth}")
 
             tree = client.call("qa.ui_tree")
             check("01-slint-element-tree", tree["count"] >= 5, f"elements={tree['count']} warnings={tree['warnings']}")
@@ -1745,16 +1895,27 @@ def run_workflows(
                                  expected_size=(800, 1280) if portrait else (1280, 800))
                             if portrait:
                                 # Live swipe-down on the Portrait grabber pill dismisses MintDeviceSheet.
-                                client.call(
-                                    "qa.act",
-                                    action="swipe",
-                                    dispatch=dispatch,
-                                    points=[[400, 515], [400, 715]],
-                                    duration_ms=220,
-                                    settle_ms=260,
+                                film_sheet = record_clip(
+                                    "08g-portrait-sheet-swipe-down",
+                                    "08g · Portrait Sheet Swipe-Down",
+                                    lambda: (
+                                        client.call(
+                                            "qa.act",
+                                            action="swipe",
+                                            dispatch=dispatch,
+                                            points=[[400, 515], [400, 715]],
+                                            duration_ms=240,
+                                            settle_ms=300,
+                                        ),
+                                        client.call("qa.wait_for", home_sheet_open=False, timeout_ms=2000),
+                                    ),
+                                    fps=24,
+                                    max_frames=36,
                                 )
                                 check(f"04-gate3-climate-dismiss-{orientation}",
                                       client.call("qa.snapshot").get("home_sheet_open") is False, "portrait grabber swipe-down")
+                                sheet_smooth = audit_drag_smoothness(film_sheet.get("frames_png_base64") or [])
+                                check("04-portrait-sheet-swipe-smoothness", sheet_smooth["ok"], f"smooth={sheet_smooth}")
                             else:
                                 client.call("qa.act", action="tap", dispatch=dispatch, x=32, y=32, settle_ms=300)
                                 check(f"04-gate3-climate-dismiss-{orientation}",
@@ -3831,10 +3992,13 @@ def run_workflows(
                 reset_clock()
                 hop_audits = {}
                 hop_ok = True
-                for hop_id, hop_title, hop_fn in (
+                edge_smooth = None
+                for hop_id, hop_title, hop_fps, hop_max_frames, hop_fn in (
                     (
                         "08a-transition-clock-to-apps",
                         "08a · Transition Clock -> Apps (Zero-Flash)",
+                        20,
+                        24,
                         lambda: (
                             client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=220),
                             client.call("qa.wait_for", page="apps", settled=True, timeout_ms=3000),
@@ -3843,6 +4007,8 @@ def run_workflows(
                     (
                         "08b-transition-apps-to-settings",
                         "08b · Transition Apps -> Settings (Zero-Flash)",
+                        20,
+                        24,
                         lambda: (
                             tap_grid_tile("Settings", "quack-settings"),
                             client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000),
@@ -3851,26 +4017,30 @@ def run_workflows(
                     (
                         "08c-transition-settings-to-clock",
                         "08c · Transition Settings -> Clock (Zero-Flash)",
+                        24,
+                        36,
                         lambda: (
                             client.call(
                                 "qa.act",
                                 action="swipe",
                                 dispatch=dispatch,
                                 points=[[30, 400], [230, 400]],
-                                duration_ms=200,
-                                settle_ms=240,
+                                duration_ms=240,
+                                settle_ms=260,
                             ),
                             client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000),
                         ),
                     ),
                 ):
-                    film_hop = record_clip(hop_id, hop_title, hop_fn, fps=20, max_frames=24)
+                    film_hop = record_clip(hop_id, hop_title, hop_fn, fps=hop_fps, max_frames=hop_max_frames)
                     audit = audit_transition_frames(film_hop.get("frames_png_base64") or [])
                     hop_audits[hop_id] = {
                         "black_frames": film_hop.get("black_frames"),
                         "tick_ms": film_hop.get("max_ui_tick_ms"),
                         **audit,
                     }
+                    if hop_id == "08c-transition-settings-to-clock":
+                        edge_smooth = audit_drag_smoothness(film_hop.get("frames_png_base64") or [])
                     if (
                         film_hop.get("black_frames", 1) != 0
                         or float(film_hop.get("max_ui_tick_ms", 99.0)) >= 16.6
@@ -3878,8 +4048,13 @@ def run_workflows(
                     ):
                         hop_ok = False
                 check("12-transition-no-flash", hop_ok, f"hops={hop_audits}")
+                check(
+                    "12-edge-swipe-back-smoothness",
+                    bool(edge_smooth and edge_smooth["ok"]),
+                    f"smooth={edge_smooth}",
+                )
 
-                # Clock Face Editor long-press ergonomics check (hold Clock -> Done button visible -> tap Done).
+                # Clock Face Editor long-press ergonomics check (hold Clock -> swipe carousel -> Done button visible -> tap Done).
                 reset_clock()
                 client.call("qa.act", action="long_press", dispatch=dispatch, x=640, y=380, hold_ms=650, settle_ms=320)
                 ed_tree = client.call("qa.ui_tree")
@@ -3890,12 +4065,44 @@ def run_workflows(
                 )
                 ed_closed = False
                 if ed_done is not None:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=ed_done["ref"], settle_ms=240)
+                    film_ed = record_clip(
+                        "08f-clock-editor-swipe",
+                        "08f · Clock Editor Swipe",
+                        lambda: client.call(
+                            "qa.act",
+                            action="swipe",
+                            dispatch=dispatch,
+                            points=[[900, 380], [420, 380]],
+                            duration_ms=240,
+                            settle_ms=260,
+                        ),
+                        fps=24,
+                        max_frames=36,
+                    )
+                    ed_smooth = audit_drag_smoothness(film_ed.get("frames_png_base64") or [])
+                    check("12-clock-editor-swipe-smoothness", ed_smooth["ok"], f"smooth={ed_smooth}")
+                    client.call(
+                        "qa.act",
+                        action="swipe",
+                        dispatch=dispatch,
+                        points=[[420, 380], [900, 380]],
+                        duration_ms=200,
+                        settle_ms=220,
+                    )
+                    ed_back_tree = client.call("qa.ui_tree")
+                    ed_done_now = next(
+                        (el for el in ed_back_tree.get("elements", [])
+                         if el.get("role") == "Button" and el.get("label") == "Done"),
+                        ed_done,
+                    )
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=ed_done_now["ref"], settle_ms=240)
                     ed_after_tree = client.call("qa.ui_tree")
                     ed_closed = not any(
                         el.get("role") == "Button" and el.get("label") == "Done"
                         for el in ed_after_tree.get("elements", [])
                     )
+                else:
+                    check("12-clock-editor-swipe-smoothness", False, "clock editor did not open")
                 check(
                     "12-clock-editor-long-press",
                     ed_done is not None and ed_closed,
@@ -3931,19 +4138,29 @@ def run_workflows(
                     settle_ms=240,
                 )
                 tray_open_snap = client.call("qa.wait_for", control_open=True, settled=True, timeout_ms=3000)["snapshot"]
-                client.call(
-                    "qa.act",
-                    action="swipe",
-                    dispatch=dispatch,
-                    points=[[640, 776], [640, 520]],
-                    duration_ms=200,
-                    settle_ms=240,
+                grabber_y = max(320, int(round(float(tray_open_snap.get("control_height") or 620))) - 28)
+                film_close = record_clip(
+                    "08e-control-tray-grabber-close",
+                    "08e · Control Tray Grabber Close",
+                    lambda: client.call(
+                        "qa.act",
+                        action="swipe",
+                        dispatch=dispatch,
+                        points=[[640, grabber_y], [640, max(120, grabber_y - 260)]],
+                        duration_ms=240,
+                        settle_ms=260,
+                    ),
+                    fps=24,
+                    max_frames=36,
                 )
                 tray_closed_snap = client.call("qa.wait_for", control_open=False, settled=True, timeout_ms=3000)["snapshot"]
+                close_smooth = audit_drag_smoothness(film_close.get("frames_png_base64") or [])
                 check(
                     "12-control-tray-grabber-swipe-close",
-                    tray_open_snap.get("control_open") is True and tray_closed_snap.get("control_open") is False,
-                    f"opened={tray_open_snap.get('control_open')} closed={not tray_closed_snap.get('control_open')}",
+                    tray_open_snap.get("control_open") is True
+                    and tray_closed_snap.get("control_open") is False
+                    and close_smooth["ok"],
+                    f"opened={tray_open_snap.get('control_open')} closed={not tray_closed_snap.get('control_open')} smooth={close_smooth}",
                 )
 
                 # Voice Mode opaque zero-flash proof (20 fps clip across simulated turn).
@@ -4207,7 +4424,14 @@ def run_workflows(
                         expected_ratio = stage_heights[first] / stage_heights[second]
                         check(f"11-measured-height-ratio-{first}-{second}", abs(ratio - expected_ratio) < 0.012,
                               f"rendered ratio={ratio:.3f}, measured ratio={expected_ratio:.3f}")
+                def check_stage_aspect(check_name: str):
+                    asp_snap = client.call("qa.snapshot")
+                    asp_tree = client.call("qa.ui_tree")
+                    asp = audit_stage_sprite_aspect(asp_snap, asp_tree)
+                    check(check_name, asp["ok"], f"aspect={asp}")
+
                 capture_visible_stage("stage-15-cast-landscape")
+                check_stage_aspect("11-stage-aspect-idle")
                 expected = list(reversed(client.call("qa.snapshot")["stage_order"]))
                 client.call("settings.patch", character_order=expected)
                 reordered = client.call("qa.wait_for", stage_order=expected, timeout_ms=4000)["snapshot"]
@@ -4221,6 +4445,7 @@ def run_workflows(
                 client.call("qa.stage_fixture", music=True)
                 music = client.call("qa.wait_for", stage_mood="music", stage_pose="Music", timeout_ms=5000)["snapshot"]
                 capture_visible_stage("stage-16-cast-music")
+                check_stage_aspect("11-stage-aspect-music")
                 check("11-music-solo", music["stage_solo"] is not None, f"solo: {music['stage_solo']}")
                 def tap_music_member(portrait):
                     suffix = "-portrait" if portrait else ""
@@ -4269,6 +4494,7 @@ def run_workflows(
                 client.call("focus.set", mode="do_not_disturb")
                 stage = client.call("qa.wait_for", stage_mood="dnd", stage_pose="Muted", timeout_ms=5000)["snapshot"]
                 capture_visible_stage("stage-17-cast-dnd")
+                check_stage_aspect("11-stage-aspect-dnd")
                 check("11-dnd-still", stage["stage_solo"] is None and stage["stage_arrival"] is None,
                       "Muted pose with no active choreography")
 
@@ -4579,6 +4805,49 @@ def run_self_test() -> int:
     assert not black_flash_audit["ok"] and black_flash_audit["black_dips"] == 1, black_flash_audit
     bright_flash_audit = audit_transition_frames([_solid_b64(v) for v in (20, 60, 22)])
     assert not bright_flash_audit["ok"] and bright_flash_audit["bright_spikes"] == 1 and bright_flash_audit["flicker_reversals"] == 1, bright_flash_audit
+
+    # Drag-smoothness auditor unit tests: sliding rectangle ramp, delayed-blank-then-teleport, and oscillation jitter.
+    def _rect_b64(x: int) -> str:
+        img = Image.new("RGB", (160, 80), (16, 20, 28))
+        ImageDraw.Draw(img).rectangle([x, 20, x + 30, 60], fill=(239, 233, 223))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    drag_smooth_ok = audit_drag_smoothness([_rect_b64(10 + i * 12) for i in range(10)])
+    assert drag_smooth_ok["ok"] and drag_smooth_ok["oscillations"] == 0, drag_smooth_ok
+
+    drag_teleport = audit_drag_smoothness([_rect_b64(x) for x in (10, 11, 12, 13, 14, 104)])
+    assert not drag_teleport["ok"], drag_teleport
+    assert drag_teleport["max_step_path_share"] > 0.42 and drag_teleport["first_half_share"] < 0.22, drag_teleport
+
+    drag_jitter = audit_drag_smoothness([_rect_b64(x) for x in (10, 70, 15, 80, 20, 90)])
+    assert not drag_jitter["ok"] and drag_jitter["oscillations"] > 0, drag_jitter
+
+    # Stage sprite aspect-ratio distortion guard unit tests.
+    music_snap = {
+        "family_sprites": [{
+            "id": "alfred",
+            "leaving": False,
+            "sprite_w": 112,
+            "sprite_h": 320,
+            "motion_w": 149,
+            "motion_h": 320,
+            "sx": 1.0,
+            "sy": 1.0,
+        }],
+    }
+    aspect_ok = audit_stage_sprite_aspect(
+        music_snap,
+        {"elements": [{"role": "Image", "label": "stage-sprite:alfred", "bounds": [100, 200, 257, 552]}]},
+    )
+    assert aspect_ok["ok"] and aspect_ok["max_rel_err"] < 0.01, aspect_ok
+
+    aspect_squished = audit_stage_sprite_aspect(
+        music_snap,
+        {"elements": [{"role": "Image", "label": "stage-sprite:alfred", "bounds": [100, 200, 194, 552]}]},
+    )
+    assert not aspect_squished["ok"] and aspect_squished["max_rel_err"] > 0.20, aspect_squished
 
     with tempfile.TemporaryDirectory(prefix="quack-e2e-selftest-") as tmp:
         tmp_dir = Path(tmp)

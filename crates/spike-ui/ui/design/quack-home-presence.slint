@@ -53,9 +53,17 @@ component FamilyMember inherits Rectangle {
     property <bool> entered: false;
     property <bool> shown: (root.still || root.night || self.entered) && !root.member.leaving;
 
+    // Preserve the active sprite's exact native pixel aspect ratio (e.g. wider arms-out Music /
+    // Speaking / Tap Animated WebP rig frames vs narrower Idle slot) while keeping calibrated
+    // height and centering horizontally on the same feet/spine anchor.
+    property <image> active-sprite: root.member.motion-sprite.width > 0 ? root.member.motion-sprite : root.member.sprite;
+    property <length> natural-w: self.active-sprite.width > 0 && self.active-sprite.height > 0
+        ? (root.member.h * self.active-sprite.width / self.active-sprite.height)
+        : root.member.w;
+
     // The feet remain planted while the pose squashes and stretches. Do not animate these
     // geometry values: Rust supplies the 60 fps procedural motion frames directly.
-    width: root.member.w * root.member.sx;
+    width: self.natural-w * root.member.sx;
     height: root.member.h * root.member.sy;
     x: root.member.left + root.member.dx * 1px + (root.member.w - self.width) / 2;
     y: root.member.top + root.member.dy * 1px + root.member.h - self.height
@@ -79,10 +87,12 @@ component FamilyMember inherits Rectangle {
         y: 0px;
         width: parent.width;
         height: parent.height;
-        source: root.member.motion-sprite.width > 0 ? root.member.motion-sprite : root.member.sprite;
+        source: root.active-sprite;
         visible: !root.arrival-hidden;
         image-fit: fill;
         image-rendering: smooth;
+        accessible-role: image;
+        accessible-label: "stage-sprite:" + root.member.id;
     }
     if !root.still && !root.night && !root.arrival-hidden: TouchArea {
         x: 0;
@@ -850,6 +860,8 @@ component MintDeviceSheet inherits Rectangle {
     property <int> opt-rgb-idx: -1;
     property <length> card-drag-y: 0px;
     property <bool> card-dragging: false;
+    property <bool> dismissing: false;
+    property <bool> sheet-handle-pressed: false;
 
     property <string> watched-id: root.sheet.id;
     property <bool> watched-on: root.sheet.on;
@@ -871,6 +883,8 @@ component MintDeviceSheet inherits Rectangle {
         root.opt-rgb-idx = -1;
         root.card-drag-y = 0px;
         root.card-dragging = false;
+        root.dismissing = false;
+        root.sheet-handle-pressed = false;
     }
     changed watched-on => { root.on-dirty = false; }
     changed watched-temp => { root.temp-dirty = false; }
@@ -971,7 +985,23 @@ component MintDeviceSheet inherits Rectangle {
         return k;
     }
 
-    background: Theme.scrim;
+    background: root.portrait
+        ? #000000.with-alpha(clamp(1.0 - root.card-drag-y / max(1px, card.height), 0.0, 1.0) * 0.72)
+        : Theme.scrim;
+    animate background {
+        duration: (root.still || root.card-dragging) ? 0ms : 170ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    dismiss-timer := Timer {
+        interval: 175ms;
+        running: root.dismissing;
+        triggered => {
+            root.dismissing = false;
+            root.card-drag-y = 0px;
+            root.closed();
+        }
+    }
 
     // Backdrop tap dismisses the control sheet.
     TouchArea {
@@ -993,52 +1023,21 @@ component MintDeviceSheet inherits Rectangle {
         border-color: Theme.line;
 
         animate y {
-            duration: (root.still || root.card-dragging) ? 0ms : 200ms;
+            duration: (root.still || root.card-dragging) ? 0ms : 170ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
         // Swallow taps on the modal surface so they don't dismiss via backdrop.
         TouchArea {}
 
-        // Portrait interactive drag-handle pill (live swipe-down to dismiss).
+        // Portrait interactive drag-handle pill (visual indicator; stationary sibling handles drag).
         if root.portrait: Rectangle {
-            x: 0px;
-            y: 0px;
-            width: parent.width - 84px;
-            height: 64px;
-
-            Rectangle {
-                x: (card.width - 48px) / 2;
-                y: 12px;
-                width: 48px;
-                height: 4px;
-                border-radius: 2px;
-                background: sheet-drag.pressed ? Theme.accent : Theme.surface-3;
-            }
-            sheet-drag := TouchArea {
-                pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down) {
-                        root.card-dragging = false;
-                        root.card-drag-y = 0px;
-                    } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                        if (ev.kind == PointerEventKind.up && root.card-drag-y > 76px) {
-                            Feedback.back();
-                            root.card-dragging = false;
-                            root.card-drag-y = 0px;
-                            root.closed();
-                        } else {
-                            root.card-dragging = false;
-                            root.card-drag-y = 0px;
-                        }
-                    }
-                }
-                moved => {
-                    if (self.pressed && (self.mouse-y - self.pressed-y) > 10px) {
-                        root.card-dragging = true;
-                        root.card-drag-y = clamp(self.mouse-y - self.pressed-y, 0px, 320px);
-                    }
-                }
-            }
+            x: (card.width - 48px) / 2;
+            y: 12px;
+            width: 48px;
+            height: 4px;
+            border-radius: 2px;
+            background: root.sheet-handle-pressed ? Theme.accent : Theme.surface-3;
         }
 
         // ---- Header ----
@@ -1845,6 +1844,45 @@ component MintDeviceSheet inherits Rectangle {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Stationary top-z Portrait grabber TouchArea (outside `card` so translating `card.y`
+    // never causes self-moving TouchArea coordinate oscillation during swipe-down-to-close).
+    if root.portrait: TouchArea {
+        x: card.x;
+        y: parent.height - card.height - 24px;
+        width: card.width - 84px;
+        height: 84px;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.sheet-handle-pressed = true;
+                root.dismissing = false;
+                root.card-dragging = false;
+                root.card-drag-y = 0px;
+            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                root.sheet-handle-pressed = false;
+                if (ev.kind == PointerEventKind.up && root.card-drag-y > 76px) {
+                    Feedback.back();
+                    root.card-dragging = false;
+                    if (root.still) {
+                        root.card-drag-y = 0px;
+                        root.closed();
+                    } else {
+                        root.dismissing = true;
+                        root.card-drag-y = card.height + 40px;
+                    }
+                } else {
+                    root.card-dragging = false;
+                    root.card-drag-y = 0px;
+                }
+            }
+        }
+        moved => {
+            if (self.pressed && (self.mouse-y - self.pressed-y) > 10px) {
+                root.card-dragging = true;
+                root.card-drag-y = clamp((self.mouse-y - self.pressed-y) * 1.15, 0px, card.height + 40px);
             }
         }
     }
