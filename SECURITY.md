@@ -80,11 +80,11 @@ public internet) while defending against realistic in-home and software threats:
   `ProtectKernelLogs=yes`, `ProtectControlGroups=yes`, `LockPersonality=yes`, `RestrictSUIDSGID=yes`,
   `RestrictNamespaces=yes`, `SystemCallArchitectures=native`, and minimal `RestrictAddressFamilies`.
   `home-companion.service` sets `UMask=0077`.
-- **Zero root writes in unprivileged directories:**
-  `packaging/home-companion-update.sh` stages all root work in `0700 root:root`
-  `/var/lib/home-companion-update` (`mktemp -d`), unpacks archives with `--no-same-owner`, and
-  drops privileges via `runuser -u home-companion` before reading requests or writing status/logs
-  inside `/var/lib/home-companion/update` (zero root writes or `chown` in unprivileged dirs).
+- **No unattended root self-updater:**
+  The inherited GitHub release updater (`home-companion-update.{path,service}`) is retired; it
+  followed the upstream fork's releases as root. Upgrades come only from an operator-run release
+  bundle (`packaging/install.sh`), which disables and removes any updater units, scripts, and
+  staging directories an older install left behind.
 - **Fail-closed camera privacy gates:**
   On hardware where the physical shutter (`SW_CAMERA_LENS_COVER`) does not cut sensor power
   electrically, `quack-camera-gate`, `quack-camera-demand`, `quack-camera-publisher`, and systemd

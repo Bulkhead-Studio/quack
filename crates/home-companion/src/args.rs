@@ -17,7 +17,7 @@ pub const USAGE: &str =
        home-companion check-config [--config FILE] [--simulator]
        home-companion web-login [--config FILE]
        home-companion web-url [--config FILE]
-       home-companion ha-setup check|repair [ROW]|unlink [--config FILE]
+       home-companion ha-setup check|repair|unlink [--config FILE]
 
   --simulator     a window and the laptop's microphone and speaker; Home Assistant may also
                   connect from 127.0.0.1; the repository's characters and locales
@@ -48,7 +48,7 @@ pub enum Command {
     CheckConfig,
     WebLogin,
     WebUrl,
-    HaSetup { action: String, row: Option<String> },
+    HaSetup { action: String },
     PrintConfig,
     Version,
     ResetConsole,
@@ -185,18 +185,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     .collect();
                 match words.as_slice() {
                     [a] if ["check", "repair", "unlink"].contains(&a.as_str()) => {
-                        Command::HaSetup {
-                            action: a.clone(),
-                            row: None,
-                        }
+                        Command::HaSetup { action: a.clone() }
                     }
-                    [a, r] if a == "repair" && crate::ha::setup::ROWS.contains(&r.as_str()) => {
-                        Command::HaSetup {
-                            action: a.clone(),
-                            row: Some(r.clone()),
-                        }
-                    }
-                    _ => return Err("ha-setup check|repair [ROW]|unlink".into()),
+                    _ => return Err("ha-setup check|repair|unlink".into()),
                 }
             }
             _ => return Err(format!("unknown command {s}")),
@@ -243,13 +234,13 @@ mod tests {
         assert_eq!(p("check-config").unwrap().command, Command::CheckConfig);
         assert_eq!(p("web-url").unwrap().command, Command::WebUrl);
         assert_eq!(
-            p("ha-setup repair vad").unwrap().command,
+            p("ha-setup repair").unwrap().command,
             Command::HaSetup {
-                action: "repair".into(),
-                row: Some("vad".into())
+                action: "repair".into()
             }
         );
-        assert!(p("ha-setup repair nothing").is_err());
+        // The retired Assist provisioning rows are gone with it.
+        assert!(p("ha-setup repair vad").is_err());
         assert!(p("ha-setup").is_err());
         assert_eq!(
             p("presence-probe --simulate --ultrasound --hf-rolloff-db -40 --samples 8")

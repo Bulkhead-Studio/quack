@@ -226,9 +226,9 @@ pub fn presence_probe(
     Ok(())
 }
 
-/// `home-companion ha-setup check|repair [ROW]|unlink`: Settings → Home Assistant from the shell (each
-/// row printed in the configured language as it changes).
-pub fn ha_setup(cfg: &Config, action: &str, _row: Option<&str>) -> Result<(), String> {
+/// `home-companion ha-setup check|repair|unlink`: Settings → Home Assistant from the shell (the
+/// link's row printed in the configured language). Never writes Assist settings to Home Assistant.
+pub fn ha_setup(cfg: &Config, action: &str) -> Result<(), String> {
     use crate::ha::setup::{self, Level, Row};
     if cfg.home_assistant.url.is_empty() {
         return Err("no [home_assistant] url".into());

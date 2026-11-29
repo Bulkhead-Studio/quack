@@ -17,10 +17,8 @@ pub mod control;
 pub mod house;
 pub mod keycombo;
 pub mod light;
-pub mod lists;
 pub mod mirror;
 pub mod mirror_video;
-pub mod next;
 pub mod orientation;
 pub mod platform_fb;
 pub mod renderer;
@@ -80,7 +78,6 @@ pub struct AlarmLineView {
 /// The values of the settings page.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SettingsView {
-    pub language_name: String,
     pub brains: String,
     pub ha_status: String,
     pub version: String,
@@ -91,40 +88,7 @@ pub struct SettingsView {
     pub night_end: u32,
 }
 
-/// Settings → Info, updates, in the screen's words.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct UpdateView {
-    /// "Version 0.3.0 · from m0s4ik/home-companion · checked today at 14:25".
-    pub facts: String,
-    pub state: String,
-    /// The release notes of the version offered ("" none).
-    pub notes: String,
-    /// Its bundle's SHA-256, in groups ("" none).
-    pub sha: String,
-    /// Something to do (a newer version, a failure): the line in gold.
-    pub attention: bool,
-    /// The install button's label ("" = none).
-    pub install: String,
-    /// An install is going on: the buttons wait.
-    pub busy: bool,
-    /// The confirmation: the question and one line.
-    pub question: String,
-    pub confirm: String,
-    /// An install under way (or just over): its steps, and the download's progress (-1: none).
-    pub steps: Vec<UpdateStepView>,
-    pub progress: f32,
-    /// The release-candidates switch (None: no checking on this device, no switch).
-    pub prerelease: Option<bool>,
-}
 
-/// One step of an install: what it is, a detail ("12.3 of 44.9 MB"), "done", "now", "todo" or
-/// "failed".
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct UpdateStepView {
-    pub label: String,
-    pub detail: String,
-    pub state: &'static str,
-}
 
 /// A check of Settings → Home Assistant, in the screen's words.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -137,28 +101,6 @@ pub struct HaLine {
     pub repair: bool,
 }
 
-/// The cloud services' use on screen (usage.rs): the row's line and the page.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct UsageView {
-    pub label: String,
-    /// The Home Assistant page's row: today only.
-    pub line: String,
-    /// The page: "Today" (or "Today · estimated") over today's amount, this month's line and
-    /// one quiet line of details.
-    pub today_label: String,
-    pub today: String,
-    pub month: String,
-    pub detail: String,
-    /// Over the chart ("Last 30 days").
-    pub chart_label: String,
-    /// The tallest bar's amount (the chart's top line; empty without any use).
-    pub max: String,
-    /// The last days, oldest first: (label, height 0..1, amount).
-    pub bars: Vec<(String, f32, String)>,
-    /// At the bottom: where precise numbers come from, or that they are precise.
-    pub note: String,
-    pub precise: bool,
-}
 
 /// What Settings → Home Assistant shows.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -170,8 +112,6 @@ pub struct HaPageView {
     pub configured: bool,
     /// Ended well after the user asked: "All set" and an OK.
     pub done: bool,
-    /// The choices (kind, label, the one in use): the AI, speech-to-text, voice.
-    pub picks: Vec<(String, String, String)>,
     /// What the setup is doing right now (the pop-up while busy; "" = "a few seconds").
     pub step: String,
     /// The working pop-up is up: a run the user asked for.
@@ -583,8 +523,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_words(&self, word: &dyn Fn(&str) -> String);
     /// Monday first.
     fn set_day_letters(&self, letters: &[String]);
-    /// (code, name, selected)
-    fn set_languages(&self, rows: &[(String, String, bool)]);
     fn set_mouth(&self, x: f32, y: f32, w: f32, h: f32);
     fn set_clock(&self, s: &str);
     fn get_clock(&self) -> String;
@@ -597,14 +535,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     /// removes it.
     fn set_weather(&self, w: Option<(&str, &str, &str)>);
     fn set_cards(&self, cards: &[CardView]);
-    /// The weather page: the condition's icon (MDI path data), today's high and low, the
-    /// daily forecast.
-    fn set_weather_page(&self, icon: &str, high: &str, low: &str, rows: &[weather::ForecastRow]);
-    /// Home Assistant → Lists and calendars: (entity id, name, on) of the lists and of the
-    /// calendars.
-    fn set_choices(&self, todo: &[(String, String, bool)], calendars: &[(String, String, bool)]);
-    fn on_choice_toggled(&self, f: impl Fn(String) + 'static);
-    fn set_offline(&self, offline: bool);
     fn set_starting(&self, starting: bool);
     /// Nothing moves by itself (demo screenshots): the start-up line, the ringing ring.
     fn set_still(&self, still: bool);
@@ -625,7 +555,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_quack_timer_rows(&self, rows: &[TimerLineView]);
     fn set_alarm_rows(&self, rows: &[AlarmLineView]);
     fn set_undo(&self, text: &str);
-    fn set_tiles(&self, chat: &str, timers: &str, settings: &str);
     fn set_settings_values(&self, v: &SettingsView);
     fn set_setup(&self, wifi: &str, ha: &str);
     /// The link page: its QR code (None = leave it), a status line, linked.
@@ -654,14 +583,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_camera(&self, frame: Option<Image>, state: &str, count: &str);
     fn set_camera_caption(&self, caption: &str);
     fn set_photo_thumbs(&self, thumbs: Vec<Image>);
-    /// Settings → Info: the page of updates.
-    fn set_update(&self, u: &UpdateView);
-    fn on_update_check(&self, f: impl Fn() + 'static);
-    fn on_update_install(&self, f: impl Fn() + 'static);
-    fn on_update_prerelease(&self, f: impl Fn(bool) + 'static);
-    /// How an update ended: shown as a dialog until OK.
-    fn show_update_result(&self, title: &str, text: &str, ok: bool);
-    fn on_update_result_seen(&self, f: impl Fn() + 'static);
     fn on_camera_shoot(&self, f: impl Fn() + 'static);
     fn on_photo_open(&self, f: impl Fn(usize) + 'static);
     fn on_control_refresh(&self, f: impl Fn() + 'static);
@@ -717,10 +638,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_stop_clicked(&self, f: impl Fn() + 'static);
     fn on_false_wake_clicked(&self, f: impl Fn() + 'static);
     fn on_message_ok(&self, f: impl Fn(usize) + 'static);
-    fn on_language_chosen(&self, f: impl Fn(&Self, String) + 'static);
     fn on_home_assistant_clicked(&self, f: impl Fn() + 'static);
-    /// Settings → Suspend, confirmed.
-    fn on_suspend_confirmed(&self, f: impl Fn() + 'static);
     fn on_screenshot_requested(&self, f: impl Fn(&Self) + 'static);
     /// A control of the screen was pressed (the tap sound).
     fn on_tap(&self, f: impl Fn() + 'static);
@@ -747,36 +665,11 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     /// On, start hour, end hour.
     fn on_night_changed(&self, f: impl Fn(bool, u32, u32) + 'static);
     fn on_setup_later(&self, f: impl Fn() + 'static);
-    /// The first start's welcome page: "Welcome" in each language, (code, name in itself).
-    fn set_welcome(&self, title: &str, rows: &[(String, String)]);
-    /// The first start's Home Assistant page: "searching", "found", "none" or "saving"; the
-    /// instances (name, URL); a line of explanation ("" none).
-    fn set_find(&self, state: &str, rows: &[(String, String)], line: &str);
-    fn on_find_search(&self, f: impl Fn() + 'static);
-    fn on_find_pick(&self, f: impl Fn(String) + 'static);
-    /// The "Ricordi" page (home-companion-brain): present, the tile/row status, the page's first line,
-    /// profile, notes, facts (id, text, date), reminders (id, when, text).
-    fn set_memories(&self, m: &MemoriesView);
-    /// The shopping list: configured, open items (uid, text), the tile's line.
-    fn set_shopping(&self, on: bool, items: &[(String, String)], tile: &str);
-    fn on_memory_delete(&self, f: impl Fn(i64) + 'static);
-    /// "Right" on a fact to confirm.
-    fn on_memory_confirm(&self, f: impl Fn(i64) + 'static);
-    fn on_memories_forget(&self, f: impl Fn() + 'static);
-    fn on_job_cancel(&self, f: impl Fn(i64) + 'static);
-    fn on_shop_done(&self, f: impl Fn(String) + 'static);
     /// Settings → Home Assistant.
     fn set_ha_page(&self, v: &HaPageView);
-    /// Linked: the Home Assistant row of Settings opens its page, else the QR code.
-    fn set_ha_linked(&self, linked: bool);
     fn on_ha_check(&self, f: impl Fn() + 'static);
     fn on_ha_repair(&self, f: impl Fn(String) + 'static);
     fn on_ha_unlink(&self, f: impl Fn() + 'static);
-    /// A choice of the Home Assistant page: its title, a line, (id, name, in use) of each option.
-    fn set_ha_pick(&self, title: &str, hint: &str, rows: &[(String, String, bool)]);
-    /// A choice opened (its kind) / one picked (its id).
-    fn on_ha_pick(&self, f: impl Fn(String) + 'static);
-    fn on_ha_picked(&self, f: impl Fn(String) + 'static);
     /// The OK after "All set".
     fn on_ha_ok(&self, f: impl Fn() + 'static);
     fn on_ha_dismiss(&self, f: impl Fn() + 'static);
@@ -811,14 +704,10 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     /// Settings → how readily the character answers to his wake word (-1 less, 0, 1 more).
     fn set_wake_step(&self, step: i32);
     fn on_wake_step_changed(&self, f: impl Fn(i32) + 'static);
-    /// The cloud services' use: the Home Assistant page's row ("" hides it) and its page.
-    fn set_usage(&self, v: &UsageView);
     /// The microphone off: on, its line over the clock.
     fn set_mic_off(&self, on: bool, line: &str);
     /// The card of the microphone's switch: shown, on or off, its text.
     fn set_mic_hud(&self, shown: bool, on: bool, text: &str);
-    /// "What to say": (icon, title, examples) per group.
-    fn set_what(&self, rows: &[(String, String, String)]);
     fn on_done_undo(&self, f: impl Fn() + 'static);
     /// The pop-up's OK (or a tap around it).
     fn on_done_ok(&self, f: impl Fn() + 'static);
@@ -1081,40 +970,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_weather_back(&self, _f: impl Fn() + 'static) {}
 }
 
-/// A fact on the "Ricordi" page.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct MemoryLine {
-    pub id: i64,
-    pub text: String,
-    /// The day it was last written ("4 nov").
-    pub date: String,
-    /// Not in what the assistant reads at every conversation (over the budget).
-    pub dim: bool,
-}
 
-/// What the "Ricordi" page shows.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct MemoriesView {
-    pub present: bool,
-    /// The tile in Altro: what waits to be confirmed, else how many memories.
-    pub tile: String,
-    /// "N memories", from the brain's status.
-    pub tile_known: String,
-    /// The "Promemoria" tile in Altro: how many are coming, or none.
-    pub reminders_tile: String,
-    pub status: String,
-    /// The line on what reaches the assistant, and the note on the facts over the budget ("" =
-    /// none).
-    pub sent: String,
-    pub more: String,
-    /// What Alfred knows, in the order the assistant reads it.
-    pub facts: Vec<MemoryLine>,
-    /// What was heard once, to confirm on the screen.
-    pub confirm: Vec<MemoryLine>,
-    pub jobs: Vec<(i64, String, String)>,
-    /// Calendar events of today and tomorrow: (when, what), after the reminders.
-    pub events: Vec<(String, String)>,
-}
 
 /// Words of `Words` (companion.slint) and their keys in locales/*.toml (`[text]`).
 macro_rules! words {
@@ -1533,16 +1389,12 @@ macro_rules! impl_screen {
                 let w = words!(
                     Words,
                     f,
-                    ha_short,
                     talk,
                     stop,
                     ok,
-                    more,
                     conversations,
                     music,
                     timers_alarms,
-                    settings,
-                    language,
                     new_timer,
                     new_alarm,
                     start,
@@ -1571,11 +1423,8 @@ macro_rules! impl_screen {
                     volume,
                     screen,
                     info,
-                    suspend,
                     suspend_row,
                     suspend_hint,
-                    suspend_question,
-                    suspend_text,
                     night_mode,
                     night_from,
                     night_to,
@@ -1597,31 +1446,7 @@ macro_rules! impl_screen {
                     ha_unavailable_text,
                     error_hint,
                     alarm,
-                    memories,
-                    memories_about,
-                    memories_confirm,
-                    memories_right,
-                    memories_wrong,
-                    memories_empty,
                     reminders_section,
-                    reminders,
-                    reminders_empty,
-                    delete_question,
-                    forget_all,
-                    forget_question,
-                    forget_text,
-                    shopping,
-                    shopping_empty,
-                    calendar_events,
-                    weather_title,
-                    weather_forecast,
-                    weather_no_forecast,
-                    ha_lists,
-                    lists_title,
-                    lists_todo,
-                    lists_calendars,
-                    lists_empty,
-                    lists_hint,
                     ha_intro,
                     ha_configure,
                     ha_check,
@@ -1636,18 +1461,9 @@ macro_rules! impl_screen {
                     mirror_waiting,
                     mirror_stop,
                     first_welcome,
-                    find_title,
-                    find_searching,
-                    find_found,
-                    find_none,
-                    find_again,
                     yes,
                     no,
                     ask_executing,
-                    what_short,
-                    update_title,
-                    update_check,
-                    update_prerelease,
                     camera,
                     camera_shoot,
                     camera_covered,
@@ -1656,8 +1472,6 @@ macro_rules! impl_screen {
                     photos_empty,
                     photo_delete,
                     photo_delete_question,
-                    what_title,
-                    what_intro,
                     dnd,
                 );
                 $m::CompanionWindow::set_t(self, w)
@@ -1665,17 +1479,6 @@ macro_rules! impl_screen {
             fn set_day_letters(&self, letters: &[String]) {
                 let v: Vec<slint::SharedString> = letters.iter().map(|s| s.into()).collect();
                 $m::CompanionWindow::set_day_letters(self, model!(v))
-            }
-            fn set_languages(&self, rows: &[(String, String, bool)]) {
-                let v: Vec<$m::LanguageRow> = rows
-                    .iter()
-                    .map(|(c, n, s)| $m::LanguageRow {
-                        code: c.into(),
-                        name: n.into(),
-                        selected: *s,
-                    })
-                    .collect();
-                $m::CompanionWindow::set_languages(self, model!(v))
             }
             fn set_mouth(&self, x: f32, y: f32, w: f32, h: f32) {
                 $m::CompanionWindow::set_mouth_x(self, x);
@@ -1718,49 +1521,6 @@ macro_rules! impl_screen {
                     $m::CompanionWindow::set_temperature(self, temperature.into());
                 }
             }
-            fn set_weather_page(
-                &self,
-                icon: &str,
-                high: &str,
-                low: &str,
-                rows: &[weather::ForecastRow],
-            ) {
-                $m::CompanionWindow::set_weather_icon(self, icon.into());
-                $m::CompanionWindow::set_weather_high(self, high.into());
-                $m::CompanionWindow::set_weather_low(self, low.into());
-                let v: Vec<$m::ForecastRow> = rows
-                    .iter()
-                    .map(|r| $m::ForecastRow {
-                        day: r.day.as_str().into(),
-                        kind: r.kind.as_str().into(),
-                        condition: r.condition.as_str().into(),
-                        high: r.high.as_str().into(),
-                        low: r.low.as_str().into(),
-                        rain: r.rain.as_str().into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_forecast_rows(self, model!(v))
-            }
-            fn set_choices(
-                &self,
-                todo: &[(String, String, bool)],
-                calendars: &[(String, String, bool)],
-            ) {
-                let rows = |v: &[(String, String, bool)]| -> Vec<$m::ChoiceRow> {
-                    v.iter()
-                        .map(|(i, n, on)| $m::ChoiceRow {
-                            id: i.as_str().into(),
-                            name: n.as_str().into(),
-                            on: *on,
-                        })
-                        .collect()
-                };
-                $m::CompanionWindow::set_choice_todo(self, model!(rows(todo)));
-                $m::CompanionWindow::set_choice_calendars(self, model!(rows(calendars)))
-            }
-            fn on_choice_toggled(&self, f: impl Fn(String) + 'static) {
-                $m::CompanionWindow::on_choice_toggled(self, move |id| f(id.into()))
-            }
             fn set_cards(&self, cards: &[CardView]) {
                 let v: Vec<$m::CardRow> = cards
                     .iter()
@@ -1774,9 +1534,6 @@ macro_rules! impl_screen {
                     })
                     .collect();
                 $m::CompanionWindow::set_cards(self, model!(v))
-            }
-            fn set_offline(&self, offline: bool) {
-                $m::CompanionWindow::set_offline(self, offline)
             }
             fn set_starting(&self, starting: bool) {
                 $m::CompanionWindow::set_starting(self, starting)
@@ -1869,13 +1626,7 @@ macro_rules! impl_screen {
             fn set_undo(&self, text: &str) {
                 $m::CompanionWindow::set_undo_text(self, text.into())
             }
-            fn set_tiles(&self, chat: &str, timers: &str, settings: &str) {
-                $m::CompanionWindow::set_tile_chat(self, chat.into());
-                $m::CompanionWindow::set_tile_timers(self, timers.into());
-                $m::CompanionWindow::set_tile_settings(self, settings.into());
-            }
             fn set_settings_values(&self, v: &SettingsView) {
-                $m::CompanionWindow::set_language_name(self, v.language_name.as_str().into());
                 $m::CompanionWindow::set_brains(self, v.brains.as_str().into());
                 $m::CompanionWindow::set_ha_status(self, v.ha_status.as_str().into());
                 $m::CompanionWindow::set_version(self, v.version.as_str().into());
@@ -1977,48 +1728,6 @@ macro_rules! impl_screen {
                 }
                 $m::CompanionWindow::set_camera_state(self, state.into());
                 $m::CompanionWindow::set_camera_count(self, count.into());
-            }
-            fn set_update(&self, u: &UpdateView) {
-                $m::CompanionWindow::set_update_facts(self, u.facts.as_str().into());
-                $m::CompanionWindow::set_update_state(self, u.state.as_str().into());
-                $m::CompanionWindow::set_update_notes(self, u.notes.as_str().into());
-                $m::CompanionWindow::set_update_sha(self, u.sha.as_str().into());
-                $m::CompanionWindow::set_update_attention(self, u.attention);
-                $m::CompanionWindow::set_update_install(self, u.install.as_str().into());
-                $m::CompanionWindow::set_update_busy(self, u.busy);
-                $m::CompanionWindow::set_update_question(self, u.question.as_str().into());
-                $m::CompanionWindow::set_update_confirm_text(self, u.confirm.as_str().into());
-                let steps: Vec<$m::UpdateStep> = u
-                    .steps
-                    .iter()
-                    .map(|s| $m::UpdateStep {
-                        label: s.label.as_str().into(),
-                        detail: s.detail.as_str().into(),
-                        state: s.state.into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_update_steps(self, model!(steps));
-                $m::CompanionWindow::set_update_progress(self, u.progress);
-                $m::CompanionWindow::set_update_switch_shown(self, u.prerelease.is_some());
-                $m::CompanionWindow::set_update_prerelease(self, u.prerelease.unwrap_or(false));
-            }
-            fn on_update_check(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_update_check(self, f)
-            }
-            fn on_update_install(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_update_install_clicked(self, f)
-            }
-            fn on_update_prerelease(&self, f: impl Fn(bool) + 'static) {
-                $m::CompanionWindow::on_update_prerelease_changed(self, f)
-            }
-            fn show_update_result(&self, title: &str, text: &str, ok: bool) {
-                $m::CompanionWindow::set_update_result_title(self, title.into());
-                $m::CompanionWindow::set_update_result_text(self, text.into());
-                $m::CompanionWindow::set_update_result_ok(self, ok);
-                $m::CompanionWindow::set_dialog(self, "update-result".into());
-            }
-            fn on_update_result_seen(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_update_result_seen(self, f)
             }
             fn set_camera_caption(&self, caption: &str) {
                 $m::CompanionWindow::set_camera_caption(self, caption.into())
@@ -2197,19 +1906,8 @@ macro_rules! impl_screen {
             fn on_message_ok(&self, f: impl Fn(usize) + 'static) {
                 $m::CompanionWindow::on_message_ok(self, move |i| f(i.max(0) as usize))
             }
-            fn on_language_chosen(&self, f: impl Fn(&Self, String) + 'static) {
-                let weak = self.as_weak();
-                $m::CompanionWindow::on_language_chosen(self, move |s| {
-                    if let Some(app) = weak.upgrade() {
-                        f(&app, s.into());
-                    }
-                })
-            }
             fn on_home_assistant_clicked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_home_assistant_clicked(self, f)
-            }
-            fn on_suspend_confirmed(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_suspend_confirmed(self, f)
             }
             fn on_volume_key(&self, f: impl Fn(i32) + 'static) {
                 $m::CompanionWindow::on_volume_key(self, f)
@@ -2281,105 +1979,8 @@ macro_rules! impl_screen {
                     f(on, a.rem_euclid(24) as u32, b.rem_euclid(24) as u32)
                 })
             }
-            fn set_memories(&self, m: &MemoriesView) {
-                $m::CompanionWindow::set_brain_present(self, m.present);
-                $m::CompanionWindow::set_tile_memories(self, m.tile.as_str().into());
-                $m::CompanionWindow::set_tile_reminders(self, m.reminders_tile.as_str().into());
-                $m::CompanionWindow::set_memories_status(self, m.status.as_str().into());
-                $m::CompanionWindow::set_memories_sent(self, m.sent.as_str().into());
-                $m::CompanionWindow::set_memories_more(self, m.more.as_str().into());
-                let rows = |v: &[MemoryLine]| -> Vec<$m::MemoryRow> {
-                    v.iter()
-                        .map(|f| $m::MemoryRow {
-                            id: f.id as i32,
-                            text: f.text.as_str().into(),
-                            date: f.date.as_str().into(),
-                            dim: f.dim,
-                        })
-                        .collect()
-                };
-                $m::CompanionWindow::set_memory_rows(self, model!(rows(&m.facts)));
-                $m::CompanionWindow::set_confirm_rows(self, model!(rows(&m.confirm)));
-                let j: Vec<$m::JobRow> = m
-                    .jobs
-                    .iter()
-                    .map(|(id, w, t)| $m::JobRow {
-                        id: *id as i32,
-                        when: w.into(),
-                        text: t.into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_job_rows(self, model!(j));
-                let e: Vec<$m::JobRow> = m
-                    .events
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (w, t))| $m::JobRow {
-                        id: -(i as i32) - 1,
-                        when: w.into(),
-                        text: t.into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_event_rows(self, model!(e));
-            }
-            fn set_shopping(&self, on: bool, items: &[(String, String)], tile: &str) {
-                $m::CompanionWindow::set_shopping_on(self, on);
-                $m::CompanionWindow::set_tile_shopping(self, tile.into());
-                let v: Vec<$m::ShopRow> = items
-                    .iter()
-                    .map(|(u, t)| $m::ShopRow {
-                        uid: u.into(),
-                        text: t.into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_shop_rows(self, model!(v));
-            }
-            fn on_memory_delete(&self, f: impl Fn(i64) + 'static) {
-                $m::CompanionWindow::on_memory_delete(self, move |id| f(id as i64))
-            }
-            fn on_memory_confirm(&self, f: impl Fn(i64) + 'static) {
-                $m::CompanionWindow::on_memory_confirm(self, move |id| f(id as i64))
-            }
-            fn on_memories_forget(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_memories_forget(self, f)
-            }
-            fn on_job_cancel(&self, f: impl Fn(i64) + 'static) {
-                $m::CompanionWindow::on_job_cancel(self, move |id| f(id as i64))
-            }
-            fn on_shop_done(&self, f: impl Fn(String) + 'static) {
-                $m::CompanionWindow::on_shop_done(self, move |u| f(u.into()))
-            }
             fn on_setup_later(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_setup_later(self, f)
-            }
-            fn set_welcome(&self, title: &str, rows: &[(String, String)]) {
-                let v: Vec<$m::WelcomeRow> = rows
-                    .iter()
-                    .map(|(c, n)| $m::WelcomeRow {
-                        code: c.into(),
-                        name: n.into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_welcome_title(self, title.into());
-                $m::CompanionWindow::set_welcome_rows(self, model!(v));
-            }
-            fn set_find(&self, state: &str, rows: &[(String, String)], line: &str) {
-                let v: Vec<$m::FindRow> = rows
-                    .iter()
-                    .map(|(n, u)| $m::FindRow {
-                        name: n.into(),
-                        url: u.into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_find_state(self, state.into());
-                $m::CompanionWindow::set_find_rows(self, model!(v));
-                $m::CompanionWindow::set_find_line(self, line.into());
-            }
-            fn on_find_search(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_find_search(self, f)
-            }
-            fn on_find_pick(&self, f: impl Fn(String) + 'static) {
-                $m::CompanionWindow::on_find_pick(self, move |u| f(u.into()))
             }
             fn set_ha_page(&self, v: &HaPageView) {
                 let rows: Vec<$m::HaRow> = v
@@ -2400,38 +2001,6 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_ha_popup(self, v.popup);
                 $m::CompanionWindow::set_ha_configured(self, v.configured);
                 $m::CompanionWindow::set_ha_done(self, v.done);
-                let picks: Vec<$m::PickRow> = v
-                    .picks
-                    .iter()
-                    .map(|(id, label, value)| $m::PickRow {
-                        id: id.as_str().into(),
-                        label: label.as_str().into(),
-                        value: value.as_str().into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_ha_picks(self, model!(picks));
-            }
-            fn set_ha_pick(&self, title: &str, hint: &str, rows: &[(String, String, bool)]) {
-                let v: Vec<$m::ChoiceRow> = rows
-                    .iter()
-                    .map(|(i, n, on)| $m::ChoiceRow {
-                        id: i.as_str().into(),
-                        name: n.as_str().into(),
-                        on: *on,
-                    })
-                    .collect();
-                $m::CompanionWindow::set_ha_pick_title(self, title.into());
-                $m::CompanionWindow::set_ha_pick_hint(self, hint.into());
-                $m::CompanionWindow::set_ha_pick_rows(self, model!(v));
-            }
-            fn on_ha_pick(&self, f: impl Fn(String) + 'static) {
-                $m::CompanionWindow::on_ha_pick(self, move |id| f(id.into()))
-            }
-            fn on_ha_picked(&self, f: impl Fn(String) + 'static) {
-                $m::CompanionWindow::on_ha_picked(self, move |id| f(id.into()))
-            }
-            fn set_ha_linked(&self, linked: bool) {
-                $m::CompanionWindow::set_ha_linked(self, linked)
             }
             fn on_ha_check(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_ha_check(self, f)
@@ -2499,28 +2068,6 @@ macro_rules! impl_screen {
             fn on_wake_step_changed(&self, f: impl Fn(i32) + 'static) {
                 $m::CompanionWindow::on_wake_step_changed(self, f)
             }
-            fn set_usage(&self, v: &UsageView) {
-                $m::CompanionWindow::set_usage_label(self, v.label.as_str().into());
-                $m::CompanionWindow::set_usage_line(self, v.line.as_str().into());
-                $m::CompanionWindow::set_usage_today_label(self, v.today_label.as_str().into());
-                $m::CompanionWindow::set_usage_today(self, v.today.as_str().into());
-                $m::CompanionWindow::set_usage_month(self, v.month.as_str().into());
-                $m::CompanionWindow::set_usage_detail(self, v.detail.as_str().into());
-                $m::CompanionWindow::set_usage_chart_label(self, v.chart_label.as_str().into());
-                $m::CompanionWindow::set_usage_max(self, v.max.as_str().into());
-                $m::CompanionWindow::set_usage_note(self, v.note.as_str().into());
-                $m::CompanionWindow::set_usage_precise(self, v.precise);
-                let bars: Vec<$m::UsageBar> = v
-                    .bars
-                    .iter()
-                    .map(|(label, h, cost)| $m::UsageBar {
-                        label: label.as_str().into(),
-                        height: *h,
-                        cost: cost.as_str().into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_usage_bars(self, model!(bars));
-            }
             fn set_mic_off(&self, on: bool, line: &str) {
                 $m::CompanionWindow::set_mic_off_line(self, line.into());
                 $m::CompanionWindow::set_mic_off(self, on);
@@ -2529,17 +2076,6 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_mic_hud_text(self, text.into());
                 $m::CompanionWindow::set_mic_hud_on(self, on);
                 $m::CompanionWindow::set_mic_hud_shown(self, shown);
-            }
-            fn set_what(&self, rows: &[(String, String, String)]) {
-                let v: Vec<$m::WhatRow> = rows
-                    .iter()
-                    .map(|(i, t, e)| $m::WhatRow {
-                        icon: i.into(),
-                        title: t.into(),
-                        examples: e.into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_what_rows(self, model!(v))
             }
             fn on_done_undo(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_done_undo_clicked(self, f)

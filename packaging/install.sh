@@ -399,8 +399,6 @@ tree() {
 say "files in $PREFIX"
 run install -d -m 0755 "$PREFIX" "$PREFIX/airplay"
 put "$HERE/opt/home-companion" "$PREFIX/home-companion" 0755
-# Updates from the screen (Settings -> Info): the root side (crates/home-companion/src/update.rs)
-put "$HERE/packaging/home-companion-update.sh" "$PREFIX/home-companion-update.sh" 0755
 put "$HERE/packaging/home-companion-audio-reboot.sh" "$PREFIX/home-companion-audio-reboot.sh" 0755
 if [ -f "$HERE/packaging/quack-companion-tailscale.sh" ]; then
     put "$HERE/packaging/quack-companion-tailscale.sh" "$PREFIX/quack-companion-tailscale.sh" 0755
@@ -468,10 +466,21 @@ fi
 # ---------------------------------------------------------------- systemd, udev, firewall
 say "services, udev rule, firewall"
 put "$HERE/packaging/home-companion.service" "$UNITS/home-companion.service" 0644
-put "$HERE/packaging/home-companion-update.service" "$UNITS/home-companion-update.service" 0644
-put "$HERE/packaging/home-companion-update.path" "$UNITS/home-companion-update.path" 0644
-# where the body asks for an update (the path unit watches it) and the service says how it goes
-run install -d -m 0750 -o home-companion -g home-companion /var/lib/home-companion/update
+# Retired: the inherited GitHub self-updater (home-companion-update.{path,service}) followed the
+# upstream fork's releases as root. Upgrades come only from a release bundle run through this
+# script, so an upgrade stops and removes every piece an older install left behind.
+for u in home-companion-update.path home-companion-update.service; do
+    if have_unit "$u"; then
+        run systemctl disable --now "$u"
+        run rm -f "$UNITS/$u"
+    fi
+done
+for f in "$PREFIX/home-companion-update.sh" /run/home-companion-update.sh; do
+    if [ -e "$f" ]; then run rm -f "$f"; fi
+done
+for d in /var/lib/home-companion/update /var/lib/home-companion-update; do
+    if [ -e "$d" ]; then run rm -rf "$d"; fi
+done
 if [ "$WEB_AVAILABLE" = yes ]; then
     put "$HERE/packaging/home-companion-web.service" "$UNITS/home-companion-web.service" 0644
     # mesa-freedreno 26.3.0-2 fixes freedreno's GMEM loop: the browser no longer needs sysmem rendering
@@ -810,7 +819,6 @@ elif [ "$WEB_AVAILABLE" = yes ]; then
 fi
 # shellcheck disable=SC2086
 run systemctl enable $UNITS_ON
-run systemctl enable --now home-companion-update.path
 if [ -n "$DRY" ] || systemctl -q is-active home-companion.service; then
     say "restarting the services"
     # shellcheck disable=SC2086
