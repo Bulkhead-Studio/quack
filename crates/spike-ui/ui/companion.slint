@@ -1556,12 +1556,16 @@ export component CompanionWindow inherits Window {
         || root.norm-page == "home-app" || root.norm-page == "youtube" || root.norm-page == "cameras"
         || root.norm-page == "airplay" || root.norm-page == "quack-settings" || root.norm-page == "wake-words"
         || root.norm-page == "play");
-    property <bool> can-swipe-back: !CasaBridge.visible && !root.control-open && !root.clock-editor-open
-        && !root.wake-enroll-open && !root.home-control-sheet.open
-        && !root.quack-screensaver-setup-open && !root.quack-companion-open && !root.quack-screensaver-active
-        && !root.quack-canvas-active
+    property <bool> has-back-overlay: root.quack-companion-open
+        || root.quack-presence-setup-open
+        || root.quack-screensaver-setup-open
+        || root.clock-editor-open
+        || root.home-control-sheet.open
+        || root.quack-canvas-active;
+    property <bool> can-swipe-back: !CasaBridge.visible && !root.control-open
+        && !root.wake-enroll-open && !root.quack-screensaver-active
         && root.page != "mirror" && !root.starting && !root.ringing
-        && (root.sounds-title != "" || (root.desk && root.norm-page != "home"));
+        && (root.has-back-overlay || root.sounds-title != "" || (root.desk && root.norm-page != "home"));
 
     // Global 4-direction gesture live tracking state.
     property <bool> back-dragging: false;
@@ -1611,7 +1615,22 @@ export component CompanionWindow inherits Window {
 
     function perform-swipe-back() {
         Feedback.back();
-        if (root.sounds-title != "") {
+        if (root.quack-companion-open) {
+            root.quack-companion-open = false;
+            root.quack-companion-close-requested();
+        } else if (root.quack-presence-setup-open) {
+            root.quack-presence-setup-open = false;
+            root.quack-presence-setup-closed();
+        } else if (root.quack-screensaver-setup-open) {
+            root.quack-screensaver-setup-open = false;
+            root.quack-screensaver-setup-closed();
+        } else if (root.clock-editor-open) {
+            root.clock-editor-open = false;
+        } else if (root.home-control-sheet.open) {
+            root.home-sheet-closed();
+        } else if (root.quack-canvas-active) {
+            root.quack-canvas-close();
+        } else if (root.sounds-title != "") {
             // Step back ONE level like iOS: Active Sound overlay -> Sounds Grid (NOT Clock).
             root.sounds-back();
         } else if (root.norm-page == "cameras") {
@@ -7085,14 +7104,15 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- The volume HUD, next to the keys (top right at 270 degrees), over everything.
-    // ---- Global Left-Edge Swipe-to-Go-Back (x: 0..64px across any app/subscreen, live drag + snap).
-    // Split cleanly around top-left corner button (22..86, 18..82) so bezel x=0..20 works full height
-    // and x=0..64 (39px usable past ThinkSmart's 25px bezel deadzone) works from y=88..800.
+    // ---- Global Left-Edge Swipe-to-Go-Back (x: 0..64px full height across every app & overlay).
+    // Full 64px hot zone (39px usable past ThinkSmart's 25px bezel deadzone) including the top-left
+    // corner (y=0..88): dragging right >84px triggers perform-swipe-back(), while a short tap in the
+    // top-left corner (where QuackPageHeader's Back button or modal backdrop sits) also steps back.
     // Tracks peak horizontal drag `back-max-x` to defeat ThinkSmart's stray release point near x=0.
     if root.can-swipe-back: TouchArea {
         x: 0px;
         y: 0px;
-        width: 20px;
+        width: 64px;
         height: 88px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
@@ -7100,8 +7120,14 @@ export component CompanionWindow inherits Window {
                 root.back-drag-x = 0px;
                 root.back-max-x = 0px;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                if (ev.kind == PointerEventKind.up && max(root.back-max-x, root.back-drag-x) > 84px) {
-                    root.perform-swipe-back();
+                if (ev.kind == PointerEventKind.up) {
+                    if (max(root.back-max-x, root.back-drag-x) > 84px) {
+                        root.perform-swipe-back();
+                    } else if (max(root.back-max-x, root.back-drag-x) <= 12px
+                        && abs(self.mouse-y - self.pressed-y) <= 12px
+                        && !root.quack-canvas-active) {
+                        root.perform-swipe-back();
+                    }
                 }
                 root.back-dragging = false;
                 root.back-drag-x = 0px;

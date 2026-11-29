@@ -1707,6 +1707,57 @@ def run_workflows(
                 else:
                     check("04-gate3-climate-sheet", False, "Climate sheet is absent from this build")
 
+                # Long-press directly on a device tile's left icon badge opens its detail sheet
+                # without toggling power, and left-to-right edge-swipe dismisses the sheet 1 level back.
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Kitchen", settle_ms=260)
+                lp_entity_id = "light.kitchen_island"
+                lp_before_state = client.call("home.get", entity_id=lp_entity_id)["entity"]["state"]
+                lp_tree = client.call("qa.ui_tree")
+                lp_tile = next(
+                    (el for el in lp_tree.get("elements", [])
+                     if el.get("role") == "Button" and el.get("label") == "Kitchen Island"),
+                    None,
+                )
+                lp_opened = False
+                lp_sheet_id = None
+                lp_state_unchanged = False
+                lp_swipe_dismissed = False
+                lp_stayed_home = False
+                if lp_tile is not None:
+                    bx, by, _, _ = lp_tile["bounds"]
+                    client.call(
+                        "qa.act",
+                        action="long_press",
+                        dispatch=dispatch,
+                        x=round(bx + 44),
+                        y=round(by + 44),
+                        hold_ms=600,
+                        settle_ms=300,
+                    )
+                    lp_snap = client.call("qa.wait_for", home_sheet_open=True, timeout_ms=3000)["snapshot"]
+                    lp_opened = lp_snap.get("home_sheet_open") is True
+                    lp_sheet_id = lp_snap.get("home_sheet_entity_id")
+                    lp_after_state = client.call("home.get", entity_id=lp_entity_id)["entity"]["state"]
+                    lp_state_unchanged = lp_after_state == lp_before_state
+                    client.call(
+                        "qa.act",
+                        action="swipe",
+                        dispatch=dispatch,
+                        points=[[30, 400], [230, 400]],
+                        duration_ms=220,
+                        settle_ms=260,
+                    )
+                    after_swipe = client.call("qa.wait_for", home_sheet_open=False, timeout_ms=3000)["snapshot"]
+                    lp_swipe_dismissed = after_swipe.get("home_sheet_open") is False
+                    lp_stayed_home = after_swipe.get("page") == "home-app"
+                check(
+                    "04-gate3-home-long-press-sheet",
+                    lp_opened and lp_sheet_id == lp_entity_id and lp_state_unchanged
+                    and lp_swipe_dismissed and lp_stayed_home,
+                    f"tile={bool(lp_tile)} opened={lp_opened} sheet={lp_sheet_id} "
+                    f"state_unchanged={lp_state_unchanged} swipe_dismissed={lp_swipe_dismissed} stayed_home={lp_stayed_home}",
+                )
+
             client.call("qa.act", action="swipe", dispatch=dispatch,
                         points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
 
@@ -3567,6 +3618,125 @@ def run_workflows(
             client.call("qa.presence", action="reset")
             client.call("focus.set", mode="off")
             client.call("qa.wait_for", focus_mode="off", screen_off=False, timeout_ms=3000)
+
+        # ---- 12. All-Screens Left-to-Right Edge-Swipe-Back Matrix & Reaction Latency ---------
+        if not unit01:
+            with collect_workflow("edge-swipe-and-latency"):
+                client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+                client.call("display.orientation_set", mode="landscape")
+                client.call("focus.set", mode="off")
+                client.call("qa.wait_for", portrait=False, focus_mode="off", timeout_ms=4000)
+                reset_clock()
+
+                reaction_ms: dict[str, float] = {}
+                swipe_results: dict[str, bool] = {}
+
+                def swipe_back(label: str, *, y: int = 400, expect: dict):
+                    t0 = time.monotonic()
+                    client.call(
+                        "qa.act",
+                        action="swipe",
+                        dispatch=dispatch,
+                        points=[[30, y], [230, y]],
+                        duration_ms=200,
+                        settle_ms=0,
+                    )
+                    snap = client.call("qa.wait_for", timeout_ms=3500, **expect)["snapshot"]
+                    elapsed = round((time.monotonic() - t0) * 1000.0, 1)
+                    reaction_ms[f"swipe_back_{label}"] = elapsed
+                    ok = all(snap.get(k) == v for k, v in expect.items())
+                    swipe_results[label] = ok
+                    return snap
+
+                # 1. Clock -> Apps tap latency + top-left corner swipe-back (y=48, past 25px bezel deadzone).
+                t0 = time.monotonic()
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=0)
+                client.call("qa.wait_for", page="apps", timeout_ms=3500)
+                reaction_ms["tap_clock_to_apps"] = round((time.monotonic() - t0) * 1000.0, 1)
+                swipe_back("apps_corner", y=48, expect={"page": "home"})
+
+                # 2. Apps -> Settings tap latency + mid-edge swipe-back.
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=260)
+                client.call("qa.wait_for", page="apps", timeout_ms=3000)
+                t0 = time.monotonic()
+                tap_grid_tile("Settings", "quack-settings")
+                reaction_ms["tap_apps_to_settings"] = round((time.monotonic() - t0) * 1000.0, 1)
+                swipe_back("settings_mid", y=400, expect={"page": "home"})
+
+                # 3-8. App pages: Home (top-left corner), Sounds, Characters, AirPlay, YouTube, Timers.
+                for app_name, page_name, y_pos in (
+                    ("home", "home-app", 48),
+                    ("sounds", "sounds-library", 400),
+                    ("characters", "character-library", 400),
+                    ("airplay", "airplay", 400),
+                    ("youtube", "youtube", 400),
+                    ("timers", "timers", 400),
+                ):
+                    client.call("app.open", app=app_name)
+                    client.call("qa.wait_for", page=page_name, timeout_ms=3000)
+                    time.sleep(0.15)
+                    swipe_back(app_name, y=y_pos, expect={"page": "home"})
+
+                # 9. Play library steps back 1 level to Apps.
+                client.call("app.open", app="play")
+                client.call("qa.wait_for", page="play", timeout_ms=3000)
+                time.sleep(0.15)
+                swipe_back("play_to_apps", y=400, expect={"page": "apps"})
+
+                # 10. Interactive Canvas closes cleanly on left-edge swipe-back.
+                client.call("canvas.show", pack_id="builtin-guess-sound")
+                client.call("qa.wait_for", canvas_active=True, timeout_ms=4000)
+                time.sleep(0.15)
+                swipe_back("canvas_overlay", y=400, expect={"canvas_active": False})
+
+                # 11 & 12. Settings overlays (Phone Companion & Screen Saver Setup) step back 1 level to Settings.
+                client.call("app.open", app="settings")
+                client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                time.sleep(0.2)
+                st_tree = client.call("qa.ui_tree")
+                comp_el = next((el for el in st_tree.get("elements", []) if "companion-touch" in el.get("id", "")), None)
+                if comp_el is not None:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=comp_el["ref"], settle_ms=240)
+                    client.call("qa.wait_for", companion_open=True, timeout_ms=3500)
+                    swipe_back("companion_overlay", y=400, expect={"companion_open": False, "page": "quack-settings"})
+                else:
+                    swipe_results["companion_overlay"] = False
+
+                ss_el = next((el for el in st_tree.get("elements", []) if "screensaver-card-touch" in el.get("id", "") or "configure-touch" in el.get("id", "")), None)
+                if ss_el is not None:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=ss_el["ref"], settle_ms=240)
+                    client.call("qa.wait_for", screensaver_setup_open=True, timeout_ms=3500)
+                    swipe_back("screensaver_setup_overlay", y=400, expect={"screensaver_setup_open": False, "page": "quack-settings"})
+                else:
+                    swipe_results["screensaver_setup_overlay"] = False
+
+                # 13. Portrait top-left corner swipe-back from Apps -> Clock.
+                client.call("display.orientation_set", mode="portrait")
+                client.call("qa.wait_for", portrait=True, viewport_width=800, viewport_height=1280, settled=True, timeout_ms=4000)
+                client.call("app.open", app="apps")
+                client.call("qa.wait_for", page="apps", portrait=True, timeout_ms=3000)
+                time.sleep(0.15)
+                swipe_back("portrait_apps_corner", y=48, expect={"page": "home", "portrait": True})
+
+                client.call("display.orientation_set", mode="landscape")
+                client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
+                reset_clock()
+
+                timings["reaction_ms"] = reaction_ms
+                failed_swipes = [k for k, ok in swipe_results.items() if not ok]
+                check(
+                    "12-edge-swipe-back-matrix",
+                    len(swipe_results) == 13 and not failed_swipes,
+                    f"passed={len(swipe_results) - len(failed_swipes)}/{len(swipe_results)} failed={failed_swipes}",
+                )
+                reaction_budget_ms = 1500.0
+                slow_actions = {k: v for k, v in reaction_ms.items() if v >= reaction_budget_ms}
+                max_react = max(reaction_ms.values()) if reaction_ms else 0.0
+                check(
+                    "12-reaction-latency-budget",
+                    bool(reaction_ms) and not slow_actions,
+                    f"max={max_react:.1f}ms budget={reaction_budget_ms:.0f}ms slow={slow_actions} samples={reaction_ms}",
+                )
 
         if unit01:
             with collect_workflow("unit01-kms-character-latency"):

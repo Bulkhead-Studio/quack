@@ -363,9 +363,29 @@ component MintDeviceTile inherits Rectangle {
     animate background { duration: root.still ? 0ms : 180ms; easing: ease-out; }
     animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
 
+    property <bool> lp-fired: false;
+    Timer {
+        interval: 450ms;
+        running: (touch.pressed || badge-touch.pressed) && root.tappable && root.tile.has-controls && !root.lp-fired;
+        triggered => {
+            root.lp-fired = true;
+            Feedback.tap();
+            root.controls-opened(root.tile.id);
+        }
+    }
+
     touch := TouchArea {
         enabled: root.tappable;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.lp-fired = false;
+            }
+        }
         clicked => {
+            if (root.lp-fired) {
+                root.lp-fired = false;
+                return;
+            }
             Feedback.tap();
             if root.is-lock {
                 root.lock-requested(root.tile.id);
@@ -379,14 +399,23 @@ component MintDeviceTile inherits Rectangle {
         }
     }
 
-    // Split hit target over icon badge: always does instant 1-tap power toggle (or lock confirm).
+    // Split hit target over icon badge: 1-tap power toggle, or long-press (>=450ms) to open controls sheet.
     badge-touch := TouchArea {
         x: 8px;
         y: 8px;
         width: 72px;
         height: 72px;
         enabled: root.tappable;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.lp-fired = false;
+            }
+        }
         clicked => {
+            if (root.lp-fired) {
+                root.lp-fired = false;
+                return;
+            }
             Feedback.tap();
             if root.is-lock {
                 root.lock-requested(root.tile.id);
