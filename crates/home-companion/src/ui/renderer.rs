@@ -448,7 +448,11 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                 w.clear_pending();
             }
             if let Some(t) = &touch {
+                let mut raw = Vec::new();
                 while let Ok(ev) = t.try_recv() {
+                    raw.push(ev);
+                }
+                for ev in super::touch::coalesce_events(raw) {
                     match ev.kind {
                         TouchKind::Down => {
                             booster.pulse(Duration::from_millis(2500));
