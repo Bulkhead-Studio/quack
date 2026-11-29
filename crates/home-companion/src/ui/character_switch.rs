@@ -439,6 +439,15 @@ impl CharacterSwitcher {
     /// Starts with zero bitmaps loaded in RAM (characters off by default).
     pub fn new(roots: Vec<PathBuf>) -> Result<Self, String> {
         let packs = discover_packs(&roots);
+        Self::new_with_discovered(roots, packs)
+    }
+
+    /// Creates a switcher from pre-discovered pack metadata (avoiding a duplicate directory
+    /// walk on startup) and spawns its background decode worker thread.
+    pub fn new_with_discovered(
+        roots: Vec<PathBuf>,
+        packs: Vec<CharacterPackMeta>,
+    ) -> Result<Self, String> {
         let (load_tx, worker_rx) = mpsc::channel::<LoadRequest>();
         let (worker_tx, load_rx) = mpsc::channel::<LoadResult>();
         std::thread::Builder::new()

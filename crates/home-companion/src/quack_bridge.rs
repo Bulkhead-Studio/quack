@@ -62,7 +62,7 @@ use crate::ui::auto_presence::{
 };
 use crate::ui::bidi::wrap_rtl_isolate;
 use crate::ui::character_switch::{
-    CharacterSwitcher, discover_character_packs,
+    CharacterPackMeta, CharacterSwitcher, discover_character_packs,
 };
 use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{
@@ -93,7 +93,7 @@ const STARTUP_RMS_HZ: usize = 60;
 
 struct StartupWelcomeState {
     started_at: Instant,
-    rms_bins: Vec<f32>,
+    rms_bins: Arc<[f32]>,
     source: Option<SourceId>,
 }
 
@@ -139,10 +139,19 @@ fn compute_chime_rms_envelope(samples: &[i16], sample_rate: u32, fps: usize) -> 
     bins
 }
 
-fn decode_startup_chime() -> Option<(Arc<Clip>, Vec<f32>)> {
-    let clip = Clip::from_wav_bytes(STARTUP_CHIME_WAV).ok()?;
-    let rms_bins = compute_chime_rms_envelope(&clip.samples, audio::OUTPUT_RATE, STARTUP_RMS_HZ);
-    Some((clip, rms_bins))
+static STARTUP_CHIME_CACHE: std::sync::OnceLock<Option<(Arc<Clip>, Arc<[f32]>)>> =
+    std::sync::OnceLock::new();
+
+fn decode_startup_chime() -> Option<(Arc<Clip>, Arc<[f32]>)> {
+    STARTUP_CHIME_CACHE
+        .get_or_init(|| {
+            let clip = Clip::from_wav_bytes(STARTUP_CHIME_WAV).ok()?;
+            let rms_bins: Arc<[f32]> =
+                compute_chime_rms_envelope(&clip.samples, audio::OUTPUT_RATE, STARTUP_RMS_HZ)
+                    .into();
+            Some((clip, rms_bins))
+        })
+        .clone()
 }
 
 fn startup_audio_silenced() -> bool {
@@ -176,6 +185,53 @@ struct PresenceHardware {
     capture_rate: u32,
 }
 
+/// Coalesced event-driven UI dirty signal bridging background Tokio/worker threads and
+/// the Slint UI thread (`renderer.rs` `QUACK_POLL_CB`).
+#[derive(Clone)]
+pub(crate) struct UiDirtyWake {
+    dirty: Arc<AtomicBool>,
+    wake_pending: Arc<AtomicBool>,
+    callback: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+impl UiDirtyWake {
+    fn new(initial_dirty: bool) -> Self {
+        Self {
+            dirty: Arc::new(AtomicBool::new(initial_dirty)),
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            callback: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_callback(&self, cb: Box<dyn Fn() + Send + Sync>) {
+        let mut guard = self.callback.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Arc::from(cb));
+    }
+
+    pub(crate) fn mark(&self) {
+        self.dirty.store(true, Ordering::Release);
+        if !self.wake_pending.swap(true, Ordering::AcqRel) {
+            let cb = {
+                let guard = self.callback.lock().unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().map(Arc::clone)
+            };
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        // Clear wake_pending before dirty so a concurrent mark() cannot be dropped without a wake.
+        self.wake_pending.store(false, Ordering::Release);
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    fn dirty_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dirty)
+    }
+}
+
 /// Top-level Project Quack controller owning the shared Tokio runtime, `QuackRuntime`,
 /// optional inbound MCP HTTP server handle, and UI projection state.
 pub struct QuackApplianceController {
@@ -188,7 +244,8 @@ pub struct QuackApplianceController {
     packs_dir: PathBuf,
     airplay_device_name: String,
     airplay_hls_enabled: bool,
-    ui_dirty: Arc<AtomicBool>,
+    ui_dirty: UiDirtyWake,
+    discovered_packs: Arc<Mutex<Vec<CharacterPackMeta>>>,
     mcp_server: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
     active_lyrics: Mutex<Option<ActiveLyricsState>>,
     voice_speaking: Arc<AtomicBool>,
@@ -346,8 +403,8 @@ impl QuackApplianceController {
         let (touch_tx, mut touch_rx) =
             tokio::sync::mpsc::unbounded_channel::<(&'static str, Value)>();
         let touch_runtime = Arc::clone(&runtime);
-        let ui_dirty = Arc::new(AtomicBool::new(true));
-        let touch_dirty = Arc::clone(&ui_dirty);
+        let ui_dirty = UiDirtyWake::new(true);
+        let touch_dirty = ui_dirty.clone();
         let photos_setup_requested = Arc::new(AtomicBool::new(false));
         let touch_photos_setup = Arc::clone(&photos_setup_requested);
         tokio_rt.spawn(async move {
@@ -368,13 +425,14 @@ impl QuackApplianceController {
                     touch_photos_setup.store(true, Ordering::Release);
                 }
                 if !result.ok || !volume_only {
-                    touch_dirty.store(true, Ordering::Release);
+                    touch_dirty.mark();
                 }
             }
         });
+        let discovered_packs = discover_character_packs(&characters_dir);
         let initial_roster = PresenceRoster::from_entities(
             std::iter::empty(),
-            &discover_character_packs(&characters_dir),
+            &discovered_packs,
             &cfg.quack.presence,
         );
         #[cfg(feature = "qa")]
@@ -399,6 +457,7 @@ impl QuackApplianceController {
             airplay_hls_enabled: cfg.airplay.enabled
                 && cfg.airplay.hls != crate::airplay::HlsMode::Off,
             ui_dirty,
+            discovered_packs: Arc::new(Mutex::new(discovered_packs)),
             touch_tx,
             youtube_pairing: Mutex::new(None),
             screensaver_sync_notify: Arc::new(tokio::sync::Notify::new()),
@@ -448,6 +507,10 @@ impl QuackApplianceController {
                 None
             },
         });
+        // Pre-warm the embedded startup chime WAV decode + RMS envelope off the UI thread.
+        controller.tokio_rt.spawn_blocking(|| {
+            let _ = decode_startup_chime();
+        });
         controller.start_home_refresh(production.then(|| cfg.clone()));
         controller.start_camera_discovery(cfg, production);
         screensaver_ui::spawn_periodic_sync(
@@ -455,7 +518,7 @@ impl QuackApplianceController {
             Arc::clone(&controller.runtime.ctx.screensaver),
             Arc::clone(&controller.screensaver_syncing),
             Arc::clone(&controller.screensaver_sync_notify),
-            Arc::clone(&controller.ui_dirty),
+            controller.ui_dirty.dirty_flag(),
         );
         controller.runtime.ctx.attach_wake_backend(Arc::new(QuackWakeBackend {
             state_dir: controller.state_dir.clone(),
@@ -465,7 +528,7 @@ impl QuackApplianceController {
             wake_models: Arc::clone(&controller.wake_models),
             wake_enroll: Arc::clone(&controller.wake_enroll),
             runtime: Arc::clone(&controller.runtime),
-            ui_dirty: Arc::clone(&controller.ui_dirty),
+            ui_dirty: controller.ui_dirty.clone(),
         }));
         Ok(controller)
     }
@@ -488,7 +551,7 @@ impl QuackApplianceController {
         }
         *self.runtime.ctx.camera_aggregator.write().unwrap() = Some(Arc::clone(&aggregator));
         let ctx = Arc::clone(&self.runtime.ctx);
-        let dirty = Arc::clone(&self.ui_dirty);
+        let dirty = self.ui_dirty.clone();
         let refresh_secs = cfg.quack.cameras.refresh_interval_seconds;
         self.tokio_rt.spawn(async move {
             loop {
@@ -499,7 +562,7 @@ impl QuackApplianceController {
                         state.replace_catalog(merged, health);
                     }
                 }
-                dirty.store(true, Ordering::Release);
+                dirty.mark();
                 if refresh_secs == 0 {
                     break;
                 }
@@ -516,7 +579,7 @@ impl QuackApplianceController {
         let name = self.airplay_device_name.clone();
         let state_dir = cfg.state_dir();
         let ctx = Arc::clone(&self.runtime.ctx);
-        let dirty = Arc::clone(&self.ui_dirty);
+        let dirty = self.ui_dirty.clone();
         let dial = Arc::downgrade(&self.dial);
         self.tokio_rt.spawn(async move {
             let config = match tokio::task::spawn_blocking(move || crate::dial::device_config(name, port, &state_dir)).await {
@@ -585,7 +648,7 @@ impl QuackApplianceController {
                         crate::ui::webview::request_close_youtube();
                     }
                 }
-                dirty.store(true, Ordering::Release);
+                dirty.mark();
             }
         });
     }
@@ -609,7 +672,7 @@ impl QuackApplianceController {
             &cfg.state_dir(),
             player,
             Arc::clone(&self.runtime.ctx.music),
-            Some(Arc::clone(&self.ui_dirty)),
+            Some(self.ui_dirty.dirty_flag()),
         ) {
             Ok(Some(supervisor)) => {
                 log::info!(
@@ -631,8 +694,9 @@ impl QuackApplianceController {
 
     fn start_home_refresh(&self, config: Option<Config>) {
         let ctx = Arc::clone(&self.runtime.ctx);
-        let dirty = Arc::clone(&self.ui_dirty);
+        let dirty = self.ui_dirty.clone();
         let roster = Arc::clone(&self.roster);
+        let discovered_packs = Arc::clone(&self.discovered_packs);
         let presence_config = Arc::new(self.presence_config.clone());
         let focus_config = Arc::new(self.focus_config.clone());
         let last_observed_ha_focus_state = Arc::new(Mutex::new(None));
@@ -647,6 +711,7 @@ impl QuackApplianceController {
                 let worker_ctx = Arc::clone(&ctx);
                 let config = config.clone();
                 let roster = Arc::clone(&roster);
+                let discovered_packs = Arc::clone(&discovered_packs);
                 let presence_config = Arc::clone(&presence_config);
                 let focus_config = Arc::clone(&focus_config);
                 let last_observed_ha_focus_state = Arc::clone(&last_observed_ha_focus_state);
@@ -695,6 +760,7 @@ impl QuackApplianceController {
                     }
                     let auto_sync = worker_ctx.settings.get().presence_auto_sync;
                     let kits = discover_character_packs(&characters_dir);
+                    *discovered_packs.lock().unwrap() = kits.clone();
                     let roster_next = PresenceRoster::from_entities(
                         entities
                             .iter()
@@ -724,7 +790,7 @@ impl QuackApplianceController {
                 {
                     log::warn!("quack: Home Assistant refresh worker: {err}");
                 }
-                dirty.store(true, Ordering::Release);
+                dirty.mark();
                 let interval = if ctx.home_configured() { 30 } else { 2 };
                 tokio::select! {
                     _ = ctx.home_refresh.notified() => {}
@@ -805,7 +871,8 @@ impl QuackApplianceController {
         let runtime = Arc::clone(&self.runtime);
         let touch_tx = self.touch_tx.clone();
         let wake_toast = Arc::clone(&self.wake_toast);
-        let ui_dirty = Arc::clone(&self.ui_dirty);
+        let ui_dirty = self.ui_dirty.clone();
+        let enroll_dirty_flag = self.ui_dirty.dirty_flag();
         let on_saved = Arc::new(move |saved_id: String, saved_phrase: String| {
             let discovered = crate::wake_models::discover_wake_models_with_config(
                 &state_dir,
@@ -846,13 +913,13 @@ impl QuackApplianceController {
                     Instant::now() + Duration::from_secs(5),
                 ));
             }
-            ui_dirty.store(true, Ordering::Release);
+            ui_dirty.mark();
         });
         let ctrl = Arc::new(WakeEnrollController::spawn(
             wakewords_dir,
             mic,
             frames_rx,
-            Arc::clone(&self.ui_dirty),
+            enroll_dirty_flag,
             on_saved,
         ));
         *self.wake_enroll.lock().unwrap() = Some(ctrl);
@@ -957,16 +1024,24 @@ impl QuackApplianceController {
         }
     }
 
+    pub fn set_ui_wake_callback(&self, cb: Box<dyn Fn() + Send + Sync>) {
+        self.ui_dirty.set_callback(cb);
+    }
+
     pub fn mark_ui_dirty(&self) {
-        self.ui_dirty.store(true, Ordering::Release);
+        self.ui_dirty.mark();
     }
 
     pub fn take_ui_dirty(&self) -> bool {
-        self.ui_dirty.swap(false, Ordering::AcqRel)
+        self.ui_dirty.take()
     }
 
     pub(crate) fn ui_dirty_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.ui_dirty)
+        self.ui_dirty.dirty_flag()
+    }
+
+    pub(crate) fn discovered_character_packs(&self) -> Vec<CharacterPackMeta> {
+        self.discovered_packs.lock().unwrap().clone()
     }
 
     pub(crate) fn screensaver_syncing(&self) -> bool {
@@ -988,7 +1063,7 @@ impl QuackApplianceController {
         self.mark_ui_dirty();
         let rt = Arc::clone(&self.runtime);
         let syncing = Arc::clone(&self.screensaver_syncing);
-        let dirty = Arc::clone(&self.ui_dirty);
+        let dirty = self.ui_dirty.clone();
         self.tokio_rt.spawn(async move {
             let res = rt
                 .invoke(CallerPrincipal::TouchUi, "screensaver.sync_now", json!({}))
@@ -997,7 +1072,7 @@ impl QuackApplianceController {
                 log::warn!("screensaver.sync_now failed: {}", res.output);
             }
             syncing.store(false, Ordering::Release);
-            dirty.store(true, Ordering::Release);
+            dirty.mark();
         });
     }
 
@@ -1041,7 +1116,7 @@ impl QuackApplianceController {
         let turn_id = runtime.ctx.sessions.begin_turn();
         let presentation_id = runtime.ctx.sessions.current_presentation_id();
         let model = self.model.clone();
-        let ui_dirty = Arc::clone(&self.ui_dirty);
+        let ui_dirty = self.ui_dirty.clone();
         let sound_boundary = Arc::clone(&self.voice_sound_boundary);
         let cancel_bg = Arc::clone(&cancel);
         let stream_bg = Arc::clone(&voice_stream);
@@ -1185,7 +1260,7 @@ impl QuackApplianceController {
                             continue;
                         }
                         timer.mark_tool_done();
-                        ui_dirty.store(true, Ordering::Release);
+                        ui_dirty.mark();
                         if completed.res.ok
                             && matches!(
                                 completed.res.tool.as_str(),
@@ -1442,7 +1517,7 @@ impl QuackApplianceController {
                 "error"
             };
             runtime.ctx.traces.push(timer.finish(status));
-            ui_dirty.store(true, Ordering::Release);
+            ui_dirty.mark();
             drop(activity);
             if !cancel_bg.load(Ordering::Acquire) && runtime.ctx.sessions.is_turn_current(turn_id) {
                 let _ = core_tx.send(CoreEvent::QuackVoiceDone {
@@ -1637,7 +1712,7 @@ impl QuackApplianceController {
             prev.shutdown();
         }
         let sync_ctx = Arc::clone(&self.runtime.ctx);
-        let sync_dirty = Arc::clone(&self.ui_dirty);
+        let sync_dirty = self.ui_dirty.clone();
         let sync_last_remote_focus = Arc::clone(&self.last_remote_focus);
         let sync_task = self.tokio_rt.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(300));
@@ -1662,7 +1737,7 @@ impl QuackApplianceController {
                             log::warn!("quack: apply synced peer focus: {err}");
                         }
                     }
-                    sync_dirty.store(true, Ordering::Release);
+                    sync_dirty.mark();
                 }
                 ticker.tick().await;
             }
@@ -3029,11 +3104,11 @@ impl QuackApplianceController {
             screen.on_youtube_link_clicked(move || {
                 c.cancel_youtube_pairing();
                 let yt = Arc::clone(&c.runtime.ctx.youtube);
-                let dirty = Arc::clone(&c.ui_dirty);
+                let dirty = c.ui_dirty.clone();
                 let task = c.tokio_rt.spawn(async move {
                     let mut state = yt.start_pairing().await;
                     loop {
-                        dirty.store(true, Ordering::Release);
+                        dirty.mark();
                         match state {
                             Ok(YouTubeLinkState::PendingCode { .. }) => {
                                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -3263,6 +3338,9 @@ pub struct QuackUiDriver {
     presence_ui_snooze: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
     startup_welcome: Option<StartupWelcomeState>,
     startup_dismissed: Arc<AtomicBool>,
+    boot_at: Instant,
+    thumb_prewarm_started: bool,
+    thumb_prewarm_rx: Option<tokio::sync::oneshot::Receiver<ThumbPrewarmResult>>,
     #[cfg(feature = "qa")]
     qa: QaDriverState,
 }
@@ -3273,9 +3351,12 @@ impl QuackUiDriver {
         player: Player,
         core_tx: std::sync::mpsc::Sender<CoreEvent>,
     ) -> Self {
-        let switcher = CharacterSwitcher::new(vec![controller.characters_dir().to_path_buf()])
-            .map_err(|e| log::warn!("CharacterSwitcher init failed: {e}"))
-            .ok();
+        let switcher = CharacterSwitcher::new_with_discovered(
+            vec![controller.characters_dir().to_path_buf()],
+            controller.discovered_character_packs(),
+        )
+        .map_err(|e| log::warn!("CharacterSwitcher init failed: {e}"))
+        .ok();
         let initial_app = controller.runtime().ctx.settings.get().active_app;
         let ready_events = controller.runtime.ctx.sounds_pipeline.subscribe_ready();
         let (min, max) = controller.presence_config.heartbeat_window_secs();
@@ -3399,9 +3480,16 @@ impl QuackUiDriver {
             presence_ui_snooze: std::rc::Rc::new(std::cell::RefCell::new(None)),
             startup_welcome: None,
             startup_dismissed: Arc::new(AtomicBool::new(false)),
+            boot_at: Instant::now(),
+            thumb_prewarm_started: false,
+            thumb_prewarm_rx: None,
             #[cfg(feature = "qa")]
             qa: QaDriverState::default(),
         }
+    }
+
+    pub(crate) fn controller(&self) -> &Arc<QuackApplianceController> {
+        &self.controller
     }
 
     /// Attach or replace live VCNL4200 Active Force and 48 kHz ultrasonic sonar hardware handles.
@@ -3453,11 +3541,11 @@ impl QuackUiDriver {
                     let agg = c.runtime.ctx.camera_aggregator.read().unwrap().clone();
                     if let Some(agg) = agg {
                         let ctx = Arc::clone(&c.runtime.ctx);
-                        let dirty = Arc::clone(&c.ui_dirty);
+                        let dirty = c.ui_dirty.clone();
                         c.tokio_rt.spawn(async move {
                             let (merged, health) = agg.refresh_all().await;
                             ctx.cameras.lock().unwrap().replace_catalog(merged, health);
-                            dirty.store(true, Ordering::Release);
+                            dirty.mark();
                         });
                     }
                     return;
@@ -3606,7 +3694,7 @@ impl QuackUiDriver {
                 };
                 (rms_bins, source)
             }
-            None => (Vec::new(), None),
+            None => (Arc::from([]), None),
         };
 
         self.startup_dismissed.store(false, Ordering::Release);
@@ -3761,6 +3849,29 @@ impl QuackUiDriver {
                 }
             }
         }
+        let prewarm = match self.thumb_prewarm_rx.as_mut().map(|rx| rx.try_recv()) {
+            Some(Ok(prewarm)) => Some(prewarm),
+            Some(Err(tokio::sync::oneshot::error::TryRecvError::Closed)) => {
+                self.thumb_prewarm_rx = None;
+                None
+            }
+            _ => None,
+        };
+        if let Some(prewarm) = prewarm {
+            self.thumb_prewarm_rx = None;
+            for (id, image) in prewarm.char_thumbnails {
+                self.char_thumbs.entry(id).or_insert_with(|| image.into_image());
+            }
+            if !prewarm.sound_thumbnails.is_empty() {
+                for (id, image) in prewarm.sound_thumbnails {
+                    self.sound_thumbs.entry(id).or_insert_with(|| image.into_image());
+                }
+                self.sound_library_projection = None;
+                self.sound_assets_revision = Some(prewarm.sound_revision);
+            }
+            ready = true;
+        }
+        self.maybe_start_thumb_prewarm(night, phase);
         if is_sound_library_page(&page) {
             self.project_sound_library_if_changed(screen);
         }
@@ -5229,6 +5340,7 @@ impl QuackUiDriver {
         let packs_dir = self.controller.packs_dir().to_owned();
         let sounds = Arc::clone(&self.controller.runtime().ctx.sounds);
         let presence_cfg = self.controller.presence_config.clone();
+        let ui_dirty = self.controller.ui_dirty.clone();
         let cached: std::collections::HashSet<_> = if characters {
             self.char_thumbs.keys().cloned().collect()
         } else {
@@ -5240,37 +5352,11 @@ impl QuackUiDriver {
             let (character_packs, thumbnails) = if characters {
                 catalog.refresh();
                 let packs = discover_character_packs(&root);
-                let images = packs
-                    .iter()
-                    .filter(|pack| !cached.contains(&pack.id))
-                    .filter_map(|pack| {
-                        let scale = presence_cfg.role_for_kit(&pack.id).card_portrait_scale();
-                        crate::ui::character_switch::decode_portrait_thumbnail_scaled(
-                            pack, 220, 260, scale,
-                        )
-                        .ok()
-                        .map(|image| (pack.id.clone(), image))
-                    })
-                    .collect();
+                let images = decode_character_thumbnails(&packs, &cached, &presence_cfg);
                 (Some(packs), images)
             } else {
-                let images = sounds
-                    .list_packs()
-                    .into_iter()
-                    .filter(|pack| !cached.contains(&pack.id))
-                    .filter_map(|pack| {
-                        let dir = packs_dir.join(&pack.id);
-                        let image = [
-                            dir.join("thumb.webp"),
-                            dir.join("thumb.png"),
-                            dir.join("thumb.jpg"),
-                            PathBuf::from(pack.visual_path),
-                        ]
-                        .iter()
-                        .find_map(|path| decode_pack_image(path, (300, 188)))?;
-                        Some((pack.id, image))
-                    })
-                    .collect();
+                let images =
+                    decode_sound_thumbnails(sounds.list_packs(), &packs_dir, &cached);
                 (None, images)
             };
             let _ = tx.send(LibraryAssets {
@@ -5278,6 +5364,59 @@ impl QuackUiDriver {
                 character_packs,
                 thumbnails,
             });
+            ui_dirty.mark();
+        });
+    }
+
+    fn maybe_start_thumb_prewarm(&mut self, night: bool, phase: crate::core::Phase) {
+        const PREWARM_DELAY: Duration = Duration::from_millis(1500);
+        if self.thumb_prewarm_started
+            || night
+            || phase.in_conversation()
+            || self.asset_rx.is_some()
+            || self.boot_at.elapsed() < PREWARM_DELAY
+        {
+            return;
+        }
+        let need_chars = self.char_thumbs.is_empty();
+        let need_sounds = self.sound_thumbs.is_empty();
+        self.thumb_prewarm_started = true;
+        if !need_chars && !need_sounds {
+            return;
+        }
+        let char_packs = if need_chars {
+            self.controller.discovered_character_packs()
+        } else {
+            Vec::new()
+        };
+        let cached_chars: std::collections::HashSet<_> =
+            self.char_thumbs.keys().cloned().collect();
+        let cached_sounds: std::collections::HashSet<_> =
+            self.sound_thumbs.keys().cloned().collect();
+        let packs_dir = self.controller.packs_dir().to_owned();
+        let sounds = Arc::clone(&self.controller.runtime().ctx.sounds);
+        let presence_cfg = self.controller.presence_config.clone();
+        let ui_dirty = self.controller.ui_dirty.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.thumb_prewarm_rx = Some(rx);
+        self.controller.tokio_handle().spawn_blocking(move || {
+            let char_thumbnails = if need_chars && !char_packs.is_empty() {
+                decode_character_thumbnails(&char_packs, &cached_chars, &presence_cfg)
+            } else {
+                Vec::new()
+            };
+            let sound_revision = sounds.packs_revision();
+            let sound_thumbnails = if need_sounds {
+                decode_sound_thumbnails(sounds.list_packs(), &packs_dir, &cached_sounds)
+            } else {
+                Vec::new()
+            };
+            let _ = tx.send(ThumbPrewarmResult {
+                char_thumbnails,
+                sound_thumbnails,
+                sound_revision,
+            });
+            ui_dirty.mark();
         });
     }
 
@@ -6573,6 +6712,52 @@ struct LibraryAssets {
     thumbnails: Vec<(String, DecodedRgba)>,
 }
 
+struct ThumbPrewarmResult {
+    char_thumbnails: Vec<(String, DecodedRgba)>,
+    sound_thumbnails: Vec<(String, DecodedRgba)>,
+    sound_revision: u64,
+}
+
+fn decode_character_thumbnails(
+    packs: &[CharacterPackMeta],
+    cached: &std::collections::HashSet<String>,
+    presence_cfg: &PresenceConfig,
+) -> Vec<(String, DecodedRgba)> {
+    packs
+        .iter()
+        .filter(|pack| !cached.contains(&pack.id))
+        .filter_map(|pack| {
+            let scale = presence_cfg.role_for_kit(&pack.id).card_portrait_scale();
+            crate::ui::character_switch::decode_portrait_thumbnail_scaled(pack, 220, 260, scale)
+                .ok()
+                .map(|image| (pack.id.clone(), image))
+        })
+        .collect()
+}
+
+fn decode_sound_thumbnails(
+    packs: Vec<SoundPackEntry>,
+    packs_dir: &Path,
+    cached: &std::collections::HashSet<String>,
+) -> Vec<(String, DecodedRgba)> {
+    packs
+        .into_iter()
+        .filter(|pack| !cached.contains(&pack.id))
+        .filter_map(|pack| {
+            let dir = packs_dir.join(&pack.id);
+            let image = [
+                dir.join("thumb.webp"),
+                dir.join("thumb.png"),
+                dir.join("thumb.jpg"),
+                PathBuf::from(pack.visual_path),
+            ]
+            .iter()
+            .find_map(|path| decode_pack_image(path, (300, 188)))?;
+            Some((pack.id, image))
+        })
+        .collect()
+}
+
 fn is_sound_library_page(page: &str) -> bool {
     matches!(page, "sounds-library" | "quack-sounds")
 }
@@ -6617,7 +6802,7 @@ struct QuackWakeBackend {
     wake_models: Arc<Mutex<Vec<crate::wake_models::WakeWordModelInfo>>>,
     wake_enroll: Arc<Mutex<Option<Arc<WakeEnrollController>>>>,
     runtime: Arc<QuackRuntime>,
-    ui_dirty: Arc<AtomicBool>,
+    ui_dirty: UiDirtyWake,
 }
 
 impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
@@ -6674,7 +6859,7 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
             enroll.open(langs, phrase, language_hint);
         }
         std::thread::sleep(Duration::from_millis(30));
-        self.ui_dirty.store(true, Ordering::Release);
+        self.ui_dirty.mark();
         Ok(enroll.snapshot().to_agent_snapshot())
     }
 
@@ -6691,7 +6876,7 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
         if let Some(enroll) = self.wake_enroll.lock().unwrap().as_ref() {
             enroll.cancel();
             std::thread::sleep(Duration::from_millis(30));
-            self.ui_dirty.store(true, Ordering::Release);
+            self.ui_dirty.mark();
             return enroll.snapshot().to_agent_snapshot();
         }
         Default::default()
@@ -6736,7 +6921,7 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
                 ..Default::default()
             });
         }
-        self.ui_dirty.store(true, Ordering::Release);
+        self.ui_dirty.mark();
         Ok(removed)
     }
 }
@@ -7103,6 +7288,7 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
 const SOUND_ARTWORK_BOUNDS: (u32, u32) = (1280, 1280);
 const MAX_DECODE_IMAGE_DIM: u32 = 12_000;
 const MAX_DECODE_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_PACK_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 fn image_dimensions_allowed(width: u32, height: u32) -> bool {
     width > 0
@@ -7113,12 +7299,46 @@ fn image_dimensions_allowed(width: u32, height: u32) -> bool {
 }
 
 fn decode_pack_image(path: &Path, (width, height): (u32, u32)) -> Option<DecodedRgba> {
-    let (img_w, img_h) = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).ok()?;
+    let capacity = match file.metadata() {
+        Ok(meta) => {
+            if meta.len() > MAX_PACK_IMAGE_FILE_BYTES {
+                log::warn!(
+                    "rejecting oversized pack image {} ({} bytes > {} bytes)",
+                    path.display(),
+                    meta.len(),
+                    MAX_PACK_IMAGE_FILE_BYTES
+                );
+                return None;
+            }
+            meta.len() as usize
+        }
+        Err(_) => 0,
+    };
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(MAX_PACK_IMAGE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .ok()?;
+    if bytes.len() as u64 > MAX_PACK_IMAGE_FILE_BYTES {
+        log::warn!(
+            "rejecting oversized pack image {} (> {} bytes)",
+            path.display(),
+            MAX_PACK_IMAGE_FILE_BYTES
+        );
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    if reader.format().is_none()
+        && let Ok(fmt) = image::ImageFormat::from_path(path)
+    {
+        reader.set_format(fmt);
+    }
+    let format = reader.format()?;
+    let (img_w, img_h) = reader.into_dimensions().ok()?;
     if !image_dimensions_allowed(img_w, img_h) {
         log::warn!(
             "rejecting oversized or empty pack image {} ({img_w}x{img_h})",
@@ -7126,7 +7346,9 @@ fn decode_pack_image(path: &Path, (width, height): (u32, u32)) -> Option<Decoded
         );
         return None;
     }
-    let image = image::open(path).ok()?;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(&bytes));
+    decoder.set_format(format);
+    let image = decoder.decode().ok()?;
     let rgba = if image.width() > width || image.height() > height {
         image.thumbnail(width, height).into_rgba8()
     } else {
@@ -8843,5 +9065,136 @@ mod startup_welcome_tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod wave2_bridge_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn crafted_png_header(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn ui_dirty_wake_coalesces_until_drained() {
+        let base = std::env::temp_dir().join(format!(
+            "quack-ui-dirty-wake-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut config = Config::default();
+        config.paths.state_dir = base.display().to_string();
+        let runtime = QuackRuntimeConfig::new(base.clone());
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+
+        assert!(controller.take_ui_dirty());
+        assert!(!controller.take_ui_dirty());
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        controller.set_ui_wake_callback(Box::new(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+        assert_eq!(wakes.load(Ordering::Acquire), 0);
+
+        for _ in 0..10 {
+            controller.mark_ui_dirty();
+        }
+        assert_eq!(
+            wakes.load(Ordering::Acquire),
+            1,
+            "rapid mark_ui_dirty calls must coalesce into a single wake until drained"
+        );
+
+        assert!(controller.take_ui_dirty());
+        assert!(!controller.take_ui_dirty());
+
+        controller.mark_ui_dirty();
+        controller.mark_ui_dirty();
+        assert_eq!(
+            wakes.load(Ordering::Acquire),
+            2,
+            "take_ui_dirty must re-arm the wake coalescer"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decode_pack_image_reads_once_and_enforces_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "quack-decode-pack-image-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid image larger than target bounds is downscaled cleanly.
+        let valid_path = dir.join("valid.png");
+        image::RgbaImage::from_pixel(600, 400, image::Rgba([20, 40, 80, 255]))
+            .save(&valid_path)
+            .unwrap();
+        let decoded = decode_pack_image(&valid_path, (300, 188)).expect("valid image decodes");
+        assert!(decoded.width <= 300 && decoded.height <= 188);
+        assert_eq!(
+            decoded.pixels.len(),
+            decoded.width as usize * decoded.height as usize * 4
+        );
+
+        // 2. Single-dimension decompression bomb (> 12,000 px) is rejected before pixel decode.
+        let wide_path = dir.join("too-wide.png");
+        std::fs::write(&wide_path, crafted_png_header(MAX_DECODE_IMAGE_DIM + 1, 100)).unwrap();
+        assert!(decode_pack_image(&wide_path, (300, 188)).is_none());
+
+        // 3. Total pixel decompression bomb (> 64 MP) is rejected before pixel decode.
+        let mp_path = dir.join("too-many-pixels.png");
+        std::fs::write(&mp_path, crafted_png_header(9_000, 9_000)).unwrap();
+        assert!(decode_pack_image(&mp_path, (300, 188)).is_none());
+
+        // 4. File exceeding the 32 MiB byte cap is rejected without reading unbounded bytes.
+        let huge_path = dir.join("too-large.png");
+        {
+            let file = std::fs::File::create(&huge_path).unwrap();
+            file.set_len(MAX_PACK_IMAGE_FILE_BYTES + 1).unwrap();
+        }
+        assert!(decode_pack_image(&huge_path, (300, 188)).is_none());
+
+        // 5. Missing file returns None.
+        assert!(decode_pack_image(&dir.join("missing.png"), (300, 188)).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_chime_cache_reuses_shared_clip_and_envelope() {
+        let (clip_a, rms_a) = decode_startup_chime().expect("first decode succeeds");
+        let (clip_b, rms_b) = decode_startup_chime().expect("cached decode succeeds");
+        assert!(Arc::ptr_eq(&clip_a, &clip_b));
+        assert!(Arc::ptr_eq(&rms_a, &rms_b));
     }
 }

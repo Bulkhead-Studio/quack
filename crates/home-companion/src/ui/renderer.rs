@@ -36,6 +36,7 @@ use crate::core::{CoreEvent, UiCommand};
 
 thread_local! {
     static TOUCH_DRAIN_CB: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static QUACK_POLL_CB: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,7 +410,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         driver.wire_brightness(&ui);
         driver.sync_now(&ui.screen);
         driver.begin_startup_welcome(&ui.screen, allow_startup_welcome);
-        driver
+        Rc::new(RefCell::new(driver))
     });
     // The Home Assistant button opens "Casa" instead of telling the core.
     let casa = ctx.web.map(|mut w| {
@@ -514,6 +515,46 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         }));
     }
 
+    struct QuackPollGuard;
+    impl Drop for QuackPollGuard {
+        fn drop(&mut self) {
+            QUACK_POLL_CB.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    let _quack_poll_guard = if let Some(driver_rc) = quack_driver.as_ref() {
+        let poll_quack: Rc<dyn Fn()> = {
+            let driver_rc = Rc::clone(driver_rc);
+            let ui = ui.clone();
+            Rc::new(move || {
+                if let Ok(mut driver) = driver_rc.try_borrow_mut() {
+                    driver.poll(&ui.screen, ui.phase());
+                }
+            })
+        };
+        QUACK_POLL_CB.with(|cell| {
+            *cell.borrow_mut() = Some(poll_quack);
+        });
+        driver_rc
+            .borrow()
+            .controller()
+            .set_ui_wake_callback(Box::new(|| {
+                if let Err(err) = slint::invoke_from_event_loop(|| {
+                    QUACK_POLL_CB.with(|cell| {
+                        if let Some(cb) = cell.borrow().as_ref() {
+                            cb();
+                        }
+                    });
+                }) {
+                    log::debug!("quack ui wake invoke_from_event_loop skipped: {err}");
+                }
+            }));
+        Some(QuackPollGuard)
+    } else {
+        None
+    };
+
     let drain = Timer::default();
     {
         let (ui, quit) = (ui.clone(), quit.clone());
@@ -581,7 +622,9 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                     last_sensor_deg = sensor_deg;
                 }
             }
-            if let Some(driver) = &mut quack_driver {
+            if let Some(driver_rc) = &quack_driver
+                && let Ok(mut driver) = driver_rc.try_borrow_mut()
+            {
                 let mode = driver.orientation_mode();
                 let desired_deg = orientation_profile.resolve_rotation(mode, last_sensor_deg);
                 if desired_deg != applied_deg {
