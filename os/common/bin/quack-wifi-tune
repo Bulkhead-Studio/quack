@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Tune Wi-Fi power saving (off on AC/wall-powered appliances) and wireless regulatory
+# domain from /etc/localtime + zone.tab. Adapted from basecamp/omarchy.
+
+set -euo pipefail
+
+DRY_RUN=0
+MODE="auto"
+
+usage() {
+    cat <<'EOF'
+Usage: quack-wifi-tune [--dry-run] [auto|on|off]
+
+Options:
+  --dry-run   Print planned iw actions without modifying interfaces or regdom
+  -h, --help  Show this help text
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        auto|on|off)
+            MODE="$1"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'quack-wifi-tune: unknown argument: %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+# Security invariant: ignore test-fixture root overrides when running as root.
+ROOT=""
+if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${QUACK_WIFI_ROOT:-}" ]; then
+    ROOT="${QUACK_WIFI_ROOT%/}"
+else
+    unset QUACK_WIFI_ROOT || true
+fi
+
+read_trimmed() {
+    local path="$1"
+    local val=""
+    if [ -r "$path" ]; then
+        IFS= read -r val < "$path" || true
+        val="${val%$'\r'}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+    fi
+    printf '%s' "$val"
+}
+
+resolve_desired_powersave() {
+    if [ "$MODE" = "on" ] || [ "$MODE" = "off" ]; then
+        printf '%s' "$MODE"
+        return
+    fi
+
+    local has_battery=0
+    local mains_online=0
+    local ps ps_type ps_online
+    shopt -s nullglob
+    local supplies=("${ROOT}/sys/class/power_supply"/*)
+    shopt -u nullglob
+
+    for ps in "${supplies[@]}"; do
+        [ -d "$ps" ] || continue
+        ps_type="$(read_trimmed "$ps/type")"
+        case "$ps_type" in
+            Battery)
+                has_battery=1
+                ;;
+            Mains|USB|USB_PD|USB_DCP|AC)
+                ps_online="$(read_trimmed "$ps/online")"
+                if [ "$ps_online" = "1" ]; then
+                    mains_online=1
+                fi
+                ;;
+        esac
+    done
+
+    if [ "$has_battery" -eq 1 ] && [ "$mains_online" -eq 0 ]; then
+        printf 'on'
+    else
+        printf 'off'
+    fi
+}
+
+detect_regdom() {
+    local tz=""
+    local link_target=""
+    if [ -L "${ROOT}/etc/localtime" ]; then
+        link_target="$(readlink "${ROOT}/etc/localtime" 2>/dev/null || true)"
+        if [[ "$link_target" == *zoneinfo/* ]]; then
+            tz="${link_target#*zoneinfo/}"
+        fi
+    fi
+    if [ -z "$tz" ] && [ -r "${ROOT}/etc/timezone" ]; then
+        tz="$(read_trimmed "${ROOT}/etc/timezone")"
+    fi
+    [ -n "$tz" ] || return 0
+
+    local zone_tab=""
+    if [ -r "${ROOT}/usr/share/zoneinfo/zone.tab" ]; then
+        zone_tab="${ROOT}/usr/share/zoneinfo/zone.tab"
+    elif [ -r "/usr/share/zoneinfo/zone.tab" ]; then
+        zone_tab="/usr/share/zoneinfo/zone.tab"
+    else
+        return 0
+    fi
+
+    local col_cc _col_coords col_tz _col_rest
+    while IFS=$'\t' read -r col_cc _col_coords col_tz _col_rest || [ -n "$col_cc" ]; do
+        [[ "$col_cc" == \#* || -z "$col_cc" ]] && continue
+        col_tz="${col_tz%$'\r'}"
+        if [ "$col_tz" = "$tz" ] && [[ "$col_cc" =~ ^[A-Z]{2}$ ]]; then
+            printf '%s\t%s' "$col_cc" "$tz"
+            return 0
+        fi
+    done < "$zone_tab"
+}
+
+desired="$(resolve_desired_powersave)"
+
+shopt -s nullglob
+wireless_dirs=("${ROOT}/sys/class/net"/*/wireless)
+shopt -u nullglob
+
+IW_BIN=""
+if command -v iw >/dev/null 2>&1; then
+    IW_BIN="$(command -v iw)"
+fi
+
+for wdir in "${wireless_dirs[@]}"; do
+    [ -e "$wdir" ] || continue
+    iface="$(basename "$(dirname "$wdir")")"
+    if [ "$DRY_RUN" -eq 1 ] || [ -n "$ROOT" ]; then
+        printf '[quack-wifi-tune] dry-run: iw dev %s set power_save %s\n' "$iface" "$desired"
+    elif [ -n "$IW_BIN" ]; then
+        "$IW_BIN" dev "$iface" set power_save "$desired" >/dev/null 2>&1 || true
+    fi
+done
+
+reg_info="$(detect_regdom || true)"
+if [ -n "$reg_info" ]; then
+    reg_cc="${reg_info%%$'\t'*}"
+    reg_tz="${reg_info#*$'\t'}"
+    if [ "$DRY_RUN" -eq 1 ] || [ -n "$ROOT" ]; then
+        printf '[quack-wifi-tune] dry-run: iw reg set %s (tz=%s)\n' "$reg_cc" "$reg_tz"
+    elif [ -n "$IW_BIN" ]; then
+        cur_cc=""
+        while IFS= read -r rline; do
+            if [[ "$rline" =~ ^country[[:space:]]+([A-Z0-9]{2}): ]]; then
+                cur_cc="${BASH_REMATCH[1]}"
+                break
+            fi
+        done < <("$IW_BIN" reg get 2>/dev/null || true)
+        if [ -z "$cur_cc" ] || [ "$cur_cc" = "00" ]; then
+            "$IW_BIN" reg set "$reg_cc" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+exit 0

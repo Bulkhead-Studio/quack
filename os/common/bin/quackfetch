@@ -244,6 +244,56 @@ elif [ -n "$ROOT" ] && [ -r "${ROOT}/run/quack-service-state" ]; then
     [ -n "$svc_state" ] && quack_status="$svc_state"
 fi
 
+# Compact Turbo summary (TTY only; --json preserves stable 9-key schema)
+turbo_parts=()
+shopt -s nullglob
+for _pol in "${ROOT}/sys/devices/system/cpu/cpufreq"/policy*; do
+    [ -d "$_pol" ] || continue
+    _gov="$(read_trimmed_first_line "$_pol/scaling_governor")"
+    _up=""
+    if [ -r "$_pol/schedutil/up_rate_limit_us" ]; then
+        _up="$(read_trimmed_first_line "$_pol/schedutil/up_rate_limit_us")"
+    elif [ -r "$_pol/schedutil/rate_limit_us" ]; then
+        _up="$(read_trimmed_first_line "$_pol/schedutil/rate_limit_us")"
+    fi
+    if [ -n "$_gov" ] && [ -n "$_up" ]; then
+        turbo_parts+=("${_gov}(${_up}us)")
+    elif [ -n "$_gov" ]; then
+        turbo_parts+=("$_gov")
+    fi
+    break
+done
+for _bs in "${ROOT}/sys/block"/*/queue/scheduler; do
+    _bdev="$(basename "$(dirname "$(dirname "$_bs")")")"
+    case "$_bdev" in loop*|ram*|zram*) continue ;; esac
+    _raw_bs="$(read_trimmed_first_line "$_bs")"
+    if [[ "$_raw_bs" =~ \[([^]]+)\] ]]; then
+        turbo_parts+=("${BASH_REMATCH[1]}")
+        break
+    elif [ -n "$_raw_bs" ]; then
+        turbo_parts+=("$_raw_bs")
+        break
+    fi
+done
+shopt -u nullglob
+if [ -r "${ROOT}/sys/block/zram0/comp_algorithm" ]; then
+    _raw_z="$(read_trimmed_first_line "${ROOT}/sys/block/zram0/comp_algorithm")"
+    if [[ "$_raw_z" =~ \[([^]]+)\] ]]; then
+        turbo_parts+=("${BASH_REMATCH[1]}")
+    elif [ -n "$_raw_z" ]; then
+        turbo_parts+=("$_raw_z")
+    fi
+fi
+_tcp_cc="$(read_trimmed_first_line "${ROOT}/proc/sys/net/ipv4/tcp_congestion_control")"
+[ -n "$_tcp_cc" ] && turbo_parts+=("$_tcp_cc")
+turbo_str="appliance-sysctl"
+if [ "${#turbo_parts[@]}" -gt 0 ]; then
+    turbo_str="${turbo_parts[0]}"
+    for ((_ti = 1; _ti < ${#turbo_parts[@]}; _ti++)); do
+        turbo_str+=" · ${turbo_parts[$_ti]}"
+    done
+fi
+
 json_escape() {
     local s="$1"
     s="${s//\\/\\\\}"
@@ -292,6 +342,7 @@ info_lines=(
     "${C_BOLD}Uptime:${C_RESET} ${C_IVORY}${uptime_str}${C_RESET}"
     "${C_BOLD}Memory:${C_RESET} ${C_IVORY}${mem_str}${C_RESET}"
     "${C_BOLD}Stance:${C_RESET} ${C_IVORY}${stance}${C_RESET}"
+    "${C_BOLD}Turbo:${C_RESET} ${C_IVORY}${turbo_str}${C_RESET}"
     "${C_BOLD}Quack:${C_RESET} ${C_IVORY}${quack_status}${C_RESET}"
 )
 

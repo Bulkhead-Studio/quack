@@ -18,12 +18,14 @@ Runs entirely offline without Unit 01 hardware:
   6. Exercises quack-os-migrate ordering/75-defer/idempotency/--first-install
      and build-quackos.sh --dry-run across boards.
   7. Verifies duck.ascii, quackfetch (plain/24-bit/256-color), and SSH MOTD guard.
-  8. Replays real migrations 0001..0005 against staged QUACK_TARGET_ROOT, tests
+  8. Replays real migrations 0001..0007 against staged QUACK_TARGET_ROOT, tests
      flock/filename/symlink/stdin-isolation safety, and checks root EUID guard.
   9. Scans os/ and packaging/quack-* for unsafe heredoc expansions, verifies
      thinksmart-view vs qemu-virt overlay divergence, and runs shellcheck.
  10. Exercises quack-boot-splash hardware/sysfs failure matrix and qemu-virt
      1280x800 fb0-only payload delivery.
+ 11. Exercises turbo OS stack (quack-perf-tune, quack-wifi-tune, quack-bench --json)
+     against synthetic sysfs/zoneinfo fixtures and verifies EUID==0 root safety.
 """
 
 from __future__ import annotations
@@ -547,11 +549,12 @@ def check_systemd_and_sysctl() -> str:
         REPO_ROOT / "packaging" / "quack-splash-sync.service",
         REPO_ROOT / "packaging" / "quack-zram.service",
         REPO_ROOT / "packaging" / "quack-boot-splash.service",
+        REPO_ROOT / "packaging" / "quack-perf-tune.service",
     ]
     for unit_path in required_units:
         if not unit_path.is_file():
             raise AssertionError(f"missing unit file: {unit_path}")
-        cp = configparser.ConfigParser(interpolation=None)
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
         cp.optionxform = str  # preserve case
         cp.read(unit_path)
         if not cp.has_section("Unit"):
@@ -591,6 +594,43 @@ def check_systemd_and_sysctl() -> str:
         assert token in zram_start, f"quack-zram.service ExecStart missing {token!r}"
     assert "swapoff /dev/zram0" in zram_svc.get("Service", "ExecStop")
 
+    perf_svc = configparser.ConfigParser(interpolation=None)
+    perf_svc.optionxform = str
+    perf_svc.read(REPO_ROOT / "packaging" / "quack-perf-tune.service")
+    assert perf_svc.get("Service", "Type") == "oneshot"
+    assert perf_svc.get("Service", "RemainAfterExit") == "yes"
+    assert perf_svc.get("Service", "ExecStart") == "/usr/local/sbin/quack-perf-tune"
+    assert "local-fs.target" in perf_svc.get("Unit", "After")
+    assert "systemd-udev-trigger.service" in perf_svc.get("Unit", "After")
+    assert "home-companion.service" in perf_svc.get("Unit", "Before")
+    assert perf_svc.get("Install", "WantedBy") == "multi-user.target"
+
+    # 1b. home-companion.service + home-companion-turbo.conf parity
+    turbo_dropin = REPO_ROOT / "packaging" / "home-companion-turbo.conf"
+    hc_svc = REPO_ROOT / "packaging" / "home-companion.service"
+    for path in (turbo_dropin, hc_svc):
+        if not path.is_file():
+            raise AssertionError(f"missing service/drop-in file: {path}")
+        text = path.read_text(encoding="utf-8")
+        for expected_line in (
+            "Environment=XDG_CACHE_HOME=/var/cache/home-companion",
+            "Environment=MESA_SHADER_CACHE_DIR=/var/cache/home-companion/mesa_shader_cache",
+            "Environment=MESA_SHADER_CACHE_MAX_SIZE=32M",
+            "Environment=MESA_NO_ERROR=1",
+            "Nice=-10",
+            "CPUWeight=1000",
+            "IOWeight=1000",
+            "IOSchedulingClass=best-effort",
+            "IOSchedulingPriority=0",
+            "MemoryLow=160M",
+            "OOMScoreAdjust=-900",
+            "LimitRTPRIO=20",
+        ):
+            if expected_line not in text:
+                raise AssertionError(f"{path.name} missing directive {expected_line!r}")
+    if "/sys/class/devfreq/*/governor" not in hc_svc.read_text(encoding="utf-8"):
+        raise AssertionError("home-companion.service ExecStartPre missing /sys/class/devfreq/*/governor")
+
     # 2. Sysctl drop-in check
     sysctl_path = REPO_ROOT / "packaging" / "99-quack-appliance.conf"
     if not sysctl_path.is_file():
@@ -607,6 +647,7 @@ def check_systemd_and_sysctl() -> str:
     expected_sysctl = {
         "kernel.panic": "5",
         "kernel.panic_on_oops": "1",
+        "kernel.sched_autogroup_enabled": "0",
         "vm.swappiness": "1",
         "vm.page-cluster": "0",
         "vm.watermark_boost_factor": "0",
@@ -616,7 +657,14 @@ def check_systemd_and_sysctl() -> str:
         "vm.dirty_bytes": "268435456",
         "vm.dirty_writeback_centisecs": "1500",
         "net.core.default_qdisc": "fq",
+        "net.core.rmem_max": "4194304",
+        "net.core.wmem_max": "4194304",
         "net.ipv4.tcp_congestion_control": "bbr",
+        "net.ipv4.tcp_fastopen": "3",
+        "net.ipv4.tcp_slow_start_after_idle": "0",
+        "net.ipv4.tcp_notsent_lowat": "16384",
+        "net.ipv4.tcp_rmem": "4096 131072 4194304",
+        "net.ipv4.tcp_wmem": "4096 65536 4194304",
         "net.ipv4.tcp_mtu_probing": "1",
         "net.ipv4.conf.all.arp_ignore": "1",
         "net.ipv4.conf.all.arp_announce": "2",
@@ -624,7 +672,23 @@ def check_systemd_and_sysctl() -> str:
     if kv != expected_sysctl:
         raise AssertionError(f"99-quack-appliance.conf mismatch: {kv} != {expected_sysctl}")
 
-    # 3. systemd-analyze verify on the new units when available
+    # 3. Verify udev rules when udevadm is available
+    udev_rules = [
+        str(REPO_ROOT / "os" / "common" / "udev" / "60-quack-io-scheduler.rules"),
+        str(REPO_ROOT / "os" / "common" / "udev" / "60-quack-hw-perms.rules"),
+        str(REPO_ROOT / "os" / "common" / "udev" / "99-quack-wifi-lowlatency.rules"),
+    ]
+    if shutil.which("udevadm"):
+        r_udev = subprocess.run(
+            ["udevadm", "verify", "--resolve-names=never", *udev_rules],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_udev.returncode != 0:
+            raise AssertionError(f"udevadm verify failed: {r_udev.stderr or r_udev.stdout}")
+
+    # 4. systemd-analyze verify on the host-compatible units when available
     verify_units = [
         str(REPO_ROOT / "packaging" / "quack-splash-sync.path"),
         str(REPO_ROOT / "packaging" / "quack-splash-sync.service"),
@@ -639,9 +703,9 @@ def check_systemd_and_sysctl() -> str:
         )
         if res.returncode != 0:
             raise AssertionError(f"systemd-analyze verify failed: {res.stderr or res.stdout}")
-        return "3 new units verified by systemd-analyze + 99-quack-appliance.conf ok"
+        return "units, turbo drop-in, udev rules, and 99-quack-appliance.conf verified"
 
-    return "syntax-checked 4 units + 99-quack-appliance.conf (systemd-analyze unavailable)"
+    return "syntax-checked 5 units + turbo drop-in + 99-quack-appliance.conf (systemd-analyze unavailable)"
 
 
 def _has_migration_marker(state_dir: Path, prefix: str) -> bool:
@@ -855,6 +919,7 @@ def check_quackfetch_and_ssh_motd(tmp: Path) -> str:
         "1d 1h 1m",
         "512 / 1920 MiB (zram 12/512 MiB)",
         "portrait",
+        "Turbo:",
         "offline",
     ):
         if token not in r_plain.stdout:
@@ -1000,7 +1065,7 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
     migrations_src = REPO_ROOT / "os" / "migrations"
     quackfetch_bin = REPO_ROOT / "os" / "common" / "bin" / "quackfetch"
 
-    # 1. Replay real os/migrations/0001..0005 against staged fake QUACK_TARGET_ROOT.
+    # 1. Replay real os/migrations/0001..0007 against staged fake QUACK_TARGET_ROOT.
     replay_dir = tmp / "migrate-replay"
     target_root = replay_dir / "target-root"
     state_dir = replay_dir / "state"
@@ -1027,9 +1092,37 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
         REPO_ROOT / "os" / "common" / "udev" / "60-quack-io-scheduler.rules",
         share_os / "60-quack-io-scheduler.rules",
     )
+    shutil.copy2(
+        REPO_ROOT / "os" / "common" / "udev" / "60-quack-hw-perms.rules",
+        share_os / "60-quack-hw-perms.rules",
+    )
+    shutil.copy2(
+        REPO_ROOT / "os" / "common" / "udev" / "99-quack-wifi-lowlatency.rules",
+        share_os / "99-quack-wifi-lowlatency.rules",
+    )
+    shutil.copy2(
+        REPO_ROOT / "os" / "common" / "modprobe.d" / "90-quack-usb-nosuspend.conf",
+        share_os / "90-quack-usb-nosuspend.conf",
+    )
+    shutil.copy2(
+        REPO_ROOT / "os" / "common" / "systemd" / "system.conf.d" / "99-quack-nofile.conf",
+        share_os / "99-quack-nofile.conf",
+    )
+    (share_os / "user@.service.d").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        REPO_ROOT / "os" / "common" / "systemd" / "user@.service.d" / "10-quack-shutdown.conf",
+        share_os / "user@.service.d" / "10-quack-shutdown.conf",
+    )
     shutil.copy2(REPO_ROOT / "packaging" / "quack-zram.service", share_os / "quack-zram.service")
-    shutil.copy2(quackfetch_bin, share_os / "quackfetch")
-    (share_os / "quackfetch").chmod(0o755)
+    shutil.copy2(REPO_ROOT / "packaging" / "quack-perf-tune.service", share_os / "quack-perf-tune.service")
+    (share_os / "home-companion.service.d").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        REPO_ROOT / "packaging" / "home-companion-turbo.conf",
+        share_os / "home-companion.service.d" / "10-quack-turbo.conf",
+    )
+    for bin_name in ("quackfetch", "quack-perf-tune", "quack-wifi-tune", "quack-bench"):
+        shutil.copy2(REPO_ROOT / "os" / "common" / "bin" / bin_name, share_os / bin_name)
+        (share_os / bin_name).chmod(0o755)
     shutil.copy2(
         REPO_ROOT / "os" / "common" / "profile.d" / "90-quack-ssh-motd.sh",
         share_os / "90-quack-ssh-motd.sh",
@@ -1048,6 +1141,8 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
     msm_unit = target_root / "lib" / "systemd" / "system" / "msm-firmware-loader.service"
     msm_unit.parent.mkdir(parents=True, exist_ok=True)
     msm_unit.write_text("[Unit]\nDescription=Stub MSM Firmware Loader\n", encoding="utf-8")
+    mm_unit = target_root / "lib" / "systemd" / "system" / "ModemManager.service"
+    mm_unit.write_text("[Unit]\nDescription=Stub ModemManager\n", encoding="utf-8")
 
     etc_systemd = target_root / "etc" / "systemd" / "system"
     etc_systemd.mkdir(parents=True, exist_ok=True)
@@ -1074,8 +1169,8 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
         )
 
     real_migrations = sorted(p.name for p in migrations_src.glob("*.sh"))
-    if len(real_migrations) < 5:
-        raise AssertionError(f"expected >= 5 real migrations, found {real_migrations}")
+    if len(real_migrations) < 7:
+        raise AssertionError(f"expected >= 7 real migrations, found {real_migrations}")
     for mname in real_migrations:
         if not (state_dir / mname).is_file():
             raise AssertionError(f"missing marker for replayed migration: {mname}")
@@ -1083,7 +1178,17 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
     expected_installed = [
         target_root / "etc" / "sysctl.d" / "99-quack-appliance.conf",
         target_root / "etc" / "udev" / "rules.d" / "60-quack-io-scheduler.rules",
+        target_root / "etc" / "udev" / "rules.d" / "60-quack-hw-perms.rules",
+        target_root / "etc" / "udev" / "rules.d" / "99-quack-wifi-lowlatency.rules",
+        target_root / "etc" / "modprobe.d" / "90-quack-usb-nosuspend.conf",
+        target_root / "etc" / "systemd" / "system.conf.d" / "99-quack-nofile.conf",
+        target_root / "etc" / "systemd" / "system" / "user@.service.d" / "10-quack-shutdown.conf",
         target_root / "etc" / "systemd" / "system" / "quack-zram.service",
+        target_root / "etc" / "systemd" / "system" / "quack-perf-tune.service",
+        target_root / "etc" / "systemd" / "system" / "home-companion.service.d" / "10-quack-turbo.conf",
+        target_root / "usr" / "local" / "sbin" / "quack-wifi-tune",
+        target_root / "usr" / "local" / "sbin" / "quack-perf-tune",
+        target_root / "usr" / "local" / "bin" / "quack-bench",
         target_root / "usr" / "local" / "bin" / "quackfetch",
         target_root / "etc" / "profile.d" / "90-quack-ssh-motd.sh",
         target_root / "etc" / "xdg" / "neofetch" / "config.conf",
@@ -1105,6 +1210,10 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
         f"systemctl --root={target_root} enable quack-fw-loader.service",
         f"systemctl --root={target_root} enable quack-boot-splash.service",
         f"systemctl --root={target_root} enable quack-splash-sync.path",
+        f"systemctl --root={target_root} mask NetworkManager-wait-online.service",
+        f"systemctl --root={target_root} mask systemd-networkd-wait-online.service",
+        f"systemctl --root={target_root} mask ModemManager.service",
+        f"systemctl --root={target_root} enable quack-perf-tune.service",
     ):
         if expected_sub not in calls_after_1:
             raise AssertionError(f"expected stub call {expected_sub!r} missing from {calls_after_1}")
@@ -1267,7 +1376,7 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
             unshare_note = "unshare-euid0=ok"
 
     return (
-        f"replay 0001..0005 + idempotent ({len(calls_after_1)} calls), "
+        f"replay 0001..0007 + idempotent ({len(calls_after_1)} calls), "
         f"flock/badname/symlink/stdin-iso ok, {unshare_note}"
     )
 
@@ -1504,6 +1613,247 @@ def check_hardware_sysfs_failure_matrix(tmp: Path) -> str:
     return "missing/ro fb0 exit 0, malformed IIO fail-closed, empty IIO fallback, qemu-virt 4,096,000 B ok"
 
 
+def check_turbo_os_stack(tmp: Path) -> str:
+    perf_bin = REPO_ROOT / "os" / "common" / "bin" / "quack-perf-tune"
+    wifi_bin = REPO_ROOT / "os" / "common" / "bin" / "quack-wifi-tune"
+    bench_bin = REPO_ROOT / "os" / "common" / "bin" / "quack-bench"
+    for tool_bin in (perf_bin, wifi_bin, bench_bin):
+        if not tool_bin.is_file() or not os.access(tool_bin, os.X_OK):
+            raise AssertionError(f"missing executable turbo helper: {tool_bin}")
+
+    turbo_dir = tmp / "turbo-stack"
+
+    # 1. quack-perf-tune against synthetic sysfs tree
+    perf_root = turbo_dir / "perf-root"
+    (perf_root / "etc").mkdir(parents=True, exist_ok=True)
+    (perf_root / "etc" / "quack-board.env").write_text(
+        "CPU_TURBO_UP_US=500\nCPU_TURBO_DOWN_US=20000\nGPU_DEVFREQ_POLL_MS=10\nWIFI_POWERSAVE=off\n",
+        encoding="utf-8",
+    )
+    pol0_sched = perf_root / "sys" / "devices" / "system" / "cpu" / "cpufreq" / "policy0" / "schedutil"
+    pol1_sched = perf_root / "sys" / "devices" / "system" / "cpu" / "cpufreq" / "policy1" / "schedutil"
+    gpu_df = perf_root / "sys" / "class" / "devfreq" / "1c00000.gpu"
+    pol0_sched.mkdir(parents=True, exist_ok=True)
+    pol1_sched.mkdir(parents=True, exist_ok=True)
+    gpu_df.mkdir(parents=True, exist_ok=True)
+    (pol0_sched / "up_rate_limit_us").write_text("99999\n", encoding="utf-8")
+    (pol0_sched / "down_rate_limit_us").write_text("99999\n", encoding="utf-8")
+    (pol1_sched / "rate_limit_us").write_text("99999\n", encoding="utf-8")
+    (gpu_df / "polling_interval").write_text("50\n", encoding="utf-8")
+
+    perf_env = dict(os.environ, QUACK_PERF_ROOT=str(perf_root))
+    r_perf = subprocess.run([str(perf_bin)], env=perf_env, capture_output=True, text=True, check=False)
+    if r_perf.returncode != 0:
+        raise AssertionError(f"quack-perf-tune failed ({r_perf.returncode}): {r_perf.stderr}")
+    if (pol0_sched / "up_rate_limit_us").read_text(encoding="utf-8").strip() != "500":
+        raise AssertionError("policy0 up_rate_limit_us != 500")
+    if (pol0_sched / "down_rate_limit_us").read_text(encoding="utf-8").strip() != "20000":
+        raise AssertionError("policy0 down_rate_limit_us != 20000")
+    if (pol1_sched / "rate_limit_us").read_text(encoding="utf-8").strip() != "500":
+        raise AssertionError("policy1 rate_limit_us != 500")
+    if (gpu_df / "polling_interval").read_text(encoding="utf-8").strip() != "10":
+        raise AssertionError("1c00000.gpu polling_interval != 10")
+
+    # 2. quack-wifi-tune --dry-run against synthetic wlan + zone.tab + mains/battery
+    wifi_root = turbo_dir / "wifi-root"
+    (wifi_root / "sys" / "class" / "net" / "wlan99probe" / "wireless").mkdir(parents=True, exist_ok=True)
+    (wifi_root / "usr" / "share" / "zoneinfo").mkdir(parents=True, exist_ok=True)
+    (wifi_root / "usr" / "share" / "zoneinfo" / "zone.tab").write_text(
+        "#code\tcoords\tTZ\n"
+        "IL\t+3146+03514\tAsia/Jerusalem\n"
+        "US\t+404251-0740023\tAmerica/New_York\n",
+        encoding="utf-8",
+    )
+    (wifi_root / "etc").mkdir(parents=True, exist_ok=True)
+    (wifi_root / "etc" / "localtime").symlink_to("/usr/share/zoneinfo/Asia/Jerusalem")
+
+    wifi_env = dict(os.environ, QUACK_WIFI_ROOT=str(wifi_root))
+    r_wifi_wall = subprocess.run(
+        [str(wifi_bin), "--dry-run", "auto"],
+        env=wifi_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_wifi_wall.returncode != 0:
+        raise AssertionError(f"quack-wifi-tune wall failed ({r_wifi_wall.returncode}): {r_wifi_wall.stderr}")
+    if "iw dev wlan99probe set power_save off" not in r_wifi_wall.stdout:
+        raise AssertionError(f"expected power_save off on wall-powered root: {r_wifi_wall.stdout}")
+    if "iw reg set IL (tz=Asia/Jerusalem)" not in r_wifi_wall.stdout:
+        raise AssertionError(f"expected IL regdom from Asia/Jerusalem: {r_wifi_wall.stdout}")
+
+    # Battery-only (Mains offline) + America/New_York -> power_save on + US
+    ps_bat = wifi_root / "sys" / "class" / "power_supply" / "bat0"
+    ps_ac = wifi_root / "sys" / "class" / "power_supply" / "ac"
+    ps_bat.mkdir(parents=True, exist_ok=True)
+    ps_ac.mkdir(parents=True, exist_ok=True)
+    (ps_bat / "type").write_text("Battery\n", encoding="utf-8")
+    (ps_ac / "type").write_text("Mains\n", encoding="utf-8")
+    (ps_ac / "online").write_text("0\n", encoding="utf-8")
+    (wifi_root / "etc" / "localtime").unlink()
+    (wifi_root / "etc" / "localtime").symlink_to("/usr/share/zoneinfo/America/New_York")
+
+    r_wifi_bat = subprocess.run(
+        [str(wifi_bin), "--dry-run", "auto"],
+        env=wifi_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_wifi_bat.returncode != 0:
+        raise AssertionError(f"quack-wifi-tune battery failed ({r_wifi_bat.returncode}): {r_wifi_bat.stderr}")
+    if "iw dev wlan99probe set power_save on" not in r_wifi_bat.stdout:
+        raise AssertionError(f"expected power_save on for battery-only: {r_wifi_bat.stdout}")
+    if "iw reg set US (tz=America/New_York)" not in r_wifi_bat.stdout:
+        raise AssertionError(f"expected US regdom from America/New_York: {r_wifi_bat.stdout}")
+
+    # Mains back online -> power_save off
+    (ps_ac / "online").write_text("1\n", encoding="utf-8")
+    r_wifi_ac = subprocess.run(
+        [str(wifi_bin), "--dry-run", "auto"],
+        env=wifi_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if "iw dev wlan99probe set power_save off" not in r_wifi_ac.stdout:
+        raise AssertionError(f"expected power_save off when mains online: {r_wifi_ac.stdout}")
+
+    # 3. quack-bench --json against synthetic rootfs
+    bench_root = turbo_dir / "bench-root"
+    for sub in (
+        "etc",
+        "proc/sys/kernel",
+        "proc/sys/net/ipv4",
+        "sys/devices/system/cpu/cpufreq/policy0/schedutil",
+        "sys/class/devfreq/1c00000.gpu",
+        "sys/block/mmcblk0/queue",
+        "sys/block/zram0",
+        "sys/class/net/wlan0/wireless",
+        "run/quack-bench",
+        "var/cache/home-companion/mesa_shader_cache",
+    ):
+        (bench_root / sub).mkdir(parents=True, exist_ok=True)
+    (bench_root / "etc" / "quack-board").write_text("thinksmart-view\n", encoding="utf-8")
+    (bench_root / "proc" / "sys" / "kernel" / "osrelease").write_text("6.12.0-quack-arm64\n", encoding="utf-8")
+    (bench_root / "proc" / "sys" / "kernel" / "sched_autogroup_enabled").write_text("0\n", encoding="utf-8")
+    (bench_root / "proc" / "sys" / "net" / "ipv4" / "tcp_congestion_control").write_text("bbr\n", encoding="utf-8")
+    (bench_root / "proc" / "sys" / "net" / "ipv4" / "tcp_fastopen").write_text("3\n", encoding="utf-8")
+    (bench_root / "proc" / "sys" / "net" / "ipv4" / "tcp_slow_start_after_idle").write_text("0\n", encoding="utf-8")
+    (bench_root / "proc" / "mounts").write_text("/dev/mmcblk0p1 / ext4 rw,noatime,commit=60 0 0\n", encoding="utf-8")
+    (bench_root / "proc" / "swaps").write_text(
+        "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t524284\t0\t100\n",
+        encoding="utf-8",
+    )
+    (bench_root / "sys" / "devices" / "system" / "cpu" / "cpufreq" / "policy0" / "scaling_governor").write_text(
+        "schedutil\n", encoding="utf-8"
+    )
+    (bench_root / "sys" / "devices" / "system" / "cpu" / "cpufreq" / "policy0" / "schedutil" / "up_rate_limit_us").write_text(
+        "500\n", encoding="utf-8"
+    )
+    (bench_root / "sys" / "class" / "devfreq" / "1c00000.gpu" / "governor").write_text(
+        "msm-adreno-tz\n", encoding="utf-8"
+    )
+    (bench_root / "sys" / "class" / "devfreq" / "1c00000.gpu" / "polling_interval").write_text(
+        "10\n", encoding="utf-8"
+    )
+    (bench_root / "sys" / "block" / "mmcblk0" / "queue" / "scheduler").write_text(
+        "none mq-deadline [kyber]\n", encoding="utf-8"
+    )
+    (bench_root / "sys" / "block" / "zram0" / "comp_algorithm").write_text("[lzo-rle] zstd lz4\n", encoding="utf-8")
+    (bench_root / "sys" / "block" / "zram0" / "disksize").write_text("536870912\n", encoding="utf-8")
+    (bench_root / "run" / "quack-wifi-powersave").write_text("off\n", encoding="utf-8")
+    (bench_root / "run" / "quack-bench" / "home-companion.nice").write_text("-10\n", encoding="utf-8")
+    (bench_root / "run" / "quack-bench" / "home-companion.oom_score_adj").write_text("-900\n", encoding="utf-8")
+    (bench_root / "run" / "quack-bench" / "home-companion.rss_kib").write_text("65536\n", encoding="utf-8")
+    (bench_root / "run" / "quack-bench" / "boot_userspace_s").write_text("2.41\n", encoding="utf-8")
+    (bench_root / "var" / "cache" / "home-companion" / "mesa_shader_cache" / "a.bin").write_bytes(b"1")
+    (bench_root / "var" / "cache" / "home-companion" / "mesa_shader_cache" / "b.bin").write_bytes(b"2")
+
+    bench_env = dict(os.environ, QUACK_BENCH_ROOT=str(bench_root))
+    r_bench = subprocess.run([str(bench_bin), "--json"], env=bench_env, capture_output=True, text=True, check=False)
+    if r_bench.returncode != 0:
+        raise AssertionError(f"quack-bench --json failed ({r_bench.returncode}): {r_bench.stderr}")
+    try:
+        bdata = json.loads(r_bench.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"quack-bench --json emitted invalid JSON: {exc}\n{r_bench.stdout!r}") from exc
+
+    expected_bench = {
+        "board": "thinksmart-view",
+        "kernel": "6.12.0-quack-arm64",
+        "cpu_governor": "schedutil",
+        "schedutil_up_us": "500",
+        "gpu_devfreq": "msm-adreno-tz (10ms)",
+        "io_scheduler": "kyber",
+        "rootfs_noatime": "yes",
+        "zram": "lzo-rle (512 MiB)",
+        "wifi_powersave": "off",
+        "tcp_cc": "bbr",
+        "tcp_fastopen": "3",
+        "tcp_slow_start_after_idle": "0",
+        "sched_autogroup": "0",
+        "home_companion_nice": "-10",
+        "home_companion_oom_adj": "-900",
+        "home_companion_rss_mib": "64",
+        "mesa_shader_cache_files": 2,
+        "boot_userspace_s": "2.41",
+    }
+    if bdata != expected_bench:
+        raise AssertionError(f"quack-bench --json mismatch:\ngot={bdata}\nwant={expected_bench}")
+
+    # 4. EUID == 0 root-safety proof for all three turbo helpers
+    unshare_note = "unshare=unavailable"
+    if shutil.which("unshare"):
+        probe = subprocess.run(["unshare", "--user", "--map-root-user", "true"], capture_output=True, check=False)
+        if probe.returncode == 0:
+            bogus_perf = turbo_dir / "bogus-perf"
+            bogus_pol = bogus_perf / "sys" / "devices" / "system" / "cpu" / "cpufreq" / "policy0" / "schedutil"
+            bogus_pol.mkdir(parents=True, exist_ok=True)
+            (bogus_pol / "up_rate_limit_us").write_text("99999\n", encoding="utf-8")
+            r_perf_root = subprocess.run(
+                ["unshare", "--user", "--map-root-user", str(perf_bin), "--dry-run"],
+                env=dict(os.environ, QUACK_PERF_ROOT=str(bogus_perf)),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r_perf_root.returncode != 0:
+                raise AssertionError(f"unshare root quack-perf-tune failed: {r_perf_root.stderr}")
+            if str(bogus_perf) in r_perf_root.stdout:
+                raise AssertionError("EUID == 0 honored QUACK_PERF_ROOT")
+
+            r_wifi_root = subprocess.run(
+                ["unshare", "--user", "--map-root-user", str(wifi_bin), "--dry-run", "auto"],
+                env=wifi_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r_wifi_root.returncode != 0:
+                raise AssertionError(f"unshare root quack-wifi-tune failed: {r_wifi_root.stderr}")
+            if "wlan99probe" in r_wifi_root.stdout:
+                raise AssertionError("EUID == 0 honored QUACK_WIFI_ROOT")
+
+            bogus_bench = turbo_dir / "bogus-bench"
+            (bogus_bench / "etc").mkdir(parents=True, exist_ok=True)
+            (bogus_bench / "etc" / "quack-board").write_text("SPOOFED_BENCH_BOARD\n", encoding="utf-8")
+            r_bench_root = subprocess.run(
+                ["unshare", "--user", "--map-root-user", str(bench_bin), "--json"],
+                env=dict(os.environ, QUACK_BENCH_ROOT=str(bogus_bench)),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r_bench_root.returncode != 0:
+                raise AssertionError(f"unshare root quack-bench failed: {r_bench_root.stderr}")
+            if "SPOOFED_BENCH_BOARD" in r_bench_root.stdout:
+                raise AssertionError("EUID == 0 honored QUACK_BENCH_ROOT")
+            unshare_note = "unshare-euid0=ok"
+
+    return f"quack-perf-tune (500/20000/10), quack-wifi-tune (IL/US + ac/bat), quack-bench (18 keys), {unshare_note}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1646,6 +1996,15 @@ def main() -> int:
                 "10. Hardware/sysfs failure matrix",
                 lambda: check_hardware_sysfs_failure_matrix(tmp),
                 needs_boot_fixtures=True,
+            ),
+        ),
+        (
+            "turbo-os-stack",
+            "11. Turbo OS stack & bench",
+            make_simple_runner(
+                "turbo-os-stack",
+                "11. Turbo OS stack & bench",
+                lambda: check_turbo_os_stack(tmp),
             ),
         ),
     ]

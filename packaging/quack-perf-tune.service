@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Applies QuackOS schedutil, GPU devfreq, ext4 noatime, Wi-Fi low-latency, and IRQ steering.
+
+[Unit]
+Description=Project Quack kernel, CPU/GPU, and Wi-Fi turbo tuning
+After=local-fs.target systemd-udev-trigger.service
+Before=home-companion.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/quack-perf-tune
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

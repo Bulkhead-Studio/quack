@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Disable Wi-Fi power saving on AC/wall-powered appliances and re-evaluate on mains/wlan events.
+
+ACTION=="add", SUBSYSTEM=="net", ENV{DEVTYPE}=="wlan", TEST=="/usr/local/sbin/quack-wifi-tune", RUN+="/usr/bin/systemd-run --no-block --collect /usr/local/sbin/quack-wifi-tune auto"
+ACTION=="change|add", SUBSYSTEM=="power_supply", ATTR{type}=="Mains", TEST=="/usr/local/sbin/quack-wifi-tune", RUN+="/usr/bin/systemd-run --no-block --collect /usr/local/sbin/quack-wifi-tune auto"

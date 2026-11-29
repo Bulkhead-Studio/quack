@@ -1,0 +1,373 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Zero-dependency QuackOS performance & latency telemetry scorecard.
+
+set -euo pipefail
+
+NO_COLOR_FLAG=0
+JSON_FLAG=0
+
+usage() {
+    cat <<'EOF'
+Usage: quack-bench [options]
+
+Options:
+  --no-color  Disable ANSI colors (also honored via NO_COLOR=1)
+  --json      Print telemetry scorecard as a single JSON object
+  -h, --help  Show this help text
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-color)
+            NO_COLOR_FLAG=1
+            shift
+            ;;
+        --json)
+            JSON_FLAG=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'quack-bench: unknown argument: %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+# Security invariant: ignore test-fixture root overrides when running as root.
+ROOT=""
+if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${QUACK_BENCH_ROOT:-}" ]; then
+    ROOT="${QUACK_BENCH_ROOT%/}"
+else
+    unset QUACK_BENCH_ROOT || true
+fi
+
+read_trimmed() {
+    local path="$1"
+    local line=""
+    if [ -r "$path" ]; then
+        IFS= read -r line < "$path" || true
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+    fi
+    printf '%s' "$line"
+}
+
+extract_bracketed() {
+    local text="$1"
+    if [[ "$text" =~ \[([^]]+)\] ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    else
+        printf '%s' "$text"
+    fi
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\b'/\\b}"
+    s="${s//$'\f'/\\f}"
+    if [[ "$s" =~ [[:cntrl:]] ]]; then
+        local out="" i ch code
+        for ((i = 0; i < ${#s}; i++)); do
+            ch="${s:i:1}"
+            if [[ "$ch" == [[:cntrl:]] ]]; then
+                printf -v code '%04x' "'$ch"
+                out+="\\u${code}"
+            else
+                out+="$ch"
+            fi
+        done
+        s="$out"
+    fi
+    printf '%s' "$s"
+}
+
+# 1. Board & Kernel
+board="$(read_trimmed "${ROOT}/etc/quack-board")"
+[ -n "$board" ] || board="generic-linux"
+
+kernel=""
+if [ -n "$ROOT" ]; then
+    kernel="$(read_trimmed "${ROOT}/proc/sys/kernel/osrelease")"
+fi
+if [ -z "$kernel" ]; then
+    kernel="$(uname -r 2>/dev/null || printf 'unknown')"
+fi
+
+# 2. CPU governor & schedutil up_rate_limit_us
+cpu_governor="unknown"
+schedutil_up_us="n/a"
+shopt -s nullglob
+cpu_policies=("${ROOT}/sys/devices/system/cpu/cpufreq"/policy*)
+shopt -u nullglob
+for pol in "${cpu_policies[@]}"; do
+    [ -d "$pol" ] || continue
+    g="$(read_trimmed "$pol/scaling_governor")"
+    [ -n "$g" ] && cpu_governor="$g"
+    if [ -r "$pol/schedutil/up_rate_limit_us" ]; then
+        u="$(read_trimmed "$pol/schedutil/up_rate_limit_us")"
+        [ -n "$u" ] && schedutil_up_us="$u"
+    elif [ -r "$pol/schedutil/rate_limit_us" ]; then
+        u="$(read_trimmed "$pol/schedutil/rate_limit_us")"
+        [ -n "$u" ] && schedutil_up_us="$u"
+    fi
+    break
+done
+
+# 3. GPU devfreq
+gpu_devfreq="n/a"
+shopt -s nullglob
+devfreq_dirs=("${ROOT}/sys/class/devfreq"/*)
+shopt -u nullglob
+for df in "${devfreq_dirs[@]}"; do
+    [ -d "$df" ] || continue
+    df_name="$(basename "$df")"
+    case "$df_name" in
+        *gpu*|*kgsl*|*1c00000*|*panfrost*|*mali*)
+            df_gov="$(read_trimmed "$df/governor")"
+            df_poll="$(read_trimmed "$df/polling_interval")"
+            if [ -n "$df_gov" ] && [ -n "$df_poll" ]; then
+                gpu_devfreq="${df_gov} (${df_poll}ms)"
+            elif [ -n "$df_gov" ]; then
+                gpu_devfreq="$df_gov"
+            elif [ -n "$df_poll" ]; then
+                gpu_devfreq="${df_poll}ms"
+            fi
+            break
+            ;;
+    esac
+done
+
+# 4. Block I/O scheduler
+io_scheduler="n/a"
+shopt -s nullglob
+blk_scheds=("${ROOT}/sys/block"/*/queue/scheduler)
+shopt -u nullglob
+for bs in "${blk_scheds[@]}"; do
+    bdev="$(basename "$(dirname "$(dirname "$bs")")")"
+    case "$bdev" in
+        loop*|ram*|zram*) continue ;;
+    esac
+    raw_sched="$(read_trimmed "$bs")"
+    if [ -n "$raw_sched" ]; then
+        io_scheduler="$(extract_bracketed "$raw_sched")"
+        break
+    fi
+done
+
+# 5. Rootfs noatime
+rootfs_noatime="unknown"
+if [ -r "${ROOT}/proc/mounts" ]; then
+    while read -r _dev mnt _fstype opts _rest; do
+        if [ "$mnt" = "/" ]; then
+            case ",${opts}," in
+                *,noatime,*) rootfs_noatime="yes" ;;
+                *) rootfs_noatime="no" ;;
+            esac
+            break
+        fi
+    done < "${ROOT}/proc/mounts"
+fi
+
+# 6. zram
+zram="inactive"
+if [ -r "${ROOT}/proc/swaps" ]; then
+    while IFS= read -r sline; do
+        if [[ "$sline" == *zram* ]]; then
+            algo="zram"
+            if [ -r "${ROOT}/sys/block/zram0/comp_algorithm" ]; then
+                raw_algo="$(read_trimmed "${ROOT}/sys/block/zram0/comp_algorithm")"
+                [ -n "$raw_algo" ] && algo="$(extract_bracketed "$raw_algo")"
+            fi
+            zsize="$(read_trimmed "${ROOT}/sys/block/zram0/disksize")"
+            if [[ "$zsize" =~ ^[0-9]+$ ]] && [ "$zsize" -gt 0 ]; then
+                zmib=$((zsize / 1048576))
+                zram="${algo} (${zmib} MiB)"
+            else
+                zram="$algo"
+            fi
+            break
+        fi
+    done < "${ROOT}/proc/swaps"
+fi
+
+# 7. Wi-Fi powersave
+wifi_powersave="n/a"
+shopt -s nullglob
+wdirs=("${ROOT}/sys/class/net"/*/wireless)
+shopt -u nullglob
+if [ "${#wdirs[@]}" -gt 0 ]; then
+    if [ -n "$ROOT" ] && [ -r "${ROOT}/run/quack-wifi-powersave" ]; then
+        wifi_powersave="$(read_trimmed "${ROOT}/run/quack-wifi-powersave")"
+    elif [ -z "$ROOT" ] && command -v iw >/dev/null 2>&1; then
+        iface="$(basename "$(dirname "${wdirs[0]}")")"
+        ps_out="$(iw dev "$iface" get power_save 2>/dev/null || true)"
+        if [[ "$ps_out" == *": off"* ]]; then
+            wifi_powersave="off"
+        elif [[ "$ps_out" == *": on"* ]]; then
+            wifi_powersave="on"
+        fi
+    fi
+fi
+
+# 8. Sysctl network & scheduler knobs
+tcp_cc="$(read_trimmed "${ROOT}/proc/sys/net/ipv4/tcp_congestion_control")"
+[ -n "$tcp_cc" ] || tcp_cc="unknown"
+
+tcp_fastopen="$(read_trimmed "${ROOT}/proc/sys/net/ipv4/tcp_fastopen")"
+[ -n "$tcp_fastopen" ] || tcp_fastopen="unknown"
+
+tcp_slow_start_after_idle="$(read_trimmed "${ROOT}/proc/sys/net/ipv4/tcp_slow_start_after_idle")"
+[ -n "$tcp_slow_start_after_idle" ] || tcp_slow_start_after_idle="unknown"
+
+sched_autogroup="$(read_trimmed "${ROOT}/proc/sys/kernel/sched_autogroup_enabled")"
+[ -n "$sched_autogroup" ] || sched_autogroup="unknown"
+
+# 9. home-companion process priority, OOM adj, RSS
+home_companion_nice="offline"
+home_companion_oom_adj="offline"
+home_companion_rss_mib="offline"
+
+if [ -n "$ROOT" ]; then
+    if [ -r "${ROOT}/run/quack-bench/home-companion.nice" ]; then
+        v="$(read_trimmed "${ROOT}/run/quack-bench/home-companion.nice")"
+        [ -n "$v" ] && home_companion_nice="$v"
+    fi
+    if [ -r "${ROOT}/run/quack-bench/home-companion.oom_score_adj" ]; then
+        v="$(read_trimmed "${ROOT}/run/quack-bench/home-companion.oom_score_adj")"
+        [ -n "$v" ] && home_companion_oom_adj="$v"
+    fi
+    if [ -r "${ROOT}/run/quack-bench/home-companion.rss_kib" ]; then
+        v="$(read_trimmed "${ROOT}/run/quack-bench/home-companion.rss_kib")"
+        if [[ "$v" =~ ^[0-9]+$ ]]; then
+            home_companion_rss_mib="$((v / 1024))"
+        fi
+    fi
+else
+    hc_pid=""
+    if command -v pgrep >/dev/null 2>&1; then
+        hc_pid="$(pgrep -x home-companion 2>/dev/null | head -n 1 || true)"
+    fi
+    if [ -n "$hc_pid" ] && [ -d "/proc/$hc_pid" ]; then
+        if [ -r "/proc/$hc_pid/stat" ]; then
+            stat_line="$(< "/proc/$hc_pid/stat")"
+            after_comm="${stat_line##*) }"
+            read -r -a stat_fields <<< "$after_comm"
+            # After comm (field 2), index 16 corresponds to /proc/pid/stat field 19 (nice).
+            if [ "${#stat_fields[@]}" -gt 16 ]; then
+                home_companion_nice="${stat_fields[16]}"
+            fi
+        fi
+        if [ -r "/proc/$hc_pid/oom_score_adj" ]; then
+            home_companion_oom_adj="$(read_trimmed "/proc/$hc_pid/oom_score_adj")"
+        fi
+        if [ -r "/proc/$hc_pid/status" ]; then
+            while read -r skey sval _; do
+                if [ "$skey" = "VmRSS:" ] && [[ "$sval" =~ ^[0-9]+$ ]]; then
+                    home_companion_rss_mib="$((sval / 1024))"
+                    break
+                fi
+            done < "/proc/$hc_pid/status"
+        fi
+    fi
+fi
+
+# 10. Mesa shader cache file count
+mesa_shader_cache_files=0
+mesa_dir="${ROOT}/var/cache/home-companion/mesa_shader_cache"
+if [ -d "$mesa_dir" ]; then
+    mesa_shader_cache_files="$(find "$mesa_dir" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    [[ "$mesa_shader_cache_files" =~ ^[0-9]+$ ]] || mesa_shader_cache_files=0
+fi
+
+# 11. Userspace boot time
+boot_userspace_s="n/a"
+if [ -n "$ROOT" ]; then
+    if [ -r "${ROOT}/run/quack-bench/boot_userspace_s" ]; then
+        v="$(read_trimmed "${ROOT}/run/quack-bench/boot_userspace_s")"
+        [ -n "$v" ] && boot_userspace_s="$v"
+    fi
+elif [ -d /run/systemd/system ] && command -v systemd-analyze >/dev/null 2>&1; then
+    sa_out="$(systemd-analyze time 2>/dev/null || true)"
+    if [[ "$sa_out" =~ ([0-9]+(\.[0-9]+)?)s\ \(userspace\) ]]; then
+        boot_userspace_s="${BASH_REMATCH[1]}"
+    fi
+fi
+
+if [ "$JSON_FLAG" -eq 1 ]; then
+    printf '{"board":"%s","kernel":"%s","cpu_governor":"%s","schedutil_up_us":"%s","gpu_devfreq":"%s","io_scheduler":"%s","rootfs_noatime":"%s","zram":"%s","wifi_powersave":"%s","tcp_cc":"%s","tcp_fastopen":"%s","tcp_slow_start_after_idle":"%s","sched_autogroup":"%s","home_companion_nice":"%s","home_companion_oom_adj":"%s","home_companion_rss_mib":"%s","mesa_shader_cache_files":%s,"boot_userspace_s":"%s"}\n' \
+        "$(json_escape "$board")" \
+        "$(json_escape "$kernel")" \
+        "$(json_escape "$cpu_governor")" \
+        "$(json_escape "$schedutil_up_us")" \
+        "$(json_escape "$gpu_devfreq")" \
+        "$(json_escape "$io_scheduler")" \
+        "$(json_escape "$rootfs_noatime")" \
+        "$(json_escape "$zram")" \
+        "$(json_escape "$wifi_powersave")" \
+        "$(json_escape "$tcp_cc")" \
+        "$(json_escape "$tcp_fastopen")" \
+        "$(json_escape "$tcp_slow_start_after_idle")" \
+        "$(json_escape "$sched_autogroup")" \
+        "$(json_escape "$home_companion_nice")" \
+        "$(json_escape "$home_companion_oom_adj")" \
+        "$(json_escape "$home_companion_rss_mib")" \
+        "$mesa_shader_cache_files" \
+        "$(json_escape "$boot_userspace_s")"
+    exit 0
+fi
+
+C_IVORY=""
+C_BOLD=""
+C_MUTED=""
+C_RESET=""
+USE_COLOR=1
+if [ "$NO_COLOR_FLAG" -eq 1 ] || [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = "dumb" ]; then
+    USE_COLOR=0
+fi
+if [ "$USE_COLOR" -eq 1 ]; then
+    colorterm_lc="${COLORTERM:-}"
+    colorterm_lc="${colorterm_lc,,}"
+    if [ "$colorterm_lc" = "truecolor" ] || [ "$colorterm_lc" = "24bit" ]; then
+        C_IVORY=$'\033[38;2;239;233;223m'
+        C_BOLD=$'\033[1;38;2;239;233;223m'
+        C_MUTED=$'\033[38;2;142;137;130m'
+    else
+        C_IVORY=$'\033[38;5;254m'
+        C_BOLD=$'\033[1;38;5;254m'
+        C_MUTED=$'\033[38;5;244m'
+    fi
+    C_RESET=$'\033[0m'
+fi
+
+print_row() {
+    printf '  %s%-26s%s %s%s%s\n' "$C_BOLD" "$1" "$C_RESET" "$C_IVORY" "$2" "$C_RESET"
+}
+
+printf '%sQuackOS Turbo Scorecard (%s)%s\n' "$C_BOLD" "$board" "$C_RESET"
+printf '%s────────────────────────────────────────────────────%s\n' "$C_MUTED" "$C_RESET"
+print_row "Kernel:" "$kernel"
+print_row "CPU governor:" "${cpu_governor} (schedutil up=${schedutil_up_us}us)"
+print_row "GPU devfreq:" "$gpu_devfreq"
+print_row "I/O scheduler:" "$io_scheduler"
+print_row "Rootfs noatime:" "$rootfs_noatime"
+print_row "zram:" "$zram"
+print_row "Wi-Fi powersave:" "$wifi_powersave"
+print_row "TCP stack:" "cc=${tcp_cc} fastopen=${tcp_fastopen} ssi=${tcp_slow_start_after_idle}"
+print_row "Sched autogroup:" "$sched_autogroup"
+print_row "home-companion:" "nice=${home_companion_nice} oom=${home_companion_oom_adj} rss=${home_companion_rss_mib} MiB"
+print_row "Mesa shader cache:" "${mesa_shader_cache_files} files"
+print_row "Boot userspace:" "${boot_userspace_s}s"

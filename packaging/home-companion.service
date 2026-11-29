@@ -10,13 +10,24 @@ After=thinksmart-audio.service sound.target
 # Bound glibc heap arenas on the memory-constrained reference appliance.
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=524288
+Environment=XDG_CACHE_HOME=/var/cache/home-companion
+Environment=MESA_SHADER_CACHE_DIR=/var/cache/home-companion/mesa_shader_cache
+Environment=MESA_SHADER_CACHE_MAX_SIZE=32M
+Environment=MESA_NO_ERROR=1
+Nice=-10
+CPUWeight=1000
+IOWeight=1000
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+MemoryLow=160M
+OOMScoreAdjust=-900
 Type=simple
 User=home-companion
 Group=home-companion
 SupplementaryGroups=audio video input tty render
-# Grant access to the CPU governors (Casa), suspend/RTC (Settings), and light sensor (auto brightness).
+# Grant access to the CPU/GPU governors (Casa), suspend/RTC (Settings), and light sensor (auto brightness).
 ExecStartPre=-+/bin/sh -c '\
-    for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do \
+    for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor /sys/class/devfreq/*/governor; do \
         [ -e "$$g" ] && chgrp video "$$g" && chmod g+w "$$g"; done; \
     for f in /sys/power/state /sys/class/rtc/rtc0/wakealarm; do \
         [ -e "$$f" ] && chgrp home-companion "$$f" && chmod g+w "$$f"; done; \
@@ -33,7 +44,7 @@ ExecStopPost=-/opt/home-companion/home-companion --reset-console
 AmbientCapabilities=CAP_SYS_TTY_CONFIG
 CapabilityBoundingSet=CAP_SYS_TTY_CONFIG
 # SCHED_FIFO for the audio threads ([audio] realtime = true)
-LimitRTPRIO=10
+LimitRTPRIO=20
 StateDirectory=home-companion
 CacheDirectory=home-companion
 # UxPlay's debug log, in RAM (crates/home-companion/src/airplay.rs)

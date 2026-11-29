@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# Board-agnostic QuackOS kernel, CPU schedutil, GPU devfreq, ext4 noatime,
+# Wi-Fi low-latency, and SMP IRQ steering helper.
+
+set -euo pipefail
+
+DRY_RUN=0
+
+usage() {
+    cat <<'EOF'
+Usage: quack-perf-tune [--dry-run]
+
+Options:
+  --dry-run   Print planned sysfs/mount/IRQ tuning actions without writing
+  -h, --help  Show this help text
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'quack-perf-tune: unknown argument: %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+# Security invariant: ignore test-fixture root overrides when running as root.
+ROOT=""
+if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${QUACK_PERF_ROOT:-}" ]; then
+    ROOT="${QUACK_PERF_ROOT%/}"
+else
+    unset QUACK_PERF_ROOT || true
+fi
+
+CPU_TURBO_UP_US="${CPU_TURBO_UP_US:-500}"
+CPU_TURBO_DOWN_US="${CPU_TURBO_DOWN_US:-20000}"
+GPU_DEVFREQ_POLL_MS="${GPU_DEVFREQ_POLL_MS:-10}"
+WIFI_POWERSAVE="${WIFI_POWERSAVE:-off}"
+
+load_board_env() {
+    local env_file="${ROOT}/etc/quack-board.env"
+    [ -r "$env_file" ] || return 0
+    local k v
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+        [[ "$k" == \#* || -z "$k" ]] && continue
+        v="${v%$'\r'}"
+        v="${v#\"}" ; v="${v%\"}"
+        v="${v#\'}" ; v="${v%\'}"
+        case "$k" in
+            CPU_TURBO_UP_US) [[ "$v" =~ ^[0-9]+$ ]] && CPU_TURBO_UP_US="$v" ;;
+            CPU_TURBO_DOWN_US) [[ "$v" =~ ^[0-9]+$ ]] && CPU_TURBO_DOWN_US="$v" ;;
+            GPU_DEVFREQ_POLL_MS) [[ "$v" =~ ^[0-9]+$ ]] && GPU_DEVFREQ_POLL_MS="$v" ;;
+            WIFI_POWERSAVE) [[ "$v" =~ ^(on|off|auto)$ ]] && WIFI_POWERSAVE="$v" ;;
+        esac
+    done < "$env_file"
+}
+
+write_sysfs_val() {
+    local path="$1"
+    local val="$2"
+    [ -e "$path" ] || return 0
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[quack-perf-tune] dry-run: %s -> %s\n' "$val" "$path"
+        return 0
+    fi
+    if [ -w "$path" ]; then
+        printf '%s\n' "$val" > "$path" 2>/dev/null || true
+    fi
+}
+
+load_board_env
+
+# 1. Tune cpufreq schedutil rate limits across all CPU policies.
+shopt -s nullglob
+policies=("${ROOT}/sys/devices/system/cpu/cpufreq"/policy*)
+shopt -u nullglob
+
+for policy in "${policies[@]}"; do
+    [ -d "$policy" ] || continue
+    schedutil_dir="${policy}/schedutil"
+    [ -d "$schedutil_dir" ] || continue
+    if [ -e "${schedutil_dir}/up_rate_limit_us" ] || [ -e "${schedutil_dir}/down_rate_limit_us" ]; then
+        write_sysfs_val "${schedutil_dir}/up_rate_limit_us" "$CPU_TURBO_UP_US"
+        write_sysfs_val "${schedutil_dir}/down_rate_limit_us" "$CPU_TURBO_DOWN_US"
+    elif [ -e "${schedutil_dir}/rate_limit_us" ]; then
+        write_sysfs_val "${schedutil_dir}/rate_limit_us" "$CPU_TURBO_UP_US"
+    fi
+done
+
+# 2. Tune GPU devfreq polling interval.
+shopt -s nullglob
+devfreq_devs=("${ROOT}/sys/class/devfreq"/*)
+shopt -u nullglob
+
+for dev in "${devfreq_devs[@]}"; do
+    [ -d "$dev" ] || continue
+    dev_name="$(basename "$dev")"
+    case "$dev_name" in
+        *gpu*|*kgsl*|*1c00000*|*panfrost*|*mali*)
+            write_sysfs_val "${dev}/polling_interval" "$GPU_DEVFREQ_POLL_MS"
+            ;;
+    esac
+done
+
+# 3. Live-only actions (remount ext4 rootfs noatime,commit=60, Wi-Fi tune, SMP IRQ steering).
+if [ -z "$ROOT" ]; then
+    # 3a. Remount / with noatime,commit=60 if ext4 rw and missing noatime.
+    if [ -r /proc/mounts ]; then
+        while read -r _dev mnt fstype opts _rest; do
+            if [ "$mnt" = "/" ] && [ "$fstype" = "ext4" ]; then
+                case ",${opts}," in
+                    *,rw,*)
+                        case ",${opts}," in
+                            *,noatime,*) ;;
+                            *)
+                                if [ "$DRY_RUN" -eq 1 ]; then
+                                    printf '[quack-perf-tune] dry-run: mount -o remount,noatime,commit=60 /\n'
+                                else
+                                    mount -o remount,noatime,commit=60 / >/dev/null 2>&1 || true
+                                fi
+                                ;;
+                        esac
+                        ;;
+                esac
+                break
+            fi
+        done < /proc/mounts
+    fi
+
+    # 3b. Disable Wi-Fi power saving when configured.
+    if [ "$WIFI_POWERSAVE" = "off" ] && [ -x /usr/local/sbin/quack-wifi-tune ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            /usr/local/sbin/quack-wifi-tune --dry-run auto || true
+        else
+            /usr/local/sbin/quack-wifi-tune auto || true
+        fi
+    fi
+
+    # 3c. Best-effort SMP IRQ steering onto cores 1-2 for touch, display, and audio IRQs.
+    cpus="$(nproc 2>/dev/null || printf '1')"
+    if [[ "$cpus" =~ ^[0-9]+$ ]] && [ "$cpus" -ge 4 ] && [ -r /proc/interrupts ]; then
+        while IFS= read -r iline; do
+            iline_lc="${iline,,}"
+            case "$iline_lc" in
+                *himax*|*focaltech*|*edt-ft*|*goodix*|*mdss*|*mdp*|*adreno*|*kgsl*|*lpass*|*snd*|*q6asm*)
+                    irq="${iline%%:*}"
+                    irq="${irq#"${irq%%[![:space:]]*}"}"
+                    irq="${irq%"${irq##*[![:space:]]}"}"
+                    if [[ "$irq" =~ ^[0-9]+$ ]] && [ -w "/proc/irq/${irq}/smp_affinity_list" ]; then
+                        if [ "$DRY_RUN" -eq 1 ]; then
+                            printf '[quack-perf-tune] dry-run: 1-2 -> /proc/irq/%s/smp_affinity_list\n' "$irq"
+                        else
+                            printf '1-2\n' > "/proc/irq/${irq}/smp_affinity_list" 2>/dev/null || true
+                        fi
+                    fi
+                    ;;
+            esac
+        done < /proc/interrupts
+    fi
+fi
+
+exit 0

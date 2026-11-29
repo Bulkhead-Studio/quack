@@ -18,18 +18,32 @@ os/
 ├── common/
 │   ├── packages.txt                 # Minimal Debian 13 appliance package manifest
 │   ├── bin/
-│   │   └── quack-os-migrate         # Idempotent flock-locked sequential migration runner
+│   │   ├── quack-os-migrate         # Idempotent flock-locked sequential migration runner
+│   │   ├── quack-perf-tune          # Multi-board schedutil/devfreq/noatime/IRQ turbo tuner
+│   │   ├── quack-wifi-tune          # AC low-latency Wi-Fi power_save + zone.tab regdom helper
+│   │   ├── quack-bench              # Zero-dep performance & latency telemetry scorecard
+│   │   └── quackfetch               # Warm Ivory Pure Monolith Duck SSH fetch banner
 │   ├── dpkg/90-quack-nodoc          # Exclude docs, manpages, and non-English locales
-│   ├── udev/60-quack-io-scheduler.rules
+│   ├── modprobe.d/
+│   │   └── 90-quack-usb-nosuspend.conf
+│   ├── udev/
+│   │   ├── 60-quack-io-scheduler.rules
+│   │   ├── 60-quack-hw-perms.rules
+│   │   └── 99-quack-wifi-lowlatency.rules
 │   └── systemd/
 │       ├── system.conf.d/10-quack-shutdown.conf
+│       ├── system.conf.d/99-quack-nofile.conf
+│       ├── user@.service.d/10-quack-shutdown.conf
 │       ├── journald.conf.d/10-quack-journald.conf
 │       └── resolved.conf.d/10-quack-nomcast.conf
 ├── migrations/                      # Sequential NNNN-*.sh migrations (mode 0644, no shebang)
 │   ├── 0001-mask-getty-tty1.sh
 │   ├── 0002-enable-zram-sysctl-kyber.sh
 │   ├── 0003-switch-to-quack-fw-loader.sh
-│   └── 0004-enable-quack-boot-splash.sh
+│   ├── 0004-enable-quack-boot-splash.sh
+│   ├── 0005-install-quack-motd-fetch.sh
+│   ├── 0006-accelerate-boot-and-network.sh
+│   └── 0007-enable-perf-tune-and-turbo-stack.sh
 └── boards/
     ├── thinksmart-view/             # Reference Board #1 (Lenovo ThinkSmart View CD-18781Y)
     │   ├── board.env
@@ -85,12 +99,19 @@ python3 tools/quack-eval.py --scope os --json
 - `os/common/bin/quackfetch` (zero-dependency bash fetch tool with `--json` machine output, symlinked as `/usr/local/bin/neofetch` when real `neofetch` is absent, plus `/etc/xdg/neofetch/config.conf` if real `neofetch` is installed).
 - `os/common/profile.d/90-quack-ssh-motd.sh` prints the duck on interactive SSH TTY logins only (strictly 0 bytes on non-interactive `ssh host cmd`, `scp`, and `rsync`).
 
+## Turbo Stack & `quack-bench`
+
+- **Kernel & TCP tuning (`99-quack-appliance.conf`):** Disables TTY autogroup interference (`kernel.sched_autogroup_enabled = 0`) and enables `bbr`, `fq`, `tcp_fastopen = 3`, `tcp_slow_start_after_idle = 0`, `tcp_notsent_lowat = 16384`, and 4 MiB socket buffers.
+- **UI & Mesa priority (`home-companion.service` / `home-companion-turbo.conf`):** Pins `home-companion` at `Nice=-10`, `CPUWeight=1000`, `IOWeight=1000`, `IOSchedulingClass=best-effort` (`0`), `MemoryLow=160M`, `OOMScoreAdjust=-900`, `LimitRTPRIO=20`, and persistent Mesa shader cache under `/var/cache/home-companion/mesa_shader_cache` (`32M`, `MESA_NO_ERROR=1`).
+- **Boot & hardware latency (`quack-perf-tune`, `quack-wifi-tune`, migrations `0006`–`0007`):** Masks `NetworkManager-wait-online.service` and `systemd-networkd-wait-online.service`, sets `schedutil` rate limits (`500 us` up / `20000 us` down), `10 ms` GPU devfreq polling, `ext4` `noatime,commit=60`, USB `autosuspend=-1`, `NOFILE=65536:524288`, AC Wi-Fi `power_save off` + `zone.tab` regdom, and best-effort touch/display/audio SMP IRQ steering.
+- **Telemetry scorecard (`quack-bench`):** Run `quack-bench` (or `quack-bench --json`) on-device or against `QUACK_BENCH_ROOT` to inspect all 18 latency/memory/scheduler metrics.
+
 ## Offline Validation & Evaluation (Omarchy-Inspired)
 
-`tools/test-quackos-offline.py` implements **10 offline checks** adapted from `basecamp/omarchy`:
+`tools/test-quackos-offline.py` implements **11 offline checks** adapted from `basecamp/omarchy`:
 
-- **Checks 1–7:** Multi-board RLE24/BGRX splash generation, live BMA253 IIO + `/dev/fb0` simulation, 1 MiB `splash` partition preserve/sync/restore + allowlist, `quack-fw-loader` 160-blob benchmark, `systemd-analyze verify`, `quack-os-migrate` + both board `--dry-run` builds, and `quackfetch` + non-interactive SSH MOTD silence.
-- **Checks 8–10:** Real migration replay against a staged rootfs with `flock` / stdin isolation and `EUID == 0` root-safety proof (`QUACK_*_ROOT` ignored), static shell & privilege guards (`shellcheck`, unquoted privileged-heredoc scan, zero-fork verification), and `os/boards/qemu-virt/run-qemu-test.sh --dry-run`.
+- **Checks 1–7:** Multi-board RLE24/BGRX splash generation, live BMA253 IIO + `/dev/fb0` simulation, 1 MiB `splash` partition preserve/sync/restore + allowlist, `quack-fw-loader` 160-blob benchmark, `systemd-analyze verify` + turbo unit/sysctl checks, `quack-os-migrate` + both board `--dry-run` builds, and `quackfetch` + non-interactive SSH MOTD silence.
+- **Checks 8–11:** Real migration replay (`0001..0007`) against a staged rootfs with `flock` / stdin isolation and `EUID == 0` root-safety proof (`QUACK_*_ROOT` ignored), static shell & privilege guards (`shellcheck`, unquoted privileged-heredoc scan, zero-fork verification), `quack-boot-splash` sysfs failure matrix, and the `turbo-os-stack` verification (`quack-perf-tune`, `quack-wifi-tune`, `quack-bench --json`, and `EUID == 0` root safety).
 
 ### Disposable `qemu-virt` ARM64 VM Boot Gate (`run-qemu-test.sh`)
 

@@ -117,6 +117,18 @@ install -D -m 0755 "$OS_DIR/common/bin/quackfetch" \
     "$ROOTFS/usr/local/bin/quackfetch"
 install -D -m 0755 "$OS_DIR/common/bin/quackfetch" \
     "$ROOTFS/usr/share/quack/os/quackfetch"
+install -D -m 0755 "$OS_DIR/common/bin/quack-perf-tune" \
+    "$ROOTFS/usr/local/sbin/quack-perf-tune"
+install -D -m 0755 "$OS_DIR/common/bin/quack-perf-tune" \
+    "$ROOTFS/usr/share/quack/os/quack-perf-tune"
+install -D -m 0755 "$OS_DIR/common/bin/quack-wifi-tune" \
+    "$ROOTFS/usr/local/sbin/quack-wifi-tune"
+install -D -m 0755 "$OS_DIR/common/bin/quack-wifi-tune" \
+    "$ROOTFS/usr/share/quack/os/quack-wifi-tune"
+install -D -m 0755 "$OS_DIR/common/bin/quack-bench" \
+    "$ROOTFS/usr/local/bin/quack-bench"
+install -D -m 0755 "$OS_DIR/common/bin/quack-bench" \
+    "$ROOTFS/usr/share/quack/os/quack-bench"
 if [ ! -e "$ROOTFS/usr/bin/neofetch" ] && [ ! -e "$ROOTFS/usr/local/bin/neofetch" ]; then
     mkdir -p "$ROOTFS/usr/local/bin"
     ln -sf quackfetch "$ROOTFS/usr/local/bin/neofetch"
@@ -135,12 +147,32 @@ install -D -m 0644 "$OS_DIR/common/neofetch/config.conf" \
     "$ROOTFS/usr/share/quack/os/neofetch/config.conf"
 install -D -m 0644 "$OS_DIR/common/dpkg/90-quack-nodoc" \
     "$ROOTFS/etc/dpkg/dpkg.cfg.d/90-quack-nodoc"
+install -D -m 0644 "$OS_DIR/common/modprobe.d/90-quack-usb-nosuspend.conf" \
+    "$ROOTFS/etc/modprobe.d/90-quack-usb-nosuspend.conf"
+install -D -m 0644 "$OS_DIR/common/modprobe.d/90-quack-usb-nosuspend.conf" \
+    "$ROOTFS/usr/share/quack/os/90-quack-usb-nosuspend.conf"
 install -D -m 0644 "$OS_DIR/common/udev/60-quack-io-scheduler.rules" \
     "$ROOTFS/etc/udev/rules.d/60-quack-io-scheduler.rules"
 install -D -m 0644 "$OS_DIR/common/udev/60-quack-io-scheduler.rules" \
     "$ROOTFS/usr/share/quack/os/60-quack-io-scheduler.rules"
+install -D -m 0644 "$OS_DIR/common/udev/60-quack-hw-perms.rules" \
+    "$ROOTFS/etc/udev/rules.d/60-quack-hw-perms.rules"
+install -D -m 0644 "$OS_DIR/common/udev/60-quack-hw-perms.rules" \
+    "$ROOTFS/usr/share/quack/os/60-quack-hw-perms.rules"
+install -D -m 0644 "$OS_DIR/common/udev/99-quack-wifi-lowlatency.rules" \
+    "$ROOTFS/etc/udev/rules.d/99-quack-wifi-lowlatency.rules"
+install -D -m 0644 "$OS_DIR/common/udev/99-quack-wifi-lowlatency.rules" \
+    "$ROOTFS/usr/share/quack/os/99-quack-wifi-lowlatency.rules"
 install -D -m 0644 "$OS_DIR/common/systemd/system.conf.d/10-quack-shutdown.conf" \
     "$ROOTFS/etc/systemd/system.conf.d/10-quack-shutdown.conf"
+install -D -m 0644 "$OS_DIR/common/systemd/system.conf.d/99-quack-nofile.conf" \
+    "$ROOTFS/etc/systemd/system.conf.d/99-quack-nofile.conf"
+install -D -m 0644 "$OS_DIR/common/systemd/system.conf.d/99-quack-nofile.conf" \
+    "$ROOTFS/usr/share/quack/os/99-quack-nofile.conf"
+install -D -m 0644 "$OS_DIR/common/systemd/user@.service.d/10-quack-shutdown.conf" \
+    "$ROOTFS/etc/systemd/system/user@.service.d/10-quack-shutdown.conf"
+install -D -m 0644 "$OS_DIR/common/systemd/user@.service.d/10-quack-shutdown.conf" \
+    "$ROOTFS/usr/share/quack/os/user@.service.d/10-quack-shutdown.conf"
 install -D -m 0644 "$OS_DIR/common/systemd/journald.conf.d/10-quack-journald.conf" \
     "$ROOTFS/etc/systemd/journald.conf.d/10-quack-journald.conf"
 install -D -m 0644 "$OS_DIR/common/systemd/resolved.conf.d/10-quack-nomcast.conf" \
@@ -155,6 +187,14 @@ install -D -m 0644 "$REPO_ROOT/packaging/quack-zram.service" \
     "$ROOTFS/etc/systemd/system/quack-zram.service"
 install -D -m 0644 "$REPO_ROOT/packaging/quack-zram.service" \
     "$ROOTFS/usr/share/quack/os/quack-zram.service"
+install -D -m 0644 "$REPO_ROOT/packaging/quack-perf-tune.service" \
+    "$ROOTFS/etc/systemd/system/quack-perf-tune.service"
+install -D -m 0644 "$REPO_ROOT/packaging/quack-perf-tune.service" \
+    "$ROOTFS/usr/share/quack/os/quack-perf-tune.service"
+install -D -m 0644 "$REPO_ROOT/packaging/home-companion-turbo.conf" \
+    "$ROOTFS/etc/systemd/system/home-companion.service.d/10-quack-turbo.conf"
+install -D -m 0644 "$REPO_ROOT/packaging/home-companion-turbo.conf" \
+    "$ROOTFS/usr/share/quack/os/home-companion.service.d/10-quack-turbo.conf"
 install -D -m 0755 "$REPO_ROOT/packaging/quack-boot-splash" \
     "$ROOTFS/usr/local/sbin/quack-boot-splash"
 install -D -m 0644 "$REPO_ROOT/packaging/quack-boot-splash.service" \
@@ -184,15 +224,22 @@ install -D -m 0644 "$BOARD_DIR/board.env" "$ROOTFS/etc/quack-board.env"
 # 4. Enable/mask core QuackOS systemd units inside target rootfs
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --root="$ROOTFS" mask getty@tty1.service >/dev/null
+    systemctl --root="$ROOTFS" mask NetworkManager-wait-online.service >/dev/null
+    systemctl --root="$ROOTFS" mask systemd-networkd-wait-online.service >/dev/null
     systemctl --root="$ROOTFS" enable quack-zram.service >/dev/null 2>&1
+    systemctl --root="$ROOTFS" enable quack-perf-tune.service >/dev/null 2>&1
     systemctl --root="$ROOTFS" enable quack-boot-splash.service >/dev/null 2>&1
     systemctl --root="$ROOTFS" enable quack-splash-sync.path >/dev/null 2>&1
 else
     ln -sf /dev/null "$ROOTFS/etc/systemd/system/getty@tty1.service"
+    ln -sf /dev/null "$ROOTFS/etc/systemd/system/NetworkManager-wait-online.service"
+    ln -sf /dev/null "$ROOTFS/etc/systemd/system/systemd-networkd-wait-online.service"
     mkdir -p "$ROOTFS/etc/systemd/system/multi-user.target.wants" \
              "$ROOTFS/etc/systemd/system/sysinit.target.wants"
     ln -sf /etc/systemd/system/quack-zram.service \
         "$ROOTFS/etc/systemd/system/multi-user.target.wants/quack-zram.service"
+    ln -sf /etc/systemd/system/quack-perf-tune.service \
+        "$ROOTFS/etc/systemd/system/multi-user.target.wants/quack-perf-tune.service"
     ln -sf /etc/systemd/system/quack-boot-splash.service \
         "$ROOTFS/etc/systemd/system/sysinit.target.wants/quack-boot-splash.service"
     ln -sf /etc/systemd/system/quack-splash-sync.path \
@@ -247,22 +294,43 @@ required_files=(
     "$ROOTFS/etc/quack-board"
     "$ROOTFS/etc/quack-board.env"
     "$ROOTFS/etc/dpkg/dpkg.cfg.d/90-quack-nodoc"
+    "$ROOTFS/etc/modprobe.d/90-quack-usb-nosuspend.conf"
     "$ROOTFS/etc/udev/rules.d/60-quack-io-scheduler.rules"
+    "$ROOTFS/etc/udev/rules.d/60-quack-hw-perms.rules"
+    "$ROOTFS/etc/udev/rules.d/99-quack-wifi-lowlatency.rules"
     "$ROOTFS/etc/systemd/system.conf.d/10-quack-shutdown.conf"
+    "$ROOTFS/etc/systemd/system.conf.d/99-quack-nofile.conf"
+    "$ROOTFS/etc/systemd/system/user@.service.d/10-quack-shutdown.conf"
     "$ROOTFS/etc/systemd/journald.conf.d/10-quack-journald.conf"
     "$ROOTFS/etc/systemd/resolved.conf.d/10-quack-nomcast.conf"
     "$ROOTFS/etc/sysctl.d/99-quack-appliance.conf"
     "$ROOTFS/etc/systemd/system/quack-zram.service"
+    "$ROOTFS/etc/systemd/system/quack-perf-tune.service"
+    "$ROOTFS/etc/systemd/system/home-companion.service.d/10-quack-turbo.conf"
     "$ROOTFS/etc/systemd/system/quack-boot-splash.service"
     "$ROOTFS/etc/systemd/system/quack-splash-sync.path"
     "$ROOTFS/etc/systemd/system/quack-splash-sync.service"
     "$ROOTFS/usr/local/sbin/quack-boot-splash"
     "$ROOTFS/usr/local/sbin/quack-splash-sync"
     "$ROOTFS/usr/local/sbin/quack-os-migrate"
+    "$ROOTFS/usr/local/sbin/quack-perf-tune"
+    "$ROOTFS/usr/local/sbin/quack-wifi-tune"
     "$ROOTFS/usr/local/bin/quackfetch"
+    "$ROOTFS/usr/local/bin/quack-bench"
     "$ROOTFS/usr/share/quack/os/packages.txt"
     "$ROOTFS/usr/share/quack/os/duck.ascii"
     "$ROOTFS/usr/share/quack/os/quackfetch"
+    "$ROOTFS/usr/share/quack/os/quack-perf-tune"
+    "$ROOTFS/usr/share/quack/os/quack-wifi-tune"
+    "$ROOTFS/usr/share/quack/os/quack-bench"
+    "$ROOTFS/usr/share/quack/os/99-quack-appliance.conf"
+    "$ROOTFS/usr/share/quack/os/quack-perf-tune.service"
+    "$ROOTFS/usr/share/quack/os/home-companion.service.d/10-quack-turbo.conf"
+    "$ROOTFS/usr/share/quack/os/60-quack-hw-perms.rules"
+    "$ROOTFS/usr/share/quack/os/99-quack-wifi-lowlatency.rules"
+    "$ROOTFS/usr/share/quack/os/90-quack-usb-nosuspend.conf"
+    "$ROOTFS/usr/share/quack/os/99-quack-nofile.conf"
+    "$ROOTFS/usr/share/quack/os/user@.service.d/10-quack-shutdown.conf"
     "$ROOTFS/etc/profile.d/90-quack-ssh-motd.sh"
     "$ROOTFS/usr/share/quack/os/90-quack-ssh-motd.sh"
     "$ROOTFS/etc/xdg/neofetch/config.conf"
@@ -288,7 +356,10 @@ fi
 
 required_symlinks=(
     "$ROOTFS/etc/systemd/system/getty@tty1.service"
+    "$ROOTFS/etc/systemd/system/NetworkManager-wait-online.service"
+    "$ROOTFS/etc/systemd/system/systemd-networkd-wait-online.service"
     "$ROOTFS/etc/systemd/system/multi-user.target.wants/quack-zram.service"
+    "$ROOTFS/etc/systemd/system/multi-user.target.wants/quack-perf-tune.service"
     "$ROOTFS/etc/systemd/system/sysinit.target.wants/quack-boot-splash.service"
     "$ROOTFS/etc/systemd/system/multi-user.target.wants/quack-splash-sync.path"
 )
