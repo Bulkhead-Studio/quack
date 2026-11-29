@@ -1846,6 +1846,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "qa")]
     #[test]
     fn due_local_timer_rings_through_the_headless_mixer() {
         let dir = tempfile::tempdir().unwrap();
