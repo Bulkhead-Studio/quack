@@ -143,7 +143,7 @@ restore() {
     cp -a "$KEEP/units/." "$UNITS/"
     [ -f "$KEEP/home-companion.nft" ] && cp -a "$KEEP/home-companion.nft" /etc/nftables.d/
     systemctl daemon-reload
-    systemctl restart home-companion-brain.service home-companion.service
+    systemctl restart home-companion.service
 }
 
 # ---------------------------------------------------------------- install
