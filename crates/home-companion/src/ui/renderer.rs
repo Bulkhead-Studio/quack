@@ -354,12 +354,10 @@ pub struct UiContext {
     pub wake: Option<Receiver<WakeSource>>,
     /// The weather thread (crate::ha): `None` = no real data.
     pub weather: Option<Receiver<Option<crate::ha::weather::Weather>>>,
-    /// Home Assistant's cards and lists thread (crate::ha::hub): what it says, what the screen
-    /// tells it, and the lists chosen at first.
+    /// Home Assistant's cards thread (crate::ha::hub): what it says and what the screen tells it.
     pub hub: Option<(
         Receiver<crate::ha::hub::HubMsg>,
         std::sync::mpsc::Sender<crate::ha::hub::HubCmd>,
-        Vec<String>,
     )>,
     /// The setup of Home Assistant (crate::ha::setup): Settings → Home Assistant.
     pub ha_setup: Option<crate::ha::setup::Setup>,
@@ -577,8 +575,8 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         let drain_touch = Rc::clone(&drain_touch);
         let booster = booster.clone();
         let weather = ctx.weather;
-        let hub = ctx.hub.map(|(rx, tx, lists)| {
-            ui.set_hub(tx, lists);
+        let hub = ctx.hub.map(|(rx, tx)| {
+            ui.set_hub(tx);
             rx
         });
         if let Some(s) = ctx.ha_setup {

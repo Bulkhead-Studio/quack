@@ -57,25 +57,12 @@ import { ScrollFade, MusicBar, CornerClock,
     DoneCard, Status
 } from "design/components.slint";
 import { CasaScreen, CasaBridge } from "casa.slint";
-import { WeatherPage, ListsPage, PickPage, EventRow, ForecastRow, ChoiceRow, PickRow } from "ha-pages.slint";
-export { ForecastRow, ChoiceRow } from "ha-pages.slint";
 export { CasaBridge, CasaMenuRow } from "casa.slint";
 export { Feedback, Status } from "design/components.slint";
 export { Grid } from "design/tokens.slint";
 
-// A card of the home's middle band, in priority order (Rust picks at most three):
-// "status" (the body's own problem), "setup" (Home Assistant needs the user), "message", "reminder" (due, OK), "timer", "more" (more
-// timers), "alarm", "upcoming" (next reminder), "shopping", "music",
-// "answer" (the last long answer).
 // One tile of the control center: `key` picks its icon ("wifi", "bluetooth", "airplay", "mic",
 // "night", "ha"); the words come from the body (crates/home-companion/src/ui/control.rs).
-// One step of an install (update.rs): "done", "now", "todo" or "failed".
-export struct UpdateStep {
-    label: string,
-    detail: string,
-    state: string,
-}
-
 export struct ControlRow {
     key: string,
     label: string,
@@ -85,6 +72,9 @@ export struct ControlRow {
     tappable: bool,
 }
 
+// A card of the home's middle band, in priority order (Rust picks at most three):
+// "status" (the body's own problem), "setup" (Home Assistant needs the user), "message", "reminder"
+// (due, OK), "timer", "more" (more timers), "alarm", "music", "answer" (the last long answer).
 export struct CardRow {
     kind: string,
     title: string,
@@ -119,39 +109,8 @@ export struct ChatRow {
     text: string,
 }
 
-// A fact Alfred remembers ("Ricordi"): its text and the day it was written ("5 nov"); dim =
-// known but not in what the assistant reads at every conversation (over the budget: found only
-// when asked).
-export struct MemoryRow {
-    id: int,
-    text: string,
-    date: string,
-    dim: bool,
-}
-
-// A reminder still to come ("Ricordi"): "domani 18:00", what.
-export struct JobRow {
-    id: int,
-    when: string,
-    text: string,
-}
-
-// An open item of the shopping list (Home Assistant's `todo` entity).
-export struct ShopRow {
-    uid: string,
-    text: string,
-}
-
 // A check of Settings → Home Assistant: level 0 ok, 1 warn, 2 bad, 3 skipped, 4 not checked;
-// `repair` = a "Repair" on the row (it puts back a choice changed in Home Assistant).
-// A day of the cloud services' use: its label (every few days), the bar's height (0..1), the
-// amount.
-export struct UsageBar {
-    label: string,
-    height: float,
-    cost: string,
-}
-
+// `repair` = a "Repair" on the row.
 export struct HaRow {
     id: string,
     label: string,
@@ -160,36 +119,14 @@ export struct HaRow {
     repair: bool,
 }
 
-// A language of the first start's welcome page: its code and its name in itself.
-export struct WelcomeRow {
-    code: string,
-    name: string,
-}
-
-// A Home Assistant found on the network (first start): the name it announces, its address.
-export struct FindRow {
-    name: string,
-    url: string,
-}
-
-export struct LanguageRow {
-    code: string,
-    name: string,
-    selected: bool,
-}
-
 // The body's words in the user's language (locales/*.toml, `[text]`, same names).
 export struct Words {
-    ha_short: string,
     talk: string,
     stop: string,
     ok: string,
-    more: string,
     conversations: string,
     music: string,
     timers_alarms: string,
-    settings: string,
-    language: string,
     new_timer: string,
     new_alarm: string,
     start: string,
@@ -218,11 +155,8 @@ export struct Words {
     volume: string,
     screen: string,
     info: string,
-    suspend: string,
     suspend_row: string,
     suspend_hint: string,
-    suspend_question: string,
-    suspend_text: string,
     night_mode: string,
     night_from: string,
     night_to: string,
@@ -244,31 +178,7 @@ export struct Words {
     ha_unavailable_text: string,
     error_hint: string,
     alarm: string,
-    memories: string,
-    memories_about: string,
-    memories_confirm: string,
-    memories_right: string,
-    memories_wrong: string,
-    memories_empty: string,
     reminders_section: string,
-    reminders: string,
-    reminders_empty: string,
-    delete_question: string,
-    forget_all: string,
-    forget_question: string,
-    forget_text: string,
-    shopping: string,
-    shopping_empty: string,
-    calendar_events: string,
-    weather_title: string,
-    weather_forecast: string,
-    weather_no_forecast: string,
-    ha_lists: string,
-    lists_title: string,
-    lists_todo: string,
-    lists_calendars: string,
-    lists_empty: string,
-    lists_hint: string,
     ha_intro: string,
     ha_configure: string,
     ha_check: string,
@@ -283,18 +193,9 @@ export struct Words {
     mirror_waiting: string,
     mirror_stop: string,
     first_welcome: string,
-    find_title: string,
-    find_searching: string,
-    find_found: string,
-    find_none: string,
-    find_again: string,
     yes: string,
     no: string,
     ask_executing: string,
-    what_short: string,
-    update_title: string,
-    update_check: string,
-    update_prerelease: string,
     camera: string,
     camera_shoot: string,
     camera_covered: string,
@@ -303,17 +204,7 @@ export struct Words {
     photos_empty: string,
     photo_delete: string,
     photo_delete_question: string,
-    what_title: string,
-    what_intro: string,
     dnd: string,
-}
-
-// A group of "What to say" (Altro): its icon ("timer", "alarm", "calendar-clock", "cart",
-// "view-dashboard", "music-note", "screen"), title and example sentences.
-export struct WhatRow {
-    icon: string,
-    title: string,
-    examples: string,
 }
 
 // A check of Settings → Home Assistant: a coloured dot, what, the detail; "Repair" when the row
@@ -364,135 +255,6 @@ component HaCheck inherits Rectangle {
             if root.enabled {
                 root.repair();
             }
-        }
-    }
-}
-
-// A line of the "Ricordi" page with a delete control: the first tap on the cross asks
-// "Elimina?" in the row itself, the second deletes (no modal).
-component DeletableRow inherits Rectangle {
-    in property <string> text;
-    in property <string> detail;
-    // Shown fainter (a fact the assistant finds only when asked).
-    in property <bool> dim: false;
-    in property <string> ask: "Delete?";
-    callback delete();
-    property <bool> asking: false;
-    height: max(76px, title.preferred-height + (root.detail != "" ? 30px : 0px) + 28px);
-    border-radius: 16px;
-    background: Theme.surface;
-    title := Text {
-        x: 24px;
-        y: 14px;
-        width: parent.width - 24px - 152px;
-        text: root.text;
-        font-size: 24px;
-        color: Theme.text;
-        wrap: word-wrap;
-    }
-    if root.detail != "": Text {
-        x: 24px;
-        y: 14px + title.preferred-height + 4px;
-        text: root.detail;
-        font-size: 20px;
-        color: root.dim ? Theme.text-3.with-alpha(0.5) : Theme.text-3;
-    }
-    if !root.asking: GlyphButton {
-        x: parent.width - 8px - 64px;
-        y: (parent.height - 64px) / 2;
-        icon: Icons.close-36;
-        clicked => {
-            root.asking = true;
-        }
-    }
-    if root.asking: PillButton {
-        x: parent.width - 12px - self.width;
-        y: (parent.height - self.height) / 2;
-        width: 136px;
-        label: root.ask;
-        clicked => {
-            root.asking = false;
-            root.delete();
-        }
-    }
-}
-
-// A fact heard once ("Ricordi" → To confirm): its text and day, Right / Wrong on the right.
-component ConfirmRow inherits Rectangle {
-    in property <string> text;
-    in property <string> detail;
-    in property <string> right: "Right";
-    in property <string> wrong: "Wrong";
-    callback confirm();
-    callback reject();
-    height: max(88px, title.preferred-height + (root.detail != "" ? 30px : 0px) + 28px);
-    border-radius: 16px;
-    background: Theme.surface;
-    title := Text {
-        x: 24px;
-        y: 14px;
-        width: right-button.x - 24px - 16px;
-        text: root.text;
-        font-size: 24px;
-        color: Theme.text;
-        wrap: word-wrap;
-    }
-    if root.detail != "": Text {
-        x: 24px;
-        y: 14px + title.preferred-height + 4px;
-        text: root.detail;
-        font-size: 20px;
-        color: Theme.text-3;
-    }
-    wrong-button := PillButton {
-        x: parent.width - 12px - self.width;
-        y: (parent.height - self.height) / 2;
-        width: 136px;
-        label: root.wrong;
-        clicked => {
-            root.reject();
-        }
-    }
-    right-button := PillButton {
-        x: wrong-button.x - 12px - self.width;
-        y: wrong-button.y;
-        width: 136px;
-        primary: true;
-        label: root.right;
-        clicked => {
-            root.confirm();
-        }
-    }
-}
-
-// An item of the shopping list: a tap ticks it (bought).
-component ShopItem inherits Rectangle {
-    in property <string> text;
-    callback done();
-    height: max(76px, label.preferred-height + 28px);
-    border-radius: 16px;
-    background: touch.pressed ? Theme.surface-2 : Theme.surface;
-    Rectangle {
-        x: 24px;
-        y: (parent.height - 32px) / 2;
-        width: 32px;
-        height: 32px;
-        border-radius: 16px;
-        border-width: 2px;
-        border-color: Theme.text-2;
-    }
-    label := Text {
-        x: 80px;
-        y: (parent.height - self.preferred-height) / 2;
-        width: parent.width - 104px;
-        text: root.text;
-        font-size: 26px;
-        color: Theme.text;
-        wrap: word-wrap;
-    }
-    touch := TouchArea {
-        clicked => {
-            root.done();
         }
     }
 }
@@ -1096,9 +858,9 @@ export component CompanionWindow inherits Window {
     in property <string> phrase-idle: "Say \"Okay Quack\"";
     in property <string> phrase-starting: "Starting…";
     in property <Words> t: {
-        ha-short: "HA", talk: "Talk", stop: "Stop", ok: "OK", more: "More",
+        talk: "Talk", stop: "Stop", ok: "OK",
         conversations: "Conversations", music: "Music", timers-alarms: "Timers and alarms",
-        settings: "Settings", language: "Language", new-timer: "New timer", new-alarm: "New alarm",
+        new-timer: "New timer", new-alarm: "New alarm",
         start: "Start", save: "Save", cancel: "Cancel", close: "Close", retry: "Retry",
         later: "Later", start-over: "Start over", clear: "Clear",
         clear-question: "Clear the conversations?",
@@ -1109,9 +871,8 @@ export component CompanionWindow inherits Window {
         minutes: "min", undo: "Undo", plus-minute: "+1 minute", timer-finished: "Timer finished",
         touch-to-stop: "Touch anywhere to stop", section-device: "DEVICE", brains: "Brains",
         save-conversations: "Keep conversations", volume: "Volume", screen: "Screen",
-        info: "About", suspend: "Suspend", suspend-row: "Suspend Quack",
-        suspend-hint: "wakes with Vol+ / Vol–", suspend-question: "Suspend Quack?",
-        suspend-text: "It won't listen or play until you press Vol+ or Vol–. A running timer wakes it by itself.",
+        info: "About", suspend-row: "Suspend Quack",
+        suspend-hint: "wakes with Vol+ / Vol–",
         night-mode: "Night mode", night-from: "From", night-to: "To",
         night-hint: "At night only the clock shows, dim. A touch shows the home.",
         setup-title: "Let's link Home Assistant", setup-subtitle: "It takes a minute, from your phone.",
@@ -1122,44 +883,15 @@ export component CompanionWindow inherits Window {
         ha-unavailable-text: "Home Assistant is not answering. I retry by myself; timers and alarms keep working.",
         error-hint: "Say it again? Just say \"Okay Quack\"",
         alarm: "Alarm",
-        memories: "Memories",
-        memories-about: "WHAT I KNOW",
-        memories-confirm: "TO CONFIRM",
-        memories-right: "Right", memories-wrong: "Wrong",
-        memories-empty: "Nothing yet: say \"Okay Quack, remember that…\".",
-        reminders-section: "REMINDERS", reminders: "Reminders",
-        reminders-empty: "No reminders coming: say \"Okay Quack, remind me…\".",
-        delete-question: "Delete?", forget-all: "Forget all",
-        forget-question: "Forget everything?",
-        forget-text: "What Quack knows about you, its notes and the past conversations go away for good.",
-        shopping: "Shopping", shopping-empty: "The list is empty.",
+        reminders-section: "REMINDERS",
     };
-    // The character's languages, each named in itself (Settings → Language).
-    in property <[LanguageRow]> languages: [
-        { code: "en", name: "English", selected: true },
-        { code: "it", name: "Italiano", selected: false },
-    ];
-    // The first start (no language chosen yet): one button per language, each named in itself,
-    // and "Welcome" in each of them.
-    in property <[WelcomeRow]> welcome-rows: [
-        { code: "en", name: "English" },
-        { code: "it", name: "Italiano" },
-    ];
-    in property <string> welcome-title: "Welcome · Benvenuto";
-    // The first start without Home Assistant's address: "searching", "found", "none" (nothing,
-    // or the search could not run: find-line says why) or "saving" (picked: restarting).
-    in property <string> find-state: "searching";
-    in property <[FindRow]> find-rows: [];
-    in property <string> find-line: "";
-    // The desk page: "home", "altro", "chat", "timers", "settings", "language", "screen",
-    // "music", "setup" or "notice". A conversation and a ringing timer are drawn over any page
+    // The desk page: "home", "chat", "timers", "settings", "screen", "music", "setup", "ha",
+    // a Quack app page, or "notice". A conversation and a ringing timer are drawn over any page
     // and leave it as it was.
     in-out property <string> page: "home";
-    // Where Settings → Language goes back to: Quack Settings, or the page that opened it.
-    in-out property <string> language-back: "quack-settings";
-    // Where "back" goes from Ricordi and Spesa: the page they were opened from.
+    // Where "back" goes from Settings → Home Assistant: the page it was opened from.
     in-out property <string> page-back: "home";
-    // A dialog over the desk: "", "suspend", "new-timer", "new-alarm", "clear", "forget".
+    // A dialog over the desk: "", "new-timer", "new-alarm", "clear", "unlink", "photo-delete".
     in-out property <string> dialog: "";
     // Kept for the body (Settings open = the settings page).
     in-out property <bool> settings-open: false;
@@ -1180,8 +912,6 @@ export component CompanionWindow inherits Window {
     in property <string> temperature: "14°";
     // The middle band of the home: at most three, the most urgent first.
     in property <[CardRow]> cards: [{ kind: "timer", title: "Pasta", left: "07:42", remaining: 0.77 }];
-    // Home Assistant is not connected (the HA action is dimmed; a status card says so).
-    in property <bool> offline: false;
     // Start-up: the character's loading animation, its name, "Starting…"; no clock.
     in property <bool> starting: false;
     // Nothing moves by itself (the golden screenshots): the start-up line, the ringing ring, the music notes.
@@ -1219,23 +949,6 @@ export component CompanionWindow inherits Window {
     in property <[string]> day-letters: ["M", "T", "W", "T", "F", "S", "S"];
     // A timer or alarm just removed: the chip with "Undo" for 5 s ("" = none).
     in property <string> undo-text: "";
-    // Altro: what is going on in each place.
-    in property <string> tile-chat: "";
-    in property <string> tile-timers: "";
-    in property <string> tile-settings: "";
-    // What the cloud services cost, roughly: the Home Assistant page's row ("Consumo IA",
-    // "oggi ~0.08 $ · mese ~1.4 $"; "" until there is something to count) and its page.
-    in property <string> usage-label: "";
-    in property <string> usage-line: "";
-    in property <string> usage-today-label: "";
-    in property <string> usage-today: "";
-    in property <string> usage-month: "";
-    in property <string> usage-detail: "";
-    in property <string> usage-chart-label: "";
-    in property <string> usage-max: "";
-    in property <string> usage-note: "";
-    in property <bool> usage-precise: false;
-    in property <[UsageBar]> usage-bars: [];
     // Music (AirPlay later): nothing plays yet, so its tile, card and page stay hidden.
     in property <bool> music-playing: false;
     // The music page's spectrum: band levels and their falling peaks, 0..1, low bands first.
@@ -1270,30 +983,6 @@ export component CompanionWindow inherits Window {
     in property <float> mirror-freeze: -1;
     // The character's face (the conversation bar over the mirrored video).
     in property <image> face;
-    // Memories (home-companion-brain): present = its control socket answers (the tile, the row).
-    in property <bool> brain-present: false;
-    in property <string> memories-status: "";
-    // The line on what reaches the assistant, the note on the facts over the budget ("" = none).
-    in property <string> memories-sent: "";
-    in property <string> memories-more: "";
-    // What Alfred knows, in the order the assistant reads it; what was heard once, to confirm.
-    in property <[MemoryRow]> memory-rows: [];
-    in property <[MemoryRow]> confirm-rows: [];
-    in property <[JobRow]> job-rows: [];
-    // The shopping list (`[lists] shopping`): on = configured; its open items.
-    in property <bool> shopping-on: false;
-    in property <[ShopRow]> shop-rows: [];
-    in property <string> tile-shopping: "";
-    // v0.2 ha: the weather page (its icon's path data, today's range, the forecast), the page
-    // choosing lists and calendars, and the calendar events on the reminders page.
-    in property <string> weather-icon: "";
-    in property <string> weather-high: "";
-    in property <string> weather-low: "";
-    in property <[ForecastRow]> forecast-rows: [];
-    in property <[ChoiceRow]> choice-todo: [];
-    in property <[ChoiceRow]> choice-calendars: [];
-    in property <[JobRow]> event-rows: [];
-    callback choice-toggled(string);
     // Settings → Home Assistant: the checks, a status line, working, set up once.
     in property <[HaRow]> ha-rows: [];
     in property <string> ha-line: "";
@@ -1304,16 +993,7 @@ export component CompanionWindow inherits Window {
     // The run asked on the screen ended well: "All set" and an OK to close it.
     in property <bool> ha-done: false;
     in property <bool> ha-configured: false;
-    in property <bool> ha-linked: false;
-    // The choices of the Home Assistant page (the AI, speech-to-text, voice) and the open one.
-    in property <[PickRow]> ha-picks: [];
-    in property <string> ha-pick-title: "";
-    in property <string> ha-pick-hint: "";
-    in property <[ChoiceRow]> ha-pick-rows: [];
-    in property <string> tile-memories: "";
-    in property <string> tile-reminders: "";
     // Settings.
-    in property <string> language-name: "English";
     in property <string> brains: "Home Assistant";
     in property <string> ha-status: "";
     in property <string> version: "";
@@ -1374,8 +1054,6 @@ export component CompanionWindow inherits Window {
     in property <bool> mic-hud-shown: false;
     in property <bool> mic-hud-on: true;
     in property <string> mic-hud-text: "";
-    // "What to say" (Altro): the groups.
-    in property <[WhatRow]> what-rows: [];
     // The volume (percent) and whether its HUD is on screen (Rust hides it after 2 s).
     in property <int> volume: 40;
     // A change within the current volume band must not invalidate the SVG
@@ -1429,31 +1107,6 @@ export component CompanionWindow inherits Window {
     in property <string> camera-caption;
     in property <[image]> photo-thumbs: [];
     callback camera-shoot();
-    // Settings → Info, updates (update.rs): the version running, where updates come from, the
-    // last check, what is going on, and the install button's label ("" = nothing to install).
-    in property <string> update-facts;
-    in property <string> update-state;
-    in property <string> update-notes;
-    in property <string> update-sha;
-    in property <bool> update-attention: false;
-    in property <string> update-install;
-    in property <bool> update-busy: false;
-    // The confirmation before installing: the question and the bundle's SHA-256 to compare.
-    in property <[UpdateStep]> update-steps: [];
-    // Release candidates offered too (a switch on the page; kept in the user's settings).
-    in property <bool> update-switch-shown: false;
-    in property <bool> update-prerelease: false;
-    callback update-prerelease-changed(bool);
-    // How an update ended, over any page until OK (Andrea, 2026-11-16).
-    in property <string> update-result-title;
-    in property <string> update-result-text;
-    in property <bool> update-result-ok: true;
-    callback update-result-seen();
-    in property <float> update-progress: -1;
-    in property <string> update-question;
-    in property <string> update-confirm-text;
-    callback update-check();
-    callback update-install-clicked();
     callback photo-open(int);
     callback music-toggle();
     // A touch on the mirroring page: its controls come up (or stay) for a while.
@@ -1463,8 +1116,6 @@ export component CompanionWindow inherits Window {
     callback ready-dismissed();
     callback music-previous();
     callback message-ok(int);
-    callback language-chosen(string);
-    callback suspend-confirmed();
     // Timers and alarms by touch.
     callback timer-start(int);
     callback timer-pause(string);
@@ -1487,9 +1138,6 @@ export component CompanionWindow inherits Window {
     callback home-compact-changed(bool);
     callback wake-step-changed(int);
     callback setup-later();
-    // The first start: search Home Assistant again; one picked (its address).
-    callback find-search();
-    callback find-pick(string);
     // Settings → Home Assistant: "Set up" / "Check and repair", a row's "Repair", "Unlink".
     callback ha-check();
     callback ha-repair(string);
@@ -1497,17 +1145,6 @@ export component CompanionWindow inherits Window {
     callback ha-ok();
     // The failure's pop-up closed.
     callback ha-dismiss();
-    // A choice of the Home Assistant page opened (its kind), one picked (its id).
-    callback ha-pick(string);
-    callback ha-picked(string);
-    // Memories: delete one fact ("Wrong" too), confirm one ("Right"), forget everything
-    // (confirmed), cancel a reminder.
-    callback memory-delete(int);
-    callback memory-confirm(int);
-    callback memories-forget();
-    callback job-cancel(int);
-    // The shopping list: an item bought (ticked).
-    callback shop-done(string);
     // Keys + and - in the simulator: the volume keys (+1 up, -1 down).
     callback volume-key(int);
     // Key N in the simulator: hide or show the sample notifications.
@@ -2431,9 +2068,6 @@ export component CompanionWindow inherits Window {
                             root.page = "ha";
                         } else if (c.kind == "answer") {
                             root.page = "chat";
-                        } else if (c.kind == "shopping") {
-                            root.page-back = "home";
-                            root.page = "shopping";
                         } else if (c.kind == "alarm") {
                             root.page = "timers";
                         } else if (c.kind == "mirror") {
@@ -2441,9 +2075,6 @@ export component CompanionWindow inherits Window {
                         } else if (c.kind == "ready") {
                             root.ready-dismissed();
                             root.home-assistant-clicked();
-                        } else if (c.kind == "upcoming" || c.kind == "reminder") {
-                            root.page-back = "home";
-                            root.page = "reminders";
                         }
                     }
                 }
@@ -3435,182 +3066,6 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- "Altro": every place that is not alive right now, as tiles; Home Assistant stays in
-    // the left slot, where it is on the home.
-    if root.desk && root.desk-page == "altro": altro-page := Rectangle {
-        PageHeader {
-            x: Grid.col-x;
-            y: Grid.header-y;
-            title: root.t.more;
-            clock: root.clock;
-            back => {
-                root.page = "home";
-            }
-        }
-        // Two columns; five or six tiles: three rows of compact ones. Six at most: what plays
-        // gives its tile up when everything else is there (it has its card on the home).
-        // Seven or eight: four rows of dense ones.
-        property <int> n-fixed: 4 + (root.brain-present ? 2 : 0) + (root.shopping-on ? 1 : 0);
-        property <bool> music-tile: root.music-playing && self.n-fixed < 8;
-        property <int> n-tiles: self.n-fixed + (self.music-tile ? 1 : 0);
-        property <bool> compact: self.n-tiles > 4;
-        property <bool> dense: self.n-tiles > 6;
-        property <length> row-step: self.dense ? 124px : self.compact ? 160px : 220px;
-        // Two columns across the desk column.
-        property <length> tile-w: (Grid.col-width - 24px) / 2;
-        // The order of use (Andrea, 2026-11-14): what runs and comes due first (timers,
-        // reminders, what plays), then the lists (shopping, memories), then conversations and
-        // Home Assistant; Settings last, in the bottom right corner (a gap on its left when the
-        // count is odd).
-        property <int> i-timers: 0;
-        property <int> i-reminders: 1;
-        property <int> i-music: 1 + (root.brain-present ? 1 : 0);
-        property <int> i-shopping: self.i-music + (self.music-tile ? 1 : 0);
-        property <int> i-memories: self.i-shopping + (root.shopping-on ? 1 : 0);
-        property <int> i-chat: self.i-memories + (root.brain-present ? 1 : 0);
-        property <int> i-ha: self.i-chat + 1;
-        property <int> i-settings: self.n-tiles - 1 + mod(self.n-tiles, 2);
-        Tile {
-            x: Grid.col-x + mod(parent.i-chat, 2) * (parent.tile-w + 24px);
-            y: 128px + floor(parent.i-chat / 2) * parent.row-step;
-            width: parent.tile-w;
-            compact: parent.compact;
-            dense: parent.dense;
-            icon: Icons.forum-48;
-            label: root.t.conversations;
-            status: root.tile-chat;
-            clicked => {
-                root.page = "chat";
-            }
-        }
-        Tile {
-            x: Grid.col-x + mod(parent.i-timers, 2) * (parent.tile-w + 24px);
-            y: 128px + floor(parent.i-timers / 2) * parent.row-step;
-            width: parent.tile-w;
-            compact: parent.compact;
-            dense: parent.dense;
-            icon: Icons.timer-48;
-            label: root.t.timers-alarms;
-            status: root.tile-timers;
-            clicked => {
-                root.page = "timers";
-            }
-        }
-        if altro-page.music-tile: Tile {
-            x: Grid.col-x + mod(parent.i-music, 2) * (parent.tile-w + 24px);
-            y: 128px + floor(parent.i-music / 2) * parent.row-step;
-            width: parent.tile-w;
-            compact: parent.compact;
-            dense: parent.dense;
-            icon: Icons.music-note-48;
-            label: root.t.music;
-            status: root.music-title;
-            clicked => {
-                root.page = "music";
-            }
-        }
-        Tile {
-            x: Grid.col-x + mod(parent.i-settings, 2) * (parent.tile-w + 24px);
-            y: 128px + floor(parent.i-settings / 2) * parent.row-step;
-            width: parent.tile-w;
-            compact: parent.compact;
-            dense: parent.dense;
-            icon: Icons.cog-48;
-            label: root.t.settings;
-            status: root.tile-settings;
-            clicked => {
-                root.page = "quack-settings";
-            }
-        }
-        // Home Assistant: the setup's checks (linked), else the QR code.
-        Tile {
-            x: Grid.col-x + mod(parent.i-ha, 2) * (parent.tile-w + 24px);
-            y: 128px + floor(parent.i-ha / 2) * parent.row-step;
-            width: parent.tile-w;
-            compact: parent.compact;
-            dense: parent.dense;
-            icon: Icons.view-dashboard-48;
-            label: "Home Assistant";
-            status: root.ha-status;
-            clicked => {
-                root.page-back = "altro";
-                root.page = root.ha-linked ? "ha" : "setup";
-            }
-        }
-        if root.brain-present: Tile {
-            x: Grid.col-x + mod(parent.i-memories, 2) * (parent.tile-w + 24px);
-            y: 128px + floor(parent.i-memories / 2) * parent.row-step;
-            width: parent.tile-w;
-            compact: parent.compact;
-            dense: parent.dense;
-            icon: Icons.brain-48;
-            label: root.t.memories;
-            status: root.tile-memories;
-            clicked => {
-                root.page-back = "altro";
-                root.page = "memories";
-            }
-        }
-        if root.brain-present: Tile {
-            x: Grid.col-x + mod(parent.i-reminders, 2) * (parent.tile-w + 24px);
-            y: 128px + floor(parent.i-reminders / 2) * parent.row-step;
-            width: parent.tile-w;
-            compact: parent.compact;
-            dense: parent.dense;
-            icon: Icons.calendar-clock-48;
-            label: root.t.reminders;
-            status: root.tile-reminders;
-            clicked => {
-                root.page-back = "altro";
-                root.page = "reminders";
-            }
-        }
-        if root.shopping-on: Tile {
-            x: Grid.col-x + mod(parent.i-shopping, 2) * (parent.tile-w + 24px);
-            y: 128px + floor(parent.i-shopping / 2) * parent.row-step;
-            width: parent.tile-w;
-            compact: parent.compact;
-            dense: parent.dense;
-            icon: Icons.cart-48;
-            label: root.t.shopping;
-            status: root.tile-shopping;
-            clicked => {
-                root.page-back = "altro";
-                root.page = "shopping";
-            }
-        }
-        BareButton {
-            x: root.slot-left;
-            y: Grid.band-y;
-            icon: Icons.view-dashboard-48;
-            label: root.t.ha-short;
-            enabled: !root.offline;
-            clicked => {
-                root.home-assistant-clicked();
-            }
-        }
-        PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
-            icon: Icons.microphone-44;
-            label: root.t.talk;
-            clicked => {
-                root.talk-clicked();
-            }
-        }
-        // What the user can say (its own page).
-        BareButton {
-            x: root.slot-right;
-            y: Grid.band-y;
-            icon: Icons.account-voice-48;
-            label: root.t.what-short;
-            clicked => {
-                root.page-back = "altro";
-                root.page = "what";
-            }
-        }
-    }
-
     // ---- The camera: the live picture as a mirror in the column (Alfred stays on his third),
     // a countdown over it, Shoot in the middle of the band, the gallery on its left. The photo
     // just taken shows in the same frame for a moment, its line on it.
@@ -3745,88 +3200,6 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- What to say: the groups of things the character does, with sentences to try.
-    if root.desk && root.desk-page == "what": Rectangle {
-        PageHeader {
-            x: Grid.col-x;
-            y: Grid.header-y;
-            title: root.t.what-title;
-            clock: root.clock;
-            back => {
-                root.page = root.page-back;
-            }
-        }
-        Text {
-            x: Grid.col-x;
-            y: Grid.page-y;
-            width: Grid.col-width;
-            text: root.t.what-intro;
-            font-size: 24px;
-            color: Theme.text-2;
-            overflow: elide;
-        }
-        what-flick := Flickable {
-            x: Grid.col-x;
-            y: Grid.page-y + 44px;
-            width: Grid.col-width;
-            // To the page band's end (608), clear of the action band.
-            height: Grid.page-y + Grid.page-height - self.y;
-            content-height: what-list.preferred-height;
-            what-list := VerticalLayout {
-                spacing: 18px;
-                for g in root.what-rows: HorizontalLayout {
-                    spacing: 20px;
-                    Rectangle {
-                        width: 32px;
-                        Icon {
-                            y: 2px;
-                            width: 32px;
-                            height: 32px;
-                            color: Theme.accent;
-                            source: g.icon == "timer" ? Icons.timer-32
-                                : g.icon == "alarm" ? Icons.alarm-32
-                                : g.icon == "calendar-clock" ? Icons.calendar-clock-32
-                                : g.icon == "cart" ? Icons.cart-32
-                                : g.icon == "view-dashboard" ? Icons.view-dashboard-32
-                                : g.icon == "music-note" ? Icons.music-note-32
-                                : Icons.weather-night-32;
-                        }
-                    }
-                    VerticalLayout {
-                        spacing: 4px;
-                        Text {
-                            text: g.title;
-                            font-size: 28px;
-                            color: Theme.text;
-                        }
-                        Text {
-                            text: g.examples;
-                            font-size: 24px;
-                            color: Theme.text-2;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-            }
-        }
-        ScrollFade {
-            x: Grid.col-x;
-            y: what-flick.y + what-flick.height - self.height;
-            width: Grid.col-width;
-            more: what-flick.content-height > what-flick.height + 1px
-                && what-flick.content-y > what-flick.height - what-flick.content-height + 1px;
-        }
-        PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
-            icon: Icons.microphone-44;
-            label: root.t.talk;
-            clicked => {
-                root.talk-clicked();
-            }
-        }
-    }
-
     // ---- Conversations: what was said, newest at the bottom; it scrolls inside the middle band.
     if root.chat-page-shown: chat-page := Rectangle {
         property <length> margin: 48px;
@@ -3840,7 +3213,7 @@ export component CompanionWindow inherits Window {
             title: root.t.conversations;
             clock: root.clock;
             back => {
-                root.page = "altro";
+                root.page = "home";
             }
         }
         if root.chat.length == 0: Text {
@@ -4113,53 +3486,12 @@ export component CompanionWindow inherits Window {
                     color: Theme.text-2;
                     wrap: word-wrap;
                 }
-                if root.ha-picks.length > 0: Group {
-                    height: root.ha-picks.length * 76px;
-                    for r[i] in root.ha-picks: Row {
-                        y: i * 76px;
-                        width: parent.width;
-                        first: i == 0;
-                        label: r.label;
-                        value: r.value;
-                        clicked => {
-                            if !root.ha-busy {
-                                root.ha-pick(r.id);
-                            }
-                        }
-                    }
-                }
-                if root.usage-line != "": Group {
-                    height: 76px;
-                    Row {
-                        width: parent.width;
-                        first: true;
-                        icon: Icons.brain-28;
-                        label: root.usage-label;
-                        value: root.usage-line;
-                        clicked => {
-                            // Its back goes to "ha" by itself: page-back stays where the HA page came from.
-                            root.page = "usage";
-                        }
-                    }
-                }
                 for r in root.ha-rows: HaCheck {
                     check: r;
                     repair-label: root.t.ha-repair;
                     enabled: !root.ha-busy;
                     repair => {
                         root.ha-repair(r.id);
-                    }
-                }
-                if root.ha-configured: Group {
-                    height: 76px;
-                    Row {
-                        width: parent.width;
-                        first: true;
-                        icon: Icons.view-dashboard-28;
-                        label: root.t.ha-lists;
-                        clicked => {
-                            root.page = "ha-lists";
-                        }
                     }
                 }
             }
@@ -4196,137 +3528,6 @@ export component CompanionWindow inherits Window {
                 } else if !root.ha-busy {
                     root.ha-check();
                 }
-            }
-        }
-    }
-
-    // ---- Home Assistant → the AI's use: today large, this month, the last 30 days, and where the
-    // numbers come from (an estimate of the body, or the integration that counts them).
-    if root.desk && root.desk-page == "usage": Rectangle {
-        PageHeader {
-            x: Grid.col-x;
-            y: Grid.header-y;
-            title: root.usage-label;
-            clock: root.clock;
-            back => {
-                root.page = "ha";
-            }
-        }
-        SectionTitle {
-            x: Grid.col-x + 8px;
-            y: Grid.page-y;
-            text: root.usage-today-label;
-        }
-        Text {
-            x: Grid.col-x;
-            y: Grid.page-y + 36px;
-            text: root.usage-today;
-            font-family: "Inter Tnum";
-            font-size: 96px;
-            font-weight: 300;
-            color: Theme.text;
-        }
-        Text {
-            x: Grid.col-x + 8px;
-            y: Grid.page-y + 156px;
-            text: root.usage-month;
-            font-family: "Inter Tnum";
-            font-size: 24px;
-            color: Theme.text-2;
-        }
-        if root.usage-detail != "": Text {
-            x: Grid.col-x + 8px;
-            y: Grid.page-y + 190px;
-            width: Grid.col-width - 16px;
-            text: root.usage-detail;
-            font-family: "Inter Tnum";
-            font-size: 20px;
-            color: Theme.text-3;
-            overflow: elide;
-        }
-        // The last 30 days: thin bars on a baseline, today gold, the tallest day's amount on a
-        // faint top line, the day of the month under today and every week before it.
-        chart := Rectangle {
-            x: Grid.col-x + 8px;
-            y: Grid.page-y + 236px;
-            width: Grid.col-width - 16px;
-            height: 268px;
-            property <length> top: 72px;
-            property <length> plot-h: 156px;
-            property <length> step: self.width / max(1, root.usage-bars.length);
-            property <length> bar-w: min(10px, self.step * 0.5);
-            SectionTitle {
-                x: 0;
-                y: 0;
-                text: root.usage-chart-label;
-            }
-            if root.usage-max != "": Rectangle {
-                y: chart.top;
-                height: 1px;
-                background: Theme.line.with-alpha(0.6);
-            }
-            if root.usage-max != "": Text {
-                x: parent.width - self.width;
-                y: chart.top - 26px;
-                text: root.usage-max;
-                font-family: "Inter Tnum";
-                font-size: 20px;
-                color: Theme.text-3;
-            }
-            Rectangle {
-                y: chart.top + chart.plot-h;
-                height: 2px;
-                background: Theme.line;
-            }
-            for b[i] in root.usage-bars: Rectangle {
-                x: i * chart.step;
-                y: chart.top;
-                width: chart.step;
-                height: chart.plot-h + 40px;
-                property <bool> today: i == root.usage-bars.length - 1;
-                if b.height > 0: Rectangle {
-                    x: (parent.width - chart.bar-w) / 2;
-                    y: chart.plot-h - self.height;
-                    width: chart.bar-w;
-                    height: max(3px, chart.plot-h * b.height);
-                    border-radius: chart.bar-w / 2;
-                    background: parent.today ? Theme.accent : Theme.text-3.with-alpha(0.55);
-                }
-                if b.label != "": Text {
-                    x: (parent.width - self.width) / 2;
-                    y: chart.plot-h + 10px;
-                    text: b.label;
-                    font-family: "Inter Tnum";
-                    font-size: 20px;
-                    color: parent.today ? Theme.accent : Theme.text-3;
-                }
-            }
-        }
-        // Where the numbers come from: the way to precise ones, or that they are.
-        Text {
-            x: Grid.col-x + 8px;
-            y: chart.y + chart.height + 8px;
-            width: Grid.col-width - 16px;
-            text: root.usage-note;
-            font-size: 20px;
-            color: root.usage-precise ? Theme.text-3 : Theme.text-2;
-            wrap: word-wrap;
-        }
-    }
-
-    // ---- Home Assistant → one choice (the AI, speech-to-text, voice): a tap picks, back to the page.
-    if root.desk && root.desk-page == "ha-pick": Rectangle {
-        PickPage {
-            title: root.ha-pick-title;
-            clock: root.clock;
-            hint: root.ha-pick-hint;
-            rows: root.ha-pick-rows;
-            back => {
-                root.page = "ha";
-            }
-            picked(id) => {
-                root.page = "ha";
-                root.ha-picked(id);
             }
         }
     }
@@ -4370,502 +3571,9 @@ export component CompanionWindow inherits Window {
                 root.quack-weather-engaged();
             }
         }
-        if !root.quack-weather-ready: WeatherPage {
-            title: root.t.weather-title;
-            clock: root.clock;
-            icon: root.weather-icon;
-            temperature: root.temperature;
-            condition: root.weather-condition;
-            high: root.weather-high;
-            low: root.weather-low;
-            forecast-title: root.t.weather-forecast;
-            empty: root.t.weather-no-forecast;
-            rows: root.forecast-rows;
-            back => {
-                root.page = "home";
-            }
-        }
-        if !root.quack-weather-ready: PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
-            icon: Icons.microphone-44;
-            label: root.t.talk;
-            clicked => {
-                root.talk-clicked();
-            }
-        }
-    }
-
-    // ---- Home Assistant → Lists and calendars: which ones the screen (and the brain) use.
-    if root.desk && root.desk-page == "ha-lists": Rectangle {
-        ListsPage {
-            title: root.t.lists-title;
-            clock: root.clock;
-            hint: root.t.lists-hint;
-            todo-title: root.t.lists-todo;
-            calendars-title: root.t.lists-calendars;
-            empty: root.t.lists-empty;
-            todo: root.choice-todo;
-            calendars: root.choice-calendars;
-            back => {
-                root.page = "ha";
-            }
-            toggled(id) => {
-                root.choice-toggled(id);
-            }
-        }
-        PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
-            icon: Icons.microphone-44;
-            label: root.t.talk;
-            clicked => {
-                root.talk-clicked();
-            }
-        }
-    }
-
-    // ---- Memories (home-companion-brain): what Alfred heard once, to confirm (Right / Wrong), then what he
-    // knows (in the order the assistant reads it, each deletable); "Dimentica tutto" in the action band.
-    if root.desk && root.desk-page == "memories": Rectangle {
-        PageHeader {
-            x: Grid.col-x;
-            y: Grid.header-y;
-            title: root.t.memories;
-            clock: root.clock;
-            back => {
-                root.page = root.page-back;
-            }
-        }
-        mem-flick := Flickable {
-            x: Grid.col-x;
-            y: Grid.page-y;
-            width: Grid.col-width;
-            height: Grid.page-height;
-            content-height: max(self.height, mem-col.preferred-height);
-            mem-col := VerticalLayout {
-                alignment: start;
-                spacing: 8px;
-                Text {
-                    text: root.memories-status;
-                    font-size: 20px;
-                    color: Theme.text-3;
-                    wrap: word-wrap;
-                }
-                if root.confirm-rows.length > 0: SectionTitle {
-                    text: root.t.memories-confirm;
-                }
-                for m in root.confirm-rows: ConfirmRow {
-                    text: m.text;
-                    detail: m.date;
-                    right: root.t.memories-right;
-                    wrong: root.t.memories-wrong;
-                    confirm => {
-                        root.memory-confirm(m.id);
-                    }
-                    reject => {
-                        root.memory-delete(m.id);
-                    }
-                }
-                if root.memory-rows.length > 0: SectionTitle {
-                    text: root.t.memories-about;
-                }
-                if root.memory-rows.length > 0 && root.memories-sent != "": Text {
-                    text: root.memories-sent;
-                    font-size: 20px;
-                    color: Theme.text-3;
-                    wrap: word-wrap;
-                }
-                for m in root.memory-rows: DeletableRow {
-                    text: m.text;
-                    detail: m.date;
-                    dim: m.dim;
-                    ask: root.t.delete-question;
-                    delete => {
-                        root.memory-delete(m.id);
-                    }
-                }
-                if root.memory-rows.length > 0 && root.memories-more != "": Text {
-                    text: root.memories-more;
-                    font-size: 20px;
-                    color: Theme.text-3;
-                    wrap: word-wrap;
-                }
-                if root.brain-present && root.memory-rows.length == 0 && root.confirm-rows.length == 0: Text {
-                    height: 120px;
-                    text: root.t.memories-empty;
-                    font-size: 24px;
-                    color: Theme.text-3;
-                    vertical-alignment: center;
-                    wrap: word-wrap;
-                }
-            }
-        }
-        ScrollFade {
-            x: Grid.col-x;
-            y: mem-flick.y + mem-flick.height - self.height;
-            width: Grid.col-width;
-            more: mem-flick.content-height > mem-flick.height + 1px
-                && mem-flick.content-y > mem-flick.height - mem-flick.content-height + 1px;
-        }
-        PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
-            icon: Icons.microphone-44;
-            label: root.t.talk;
-            clicked => {
-                root.talk-clicked();
-            }
-        }
-        BareButton {
-            x: root.slot-right;
-            y: Grid.band-y;
-            icon: Icons.delete-48;
-            label: root.t.forget-all;
-            enabled: root.brain-present && (root.memory-rows.length > 0 || root.confirm-rows.length > 0);
-            clicked => {
-                root.dialog = "forget";
-            }
-        }
-    }
-
-    // ---- Promemoria: home-companion-brain's reminders still to come (a reminder is not a memory, nor a timer
-    // or an alarm: its own page), soonest first; a row asks before it is deleted.
-    if root.desk && root.desk-page == "reminders": Rectangle {
-        PageHeader {
-            x: Grid.col-x;
-            y: Grid.header-y;
-            title: root.t.reminders;
-            clock: root.clock;
-            back => {
-                root.page = root.page-back;
-            }
-        }
-        Flickable {
-            x: Grid.col-x;
-            y: Grid.page-y;
-            width: Grid.col-width;
-            height: Grid.page-height;
-            content-height: max(self.height, rem-col.preferred-height);
-            rem-col := VerticalLayout {
-                alignment: start;
-                spacing: 8px;
-                for j in root.job-rows: DeletableRow {
-                    text: j.text;
-                    detail: j.when;
-                    ask: root.t.delete-question;
-                    delete => {
-                        root.job-cancel(j.id);
-                    }
-                }
-                if root.event-rows.length > 0: SectionTitle {
-                    text: root.t.calendar-events;
-                }
-                for e in root.event-rows: EventRow {
-                    text: e.text;
-                    detail: e.when;
-                }
-                if root.job-rows.length == 0 && root.event-rows.length == 0: Text {
-                    height: 120px;
-                    text: root.t.reminders-empty;
-                    font-size: 24px;
-                    color: Theme.text-3;
-                    vertical-alignment: center;
-                    wrap: word-wrap;
-                }
-            }
-        }
-        PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
-            icon: Icons.microphone-44;
-            label: root.t.talk;
-            clicked => {
-                root.talk-clicked();
-            }
-        }
-    }
-
-    // ---- The shopping list (Home Assistant's `todo` entity): open items, a tap ticks one.
-    if root.desk && root.desk-page == "shopping": Rectangle {
-        PageHeader {
-            x: Grid.col-x;
-            y: Grid.header-y;
-            title: root.t.shopping;
-            clock: root.clock;
-            back => {
-                root.page = root.page-back;
-            }
-        }
-        if root.shop-rows.length == 0: Text {
-            x: Grid.col-x;
-            y: Grid.page-y;
-            width: Grid.col-width;
-            height: Grid.page-height;
-            text: root.t.shopping-empty;
-            font-size: 24px;
-            color: Theme.text-3;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-        Flickable {
-            x: Grid.col-x;
-            y: Grid.page-y;
-            width: Grid.col-width;
-            height: Grid.page-height;
-            content-height: max(self.height, shop-col.preferred-height);
-            shop-col := VerticalLayout {
-                alignment: start;
-                spacing: 8px;
-                for item in root.shop-rows: VerticalLayout {
-                    if item.uid == "": SectionTitle {
-                        text: item.text;
-                    }
-                    if item.uid != "": ShopItem {
-                        text: item.text;
-                        done => {
-                            root.shop-done(item.uid);
-                        }
-                    }
-                }
-            }
-        }
-        PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
-            icon: Icons.microphone-44;
-            label: root.t.talk;
-            clicked => {
-                root.talk-clicked();
-            }
-        }
-    }
-
-    // ---- Settings → Language.
-    if root.desk && root.desk-page == "language": Rectangle {
-        PageHeader {
-            x: Grid.col-x;
-            y: Grid.header-y;
-            title: root.t.language;
-            clock: root.clock;
-            back => {
-                root.page = root.language-back;
-            }
-        }
-        Group {
-            x: Grid.col-x;
-            y: Grid.page-y + 16px;
-            width: Grid.col-width;
-            height: root.languages.length * 76px;
-            for l[i] in root.languages: Row {
-                y: i * 76px;
-                width: parent.width;
-                first: i == 0;
-                kind: "check";
-                label: l.name;
-                on: l.selected;
-                clicked => {
-                    root.language-chosen(l.code);
-                    root.page = root.language-back;
-                }
-            }
-        }
     }
 
     // ---- Settings → Screen: the night hours.
-    // ---- Settings → Info: updates. What is going on, the facts in one small line, the release
-    // notes of a newer version, its SHA-256 in small (for whoever wants to compare it).
-    if root.desk && root.desk-page == "update": Rectangle {
-        PageHeader {
-            x: Grid.col-x;
-            y: Grid.header-y;
-            title: root.t.update-title;
-            clock: root.clock;
-            back => {
-                root.page = "quack-settings";
-            }
-        }
-        update-state-text := Text {
-            x: Grid.col-x;
-            y: Grid.page-y;
-            width: Grid.col-width;
-            text: root.update-state;
-            font-size: 26px;
-            color: root.update-attention ? Theme.accent : Theme.text;
-            wrap: word-wrap;
-        }
-        // Under the line above, however many lines it takes.
-        update-facts-text := Text {
-            x: Grid.col-x;
-            y: update-state-text.y + update-state-text.preferred-height + 6px;
-            width: Grid.col-width;
-            text: root.update-facts;
-            font-size: 18px;
-            color: Theme.text-3;
-            overflow: elide;
-        }
-        // Release candidates too: a switch under the facts (not while an install runs).
-        property <bool> update-switch-on: root.update-switch-shown && root.update-steps.length == 0;
-        update-switch := Group {
-            x: Grid.col-x;
-            y: update-facts-text.y + update-facts-text.preferred-height + 16px;
-            width: Grid.col-width;
-            height: parent.update-switch-on ? 76px : 0px;
-            visible: parent.update-switch-on;
-            Row {
-                y: 0;
-                width: parent.width;
-                first: true;
-                kind: "toggle";
-                icon: Icons.information-28;
-                label: root.t.update-prerelease;
-                on: root.update-prerelease;
-                toggled(v) => {
-                    root.update-prerelease-changed(v);
-                }
-            }
-        }
-        // An install under way: its steps, each with its sign; the one under way turns, the
-        // download has its bar.
-        if root.update-steps.length > 0: Rectangle {
-            x: Grid.col-x;
-            y: update-facts-text.y + update-facts-text.preferred-height + 16px;
-            width: Grid.col-width;
-            height: root.update-steps.length * 76px + 16px;
-            border-radius: 16px;
-            background: Theme.surface;
-            for st[i] in root.update-steps: Rectangle {
-                y: 8px + i * 76px;
-                height: 76px;
-                width: parent.width;
-                // The sign: done, under way (turning), to do, failed.
-                if st.state == "done": Icon {
-                    x: 24px;
-                    y: 22px;
-                    width: 32px;
-                    height: 32px;
-                    source: Icons.check-circle-32;
-                    color: Theme.accent;
-                }
-                if st.state == "now": Icon {
-                    x: 26px;
-                    y: 24px;
-                    width: 28px;
-                    height: 28px;
-                    source: Icons.sync-28;
-                    color: Theme.text;
-                    transform-rotation: -mod(animation-tick() / 1ms, 1400) / 1400 * 360deg;
-                }
-                if st.state == "todo": Rectangle {
-                    x: 32px;
-                    y: 30px;
-                    width: 16px;
-                    height: 16px;
-                    border-radius: 8px;
-                    border-width: 2px;
-                    border-color: Theme.text-3;
-                }
-                if st.state == "failed": Icon {
-                    x: 24px;
-                    y: 22px;
-                    width: 32px;
-                    height: 32px;
-                    source: Icons.alert-circle-32;
-                    color: Theme.danger;
-                }
-                Text {
-                    x: 80px;
-                    y: st.detail != "" ? 12px : 0px;
-                    width: parent.width - 104px;
-                    height: st.detail != "" ? 30px : parent.height;
-                    text: st.label;
-                    font-size: 22px;
-                    color: st.state == "todo" ? Theme.text-3 : st.state == "failed" ? Theme.danger : Theme.text;
-                    vertical-alignment: center;
-                }
-                if st.detail != "": Text {
-                    x: 80px;
-                    y: 42px;
-                    width: parent.width - 104px - (st.state == "now" && i == 0 && root.update-progress >= 0 ? 280px : 0px);
-                    text: st.detail;
-                    font-size: 17px;
-                    color: Theme.text-2;
-                    overflow: elide;
-                }
-                // The download's bar, on the right of its detail.
-                if st.state == "now" && i == 0 && root.update-progress >= 0: Rectangle {
-                    x: parent.width - 24px - 256px;
-                    y: 48px;
-                    width: 256px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Theme.surface-2;
-                    Rectangle {
-                        x: 0;
-                        width: parent.width * root.update-progress;
-                        height: parent.height;
-                        border-radius: 4px;
-                        background: Theme.accent;
-                    }
-                }
-            }
-        }
-        if root.update-steps.length == 0 && root.update-notes != "": Rectangle {
-            x: Grid.col-x;
-            y: update-switch.y + update-switch.height + (update-switch.height > 0 ? 16px : 0px);
-            width: Grid.col-width;
-            height: Grid.band-y - self.y - (root.update-sha != "" ? 48px : 16px);
-            border-radius: 16px;
-            background: Theme.surface;
-            clip: true;
-            Flickable {
-                x: 20px;
-                y: 16px;
-                width: parent.width - 40px;
-                height: parent.height - 32px;
-                viewport-height: notes-text.preferred-height;
-                notes-text := Text {
-                    width: parent.width;
-                    text: root.update-notes;
-                    font-size: 20px;
-                    color: Theme.text-2;
-                    wrap: word-wrap;
-                }
-            }
-        }
-        if root.update-sha != "": Text {
-            x: Grid.col-x;
-            y: Grid.band-y - 36px;
-            width: Grid.col-width;
-            text: "SHA-256  " + root.update-sha;
-            font-size: 15px;
-            color: Theme.text-3;
-            overflow: elide;
-        }
-        // In the middle alone; on the left when Install takes the middle.
-        BareButton {
-            x: root.update-install != "" ? root.slot-left : root.slot-mid;
-            y: Grid.band-y;
-            icon: Icons.refresh-48;
-            label: root.t.update-check;
-            enabled: !root.update-busy;
-            clicked => {
-                root.update-check();
-            }
-        }
-        if root.update-install != "": PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
-            icon: Icons.download-44;
-            label: root.update-install;
-            enabled: !root.update-busy;
-            spinning: root.update-busy;
-            clicked => {
-                root.dialog = "update";
-            }
-        }
-    }
-
     if root.desk && root.desk-page == "screen": Rectangle {
         PageHeader {
             x: Grid.col-x;
@@ -5076,222 +3784,6 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- First start, 1: the language (none in the configuration, none chosen yet). The
-    // character on his stage, "Welcome" in each language, one big button per language named in
-    // itself; a tap applies it at once (as Settings → Language) and goes on.
-    if root.desk && root.desk-page == "welcome": Rectangle {
-        Text {
-            x: Grid.col-x;
-            y: 48px;
-            width: Grid.col-width;
-            text: root.welcome-title;
-            font-size: 48px;
-            color: Theme.text;
-            wrap: word-wrap;
-        }
-        Flickable {
-            x: Grid.col-x;
-            y: 200px;
-            width: Grid.col-width;
-            height: 776px - self.y;
-            content-height: max(self.height, welcome-col.preferred-height);
-            welcome-col := VerticalLayout {
-                alignment: start;
-                spacing: 16px;
-                for l in root.welcome-rows: Rectangle {
-                    height: 112px;
-                    border-radius: Grid.card-radius;
-                    background: welcome-touch.pressed ? Theme.surface-2 : Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.line;
-                    Icon {
-                        x: 34px;
-                        y: 42px;
-                        width: 28px;
-                        height: 28px;
-                        source: Icons.translate-28;
-                        color: Theme.accent;
-                    }
-                    Text {
-                        x: 88px;
-                        width: parent.width - 88px - 72px;
-                        height: parent.height;
-                        text: l.name;
-                        font-size: 34px;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    Icon {
-                        x: parent.width - 60px;
-                        y: 42px;
-                        width: 28px;
-                        height: 28px;
-                        source: Icons.chevron-right-28;
-                        color: Theme.text-3;
-                    }
-                    welcome-touch := TouchArea {
-                        clicked => {
-                            Feedback.tap();
-                            root.language-chosen(l.code);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // ---- First start, 2: Home Assistant (no address in the configuration, none picked yet),
-    // found on the network over mDNS (crates/home-companion/src/ha/discover.rs). One row per
-    // instance (its name and address); a tap saves it and the body restarts with it, then the
-    // QR link page follows. Band: the language · Search again (gold) · Later.
-    if root.desk && root.desk-page == "find-ha": Rectangle {
-        Text {
-            x: Grid.col-x;
-            y: 36px;
-            width: Grid.col-width;
-            text: root.t.find-title;
-            font-size: 34px;
-            color: Theme.text;
-        }
-        Text {
-            x: Grid.col-x;
-            y: 84px;
-            width: Grid.col-width;
-            text: root.find-state == "searching" ? root.t.find-searching
-                : root.find-state == "found" ? root.t.find-found
-                : root.find-state == "none" ? root.t.find-none : "";
-            font-size: 24px;
-            color: Theme.text-2;
-            overflow: elide;
-        }
-        if root.find-state == "searching": Rectangle {
-            x: Grid.col-cx - 120px;
-            y: 360px;
-            width: 240px;
-            height: 4px;
-            border-radius: 2px;
-            background: Theme.line;
-            clip: true;
-            Rectangle {
-                x: root.still ? 80px : (mod(animation-tick() / 1ms, 1400) / 1400) * (parent.width + self.width) - self.width;
-                width: 80px;
-                height: 4px;
-                border-radius: 2px;
-                background: Theme.accent;
-            }
-        }
-        if root.find-state == "found": Flickable {
-            x: Grid.col-x;
-            y: 140px;
-            width: Grid.col-width;
-            height: 600px - self.y;
-            content-height: max(self.height, found-group.height);
-            found-group := Group {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: root.find-rows.length * 104px;
-                for f[i] in root.find-rows: Rectangle {
-                    y: i * 104px;
-                    width: parent.width;
-                    height: 104px;
-                    background: found-touch.pressed ? Theme.surface-2 : transparent;
-                    if i > 0: Separator {
-                        y: 0;
-                        width: parent.width - 72px;
-                    }
-                    Icon {
-                        x: 24px;
-                        y: 22px;
-                        width: 28px;
-                        height: 28px;
-                        source: Icons.view-dashboard-28;
-                        color: Theme.accent;
-                    }
-                    Text {
-                        x: 72px;
-                        y: 16px;
-                        width: parent.width - 72px - 64px;
-                        text: f.name;
-                        font-size: 28px;
-                        color: Theme.text;
-                        overflow: elide;
-                    }
-                    Text {
-                        x: 72px;
-                        y: 56px;
-                        width: parent.width - 72px - 64px;
-                        text: f.url;
-                        font-size: 24px;
-                        color: Theme.text-2;
-                        overflow: elide;
-                    }
-                    Icon {
-                        x: parent.width - 52px;
-                        y: 38px;
-                        width: 28px;
-                        height: 28px;
-                        source: Icons.chevron-right-28;
-                        color: Theme.text-3;
-                    }
-                    found-touch := TouchArea {
-                        clicked => {
-                            Feedback.tap();
-                            root.find-pick(f.url);
-                        }
-                    }
-                }
-            }
-        }
-        if root.find-line != "": VerticalLayout {
-            x: Grid.col-x;
-            y: 140px;
-            width: Grid.col-width;
-            height: Grid.band-y - 160px;
-            alignment: start;
-            SetupRow {
-                icon: root.find-state == "saving" ? Icons.check-28 : Icons.information-28;
-                text: root.find-line;
-                color: root.find-state == "saving" ? Theme.accent : Theme.text-2;
-            }
-        }
-        BareButton {
-            x: root.slot-left;
-            y: Grid.band-y;
-            icon: Icons.translate-48;
-            label: root.language-name;
-            enabled: root.find-state != "saving";
-            clicked => {
-                root.language-back = "find-ha";
-                root.page = "language";
-            }
-        }
-        PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
-            spinning: root.find-state == "searching" && !root.still;
-            enabled: root.find-state == "found" || root.find-state == "none";
-            icon: Icons.refresh-44;
-            label: root.t.find-again;
-            clicked => {
-                root.find-search();
-            }
-        }
-        BareButton {
-            x: root.slot-right;
-            y: Grid.band-y;
-            icon: Icons.close-48;
-            label: root.t.later;
-            leaves: true;
-            enabled: root.find-state != "saving";
-            clicked => {
-                root.setup-later();
-                root.page = "home";
-            }
-        }
-    }
-
     // ---- Link Home Assistant (Settings → Home Assistant, or the first start without a token).
     // The code opens Home Assistant's authorisation page on the phone; once confirmed there, the
     // body gets its tokens (crates/home-companion/src/ha/link.rs).
@@ -5377,16 +3869,6 @@ export component CompanionWindow inherits Window {
                 icon: root.setup-linked ? Icons.check-28 : Icons.information-28;
                 text: root.setup-status;
                 color: root.setup-linked ? Theme.accent : Theme.danger;
-            }
-        }
-        BareButton {
-            x: root.slot-left;
-            y: Grid.band-y;
-            icon: Icons.translate-48;
-            label: root.language-name;
-            clicked => {
-                root.language-back = "setup";
-                root.page = "language";
             }
         }
         BareButton {
@@ -5492,54 +3974,13 @@ export component CompanionWindow inherits Window {
     // Clock, Voice Mode, or Apps so top-bar status chrome stays zero).
     if !CasaBridge.visible && root.mirror-t < 0.001 && !root.control-open && !root.starting
         && (root.ringing || root.noticing
-            || (root.desk && (root.desk-page == "setup" || root.desk-page == "welcome" || root.desk-page == "find-ha"))): CornerClock {
+            || (root.desk && root.desk-page == "setup")): CornerClock {
         x: root.portrait ? (root.width - 24px - self.width) : (Grid.col-x + Grid.col-width - self.width);
         y: Grid.header-y;
         clock: root.clock;
     }
 
     // ---- Dialogs on the desk.
-    if root.dialog == "suspend": Dialog {
-        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
-        icon: Icons.power-sleep-48;
-        title: root.t.suspend-question;
-        text: root.t.suspend-text;
-        cancel: root.t.cancel;
-        confirm: root.t.suspend;
-        answered(yes) => {
-            root.dialog = "";
-            if (yes) {
-                root.page = "home";
-                root.suspend-confirmed();
-            }
-        }
-    }
-    if root.dialog == "update-result": Dialog {
-        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
-        icon: root.update-result-ok ? Icons.check-circle-48 : Icons.alert-circle-64;
-        icon-color: root.update-result-ok ? Theme.accent : Theme.danger;
-        title: root.update-result-title;
-        text: root.update-result-text;
-        confirm: root.t.ok;
-        answered(yes) => {
-            root.dialog = "";
-            root.update-result-seen();
-        }
-    }
-    if root.dialog == "update": Dialog {
-        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
-        icon: Icons.download-44;
-        title: root.update-question;
-        text: root.update-confirm-text;
-        cancel: root.t.cancel;
-        confirm: root.update-install;
-        answered(yes) => {
-            root.dialog = "";
-            if (yes) {
-                root.update-install-clicked();
-            }
-        }
-    }
     if root.dialog == "photo-delete": Dialog {
         centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         icon: Icons.delete-48;
@@ -5563,20 +4004,6 @@ export component CompanionWindow inherits Window {
             root.dialog = "";
             if (yes) {
                 root.ha-unlink();
-            }
-        }
-    }
-    if root.dialog == "forget": Dialog {
-        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
-        icon: Icons.delete-48;
-        title: root.t.forget-question;
-        text: root.t.forget-text;
-        cancel: root.t.cancel;
-        confirm: root.t.forget-all;
-        answered(yes) => {
-            root.dialog = "";
-            if (yes) {
-                root.memories-forget();
             }
         }
     }
@@ -6192,7 +4619,7 @@ export component CompanionWindow inherits Window {
     // pop-up with a turning icon over the page, nothing to touch until it is done.
     // ---- Home Assistant's setup ended badly: its reason, until OK.
     // Its end: "All set" (done) with the gold check, or what went wrong in red.
-    if !root.ha-busy && root.ha-line != "" && root.desk && (root.desk-page == "ha" || root.desk-page == "ha-pick"): Dialog {
+    if !root.ha-busy && root.ha-line != "" && root.desk && root.desk-page == "ha": Dialog {
         centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         icon: root.ha-done ? Icons.check-circle-48 : Icons.alert-circle-64;
         icon-color: root.ha-done ? Theme.accent : Theme.danger;
@@ -6203,7 +4630,7 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.ha-popup && root.desk && (root.desk-page == "ha" || root.desk-page == "ha-pick"): Dialog {
+    if root.ha-popup && root.desk && root.desk-page == "ha": Dialog {
         centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         icon: Icons.refresh-44;
         spinning: true;

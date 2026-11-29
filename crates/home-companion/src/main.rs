@@ -97,10 +97,7 @@ fn main() -> ExitCode {
         Command::WebLogin => home_companion::ui::webview::login_line(&cfg).map(|l| println!("{l}")),
         Command::WebUrl => home_companion::ui::webview::configured_page(&cfg)
             .map(|l| println!("{l}")),
-        Command::HaSetup {
-            ref action,
-            ref row,
-        } => subcommands::ha_setup(&cfg, action, row.as_deref()),
+        Command::HaSetup { ref action } => subcommands::ha_setup(&cfg, action),
         Command::AudioProbe => subcommands::audio_probe(&cfg),
         Command::PresenceProbe {
             vcnl4200,
@@ -210,8 +207,6 @@ fn run(a: &args::Args, cfg: Config, first: home_companion::settings::FirstStart)
         ha_linked: cfg.ha_linked(),
         ha_host: cfg.ha_host(),
         setup_at_start: matches!(kind, Kind::Gpu | Kind::Software),
-        update: (a.state.is_none() && matches!(kind, Kind::Gpu | Kind::Software))
-            .then(|| cfg.update.clone()),
         quack_managed_character,
         first_start: first,
         link: (a.state.is_none() && !cfg.home_assistant.url.is_empty()).then(|| {
@@ -520,7 +515,6 @@ fn go<S: Screen>(
         fps: cfg.ui.fps,
         screenshot_dir: cfg.ui.screenshot_dir.clone().into(),
         sounds_dir: Some(std::path::Path::new(&cfg.character.dir).join("sounds")),
-        usage_prices: cfg.usage,
         aec_enabled: cfg.audio.aec,
         ..Default::default()
     };
@@ -737,26 +731,16 @@ fn go<S: Screen>(
         }
     });
 
-    // Cards and shopping lists from Home Assistant (one WebSocket connection, its own thread):
-    // the lists the user chose on the screen, else `[lists] shopping`, else every `todo.*`.
-    let settings_lists = Settings::in_dir(&cfg.state_dir()).lists();
-    let hub_lists = if !settings_lists.is_empty() {
-        settings_lists
-    } else if !cfg.lists.shopping.is_empty() {
-        vec![cfg.lists.shopping.clone()]
-    } else {
-        Vec::new()
-    };
+    // Cards and screen events from Home Assistant (one WebSocket connection, its own thread).
     let hub = (a.state.is_none() && !cfg.home_assistant.url.is_empty())
         .then(|| {
             let hc = home_companion::ha::hub::HubConfig {
                 url: cfg.home_assistant.url.clone(),
                 auth: std::sync::Arc::new(cfg.ha_auth()),
                 device: character.name.clone(),
-                lists: hub_lists.clone(),
             };
             match home_companion::ha::hub::spawn(hc, signals::stop_requested) {
-                Ok((rx, tx, _)) => Some((rx, tx, hub_lists)),
+                Ok((rx, tx, _)) => Some((rx, tx)),
                 Err(e) => {
                     log::warn!("Home Assistant hub thread: {e}");
                     None

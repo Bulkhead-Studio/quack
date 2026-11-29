@@ -25,14 +25,8 @@ use super::backlight::{Awake, Backlight, Fade, Levels, WakeSource};
 use super::cards::{self, Alive, CardWords};
 use super::house::{self, Dnd, HouseCards};
 use super::light::{Auto, Curve};
-use super::lists::{self, Choice, ShopList};
-use super::next;
-use super::{
-    AlarmLineView, MemoriesView, MemoryLine, MusicView, Screen, SettingsView, TimerLineView,
-    UpdateView,
-};
+use super::{AlarmLineView, MusicView, Screen, SettingsView, TimerLineView};
 use crate::alarms::Alarm;
-use super::next::Upcoming;
 use crate::core::{CoreEvent, MirrorInfo, Phase, UiCommand, UiEvent};
 use crate::ha::hub::{HubCmd, HubMsg};
 use crate::ha::weather::Weather;
@@ -143,115 +137,6 @@ fn word(t: &Locale, key: &str, name: &str) -> String {
     word_with_wake(t, key, name, None)
 }
 
-/// The note under the known facts: how many the assistant finds only when asked ("" = none).
-fn more_line(l: &Locale, over: usize) -> String {
-    match over {
-        0 => String::new(),
-        1 => l.text("memories_more_one").to_string(),
-        n => l.text("memories_more").replace("{n}", &n.to_string()),
-    }
-}
-
-/// The use of the AI in words: the Home Assistant page's row (today only) and the use page
-/// (today large, this month, one quiet line, the last days' bars, where the numbers come from).
-/// An estimate says so ("~", "estimated") and tells where precise numbers come from.
-fn usage_view(v: &crate::usage::View, text: impl Fn(&str) -> String) -> super::UsageView {
-    use crate::usage::{Source, amount};
-    let sep = match text("decimal_separator") {
-        s if s == "decimal_separator" => ".".to_string(),
-        s => s,
-    };
-    let precise = v.is_precise();
-    let money = |x: f64| amount(x, precise, &sep);
-    let key = |estimate: &str, exact: &str| text(if precise { exact } else { estimate });
-    let detail = match v.source {
-        Source::Estimate if v.today.questions > 0 => text("usage_detail")
-            .replace("{q}", &v.today.questions.to_string())
-            .replace(
-                "{stt}",
-                &format!("{:.1}", v.today.stt_seconds / 60.0).replace('.', &sep),
-            )
-            .replace(
-                "{tts}",
-                &format!("{:.1}", v.today.tts_seconds / 60.0).replace('.', &sep),
-            ),
-        Source::Estimate => String::new(),
-        Source::Precise { requests, tokens } => [
-            requests.map(|n| text("usage_requests").replace("{n}", &n.to_string())),
-            tokens.map(|n| text("usage_tokens").replace("{n}", &n.to_string())),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · "),
-    };
-    let max = v.days.iter().map(|d| d.1).fold(0.0f64, f64::max);
-    let n = v.days.len();
-    let bars = v
-        .days
-        .iter()
-        .enumerate()
-        .map(|(i, (day, cost))| {
-            // Today and every week before it.
-            let label = if (n - 1 - i) % 7 == 0 {
-                day.to_string()
-            } else {
-                String::new()
-            };
-            let h = if max > 0.0 { (cost / max) as f32 } else { 0.0 };
-            (label, h, money(*cost))
-        })
-        .collect();
-    super::UsageView {
-        label: text("usage_label"),
-        line: key("usage_line_estimate", "usage_line_precise")
-            .replace("{today}", &money(v.today_cost)),
-        today_label: key("usage_today_estimate", "usage_today"),
-        today: format!("{} $", money(v.today_cost)),
-        month: text("usage_month_line").replace("{month}", &money(v.month_cost)),
-        detail,
-        chart_label: text("usage_days"),
-        max: if max > 0.0 {
-            format!("{} $", money(max))
-        } else {
-            String::new()
-        },
-        bars,
-        // Where to get the integration on a line of its own (a link is not broken across lines).
-        note: if precise {
-            text("usage_source")
-        } else {
-            format!("{}\n{}", text("usage_hint"), crate::ha::usage::WHERE)
-        },
-        precise,
-    }
-}
-
-/// The choice rows of the Home Assistant page: (kind, label, the one in use) for each kind with
-/// something to choose between (two options or more); "—" when none is in use (the voice: the
-/// engine's own default).
-fn ha_picks(
-    c: &crate::ha::setup::Choices,
-    text: impl Fn(&str) -> String,
-) -> Vec<(String, String, String)> {
-    crate::ha::setup::CHOICES
-        .iter()
-        .filter(|k| c.of(k).len() >= 2)
-        .map(|k| {
-            let now = c.current_name(k);
-            (
-                k.to_string(),
-                text(&format!("ha_choice_{k}")),
-                match (now.is_empty(), *k) {
-                    (true, "voice") => text("ha_choice_voice_default"),
-                    (true, _) => "—".into(),
-                    _ => now,
-                },
-            )
-        })
-        .collect()
-}
-
 /// The body's words of a language (locales/<code>.toml).
 pub fn set_body_text<S: Screen>(app: &S, t: &Locale, name: &str) {
     set_body_text_with_wake(app, t, name, None);
@@ -297,14 +182,6 @@ pub fn set_language<S: Screen>(
     let text = locale::load_or_english(locales, lang).map_err(|e| e.join("; "))?;
     set_character(app, c, lang);
     set_body_text(app, &text, &c.name);
-    let rows: Vec<(String, String, bool)> = c
-        .languages()
-        .map(|code| {
-            let name = locale::load(locales, code).map_or_else(|_| code.to_uppercase(), |l| l.name);
-            (code.to_string(), name, code == lang)
-        })
-        .collect();
-    app.set_languages(&rows);
     Ok(text)
 }
 
@@ -389,9 +266,9 @@ pub struct Demo {
     pub phase: Phase,
     /// The volume HUD shown at this percentage (`--state volume`).
     pub volume: Option<u8>,
-    /// A desk page ("altro", "chat", "timers", "settings", "music", "setup", "screen").
+    /// A desk page ("chat", "timers", "settings", "music", "setup", "screen", "ha").
     pub page: &'static str,
-    /// A dialog over it ("suspend", "new-timer", "new-alarm").
+    /// A dialog over it ("new-timer", "new-alarm").
     pub dialog: &'static str,
     pub cards: bool,
     /// `--state cards-N`: the home with exactly N cards (message, timer, alarm, music).
@@ -416,10 +293,7 @@ pub struct Demo {
     pub mirror: Option<(u32, u32)>,
     /// `--state mirror-opening-NN`: the page's opening frozen at NN % (animation frames).
     pub mirror_at: Option<f32>,
-    /// `--state first-ha-*`: the first start's Home Assistant page ("searching", "found", "none").
-    pub find: &'static str,
-    /// `--state ha-home` / `weather` / `ha-lists` / `reminders-events`: v0.2's Home Assistant
-    /// screens on sample data.
+    /// `--state ha-home`: v0.2's Home Assistant card on sample data.
     pub v02: &'static str,
     /// v0.2 `--state house-done*` / `house-ask*`: the brain's "done" card (1) or question (2).
     pub house: u8,
@@ -427,8 +301,6 @@ pub struct Demo {
     pub dnd: bool,
     /// `--state house-done-card`: the small "done" card, after the Undo pop-up.
     pub house_card_only: bool,
-    /// `--state usage-precise`: the use page with the numbers of the `openai_usage` integration.
-    pub usage_precise: bool,
     /// `--state house-done-group*`: four lights off by one sentence, one card.
     pub house_group: bool,
     /// The question's window after a spoken yes: "Doing it…", Cancel only.
@@ -441,12 +313,10 @@ pub struct Demo {
     pub mic_hud: Option<bool>,
     /// `--state thinking-answer`: Home Assistant's written answer is in, its voice not yet.
     pub answer_early: bool,
-    /// `--state ha-pick` / `ha-pick-voice`: what the choice page lists ("ai", "voice").
-    pub pick: &'static str,
 }
 
 /// The screens `--state` knows, for the golden screenshots (tools/shoot-golden.sh).
-pub const DEMO_STATES: [&str; 74] = [
+pub const DEMO_STATES: [&str; 58] = [
     "home",
     "cards",
     "cards-setup",
@@ -459,26 +329,17 @@ pub const DEMO_STATES: [&str; 74] = [
     "ringing",
     "reminder-due",
     "volume",
-    "altro",
     "chat",
     "timers",
     "settings",
-    "language",
     "screen",
     "music",
     "setup",
     "ha",
-    "usage",
-    "usage-precise",
     "ha-working",
     "ha-done",
-    "ha-pick",
-    "memories",
-    "shopping",
-    "reminders",
     "night",
     "starting",
-    "suspend",
     "new-timer",
     "new-alarm",
     "control",
@@ -488,10 +349,6 @@ pub const DEMO_STATES: [&str; 74] = [
     "mirror-ipad",
     "mirror-listening",
     "home-mirroring",
-    "first-language",
-    "first-ha-searching",
-    "first-ha-found",
-    "first-ha-none",
     "house-done",
     "house-done-card",
     "house-done-group",
@@ -518,9 +375,6 @@ pub const DEMO_STATES: [&str; 74] = [
     "cards-2",
     "cards-3",
     "cards-4",
-    "what",
-    "update",
-    "update-confirm",
 ];
 
 impl Demo {
@@ -602,22 +456,6 @@ impl Demo {
             "ha-home" => Demo {
                 v02: "home",
                 ..home.clone()
-            },
-            "ha-next" => Demo {
-                v02: "next",
-                ..home.clone()
-            },
-            "weather" => Demo {
-                v02: "weather",
-                ..page("weather")
-            },
-            "ha-lists" => Demo {
-                v02: "lists",
-                ..page("ha-lists")
-            },
-            "reminders-events" => Demo {
-                v02: "events",
-                ..page("reminders")
             },
             "house-done" => Demo {
                 house: 1,
@@ -754,28 +592,9 @@ impl Demo {
                 phase: Phase::Offline,
                 ..home.clone()
             },
-            "altro" | "chat" | "timers" | "settings" | "language" | "screen" | "music"
-            | "setup" | "ha" | "memories" | "reminders" | "shopping" | "what" => {
+            "chat" | "timers" | "settings" | "screen" | "music" | "setup" | "ha" => {
                 page(DEMO_STATES.into_iter().find(|x| *x == s)?)
             }
-            "update" => page("update"),
-            "update-confirm" => Demo {
-                dialog: "update",
-                ..page("update")
-            },
-            "first-language" => page("welcome"),
-            "first-ha-searching" => Demo {
-                find: "searching",
-                ..page("find-ha")
-            },
-            "first-ha-found" => Demo {
-                find: "found",
-                ..page("find-ha")
-            },
-            "first-ha-none" => Demo {
-                find: "none",
-                ..page("find-ha")
-            },
             "ha-working" => Demo {
                 ha: 1,
                 ..page("ha")
@@ -783,24 +602,6 @@ impl Demo {
             "ha-done" => Demo {
                 ha: 2,
                 ..page("ha")
-            },
-            "ha-pick" => Demo {
-                pick: "ai",
-                ..page("ha-pick")
-            },
-            // Not a golden one: the voices of the voice engine in use.
-            "ha-pick-voice" => Demo {
-                pick: "voice",
-                ..page("ha-pick")
-            },
-            "usage" => page("usage"),
-            "usage-precise" => Demo {
-                usage_precise: true,
-                ..page("usage")
-            },
-            "suspend" => Demo {
-                dialog: "suspend",
-                ..page("settings")
             },
             "new-timer" => Demo {
                 dialog: "new-timer",
@@ -907,8 +708,6 @@ pub struct UiOptions {
     /// The QR-code link of the setup page (None: no Home Assistant address, or `--state`). Its
     /// words are filled in when the page opens.
     pub link: Option<crate::ha::link::LinkSetup>,
-    /// Updates (Settings → Info): where from; None: no checking (`--state`, the simulator, tests).
-    pub update: Option<crate::update::UpdateCfg>,
     /// Project Quack mode: `QuackUiDriver` + `CharacterSwitcher` own all character poses, props,
     /// and dynamic character switching, so `Ui` does not load or overwrite stage poses with Alfred.
     pub quack_managed_character: bool,
@@ -998,14 +797,8 @@ struct Desk {
     /// The due reminder shown full screen (one of `reminders`), until OK or "in 10 min"
     /// (sounding again every NOTICE_AGAIN).
     notice: Option<Notice>,
-    /// The shopping list's open items (uid, text); None = not configured or not received yet.
-    shopping: Option<Vec<ShopList>>,
-    /// Calendar events, soonest first.
-    events: Vec<Upcoming>,
     /// Cards sent by Home Assistant (`home_companion_card`).
     ha_cards: cards::HaCards,
-    /// home-companion-brain's reminders still to come (due, seconds since the epoch; text), soonest first.
-    upcoming: Vec<(i64, String)>,
     /// The core's tiles of the control center (UiCommand::Control).
     control_airplay: Option<Option<String>>,
     mic_on: bool,
@@ -1102,13 +895,6 @@ pub struct Ui<S: Screen> {
     cam_used: Cell<Instant>,
     /// The gallery: the photos listed (newest first), their thumbnails coming from a thread, the
     /// one shown whole.
-    /// Updates (update.rs): the checking thread (None: no checking) and the page's timer.
-    updater: Option<crate::update::Checker>,
-    update_timer: Timer,
-    /// Watches how an install ends, to say it in a dialog until OK; the end shown (its status
-    /// line), so it is said once.
-    update_watch: Timer,
-    update_result_shown: RefCell<String>,
     gallery: RefCell<Vec<PathBuf>>,
     thumbs_rx: RefCell<Option<ThumbsRx>>,
     viewing: RefCell<Option<PathBuf>>,
@@ -1120,31 +906,17 @@ pub struct Ui<S: Screen> {
     link_done: Cell<Option<Instant>>,
     /// The Wi-Fi network's name, read when the setup page opens.
     wifi_name: RefCell<Option<String>>,
-    /// Ticks of the shopping lists and the choice of lists, to Home Assistant's thread
-    /// (crate::ha::hub).
+    /// Events for Home Assistant's bus, to its thread (crate::ha::hub).
     hub_tx: RefCell<Option<Sender<HubCmd>>>,
-    /// Home Assistant → Lists and calendars.
-    choice: RefCell<Choice>,
     /// The kinds of the cards on the home, in order (what an OK on card `i` means).
     card_kinds: RefCell<Vec<&'static str>>,
     /// The setup of Home Assistant (crate::ha::setup) and what its page shows.
     ha_setup: RefCell<Option<crate::ha::setup::Setup>>,
     ha_page: RefCell<HaPage>,
-    /// The AI's use: the core's estimate, the integration's precise numbers (when it counts
-    /// them) and when those were last asked for (crate::ha::usage).
-    usage_estimate: RefCell<Option<crate::usage::View>>,
-    usage_precise: RefCell<Option<crate::usage::Precise>>,
-    usage_asked: Cell<Option<Instant>>,
     /// The last "keep bright" while the QR code page listens.
     ha_keep: Cell<Option<Instant>>,
     /// Settings → Screen → "Home compatta" (the clock higher, four cards).
     home_compact: Cell<bool>,
-    /// The first start's welcome page is still to be answered.
-    language_pending: Cell<bool>,
-    /// The first start's search for Home Assistant on the network, while it runs.
-    find: RefCell<Option<Receiver<crate::ha::discover::Outcome>>>,
-    /// Home Assistant picked: the restart after "saving" has been on screen a moment.
-    restart_timer: Timer,
     /// v0.2: the "done" and Yes/No cards of the brain's house commands.
     house: RefCell<HouseCards>,
     /// Its Yes button blinks (a spoken yes in its confirming second), as last drawn.
@@ -1169,80 +941,11 @@ struct HaPage {
     asked: bool,
     /// Something needs the user (checked by itself): a line on Settings.
     attention: bool,
-    /// What may be chosen (the AI, speech-to-text, voice) and the choice open on screen.
-    choices: crate::ha::setup::Choices,
-    picking: String,
     /// What the setup is doing right now, for the pop-up while it works ("Passo a ChatGPT…",
     /// then each row as it is done).
     step: String,
     /// `--state ha`: set up already (no state file).
     demo_configured: bool,
-}
-
-/// The calendar events of today and tomorrow as rows of the reminders page: ("today 15:00 ·
-/// Family", what); all-day ones say "all day".
-/// The sample calendar of the demos: a dentist this afternoon, a holiday and a dinner tomorrow.
-fn demo_events(l: &Locale) -> Vec<Upcoming> {
-    let midnight = DEMO_NOW as i64 - DEMO_NOW as i64 % 86400;
-    let ev = |start, end, all_day, title: &str| Upcoming {
-        start,
-        end,
-        all_day,
-        title: title.into(),
-        calendar: "calendar.demo0".into(),
-    };
-    vec![
-        ev(
-            DEMO_NOW as i64 + 2100,
-            DEMO_NOW as i64 + 3900,
-            false,
-            l.sample("event_dentist"),
-        ),
-        ev(
-            midnight + 86400,
-            midnight + 2 * 86400,
-            true,
-            l.sample("event_holiday"),
-        ),
-    ]
-}
-
-fn event_rows(events: &[Upcoming], l: &Locale, now: i64) -> Vec<(String, String)> {
-    let day_of = |t: i64| local_hm(t).1;
-    next::today_tomorrow(events, now, &day_of)
-        .into_iter()
-        .map(|(offset, e)| {
-            let day = l.text(if offset == 0 {
-                "calendar_today"
-            } else {
-                "calendar_tomorrow"
-            });
-            let at = if e.all_day {
-                l.text("calendar_all_day").to_string()
-            } else {
-                local_hm(e.start).0
-            };
-            (format!("{day} {at}"), e.title.clone())
-        })
-        .collect()
-}
-
-fn short_date(l: &Locale, ts: i64) -> String {
-    let t = ts as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: localtime_r writes into `tm` only.
-    if ts <= 0 || unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-        return String::new();
-    }
-    let month: String = l
-        .months
-        .get(tm.tm_mon as usize)
-        .map(|m| m.chars().take(3).collect())
-        .unwrap_or_default();
-    // "13 nov", "13. Nov." (the locale's `short_date`).
-    l.text("short_date")
-        .replace("{d}", &tm.tm_mday.to_string())
-        .replace("{m}", &month)
 }
 
 /// "14:02" of a time in seconds since the epoch, and the day it is on (days since the epoch, local).
@@ -1356,15 +1059,7 @@ impl<S: Screen> Ui<S> {
         };
         let opts_auto = opts.screen.auto.filter(|_| !demo).map(Auto::new);
         let opts_linked = opts.ha_linked;
-        let opts_first = opts.first_start;
         let has_camera = !demo && super::camera::present();
-        // The switch on the Updates page wins over the configuration's `prerelease`.
-        let opts_update = opts.update.clone().map(|mut c| {
-            if let Some(p) = settings.as_ref().and_then(|s| s.update_prerelease()) {
-                c.prerelease = p;
-            }
-            c
-        });
         let ui = Rc::new(Ui {
             screen,
             mirror: RefCell::new(None),
@@ -1413,12 +1108,6 @@ impl<S: Screen> Ui<S> {
             cam_count: Cell::new(None),
             cam_count_wanted: Cell::new(false),
             cam_used: Cell::new(Instant::now()),
-            updater: opts_update
-                .as_ref()
-                .map(|c| crate::update::Checker::spawn(c, env!("CARGO_PKG_VERSION"))),
-            update_timer: Timer::default(),
-            update_watch: Timer::default(),
-            update_result_shown: RefCell::new(String::new()),
             gallery: RefCell::new(Vec::new()),
             thumbs_rx: RefCell::new(None),
             viewing: RefCell::new(None),
@@ -1427,56 +1116,17 @@ impl<S: Screen> Ui<S> {
             link_done: Cell::new(None),
             wifi_name: RefCell::new(None),
             hub_tx: RefCell::new(None),
-            choice: RefCell::new(Choice::default()),
             card_kinds: RefCell::new(Vec::new()),
             ha_setup: RefCell::new(None),
             ha_page: RefCell::new(HaPage::default()),
-            usage_estimate: RefCell::new(None),
-            usage_precise: RefCell::new(None),
-            usage_asked: Cell::new(None),
             ha_keep: Cell::new(None),
             home_compact: Cell::new(compact),
-            language_pending: Cell::new(opts_first.language),
-            find: RefCell::new(None),
-            restart_timer: Timer::default(),
             house: RefCell::new(HouseCards::default()),
             ask_left: Cell::new(0.0),
             dnd: Cell::new(Dnd::default()),
             this: RefCell::new(Weak::new()),
         });
         *ui.this.borrow_mut() = Rc::downgrade(&ui);
-        // How an install ends: a dialog with OK over any page, once (Andrea, 2026-11-16).
-        if ui.updater.is_some() && ui.opts.state_dir.is_some() {
-            let w = Rc::downgrade(&ui);
-            ui.update_watch
-                .start(TimerMode::Repeated, Duration::from_secs(3), move || {
-                    if let Some(ui) = w.upgrade() {
-                        ui.update_result_check();
-                    }
-                });
-            let w = Rc::downgrade(&ui);
-            ui.screen.on_update_result_seen(move || {
-                if let Some(ui) = w.upgrade() {
-                    ui.update_result_seen();
-                }
-            });
-        }
-        // Back after an update's restart: its page again, to see the end (Andrea, 2026-11-15).
-        if let Some(dir) = ui.opts.state_dir.clone().filter(|_| ui.updater.is_some()) {
-            let w = Rc::downgrade(&ui);
-            Timer::single_shot(Duration::from_secs(2), move || {
-                let going = crate::update::status(&dir).is_some_and(|s| {
-                    matches!(s.phase.as_str(), "installing" | "waiting")
-                        && now_unix() as i64 - s.at < 600
-                });
-                if going && let Some(ui) = w.upgrade() {
-                    log::info!(event = "update"; "update: back after the restart, its page");
-                    ui.screen.set_page("update");
-                    ui.on_page("update");
-                }
-            });
-        }
-        ui.set_welcome();
         ui.wire();
         ui.start_wifi();
         if !ui.opts.quack_managed_character {
@@ -1494,10 +1144,6 @@ impl<S: Screen> Ui<S> {
                 ui.show(Phase::Offline);
                 ui.tick_clock();
                 if let Some(page) = ui.first_page() {
-                    if matches!(page, "welcome" | "find-ha") {
-                        // Nothing to wait for: the start-up animation would hide the page.
-                        ui.end_loading();
-                    }
                     log::info!(event = "first_start", page = page; "first start: page {page}");
                     ui.screen.set_page(page);
                     ui.on_page(page);
@@ -1614,25 +1260,6 @@ impl<S: Screen> Ui<S> {
             }
             let _ = tx.send(CoreEvent::Ui(UiEvent::MessageOk(i)));
         });
-        let ui = Rc::downgrade(self);
-        self.screen.on_choice_toggled(move |id| {
-            if let Some(ui) = ui.upgrade() {
-                ui.choice_toggled(&id);
-            }
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_shop_done(move |uid| {
-            if let Some(ui) = ui.upgrade() {
-                ui.shop_done(uid);
-            }
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_job_cancel(move |id| {
-            if let Some(ui) = ui.upgrade() {
-                ui.desk.borrow_mut().reminders.retain(|r| r.0 != id);
-                ui.refresh_home();
-            }
-        });
         let (ui, tx) = (Rc::downgrade(self), self.core.clone());
         self.screen.on_home_assistant_clicked(move || {
             if ui
@@ -1684,34 +1311,6 @@ impl<S: Screen> Ui<S> {
         self.screen.on_photo_delete(move || {
             if let Some(ui) = ui.upgrade() {
                 ui.photo_delete();
-            }
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_update_check(move || {
-            if let Some(ui) = ui.upgrade() {
-                if let Some(u) = &ui.updater {
-                    u.check_now();
-                }
-                ui.refresh_update();
-            }
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_update_prerelease(move |on| {
-            if let Some(ui) = ui.upgrade() {
-                if let Some(s) = &ui.settings {
-                    s.save_update_prerelease(on);
-                }
-                if let Some(u) = &ui.updater {
-                    log::info!(event = "update", prerelease = on; "update: release candidates {}", if on { "offered" } else { "not offered" });
-                    u.set_prerelease(on);
-                }
-                ui.refresh_update();
-            }
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_update_install(move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.update_install();
             }
         });
         let ui = Rc::downgrade(self);
@@ -1836,12 +1435,6 @@ impl<S: Screen> Ui<S> {
         self.screen.on_music_previous(move || {
             let _ = tx.send(CoreEvent::Ui(UiEvent::MusicPrevious));
         });
-        let ui = Rc::downgrade(self);
-        self.screen.on_suspend_confirmed(move || {
-            if let Some(ui) = ui.upgrade() && !ui.video_keeps_awake() {
-                ui.send(UiEvent::Suspend);
-            }
-        });
         let tx = self.core.clone();
         self.screen.on_tap(move || {
             record_user_activity();
@@ -1856,28 +1449,6 @@ impl<S: Screen> Ui<S> {
         let tx = self.core.clone();
         self.screen.on_screenshot_requested(move |_| {
             let _ = tx.send(CoreEvent::Ui(UiEvent::Screenshot));
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_language_chosen(move |app, code| {
-            let Some(ui) = ui.upgrade() else { return };
-            match set_language(app, &ui.character, &ui.opts.locales, &code) {
-                Ok(l) => {
-                    *ui.locale.borrow_mut() = l;
-                    ui.render_weather();
-                    app.set_clock("");
-                    ui.tick_clock();
-                    ui.refresh_desk();
-                    ui.show(ui.view.get());
-                    ui.send(UiEvent::Language(code));
-                    if app.get_page() == "welcome" {
-                        ui.language_pending.set(false);
-                        let next = ui.first_page().unwrap_or("home");
-                        app.set_page(next);
-                        ui.on_page(next);
-                    }
-                }
-                Err(e) => log::warn!("language {code}: {e}"),
-            }
         });
         // Timers and alarms by touch.
         let ui = Rc::downgrade(self);
@@ -1966,40 +1537,9 @@ impl<S: Screen> Ui<S> {
             }
         });
         let ui = Rc::downgrade(self);
-        self.screen.on_ha_repair(move |id| {
+        self.screen.on_ha_repair(move |_id| {
             if let Some(ui) = ui.upgrade() {
-                ui.ha_send(crate::ha::setup::SetupCmd::RepairRow(id), true);
-            }
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_ha_pick(move |kind| {
-            if let Some(ui) = ui.upgrade() {
-                ui.ha_page.borrow_mut().picking = kind;
-                ui.render_ha();
-                ui.screen.set_page("ha-pick");
-            }
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_ha_picked(move |id| {
-            if let Some(ui) = ui.upgrade() {
-                let kind = std::mem::take(&mut ui.ha_page.borrow_mut().picking);
-                let same = ui.ha_page.borrow().choices.current_of(&kind) == id;
-                if !kind.is_empty() && !same {
-                    log::info!(event = "ha_setup"; "{kind} chosen on the screen: {id}");
-                    {
-                        let mut p = ui.ha_page.borrow_mut();
-                        let name = p
-                            .choices
-                            .of(&kind)
-                            .iter()
-                            .find(|o| o.id == id)
-                            .map(|o| o.name.clone())
-                            .unwrap_or_default();
-                        p.step = word(&ui.locale.borrow(), "ha_step_switch", &ui.character.name)
-                            .replace("{what}", &name);
-                    }
-                    ui.ha_send(crate::ha::setup::SetupCmd::Choose(kind, id), true);
-                }
+                ui.ha_send(crate::ha::setup::SetupCmd::Repair, true);
             }
         });
         let ui = Rc::downgrade(self);
@@ -2085,18 +1625,6 @@ impl<S: Screen> Ui<S> {
                 s.save_setup_later();
             }
         });
-        let ui = Rc::downgrade(self);
-        self.screen.on_find_search(move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.start_find();
-            }
-        });
-        let ui = Rc::downgrade(self);
-        self.screen.on_find_pick(move |url| {
-            if let Some(ui) = ui.upgrade() {
-                ui.pick_home_assistant(&url);
-            }
-        });
     }
 
     fn set_pose(&self, app: &S, state: State) {
@@ -2180,7 +1708,6 @@ impl<S: Screen> Ui<S> {
         }
         let loading = self.motion.borrow().loading_until.is_some();
         self.screen.set_starting(loading);
-        self.screen.set_offline(p == Phase::Offline && !loading);
         let (screen, pose) = view(p);
         let pose = if loading { State::Idle } else { pose };
         let lang = self.locale.borrow().code.clone();
@@ -2313,7 +1840,6 @@ impl<S: Screen> Ui<S> {
     /// New animations, the start-up timeout; then [`Ui::step`]. Called every 20 ms.
     pub fn poll(&self) {
         self.poll_link();
-        self.poll_find();
         self.poll_ha();
         self.poll_house();
         let mut added = false;
@@ -2632,76 +2158,20 @@ impl<S: Screen> Ui<S> {
         )
     }
 
-    /// v0.2's Home Assistant screens on sample data (`Demo::v02`): the home with a card from
-    /// Home Assistant, a calendar event and two shopping lists; the weather page; Lists and
-    /// calendars.
+    /// v0.2's Home Assistant screen on sample data (`Demo::v02`): the home with a card from
+    /// Home Assistant.
     fn show_demo_v02(&self, d: &Demo, l: &Locale) {
-        let names = |k: &str| -> Vec<String> { l.sample(k).split('|').map(String::from).collect() };
-        match d.v02 {
-            "home" | "next" => {
-                let mut desk = self.desk.borrow_mut();
-                if d.v02 == "next" {
-                    // The next event and the lists need room: no timer, no card.
-                    desk.timers.clear();
-                } else {
-                    desk.ha_cards.apply(
-                        crate::ha::events::CardEvent::Show(crate::ha::events::HaCard {
-                            id: Some("washing".into()),
-                            title: Some(l.sample("ha_card_title_sample").into()),
-                            text: l.sample("ha_card_text").into(),
-                            icon: Some("mdi:washing-machine".into()),
-                            seconds: None,
-                        }),
-                        Instant::now(),
-                    );
-                }
-                desk.events = demo_events(l);
-                let items = |v: &[&str]| -> Vec<(String, String)> {
-                    v.iter().map(|t| (t.to_string(), t.to_string())).collect()
-                };
-                let n = names("list_names");
-                desk.shopping = Some(vec![
-                    ShopList {
-                        entity: "todo.groceries".into(),
-                        name: n[0].clone(),
-                        items: items(&["Bread", "Milk"]),
-                    },
-                    ShopList {
-                        entity: "todo.hardware".into(),
-                        name: n[1].clone(),
-                        items: items(&["Screws"]),
-                    },
-                ]);
-            }
-            "weather" => {
-                let w = Weather::sample_week("2026-11-03");
-                let t = super::weather::text(&w, l);
-                self.screen.set_weather(Some((
-                    &w.condition,
-                    t.condition.as_str(),
-                    t.rounded.as_str(),
-                )));
-                let rows = super::weather::forecast_rows(&w, l, "2026-11-03", 7);
-                self.screen.set_weather_page(t.icon, &t.high, &t.low, &rows);
-            }
-            "lists" => {
-                let (lists, cals) = (names("list_names"), names("calendar_names"));
-                let named = |p: &str, v: &[String]| -> Vec<(String, String)> {
-                    v.iter()
-                        .enumerate()
-                        .map(|(i, n)| (format!("{p}.demo{i}"), n.clone()))
-                        .collect()
-                };
-                let mut c = self.choice.borrow_mut();
-                c.known = crate::ha::hub::Entities {
-                    todo: named("todo", &lists),
-                    calendar: named("calendar", &cals),
-                };
-                c.calendars = vec!["calendar.demo0".into()];
-                drop(c);
-                self.render_choices();
-            }
-            _ => {}
+        if d.v02 == "home" {
+            self.desk.borrow_mut().ha_cards.apply(
+                crate::ha::events::CardEvent::Show(crate::ha::events::HaCard {
+                    id: Some("washing".into()),
+                    title: Some(l.sample("ha_card_title_sample").into()),
+                    text: l.sample("ha_card_text").into(),
+                    icon: Some("mdi:washing-machine".into()),
+                    seconds: None,
+                }),
+                Instant::now(),
+            );
         }
     }
 
@@ -2749,7 +2219,7 @@ impl<S: Screen> Ui<S> {
         {
             let mut desk = self.desk.borrow_mut();
             desk.timers = vec![timer("a", &eggs, "07:42", 0.77, false)];
-            if matches!(d.page, "timers" | "altro") {
+            if d.page == "timers" {
                 desk.timers.push(timer("b", "Pasta", "11:05", 0.55, true));
             }
             desk.alarms = vec![
@@ -2975,71 +2445,7 @@ impl<S: Screen> Ui<S> {
         if d.night {
             self.screen.set_night(true, "07:00", true);
         }
-        if matches!(d.page, "memories" | "reminders" | "shopping" | "altro") {
-            let n = 2.to_string();
-            self.screen.set_memories(&MemoriesView {
-                present: true,
-                tile: l.text("tile_memories").replace("{n}", &n),
-                tile_known: l.text("tile_memories").replace("{n}", &n),
-                reminders_tile: l.text("tile_reminders").replace("{n}", "1"),
-                status: format!(
-                    "{} · {}",
-                    l.text("brain_status")
-                        .replace("{facts}", &n)
-                        .replace("{model}", "gpt-5-mini"),
-                    l.text("tidy_line")
-                        .replace("{t}", "03:30")
-                        .replace("{merged}", "2")
-                        .replace("{updated}", "1")
-                        .replace("{retired}", "1")
-                ),
-                sent: word(&l, "memories_sent", &self.character.name),
-                more: more_line(&l, 1),
-                facts: vec![
-                    MemoryLine {
-                        id: 2,
-                        text: l.sample("memory_fact2").into(),
-                        date: "4 nov".into(),
-                        dim: false,
-                    },
-                    MemoryLine {
-                        id: 1,
-                        text: l.sample("memory_fact1").into(),
-                        date: "2 nov".into(),
-                        dim: true,
-                    },
-                ],
-                confirm: vec![MemoryLine {
-                    id: 3,
-                    text: l.sample("memory_fact3").into(),
-                    date: "13 nov".into(),
-                    dim: false,
-                }],
-                jobs: vec![(
-                    3,
-                    format!("{} 18:00", w("today")),
-                    l.sample("reminder_text").into(),
-                )],
-                events: if d.v02 == "events" {
-                    event_rows(&demo_events(&l), &l, DEMO_NOW as i64)
-                } else {
-                    Vec::new()
-                },
-            });
-            let items: Vec<(String, String)> = l
-                .sample("shop_items")
-                .split('|')
-                .enumerate()
-                .map(|(i, t)| (i.to_string(), t.to_string()))
-                .collect();
-            self.screen.set_shopping(
-                true,
-                &items,
-                &l.text("tile_shopping")
-                    .replace("{n}", &items.len().to_string()),
-            );
-        }
-        if (d.page == "ha" && d.ha <= 2) || d.page == "ha-pick" {
+        if d.page == "ha" && d.ha <= 2 {
             use crate::ha::setup::{Level, Row};
             let row = |id: &str, level, what: &str, args: &[(&str, &str)], repair| Row {
                 id: id.into(),
@@ -3053,109 +2459,17 @@ impl<S: Screen> Ui<S> {
             };
             let mut p = self.ha_page.borrow_mut();
             p.demo_configured = true;
-            p.rows = vec![
-                row("link", Level::Ok, "ok", &[], false),
-                row(
-                    "wyoming",
-                    Level::Ok,
-                    "ok",
-                    &[("satellite", "assist_satellite.alfred")],
-                    false,
-                ),
-                row("mcp", Level::Ok, "ok", &[("time", "14:02")], false),
-                row("ai", Level::Ok, "ok", &[("ai", "OpenAI")], false),
-                row(
-                    "agent",
-                    Level::Ok,
-                    "ok",
-                    &[("agent", "conversation.alfred"), ("ai", "OpenAI")],
-                    false,
-                ),
-                row(
-                    "pipeline",
-                    Level::Ok,
-                    "ok",
-                    &[("stt", "OpenAI STT"), ("tts", "OpenAI TTS")],
-                    false,
-                ),
-                row("satellite", Level::Warn, "changed_preferred", &[], true),
-                row("vad", Level::Ok, "ok", &[], false),
-                row("ai_task", Level::Skipped, "none", &[], false),
-            ];
-            // Three AIs, the speech-to-text and the voices Home Assistant has (sample data).
-            let picks = |v: &[(&str, &str)]| -> Vec<crate::ha::setup::Pick> {
-                v.iter()
-                    .map(|(id, name)| crate::ha::setup::Pick {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                    })
-                    .collect()
-            };
-            p.choices = crate::ha::setup::Choices {
-                ai: picks(&[
-                    ("gemini", "Google Gemini"),
-                    ("openai", "OpenAI"),
-                    ("claude", "Claude"),
-                ]),
-                stt: picks(&[
-                    ("stt.google_ai_stt", "Google AI STT"),
-                    ("stt.home_assistant_cloud", "Home Assistant Cloud"),
-                    ("stt.openai_stt", "OpenAI STT"),
-                ]),
-                tts: picks(&[
-                    ("tts.google_ai_tts", "Google AI TTS"),
-                    ("tts.home_assistant_cloud", "Home Assistant Cloud"),
-                    ("tts.openai_tts", "OpenAI TTS"),
-                ]),
-                voice: picks(&[
-                    ("marin", "Marin"),
-                    ("cedar", "Cedar"),
-                    ("alloy", "Alloy"),
-                    ("ash", "Ash"),
-                    ("echo", "Echo"),
-                    ("onyx", "Onyx"),
-                ]),
-                current: crate::ha::setup::Choice {
-                    ai: "openai".into(),
-                    stt: "stt.openai_stt".into(),
-                    tts: "tts.openai_tts".into(),
-                    voice: "cedar".into(),
-                },
-                ..Default::default()
-            };
-            if d.page == "ha-pick" {
-                p.picking = d.pick.into();
-            }
+            p.rows = vec![row("link", Level::Ok, "ok", &[], false)];
             if d.ha == 1 {
                 p.busy = true;
                 p.asked = true;
             }
             if d.ha == 2 {
                 p.done = true;
-                p.rows[6] = row("satellite", Level::Ok, "ok", &[], false);
                 p.status = word(&l, "ha_ready", &self.character.name);
             }
             drop(p);
             self.render_ha();
-            self.screen.set_ha_linked(true);
-        }
-        if d.page == "find-ha" {
-            let rows = vec![
-                ("Home".to_string(), "http://ha.example:8123".to_string()),
-                (
-                    l.sample("find_second").to_string(),
-                    "http://192.0.2.20:8123".to_string(),
-                ),
-            ];
-            match d.find {
-                "found" => self.screen.set_find("found", &rows, ""),
-                "none" => self.screen.set_find(
-                    "none",
-                    &[],
-                    &word(&l, "find_none_text", &self.character.name),
-                ),
-                _ => self.screen.set_find("searching", &[], ""),
-            }
         }
         self.screen.set_page(d.page);
         if !d.dialog.is_empty() {
@@ -3163,59 +2477,6 @@ impl<S: Screen> Ui<S> {
         }
         if let Some(v) = d.volume {
             self.screen.set_volume(v, true);
-        }
-        // Settings → Info: a newer release out (sample hash).
-        if d.page == "update" {
-            let sha = "d4ede2782c0b31223b00e62a56b95c3620b20992f419a1ae8001bf075bafc61f";
-            let repo = crate::update::DEFAULT_REPO;
-            self.screen.set_update(&UpdateView {
-                facts: l
-                    .text("update_facts")
-                    .replace("{v}", env!("CARGO_PKG_VERSION"))
-                    .replace("{repo}", repo)
-                    .replace("{when}", &l.text("update_today").replace("{t}", "14:25")),
-                state: l.text("update_available").replace("{v}", "0.3.1"),
-                notes: crate::update::notes_text(
-                    "A small release: **the camera's colours** and two fixes.\n\n## New\n\n- The camera tuned for the S5KC505A: natural colours, brighter in a dim room.\n\n## Fixed\n\n- The swipe from the edge of the Home Assistant view works every time.\n- German: the last lines of the Memories page are no longer hidden.",
-                ),
-                sha: crate::update::sha_groups(sha),
-                attention: true,
-                install: l.text("update_install").replace("{v}", "0.3.1"),
-                busy: false,
-                question: l.text("update_question").replace("{v}", "0.3.1"),
-                confirm: l.text("update_confirm").into(),
-                steps: Vec::new(),
-                progress: -1.0,
-                prerelease: Some(false),
-            });
-        }
-        // Sample use for the Home Assistant page's row and the use page.
-        if matches!(d.page, "ha" | "usage") {
-            let mut u = crate::usage::Usage::default();
-            let now = DEMO_NOW as i64;
-            for k in 0..30i64 {
-                let q = [3u32, 8, 12, 5, 0, 9, 14, 6, 11, 7][(k % 10) as usize];
-                let day = crate::usage::local_day(now - k * 86_400);
-                for _ in 0..q {
-                    u.add(&day, 4.0, 6.0, "");
-                }
-            }
-            let est = u.view(now, &crate::usage::Prices::default());
-            if d.usage_precise {
-                // The integration's numbers: a little under the estimate, to the tenth of a cent.
-                let days: Vec<(u32, f64)> = est.days.iter().map(|&(n, c)| (n, c * 0.83)).collect();
-                *self.usage_precise.borrow_mut() = Some(crate::usage::Precise {
-                    today_cost: days.last().map_or(0.0, |d| d.1),
-                    month_cost: est.month_cost * 0.83,
-                    requests: Some(est.today.questions as u64 * 2),
-                    tokens: Some(est.today.questions as u64 * 3_150),
-                    days,
-                });
-            }
-            self.show_usage(&est);
-        }
-        if d.page == "what" {
-            self.refresh_what();
         }
         if d.dnd {
             self.screen.set_dnd(
@@ -3396,45 +2657,6 @@ impl<S: Screen> Ui<S> {
         }
     }
 
-    /// The cloud services' use: the core's estimate came in (it changes after each
-    /// conversation).
-    fn show_usage(&self, v: &crate::usage::View) {
-        *self.usage_estimate.borrow_mut() = Some(v.clone());
-        self.render_usage();
-    }
-
-    /// Its row on the Home Assistant page and its page (the chart): the integration's numbers
-    /// when it counts them, else the estimate; nothing before either is known.
-    fn render_usage(&self) {
-        let estimate = self.usage_estimate.borrow().clone();
-        let precise = self.usage_precise.borrow().clone();
-        if estimate.is_none() && precise.is_none() {
-            return;
-        }
-        let v = crate::usage::View::choose(&estimate.unwrap_or_default(), precise.as_ref());
-        let l = self.locale.borrow();
-        let name = &self.character.name;
-        self.screen
-            .set_usage(&usage_view(&v, |k| word(&l, k, name)));
-    }
-
-    /// The precise use asked of Home Assistant once at start, then every minute while its row
-    /// or its page is on screen (and at once when they open).
-    fn tick_usage(&self, opened: bool) {
-        const EVERY: Duration = Duration::from_secs(60);
-        let last = self.usage_asked.get();
-        if last.is_some_and(|t| t.elapsed() < if opened { EVERY / 4 } else { EVERY }) {
-            return;
-        }
-        if last.is_some() && !matches!(self.screen.get_page().as_str(), "ha" | "usage") {
-            return;
-        }
-        if let Some(s) = self.ha_setup.borrow().as_ref() {
-            self.usage_asked.set(Some(Instant::now()));
-            let _ = s.tx.send(crate::ha::setup::SetupCmd::Usage);
-        }
-    }
-
     /// The card of the microphone's switch for [`MIC_CARD`], the screen woken.
     pub fn show_mic_switch(&self, on: bool) {
         self.wake(WakeSource::MicSwitch);
@@ -3576,17 +2798,6 @@ impl<S: Screen> Ui<S> {
                     self.set_dnd(until);
                 }
             }
-            UiCommand::Suspending => {
-                if !self.video_keeps_awake() {
-                    self.screen.set_settings_open(false);
-                    self.motion.borrow_mut().awake.sleep(Instant::now());
-                    self.step();
-                }
-            }
-            UiCommand::Resumed => {
-                self.wake(WakeSource::Resume);
-                self.screen.window().request_redraw();
-            }
             UiCommand::NoticeStop => {
                 log::info!(event = "reminder_notice"; "reminder: stop word, as its OK");
                 self.notice_done(false);
@@ -3669,7 +2880,6 @@ impl<S: Screen> Ui<S> {
                 self.refresh_control();
             }
             UiCommand::MicSwitch(on) => self.show_mic_switch(on),
-            UiCommand::Usage(v) => self.show_usage(&v),
             UiCommand::Screenshot(path) => {
                 if let Err(e) = save_png(&self.screen, &path) {
                     log::warn!("screenshot: {e}");
@@ -3761,10 +2971,6 @@ impl<S: Screen> Ui<S> {
             text.as_ref()
                 .map(|(c, t)| (c.as_str(), t.condition.as_str(), t.rounded.as_str())),
         );
-        if let (Some(w), Some((_, t))) = (shown, &text) {
-            let rows = super::weather::forecast_rows(w, &l, &crate::ha::local_date(), 7);
-            self.screen.set_weather_page(t.icon, &t.high, &t.low, &rows);
-        }
     }
 
     /// Clock and date (every second; only a change redraws); the backlight when nothing moves;
@@ -3794,7 +3000,6 @@ impl<S: Screen> Ui<S> {
             self.screen
                 .set_date(&self.locale.borrow().date(wday, day as u32, month));
             self.refresh_night_line();
-            self.refresh_tiles();
         }
         // A page left alone goes home (not the setup page, not with a question open, not the
         // music page while there is music: it is what the screen is for then).
@@ -3805,10 +3010,7 @@ impl<S: Screen> Ui<S> {
             && !self.video_keeps_awake()
             && !(page == "music" && music_on)
             && page != "setup"
-            && page != "welcome"
-            && page != "find-ha"
             && page != super::mirror::PAGE
-            && !(page == "update" && self.update_going())
             && !self.screen.get_quack_screensaver_setup_open()
             && self.screen.get_dialog().is_empty()
             && touched.is_none_or(|t| now.duration_since(t) >= PAGE_IDLE)
@@ -3996,282 +3198,6 @@ impl<S: Screen> Ui<S> {
                     ui.camera_start();
                 }
             });
-    }
-
-    /// Settings → Info: what the check found and what the update service says.
-    fn refresh_update(&self) {
-        // The demo's sample stays (`--state update`).
-        if self.opts.demo.is_some() {
-            return;
-        }
-        let v = self.update_view();
-        self.screen.set_update(&v);
-    }
-
-    fn update_view(&self) -> UpdateView {
-        let l = self.locale.borrow();
-        let current = env!("CARGO_PKG_VERSION");
-        let Some(u) = &self.updater else {
-            return UpdateView {
-                facts: l.text("update_facts_off").replace("{v}", current),
-                state: l.text("update_off").into(),
-                progress: -1.0,
-                ..Default::default()
-            };
-        };
-        let st = u.state();
-        let now = now_unix() as i64;
-        let checked = match st.checked_at {
-            Some(t) => {
-                let (hm, day) = local_hm(t);
-                if day == local_hm(now).1 {
-                    l.text("update_today").replace("{t}", &hm)
-                } else {
-                    format!("{} {hm}", short_date(&l, t))
-                }
-            }
-            None => l.text("update_never").into(),
-        };
-        let dir = self.opts.state_dir.clone();
-        let service = dir.as_deref().and_then(crate::update::status);
-        let requested = dir.as_deref().is_some_and(crate::update::requested);
-        // What the service said in the last hour (a "done" stays a day).
-        let recent = service.filter(|s| {
-            let age = now - s.at;
-            age < if s.phase == "done" { 86_400 } else { 3_600 }
-        });
-        let working = |s: &crate::update::Status| {
-            matches!(
-                s.phase.as_str(),
-                "downloading" | "checking" | "installing" | "waiting"
-            )
-        };
-        let busy = requested || recent.as_ref().is_some_and(working);
-        // An install under way, or just over (ten minutes): its steps.
-        let shown_steps = if requested {
-            Some(None)
-        } else {
-            recent
-                .as_ref()
-                .filter(|s| now - s.at < 600 || working(s))
-                .filter(|s| {
-                    working(s) || matches!(s.phase.as_str(), "done" | "failed" | "rolled-back")
-                })
-                .map(Some)
-        };
-        let target = recent
-            .as_ref()
-            .map(|s| s.version.clone())
-            .filter(|v| !v.is_empty())
-            .or_else(|| st.latest.as_ref().map(|r| r.version.clone()))
-            .unwrap_or_default();
-        let (steps, progress) = match shown_steps {
-            Some(s) => self.update_steps(&l, s, &target),
-            None => (Vec::new(), -1.0),
-        };
-        let (state, attention) = match &recent {
-            _ if requested => (l.text("update_progress").replace("{v}", &target), false),
-            Some(s) if working(s) => (l.text("update_progress").replace("{v}", &s.version), false),
-            // The service's reason is for the log (English, technical); the screen says what happened.
-            Some(s) if s.phase == "failed" => (l.text("update_failed").into(), true),
-            Some(s) if s.phase == "rolled-back" => (l.text("update_rolled_back").into(), true),
-            Some(s) if s.phase == "done" && s.version == current => {
-                (l.text("update_done").replace("{v}", current), false)
-            }
-            _ if st.checking => (l.text("update_checking").into(), false),
-            _ if st.failed => (l.text("update_check_failed").into(), true),
-            _ => match &st.latest {
-                Some(r) if r.sha256.is_empty() => {
-                    (l.text("update_no_sha").replace("{v}", &r.version), true)
-                }
-                Some(r) => (l.text("update_available").replace("{v}", &r.version), true),
-                None if st.checked_at.is_some() => (l.text("update_none").into(), false),
-                None => (String::new(), false),
-            },
-        };
-        // Offered only with the hash to show (and to check against).
-        let install = match &st.latest {
-            Some(r) if !busy && !r.sha256.is_empty() => {
-                l.text("update_install").replace("{v}", &r.version)
-            }
-            _ => String::new(),
-        };
-        let offered = st.latest.as_ref().filter(|_| !busy);
-        let question = offered
-            .map(|r| l.text("update_question").replace("{v}", &r.version))
-            .unwrap_or_default();
-        let facts = l
-            .text("update_facts")
-            .replace("{v}", current)
-            .replace("{repo}", &u.repo)
-            .replace("{when}", &checked);
-        UpdateView {
-            facts,
-            state,
-            notes: offered.map(|r| r.notes.clone()).unwrap_or_default(),
-            sha: offered
-                .filter(|r| !r.sha256.is_empty())
-                .map(|r| crate::update::sha_groups(&r.sha256))
-                .unwrap_or_default(),
-            attention,
-            install,
-            busy,
-            question,
-            confirm: l.text("update_confirm").into(),
-            steps,
-            progress,
-            prerelease: Some(u.prerelease()),
-        }
-    }
-
-    /// The five steps of an install for the page, and the download's progress (-1: none).
-    fn update_steps(
-        &self,
-        l: &Locale,
-        s: Option<&crate::update::Status>,
-        version: &str,
-    ) -> (Vec<super::UpdateStepView>, f32) {
-        use crate::update::StepState;
-        let states = crate::update::steps(s);
-        let mb = |b: u64| {
-            format!("{:.1}", b as f64 / 1_000_000.0).replace('.', l.text("decimal_separator"))
-        };
-        let mut progress = -1.0;
-        let rows = crate::update::STEPS
-            .iter()
-            .zip(states)
-            .map(|(step, state)| {
-                let label = match *step {
-                    "downloading" => l.text("update_step_download").replace("{v}", version),
-                    "checking" => l.text("update_step_check").to_string(),
-                    "installing" => l.text("update_step_install").to_string(),
-                    "waiting" => l.text("update_step_verify").to_string(),
-                    _ => l.text("update_step_done").replace("{v}", version),
-                };
-                let detail = match (*step, state, s) {
-                    ("downloading", StepState::Now, None) => {
-                        l.text("update_step_starting").to_string()
-                    }
-                    ("downloading", StepState::Now, Some(st)) if st.total > 0 => {
-                        progress = (st.bytes as f32 / st.total as f32).clamp(0.0, 1.0);
-                        l.text("update_mb_of")
-                            .replace("{a}", &mb(st.bytes))
-                            .replace("{b}", &mb(st.total))
-                    }
-                    ("downloading", StepState::Now, Some(st)) => {
-                        l.text("update_mb").replace("{a}", &mb(st.bytes))
-                    }
-                    ("installing", StepState::Now, _) => {
-                        l.text("update_step_install_detail").to_string()
-                    }
-                    // A service before 0.3.0 does not say how long is left.
-                    ("waiting", StepState::Now, Some(st)) if st.left > 0 => l
-                        .text("update_step_verify_left")
-                        .replace("{s}", &st.left.to_string()),
-                    _ => String::new(),
-                };
-                super::UpdateStepView {
-                    label,
-                    detail,
-                    state: match state {
-                        StepState::Done => "done",
-                        StepState::Now => "now",
-                        StepState::Todo => "todo",
-                        StepState::Failed => "failed",
-                    },
-                }
-            })
-            .collect();
-        (rows, progress)
-    }
-
-    /// An install asked or under way (the Updates page does not go home by itself then).
-    fn update_going(&self) -> bool {
-        let Some(dir) = self.opts.state_dir.as_deref() else {
-            return false;
-        };
-        crate::update::requested(dir)
-            || crate::update::status(dir).is_some_and(|s| {
-                matches!(
-                    s.phase.as_str(),
-                    "downloading" | "checking" | "installing" | "waiting"
-                ) && now_unix() as i64 - s.at < 3_600
-            })
-    }
-
-    /// How the last install ended, if it is recent and not acknowledged yet: a dialog with OK.
-    fn update_result_check(&self) {
-        let Some(dir) = self.opts.state_dir.as_deref() else {
-            return;
-        };
-        let Some(s) = crate::update::status(dir) else {
-            return;
-        };
-        if !matches!(s.phase.as_str(), "done" | "failed" | "rolled-back")
-            || now_unix() as i64 - s.at > 86_400
-        {
-            return;
-        }
-        let key = format!("{} {} {}", s.phase, s.version, s.at);
-        let seen =
-            std::fs::read_to_string(crate::update::dir(dir).join("seen")).unwrap_or_default();
-        if seen.trim() == key || *self.update_result_shown.borrow() == key {
-            return;
-        }
-        if !self.screen.get_dialog().is_empty() {
-            return;
-        }
-        let l = self.locale.borrow();
-        let current = env!("CARGO_PKG_VERSION");
-        let (title, text, ok) = match s.phase.as_str() {
-            "done" => (
-                l.text("update_result_done_title").to_string(),
-                l.text("update_result_done_text").replace("{v}", current),
-                true,
-            ),
-            "rolled-back" => (
-                l.text("update_result_failed_title").to_string(),
-                l.text("update_result_rolled_text")
-                    .replace("{new}", &s.version)
-                    .replace("{v}", current),
-                false,
-            ),
-            _ => (
-                l.text("update_result_failed_title").to_string(),
-                l.text("update_result_failed_text").replace("{v}", current),
-                false,
-            ),
-        };
-        drop(l);
-        log::info!(event = "update", phase = s.phase.as_str(); "update: the end said on the screen ({})", s.phase);
-        *self.update_result_shown.borrow_mut() = key;
-        self.wake(WakeSource::Touch);
-        self.screen.show_update_result(&title, &text, ok);
-    }
-
-    /// OK on how the install ended: not said again.
-    fn update_result_seen(&self) {
-        let key = self.update_result_shown.borrow().clone();
-        if let Some(dir) = self.opts.state_dir.as_deref() {
-            let _ = std::fs::write(crate::update::dir(dir).join("seen"), format!("{key}\n"));
-        }
-    }
-
-    /// Install: the request to the root service (update.rs); the page follows its status.
-    fn update_install(&self) {
-        let (Some(u), Some(dir)) = (&self.updater, self.opts.state_dir.as_deref()) else {
-            return;
-        };
-        let Some(r) = u.state().latest else {
-            return;
-        };
-        match crate::update::request(dir, &r.tag, &r.sha256) {
-            Ok(()) => {
-                log::info!(event = "update", version = r.version.as_str(); "update: {} asked", r.version)
-            }
-            Err(e) => log::warn!(event = "update"; "update: asking for {}: {e}", r.version),
-        }
-        self.refresh_update();
     }
 
     fn camera_allowed(&self) -> bool {
@@ -4829,111 +3755,18 @@ impl<S: Screen> Ui<S> {
         }
     }
 
-    /// The page the first start opens with, if any (the device only): the language never
-    /// chosen, then Home Assistant never found (until "Più tardi"), then the QR link (until
-    /// "Più tardi" or linked).
+    /// The page the first start opens with, if any (the device only): the QR link when a Home
+    /// Assistant URL is configured (until "Later" or linked). Without Home Assistant, boot
+    /// straight to the clock.
     fn first_page(&self) -> Option<&'static str> {
-        if !self.opts.setup_at_start {
+        if !self.opts.setup_at_start || self.opts.first_start.home_assistant {
             return None;
-        }
-        if self.language_pending.get() {
-            return Some("welcome");
         }
         let later = self.settings.as_ref().is_some_and(Settings::setup_later);
         if later || self.ha_linked.get() {
             return None;
         }
-        Some(if self.opts.first_start.home_assistant {
-            "find-ha"
-        } else {
-            "setup"
-        })
-    }
-
-    /// The start-up animation stops at once (a first-start page needs the desk now).
-    fn end_loading(&self) {
-        {
-            let mut m = self.motion.borrow_mut();
-            if m.loading_until.take().is_none() {
-                return;
-            }
-            Self::drop_loading_clip(&mut m);
-        }
-        self.wake(WakeSource::Start);
-        self.show(self.view.get());
-    }
-
-    /// The welcome page's languages: every locale file, each named in itself, and "Welcome"
-    /// in each of them.
-    fn set_welcome(&self) {
-        let rows: Vec<(String, String, String)> = locale::available(&self.opts.locales)
-            .into_iter()
-            .filter_map(|code| {
-                let l = locale::load(&self.opts.locales, &code)
-                    .map_err(|e| log::warn!("locale {code}: {}", e.join("; ")))
-                    .ok()?;
-                Some((code, l.name.clone(), l.text("first_welcome").to_string()))
-            })
-            .collect();
-        let title = welcome_title(rows.iter().map(|r| r.2.as_str()));
-        let rows: Vec<(String, String)> = rows.into_iter().map(|(c, n, _)| (c, n)).collect();
-        self.screen.set_welcome(&title, &rows);
-    }
-
-    /// Looks for Home Assistant on the network (its own thread; [`Ui::poll_find`] shows it).
-    fn start_find(&self) {
-        if self.opts.demo.is_some() {
-            log::info!("demo: Search again");
-            return;
-        }
-        if self.find.borrow().is_some() {
-            return;
-        }
-        self.screen.set_find("searching", &[], "");
-        *self.find.borrow_mut() = Some(crate::ha::discover::spawn());
-    }
-
-    fn poll_find(&self) {
-        let outcome = match self.find.borrow().as_ref().map(Receiver::try_recv) {
-            Some(Ok(o)) => o,
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => return,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                crate::ha::discover::Outcome::Failed("no answer".into())
-            }
-        };
-        self.find.borrow_mut().take();
-        let l = self.locale.borrow();
-        let (state, rows, line) = find_view(&outcome, &|k| word(&l, k, &self.character.name));
-        drop(l);
-        self.screen.set_find(state, &rows, &line);
-        self.wake(WakeSource::Setup);
-    }
-
-    /// One Home Assistant picked: saved in the settings, a moment of "saving", then the body
-    /// starts again with it (main.rs) and the QR link page follows.
-    fn pick_home_assistant(&self, url: &str) {
-        log::info!(event = "ha_picked", url = url; "first start: Home Assistant {url} picked");
-        let Some(s) = &self.settings else {
-            log::info!("demo: nothing saved");
-            return;
-        };
-        let l = self.locale.borrow().clone();
-        if let Err(e) = s.save_ha_url(url) {
-            log::warn!("{}: {e}", s.path.display());
-            let line = l.text("find_failed").replace("{error}", &e.to_string());
-            self.screen.set_find("none", &[], &line);
-            return;
-        }
-        s.clear_setup_later();
-        self.screen.set_find(
-            "saving",
-            &[],
-            &word(&l, "find_saving", &self.character.name),
-        );
-        self.restart_timer
-            .start(TimerMode::SingleShot, Duration::from_millis(1500), || {
-                crate::signals::request_restart();
-            });
+        Some("setup")
     }
 
     /// The link's news (from [`Ui::poll`]).
@@ -5018,34 +3851,11 @@ impl<S: Screen> Ui<S> {
                 UiEvent::Tap
             });
         }
-        if page == "setup" && self.opts.first_start.home_assistant && self.opts.demo.is_none() {
-            // No address to link to yet: find Home Assistant first (Settings → Home Assistant,
-            // the HA button, the control center all land here).
-            self.screen.set_page("find-ha");
-            return;
-        }
-        if page == "find-ha" && self.find.borrow().is_none() && self.opts.demo.is_none() {
-            self.start_find();
-        }
         if page == "setup" {
             self.start_link();
         } else if self.link.borrow().is_some() {
             // Leaving the page closes the port.
             self.link.borrow_mut().take();
-        }
-        if page == "update" {
-            self.refresh_update();
-            let ui = Rc::downgrade(self);
-            self.update_timer
-                .start(TimerMode::Repeated, Duration::from_secs(1), move || {
-                    if let Some(ui) = ui.upgrade() {
-                        if ui.screen.get_page() == "update" {
-                            ui.refresh_update();
-                        } else {
-                            ui.update_timer.stop();
-                        }
-                    }
-                });
         }
         // The camera runs only on its page.
         if page == "camera" {
@@ -5059,14 +3869,8 @@ impl<S: Screen> Ui<S> {
         match page {
             "chat" => self.refresh_chat(),
             "timers" => self.refresh_timers(),
-            "settings" | "screen" | "language" => self.refresh_settings(),
-            "altro" => self.refresh_tiles(),
-            "what" => self.refresh_what(),
-            "ha" => {
-                self.ha_send(crate::ha::setup::SetupCmd::Check, false);
-                self.tick_usage(true);
-            }
-            "usage" => self.tick_usage(true),
+            "settings" | "screen" => self.refresh_settings(),
+            "ha" => self.ha_send(crate::ha::setup::SetupCmd::Check, false),
             _ => {}
         }
         // The mirroring card is there only while its page is not.
@@ -5084,9 +3888,7 @@ impl<S: Screen> Ui<S> {
         self.refresh_timers();
         self.refresh_chat();
         self.refresh_settings();
-        self.refresh_tiles();
         self.refresh_ringing();
-        self.render_usage();
         let l = self.locale.borrow();
         let wifi = std::fs::read_to_string("/sys/class/net/wlan0/operstate")
             .map(|s| s.trim() == "up")
@@ -5142,49 +3944,7 @@ impl<S: Screen> Ui<S> {
             .iter()
             .map(|(_, t, x)| (t.clone(), x.clone()))
             .collect();
-        let shopping = d
-            .shopping
-            .as_ref()
-            .filter(|v| lists::count(v) > 0)
-            .map(|v| {
-                let n = lists::count(v);
-                let more = if n > 3 { " …" } else { "" };
-                (
-                    w("shopping_card").replace("{n}", &n.to_string()),
-                    format!("{}{more}", lists::first_texts(v, 3).join(" · ")),
-                )
-            });
         let now = self.now() as i64; // the demo clock in screenshots
-        // The next reminder or calendar event, whichever comes first.
-        let next = next::merge(&d.upcoming, &d.events, now);
-        let upcoming = next.first().map(|n| {
-            let (hm, day) = local_hm(n.at);
-            let today = local_hm(now).1;
-            let when = match (day - today, n.all_day) {
-                (0, true) => w("when_allday_today"),
-                (1, true) => w("when_allday_tomorrow"),
-                (_, true) => short_date(&l, n.at),
-                (0, false) => w("when_today").replace("{t}", &hm),
-                (1, false) => w("when_tomorrow").replace("{t}", &hm),
-                _ => w("when_day")
-                    .replace("{d}", &short_date(&l, n.at))
-                    .replace("{t}", &hm),
-            };
-            let more = if next.len() > 1 {
-                format!(" (+{})", next.len() - 1)
-            } else {
-                String::new()
-            };
-            let key = if n.event {
-                "next_event"
-            } else {
-                "next_reminder"
-            };
-            (
-                format!("{}{more}", w(key).replace("{when}", &when)),
-                n.text.clone(),
-            )
-        });
         let ha_cards = d.ha_cards.views(l.text("ha_card_title"));
         let alarm = crate::alarms::Alarms::from_list(d.alarms.clone())
             .next_within(crate::alarms::Now::at(now), 24 * 60)
@@ -5244,8 +4004,8 @@ impl<S: Screen> Ui<S> {
             ready,
             mirror,
             alarm,
-            upcoming,
-            shopping,
+            upcoming: None,
+            shopping: None,
             messages: &reminders,
             ha: &ha_cards,
             timers: &timers,
@@ -5325,9 +4085,6 @@ impl<S: Screen> Ui<S> {
             None => "",
         };
         self.screen.set_undo(undo);
-        drop(d);
-        drop(l);
-        self.refresh_tiles();
     }
 
     fn refresh_chat(&self) {
@@ -5357,40 +4114,6 @@ impl<S: Screen> Ui<S> {
         self.screen.set_chat(&lines);
     }
 
-    fn refresh_tiles(&self) {
-        let l = self.locale.borrow();
-        let chat = self
-            .history
-            .borrow()
-            .exchanges()
-            .last()
-            .map_or(String::new(), |e| {
-                let (hm, day) = local_hm(e.at);
-                if day == local_hm(self.now() as i64).1 {
-                    l.text("tile_chat_today").replace("{t}", &hm)
-                } else {
-                    String::new()
-                }
-            });
-        let d = self.desk.borrow();
-        let mut parts = Vec::new();
-        if !d.timers.is_empty() {
-            let n = d.timers.len();
-            parts.push(
-                l.text(if n == 1 { "tile_timer" } else { "tile_timers" })
-                    .replace("{n}", &n.to_string()),
-            );
-        }
-        let alarms = crate::alarms::Alarms::from_list(d.alarms.clone());
-        if let Some((a, _)) = alarms.next_within(crate::alarms::Now::at(self.now() as i64), 24 * 60)
-        {
-            parts.push(l.text("tile_alarm").replace("{t}", &a.time()));
-        }
-        // What is inside, not the language alone.
-        let settings = l.text("tile_settings").to_string();
-        self.screen.set_tiles(&chat, &parts.join(" · "), &settings);
-    }
-
     fn refresh_settings(&self) {
         let l = self.locale.borrow();
         let (on, start, end) = self.desk.borrow().night;
@@ -5408,24 +4131,15 @@ impl<S: Screen> Ui<S> {
         } else {
             l.text("night_off").to_string()
         };
-        self.screen
-            .set_ha_linked(self.ha_linked.get() && self.ha_setup.borrow().is_some());
         let ha = if self.ha_page.borrow().attention && self.ha_linked.get() {
             l.text("ha_attention")
         } else {
             ha
         };
         self.screen.set_settings_values(&SettingsView {
-            language_name: l.name.clone(),
             brains: BRAIN.into(),
             ha_status: ha.into(),
-            version: match self.updater.as_ref().and_then(|u| u.state().latest) {
-                Some(r) => l
-                    .text("update_available_short")
-                    .replace("{v}", env!("CARGO_PKG_VERSION"))
-                    .replace("{new}", &r.version),
-                None => format!("home-companion {}", env!("CARGO_PKG_VERSION")),
-            },
+            version: format!("home-companion {}", env!("CARGO_PKG_VERSION")),
             screen_status: screen,
             save_chat: self.history.borrow().keeps(),
             night_on: on,
@@ -5495,30 +4209,12 @@ impl<S: Screen> Ui<S> {
         } else {
             p.status.clone()
         };
-        let picks = ha_picks(&p.choices, |k| word(&l, k, name));
-        if !p.picking.is_empty() {
-            let rows: Vec<(String, String, bool)> = p
-                .choices
-                .of(&p.picking)
-                .iter()
-                .map(|o| {
-                    let on = o.id == p.choices.current_of(&p.picking);
-                    (o.id.clone(), o.name.clone(), on)
-                })
-                .collect();
-            self.screen.set_ha_pick(
-                &word(&l, &format!("ha_choice_{}", p.picking), name),
-                &word(&l, &format!("ha_choice_{}_hint", p.picking), name),
-                &rows,
-            );
-        }
         self.screen.set_ha_page(&super::HaPageView {
             rows: lines,
             status,
             busy: p.busy,
             configured: p.demo_configured || self.ha_configured(),
             done: p.done && !p.busy,
-            picks,
             step: p.step.clone(),
             // The pop-up only for what the user asked (a check when the page opens is silent).
             popup: p.busy && p.asked,
@@ -5531,16 +4227,6 @@ impl<S: Screen> Ui<S> {
         if let Some(s) = self.ha_setup.borrow().as_ref() {
             got.extend(s.rx.try_iter());
         }
-        self.tick_usage(false);
-        // The precise use is quiet: no wake, no page to redraw.
-        got.retain(|ev| {
-            let SetupEvent::Usage(p) = ev else {
-                return true;
-            };
-            *self.usage_precise.borrow_mut() = p.clone();
-            self.render_usage();
-            false
-        });
         if got.is_empty() {
             return;
         }
@@ -5584,7 +4270,6 @@ impl<S: Screen> Ui<S> {
                     }
                     p.rows = rows;
                 }
-                SetupEvent::Choices(c) => p.choices = c,
                 SetupEvent::Failed(why) => {
                     let (key, err) = why.split_once('\u{1f}').unwrap_or((why.as_str(), ""));
                     p.status = word(&self.locale.borrow(), key, &self.character.name)
@@ -5594,19 +4279,14 @@ impl<S: Screen> Ui<S> {
                     p.attention = a;
                     settings = true;
                 }
-                // Taken above.
-                SetupEvent::Usage(_) => {}
                 SetupEvent::Unlinked => {
                     *p = HaPage::default();
                     drop(p);
-                    *self.usage_precise.borrow_mut() = None;
-                    self.render_usage();
                     log::info!(event = "ha_setup"; "unlinked: what the body made is removed, the link too");
                     self.ha_linked.set(false);
                     settings = true;
-                    // Back to Altro: the Home Assistant tile says "not linked" and opens the QR code.
                     if self.screen.get_page() == "ha" {
-                        self.screen.set_page("altro");
+                        self.screen.set_page("home");
                     }
                 }
             }
@@ -5614,24 +4294,16 @@ impl<S: Screen> Ui<S> {
         self.render_ha();
         if settings {
             self.refresh_settings();
-            self.refresh_tiles();
             // The home's "to fix" card follows the attention at once.
             self.refresh_home();
         }
     }
 
-    // ---- the shopping list --------------------------------------------------------------------
+    // ---- Home Assistant hub -------------------------------------------------------------------
 
-    /// Home Assistant's thread (cards, shopping lists): where the screen's ticks and choices
-    /// go, and the lists chosen at first (empty = all).
-    pub fn set_hub(&self, tx: Sender<HubCmd>, lists: Vec<String>) {
+    /// Home Assistant's thread (cards, screen events): where events for Home Assistant's bus go.
+    pub fn set_hub(&self, tx: Sender<HubCmd>) {
         *self.hub_tx.borrow_mut() = Some(tx);
-        self.choice.borrow_mut().lists = lists;
-        self.choice.borrow_mut().calendars = self
-            .settings
-            .as_ref()
-            .map(|s| s.calendars())
-            .unwrap_or_default();
     }
 
     /// What Home Assistant's thread says.
@@ -5652,32 +4324,6 @@ impl<S: Screen> Ui<S> {
             HubMsg::Link { up, last_seen } => super::webview::set_ha_link(up, last_seen),
             HubMsg::Screen(true) => self.wake(WakeSource::HomeAssistant),
             HubMsg::Screen(false) => self.screen_off_by("Home Assistant"),
-            HubMsg::Entities(e) => {
-                self.choice.borrow_mut().known = e;
-                self.render_choices();
-            }
-            HubMsg::Lists(active) => {
-                {
-                    let mut d = self.desk.borrow_mut();
-                    d.shopping = (!active.is_empty())
-                        .then(|| lists::with_active(d.shopping.as_deref().unwrap_or(&[]), &active));
-                }
-                self.render_shopping();
-                self.refresh_home();
-            }
-            HubMsg::Items { list, items } => {
-                if let Some(l) = self
-                    .desk
-                    .borrow_mut()
-                    .shopping
-                    .as_mut()
-                    .and_then(|v| v.iter_mut().find(|l| l.entity == list))
-                {
-                    l.items = items;
-                }
-                self.render_shopping();
-                self.refresh_home();
-            }
         }
     }
 
@@ -5710,65 +4356,6 @@ impl<S: Screen> Ui<S> {
             });
         }
         gone
-    }
-
-    /// A tap on a row of Lists and calendars: saved, and the lists change at once.
-    fn choice_toggled(&self, id: &str) {
-        let mut c = self.choice.borrow_mut();
-        if !c.toggle(id) {
-            return;
-        }
-        if let Some(s) = &self.settings {
-            if id.starts_with("todo.") {
-                s.save_lists(&c.lists);
-            } else {
-                s.save_calendars(&c.calendars);
-            }
-        }
-        if id.starts_with("todo.")
-            && let Some(tx) = self.hub_tx.borrow().as_ref()
-        {
-            let _ = tx.send(HubCmd::SetLists(c.lists.clone()));
-        }
-        drop(c);
-        self.render_choices();
-    }
-
-    fn render_choices(&self) {
-        let (todo, cal) = self.choice.borrow().rows();
-        self.screen.set_choices(&todo, &cal);
-    }
-
-    /// A tick on the page: gone from the screen at once, completed in Home Assistant.
-    fn shop_done(&self, uid: String) {
-        let Some((list, item)) = lists::split_uid(&uid) else {
-            return;
-        };
-        if let Some(v) = self.desk.borrow_mut().shopping.as_mut() {
-            lists::remove(v, list, item);
-        }
-        if let Some(tx) = self.hub_tx.borrow().as_ref() {
-            let _ = tx.send(HubCmd::Done {
-                list: list.to_string(),
-                uid: item.to_string(),
-            });
-        }
-        self.render_shopping();
-        self.refresh_home();
-    }
-
-    fn render_shopping(&self) {
-        let d = self.desk.borrow();
-        let l = self.locale.borrow();
-        match &d.shopping {
-            Some(v) => self.screen.set_shopping(
-                true,
-                &lists::rows(v),
-                &l.text("tile_shopping")
-                    .replace("{n}", &lists::count(v).to_string()),
-            ),
-            None => self.screen.set_shopping(false, &[], ""),
-        }
     }
 
     /// The OK on the first reminder card: acknowledged (no voice after it). False: no reminder.
@@ -6023,13 +4610,6 @@ impl<S: Screen> Ui<S> {
             Some(house::next_hour(now, local_offset(now), end) as u64)
         };
         self.send(UiEvent::DoNotDisturb(until));
-    }
-
-    /// "What to say", in the language on screen.
-    fn refresh_what(&self) {
-        let l = self.locale.borrow();
-        let rows = house::what_rows(&|k: &str| l.text(k).to_string(), &self.character.name);
-        self.screen.set_what(&rows);
     }
 
     /// The end of a conversation: a sentence heard without an answer is kept too.
@@ -6317,40 +4897,6 @@ fn wifi_ssid(interface: &str) -> Option<String> {
 }
 
 /// The `ssid` line of `iw dev <if> info`.
-/// "Welcome · Benvenuto": each language's word once, in the locales' order.
-pub fn welcome_title<'a>(words: impl Iterator<Item = &'a str>) -> String {
-    let mut seen: Vec<&str> = Vec::new();
-    for w in words.filter(|w| !w.is_empty()) {
-        if !seen.contains(&w) {
-            seen.push(w);
-        }
-    }
-    seen.join(" · ")
-}
-
-/// The first start's Home Assistant page for a search's outcome: its state, the rows (name,
-/// URL) and the line of explanation (`word` gives the locale's words with `{name}` filled in).
-pub fn find_view(
-    o: &crate::ha::discover::Outcome,
-    word: &dyn Fn(&str) -> String,
-) -> (&'static str, Vec<(String, String)>, String) {
-    use crate::ha::discover::Outcome;
-    match o {
-        Outcome::Found(f) if !f.is_empty() => (
-            "found",
-            f.iter().map(|f| (f.name.clone(), f.url.clone())).collect(),
-            String::new(),
-        ),
-        Outcome::Found(_) => ("none", Vec::new(), word("find_none_text")),
-        Outcome::NotInstalled => ("none", Vec::new(), word("find_missing")),
-        Outcome::Failed(e) => (
-            "none",
-            Vec::new(),
-            word("find_failed").replace("{error}", e),
-        ),
-    }
-}
-
 fn parse_ssid(info: &str) -> Option<String> {
     info.lines()
         .find_map(|l| l.trim().strip_prefix("ssid "))
@@ -6392,18 +4938,6 @@ fn load_cover(path: &std::path::Path) -> Option<Image> {
     let (w, h) = rgba.dimensions();
     let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(rgba.as_raw(), w, h);
     Some(Image::from_rgba8(buf))
-}
-
-/// The memories tile in Altro: what waits to be confirmed comes first (the page is where it is
-/// done), else how many memories there are.
-#[cfg(test)]
-fn memories_tile(l: &Locale, known: &str, to_confirm: usize) -> String {
-    match to_confirm {
-        0 => known.to_string(),
-        n => l
-            .text("tile_memories_confirm")
-            .replace("{n}", &n.to_string()),
-    }
 }
 
 #[cfg(test)]
@@ -6487,7 +5021,6 @@ mod tests {
                 home_assistant: false,
             },
             link: None,
-            update: None,
             quack_managed_character: true,
         };
         let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
@@ -6514,64 +5047,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// First-start routing and wake-sensitivity controls on a headless window.
     #[test]
-    fn memories_tile_says_what_waits() {
-        let l = locale::load(&locale::repo_locales(), "it").unwrap();
-        assert_eq!(memories_tile(&l, "6 ricordi", 0), "6 ricordi");
-        assert_eq!(memories_tile(&l, "6 ricordi", 2), "2 da confermare");
-    }
-    use crate::ha::discover::{Found, Outcome};
-
-    #[test]
-    fn the_home_assistant_page_offers_what_has_more_than_one_option() {
-        use crate::ha::setup::{Choice, Choices, Pick};
-        let pick = |id: &str, name: &str| Pick {
-            id: id.into(),
-            name: name.into(),
-        };
-        let c = Choices {
-            ai: vec![pick("a", "Gemini"), pick("b", "Claude")],
-            stt: vec![pick("stt.one", "Cloud")],
-            tts: vec![pick("tts.one", "Cloud"), pick("tts.two", "Piper")],
-            voice: vec![pick("cedar", "Cedar"), pick("marin", "Marin")],
-            current: Choice {
-                ai: "b".into(),
-                stt: "stt.one".into(),
-                tts: String::new(),
-                voice: String::new(),
-            },
-            ..Default::default()
-        };
-        let rows = ha_picks(&c, |k| format!("[{k}]"));
-        assert_eq!(
-            rows,
-            [
-                ("ai".into(), "[ha_choice_ai]".into(), "Claude".into()),
-                ("tts".into(), "[ha_choice_tts]".into(), "—".into()),
-                (
-                    "voice".into(),
-                    "[ha_choice_voice]".into(),
-                    "[ha_choice_voice_default]".into()
-                ),
-            ]
-        );
-        assert!(ha_picks(&Choices::default(), |k| k.into()).is_empty());
-        let dir = locale::repo_locales();
-        for lang in ["it", "en", "nl", "de"] {
-            let l = locale::load(&dir, lang).unwrap();
-            for k in crate::ha::setup::CHOICES {
-                for key in [format!("ha_choice_{k}"), format!("ha_choice_{k}_hint")] {
-                    assert_ne!(l.text(&key), key, "{lang}");
-                }
-            }
-            assert_ne!(l.text("ha_choice_voice_default"), "ha_choice_voice_default");
-        }
-    }
-
-    /// The first-start pages' controls on a headless window: each one does what it says.
-    #[test]
-    fn first_start_controls_do_something() {
-        use slint::Model;
+    fn first_start_and_wake_controls_do_something() {
         let dir = std::env::temp_dir().join(format!("home-companion-first-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let prepared = super::super::renderer::prepare_fb(
@@ -6601,47 +5079,17 @@ mod tests {
                 home_assistant: true,
             },
             link: None,
-            update: None,
             quack_managed_character: false,
         };
         let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
         let w = &ui.screen;
-        // The welcome page first, with every locale.
-        assert_eq!(w.get_page(), "welcome");
-        assert!(w.get_welcome_rows().row_count() >= 2);
-        assert!(w.get_welcome_title().contains("Benvenuto"));
-        // A language: applied, told to the core (which saves it and switches the reflexes),
-        // then Home Assistant's page, searching at once.
-        w.invoke_language_chosen("it".into());
-        assert_eq!(w.get_language_name(), "Italiano");
-        assert!(
-            rx.try_iter()
-                .any(|e| matches!(e, CoreEvent::Ui(UiEvent::Language(ref c)) if c == "it"))
-        );
-        assert_eq!(w.get_page(), "find-ha");
-        assert_eq!(w.get_find_state(), "searching");
-        // A search's outcome shows rows; "Search again" searches again.
-        ui.find.borrow_mut().take();
-        let rows = vec![("Home".to_string(), "http://192.0.2.10:8123".to_string())];
-        w.set_find("found", &rows, "");
-        w.invoke_find_search();
-        assert_eq!(w.get_find_state(), "searching");
-        // A pick: saved for the next start, "saving" on screen.
-        w.invoke_find_pick("http://192.0.2.10:8123".into());
+        // Without a Home Assistant URL configured, boot cleanly straight to the clock.
+        assert_eq!(w.get_page(), "home");
+        // "Later" persists in settings.
         let s = Settings::in_dir(&dir);
-        assert_eq!(s.ha_url().as_deref(), Some("http://192.0.2.10:8123"));
-        assert_eq!(w.get_find_state(), "saving");
-        assert!(ui.restart_timer.running());
-        ui.restart_timer.stop();
-        // "Later": not again at start; a pick afterwards brings the link page back.
         w.invoke_setup_later();
         assert!(s.setup_later());
-        w.invoke_find_pick("http://192.0.2.11:8123".into());
-        assert!(!s.setup_later());
-        assert_eq!(s.ha_url().as_deref(), Some("http://192.0.2.11:8123"));
-        ui.restart_timer.stop();
-        // Settings → how readily he answers to his name: normal at first, one step at a time,
-        // never past the ends; each step told to the core (which saves it and applies it).
+        // Settings → wake sensitivity: normal at first, clamped at [-1, 1], sent to core.
         assert_eq!(w.get_wake_step(), 0);
         let _ = rx.try_iter().count();
         w.invoke_wake_step_changed(1);
@@ -6705,12 +5153,11 @@ mod tests {
                 home_assistant: false,
             },
             link: None,
-            update: None,
             quack_managed_character: false,
         };
         let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
         let (hub, fired) = std::sync::mpsc::channel();
-        ui.set_hub(hub, Vec::new());
+        ui.set_hub(hub);
         let show = |id: Option<&str>| {
             HubMsg::Card(CardEvent::Show(HaCard {
                 id: id.map(String::from),
@@ -6734,7 +5181,6 @@ mod tests {
             rx.try_iter()
                 .filter_map(|c| match c {
                     HubCmd::Fire { event_type, data } => Some((event_type, data)),
-                    _ => None,
                 })
                 .collect()
         };
@@ -6775,46 +5221,6 @@ mod tests {
         assert_eq!(ids(&fired), ok("d"));
         drop(ui);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn welcome_title_joins_each_word_once() {
-        assert_eq!(
-            welcome_title(["Welcome", "Benvenuto"].into_iter()),
-            "Welcome · Benvenuto"
-        );
-        assert_eq!(
-            welcome_title(["Welcome", "", "Welcome"].into_iter()),
-            "Welcome"
-        );
-    }
-
-    #[test]
-    fn find_view_per_outcome() {
-        let w = |k: &str| k.to_string() + " {error}";
-        let found = Outcome::Found(vec![Found {
-            name: "Home".into(),
-            url: "http://192.0.2.10:8123".into(),
-        }]);
-        let (st, rows, line) = find_view(&found, &w);
-        assert_eq!((st, line.as_str()), ("found", ""));
-        assert_eq!(
-            rows,
-            vec![("Home".to_string(), "http://192.0.2.10:8123".to_string())]
-        );
-        assert_eq!(
-            find_view(&Outcome::Found(vec![]), &w).2,
-            "find_none_text {error}"
-        );
-        assert_eq!(
-            find_view(&Outcome::NotInstalled, &w).2,
-            "find_missing {error}"
-        );
-        let (st, rows, line) = find_view(&Outcome::Failed("x".into()), &w);
-        assert_eq!(
-            (st, rows.len(), line.as_str()),
-            ("none", 0, "find_failed x")
-        );
     }
 
     #[cfg(test)]
@@ -6889,7 +5295,7 @@ mod tests {
         .unwrap();
         let character =
             Rc::new(character::load(&character::repo_characters().join("alfred")).unwrap());
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, _rx) = std::sync::mpsc::channel();
         let opts = UiOptions {
             locales: locale::repo_locales(),
             language: "en".into(),
@@ -6909,7 +5315,6 @@ mod tests {
                 home_assistant: false,
             },
             link: None,
-            update: None,
             quack_managed_character: true,
         };
         let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
@@ -6967,66 +5372,12 @@ mod tests {
             assert_eq!(ui.screen.get_page(), page);
             ui.sleep();
             ui.screen_off();
-            ui.screen.invoke_suspend_confirmed();
             assert!(!ui.motion.borrow().awake.is_asleep(), "{page}");
             assert_eq!(ui.motion.borrow().backlight.current(), Some(after_step), "{page}");
-            assert!(!rx.try_iter().any(|event| matches!(event, CoreEvent::Ui(UiEvent::Suspend))), "{page}");
         }
 
         drop(ui);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn the_use_says_whether_it_is_an_estimate() {
-        use crate::usage::{Precise, Source, VIEW_DAYS, View};
-        let it = locale::load(&locale::repo_locales(), "it").unwrap();
-        let text = |k: &str| super::word(&it, k, "Alfred");
-        let mut days: Vec<(u32, f64)> = (1..=VIEW_DAYS as u32).map(|d| (d, 0.0)).collect();
-        days[10].1 = 0.2;
-        days[VIEW_DAYS - 1].1 = 0.05;
-        let est = View {
-            today_cost: 0.05,
-            month_cost: 1.25,
-            days: days.clone(),
-            source: Source::Estimate,
-            ..Default::default()
-        };
-        let u = super::usage_view(&est, text);
-        assert_eq!(u.line, "oggi ~0,05 $ (stima)");
-        assert_eq!(u.today_label, "Oggi · stima");
-        assert_eq!(u.today, "~0,05 $");
-        assert_eq!(u.month, "Questo mese ~1,2 $");
-        assert_eq!(u.max, "~0,20 $");
-        assert!(
-            u.note.contains("github.com/m0s4ik/ha-openai-usage"),
-            "{}",
-            u.note
-        );
-        assert!(u.note.contains("Alfred") && !u.precise);
-        assert_eq!(u.detail, "", "no questions today");
-        // Labels: today and every week before it.
-        let labelled: Vec<usize> = (0..VIEW_DAYS)
-            .filter(|&i| !u.bars[i].0.is_empty())
-            .collect();
-        assert_eq!(labelled, [1, 8, 15, 22, 29]);
-        assert_eq!(u.bars[10].1, 1.0);
-        let p = Precise {
-            today_cost: 0.0181,
-            month_cost: 1.234,
-            requests: Some(7),
-            tokens: Some(21_500),
-            days,
-        };
-        let u = super::usage_view(&View::choose(&est, Some(&p)), text);
-        assert_eq!(u.line, "oggi 0,018 $");
-        assert_eq!(u.today_label, "Oggi");
-        assert_eq!(u.month, "Questo mese 1,23 $");
-        assert_eq!(u.detail, "7 richieste · 21500 token");
-        assert!(u.note.starts_with("Numeri precisi") && u.precise);
-        let en = locale::load(&locale::repo_locales(), "en").unwrap();
-        let u = super::usage_view(&est, |k: &str| super::word(&en, k, "Alfred"));
-        assert_eq!(u.line, "today ~0.05 $ (estimate)");
-        assert_eq!(u.today_label, "Today · estimated");
-    }
 }

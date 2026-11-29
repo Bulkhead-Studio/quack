@@ -237,7 +237,6 @@ impl Appliance {
                     home_assistant: false,
                 },
                 link: None,
-                update: None,
                 quack_managed_character: true,
             },
             core_tx.clone(),

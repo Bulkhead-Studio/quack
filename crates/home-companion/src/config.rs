@@ -31,8 +31,6 @@ pub struct Config {
     pub timers: TimersCfg,
     pub home_assistant: HomeAssistantCfg,
     pub weather: WeatherCfg,
-    /// Lists in Home Assistant (`todo.*` entities) shown on the screen.
-    pub lists: ListsCfg,
     /// "Casa": Home Assistant's frontend through the web helper (crates/home-companion/src/ui/webview).
     pub web: crate::ui::webview::WebCfg,
     // Accepted from existing installations; the retired services have no runtime options.
@@ -40,13 +38,18 @@ pub struct Config {
     _legacy_reflexes: Option<IgnoredAny>,
     #[serde(rename = "brain", skip_serializing)]
     _legacy_brain: Option<IgnoredAny>,
+    /// The retired shopping-list card (`[lists] shopping`).
+    #[serde(rename = "lists", skip_serializing)]
+    _legacy_lists: Option<IgnoredAny>,
+    /// The retired cloud-cost estimate (`[usage]` prices).
+    #[serde(rename = "usage", skip_serializing)]
+    _legacy_usage: Option<IgnoredAny>,
+    /// The retired GitHub self-updater (`[update] repo`, `prerelease`): it followed the upstream
+    /// fork's releases as root. Upgrades come only from a release bundle (packaging/install.sh).
+    #[serde(rename = "update", skip_serializing)]
+    _legacy_update: Option<IgnoredAny>,
     /// AirPlay receiver (crates/home-companion/src/airplay.rs).
     pub airplay: crate::airplay::AirplayCfg,
-    /// Prices for the rough cost of the cloud services shown in Settings (usage.rs).
-    pub usage: crate::usage::Prices,
-    /// Updates from the releases of a GitHub repository (update.rs); the root update service
-    /// reads `repo` from this file too.
-    pub update: crate::update::UpdateCfg,
     pub paths: Paths,
     pub log: LogCfg,
     /// Project Quack pure-Rust direct-voice agent, unified Tool Registry, and inbound MCP server.
@@ -288,15 +291,6 @@ pub struct HomeAssistantCfg {
     pub mcp_port: u16,
 }
 
-/// Lists in Home Assistant shown on the screen.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ListsCfg {
-    /// The shopping list: a `todo.*` entity (Home Assistant's own shopping list, Bring!, …);
-    /// "" = no "Spesa" card, tile or page. The same key as in home-companion-brain's brain.toml.
-    pub shopping: String,
-}
-
 /// The weather on the home screen.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -491,13 +485,13 @@ impl Default for Config {
             timers: TimersCfg::default(),
             home_assistant: HomeAssistantCfg::default(),
             weather: WeatherCfg::default(),
-            lists: ListsCfg::default(),
             web: Default::default(),
             _legacy_reflexes: None,
             _legacy_brain: None,
+            _legacy_lists: None,
+            _legacy_usage: None,
+            _legacy_update: None,
             airplay: Default::default(),
-            usage: Default::default(),
-            update: Default::default(),
             paths: Paths::default(),
             log: LogCfg::default(),
             quack: QuackCfg::default(),
@@ -1294,6 +1288,27 @@ mod tests {
         assert_eq!(back.timers.bell_repeats, 6);
         assert_eq!(back.screen.idle_brightness, 600);
         assert_eq!(back.screen.active_brightness, 4095);
+    }
+
+    #[test]
+    fn retired_update_usage_and_lists_sections_still_load() {
+        // Devices installed before the detachment carry these sections in
+        // /etc/home-companion/home-companion.toml; `check-config` must keep passing on them.
+        let legacy = "version = 1\n\
+                      [lists]\nshopping = \"todo.shopping\"\n\
+                      [usage]\nstt_per_minute = 0.006\n\
+                      [update]\nrepo = \"m0s4ik/home-companion\"\nprerelease = false\n";
+        let parsed: Config = toml::from_str(legacy).expect("legacy sections are ignored");
+        let out = parsed.to_toml();
+        for gone in ["[update]", "[usage]", "[lists]", "m0s4ik"] {
+            assert!(!out.contains(gone), "{gone} is never written back:\n{out}");
+        }
+        let d = tmp("legacy-update");
+        let p = write(&d, legacy);
+        load(Some(&p), false).expect("check-config accepts a pre-detachment file");
+        // Typos elsewhere are still caught.
+        assert!(toml::from_str::<Config>("version = 1\n[updates]\nrepo = \"x/y\"\n").is_err());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

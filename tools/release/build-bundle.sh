@@ -78,7 +78,6 @@ install -m 0644 crates/wakeword/fixtures/okay_nabu/LICENSE "$STAGE/opt/wakewords
 cp packaging/home-companion.service packaging/home-companion-web.service \
     packaging/home-companion.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
     packaging/99-home-companion-backlight.rules packaging/home-companion-audio-reboot.sh \
-    packaging/home-companion-update.sh packaging/home-companion-update.service packaging/home-companion-update.path \
     packaging/home-companion.toml.in "$STAGE/packaging/"
 install -m 0755 packaging/install.sh "$STAGE/install.sh"
 cp packaging/INSTALL.md "$STAGE/INSTALL.md"

@@ -55,8 +55,6 @@ pub enum UiEvent {
     Language(String),
     HomeAssistant,
     Screenshot,
-    /// Settings → Suspend, confirmed: the whole device to sleep (suspend.rs).
-    Suspend,
     /// Settings → how readily the character answers to his wake word: saved, and applied by the
     /// wake word thread before its next frame.
     WakeSensitivity(WakeSensitivity),
@@ -229,12 +227,8 @@ pub enum UiCommand {
     QuackFocus(quack_agent::state::FocusMode),
     QuackWakePhrase(String),
     PackReady(String),
-    /// The device is about to suspend: screen off now.
-    Suspending,
     /// Do-not-disturb expiration, or None when it is off.
     DoNotDisturb(Option<u64>),
-    /// Back from a suspend: wake and redraw the screen.
-    Resumed,
     /// "Stop" or "basta" over a due reminder: its OK.
     NoticeStop,
     /// What AirPlay plays (None: nothing); `playing` false while paused or muted here.
@@ -255,8 +249,6 @@ pub enum UiCommand {
     },
     /// The microphone's switch was moved (or Talk pressed with it on mute): its card, on or off.
     MicSwitch(bool),
-    /// The cloud services' use: today, this month, the last days (usage.rs).
-    Usage(crate::usage::View),
     /// A phone or a tablet mirrors its screen here (AirPlay): who and the frame's size; the
     /// page opens when a session starts, a new size (the sender rotated) only re-lays it out.
     /// None: the session is over, the page closes back to where it was. The frames themselves
@@ -406,8 +398,6 @@ pub struct CoreConfig {
     pub screenshot_dir: PathBuf,
     /// The character's `sounds/` (missing files: plain tones).
     pub sounds_dir: Option<PathBuf>,
-    /// Prices for the cloud services' rough cost (usage.rs).
-    pub usage_prices: crate::usage::Prices,
     /// True when playback-gated WebRTC AEC3 (`[audio] aec = true`) is active on capture, enabling
     /// full-duplex voice barge-in during `Phase::Speaking` without speaker echo feedback.
     pub aec_enabled: bool,
@@ -423,7 +413,6 @@ impl Default for CoreConfig {
             stats_every: Duration::from_secs(60),
             screenshot_dir: PathBuf::from("."),
             sounds_dir: None,
-            usage_prices: Default::default(),
             aec_enabled: false,
         }
     }
@@ -489,8 +478,6 @@ pub struct Core {
     mic_muted: bool,
     /// The device's switch is on mute (the microphones give zeros): it wins over the tile.
     mic_switch_off: bool,
-    /// What the cloud services did, by day (`<state_dir>/usage.json`).
-    usage: Option<crate::usage::Usage>,
     airplay_on: bool,
     now_playing: Option<crate::airplay::NowPlaying>,
     /// "Non disturbare" until then (seconds since the epoch): no card, reminder or announcement
@@ -543,7 +530,6 @@ impl Core {
             summary: Summary::default(),
             mic_muted: false,
             mic_switch_off: false,
-            usage: None,
             airplay_on: true,
             now_playing: None,
             dnd_until: None,
@@ -564,11 +550,7 @@ impl Core {
         if let Some(s) = &self.d.settings {
             self.mic_muted = s.mic_muted();
             self.airplay_on = s.airplay_on();
-            if let Some(dir) = s.path.parent() {
-                self.usage = Some(crate::usage::Usage::in_dir(dir));
-            }
         }
-        self.send_usage();
         if let Some(m) = &self.d.music {
             m.set_enabled(self.airplay_on);
         }
@@ -809,13 +791,6 @@ impl Core {
         let p = self.idle_phase();
         self.set_phase(p);
         self.ring_due();
-    }
-
-    /// Today's questions and the rough cost today and this month, for Settings.
-    fn send_usage(&self) {
-        let Some(u) = &self.usage else { return };
-        let now = crate::timers::now_unix() as i64;
-        self.ui(UiCommand::Usage(u.view(now, &self.cfg.usage_prices)));
     }
 
     /// A cue by its name, recorded in the summary.
@@ -1174,7 +1149,6 @@ impl Core {
                 }
             }
             UiEvent::HomeAssistant => log::info!("Home Assistant button: dashboards are M6"),
-            UiEvent::Suspend => self.suspend(),
             UiEvent::WakeSensitivity(s) => {
                 if let Some(st) = &self.d.settings {
                     st.save_wake_sensitivity(s);
@@ -1303,41 +1277,6 @@ impl Core {
                 ));
             }
         }
-    }
-
-    /// The whole device to sleep (suspend.rs), from the home screen only. Blocks the core
-    /// until the device is back: nothing runs while it sleeps anyway.
-    fn suspend(&mut self) {
-        if !matches!(self.phase, Phase::Home | Phase::Offline) {
-            log::info!("suspend: not now ({})", self.phase.name());
-            return;
-        }
-        let now = now_unix();
-        let next = self.d.timers.next_due();
-        let alarm = crate::suspend::alarm_in(now, next);
-        let dry = crate::suspend::dry_run();
-        log::info!(
-            event = "suspend", rtc_alarm_s = alarm.map_or(-1, |a| a as i64), dry_run = dry;
-            "suspend: going to sleep{}{}",
-            alarm.map_or(String::new(), |a| format!(", RTC alarm in {a} s for the next timer")),
-            if dry { " (dry run)" } else { "" }
-        );
-        self.ui(UiCommand::Suspending);
-        // Let the screen go dark first.
-        std::thread::sleep(Duration::from_millis(400));
-        match crate::suspend::suspend(alarm, dry) {
-            Ok(slept) => {
-                log::info!(event = "resume", slept_s = slept.as_secs_f64(); "resume: slept {:.0} s", slept.as_secs_f64())
-            }
-            Err(e) => log::error!("suspend: {e}"),
-        }
-        if dry {
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        // The key that woke the device is not a volume step.
-        crate::ui::keycombo::resumed_shared();
-        self.ui(UiCommand::Resumed);
-        self.refresh_rows(true);
     }
 
     /// Resume multi-turn Quack listening cleanly with the ~10 s follow-up idle timer.

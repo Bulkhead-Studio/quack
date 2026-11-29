@@ -626,7 +626,6 @@ fn scenario_4_quack_character_switch_not_overwritten_by_ui_alfred(screen: Compan
             home_assistant: false,
         },
         link: None,
-        update: None,
         quack_managed_character: true,
     };
     let ui = Ui::new(screen, alfred, opts, core_tx).expect("Ui::new in Quack mode");
