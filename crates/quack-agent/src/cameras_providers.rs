@@ -3070,13 +3070,11 @@ mod tests {
                                 .then(|| v.trim().to_string())
                         })
                         .unwrap();
-                    use sha2::Digest;
                     // RFC 6455 uses SHA-1, but tokio-tungstenite checks Sec-WebSocket-Accept:
                     // use tungstenite's own accept helper so the handshake is RFC-exact!
                     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
                         key.as_bytes(),
                     );
-                    let _ = sha2::Sha256::new();
                     let resp = format!(
                         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
                     );

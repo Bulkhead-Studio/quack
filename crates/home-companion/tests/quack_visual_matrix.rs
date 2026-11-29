@@ -177,7 +177,7 @@ fn render_projected_17_screen_matrix() {
         ("night", json!(true)),
         ("night_layout", json!(true)),
         ("dnd", json!(true)),
-        ("dnd_prop", json!(false)),
+        ("stage_mood", json!("sleep")),
     ]);
     app.call(
         "settings.patch",
@@ -188,7 +188,6 @@ fn render_projected_17_screen_matrix() {
         ("focus_mode", json!("do_not_disturb")),
         ("night", json!(false)),
         ("dnd", json!(true)),
-        ("dnd_prop", json!(false)),
         ("stage_mood", json!("dnd")),
         ("stage_pose", json!("Muted")),
     ]);

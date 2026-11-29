@@ -2596,7 +2596,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "character.list",
-            "List all installed family Character Packs (id, name, background, poses_count, has_dnd_prop, has_music_prop, thumb_path, enabled, active, visible).",
+            "List all installed family Character Packs (id, name, background, poses_count, thumb_path, enabled, active, visible).",
             move |_tctx, _args| {
                 let c = c.clone();
                 async move {

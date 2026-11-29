@@ -76,12 +76,12 @@ def audit(directory, manifest):
             if keys.count("focus") != 1 or {"night", "dnd"}.intersection(keys):
                 failures.append(f"{label}: expected one Focus tile, got {keys}")
         focus = {
-            "04-settings": ("off", False, False, False),
-            "14-night-mode": ("sleep", True, True, False),
-            "15-dnd-mode": ("do_not_disturb", False, True, False),
+            "04-settings": ("off", False, False, "idle"),
+            "14-night-mode": ("sleep", True, True, "sleep"),
+            "15-dnd-mode": ("do_not_disturb", False, True, "dnd"),
         }.get(label)
         if focus is not None:
-            observed = tuple(snap.get(key) for key in ("focus_mode", "night", "dnd", "dnd_prop"))
+            observed = tuple(snap.get(key) for key in ("focus_mode", "night", "dnd", "stage_mood"))
             if observed != focus:
                 failures.append(f"{label}: expected Focus state {focus}, got {observed}")
         if label == "15-dnd-mode" and (

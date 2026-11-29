@@ -1073,8 +1073,8 @@ fn render_family_props_and_character_library<S: Screen>(w: &S) {
         "kid crop_override must yield distinct offline crop"
     );
 
-    // 2. Live switch to fixture kit `alex` and render with custom transparent RGBA music prop
-    // + unified x=840 Flip Clock right column -> 16-character-family-props.png.
+    // 2. Live switch to fixture kit `alex` and render with unified x=840 Flip Clock right column
+    // -> 16-character-family-props.png.
     let mut switcher = CharacterSwitcher::new(vec![chars_root.clone()]).expect("switcher");
     switcher
         .request_switch(w, "alex", "en")
@@ -1083,12 +1083,8 @@ fn render_family_props_and_character_library<S: Screen>(w: &S) {
         .wait_and_apply(w, State::Idle, Duration::from_secs(10))
         .expect("apply alex");
     assert_eq!(loaded, "alex");
+    assert!(switcher.is_fully_hydrated());
     assert_eq!(switcher.active_accent(), Some(Rgb(0x6b, 0x8e, 0x7b)));
-    assert!(switcher.active_has_dnd_prop(), "alex must load custom dnd.png prop");
-    assert!(
-        switcher.active_has_music_prop(),
-        "alex must load custom music.png prop"
-    );
     switcher.finish_transition(w);
 
     w.clear_sounds_fullbleed();
@@ -1123,24 +1119,24 @@ fn render_family_props_and_character_library<S: Screen>(w: &S) {
     assert_eq!((bg16.r, bg16.g, bg16.b), (0x03, 0x05, 0x0d));
     assert!(find_gold_ring_center_x_in(&s16, 520, 1280).abs_diff(840) <= 3);
     assert!(
-        count_bright_pixels(&s16, 330, 400, 490, 760, 45) > 600,
-        "alex custom music.png floor prop should sit cleanly at real-world hip scale on the open right side"
+        count_bright_pixels(&s16, 120, 180, 340, 720, 45) > 10_000,
+        "alex pose should render cleanly on stage-left"
     );
 
-    // Switch live to `sam`, finish transition, and verify old `alex` + props evicted cleanly.
+    // Switch live to `sam`, finish transition, and verify old `alex` evicted cleanly.
     switcher
         .request_switch(w, "sam", "en")
         .expect("switch to sam");
     switcher
         .wait_and_apply(w, State::Idle, Duration::from_secs(10))
         .expect("apply sam");
+    assert!(switcher.is_fully_hydrated());
     assert_eq!(switcher.active_accent(), Some(Rgb(0x8b, 0x7a, 0xa8)));
-    assert!(switcher.active_has_dnd_prop() && switcher.active_has_music_prop());
     switcher.finish_transition(w);
     assert_eq!(switcher.outgoing_decoded_bytes(), 0);
     assert_eq!(switcher.last_evicted_id(), Some("alex"));
 
-    // Clean up music prop before rendering Character Library.
+    // Clean up music state before rendering Character Library.
     w.set_music(None);
 
     // 3. Render Character Library (pure #000000, character stage OFF) showing all 5 fixture kits

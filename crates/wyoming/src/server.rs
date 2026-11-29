@@ -370,6 +370,23 @@ impl Drop for Server {
 }
 
 impl Sender {
+    /// Returns a disconnected sender with no TCP listener or background threads.
+    ///
+    /// Used in Project Quack mode so legacy Wyoming TCP `:10700` is never bound.
+    pub fn detached() -> Sender {
+        Sender(Arc::new(Shared {
+            cfg: ServerConfig::default(),
+            sink: Box::new(|_| {}),
+            info_frame: Vec::new(),
+            live: Mutex::new(None),
+            conns: Mutex::new(Vec::new()),
+            claim: Mutex::new(()),
+            readers: Mutex::new(Vec::new()),
+            shutdown: AtomicBool::new(true),
+            next_id: AtomicU64::new(1),
+        }))
+    }
+
     /// Sends a message. `Err(NotConnected)` when nobody is connected (the caller treats it as
     /// "offline"); a failed or timed-out (2 s) write closes the connection.
     pub fn send(&self, m: &Message) -> Result<(), Error> {

@@ -23,7 +23,6 @@ pub const VOICE_STREAM_MAX_QUEUED: Duration = Duration::from_secs(5);
 const STREAM_PREBUFFER_MS: u32 = 50;
 
 /// [`STREAM_PREBUFFER_MS`] in frames at `rate` (at least one frame).
-#[allow(dead_code)] // See `STREAM_PREBUFFER_MS`.
 pub(crate) fn stream_prebuffer_frames(rate: u32) -> usize {
     ((rate as u64 * STREAM_PREBUFFER_MS as u64) / 1000).max(1) as usize
 }

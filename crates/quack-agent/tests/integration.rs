@@ -793,8 +793,6 @@ async fn discovers_five_character_kits_with_props() {
             .find(|c| c["id"].as_str() == Some(expected))
             .unwrap();
         assert_eq!(item["enabled"], true, "{expected} should be enabled by default");
-        assert_eq!(item["has_dnd_prop"], true, "{expected} missing dnd.png prop");
-        assert_eq!(item["has_music_prop"], true, "{expected} missing music.png prop");
         assert!(item["poses_count"].as_u64().unwrap() >= 10);
     }
 }
@@ -1029,8 +1027,6 @@ async fn character_create_hot_add_coalesce_malformed_rejection_and_turn_fencing(
         .find(|c| c["id"].as_str() == Some("milo"))
         .expect("milo hot-added into character.list");
     assert_eq!(milo["background"], "#000000");
-    assert_eq!(milo["has_dnd_prop"], true);
-    assert_eq!(milo["has_music_prop"], true);
     assert!(milo["thumb_path"].as_str().is_some());
 
     let sel = rt_ok

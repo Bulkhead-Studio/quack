@@ -15,7 +15,6 @@
 #                      `make -C web/home-companion-web` when its pkg-config file is found
 #   UXPLAY=<file>      UxPlay already built by tools/airplay/build-uxplay.sh (else it is built now)
 #   JOBS=<n>           cargo's jobs (default 6)
-# The Vosk language models are not in the bundle (~50-90 MB each): install.sh downloads them.
 set -eu
 
 VERSION=${1:?usage: build-bundle.sh <version> [out-dir]}
@@ -37,18 +36,12 @@ export PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS="${JOBS:-6}"
 export PKG_CONFIG_SYSROOT_DIR=/ PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig PKG_CONFIG_ALLOW_CROSS=1
 
 echo "== binaries ($TARGET)"
-[ -f crates/spike-native/third_party/vosk/aarch64/libvosk.so ] || crates/spike-native/tools/fetch-vosk.sh
 cargo build -q --release --target $TARGET -p home-companion --no-default-features --features fbdev,gpu
-cargo build -q --release --target $TARGET -p brain
-cargo build -q --release --target $TARGET -p reflex --features vosk --bin home-companion-reflex
 git checkout -q Cargo.lock 2>/dev/null || true
 
 rm -rf "$STAGE" "$OUT/$NAME.tar.gz"
-mkdir -p "$STAGE/opt/lib" "$STAGE/opt/airplay" "$STAGE/packaging" "$STAGE/tools" "$STAGE/licenses" "$STAGE/source"
-for b in home-companion home-companion-brain home-companion-reflex; do
-    $STRIP -o "$STAGE/opt/$b" "$REL/$b"
-done
-install -m 0755 crates/spike-native/third_party/vosk/aarch64/libvosk.so "$STAGE/opt/lib/libvosk.so"
+mkdir -p "$STAGE/opt/airplay" "$STAGE/packaging" "$STAGE/licenses" "$STAGE/source"
+$STRIP -o "$STAGE/opt/home-companion" "$REL/home-companion"
 
 echo "== web helper"
 if [ -n "${WEB_HELPER:-}" ]; then
@@ -82,13 +75,12 @@ for file in okay_nabu.json okay_nabu.tflite; do
     install -m 0644 "crates/wakeword/fixtures/okay_nabu/$file" "$STAGE/opt/wakewords/$file"
 done
 install -m 0644 crates/wakeword/fixtures/okay_nabu/LICENSE "$STAGE/opt/wakewords/LICENSE-okay-nabu"
-cp packaging/home-companion.service packaging/home-companion-brain.service packaging/home-companion-web.service \
+cp packaging/home-companion.service packaging/home-companion-web.service \
     packaging/home-companion.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
     packaging/99-home-companion-backlight.rules \
     packaging/home-companion-update.sh packaging/home-companion-update.service packaging/home-companion-update.path \
-    packaging/home-companion.toml.in packaging/brain.toml.in "$STAGE/packaging/"
+    packaging/home-companion.toml.in "$STAGE/packaging/"
 install -m 0755 packaging/install.sh "$STAGE/install.sh"
-install -m 0755 tools/slim-vosk-model.py "$STAGE/tools/"
 cp packaging/INSTALL.md "$STAGE/INSTALL.md"
 cp LICENSE "$STAGE/LICENSE"
 # What the binaries contain or the bundle carries, and under which licence
@@ -106,8 +98,6 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/build-uxplay.s
     echo "synthetic voices that include Piper voices under non-commercial licences)."
     echo
     echo "- opt/wakewords/okay_nabu.tflite: ESPHome micro-wake-word-models, Apache-2.0 (opt/wakewords/LICENSE-okay-nabu)."
-    echo "- opt/lib/libvosk.so: Vosk API 0.3.45 (Alpha Cephei), Apache-2.0 (licenses/Apache-2.0.txt), unmodified"
-    echo "  official build. The language models install.sh downloads (vosk-model-small-*) are Apache-2.0 too."
     echo "- opt/airplay/uxplay: UxPlay 1.73.7 (https://github.com/FDH2/UxPlay, tag v1.73.7), GPL-3.0 (LICENSE), with"
     echo "  source/uxplay-1.73.7-home-companion.patch, built by source/build-uxplay.sh."
     echo "- TensorFlow Lite Micro, microfrontend, FlatBuffers (Apache-2.0) and KISS FFT (BSD-3-Clause) in
@@ -117,10 +107,8 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/build-uxplay.s
     echo
     echo "## Rust crates compiled into the binaries (name version | licence)"
     echo
-    for spec in "home-companion --no-default-features --features fbdev,gpu" "brain" "reflex --features vosk"; do
-        # shellcheck disable=SC2086
-        cargo tree -p $spec --target $TARGET -e normal --prefix none -f '{p}|{l}' 2>/dev/null
-    done | sed -e 's/ (\*)$//' -e 's/ (\/[^)]*)//' -e 's/ (proc-macro)//' | sort -u | sed 's/^/- /'
+    cargo tree -p home-companion --no-default-features --features fbdev,gpu --target $TARGET -e normal --prefix none -f '{p}|{l}' 2>/dev/null \
+        | sed -e 's/ (\*)$//' -e 's/ (\/[^)]*)//' -e 's/ (proc-macro)//' | sort -u | sed 's/^/- /'
 } >"$STAGE/THIRD-PARTY.md"
 printf 'version=%s\ncommit=%s%s\nbuilt=%s\nweb_helper=%s\n' "$VERSION" "$COMMIT" "$DIRTY" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     "$WEB_FROM" | sed "s|$ROOT/||; s|$HOME|~|" >"$STAGE/VERSION"

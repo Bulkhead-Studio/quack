@@ -560,10 +560,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_sounds_view(&self, title: &str, background: Color, pose: Image, rect: [f32; 4]);
     fn set_sounds_gesture(&self, image: Image);
     fn set_error_pose(&self, i: Image);
-    fn set_dnd_prop(&self, i: Image);
     /// An announcement plays (a due reminder stays on the screen under its voice).
     fn set_announcing(&self, on: bool);
-    fn set_music_prop(&self, i: Image);
     /// An animation frame drawn instead of the pose (`Image::default()` = the pose).
     fn set_frame(&self, i: Image);
     fn set_frame_rect(&self, x: f32, y: f32, w: f32, h: f32);
@@ -1342,7 +1340,6 @@ macro_rules! impl_screen {
                     "dnd": self.get_dnd(),
                     "dnd_line": self.get_dnd_line().as_str(),
                     "control_tiles": self.get_control_tiles().iter().map(|tile| tile.key.to_string()).collect::<Vec<_>>(),
-                    "dnd_prop": self.get_qa_dnd_prop_visible(),
                     "volume_shown": self.get_volume_shown(),
                     "volume": self.get_quack_volume(),
                     "brightness": self.get_quack_brightness(),
@@ -1480,14 +1477,8 @@ macro_rules! impl_screen {
             fn set_error_pose(&self, i: Image) {
                 $m::CompanionWindow::set_error_pose(self, i)
             }
-            fn set_dnd_prop(&self, i: Image) {
-                $m::CompanionWindow::set_dnd_prop(self, i)
-            }
             fn set_announcing(&self, on: bool) {
                 $m::CompanionWindow::set_announcing(self, on)
-            }
-            fn set_music_prop(&self, i: Image) {
-                $m::CompanionWindow::set_music_prop(self, i)
             }
             fn set_frame(&self, i: Image) {
                 $m::CompanionWindow::set_frame(self, i)

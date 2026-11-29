@@ -4488,7 +4488,6 @@ dependencies = [
  "adk-eval",
  "adk-plugin",
  "adk-realtime",
- "adk-session",
  "adk-tool",
  "async-trait",
  "base64 0.23.1",

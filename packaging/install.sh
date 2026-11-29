@@ -41,16 +41,6 @@ TAILSCALE_REPO=https://pkgs.tailscale.com/stable/debian
 TAILSCALE_KEYRING=/usr/share/keyrings/tailscale-archive-keyring.gpg
 TAILSCALE_SOURCE=/etc/apt/sources.list.d/tailscale.list
 
-# The Vosk model of each language the reflexes know (a characters/*/grammar/<lang>.toml in the bundle):
-# language, model name (https://alphacephei.com/vosk/models, Apache-2.0), sha256 of its zip.
-VOSK_URL=https://alphacephei.com/vosk/models
-VOSK_MODELS="
-it vosk-model-small-it-0.22 9ec65e75861d1c6c2e457cccd932705340dcdf233f5b239f00733b4de0bf3267
-en vosk-model-small-en-us-0.15 30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498
-nl vosk-model-small-nl-0.22 039811c3b829de64e4f123a9f684a53784005b212a346ac0b899dc7efce2ed0a
-de vosk-model-small-de-0.15 b7e53c90b1f0a38456f4cd62b366ecd58803cd97cd42b06438e2c131713d5e43
-"
-
 # Debian packages: what the body and its helpers load (Mesa's libgbm/libEGL come from mesa-freedreno),
 # what the installer itself uses (python3, curl), avahi-browse (the first-start screen finds Home Assistant
 # with it), and the AirPlay runtime (thinksmart-view-debian's AIRPLAY=1 layer).
@@ -79,14 +69,12 @@ address are chosen on the device's screen at first start unless given here.
                         WPE WebKit 2.54, thinksmart-view-debian WEB=1)
   --web                 the view on, or stop when WPE WebKit 2.54 is missing
                         Quack mode only enables the web helper when --web is given
-  --brain               enable the stock Alfred brain helper in Quack mode
   --no-btproxy          do not install/configure yuzi-co/btproxy (default: on when hci0 is present)
   --btproxy             install/configure yuzi-co/btproxy (ESPHome BLE proxy on TCP 6053)
   --no-camera           do not install/configure shutter-gated MediaMTX RTSP/WebRTC camera stack
   --camera              install/configure shutter-gated MediaMTX RTSP/WebRTC camera stack (default: on when /dev/media0 is present)
   --tailscale           install official Tailscale and enable tailscaled
   --no-tailscale        skip Tailscale setup (default)
-  --no-reflexes         no reflexes: the Vosk models are not downloaded
   --keep-config         keep an existing configuration without asking (the default with --yes)
   --new-config          write a new configuration over an existing one (the old one is kept as *.prev)
   --yes, -y             do not ask whether to keep an existing configuration: keep it (also when
@@ -98,7 +86,7 @@ address are chosen on the device's screen at first start unless given here.
 EOF
 }
 
-LANGUAGE='' DEVICE_NAME='' HA_URL='' AIRPLAY='' WEB='' BRAIN='' BTPROXY='' TAILSCALE=no REFLEXES=yes CONFIG_MODE='' YES='' DRY='' UNINSTALL='' PURGE=''
+LANGUAGE='' DEVICE_NAME='' HA_URL='' AIRPLAY='' WEB='' BTPROXY='' TAILSCALE=no REFLEXES=no CONFIG_MODE='' YES='' DRY='' UNINSTALL='' PURGE=''
 _keep=''
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -112,14 +100,12 @@ while [ $# -gt 0 ]; do
     --no-airplay) AIRPLAY=no ;;
     --web) WEB=yes ;;
     --no-web) WEB=no ;;
-    --brain) BRAIN=yes ;;
     --btproxy) BTPROXY=yes ;;
     --no-btproxy) BTPROXY=no ;;
     --camera) CAMERA=yes ;;
     --no-camera) CAMERA=no ;;
     --tailscale) TAILSCALE=yes ;;
     --no-tailscale) TAILSCALE=no ;;
-    --no-reflexes) REFLEXES=no ;;
     --keep-config) CONFIG_MODE=keep ;;
     --new-config) CONFIG_MODE=new ;;
     --yes | -y) YES=1 ;;
@@ -388,14 +374,11 @@ ensure_user() { # name home
 }
 say "users"
 ensure_user home-companion /var/lib/home-companion
-ensure_user home-companion-brain /var/lib/home-companion-brain
 ensure_user home-companion-web /var/lib/home-companion-web
-# the body reaches the brain's and the web helper's sockets through their groups
-for g in home-companion-brain home-companion-web; do
-    if ! id -nG home-companion 2>/dev/null | tr ' ' '\n' | grep -qx "$g"; then
-        run usermod -aG "$g" home-companion
-    fi
-done
+# the body reaches the web helper's socket through its group
+if ! id -nG home-companion 2>/dev/null | tr ' ' '\n' | grep -qx "home-companion-web"; then
+    run usermod -aG home-companion-web home-companion
+fi
 
 # ---------------------------------------------------------------- files
 # put SRC DEST MODE: the new file next to the old, then renamed over it (a running program keeps its copy)
@@ -414,11 +397,8 @@ tree() {
     run rm -rf "$2.old"
 }
 say "files in $PREFIX"
-run install -d -m 0755 "$PREFIX" "$PREFIX/lib" "$PREFIX/airplay" "$PREFIX/reflex"
-for b in home-companion home-companion-brain home-companion-reflex; do
-    put "$HERE/opt/$b" "$PREFIX/$b" 0755
-done
-put "$HERE/opt/lib/libvosk.so" "$PREFIX/lib/libvosk.so" 0755
+run install -d -m 0755 "$PREFIX" "$PREFIX/airplay"
+put "$HERE/opt/home-companion" "$PREFIX/home-companion" 0755
 # Updates from the screen (Settings -> Info): the root side (crates/home-companion/src/update.rs)
 put "$HERE/packaging/home-companion-update.sh" "$PREFIX/home-companion-update.sh" 0755
 if [ -f "$HERE/packaging/quack-companion-tailscale.sh" ]; then
@@ -441,51 +421,6 @@ if [ -d "$HERE/opt/wakewords" ]; then
     for file in okay_nabu.json okay_nabu.tflite LICENSE-okay-nabu; do
         put "$HERE/opt/wakewords/$file" "$PREFIX/wakewords/$file" 0644
     done
-fi
-
-# ---------------------------------------------------------------- Vosk models
-# ensure_model LANG NAME SHA256: /opt/home-companion/reflex/LANG, downloaded, checked and slimmed once
-ensure_model() {
-    dest=$PREFIX/reflex/$1
-    if [ -f "$dest/graph/words.txt" ] && [ -f "$dest/am/final.mdl" ]; then
-        src=$(cat "$dest/.model" 2>/dev/null || true)
-        if [ -z "$src" ] || [ "$src" = "$2" ]; then
-            note "$1: $2 already there"
-            return
-        fi
-    fi
-    note "$1: $2 (download, check, slim)"
-    [ -n "$DRY" ] && { printf '    + curl %s/%s.zip, unzip, slim-vosk-model.py, %s\n' "$VOSK_URL" "$2" "$dest"; return; }
-    work=$PREFIX/reflex/.download-$1
-    rm -rf "$work"
-    mkdir -p "$work"
-    curl -fL --retry 3 -sS -o "$work/$2.zip" "$VOSK_URL/$2.zip" || die "download of $2 failed"
-    got=$(sha256sum "$work/$2.zip" | cut -d' ' -f1)
-    [ "$got" = "$3" ] || die "$2.zip: sha256 $got, expected $3"
-    python3 -I -m zipfile -e "$work/$2.zip" "$work/" || die "$2.zip: cannot unpack"
-    python3 -I "$HERE/tools/slim-vosk-model.py" "$work/$2" >/dev/null || die "$2: slimming failed"
-    rm -f "$work/$2.Gr.fst" "$work/$2.zip"
-    echo "$2" >"$work/$2/.model"
-    chown -R root:root "$work/$2"
-    chmod -R u=rwX,go=rX "$work/$2"
-    rm -rf "$dest"
-    mv "$work/$2" "$dest"
-    rm -rf "$work"
-}
-if [ "$REFLEXES" = yes ]; then
-    say "Vosk models for the reflexes"
-    LANGS=$(for g in "$HERE"/opt/characters/*/grammar/*.toml; do [ -e "$g" ] && basename "$g" .toml; done | sort -u)
-    for l in $LANGS; do
-        line=$(printf '%s\n' "$VOSK_MODELS" | awk -v l="$l" '$1 == l')
-        if [ -z "$line" ]; then
-            warn "no Vosk model known for '$l' (VOSK_MODELS in install.sh): no reflexes in that language"
-            continue
-        fi
-        # shellcheck disable=SC2086
-        ensure_model $line
-    done
-else
-    note "reflexes: no models (--no-reflexes)"
 fi
 
 # ---------------------------------------------------------------- configuration files
@@ -525,24 +460,13 @@ say "configuration in $ETC"
 run install -d -m 0755 "$ETC"
 if [ "$CONFIG_MODE" = new ]; then
     fill "$HERE/packaging/home-companion.toml.in" "$ETC/home-companion.toml" home-companion
-    if [ ! -e "$ETC/brain.toml" ] || [ "$CONFIG_EXISTS" = yes ]; then
-        fill "$HERE/packaging/brain.toml.in" "$ETC/brain.toml" home-companion-brain
-    fi
 else
     note "kept $ETC/home-companion.toml"
-    if [ -e "$ETC/brain.toml" ]; then
-        note "kept $ETC/brain.toml"
-    else
-        LANGUAGE=$(sed -n 's/^language *= *"\(.*\)"/\1/p' "$ETC/home-companion.toml" | head -n 1)
-        HA_URL=$(sed -n 's/^url *= *"\(.*\)"/\1/p' "$ETC/home-companion.toml" | head -n 1)
-        fill "$HERE/packaging/brain.toml.in" "$ETC/brain.toml" home-companion-brain
-    fi
 fi
 
 # ---------------------------------------------------------------- systemd, udev, firewall
 say "services, udev rule, firewall"
 put "$HERE/packaging/home-companion.service" "$UNITS/home-companion.service" 0644
-put "$HERE/packaging/home-companion-brain.service" "$UNITS/home-companion-brain.service" 0644
 put "$HERE/packaging/home-companion-update.service" "$UNITS/home-companion-update.service" 0644
 put "$HERE/packaging/home-companion-update.path" "$UNITS/home-companion-update.path" 0644
 # where the body asks for an update (the path unit watches it) and the service says how it goes
@@ -859,12 +783,12 @@ EOF
 fi
 
 # ---------------------------------------------------------------- libraries check
-for b in home-companion home-companion-brain home-companion-reflex airplay/uxplay; do
+for b in home-companion airplay/uxplay; do
     [ "$b" = airplay/uxplay ] && [ "$AIRPLAY" != yes ] && continue
     f=$PREFIX/$b
     [ -e "$f" ] || f=$HERE/opt/$b
-    if LD_LIBRARY_PATH=$HERE/opt/lib ldd "$f" 2>/dev/null | grep -q 'not found'; then
-        warn "$b: missing libraries: $(LD_LIBRARY_PATH=$HERE/opt/lib ldd "$f" | awk '/not found/ {print $1}' | tr '\n' ' ')"
+    if ldd "$f" 2>/dev/null | grep -q 'not found'; then
+        warn "$b: missing libraries: $(ldd "$f" | awk '/not found/ {print $1}' | tr '\n' ' ')"
     fi
 done
 
@@ -872,9 +796,7 @@ done
 run install -m 0644 "$HERE/VERSION" "$PREFIX/VERSION"
 run systemctl daemon-reload
 UNITS_ON=home-companion.service
-if [ "$QUACK_MODE" = no ] || [ "$BRAIN" = yes ]; then
-    UNITS_ON="$UNITS_ON home-companion-brain.service"
-else
+if have_unit home-companion-brain.service; then
     run systemctl disable --now home-companion-brain.service
 fi
 if [ "$QUACK_MODE" = yes ] && [ "$WEB" != yes ]; then

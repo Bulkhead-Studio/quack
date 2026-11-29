@@ -703,11 +703,6 @@ impl UltrasonicShared {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
-    }
-
     pub fn observation(&self) -> UltrasonicObservation {
         *lock(&self.latest)
     }

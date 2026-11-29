@@ -32,7 +32,7 @@ use quack_agent::lyrics::{SyncedLyrics, active_lyric_window};
 use quack_agent::mcp_server;
 use quack_agent::policy::CallerPrincipal;
 use quack_agent::state::{
-    ClockFace, DeviceSettings, FocusMode, HomeAdapter, LauncherMode, LocaleConfig, SettingsPatch,
+    ClockFace, DeviceSettings, FocusMode, HomeAdapter, LocaleConfig, SettingsPatch,
     SoundPackEntry,
 };
 use quack_agent::tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
@@ -7692,15 +7692,6 @@ fn clock_face_to_ui(face: ClockFace) -> &'static str {
         ClockFace::MintLight => "minimal",
         ClockFace::Analog => "analog",
         ClockFace::Night => "night",
-    }
-}
-
-#[allow(dead_code)]
-fn launcher_to_ui(mode: LauncherMode) -> &'static str {
-    match mode {
-        LauncherMode::Carousel => "carousel",
-        LauncherMode::Watch => "watch",
-        LauncherMode::Grid => "grid",
     }
 }
 

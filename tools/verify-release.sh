@@ -74,10 +74,9 @@ check reject_pattern 'satellite:[[:space:]]*true' crates/spike-ui/ui/design/quac
 check ./tools/check-spdx.sh
 check check_private
 
-export LD_LIBRARY_PATH="/work/crates/spike-native/third_party/vosk/aarch64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export QUACK_UI_QA_DIR=/target/quack-ui-qa
-# The workspace includes wall-clock latency checks alongside CPU-intensive renders.
-check cargo test --locked --no-fail-fast --workspace --no-default-features --features home-companion/fbdev -- --test-threads=1
+# Default workspace members exclude legacy M0 spike crates and libvosk coupling.
+check cargo test --locked --no-fail-fast --no-default-features --features home-companion/fbdev -- --test-threads=1
 if "$QUACK_FULL"; then
     check cargo test --locked --no-default-features --features home-companion/fbdev,home-companion/qa \
         --no-fail-fast -p audio -p home-companion --test app_visibility --test sound_pcm_qa --test quack_visual_matrix \

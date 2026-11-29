@@ -868,8 +868,6 @@ mod tests {
         // Hot-added immediately into CharacterCatalog without restart!
         let items = catalog.list("alfred", false, &BTreeSet::new());
         let noa = items.iter().find(|i| i.id == "noa").expect("noa hot-added");
-        assert!(noa.has_dnd_prop);
-        assert!(noa.has_music_prop);
         assert!(noa.thumb_path.is_some());
         let pack = catalog.get("noa").unwrap();
         let manifest: toml::Table = std::fs::read_to_string(pack.dir.join("character.toml"))

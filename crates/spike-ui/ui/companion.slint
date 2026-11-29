@@ -1072,13 +1072,6 @@ export component CompanionWindow inherits Window {
     in property <length> sounds-height;
     // The error pose (the notice when Home Assistant's view cannot open).
     in property <image> error-pose;
-    // Do not disturb, on the home: a prop of the character at its feet (the character's
-    // `poses/dnd.png`, if it has one; Alfred's is a hand bell asleep on a velvet cushion).
-    in property <image> dnd-prop;
-    // Music playing (AirPlay): a prop of the character beside it (the character's
-    // `poses/music.png`; Alfred's is a brass gramophone on the floor), notes rising from it
-    // while the sound plays. A prop, not a pose: every pose and animation stays as it is.
-    in property <image> music-prop;
     // An animation frame of the character, drawn instead of the pose while it is set (Rust
     // places it where the animation's rect falls on the pose; only this box redraws).
     in property <image> frame;
@@ -1628,7 +1621,6 @@ export component CompanionWindow inherits Window {
     out property <length> qa-control-y: control.y;
     out property <length> qa-control-height: control.height;
     out property <bool> qa-gathering-active: root.gathering-active;
-    out property <bool> qa-dnd-prop-visible: dnd-prop-image.visible && dnd-prop-image.opacity > 0.01;
     // Voice error text is strictly gated on `root.state == "error"` (never flashes during fade-out).
     out property <bool> qa-voice-error-visible: voice-view.visible && !root.answer-early
         && root.state == "error";
@@ -1991,77 +1983,6 @@ export component CompanionWindow inherits Window {
                 root.page = "quack-settings";
             }
         }
-    }
-    // Stock character accessories. Quack mood poses include their personal items.
-    // DND floor prop: at the character's right foot in single mode, or at the stage-right edge
-    // beside the Family Gathering, dimmed at night.
-    dnd-prop-image := Image {
-        property <bool> shown: !root.quack-character-managed && (root.stage-active || root.gathering-active) && root.dnd
-            && root.dnd-prop.width > 0 && !root.starting && !root.control-open
-            && (!root.quack-character-managed || root.quack-focus-mode == "do_not_disturb");
-        width: 130px;
-        height: root.dnd-prop.width > 0 ? self.width * root.dnd-prop.height / root.dnd-prop.width : 0px;
-        x: root.portrait
-            ? (root.width - self.width - 24px)
-            : root.gathering-active
-                ? min(root.desk-x - self.width - 12px, 624px - self.width)
-                : min(root.character-cx + 140px - self.width / 2, 440px - self.width - 8px);
-        y: root.character-top + root.character-height - (root.night-home ? 38px : 18px) - self.height;
-        source: root.dnd-prop;
-        image-fit: fill;
-        visible: self.opacity > 0.01;
-        opacity: self.shown ? (root.night-home ? 0.55 : 1.0) : 0.0;
-        animate opacity { duration: (root.is-night || root.still) ? 0ms : 400ms; easing: ease-in-out; }
-    }
-    // Floor music prop (real-world aspect-aware scale & placement for both Single & Family Gathering):
-    // - Tall upright stand instruments (w/h < 0.65): 356px hip-height on stage-right.
-    // - Low horizontal floor props (w > h): 112px grounded stage-left.
-    // - Classic gramophone (0.65 <= w/h <= 1.0): 170px stage-left.
-    music-prop-img := Image {
-        property <bool> shown: !root.quack-character-managed && (root.stage-active || root.gathering-active) && root.music-playing
-            && !root.night-home && root.music-prop.width > 0 && !root.starting && !root.control-open;
-        property <bool> is-tall: root.music-prop.width > 0 && root.music-prop.width * 100 < root.music-prop.height * 65;
-        property <bool> is-wide: root.music-prop.width > root.music-prop.height;
-        height: self.is-tall ? 356px : self.is-wide ? 112px : 170px;
-        width: root.music-prop.height > 0 ? self.height * root.music-prop.width / root.music-prop.height : 0px;
-        x: root.portrait
-            ? (self.is-tall ? (root.width - self.width - 24px) : 24px)
-            : root.gathering-active
-                ? (self.is-tall ? min(root.desk-x - self.width - 8px, 632px - self.width) : 16px)
-                : self.is-tall
-                    ? min(root.character-cx + 104px, 488px - self.width)
-                    : self.is-wide
-                        ? max(16px, root.character-cx - 78px - self.width)
-                        : max(12px, root.character-cx - 74px - self.width);
-        y: root.character-top + root.character-height - (self.is-tall || self.is-wide ? 14px : 18px) - self.height;
-        source: root.music-prop;
-        image-fit: fill;
-        visible: self.opacity > 0.01;
-        opacity: self.shown ? 1.0 : 0.0;
-        animate opacity { duration: (root.is-night || root.still) ? 0ms : 400ms; easing: ease-in-out; }
-    }
-    for n in 3: Image {
-        property <bool> on: music-prop-img.shown && !root.music-paused;
-        property <float> t: !self.on ? 0 : (root.still || root.is-night) ? 0.25 + n * 0.28 : mod(animation-tick() / 1ms + n * 1200, 3600) / 3600;
-        x: music-prop-img.is-tall
-            ? music-prop-img.x + music-prop-img.width * 0.68 + self.t * 14px + (n == 1 ? 10px : 0px)
-            : music-prop-img.is-wide
-                ? music-prop-img.x + music-prop-img.width * 0.45 + (n == 1 ? 12px : -4px * self.t)
-                : music-prop-img.x + 6px - self.t * 18px + (n == 1 ? 16px : 0px);
-        y: music-prop-img.is-tall
-            ? music-prop-img.y + music-prop-img.height * 0.24 - self.t * 88px
-            : music-prop-img.is-wide
-                ? music-prop-img.y - 4px - self.t * 84px
-                : music-prop-img.y - 6px - self.t * 110px;
-        width: music-prop-img.is-tall ? 20px : music-prop-img.is-wide ? 22px : 26px;
-        height: self.width;
-        source: Icons.music-note-32;
-        colorize: Theme.accent;
-        visible: self.on;
-        opacity: self.on
-            ? (self.t < 0.2 ? self.t / 0.2 : 1 - (self.t - 0.2) / 0.8)
-                * (music-prop-img.is-tall ? 0.65 : music-prop-img.is-wide ? 0.7 : 0.8)
-            : 0;
     }
 
     // ---- Start-up: the character's loading animation, its name, "Starting…". No clock (the time

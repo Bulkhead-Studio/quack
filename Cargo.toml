@@ -4,6 +4,19 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+default-members = [
+    "crates/audio",
+    "crates/character",
+    "crates/home-companion",
+    "crates/locale",
+    "crates/quack-agent",
+    "crates/quack-boot-splash",
+    "crates/quack-fw-loader",
+    "crates/quack-init",
+    "crates/spike-ui",
+    "crates/wakeword",
+    "crates/webview-proto",
+]
 exclude = ["third_party/femtovg", "third_party/i-slint-backend-linuxkms"]
 
 [workspace.package]

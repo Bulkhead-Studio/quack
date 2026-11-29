@@ -35,11 +35,6 @@ pub(crate) trait Playback: Send {
     fn write(&mut self, buf: &[i16]) -> io::Result<()>;
     /// Frames queued but not yet played (snd_pcm_delay), when known.
     fn delay_frames(&mut self) -> Option<i64>;
-    /// Same as `delay_frames`, clamped to 0.
-    #[allow(dead_code)]
-    fn queued_frames(&mut self) -> Option<u64> {
-        self.delay_frames().map(|d| d.max(0) as u64)
-    }
     fn xruns(&self) -> Xruns;
     /// Lets queued audio play out, then releases the device (close policy).
     fn suspend(&mut self) -> io::Result<()>;
@@ -110,11 +105,6 @@ pub(crate) fn capture_spec_with_rate(cfg: &AudioConfig, rate: u32) -> StreamSpec
 
 pub(crate) fn capture_spec(cfg: &AudioConfig) -> StreamSpec {
     capture_spec_with_rate(cfg, CAPTURE_RATE)
-}
-
-#[allow(dead_code)]
-pub(crate) fn open(cfg: &AudioConfig, stop: Arc<AtomicBool>) -> Result<Opened, Error> {
-    open_with_capture_rate(cfg, false, stop)
 }
 
 pub(crate) fn open_with_capture_rate(

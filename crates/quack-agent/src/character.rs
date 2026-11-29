@@ -52,8 +52,6 @@ pub struct CharacterPack {
     pub animations_count: usize,
     #[serde(default)]
     pub has_rig: bool,
-    pub has_dnd_prop: bool,
-    pub has_music_prop: bool,
     pub thumb_path: Option<String>,
     pub dir: PathBuf,
 }
@@ -105,8 +103,6 @@ pub struct CharacterListItem {
     pub animations_count: usize,
     #[serde(default)]
     pub has_rig: bool,
-    pub has_dnd_prop: bool,
-    pub has_music_prop: bool,
     pub thumb_path: Option<String>,
     pub enabled: bool,
     pub active: bool,
@@ -213,8 +209,6 @@ impl CharacterCatalog {
                 poses_count: p.poses_count,
                 animations_count: p.animations_count,
                 has_rig: p.has_rig,
-                has_dnd_prop: p.has_dnd_prop,
-                has_music_prop: p.has_music_prop,
                 thumb_path: p.thumb_path.clone(),
                 enabled: !disabled.contains(&p.id),
                 active: p.id == active_id,
@@ -376,8 +370,6 @@ pub fn parse_character_pack(dir: &Path) -> Result<CharacterPack, String> {
         return Err(format!("no pose images found in {}", poses_dir.display()));
     }
 
-    let has_dnd_prop = poses_dir.join("dnd.png").is_file();
-    let has_music_prop = poses_dir.join("music.png").is_file();
     let thumb_path = ["thumb.jpg", "thumb.png"]
         .iter()
         .map(|f| dir.join(f))
@@ -404,8 +396,6 @@ pub fn parse_character_pack(dir: &Path) -> Result<CharacterPack, String> {
         poses_count,
         animations_count,
         has_rig,
-        has_dnd_prop,
-        has_music_prop,
         thumb_path,
         dir: dir.to_path_buf(),
     })

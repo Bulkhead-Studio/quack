@@ -105,18 +105,16 @@ struct DecodedIdlePhase {
     bitmap_bytes: usize,
 }
 
-/// Phase 2 decoded secondary poses + floor props (`Send`, hydrated asynchronously).
+/// Phase 2 decoded secondary poses (`Send`, hydrated asynchronously).
 struct DecodedSecondaryPhase {
     character_id: String,
     poses: BTreeMap<State, DecodedRgba>,
-    dnd_prop: Option<DecodedRgba>,
-    music_prop: Option<DecodedRgba>,
     bitmap_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadMode {
-    /// Cold load: decode Phase 1 (Idle) immediately, then Phase 2 (secondary poses + props).
+    /// Cold load: decode Phase 1 (Idle) immediately, then Phase 2 (secondary poses).
     FullTwoPhase,
     /// Warm cache hit: Idle is already visible on stage; hydrate only Phase 2 off-UI-thread.
     SecondaryOnly,
@@ -154,8 +152,6 @@ struct LoadedCharacter {
     lang: String,
     poses: HashMap<State, Image>,
     error_pose: Image,
-    dnd_prop: Image,
-    music_prop: Image,
     idle_bitmap_bytes: usize,
     bitmap_bytes: usize,
     fully_hydrated: bool,
@@ -543,18 +539,6 @@ impl CharacterSwitcher {
         self.active.as_ref().map(|a| a.character.color(State::Idle))
     }
 
-    pub fn active_has_dnd_prop(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|a| a.dnd_prop.size().width > 0)
-    }
-
-    pub fn active_has_music_prop(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|a| a.music_prop.size().width > 0)
-    }
-
     /// Decoded RGBA bitmap bytes currently retained in RAM for the active character.
     pub fn active_decoded_bytes(&self) -> usize {
         self.active.as_ref().map_or(0, |a| a.bitmap_bytes)
@@ -652,8 +636,6 @@ impl CharacterSwitcher {
         #[cfg(feature = "qa")]
         self.qa_pose_state.set(None);
         screen.set_frame(Image::default());
-        screen.set_dnd_prop(Image::default());
-        screen.set_music_prop(Image::default());
         screen.set_error_pose(Image::default());
         if let Some(mut prev) = self.active.take() {
             let evicted_id = prev.character.id.clone();
@@ -759,8 +741,6 @@ impl CharacterSwitcher {
             screen.set_outgoing_pose(Image::default());
             screen.set_character_swap_t(1.0);
             screen.set_error_pose(warm.idle_pose.clone());
-            screen.set_dnd_prop(Image::default());
-            screen.set_music_prop(Image::default());
             screen.set_pose(warm.idle_pose.clone());
             #[cfg(feature = "qa")]
             self.qa_pose_state.set(Some(State::Idle));
@@ -770,8 +750,6 @@ impl CharacterSwitcher {
                 lang: warm.lang,
                 poses,
                 error_pose: warm.idle_pose,
-                dnd_prop: Image::default(),
-                music_prop: Image::default(),
                 idle_bitmap_bytes: idle_bytes,
                 bitmap_bytes: idle_bytes,
                 fully_hydrated: false,
@@ -889,8 +867,8 @@ impl CharacterSwitcher {
     }
 
     /// Blocks up to `timeout` for the currently pending switch generation to finish decoding off
-    /// the UI thread (both Phase 1 Idle and Phase 2 secondary poses/props so sync callers & QA
-    /// renders immediately have `Sleeping`, `dnd_prop`, and `music_prop`), then applies it.
+    /// the UI thread (both Phase 1 Idle and Phase 2 secondary poses so sync callers & QA
+    /// renders immediately have `Sleeping` and secondary poses), then applies it.
     pub fn wait_and_apply(
         &mut self,
         screen: &impl Screen,
@@ -1126,8 +1104,6 @@ impl CharacterSwitcher {
         set_mouth(screen, &decoded.character);
         screen.set_frame(Image::default());
         screen.set_error_pose(idle_img.clone());
-        screen.set_dnd_prop(Image::default());
-        screen.set_music_prop(Image::default());
         screen.set_pose(idle_img.clone());
         #[cfg(feature = "qa")]
         self.qa_pose_state.set(Some(State::Idle));
@@ -1143,8 +1119,6 @@ impl CharacterSwitcher {
             lang: decoded.lang,
             poses,
             error_pose: idle_img,
-            dnd_prop: Image::default(),
-            music_prop: Image::default(),
             idle_bitmap_bytes: idle_bytes,
             bitmap_bytes: idle_bytes,
             fully_hydrated: false,
@@ -1158,7 +1132,7 @@ impl CharacterSwitcher {
         Ok(id)
     }
 
-    /// Lands Phase 2 (secondary poses + `dnd.png` / `music.png` props) onto the active character.
+    /// Lands Phase 2 (secondary poses) onto the active character.
     fn land_secondary(
         &mut self,
         screen: &impl Screen,
@@ -1187,16 +1161,6 @@ impl CharacterSwitcher {
         if let Some(err_img) = active.poses.get(&State::Error).cloned() {
             active.error_pose = err_img.clone();
             screen.set_error_pose(err_img);
-        }
-        if let Some(dnd) = secondary.dnd_prop {
-            let img = dnd.into_image();
-            active.dnd_prop = img.clone();
-            screen.set_dnd_prop(img);
-        }
-        if let Some(music) = secondary.music_prop {
-            let img = music.into_image();
-            active.music_prop = img.clone();
-            screen.set_music_prop(img);
         }
         active.bitmap_bytes = active.idle_bitmap_bytes + secondary.bitmap_bytes;
         active.fully_hydrated = true;
@@ -1343,7 +1307,7 @@ fn decode_character_idle(dir: &Path, lang: &str) -> Result<DecodedIdlePhase, Str
 }
 
 /// Phase 2: decodes secondary own poses (`Listening`, `Thinking`, `Speaking`, `Sleeping`, `Error`,
-/// etc.) and floor props (`dnd.png`, `music.png`) asynchronously.
+/// etc.) asynchronously.
 fn decode_character_secondary(
     character: &Character,
     dir: &Path,
@@ -1382,45 +1346,11 @@ fn decode_character_secondary(
         }
     }
 
-    if superseded() {
-        return Ok(None);
-    }
-    let dnd_prop = decode_optional_prop(&dir.join("poses/dnd.png"), character.background);
-    if let Some(ref p) = dnd_prop {
-        bitmap_bytes += p.pixels.len();
-    }
-    if superseded() {
-        return Ok(None);
-    }
-    let music_prop = decode_optional_prop(&dir.join("poses/music.png"), character.background);
-    if let Some(ref p) = music_prop {
-        bitmap_bytes += p.pixels.len();
-    }
-
     Ok(Some(DecodedSecondaryPhase {
         character_id: character.id.clone(),
         poses,
-        dnd_prop,
-        music_prop,
         bitmap_bytes,
     }))
-}
-
-fn decode_optional_prop(path: &Path, bg: Rgb) -> Option<DecodedRgba> {
-    if !path.is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let reader = png::Decoder::new(std::io::BufReader::new(file))
-        .read_info()
-        .ok()?;
-    let crop = Crop {
-        x0: 0,
-        y0: 0,
-        x1: reader.info().width,
-        y1: reader.info().height,
-    };
-    decode_cropped_rgba(path, crop, bg, true).ok()
 }
 
 /// Decodes a compact downscaled portrait thumbnail (fitting within `max_w × max_h`) from a
@@ -1452,7 +1382,7 @@ pub(crate) fn decode_portrait_thumbnail_scaled(
 ) -> Result<DecodedRgba, String> {
     let character = character::load(&pack.dir).map_err(|errs| errs.join("; "))?;
     let (rel, crop) = character.pose(State::Idle);
-    let full = decode_cropped_rgba(&pack.dir.join(rel), crop, character.background, false)?;
+    let full = decode_cropped_rgba(&pack.dir.join(rel), crop, character.background)?;
     let scale = height_scale.clamp(0.35, 1.0);
     if scale >= 0.99 {
         return Ok(downscale_box(&full, max_w, max_h));
@@ -1562,17 +1492,14 @@ pub(crate) fn downscale_box(full: &DecodedRgba, max_w: u32, max_h: u32) -> Decod
 }
 
 fn decode_cropped_flattened(path: &Path, crop: Crop, bg: Rgb) -> Result<DecodedRgba, String> {
-    decode_cropped_rgba(path, crop, bg, false)
+    decode_cropped_rgba(path, crop, bg)
 }
 
-/// Decodes `crop` from `path`. When `preserve_rgba_alpha` is true (transparent RGBA floor props
-/// `dnd.png` / `music.png`), alpha pixels are preserved verbatim without flattening transparent
-/// edges onto opaque `bg`.
+/// Decodes `crop` from `path`, flattening opaque background pixels onto `bg`.
 pub(crate) fn decode_cropped_rgba(
     path: &Path,
     crop: Crop,
     bg: Rgb,
-    preserve_rgba_alpha: bool,
 ) -> Result<DecodedRgba, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
@@ -1588,7 +1515,6 @@ pub(crate) fn decode_cropped_rgba(
         return Err(format!("{}: crop exceeds image bounds", path.display()));
     }
     let channels = info.color_type.samples();
-    let has_alpha = channels == 4 || channels == 2;
     let w = crop.width();
     let h = crop.height();
     let mut pixels = vec![0u8; (w * h * 4) as usize];
@@ -1607,7 +1533,7 @@ pub(crate) fn decode_cropped_rgba(
                 if channels >= 3 { p[2] } else { p[0] },
                 a,
             ];
-            if !(preserve_rgba_alpha && has_alpha) && a == 255 {
+            if a == 255 {
                 character::flatten(&mut px, bg, PLATE_TOLERANCE);
             }
             let dst = ((y * w + x) * 4) as usize;

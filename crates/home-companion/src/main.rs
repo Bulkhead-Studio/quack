@@ -647,30 +647,36 @@ fn go<S: Screen>(
         )
         .ha_addresses,
     );
-    let tx = core_tx.clone();
-    let server_cfg = wyoming::ServerConfig {
-        bind,
-        allowed,
-        learned: Some(learned.clone()),
-        info,
-        ping_interval: cfg.satellite.ping.then_some(Duration::from_secs(2)),
-        ..Default::default()
+    let (server, sender) = if cfg.quack.enabled {
+        log::info!(event = "wyoming_disabled"; "quack mode: legacy Wyoming TCP server disabled");
+        (None, wyoming::Sender::detached())
+    } else {
+        let tx = core_tx.clone();
+        let server_cfg = wyoming::ServerConfig {
+            bind,
+            allowed,
+            learned: Some(learned.clone()),
+            info,
+            ping_interval: cfg.satellite.ping.then_some(Duration::from_secs(2)),
+            ..Default::default()
+        };
+        let server = match wyoming::Server::start(
+            server_cfg,
+            Box::new(move |e| {
+                let _ = tx.send(CoreEvent::Server(e));
+            }),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!(event = "listen_error", error = e.to_string().as_str(); "listening on {bind}: {e}");
+                audio.stop();
+                return ExitCode::from(exit::SUBSYSTEM);
+            }
+        };
+        log::info!(event = "listening", addr = server.local_addr().to_string().as_str(); "listening on {}", server.local_addr());
+        let sender = server.sender();
+        (Some(server), sender)
     };
-    let server = match wyoming::Server::start(
-        server_cfg,
-        Box::new(move |e| {
-            let _ = tx.send(CoreEvent::Server(e));
-        }),
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!(event = "listen_error", error = e.to_string().as_str(); "listening on {bind}: {e}");
-            audio.stop();
-            return ExitCode::from(exit::SUBSYSTEM);
-        }
-    };
-    log::info!(event = "listening", addr = server.local_addr().to_string().as_str(); "listening on {}", server.local_addr());
-    let sender = server.sender();
 
     // Timers.
     let (timers, loaded) = Timers::load(
@@ -883,7 +889,11 @@ fn go<S: Screen>(
         None
     };
     // The reflexes' answers in the pipeline's voice (Home Assistant's TTS, cached on disk).
-    let voice = (a.state.is_none() && opts.demo.is_none() && !cfg.home_assistant.url.is_empty())
+    // Disabled in Project Quack mode (direct voice + local AudioTap).
+    let voice = (!cfg.quack.enabled
+        && a.state.is_none()
+        && opts.demo.is_none()
+        && !cfg.home_assistant.url.is_empty())
         .then(|| {
             let tx = core_tx.clone();
             home_companion::voice::Voice::start(
@@ -922,7 +932,7 @@ fn go<S: Screen>(
         ui: ui_tx,
         mic,
         audio: legacy_audio,
-        server: Some(server),
+        server,
         timers,
         alarms: home_companion::alarms::Alarms::load(&cfg.state_dir().join("alarms.json")),
         settings: Some(settings),

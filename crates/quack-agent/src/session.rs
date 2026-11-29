@@ -8,11 +8,10 @@
 //! shutdown, and monotonic fencing tokens so late tool outputs, async `sounds.create`
 //! completions, or stale audio chunks can never clobber a newer turn or presentation.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use adk_session::InMemorySessionService;
 use serde::{Deserialize, Serialize};
 
 /// Configuration for live voice session lifecycle thresholds.
@@ -67,13 +66,12 @@ struct InnerState {
     reconnect_count: u64,
 }
 
-/// Coordinates monotonic turn/presentation fencing, ADK session storage, and warm reconnect state.
+/// Coordinates monotonic turn/presentation fencing and warm reconnect state.
 pub struct SessionManager {
     config: SessionLifecycleConfig,
     turn_id: AtomicU64,
     presentation_id: AtomicU64,
     inner: Mutex<InnerState>,
-    adk_sessions: Arc<InMemorySessionService>,
 }
 
 impl SessionManager {
@@ -89,13 +87,7 @@ impl SessionManager {
                 resume_token: None,
                 reconnect_count: 0,
             }),
-            adk_sessions: Arc::new(InMemorySessionService::new()),
         }
-    }
-
-    /// Expose the underlying `adk-session` service for ADK runners.
-    pub fn adk_session_service(&self) -> Arc<InMemorySessionService> {
-        Arc::clone(&self.adk_sessions)
     }
 
     /// Start a new turn and return its monotonic `turn_id`.
