@@ -2515,7 +2515,7 @@ impl<S: Screen> Ui<S> {
             } else {
                 levels.level(dim_home, awake)
             };
-            (show, (m.seq.moving(awake), level))
+            (show, (m.seq.moving_now(now, awake), level))
         };
         let (moving, level) = moving;
         if self.opts.demo.is_none() {
@@ -6977,6 +6977,49 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn mirror_edge_swipe_only_handles_input_while_mirroring_is_visible() {
+        use super::super::renderer::{Kind, prepare_fb};
+        use super::super::webview::CasaScreen as _;
+        use slint::LogicalPosition;
+        use slint::platform::{PointerEventButton, WindowEvent};
+
+        let w = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap().screen;
+        w.set_still(true);
+        w.casa_set_edge("right");
+        w.set_mirror(true, "Phone", 1280, 800);
+        let swipe = || {
+            let start = LogicalPosition::new(1270.0, 400.0);
+            let end = LogicalPosition::new(1000.0, 400.0);
+            let button = PointerEventButton::Left;
+            w.window()
+                .dispatch_event(WindowEvent::PointerMoved { position: start });
+            w.window().dispatch_event(WindowEvent::PointerPressed {
+                position: start,
+                button,
+            });
+            w.window()
+                .dispatch_event(WindowEvent::PointerMoved { position: end });
+            w.window().dispatch_event(WindowEvent::PointerReleased {
+                position: end,
+                button,
+            });
+        };
+        for page in ["more", "settings"] {
+            w.set_page(page.into());
+            swipe();
+            assert_eq!(w.get_page(), page);
+        }
+        w.set_page("mirror".into());
+        // A ringing timer covers the mirror without changing the underlying page.
+        w.set_state("ringing".into());
+        swipe();
+        assert_eq!(w.get_page(), "mirror", "a hidden mirror received the swipe");
+        w.set_state("home".into());
+        swipe();
+        assert_eq!(w.get_page(), "home", "the visible mirror should go home");
+    }
 
     #[test]
     fn quack_control_tray_uses_the_absent_bluetooth_slot_when_proxy_is_active() {

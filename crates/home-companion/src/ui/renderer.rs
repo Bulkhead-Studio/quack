@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use slint::platform::software_renderer::MinimalSoftwareWindow;
@@ -331,6 +331,17 @@ pub fn prepare_gpu(rotation: u32) -> Result<Prepared<super::gpu::CompanionWindow
     })
 }
 
+/// Applies all pending commands and reports whether a command sender is still alive.
+fn drain_commands(commands: &Receiver<UiCommand>, mut apply: impl FnMut(UiCommand)) -> bool {
+    loop {
+        match commands.try_recv() {
+            Ok(cmd) => apply(cmd),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
 /// What the UI loop needs besides the screen.
 pub struct UiContext {
     pub character: Rc<character::Character>,
@@ -372,7 +383,7 @@ pub struct UiContext {
     pub orientation_sensor_available: bool,
 }
 
-/// Runs the screen until quit (signal, `--exit-after`, window closed).
+/// Runs the screen until quit (core stopped, signal, `--exit-after`, window closed).
 pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
     let Prepared {
         screen,
@@ -584,9 +595,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         let mut applied_deg = shared_orientation.rotation_deg();
         let drain_interval = if quack_driver.is_some() { 16 } else { 20 };
         drain.start(TimerMode::Repeated, Duration::from_millis(drain_interval), move || {
-            while let Ok(cmd) = commands.try_recv() {
-                ui.apply(cmd);
-            }
+            let core_running = drain_commands(&commands, |cmd| ui.apply(cmd));
             ui.poll_mirror();
             drain_touch();
             if let Some(w) = &wake {
@@ -688,7 +697,10 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                 bench.poll(&ui.screen);
             }
             let expired = exit_after.is_some_and(|s| start.elapsed().as_secs_f64() >= s);
-            if (expired || stop()) && !quit.get() {
+            if (expired || stop() || !core_running) && !quit.get() {
+                if !core_running {
+                    log::warn!(event = "core_gone"; "core command channel closed, closing the screen");
+                }
                 if let Some(path) = &screenshot {
                     if let Err(e) = save_png(&ui.screen, path) {
                         log::error!("screenshot {}: {e}", path.display());
@@ -754,4 +766,31 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
     };
     ui.on_exit();
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_drain_keeps_an_idle_core_running() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        assert!(drain_commands(&rx, |_| panic!("unexpected command")));
+    }
+
+    #[test]
+    fn command_drain_delivers_pending_commands_before_reporting_shutdown() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(UiCommand::VolumeNow(40)).unwrap();
+        tx.send(UiCommand::VolumeNow(60)).unwrap();
+        drop(tx);
+        let mut delivered = Vec::new();
+        let running = drain_commands(&rx, |cmd| delivered.push(cmd));
+        assert_eq!(
+            delivered,
+            [UiCommand::VolumeNow(40), UiCommand::VolumeNow(60)]
+        );
+        assert!(!running);
+        assert!(!drain_commands(&rx, |_| panic!("unexpected command")));
+    }
 }

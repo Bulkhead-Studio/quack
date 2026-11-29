@@ -53,12 +53,35 @@ impl Timing {
     }
 
     fn length(&self) -> Duration {
-        Duration::from_secs_f32(self.frames as f32 / self.fps)
+        Duration::from_secs_f64(f64::from(self.frames) / f64::from(self.fps))
     }
 
     /// The frame `elapsed` after the start (not wrapped).
     fn at(&self, elapsed: Duration) -> u32 {
-        (elapsed.as_secs_f32() * self.fps) as u32
+        (elapsed.as_secs_f64() * f64::from(self.fps)) as u32
+    }
+
+    /// Frame and frame-timer state at this point in a repeating clip.
+    fn loop_frame(&self, elapsed: Duration) -> (u32, bool) {
+        if self.frames == 0 || self.fps <= 0.0 {
+            return (0, false);
+        }
+        let fps = f64::from(self.fps);
+        if self.pause <= 0.0 {
+            // The unwrapped count can exceed u32 during a long-running mode.
+            let frame = (elapsed.as_secs_f64() * fps) as u64 % u64::from(self.frames);
+            return (frame as u32, true);
+        }
+        let length = f64::from(self.frames) / fps;
+        let period = length + f64::from(self.pause);
+        let into = elapsed.as_secs_f64() % period;
+        if into < length {
+            return (((into * fps) as u32).min(self.frames - 1), true);
+        }
+
+        // The one-second clock restarts the frame timer before the loop wraps.
+        const REST_WAKE: Duration = Duration::from_millis(1250);
+        (self.frames - 1, period - into <= REST_WAKE.as_secs_f64())
     }
 }
 
@@ -245,11 +268,24 @@ impl Sequencer {
         }
     }
 
+    /// Whether to run the frame timer now, including the wake margin at the end of a loop pause.
+    pub fn moving_now(&self, now: Instant, awake: bool) -> bool {
+        let clip = match self.mode {
+            Mode::Loading => "loading",
+            Mode::Loop(name) => name,
+            _ => return self.moving(awake),
+        };
+        self.clips.get(clip).is_some_and(|t| {
+            let (_, moving) = t.loop_frame(now.saturating_duration_since(self.since));
+            moving
+        })
+    }
+
     fn looped(&self, name: &'static str, now: Instant) -> Show {
         match self.clips.get(name) {
             Some(t) => Show::Frame {
                 clip: name,
-                index: t.at(now.saturating_duration_since(self.since)) % t.frames,
+                index: t.loop_frame(now.saturating_duration_since(self.since)).0,
             },
             None => Show::Pose,
         }
@@ -555,6 +591,56 @@ mod tests {
         assert_eq!(s.show(t0, true), frame("wake", 0));
         // 1.6 s later in one step: wake (0.5) + pause (1.0) → idle frame 1.
         assert_eq!(s.show(t0 + ms(1600), true), frame("idle", 1));
+    }
+
+    #[test]
+    fn loops_keep_frame_precision_after_thirty_days() {
+        let start = Instant::now();
+        let elapsed = Duration::from_secs(30 * 24 * 3600) + Duration::from_micros(2_562_500);
+        for pause in [0.0, 10.0] {
+            let mut seq = Sequencer::new(start);
+            seq.add(
+                "thinking",
+                Timing {
+                    frames: 80,
+                    fps: 16.0,
+                    pause,
+                },
+            );
+            seq.set_mode(Mode::Loop("thinking"), start);
+            assert_eq!(seq.show(start + elapsed, true), frame("thinking", 41));
+        }
+    }
+
+    #[test]
+    fn paused_loops_hold_the_last_frame_and_wake_before_the_next_round() {
+        let start = Instant::now();
+        for (name, mode) in [
+            ("loading", Mode::Loading),
+            ("thinking", Mode::Loop("thinking")),
+        ] {
+            let mut seq = Sequencer::new(start);
+            seq.add(
+                name,
+                Timing {
+                    frames: 80,
+                    fps: 16.0,
+                    pause: 10.0,
+                },
+            );
+            seq.set_mode(mode, start);
+            for (elapsed_ms, index, moving) in [
+                (2_000, 32, true),
+                (5_000, 79, false),
+                (13_749, 79, false),
+                (13_750, 79, true),
+                (15_000, 0, true),
+            ] {
+                let now = start + ms(elapsed_ms);
+                assert_eq!(seq.show(now, true), frame(name, index));
+                assert_eq!(seq.moving_now(now, true), moving);
+            }
+        }
     }
 
     #[test]
