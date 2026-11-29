@@ -663,6 +663,31 @@ export component CompanionWindow inherits Window {
         }
     }
 
+    // Flat obsidian page-transition settle veil (avoids Slint's per-child parent opacity
+    // ghosting/flashing when switching between full-screen apps).
+    property <bool> page-snapping: false;
+    property <float> page-settle: 1.0;
+    animate page-settle {
+        duration: (root.is-night || root.still || root.page-snapping) ? 0ms : 140ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    page-settle-timer := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.page-snapping = false;
+            root.page-settle = 1.0;
+        }
+    }
+    changed norm-page => {
+        if (!root.is-night && !root.still && !root.back-dragging) {
+            root.page-snapping = true;
+            root.page-settle = 0.0;
+            page-settle-timer.running = true;
+        }
+    }
+
     // "home", "listening", "thinking", "speaking", "error" or "ringing".
     in-out property <string> state: "home";
     // Project Quack shell state: pure #000000 default (character OFF), Minimal clock default,
@@ -2158,16 +2183,11 @@ export component CompanionWindow inherits Window {
         width: root.width;
         height: root.height;
         x: self.home-active ? root.home-swipe-x : 0px;
-        opacity: self.home-active ? 1.0 : (self.peek-under ? clamp(0.35 + 0.65 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0);
-        transform-scale: self.home-active ? 1.0 : (self.peek-under ? (0.96 + 0.04 * (root.back-drag-x / root.width)) : 0.97);
-        visible: self.opacity > 0.01;
+        transform-scale: self.home-active ? 1.0 : (self.peek-under ? (0.97 + 0.03 * (root.back-drag-x / root.width)) : 1.0);
+        visible: self.home-active || self.peek-under;
 
-        animate opacity {
-            duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 260ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
         animate transform-scale {
-            duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 300ms;
+            duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
@@ -2566,19 +2586,17 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Creative Apps Launcher (pure #000000, character NEVER shown, 60 fps spring slide-up).
+    // ---- Creative Apps Launcher (opaque zero-flash layer, live edge-swipe tracking).
     Rectangle {
         property <bool> active: root.desk && root.norm-page == "apps";
         x: self.active ? root.back-drag-x : 0px;
-        y: self.active ? 0px : 32px;
+        y: 0px;
         width: root.width;
         height: root.height;
-        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.97;
-        visible: self.opacity > 0.01;
-        animate y { duration: (root.is-night || root.still) ? 0ms : 300ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 300ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        background: #000000;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         QuackAppsLauncher {
             layout-mode <=> root.apps-layout;
@@ -2649,15 +2667,13 @@ export component CompanionWindow inherits Window {
         property <bool> active: root.desk && root.norm-page == "sounds-library";
         property <length> scroll-y: 0px;
         x: self.active ? root.back-drag-x : 0px;
-        y: self.active ? 0px : 18px;
+        y: 0px;
         width: root.width;
         height: root.height;
-        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.97;
-        visible: self.opacity > 0.01;
-        animate y { duration: (root.is-night || root.still) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        background: #000000;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         if sounds-library-page.active || sounds-library-page.visible: QuackSoundsLibrary {
             width: parent.width;
@@ -2688,15 +2704,13 @@ export component CompanionWindow inherits Window {
     character-library-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "character-library";
         x: self.active ? root.back-drag-x : 0px;
-        y: self.active ? 0px : 18px;
+        y: 0px;
         width: root.width;
         height: root.height;
-        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.97;
-        visible: self.opacity > 0.01;
-        animate y { duration: (root.is-night || root.still) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        background: #000000;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         QuackCharacterLibrary {
             mount-cards: character-library-page.active || character-library-page.visible;
@@ -2734,16 +2748,14 @@ export component CompanionWindow inherits Window {
     // ---- v0 Home App (pure #000000, character stage OFF, 60 fps horizontal glide-in).
     mint-home-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "home-app";
-        x: self.active ? root.back-drag-x : 28px;
+        x: self.active ? root.back-drag-x : 0px;
         y: 0px;
         width: root.width;
         height: root.height;
-        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.98;
-        visible: self.opacity > 0.01;
-        animate x { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 300ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        background: #000000;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         QuackMintHomeApp {
             mount-device-tiles: mint-home-page.active || mint-home-page.visible;
@@ -2779,15 +2791,13 @@ export component CompanionWindow inherits Window {
     Rectangle {
         property <bool> active: root.desk && root.norm-page == "youtube";
         x: self.active ? root.back-drag-x : 0px;
-        y: self.active ? 0px : 18px;
+        y: 0px;
         width: root.width;
         height: root.height;
-        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.97;
-        visible: self.opacity > 0.01;
-        animate y { duration: (root.is-night || root.still) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        background: #000000;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         QuackYouTubeApp {
             dial-name: root.youtube-dial-name;
@@ -2855,15 +2865,13 @@ export component CompanionWindow inherits Window {
     airplay-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "airplay";
         x: self.active ? root.back-drag-x : 0px;
-        y: self.active ? 0px : 18px;
+        y: 0px;
         width: root.width;
         height: root.height;
-        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.97;
-        visible: self.opacity > 0.01;
-        animate y { duration: (root.is-night || root.still) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        background: #000000;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         if airplay-page.active || airplay-page.visible: QuackAirPlayApp {
             width: parent.width;
@@ -2911,15 +2919,13 @@ export component CompanionWindow inherits Window {
     quack-settings-page := Rectangle {
         property <bool> active: root.desk && (root.norm-page == "quack-settings" || root.norm-page == "settings");
         x: self.active ? root.back-drag-x : 0px;
-        y: self.active ? 0px : 18px;
+        y: 0px;
         width: root.width;
         height: root.height;
-        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.97;
-        visible: self.opacity > 0.01;
-        animate y { duration: (root.is-night || root.still) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        background: #000000;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         if quack-settings-page.active || quack-settings-page.visible: QuackSettingsPage {
             width: parent.width;
@@ -3014,15 +3020,13 @@ export component CompanionWindow inherits Window {
     Rectangle {
         property <bool> active: root.desk && root.norm-page == "wake-words";
         x: self.active ? root.back-drag-x : 0px;
-        y: self.active ? 0px : 18px;
+        y: 0px;
         width: root.width;
         height: root.height;
-        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.97;
-        visible: self.opacity > 0.01;
-        animate y { duration: (root.is-night || root.still) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        background: #000000;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         wake-words-view := QuackWakeWordsPage {
             width: parent.width;
@@ -3049,15 +3053,13 @@ export component CompanionWindow inherits Window {
     play-library-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "play";
         x: self.active ? root.back-drag-x : 0px;
-        y: self.active ? 0px : 18px;
+        y: 0px;
         width: root.width;
         height: root.height;
-        opacity: self.active ? clamp(1.0 - 0.35 * (root.back-drag-x / root.width), 0.0, 1.0) : 0.0;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 0.97;
-        visible: self.opacity > 0.01;
-        animate y { duration: (root.is-night || root.still) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate opacity { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 240ms; easing: ease-out; }
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        background: #000000;
+        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         if play-library-page.active || play-library-page.visible: QuackPlayLibrary {
             width: parent.width;
@@ -7243,6 +7245,16 @@ export component CompanionWindow inherits Window {
         }
     }
     } // end orient-stage
+
+    // Flat obsidian page-transition settle veil (keeps all screen layers 100% opaque to eliminate ghosting/flashing).
+    if root.page-settle < 0.999 && !root.back-dragging: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #000000;
+        opacity: 0.28 * (1.0 - root.page-settle);
+    }
 
     // Flat obsidian settle veil above orient-stage (avoids per-child opacity ghosting on stacked overlays).
     if root.orient-settle < 0.999: Rectangle {

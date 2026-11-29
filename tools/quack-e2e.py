@@ -266,6 +266,50 @@ def _load_boot_splash_module():
     return mod
 
 
+def audit_transition_frames(frames_png_b64: list[str]) -> dict:
+    """Detect screen-transition flashes (black dips, bright spikes, or 1-frame flicker reversals)."""
+    lums: list[float] = []
+    lit_ratios: list[float] = []
+    for b64 in frames_png_b64:
+        img = _to_rgb(base64.b64decode(b64)).convert("L")
+        lums.append(float(ImageStat.Stat(img).mean[0]))
+        hist = img.histogram()
+        total = max(1, img.width * img.height)
+        lit_ratios.append(sum(hist[12:]) / total)
+
+    if len(lums) < 2:
+        return {
+            "frames": len(lums),
+            "black_dips": 0,
+            "bright_spikes": 0,
+            "flicker_reversals": 0,
+            "min_lum": round(min(lums), 2) if lums else 0.0,
+            "max_lum": round(max(lums), 2) if lums else 0.0,
+            "ok": False,
+        }
+
+    endpoints_lit = lit_ratios[0] >= 0.004 and lit_ratios[-1] >= 0.004
+    black_dips = sum(1 for r in lit_ratios[1:-1] if endpoints_lit and r < 0.002)
+    lum_ceiling = max(lums[0], lums[-1]) + 6.0
+    bright_spikes = sum(1 for lum in lums[1:-1] if lum > lum_ceiling)
+    flicker_reversals = 0
+    for idx in range(1, len(lums) - 1):
+        d1 = lums[idx] - lums[idx - 1]
+        d2 = lums[idx + 1] - lums[idx]
+        if abs(d1) > 5.0 and abs(d2) > 5.0 and (d1 * d2) < 0:
+            flicker_reversals += 1
+
+    return {
+        "frames": len(lums),
+        "black_dips": black_dips,
+        "bright_spikes": bright_spikes,
+        "flicker_reversals": flicker_reversals,
+        "min_lum": round(min(lums), 2),
+        "max_lum": round(max(lums), 2),
+        "ok": black_dips == 0 and bright_spikes == 0 and flicker_reversals == 0,
+    }
+
+
 def collect_unit01_hw_snapshot(ssh_cmd_base: list[str], host: str) -> dict:
     """Read live home-companion RSS, FDs, threads, and zombie process count on Unit 01."""
     script = r"""
@@ -3738,6 +3782,60 @@ def run_workflows(
                     f"max={max_react:.1f}ms budget={reaction_budget_ms:.0f}ms slow={slow_actions} samples={reaction_ms}",
                 )
 
+                # Anti-flash transition proof: record 20 fps single-hop transitions across
+                # Clock->Apps, Apps->Settings, and Settings->Clock and verify zero black-frame dips,
+                # zero bright spikes above either endpoint, and zero 1-frame flicker reversals.
+                reset_clock()
+                hop_audits = {}
+                hop_ok = True
+                for hop_id, hop_title, hop_fn in (
+                    (
+                        "08a-transition-clock-to-apps",
+                        "08a · Transition Clock -> Apps (Zero-Flash)",
+                        lambda: (
+                            client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=220),
+                            client.call("qa.wait_for", page="apps", settled=True, timeout_ms=3000),
+                        ),
+                    ),
+                    (
+                        "08b-transition-apps-to-settings",
+                        "08b · Transition Apps -> Settings (Zero-Flash)",
+                        lambda: (
+                            tap_grid_tile("Settings", "quack-settings"),
+                            client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000),
+                        ),
+                    ),
+                    (
+                        "08c-transition-settings-to-clock",
+                        "08c · Transition Settings -> Clock (Zero-Flash)",
+                        lambda: (
+                            client.call(
+                                "qa.act",
+                                action="swipe",
+                                dispatch=dispatch,
+                                points=[[30, 400], [230, 400]],
+                                duration_ms=200,
+                                settle_ms=240,
+                            ),
+                            client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000),
+                        ),
+                    ),
+                ):
+                    film_hop = record_clip(hop_id, hop_title, hop_fn, fps=20, max_frames=24)
+                    audit = audit_transition_frames(film_hop.get("frames_png_base64") or [])
+                    hop_audits[hop_id] = {
+                        "black_frames": film_hop.get("black_frames"),
+                        "tick_ms": film_hop.get("max_ui_tick_ms"),
+                        **audit,
+                    }
+                    if (
+                        film_hop.get("black_frames", 1) != 0
+                        or float(film_hop.get("max_ui_tick_ms", 99.0)) >= 16.6
+                        or not audit["ok"]
+                    ):
+                        hop_ok = False
+                check("12-transition-no-flash", hop_ok, f"hops={hop_audits}")
+
         if unit01:
             with collect_workflow("unit01-kms-character-latency"):
                 reset_clock()
@@ -4332,6 +4430,18 @@ def run_self_test() -> int:
     ImageDraw.Draw(mark_img).rectangle([20, 30, 59, 69], fill=(0xEF, 0xE9, 0xDF))
     box = measure_ivory_mark_box(mark_img)
     assert box is not None and box["w"] == 40 and box["h"] == 40 and abs(box["cx"] - 39.5) < 0.1
+
+    def _solid_b64(val: int) -> str:
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (val, val, val)).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    smooth_audit = audit_transition_frames([_solid_b64(v) for v in (20, 22, 25, 28, 30)])
+    assert smooth_audit["ok"], smooth_audit
+    black_flash_audit = audit_transition_frames([_solid_b64(v) for v in (25, 0, 25)])
+    assert not black_flash_audit["ok"] and black_flash_audit["black_dips"] == 1, black_flash_audit
+    bright_flash_audit = audit_transition_frames([_solid_b64(v) for v in (20, 60, 22)])
+    assert not bright_flash_audit["ok"] and bright_flash_audit["bright_spikes"] == 1 and bright_flash_audit["flicker_reversals"] == 1, bright_flash_audit
 
     with tempfile.TemporaryDirectory(prefix="quack-e2e-selftest-") as tmp:
         tmp_dir = Path(tmp)
