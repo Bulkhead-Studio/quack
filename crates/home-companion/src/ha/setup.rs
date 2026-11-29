@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! Home Assistant set up for the body, after the QR link, with only what a normal installation has and the link's token:
+//! The appliance checks the Home Assistant link after QR authorization and can unlink it from
+//! the screen or CLI. Older installations may have entries created by their Assistant setup.
+
 //!
 //! | row | what | made by the body |
 //! |---|---|---|
@@ -277,31 +279,16 @@ pub fn ha_addresses(api: &mut dyn Api) -> Vec<String> {
     out
 }
 
-/// Learns Home Assistant's addresses (each run): kept in the state file and put in the shared
-/// list the satellite's server reads. True when they changed.
-fn learn_addresses(api: &mut dyn Api, st: &mut State, learned: &Option<Learned>) -> bool {
+/// Records a change to Home Assistant's addresses for older setup state files.
+#[cfg(test)]
+fn learn_addresses(api: &mut dyn Api, st: &mut State) -> bool {
     let now = ha_addresses(api);
     if now.is_empty() || now == st.ha_addresses {
         return false;
     }
     log::info!(event = "ha_setup"; "Home Assistant's addresses: {}", now.join(", "));
     st.ha_addresses = now;
-    set_learned(learned, &st.ha_addresses);
     true
-}
-
-/// The satellite's list of learned addresses (wyoming::ServerConfig::learned).
-pub type Learned = Arc<std::sync::RwLock<Vec<wyoming::Net>>>;
-
-pub fn set_learned(learned: &Option<Learned>, addrs: &[String]) {
-    if let Some(l) = learned
-        && let Ok(mut v) = l.write()
-    {
-        *v = addrs
-            .iter()
-            .filter_map(|a| wyoming::Net::parse(a).ok())
-            .collect();
-    }
 }
 
 impl State {
@@ -2280,11 +2267,13 @@ pub fn unlink(api: &mut dyn Api, st: &State, name: &str) -> Vec<String> {
             note(what, r.map(|_| ()));
         }
     }
-    // What the agent knew (ha/memory.rs): gone with the link; already gone is fine.
-    let path = format!("/api/states/{}", super::memory::entity_id(name));
-    match api.rest("DELETE", &path, None) {
-        Err(e) if !e.contains("HTTP 404") => note("memory", Err(e)),
-        _ => {}
+    // A saved legacy configuration identifies the memory entity published by the old agent.
+    if !st.wyoming_entry.is_empty() || !st.mcp_entry.is_empty() || !st.agent_sub.is_empty() {
+        let path = format!("/api/states/{}", super::memory::entity_id(name));
+        match api.rest("DELETE", &path, None) {
+            Err(e) if !e.contains("HTTP 404") => note("memory", Err(e)),
+            _ => {}
+        }
     }
     errors
 }
@@ -2440,21 +2429,7 @@ pub struct SetupConfig {
     pub url: String,
     pub auth: Arc<Auth>,
     pub state_file: PathBuf,
-    /// The body (its address is looked up when a run starts: it may change with DHCP).
     pub name: String,
-    pub wyoming_port: u16,
-    pub mcp_port: u16,
-    pub prompt: String,
-    /// The character's preferred voices ([`Body::voices`]).
-    pub voices: Vec<String>,
-    /// The character's language ([`Body::language`]).
-    pub language: String,
-    /// The brain's status (None: it does not answer).
-    pub brain: BrainFn,
-    /// Home Assistant's addresses as the satellite's server lets them in.
-    pub learned: Option<Learned>,
-    /// The body's settings: the choices made on the screen ([`Choice`]).
-    pub settings: crate::settings::Settings,
 }
 
 pub struct Setup {
@@ -2463,8 +2438,7 @@ pub struct Setup {
     _thread: JoinHandle<()>,
 }
 
-/// Starts the thread: it answers the screen, and once a day (and at start, after a minute)
-/// checks by itself; at start it also reloads the MCP integration when the tools changed.
+/// Starts the thread for link checks and unlinking from the screen.
 pub fn spawn(cfg: SetupConfig, stop: fn() -> bool) -> io::Result<Setup> {
     let (tx, cmd_rx) = channel();
     let (ev_tx, rx) = channel();
@@ -2474,43 +2448,15 @@ pub fn spawn(cfg: SetupConfig, stop: fn() -> bool) -> io::Result<Setup> {
     Ok(Setup { tx, rx, _thread: h })
 }
 
-fn body_of(cfg: &SetupConfig) -> Result<Body, String> {
-    let ep = endpoint(&cfg.url)?;
-    let host = super::link::local_address(&ep.host, ep.port)
-        .map_err(|e| format!("{}: {e}", ep.host))?
-        .to_string();
-    Ok(Body {
-        name: cfg.name.clone(),
-        host,
-        wyoming_port: cfg.wyoming_port,
-        mcp_port: cfg.mcp_port,
-        prompt: cfg.prompt.clone(),
-        choice: cfg.settings.assistant(),
-        voices: cfg.voices.clone(),
-        language: cfg.language.clone(),
-    })
-}
-
 fn connect(cfg: &SetupConfig) -> Result<HaApi, String> {
     let token = cfg.auth.access_token().map_err(|e| e.to_string())?;
     HaApi::connect(&cfg.url, &token)
 }
 
-/// The choices to the screen; the pipeline's voice to the reflexes (`tts-target.json` next to
-/// the state file), so they need no round trip to Home Assistant to know it.
-fn send_choices(cfg: &SetupConfig, ev: &Sender<SetupEvent>, c: Choices) {
-    if let Some(dir) = cfg.state_file.parent()
-        && let Err(e) = super::tts::TtsTarget::publish(dir, c.speech.as_deref())
-    {
-        log::warn!(event = "ha_setup"; "{}: {e}", super::tts::TARGET_FILE);
-    }
-    let _ = ev.send(SetupEvent::Choices(c));
-}
-
-fn attention(rows: &[Row]) -> bool {
-    rows.iter().any(|r| matches!(r.level, Level::Bad) && r.id != "ai")
-        // An AI appeared and the agent is not made yet: "Complete".
-        || rows.iter().any(|r| r.id == "agent" && r.key == "ha_agent_missing")
+/// Checks that the authenticated Home Assistant WebSocket responds.
+pub fn check_link(api: &mut dyn Api) -> Result<Row, String> {
+    api.ws(json!({"type": "auth/current_user"}))?;
+    Ok(Row::new("link", Level::Ok, "ok"))
 }
 
 fn run(cfg: SetupConfig, cmds: Receiver<SetupCmd>, ev: Sender<SetupEvent>, stop: fn() -> bool) {
@@ -2536,9 +2482,8 @@ fn run(cfg: SetupConfig, cmds: Receiver<SetupCmd>, ev: Sender<SetupEvent>, stop:
                 auth::now_secs() >= st.checked_at + DAY
             };
             if due && st.configured && cfg.auth.is_linked() {
-                let first = !started_check_done;
                 started_check_done = true;
-                background(&cfg, &mut st, first, &ev);
+                background(&cfg, &mut st, &ev);
             } else if due {
                 started_check_done = true;
             }
@@ -2551,67 +2496,26 @@ fn run(cfg: SetupConfig, cmds: Receiver<SetupCmd>, ev: Sender<SetupEvent>, stop:
         if ev.send(SetupEvent::Busy(true)).is_err() {
             return;
         }
-        let brain = cfg.brain;
-        let t0 = Instant::now();
         let result = (|| -> Result<(), String> {
-            let mut body = body_of(&cfg)?;
             let mut api = connect(&cfg)?;
-            if cmd != SetupCmd::Unlink && learn_addresses(&mut api, &mut st, &cfg.learned) {
-                let _ = st.save(&cfg.state_file);
-            }
             match &cmd {
-                SetupCmd::Check => {
-                    let (rows, choices) = check_all(&mut api, &st, &body, brain);
-                    let _ = ev.send(SetupEvent::Attention(st.configured && attention(&rows)));
-                    let _ = ev.send(SetupEvent::Rows(rows));
-                    if let Some(c) = choices {
-                        send_choices(&cfg, &ev, c);
+                SetupCmd::Check | SetupCmd::Repair | SetupCmd::RepairRow(_) => {
+                    let row = check_link(&mut api)?;
+                    let _ = ev.send(SetupEvent::Rows(vec![row]));
+                    let _ = ev.send(SetupEvent::Attention(false));
+                    if cmd != SetupCmd::Check {
+                        st.configured = true;
+                        st.checked_at = auth::now_secs();
+                        if let Err(e) = st.save(&cfg.state_file) {
+                            log::warn!(event = "ha_setup"; "{}: {e}", cfg.state_file.display());
+                        }
                     }
                 }
-                SetupCmd::Repair | SetupCmd::RepairRow(_) | SetupCmd::Choose(..) => {
-                    if let SetupCmd::Choose(kind, id) = &cmd {
-                        choose(&mut api, &mut st, &mut body.choice, kind, id)?;
-                        cfg.settings.save_assistant(&body.choice);
-                        let _ = st.save(&cfg.state_file);
-                        log::info!(event = "ha_setup"; "chosen on the screen: {kind} {id}");
-                    }
-                    let scope = match &cmd {
-                        SetupCmd::RepairRow(id) => Scope::Row(id.clone()),
-                        _ => Scope::Missing,
-                    };
-                    let ev2 = ev.clone();
-                    let mut progress = move |rows: &[Row]| {
-                        let _ = ev2.send(SetupEvent::Rows(rows.to_vec()));
-                    };
-                    let rows = repair(
-                        &mut api,
-                        &mut st,
-                        &cfg.state_file,
-                        &body,
-                        brain,
-                        scope,
-                        &mut progress,
-                    )?;
-                    let not_ok: Vec<&str> = rows
-                        .iter()
-                        .filter(|r| !matches!(r.level, Level::Ok | Level::Skipped))
-                        .map(|r| r.id.as_str())
-                        .collect();
-                    log::info!(
-                        event = "ha_setup", ms = t0.elapsed().as_millis() as u64;
-                        "{cmd:?} done in {} ms: {}",
-                        t0.elapsed().as_millis(),
-                        if not_ok.is_empty() { "all fine".to_string() } else { format!("still to fix: {}", not_ok.join(", ")) }
-                    );
-                    let _ = ev.send(SetupEvent::Attention(attention(&rows)));
-                    if let Ok(c) = choices(&mut api, &st, &body) {
-                        send_choices(&cfg, &ev, c);
-                    }
-                }
+                SetupCmd::Choose(..) => {}
                 // Answered above, without "busy".
                 SetupCmd::Usage => {}
                 SetupCmd::Unlink => {
-                    let errors = unlink(&mut api, &st, &body.name);
+                    let errors = unlink(&mut api, &st, &cfg.name);
                     if errors.is_empty() {
                         let _ = std::fs::remove_file(&cfg.state_file);
                     }
@@ -2627,12 +2531,7 @@ fn run(cfg: SetupConfig, cmds: Receiver<SetupCmd>, ev: Sender<SetupEvent>, stop:
         })();
         if let Err(e) = result {
             log::warn!(event = "ha_setup"; "{cmd:?}: {e}");
-            let key = if e == "not_admin" {
-                "ha_failed_admin"
-            } else {
-                "ha_failed"
-            };
-            let _ = ev.send(SetupEvent::Failed(format!("{key}\u{1f}{e}")));
+            let _ = ev.send(SetupEvent::Failed(format!("ha_failed\u{1f}{e}")));
             if cmd == SetupCmd::Unlink {
                 // Home Assistant away: the link goes anyway (what was made stays, listed in
                 // the log), so the user is never stuck.
@@ -2668,52 +2567,13 @@ fn usage_run(
     }
 }
 
-/// The check by itself: at start the tools are read again if they changed; then the rows.
-fn background(cfg: &SetupConfig, st: &mut State, at_start: bool, ev: &Sender<SetupEvent>) {
-    let brain = (cfg.brain)();
-    let r = (|| -> Result<(), String> {
-        let body = body_of(cfg)?;
-        let mut api = connect(cfg)?;
-        learn_addresses(&mut api, st, &cfg.learned);
-        if at_start
-            && let Some(b) = &brain
-            && !b.tools_hash.is_empty()
-            && b.tools_hash != st.tools_hash
-            && !st.mcp_entry.is_empty()
-        {
-            api.rest(
-                "POST",
-                &format!("/api/config/config_entries/entry/{}/reload", st.mcp_entry),
-                None,
-            )?;
-            st.tools_hash = b.tools_hash.clone();
-            log::info!(event = "ha_setup"; "the tools changed: Home Assistant reads them again");
-        }
-        if at_start && let Err(e) = refresh_prompt(&mut api, st, &body) {
-            log::warn!(event = "ha_setup"; "agent instructions: {e}");
-        }
-        if at_start && !st.pipeline.is_empty() {
-            match read(&mut api).and_then(|seen| refresh_speech(&mut api, &seen, st, &body)) {
-                Ok(true) => {
-                    if let Err(e) = st.save(&cfg.state_file) {
-                        log::warn!(event = "ha_setup"; "{}: {e}", cfg.state_file.display());
-                    }
-                }
-                Ok(false) => {}
-                Err(e) => log::warn!(event = "ha_setup"; "language of the voice: {e}"),
-            }
-        }
-        let (rows, choices) = check_all(&mut api, st, &body, cfg.brain);
-        let _ = ev.send(SetupEvent::Attention(attention(&rows)));
-        let _ = ev.send(SetupEvent::Rows(rows));
-        if let Some(c) = choices {
-            send_choices(cfg, ev, c);
-        }
-        Ok(())
-    })();
-    if let Err(e) = r {
-        log::info!(event = "ha_setup"; "check: {e}");
-    }
+fn background(cfg: &SetupConfig, st: &mut State, ev: &Sender<SetupEvent>) {
+    let rows = match connect(cfg).and_then(|mut api| check_link(&mut api)) {
+        Ok(row) => vec![row],
+        Err(e) => vec![Row::new("link", Level::Bad, "unreachable").arg("error", e)],
+    };
+    let _ = ev.send(SetupEvent::Attention(rows[0].level == Level::Bad));
+    let _ = ev.send(SetupEvent::Rows(rows));
     st.checked_at = auth::now_secs();
     if let Err(e) = st.save(&cfg.state_file) {
         log::warn!(event = "ha_setup"; "{}: {e}", cfg.state_file.display());
@@ -3335,6 +3195,11 @@ mod tests {
         })
     }
 
+    fn attention(rows: &[Row]) -> bool {
+        rows.iter().any(|r| r.level == Level::Bad && r.id != "ai")
+            || rows.iter().any(|r| r.id == "agent" && r.key == "ha_agent_missing")
+    }
+
     fn level(rows: &[Row], id: &str) -> (Level, String) {
         let r = rows.iter().find(|r| r.id == id).unwrap();
         (r.level, r.key.clone())
@@ -3838,12 +3703,27 @@ mod tests {
     fn home_assistants_addresses_from_its_enabled_adapters() {
         let mut ha = FakeHa::default();
         assert_eq!(ha_addresses(&mut ha), ["192.0.2.11", "fe80::1"]);
-        let learned: Learned = Default::default();
         let mut st = State::default();
-        assert!(learn_addresses(&mut ha, &mut st, &Some(learned.clone())));
+        assert!(learn_addresses(&mut ha, &mut st));
         assert_eq!(st.ha_addresses, ["192.0.2.11", "fe80::1"]);
-        assert_eq!(learned.read().unwrap().len(), 2);
-        assert!(!learn_addresses(&mut ha, &mut st, &Some(learned)));
+        assert!(!learn_addresses(&mut ha, &mut st));
+    }
+
+    #[test]
+    fn appliance_link_check_and_fresh_unlink_leave_ha_entries_alone() {
+        let mut ha = FakeHa::new();
+        let state = State {
+            configured: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            check_link(&mut ha).unwrap(),
+            Row::new("link", Level::Ok, "ok")
+        );
+        assert!(unlink(&mut ha, &state, "Appliance").is_empty());
+        assert!(ha.deleted_states.is_empty());
+        assert!(ha.entries.is_empty());
     }
 
     #[test]
@@ -4135,7 +4015,7 @@ mod tests {
         for lang in ["it", "en", "nl", "de"] {
             let l = locale::load(&dir, lang).unwrap();
             let src = include_str!("setup.rs");
-            let src = &src[..src.find("#[cfg(test)]").unwrap()];
+            let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
             for id in ROWS {
                 assert_ne!(
                     l.text(&format!("ha_row_{id}")),

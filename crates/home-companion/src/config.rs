@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use quack_agent::state::FocusMode;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 /// The format version written by this program.
@@ -34,8 +35,11 @@ pub struct Config {
     pub lists: ListsCfg,
     /// "Casa": Home Assistant's frontend through the web helper (crates/home-companion/src/ui/webview).
     pub web: crate::ui::webview::WebCfg,
-    /// Local reflexes: Vosk in the `home-companion-reflex` helper.
-    pub reflexes: ReflexesCfg,
+    // Accepted from existing installations; the retired services have no runtime options.
+    #[serde(rename = "reflexes", skip_serializing)]
+    _legacy_reflexes: Option<IgnoredAny>,
+    #[serde(rename = "brain", skip_serializing)]
+    _legacy_brain: Option<IgnoredAny>,
     /// AirPlay receiver (crates/home-companion/src/airplay.rs).
     pub airplay: crate::airplay::AirplayCfg,
     /// Prices for the rough cost of the cloud services shown in Settings (usage.rs).
@@ -88,8 +92,9 @@ impl LocaleConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct QuackCfg {
-    /// Disabled by default so stock Alfred configs and tests stay 100% backward-compatible.
-    pub enabled: bool,
+    /// Accepted for compatibility with existing configuration. Quack always runs.
+    #[serde(rename = "enabled", skip_serializing)]
+    _legacy_enabled: Option<bool>,
     /// Gemini Live (or realtime voice) model identifier.
     pub model: String,
     /// Environment variable holding the voice API key.
@@ -196,7 +201,7 @@ pub struct QuackWakeModelCfg {
 impl Default for QuackCfg {
     fn default() -> Self {
         QuackCfg {
-            enabled: false,
+            _legacy_enabled: None,
             model: "models/gemini-2.5-flash-native-audio-latest".into(),
             api_key_env: "GEMINI_API_KEY".into(),
             mcp_bind: "127.0.0.1:8765".into(),
@@ -264,7 +269,7 @@ impl FocusCfg {
     }
 }
 
-/// Home Assistant's WebSocket API (crates/home-companion/src/ha), for what Wyoming does not carry.
+/// Home Assistant connection and link settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HomeAssistantCfg {
@@ -281,26 +286,6 @@ pub struct HomeAssistantCfg {
     pub link_port: u16,
     /// home-companion-brain's MCP server, as the setup tells Home Assistant (`http://<body>:<port>/mcp`).
     pub mcp_port: u16,
-}
-
-/// Local reflexes: after the wake word the utterance is first decoded by Vosk against the
-/// character's `grammar/<lang>.toml` in the `home-companion-reflex` helper; a confident, exact phrase is
-/// done by the body (time, timers, alarms, volume), anything else goes to Home Assistant.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ReflexesCfg {
-    /// Off: every utterance streams to Home Assistant at once, as before M3.
-    pub enabled: bool,
-    /// Vosk models, one directory per language: `<model_dir>/<lang>` (e.g.
-    /// vosk-model-small-it-0.22 as `it`). A language without a model has no reflexes.
-    pub model_dir: String,
-    /// The helper; "" = `home-companion-reflex` next to the `home-companion` binary.
-    pub helper: String,
-    /// Every word of the phrase must reach this confidence (0..1).
-    pub threshold: f32,
-    /// Waiting for the end of speech longer than this, the utterance goes to Home Assistant as
-    /// it is and keeps streaming (a long question is not held back).
-    pub max_seconds: f32,
 }
 
 /// Lists in Home Assistant shown on the screen.
@@ -323,15 +308,14 @@ pub struct WeatherCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Satellite {
-    /// Shown in Home Assistant.
+    /// Display name used during Home Assistant setup and for AirPlay.
     pub name: String,
     /// Suggested area ("" = none).
     pub area: String,
     pub bind: String,
-    /// Home Assistant's address(es): "192.0.2.10" or "192.0.2.0/24". Besides these, the addresses
-    /// learned from Home Assistant after the QR link (ha-setup.json). Both empty = nobody.
+    /// Legacy allowlist, still validated when present in an existing configuration.
     pub allowed: Vec<String>,
-    /// Also ping Home Assistant every 2 s (offline after 5 s without pong).
+    /// Accepted from older configurations.
     pub ping: bool,
 }
 
@@ -509,7 +493,8 @@ impl Default for Config {
             weather: WeatherCfg::default(),
             lists: ListsCfg::default(),
             web: Default::default(),
-            reflexes: ReflexesCfg::default(),
+            _legacy_reflexes: None,
+            _legacy_brain: None,
             airplay: Default::default(),
             usage: Default::default(),
             update: Default::default(),
@@ -647,20 +632,6 @@ impl Default for HomeAssistantCfg {
     }
 }
 
-impl Default for ReflexesCfg {
-    fn default() -> Self {
-        ReflexesCfg {
-            enabled: true,
-            model_dir: "/opt/home-companion/reflex".into(),
-            helper: String::new(),
-            // 0 false accepts and 93 % of the commands on the synthetic set,
-            // provisional until real recordings tune it.
-            threshold: 0.80,
-            max_seconds: 8.0,
-        }
-    }
-}
-
 impl Default for WeatherCfg {
     fn default() -> Self {
         WeatherCfg {
@@ -745,9 +716,6 @@ pub fn load(explicit: Option<&Path>, simulator: bool) -> Result<(Config, Source)
         }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    if simulator && !cfg.satellite.allowed.iter().any(|a| a == "127.0.0.1") {
-        cfg.satellite.allowed.push("127.0.0.1".into());
-    }
     let base_dir = match &source {
         Source::File(p) => p.parent().map(Path::to_path_buf).unwrap_or_default(),
         Source::Missing(_) => std::env::current_dir().unwrap_or_default(),
@@ -894,18 +862,6 @@ impl Config {
                 Err(format!("{key} = {v:?}: expected one of {}", ok.join(", ")))
             }
         };
-        if !(0.0..=1.0).contains(&self.reflexes.threshold) {
-            return Err(format!(
-                "reflexes.threshold = {}: expected 0..1",
-                self.reflexes.threshold
-            ));
-        }
-        if !(2.0..=30.0).contains(&self.reflexes.max_seconds) {
-            return Err(format!(
-                "reflexes.max_seconds = {}: expected 2..30",
-                self.reflexes.max_seconds
-            ));
-        }
         one_of(
             "audio.backend",
             &self.audio.backend,
@@ -993,15 +949,6 @@ impl Config {
         if self.home_assistant.link_port == 0 {
             return Err("home_assistant.link_port = 0: a free TCP port, 8124 by default".into());
         }
-        if self
-            .bind_addr()
-            .is_ok_and(|b| b.port() == self.home_assistant.link_port)
-        {
-            return Err(format!(
-                "home_assistant.link_port = {}: the satellite's port",
-                self.home_assistant.link_port
-            ));
-        }
         if !(0.0..=1.0).contains(&self.wake_word.cutoff) {
             return Err(format!(
                 "wake_word.cutoff = {}: 0.0 (the manifest's) to 1.0",
@@ -1020,7 +967,9 @@ impl Config {
         if !self.quack.mcp_bearer_token_env.is_empty() {
             let bytes = self.quack.mcp_bearer_token_env.as_bytes();
             if bytes[0].is_ascii_digit()
-                || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                || !bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
             {
                 return Err(format!(
                     "quack.mcp_bearer_token_env = {:?}: expected ASCII alphanumeric or '_' and not starting with a digit",
@@ -1088,10 +1037,7 @@ impl Config {
                 ));
             }
         }
-        if self.quack.enabled
-            && self.quack.companion_enabled
-            && !self.quack.companion_bind.is_empty()
-        {
+        if self.quack.companion_enabled && !self.quack.companion_bind.is_empty() {
             self.quack
                 .companion_bind
                 .parse::<std::net::SocketAddr>()
@@ -1158,26 +1104,13 @@ impl Config {
     pub fn setup_config(
         &self,
         auth: std::sync::Arc<crate::ha::auth::Auth>,
-    ) -> Result<crate::ha::setup::SetupConfig, String> {
-        let character = Path::new(&self.character.dir);
-        Ok(crate::ha::setup::SetupConfig {
+    ) -> crate::ha::setup::SetupConfig {
+        crate::ha::setup::SetupConfig {
             url: self.home_assistant.url.clone(),
             auth,
             state_file: self.state_dir().join(crate::ha::setup::STATE_FILE),
             name: self.satellite.name.clone(),
-            wyoming_port: self.bind_addr()?.port(),
-            mcp_port: self.home_assistant.mcp_port,
-            prompt: crate::ha::setup::agent_prompt(
-                character,
-                &self.character.language,
-                &self.satellite.name,
-            ),
-            voices: character::preferred_voices(character),
-            language: self.character.language.clone(),
-            brain: crate::brain_link::brain_info,
-            learned: None,
-            settings: crate::settings::Settings::in_dir(&self.state_dir()),
-        })
+        }
     }
 
     /// The weather thread's settings, sharing `auth` with the rest of the body.
@@ -1203,11 +1136,11 @@ impl Config {
             .map_err(|e| format!("satellite.bind = {:?}: {e}", self.satellite.bind))
     }
 
-    pub fn allowed_nets(&self) -> Result<Vec<wyoming::Net>, String> {
+    fn allowed_nets(&self) -> Result<Vec<crate::net::Net>, String> {
         self.satellite
             .allowed
             .iter()
-            .map(|a| wyoming::Net::parse(a).map_err(|e| format!("satellite.allowed {a:?}: {e}")))
+            .map(|a| crate::net::Net::parse(a).map_err(|e| format!("satellite.allowed {a:?}: {e}")))
             .collect()
     }
 
@@ -1413,10 +1346,7 @@ mod tests {
         assert_eq!(c.audio.capture_channels, 1);
         assert_eq!(c.ui.renderer, "window");
         assert_eq!(c.screen.backlight, "");
-        assert_eq!(
-            c.satellite.allowed,
-            vec!["192.0.2.10".to_string(), "127.0.0.1".to_string()]
-        );
+        assert_eq!(c.satellite.allowed, vec!["192.0.2.10".to_string()]);
         assert_eq!(PathBuf::from(&c.paths.state_dir), d.join("state"));
         assert!(
             c.wake_word.model.ends_with("okay_alfred.json"),
@@ -1482,21 +1412,20 @@ mod tests {
             "version = 1\n[paths]\nstate_dir = \"state\"\n[quack]\nenabled = true\nmcp_bind = \"127.0.0.1:8765\"\nyoutube_viewer = \"wpe_tv\"\nha_allowed_entities = [\"light.kitchen\"]\n",
         );
         let (c, _) = load(Some(&p), false).unwrap();
-        assert!(c.quack.enabled);
         assert_eq!(c.quack.model, "models/gemini-2.5-flash-native-audio-latest");
         assert_eq!(c.quack.api_key_env, "GEMINI_API_KEY");
         assert_eq!(c.quack.mcp_bind, "127.0.0.1:8765");
         assert_eq!(c.quack.youtube_viewer, "wpe_tv");
-        assert_eq!(c.quack.ha_allowed_entities, vec!["light.kitchen".to_string()]);
+        assert_eq!(
+            c.quack.ha_allowed_entities,
+            vec!["light.kitchen".to_string()]
+        );
         assert_eq!(PathBuf::from(&c.quack.packs_dir), d.join("state/packs"));
         assert!(!c.quack.characters_dir.is_empty());
         assert!(c.quack.archive_dir.is_empty());
         assert!(c.quack.calendar_ics_url.is_empty());
 
-        // Default config keeps quack.enabled = false for full Alfred backward compatibility
-        // and uses the OSS English-only locale default.
         let def = Config::default();
-        assert!(!def.quack.enabled);
         assert_eq!(def.quack.locale.ui_language, "en");
         assert_eq!(def.quack.locale.spoken_languages, vec!["en".to_string()]);
         assert!(def.quack.locale.follow_spoken_language);
@@ -1517,12 +1446,42 @@ mod tests {
     }
 
     #[test]
+    fn retired_sections_and_quack_enable_toggle_are_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        for enabled in [true, false] {
+            let path = write(
+                dir.path(),
+                &format!(
+                    r#"
+                    [satellite]
+                    name = "Compatibility Display"
+                    allowed = ["192.0.2.0/24", "2001:db8::/32"]
+                    [reflexes]
+                    enabled = true
+                    model_dir = "retired-vosk-model"
+                    [brain]
+                    enabled = true
+                    [quack]
+                    enabled = {enabled}
+                    companion_enabled = false
+                "#
+                ),
+            );
+            let (cfg, _) = load(Some(&path), false).unwrap();
+            assert_eq!(cfg.satellite.name, "Compatibility Display");
+            assert_eq!(cfg.allowed_nets().unwrap().len(), 2);
+            assert!(!cfg.quack.companion_enabled);
+            let serialized: toml::Table = toml::from_str(&cfg.to_toml()).unwrap();
+            assert!(serialized.get("reflexes").is_none());
+            assert!(serialized.get("brain").is_none());
+            assert!(serialized["quack"].get("enabled").is_none());
+        }
+    }
+
+    #[test]
     fn quack_screensaver_config_optional_and_explicit_sources() {
         let d = tmp("screensaver");
-        let p_legacy = write(
-            &d,
-            "version = 1\n[quack]\nenabled = true\n",
-        );
+        let p_legacy = write(&d, "version = 1\n[quack]\nenabled = true\n");
         let (c_legacy, _) = load(Some(&p_legacy), false).unwrap();
         assert_eq!(
             c_legacy.quack.screensaver,

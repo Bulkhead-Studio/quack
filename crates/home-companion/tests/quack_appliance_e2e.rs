@@ -67,7 +67,6 @@ fn no_ha_quack_config(state_dir: &Path) -> Config {
     cfg.home_assistant.url.clear();
     cfg.audio.backend = "null".into();
     cfg.ui.renderer = "headless".into();
-    cfg.quack.enabled = true;
     let chars = state_dir.join("characters");
     character_fixtures::install(&chars, &root.join("characters"));
     cfg.quack.characters_dir = chars.to_string_lossy().into_owned();
