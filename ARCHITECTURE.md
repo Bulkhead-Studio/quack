@@ -3,27 +3,27 @@
 
 # Project Quack Architecture (`ARCHITECTURE.md`)
 
-Enduring system skeleton, module boundaries, and hard budgets (matklad-style). **Code, `Cargo.toml`, `boards/*.toml`, `brand/tokens.json`, and `quackctl` schemas are authoritative for exact structs, tool lists, and config keys**—this file captures only slow-moving boundaries and invariants.
+Enduring architectural thesis, system boundaries, and design direction. **All volatile technical details—exact structs, tool lists, byte ceilings, timeouts, ports, config keys, and tuning constants—live strictly in Rust code, tests, `Cargo.toml`, `brand/tokens.json`, and `os/boards/*`.** Never duplicate implementation specs here.
 
 ---
 
-## 1. Bird's-Eye Topology
+## 1. Bird's-Eye System Direction
 
 ```mermaid
 flowchart LR
     subgraph appliance["Linux Touchscreen Appliance · 2 GB RAM"]
         direction TB
-        s1("System 1 · Local <100 ms<br/>MixBus · Wake/Stop · Slint 60 fps · Tier-0 Canvas")
-        s15("System 1.5 · Direct Voice<br/>TungsteniteGeminiLive · Slim VoiceFacade")
-        rt("QuackRuntime + QuackPolicyPlugin<br/>Single Governed Registry · SQLite FTS5 · VoiceInbox")
-        s2("System 2 · Off-Hot-Path Async<br/>JobRegistry · System2Provider · On-Demand WPE")
-        os("BoardProfile & Linux Subsystems<br/>DRM/KMS · ALSA · evdev · IIO · HCI btproxy · libcamera")
+        s1("System 1 · Instant Local<br/>Audio · Wake/Stop · 60 fps Touch · Offline Packs")
+        s15("System 1.5 · Direct Duplex Voice<br/>Direct WS Transport · Slim VoiceFacade")
+        rt("QuackRuntime + QuackPolicyPlugin<br/>Single Governed Registry · Local Store · VoiceInbox")
+        s2("System 2 · Off-Hot-Path Async<br/>JobRegistry · Pluggable System2 · On-Demand Canvas")
+        os("BoardProfile & Standard Linux Subsystems<br/>DRM/KMS · ALSA · evdev · IIO · HCI · libcamera")
     end
     subgraph ext["Optional Declarative Integrations"]
-        cloud("Gemini Live / System-2 LLMs")
-        ha("Home Assistant REST/OAuth")
-        media("RTSP/go2rtc/HTTP Cams · Music · Photos · AirPlay")
-        phone("Embedded Companion PWA :8080 · Thin iOS Shell")
+        cloud("Voice & Reasoning LLMs")
+        ha("Home Assistant")
+        media("Cameras · Music · Photos · AirPlay")
+        phone("Embedded Companion PWA · Thin iOS Shell")
     end
     s1 <--> rt
     s15 <--> rt
@@ -38,51 +38,45 @@ flowchart LR
 
 ---
 
-## 2. Three-Speed Execution Split
+## 2. Three-Speed Execution Thesis
 
-| Tier | Path | Contract |
-|---|---|---|
-| **System 1** *(instant, offline)* | `microWakeWord` Wake/Stop, hardware mute/volume, Slint touch controls, Tier-0 offline Canvas templates, pinned Sound Packs | **<100 ms, zero buffering, zero cloud.** Skip blocking Vosk reflex buffering when `[quack] enabled = true`. |
-| **System 1.5** *(direct duplex voice)* | Immediate audio stream over `TungsteniteGeminiLiveSession` (`adk-realtime` fallback behind `VoiceSession`) calling consolidated `VoiceFacade` | Stream immediately on wake with cached prompt preview; `thinkingBudget = 0`; never block WebSocket read loop on slow I/O. |
-| **System 2** *(async off-hot-path)* | Bounded Tokio jobs routed via `[[quack.system2.sources]]` (`System2Provider`) → `JobRegistry` broadcast → Rust `VoiceInbox` (`WHEN_IDLE`) | **Instant-Ack (`<5 ms`)**; max-2 concurrency (`Semaphore`), `25 s` timeout, `128 KiB` cap; deliver results strictly when idle, awake (`FocusMode != Sleep`), and matching monotonic `turn_id`. |
+- **System 1 (instant, offline, local):** Wake/Stop, hardware mute/volume, Slint touchscreen controls, pinned Sound Packs, and offline Canvas templates respond instantaneously with zero cloud dependency and zero utterance buffering.
+- **System 1.5 (direct duplex voice):** Stream audio directly to native duplex voice models over a slim consolidated `VoiceFacade` (avoiding cascaded STT→LLM→TTS latency and avoiding bloated tool schemas). Never block the live audio/WebSocket hot path on slow I/O.
+- **System 2 (off-hot-path async):** Slow generation, creative Canvas, and complex reasoning return an immediate acknowledgment, execute in bounded background jobs behind a pluggable `System2Provider`, and deliver results via `VoiceInbox` strictly when the appliance is idle, awake, and still on the matching turn.
 
 ---
 
-## 3. Single Registry, Two Exposure Layers, Four Principals
+## 3. Single Registry & Deterministic Principal Boundaries
 
-Every capability is implemented once inside `QuackRuntime` (`crates/quack-agent`) and gated deterministically by `QuackPolicyPlugin::before_tool_call` before any side effect runs:
+Every capability is implemented once inside `QuackRuntime` (`crates/quack-agent`) and gated deterministically in Rust by `QuackPolicyPlugin` before any side effect runs—never relying on prompts or tool hiding for safety:
 
-- **`FamilyVoice`** → Consolidated **`VoiceFacade`** (`voice_facade.rs`, Gemini Live JSON Schema subset, unit-tested **`<= 6,800 B`** wire ceiling, `"confirmed"` always stripped). Maps 1-to-1 onto canonical `QuackRuntime` tools.
-- **`TouchUi`** → In-process Slint UI and paired Local Web Companion (`:8080`, narrow safe tool allowlist).
-- **`MaintainerCli` (`quackctl`) & `ExternalMcp` (`127.0.0.1:8765/mcp`)** → Full granular registry plus `agent.turn`, `device.snapshot`, `device.diagnostics`, `qa.*` (`--features qa`), and `quackctl eval --compare-facade`.
-- **`FamilyPeer`** → Isolated linked-unit principal (read-only shared events/notes; zero local state or actuator access).
-
----
-
-## 4. Workspace & Hardware Boundaries
-
-- **Crate dependency direction:**
-  - `crates/home-companion` (body binary) orchestrates `crates/quack-agent` (runtime/tools/voice/companion), `crates/spike-ui` (Slint screens & Quiet Hardware tokens), `crates/audio` (single-owner `MixBus` + `AudioTap` + ultrasonic sonar), `crates/character` (streaming transparent Animated WebP `rig.rs` + poses), `crates/wakeword`, `crates/locale`, and `crates/webview-proto` (WPE v3 IPC).
-  - Core crates never depend on board-specific GPIO numbers, hardcoded vendor SDKs, or private household identifiers.
-- **Declarative pluggable providers:** Every external domain (`cameras`, `music`, `photos`, `system2`, `decisions`, `backups`, `calendar`) follows one pattern: narrow Rust trait + `[[quack.<domain>.sources]]` in private TOML + `${ENV_VAR}`-only secrets + isolated failure domains + multi-source dedup/fallback + open `http_plugin` contract.
-- **Linux `BoardProfile` & QuackOS (`os/`):** Hardware quirks (rotation mount matrices, DRM/KMS/fbdev, ALSA, `evdev`, IIO `bma253`/`VCNL4200`, `btproxy` kernel HCI, `libcamera`, boot splash, initramfs) live in declarative `boards/*.toml` and `os/boards/<board>/` + idempotent `os/migrations/NNNN-*.sh` scripts—never inside core Rust UI/agent logic.
+- **`FamilyVoice`** calls the consolidated `VoiceFacade` (maps onto canonical tools; model-supplied confirmation flags are always stripped).
+- **`TouchUi`** serves the on-device Slint UI and the paired Local Web Companion (narrow household-safe tool surface).
+- **`MaintainerCli` (`quackctl`) & `ExternalMcp`** expose the full granular registry, diagnostics, evals, and `--features qa` controls (loopback-first).
+- **`FamilyPeer`** isolates linked household units strictly to shared events/notes with zero actuator or admin access.
 
 ---
 
-## 5. Hard Appliance Budgets (Mechanically Gated)
+## 4. Module, Provider & Hardware Seams
 
-- **RAM ceiling (2 GB device):** Target `<120 MiB` steady-state resident for `home-companion`; `<= 12 MiB` WebP character rig LRU (`RIG_CACHE_BUDGET_BYTES`); `0 MiB` WPE WebKit Canvas idle teardown; at most 1 active Sound Pack decoded (`~4–8 MiB`); `<= 64 MiB` `btproxy`.
-- **Frame & latency budgets:** `60 fps` Slint (`<16.6 ms` frame CPU, `0 fps` still in `FocusMode::Sleep`); `<600 ms` Home load; `<250 ms` cold character switch & zero-restart KMS rotation (`1280×800 ↔ 800×1280`).
-- **Storage & durability:** `128 MiB` eMMC Sounds Pack quota (`16 MiB` staging, `112 MiB` installed, `32 MiB` reserved pins, SQLite FTS5 `<2 ms` search); atomic temp+`fsync`+dir-sync writes, SQLite WAL/`FULL`, encrypted `.quack-backup` (`HKDF-SHA256` + `AES-256-GCM`).
-- **QA silence:** Triple-locked `0 dB` (`qa.lease`: `MixBus` digital zero + hardware amp shadow mute + `AudioTap` verification).
+- **Dependency direction:** The appliance binary (`crates/home-companion`) orchestrates domain crates (`quack-agent`, `spike-ui`, `audio`, `character`, `wakeword`, `locale`, `webview-proto`). Core crates stay free of board-specific GPIOs, vendor SDKs, and private household identifiers.
+- **Declarative pluggable providers:** External domains (`cameras`, `music`, `photos`, `system2`, `decisions`, `backups`, `calendar`) share one pattern: narrow Rust trait, declarative multi-source private TOML (`[[quack.<domain>.sources]]`), `${ENV_VAR}`-only secrets, isolated failure domains, fallback/dedup aggregation, and open HTTP/MCP plugin contracts.
+- **Linux-first multi-board OS boundary:** Hardware quirks live strictly in declarative board profiles and idempotent OS overlays/migrations (`os/boards/`, `os/migrations/`), keeping core Rust portable across Linux touchscreen hardware.
 
 ---
 
-## 6. Live Maps, `/llms.txt` & Docs Agent (Generated or On-Demand)
+## 5. Appliance Discipline (Enforced by Tests & Evals)
 
-Never hand-edit static diagrams of volatile internals. Compile or inspect live views directly from truth:
-- **All projections (`llms.txt`, `llms-full.txt`, `knowledge.json`, `crates.svg`, `architecture.mmd`, `skills.json`):** `./tools/build-knowledge.py --out out/knowledge`
-- **Grounded Quack Docs Agent & read-only Docs MCP:** `./tools/quack-docs-agent.py --bundle out/knowledge` (`--mcp-stdio` or HTTP `/api/ask` + `/mcp`)
-- **Voice & tool schemas:** `quackctl eval --compare-facade` and `quackctl prompt preview`
-- **Brand tokens:** [`brand/tokens.json`](brand/tokens.json) (`./tools/sync-brand-assets.py --check`)
-- **Boards & OS migrations:** `os/boards/*`, `os/migrations/*`, `./tools/quack-eval.py --scope os --json`
+- **2 GB RAM & flash longevity:** Keep steady-state footprint tight, stream WebP character rigs through a bounded LRU, tear down on-demand WPE WebKit to zero idle RAM, cap local Pack storage with LRU + pinned reserve, and use atomic durable writes + encrypted backups.
+- **60 fps touch & calm glass:** Maintain smooth frame pacing (`0 fps` still in Sleep focus) with zero-restart orientation transitions and `0 dB` silent visual QA gates.
+- **Exact budgets live in code:** Inspect crate constants, unit tests (`crates/quack-agent`, `crates/character`), and `quackctl eval` rather than maintaining numbers in prose.
+
+---
+
+## 6. Live Introspection & Generated Views
+
+Never hand-edit static diagrams or tool tables. Inspect truth directly from code or compile live projections:
+- **Live crate graph, tool inventory & `/llms.txt`:** `./tools/build-knowledge.py --out out/knowledge`
+- **Read-only Docs MCP & grounded Q&A:** `./tools/quack-docs-agent.py --bundle out/knowledge --mcp-stdio`
+- **Live voice/prompt schemas & evals:** `quackctl eval --compare-facade` · `quackctl prompt preview`
+- **Visual tokens & board profiles:** [`brand/tokens.json`](brand/tokens.json) · `os/boards/*` · `./tools/quack-eval.py --scope os --json`
