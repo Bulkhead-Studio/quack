@@ -59,7 +59,7 @@ Every capability is implemented once inside `QuackRuntime` (`crates/quack-agent`
 
 ## 4. Module, Provider & Hardware Seams
 
-- **Dependency direction:** The appliance binary (`crates/home-companion`) orchestrates domain crates (`quack-agent`, `spike-ui`, `audio`, `character`, `wakeword`, `locale`, `webview-proto`). Core crates stay free of board-specific GPIOs, vendor SDKs, and private household identifiers.
+- **Dependency direction:** The appliance binary (`crates/home-companion`) orchestrates domain crates (`quack-agent`, `audio`, `character`, `wakeword`, `locale`, `webview-proto`) and compiles its Slint UI directly from `crates/spike-ui/ui/`. Core crates stay free of board-specific GPIOs, vendor SDKs, and private household identifiers.
 - **Declarative pluggable providers:** External domains (`cameras`, `music`, `photos`, `system2`, `decisions`, `backups`, `calendar`) share one pattern: narrow Rust trait, declarative multi-source private TOML (`[[quack.<domain>.sources]]`), `${ENV_VAR}`-only secrets, isolated failure domains, fallback/dedup aggregation, and open HTTP/MCP plugin contracts.
 - **Linux-first multi-board OS boundary:** Hardware quirks live strictly in declarative board profiles and idempotent OS overlays/migrations (`os/boards/`, `os/migrations/`), keeping core Rust portable across Linux touchscreen hardware.
 
