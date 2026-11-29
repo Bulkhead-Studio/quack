@@ -25,7 +25,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
 use crate::policy::CallerPrincipal;
 use crate::sounds_pipeline::encode_pcm16_wav;
@@ -551,7 +551,9 @@ impl TungsteniteGeminiLiveSession {
         let url = format!(
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
         );
-        let (ws, _) = connect_async(url).await.map_err(|e| {
+        let (ws, _) = connect_async_with_config(url, None, true)
+            .await
+            .map_err(|e| {
             format!(
                 "tungstenite connect error: {}",
                 redact_secret_from_error(&e.to_string(), api_key)

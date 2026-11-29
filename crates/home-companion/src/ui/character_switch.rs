@@ -1477,34 +1477,72 @@ pub(crate) fn downscale_box(full: &DecodedRgba, max_w: u32, max_h: u32) -> Decod
     let dst_w = ((full.width as f32 * scale).round() as u32).max(1);
     let dst_h = ((full.height as f32 * scale).round() as u32).max(1);
 
-    let mut pixels = vec![0u8; (dst_w * dst_h * 4) as usize];
-    for dy in 0..dst_h {
-        let sy0 = (dy as f32 * full.height as f32 / dst_h as f32).floor() as u32;
-        let sy1 = (((dy + 1) as f32 * full.height as f32 / dst_h as f32).ceil() as u32)
-            .min(full.height)
-            .max(sy0 + 1);
-        for dx in 0..dst_w {
-            let sx0 = (dx as f32 * full.width as f32 / dst_w as f32).floor() as u32;
-            let sx1 = (((dx + 1) as f32 * full.width as f32 / dst_w as f32).ceil() as u32)
+    let full_w_f = full.width as f32;
+    let full_h_f = full.height as f32;
+    let dst_w_f = dst_w as f32;
+    let dst_h_f = dst_h as f32;
+
+    let x_spans: Vec<(usize, usize)> = (0..dst_w)
+        .map(|dx| {
+            let sx0 = (dx as f32 * full_w_f / dst_w_f).floor() as u32;
+            let sx1 = (((dx + 1) as f32 * full_w_f / dst_w_f).ceil() as u32)
                 .min(full.width)
                 .max(sx0 + 1);
-            let (mut r, mut g, mut b, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
-            for sy in sy0..sy1 {
-                let row = (sy * full.width) as usize;
-                for sx in sx0..sx1 {
-                    let off = (row + sx as usize) * 4;
-                    r += full.pixels[off] as u64;
-                    g += full.pixels[off + 1] as u64;
-                    b += full.pixels[off + 2] as u64;
-                    a += full.pixels[off + 3] as u64;
-                    n += 1;
+            (sx0 as usize, sx1 as usize)
+        })
+        .collect();
+
+    let row_bytes = full.width as usize * 4;
+    let dst_row_bytes = dst_w as usize * 4;
+    let mut pixels = vec![0u8; dst_row_bytes * dst_h as usize];
+
+    for dy in 0..dst_h {
+        let sy0 = (dy as f32 * full_h_f / dst_h_f).floor() as u32;
+        let sy1 = (((dy + 1) as f32 * full_h_f / dst_h_f).ceil() as u32)
+            .min(full.height)
+            .max(sy0 + 1);
+        let sy_span = (sy1 - sy0) as usize;
+        let out_row = &mut pixels[dy as usize * dst_row_bytes..(dy as usize + 1) * dst_row_bytes];
+
+        for (&(sx0, sx1), out_px) in x_spans.iter().zip(out_row.chunks_exact_mut(4)) {
+            let sx_span = sx1 - sx0;
+            let count = sy_span * sx_span;
+            let x_byte_off = sx0 * 4;
+            let span_bytes = sx_span * 4;
+
+            if count <= 65_536 {
+                let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+                for sy in sy0 as usize..sy1 as usize {
+                    let start = sy * row_bytes + x_byte_off;
+                    for px in full.pixels[start..start + span_bytes].chunks_exact(4) {
+                        r += px[0] as u32;
+                        g += px[1] as u32;
+                        b += px[2] as u32;
+                        a += px[3] as u32;
+                    }
                 }
+                let n = count as u32;
+                out_px[0] = (r / n) as u8;
+                out_px[1] = (g / n) as u8;
+                out_px[2] = (b / n) as u8;
+                out_px[3] = (a / n) as u8;
+            } else {
+                let (mut r, mut g, mut b, mut a) = (0u64, 0u64, 0u64, 0u64);
+                for sy in sy0 as usize..sy1 as usize {
+                    let start = sy * row_bytes + x_byte_off;
+                    for px in full.pixels[start..start + span_bytes].chunks_exact(4) {
+                        r += px[0] as u64;
+                        g += px[1] as u64;
+                        b += px[2] as u64;
+                        a += px[3] as u64;
+                    }
+                }
+                let n = count as u64;
+                out_px[0] = (r / n) as u8;
+                out_px[1] = (g / n) as u8;
+                out_px[2] = (b / n) as u8;
+                out_px[3] = (a / n) as u8;
             }
-            let out = ((dy * dst_w + dx) * 4) as usize;
-            pixels[out] = (r / n) as u8;
-            pixels[out + 1] = (g / n) as u8;
-            pixels[out + 2] = (b / n) as u8;
-            pixels[out + 3] = (a / n) as u8;
         }
     }
     DecodedRgba {
@@ -1950,5 +1988,69 @@ offline = "Offline"
         assert!(!sw.rig_player.as_ref().unwrap().is_playing());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn downscale_box_reference(full: &DecodedRgba, max_w: u32, max_h: u32) -> DecodedRgba {
+        let scale = (max_w as f32 / full.width as f32)
+            .min(max_h as f32 / full.height as f32)
+            .min(1.0);
+        let dst_w = ((full.width as f32 * scale).round() as u32).max(1);
+        let dst_h = ((full.height as f32 * scale).round() as u32).max(1);
+
+        let mut pixels = vec![0u8; (dst_w * dst_h * 4) as usize];
+        for dy in 0..dst_h {
+            let sy0 = (dy as f32 * full.height as f32 / dst_h as f32).floor() as u32;
+            let sy1 = (((dy + 1) as f32 * full.height as f32 / dst_h as f32).ceil() as u32)
+                .min(full.height)
+                .max(sy0 + 1);
+            for dx in 0..dst_w {
+                let sx0 = (dx as f32 * full.width as f32 / dst_w as f32).floor() as u32;
+                let sx1 = (((dx + 1) as f32 * full.width as f32 / dst_w as f32).ceil() as u32)
+                    .min(full.width)
+                    .max(sx0 + 1);
+                let (mut r, mut g, mut b, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+                for sy in sy0..sy1 {
+                    let row = (sy * full.width) as usize;
+                    for sx in sx0..sx1 {
+                        let off = (row + sx as usize) * 4;
+                        r += full.pixels[off] as u64;
+                        g += full.pixels[off + 1] as u64;
+                        b += full.pixels[off + 2] as u64;
+                        a += full.pixels[off + 3] as u64;
+                        n += 1;
+                    }
+                }
+                let out = ((dy * dst_w + dx) * 4) as usize;
+                pixels[out] = (r / n) as u8;
+                pixels[out + 1] = (g / n) as u8;
+                pixels[out + 2] = (b / n) as u8;
+                pixels[out + 3] = (a / n) as u8;
+            }
+        }
+        DecodedRgba {
+            width: dst_w,
+            height: dst_h,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn downscale_box_matches_reference_byte_for_byte() {
+        for (src_w, src_h, max_w, max_h) in [(1024, 1024, 356, 356), (1000, 777, 240, 186)] {
+            let mut pixels = vec![0u8; (src_w * src_h * 4) as usize];
+            for (i, byte) in pixels.iter_mut().enumerate() {
+                *byte = ((i.wrapping_mul(73) ^ (i >> 5)) & 0xFF) as u8;
+            }
+            let src = DecodedRgba {
+                width: src_w,
+                height: src_h,
+                pixels,
+            };
+            let fast = downscale_box(&src, max_w, max_h);
+            let expected = downscale_box_reference(&src, max_w, max_h);
+            assert_eq!(fast.width, expected.width);
+            assert_eq!(fast.height, expected.height);
+            assert_eq!(fast.pixels, expected.pixels);
+        }
     }
 }

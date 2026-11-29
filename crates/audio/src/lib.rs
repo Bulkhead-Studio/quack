@@ -329,6 +329,7 @@ impl Audio {
                 agc,
                 aec: aec_proc.zip(aec_bus),
                 ultrasonic: ultrasonic_shared.clone(),
+                realtime_prio: cfg.realtime,
             };
             let (c, s, st, ev, rec) = (
                 capture.clone(),

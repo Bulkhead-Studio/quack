@@ -332,7 +332,9 @@ fn go<S: Screen>(
     }
 
     // Touch (device only).
-    let touch = if matches!(prepared.kind, Kind::Gpu | Kind::Software) && !cfg.ui.touch.is_empty() {
+    let (touch, touch_wake) = if matches!(prepared.kind, Kind::Gpu | Kind::Software)
+        && !cfg.ui.touch.is_empty()
+    {
         let dev = if cfg.ui.touch == "auto" {
             home_companion::ui::touch::find_device()
         } else {
@@ -341,26 +343,28 @@ fn go<S: Screen>(
         match dev {
             Some(d) => {
                 let (tx, rx) = mpsc::channel();
+                let wake_handle = home_companion::ui::touch::TouchWakeHandle::new();
+                let wake_for_thread = wake_handle.clone();
                 match home_companion::ui::touch::spawn_shared(
                     &d,
                     prepared.orientation.clone(),
                     tx,
-                    || {},
+                    move || wake_for_thread.notify(),
                 ) {
-                    Ok(_) => Some(rx),
+                    Ok(_) => (Some(rx), Some(wake_handle)),
                     Err(e) => {
                         log::warn!("touch: {e}");
-                        None
+                        (None, None)
                     }
                 }
             }
             None => {
                 log::warn!("touch: no multi-touch device in /dev/input");
-                None
+                (None, None)
             }
         }
     } else {
-        None
+        (None, None)
     };
 
     // Declarative board orientation profile synced to the detected panel geometry (ADR 0013/0017).
@@ -1058,6 +1062,7 @@ fn go<S: Screen>(
         core: core_tx.clone(),
         commands: ui_rx,
         touch,
+        touch_wake,
         wake: wake_sources,
         weather,
         hub,

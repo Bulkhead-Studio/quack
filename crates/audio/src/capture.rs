@@ -6,7 +6,7 @@
 
 use crate::apm::{Aec3, AecRefBus, Agc};
 use crate::backend::Capture;
-use crate::stats::{StatsShared, thread_cpu_seconds};
+use crate::stats::{StatsShared, thread_cpu_seconds, try_realtime};
 use crate::wav::pick_frame;
 use crate::{
     AudioEvent, CaptureFrame, ChannelPick, EventSink, FRAME_SAMPLES, Level, Recorder, lock,
@@ -133,6 +133,7 @@ pub(crate) struct CapThreadCfg {
     pub agc: Option<Agc>,
     pub aec: Option<(Aec3, Arc<AecRefBus>)>,
     pub ultrasonic: Option<Arc<crate::ultrasonic::UltrasonicShared>>,
+    pub realtime_prio: bool,
 }
 
 pub(crate) fn capture_thread(
@@ -144,6 +145,9 @@ pub(crate) fn capture_thread(
     stop: Arc<AtomicBool>,
     events: EventSink,
 ) {
+    if cfg.realtime_prio {
+        try_realtime("audio-capture");
+    }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         capture_loop(
             &mut *be,

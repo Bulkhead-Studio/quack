@@ -539,10 +539,9 @@ fn expand_webp_pixels(raw: Vec<u8>, w: u32, h: u32, has_alpha: bool) -> Vec<u8> 
     if has_alpha {
         raw
     } else {
-        let mut expanded = Vec::with_capacity((w as usize) * (h as usize) * 4);
-        for rgb in raw.chunks_exact(3) {
-            expanded.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-        }
+        let pixels = (w as usize).saturating_mul(h as usize).min(raw.len() / 3);
+        let mut expanded = vec![0u8; pixels * 4];
+        crate::neon_pixels::rgb24_to_rgba32(&raw[..pixels * 3], &mut expanded);
         expanded
     }
 }
@@ -551,12 +550,7 @@ fn copy_webp_into_rgba(dst: &mut [u8], src: &[u8], has_alpha: bool) {
     if has_alpha {
         dst.copy_from_slice(src);
     } else {
-        for (rgb, rgba) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
-            rgba[0] = rgb[0];
-            rgba[1] = rgb[1];
-            rgba[2] = rgb[2];
-            rgba[3] = 255;
-        }
+        crate::neon_pixels::rgb24_to_rgba32(src, dst);
     }
 }
 

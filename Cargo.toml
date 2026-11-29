@@ -25,6 +25,57 @@ opt-level = 3
 [profile.release.package.symphonia-codec-vorbis]
 opt-level = 3
 
+[profile.release.package.femtovg]
+opt-level = 3
+
+[profile.release.package.i-slint-core]
+opt-level = 3
+
+[profile.release.package.i-slint-renderer-femtovg]
+opt-level = 3
+
+[profile.release.package.i-slint-backend-linuxkms]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.resvg]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.release.package.swash]
+opt-level = 3
+
+[profile.release.package.fontdb]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.character]
+opt-level = 3
+
+[profile.release.package.audio]
+opt-level = 3
+
+[profile.release.package.wakeword]
+opt-level = 3
+
 # femtovg 0.27.0 with our patch (third_party/femtovg-0.27.0-rotation.patch): text and icons stay sharp when
 # the screen is rotated by 90/180/270 degrees (the device's panel is mounted sideways). See
 # third_party/README.md.

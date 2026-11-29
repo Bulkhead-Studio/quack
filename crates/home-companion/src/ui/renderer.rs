@@ -13,7 +13,7 @@
 //!
 //! On every backend a 20 ms `slint::Timer` drains the core's commands and the touch events.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -31,8 +31,12 @@ use super::orientation::{
 };
 use super::platform_fb::{self, Framebuffer, Output, VtGuard};
 use super::screen::{Ui, UiOptions, save_png};
-use super::touch::{TouchEvent, TouchKind};
+use super::touch::{TouchEvent, TouchKind, TouchWakeHandle};
 use crate::core::{CoreEvent, UiCommand};
+
+thread_local! {
+    static TOUCH_DRAIN_CB: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -333,6 +337,7 @@ pub struct UiContext {
     pub core: Sender<CoreEvent>,
     pub commands: Receiver<UiCommand>,
     pub touch: Option<Receiver<TouchEvent>>,
+    pub touch_wake: Option<TouchWakeHandle>,
     /// Volume keys and the accelerometer (sensors.rs).
     pub wake: Option<Receiver<WakeSource>>,
     /// The weather thread (crate::ha): `None` = no real data.
@@ -426,46 +431,41 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
     });
     let quit = Rc::new(Cell::new(false));
     let start = Instant::now();
+    let booster = crate::boost::InteractiveBooster::new_system();
+    crate::preload::spawn_self_preload();
 
-    let drain = Timer::default();
-    {
-        let (ui, quit, casa) = (ui.clone(), quit.clone(), casa.clone());
-        let (commands, touch, wake) = (ctx.commands, ctx.touch, ctx.wake);
-        let weather = ctx.weather;
-        let hub = ctx.hub.map(|(rx, tx, lists)| {
-            ui.set_hub(tx, lists);
-            rx
-        });
-        if let Some(s) = ctx.ha_setup {
-            ui.set_ha_setup(s);
-        }
-        let (exit_after, screenshot, stop) =
-            (ctx.exit_after, ctx.screenshot.clone(), ctx.stop_requested);
-        let mut sounds_bench = ctx.sounds_bench;
-        let pressed = Cell::new(false);
-        let orientation_rx = ctx.orientation_rx;
-        let orientation_profile = ctx.orientation_profile;
-        let orientation_sensor_available = ctx.orientation_sensor_available;
-        let shared_orientation = orientation.clone();
-        let mut last_sensor_deg = shared_orientation.rotation_deg();
-        let mut applied_deg = shared_orientation.rotation_deg();
-        let drain_interval = if quack_driver.is_some() { 16 } else { 20 };
-        drain.start(TimerMode::Repeated, Duration::from_millis(drain_interval), move || {
-            while let Ok(cmd) = commands.try_recv() {
-                ui.apply(cmd);
+    let pressed = Rc::new(Cell::new(false));
+    let drain_touch: Rc<dyn Fn()> = {
+        let ui = ui.clone();
+        let casa = casa.clone();
+        let touch = ctx.touch;
+        let touch_wake = ctx.touch_wake.clone();
+        let booster = booster.clone();
+        let pressed = Rc::clone(&pressed);
+        Rc::new(move || {
+            if let Some(w) = &touch_wake {
+                w.clear_pending();
             }
-            ui.poll_mirror();
             if let Some(t) = &touch {
                 while let Ok(ev) = t.try_recv() {
-                    if ev.kind == TouchKind::Down {
-                        ui.wake(WakeSource::Touch);
+                    match ev.kind {
+                        TouchKind::Down => {
+                            booster.pulse(Duration::from_millis(2500));
+                            ui.wake(WakeSource::Touch);
+                        }
+                        TouchKind::Move => {
+                            booster.pulse(Duration::from_millis(2500));
+                        }
+                        TouchKind::Up => {}
                     }
                     if casa.as_ref().is_some_and(|c| c.touch(&ev)) {
                         continue;
                     }
                     #[cfg(all(feature = "gpu", feature = "qa-render-detail"))]
                     if matches!(ev.kind, TouchKind::Down | TouchKind::Move) {
-                        i_slint_backend_linuxkms::quack_qa_frame_cpu::mark_pointer_input(ev.kind == TouchKind::Move);
+                        i_slint_backend_linuxkms::quack_qa_frame_cpu::mark_pointer_input(
+                            ev.kind == TouchKind::Move,
+                        );
                     }
                     let position = LogicalPosition::new(ev.x, ev.y);
                     let button = slint::platform::PointerEventButton::Left;
@@ -486,13 +486,73 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                     ui.screen.window().dispatch_event(e);
                 }
             }
+        })
+    };
+    struct TouchDrainGuard;
+    impl Drop for TouchDrainGuard {
+        fn drop(&mut self) {
+            TOUCH_DRAIN_CB.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    TOUCH_DRAIN_CB.with(|cell| {
+        *cell.borrow_mut() = Some(Rc::clone(&drain_touch));
+    });
+    let _touch_cb_guard = TouchDrainGuard;
+    if let Some(wake_handle) = &ctx.touch_wake {
+        wake_handle.set_callback(Box::new(|| {
+            if let Err(err) = slint::invoke_from_event_loop(|| {
+                TOUCH_DRAIN_CB.with(|cell| {
+                    if let Some(cb) = cell.borrow().as_ref() {
+                        cb();
+                    }
+                });
+            }) {
+                log::debug!("touch wake invoke_from_event_loop skipped: {err}");
+            }
+        }));
+    }
+
+    let drain = Timer::default();
+    {
+        let (ui, quit) = (ui.clone(), quit.clone());
+        let (commands, wake) = (ctx.commands, ctx.wake);
+        let drain_touch = Rc::clone(&drain_touch);
+        let booster = booster.clone();
+        let weather = ctx.weather;
+        let hub = ctx.hub.map(|(rx, tx, lists)| {
+            ui.set_hub(tx, lists);
+            rx
+        });
+        if let Some(s) = ctx.ha_setup {
+            ui.set_ha_setup(s);
+        }
+        let (exit_after, screenshot, stop) =
+            (ctx.exit_after, ctx.screenshot.clone(), ctx.stop_requested);
+        let mut sounds_bench = ctx.sounds_bench;
+        let orientation_rx = ctx.orientation_rx;
+        let orientation_profile = ctx.orientation_profile;
+        let orientation_sensor_available = ctx.orientation_sensor_available;
+        let shared_orientation = orientation.clone();
+        let mut last_sensor_deg = shared_orientation.rotation_deg();
+        let mut applied_deg = shared_orientation.rotation_deg();
+        let drain_interval = if quack_driver.is_some() { 16 } else { 20 };
+        drain.start(TimerMode::Repeated, Duration::from_millis(drain_interval), move || {
+            while let Ok(cmd) = commands.try_recv() {
+                ui.apply(cmd);
+            }
+            ui.poll_mirror();
+            drain_touch();
             if let Some(w) = &wake {
                 while let Ok(why) = w.try_recv() {
+                    booster.pulse(Duration::from_millis(2500));
                     ui.wake(why);
                 }
             }
             // After the wake events: the pair's own key presses never wake what it put to sleep.
             if super::backlight::take_sleep_request() {
+                booster.release_for_sleep();
                 ui.sleep();
             }
             if let Some(w) = &weather {
@@ -508,6 +568,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
             }
             if crate::signals::take_wake() {
                 log::info!("SIGUSR1: waking the screen");
+                booster.pulse(Duration::from_millis(2500));
                 ui.wake(WakeSource::Signal);
             }
             if crate::signals::take_shot() {
@@ -524,6 +585,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                 let mode = driver.orientation_mode();
                 let desired_deg = orientation_profile.resolve_rotation(mode, last_sensor_deg);
                 if desired_deg != applied_deg {
+                    booster.pulse(Duration::from_millis(2500));
                     applied_deg = desired_deg;
                     shared_orientation.set_rotation_deg(desired_deg);
                     let (lw, lh) = shared_orientation.logical_size();

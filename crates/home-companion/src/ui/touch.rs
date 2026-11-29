@@ -11,7 +11,9 @@
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 
 use super::orientation::SharedOrientation;
 
@@ -113,6 +115,65 @@ pub fn unmap(lx: f32, ly: f32, rotation: u32, w: f32, h: f32) -> (f32, f32) {
     }
 }
 
+/// Coalesced event-driven wake handle bridging the `"touch"` evdev thread and the Slint UI loop.
+#[derive(Clone, Default)]
+pub struct TouchWakeHandle {
+    pending: Arc<AtomicBool>,
+    callback: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
+}
+
+impl TouchWakeHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers the UI-thread wakeup callback (e.g. `slint::invoke_from_event_loop`).
+    /// Fires immediately if a touch arrived before registration.
+    pub fn set_callback(&self, cb: Box<dyn Fn() + Send + Sync>) {
+        let mut guard = self.callback.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(cb);
+        if self.pending.load(Ordering::SeqCst) {
+            if let Some(f) = guard.as_ref() {
+                f();
+            }
+        }
+    }
+
+    /// Fires the wakeup callback on the `false -> true` transition so rapid 120 Hz touch
+    /// bursts coalesce into a single immediate event-loop wake.
+    pub fn notify(&self) {
+        if !self.pending.swap(true, Ordering::SeqCst) {
+            let guard = self.callback.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = guard.as_ref() {
+                f();
+            }
+        }
+    }
+
+    /// Resets the coalescing gate immediately before draining the touch channel on the UI thread.
+    pub fn clear_pending(&self) {
+        self.pending.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+}
+
+fn try_touch_realtime() {
+    let param = libc::sched_param { sched_priority: 5 };
+    // SAFETY: `pthread_self()` is valid on the calling thread; `param` is a plain POD struct.
+    let rc = unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) };
+    if rc == 0 {
+        log::info!("touch: SCHED_FIFO 5 granted");
+    } else {
+        log::debug!(
+            "touch: SCHED_FIFO 5 refused ({}), running with normal priority",
+            std::io::Error::from_raw_os_error(rc)
+        );
+    }
+}
+
 /// Starts the reader thread with a fixed rotation (legacy helper).
 pub fn spawn(
     path: &Path,
@@ -167,6 +228,7 @@ pub fn spawn_shared(
     std::thread::Builder::new()
         .name("touch".into())
         .spawn(move || {
+            try_touch_realtime();
             let (mut x, mut y) = (ix.value, iy.value);
             let (mut down, mut was_down, mut slot) = (false, false, 0);
             let mut moved = false;
@@ -256,5 +318,61 @@ mod tests {
         // EVIOCGABS(ABS_MT_POSITION_X) and EVIOCGBIT(EV_ABS, 8) as in <linux/input.h>.
         assert_eq!(ioc_read(0x40 + 0x35, 24), 0x80184575);
         assert_eq!(ioc_read(0x20 + 3, 8), 0x80084523);
+    }
+
+    #[test]
+    fn coalesced_wake_gating_fires_without_dropping_notifications() {
+        use std::sync::atomic::AtomicUsize;
+
+        let wake = TouchWakeHandle::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        wake.set_callback(Box::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Rapid burst of 10 events before drain coalesces to 1 wake.
+        for _ in 0..10 {
+            wake.notify();
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(wake.is_pending());
+
+        // Clearing pending before drain allows the next burst to wake again.
+        wake.clear_pending();
+        assert!(!wake.is_pending());
+        wake.notify();
+        wake.notify();
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        // Concurrent producer + consumer channel drain never loses an event.
+        wake.clear_pending();
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+        let wake_prod = wake.clone();
+        wake.set_callback(Box::new(move || {
+            let _ = wake_tx.send(());
+        }));
+        let producer = std::thread::spawn(move || {
+            for i in 0..500 {
+                tx.send(i).unwrap();
+                wake_prod.notify();
+                if i % 37 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let mut received = Vec::new();
+        while received.len() < 500 {
+            let _ = wake_rx.recv_timeout(std::time::Duration::from_millis(50));
+            wake.clear_pending();
+            while let Ok(v) = rx.try_recv() {
+                received.push(v);
+            }
+        }
+        producer.join().unwrap();
+        assert_eq!(received.len(), 500);
+        assert_eq!(received[0], 0);
+        assert_eq!(received[499], 499);
     }
 }

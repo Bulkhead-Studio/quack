@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+mod neon_pixels;
 pub mod rig;
 
 /// The `format` this crate reads.

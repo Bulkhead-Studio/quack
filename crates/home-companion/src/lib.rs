@@ -8,6 +8,7 @@
 pub mod airplay;
 pub mod alarms;
 pub mod args;
+pub mod boost;
 pub mod brain_link;
 pub mod camera_ui;
 pub mod cameras;
@@ -21,6 +22,7 @@ pub mod ha;
 pub mod history;
 pub mod logger;
 pub mod music;
+pub mod preload;
 pub mod presence;
 pub mod quack_bridge;
 pub mod reflex;
