@@ -65,9 +65,9 @@ public internet) while defending against realistic in-home and software threats:
     constant-time verified, 5-failure/60 s pairing lockout).
   - Enforces DNS-rebinding `Host` allowlist (`403`), same-host `Origin` CSRF validation (`403`),
     strict CSP / `X-Frame-Options: DENY` / `nosniff`, bounded headers/bodies/uploads/concurrency,
-    explicit 39-tool safe allowlist under `CallerPrincipal::TouchUi` (zero HA actuator/lock/alarm
-    or maintainer tool access), EXIF-stripped bomb-checked photo uploads, and redacted `0600` AI
-    credential storage.
+    an explicit safe tool allowlist (`ALLOWED_COMPANION_TOOLS` in `crates/quack-agent/src/companion.rs`)
+    under `CallerPrincipal::TouchUi` (zero HA actuator/lock/alarm or maintainer tool access), EXIF-stripped
+    bomb-checked photo uploads, and redacted `0600` AI credential storage.
   - Optional end-to-end HTTPS (LAN or remote) via private Tailscale Serve (`tailscale serve`,
     loopback-only `X-Forwarded-Host: *.ts.net` + automatic `Secure` cookie flag) — see
     [.agents/skills/quack-integrations/SKILL.md](.agents/skills/quack-integrations/SKILL.md).
@@ -94,7 +94,7 @@ public internet) while defending against realistic in-home and software threats:
 ### Layer 3 — Deterministic Rust Agentic Guardrails
 - **Caller Principal Separation (`crates/quack-agent/src/policy.rs`):**
   Every tool call runs under a typed `CallerPrincipal` (`FamilyVoice`, `TouchUi`, `MaintainerCli`,
-  `ExternalMcp`). Restrictions are enforced deterministically in `QuackPolicyPlugin::before_tool_call`
+  `ExternalMcp`, `FamilyPeer`). Restrictions are enforced deterministically in `QuackPolicyPlugin::before_tool_call`
   — never solely by hiding tools in `list_tools()`:
   - Maintainer-only tools (`agent.turn`, `device.diagnostics`, `device.snapshot`) are denied for
     non-maintainers.

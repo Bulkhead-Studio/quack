@@ -11,9 +11,9 @@ Non-inferable product taste, decision hierarchy, and boundaries for humans and a
 
 1. **Best part is no part.** Delete unnecessary layers, flags, toggles, and prose docs. Reuse proven upstream Linux and open-source primitives (`DRM/KMS`, ALSA, `evdev`, `libcamera`, `UxPlay`, `btproxy`, `adk-rust`, WPE WebKit) instead of reinventing them.
 2. **Invisible until it matters, unmistakable when it does.** Countertop glass defaults to pure `#000000` obsidian with a calm clock and zero idle chrome. Indicators exist strictly for live physical reality (green dot only while the camera streams, mute badge only when hardware mics are cut, running timer glance). Boot plays a soft chime—never a spoken greeting.
-3. **Zero-coaching household calm ("Wife Approval Test").** Any adult, child, or guest walks up, speaks naturally, and succeeds on the first try. Never expose protocols, IP addresses, API keys, language pickers, Bluetooth toggles, or debug switches on the touchscreen or Phone Companion.
+3. **Zero-coaching household calm.** Any adult, child, or guest walks up, speaks naturally, and succeeds on the first try. Never expose protocols, IP addresses, API keys, language pickers, Bluetooth toggles, or debug switches on the touchscreen or Phone Companion.
 4. **Plain household vocabulary.** Every user-facing surface uses only four concepts: **App**, **Tool**, **Pack**, **Integration**.
-5. **Engineering excellence & evaluation-driven craft.** Never settle for brittle hacks or unverified code. Back every agentic, visual, or performance claim with deterministic evals (`quackctl eval`, `quack-decision-eval`, two-layer `0 dB` visual E2E, hardware frame/RSS budgets).
+5. **Engineering excellence & evaluation-driven craft.** Never settle for brittle hacks or unverified code. Back every agentic, visual, or performance claim with deterministic evals (`quackctl eval`, `./tools/quack-eval.py`, two-layer `0 dB` visual E2E, hardware frame/RSS budgets).
 
 ---
 
@@ -34,7 +34,7 @@ Non-inferable product taste, decision hierarchy, and boundaries for humans and a
 - For new or materially changed workflows, start from **goal + current authoritative facts + eligible actions**. Consider letting a configurable `DecisionProvider` choose, observe the result, and choose again rather than growing brittle rule trees.
 - **Defend every hardcoded workflow rule** in the commit/PR rationale: state what it decides and why code owns it (safety/policy guarantee, explicit user instruction, single eligible action, offline/latency constraint, or measured accuracy/cost superiority).
 - **Deterministic Rust owns execution & safety:** Permissions, caller principals, consent, state transitions, resource/time bounds, readback, and cancellation stay in Rust. Models exercise judgment only among already-eligible actions with a bounded budget and deterministic local fallback.
-- Send current facts once (never ask a model to reconcile stale preferences). Evaluate every workflow or provider change with `quack-decision-eval`, counting wrong accepted actions—including high-confidence mistakes.
+- Send current facts once (never ask a model to reconcile stale preferences). Evaluate every workflow or provider change with `quackctl eval` and `./tools/quack-eval.py`, counting wrong accepted actions—including high-confidence mistakes.
 
 ---
 

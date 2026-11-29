@@ -4,18 +4,17 @@
 
 # Working on Project Quack (`AGENTS.md`)
 
-Read this first. Operate with **high agent autonomy (maintainer-at-the-wheel)**: execute end-to-end through implementation, tests, `0 dB` visual QA, clean `main` merges (coordinating around sibling sessions), and hygiene without asking for routine handoffs. Escalate only for major product/UX choices, architectural pivots, risky ops, or real blockers.
+Project-specific rules, verification gates, and non-inferable invariants for contributors and coding agents.
 
 ## Markdown = Thesis & Direction · Code = Technical Details
 
 **This repository has NO `docs/` directory and forbids technical manuals or hand-maintained architecture charts.** Enforced by `./tools/check-docs.sh` (`AGENTS.md <= 120` lines, zero `docs/` dir, zero broken links).
 
 **Core rule ("Best part is no part"):**
-- **Markdown files capture ONLY general thesis, direction, values, boundaries, rejected dead ends, and repeatable workflows.**
-- **Technical details live strictly in code** (Rust types, constants, tests, inline doc-comments, `Cargo.toml`, `brand/tokens.json`, `os/boards/*`, and `quackctl` introspection) because technical details change constantly and rot immediately when copied into prose.
-- **Why:** Empirical studies (*Evaluating AGENTS.md*, arXiv:2602.11988) and Harness Engineering show duplicating code details in Markdown drifts on every PR and inflates agent cost >20% without improving accuracy.
+- **Markdown files capture ONLY enduring thesis, direction, values, boundaries, rejected dead ends, and repeatable workflows.**
+- **Technical details live strictly in code** (Rust types, constants, tests, inline doc-comments, `Cargo.toml`, `brand/tokens.json`, `os/boards/*`, and `quackctl` introspection) so specs never drift from source.
 - **Knowledge layers by decay rate:**
-  - **Roadmap & tasks** → [GitHub Milestones, Issues & Sub-issues](https://github.com/Guydada/quack/issues) (never in Markdown; milestones `v1.x Active`, `V2 / Deferred`; labels `P0`–`P2`, `bug`, `enhancement`, `security`; keep issues & comments 100% free of personal data, private paths, or hostnames).
+  - **Roadmap & tasks** → [GitHub Issues & Milestones](https://github.com/Guydada/quack/issues) (never in Markdown; keep issues & comments 100% free of personal data, private paths, or hostnames).
   - **Thesis & direction** → Thin root constitutional docs below (loaded **on demand**, never repeated here).
   - **Workflows & verification** → `.agents/skills/*/SKILL.md` (progressive disclosure; point to code for exact schemas/constants).
   - **Architecture maps & `/llms.txt`** → Compiled from live code via `./tools/build-knowledge.py` or rendered on demand—never hand-drawn.
@@ -55,19 +54,18 @@ cargo test -p quack-agent
 ./tools/verify-release.sh --full
 ```
 
-ARM64 build: `cargo build --release --target aarch64-unknown-linux-gnu -p home-companion --no-default-features --features fbdev,gpu` (inside `quack-gate2-builder:trixie`).
+ARM64 build: `cargo build --release --target aarch64-unknown-linux-gnu -p home-companion --no-default-features --features fbdev,gpu` (Debian 13 ARM64 cross-build toolchain/container).
 
 ## Non-Inferable Landmines
 
 - **`0 dB` QA silence:** Never emit physical speaker sound during automated/interactive QA (`--allow-speaker-audio` is human opt-in only, blocked `20:00–09:00`). Always use `qa.lease` + `AudioTap` + visual contact sheet & motion MP4.
 - **Slint UI thread & rotation invariants:** Zero blocking I/O or image decoding on the UI thread; never swallow `invoke_sync` errors with `let _ =`; keep `orient-stage` opaque during rotation (parent `opacity` ghosts children); audit both Slint UI and WPE Canvas templates on design token changes.
 - **Voice, TLS & SSRF traps:** Install `rustls` ring provider before WSS connects; never use Gemini Live `NON_BLOCKING` scheduling (use Instant-Ack + Rust `VoiceInbox`); check IPv6 `is_loopback`/`is_unspecified` *before* `to_ipv4*` in SSRF guards; run `quackctl eval --compare-facade` on voice tool changes.
-- **Device & build traps:** Never share one Cargo target cache across two worktrees at the same `/work` mount; send systemd signals with `--kill-who=main` (otherwise systemd kills `uxplay`).
-- **Lead thinker + fast workers:** On frontier models, own direction, diagnosis, and visual review; delegate bounded edits, builds, and tests to faster worker subagents.
+- **Device & build traps:** Use an isolated `CARGO_TARGET_DIR` per concurrent worktree; send systemd signals with `--kill-who=main` (otherwise systemd kills `uxplay`).
 
 ## Repo Hygiene
 
 - **English only**, SPDX headers required (`crates/home-companion/` keeps `2026 Andrea Mattera`; character assets CC0). Justify any new dependency with binary size impact.
 - **Zero private data:** No real IPs, family names, household entity IDs, or tokens (`ha.example`, `192.0.2.x` only); keep only `characters/alfred/` in public releases (`check-private.sh`).
 - **Regression-first:** Every bug fix ships with a failing-then-passing test (and `tools/quack-e2e.py` + `quack-visual-qa/SKILL.md` coverage for UI/UX/hardware bugs).
-- **End-of-work hygiene:** Clean `main`-only git (no stale branches/worktrees), all hygiene gates green, `/tmp/quack-*` pruned while keeping persistent Cargo caches, and finished issues closed with commit + proof.
+- **Pre-merge bar:** All hygiene, test, and `0 dB` visual gates green with concrete verification proof on referenced issues/PRs.
