@@ -338,12 +338,16 @@ export component QuackScreensaverOverlay inherits Rectangle {
                     }
                 } else if (!root.swiping) {
                     Feedback.tap();
-                    root.hud-visible = !root.hud-visible;
-                    if (root.hud-visible) {
-                        hud-timer.running = false;
-                        hud-timer.running = true;
+                    if (root.slot-a.image.width == 0 && root.slot-b.image.width == 0) {
+                        root.open-setup();
                     } else {
-                        hud-timer.running = false;
+                        root.hud-visible = !root.hud-visible;
+                        if (root.hud-visible) {
+                            hud-timer.running = false;
+                            hud-timer.running = true;
+                        } else {
+                            hud-timer.running = false;
+                        }
                     }
                 }
                 root.swiping = false;
@@ -362,7 +366,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
     if root.show-clock: Rectangle {
         property <length> lift-y: (root.portrait && root.hud-amt > 0.01) ? 74px : 0px;
         animate lift-y {
-            duration: root.still ? 0ms : 220ms;
+            duration: (root.still || root.orient-snapping) ? 0ms : 220ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
         x: root.portrait ? 36px : 44px;

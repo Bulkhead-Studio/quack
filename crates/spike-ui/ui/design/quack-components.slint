@@ -96,8 +96,13 @@ export component QuackPageHeader inherits Rectangle {
             width: min(left-row.preferred-width, parent.width - 200px);
             height: 64px;
             border-radius: 12px;
+            transform-scale: root.show-back && back-touch.pressed ? 0.96 : 1.0;
             background: root.show-back && back-touch.pressed ? Theme.surface-2 : transparent;
 
+            animate transform-scale {
+                duration: root.still ? 0ms : 110ms;
+                easing: ease-out;
+            }
             animate background {
                 duration: root.still ? 0ms : 140ms;
                 easing: ease-out;
@@ -691,7 +696,7 @@ export component QuackAnalogClock inherits Rectangle {
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     animate minute-angle {
-        duration: root.still ? 0ms : 340ms;
+        duration: (root.still || root.m-val == 0) ? 0ms : 340ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -723,17 +728,19 @@ export component QuackAnalogClock inherits Rectangle {
         border-color: Theme.line;
     }
 
-    // 12 hour markers: cardinal 12/3/6/9 in accent, intermediate hours muted.
+    // 12 hour markers: crisp 12 o'clock baton, 3/6/9 cardinal accents, intermediate muted dots.
     for i in 12: Rectangle {
+        property <bool> twelve: i == 0;
         property <bool> cardinal: mod(i, 3) == 0;
         property <angle> a: i * 30deg;
         property <length> r: root.width * 0.405;
-        property <length> dot-sz: self.cardinal ? 7px : 4px;
-        x: root.width / 2 + self.r * sin(self.a) - self.dot-sz / 2;
-        y: root.height / 2 - self.r * cos(self.a) - self.dot-sz / 2;
-        width: self.dot-sz;
-        height: self.dot-sz;
-        border-radius: self.dot-sz / 2;
+        property <length> mark-w: self.twelve ? 4px : (self.cardinal ? 7px : 4px);
+        property <length> mark-h: self.twelve ? 12px : (self.cardinal ? 7px : 4px);
+        x: root.width / 2 + self.r * sin(self.a) - self.mark-w / 2;
+        y: root.height / 2 - self.r * cos(self.a) - self.mark-h / 2;
+        width: self.mark-w;
+        height: self.mark-h;
+        border-radius: min(self.mark-w, self.mark-h) / 2;
         background: self.cardinal ? Theme.accent : Theme.text-3;
     }
 
@@ -747,14 +754,14 @@ export component QuackAnalogClock inherits Rectangle {
         viewbox-height: 200;
         fill: transparent;
         stroke: Theme.text;
-        stroke-width: 5px;
+        stroke-width: 7px;
         stroke-line-cap: round;
         commands: "M 100 100 L "
             + (100 + 50 * sin(root.hour-angle)) + " "
             + (100 - 50 * cos(root.hour-angle));
     }
 
-    // Minute hand (warm gold, crisp precision length).
+    // Minute hand (accent, crisp precision length).
     Path {
         x: 0;
         y: 0;
@@ -764,7 +771,7 @@ export component QuackAnalogClock inherits Rectangle {
         viewbox-height: 200;
         fill: transparent;
         stroke: Theme.accent;
-        stroke-width: 3px;
+        stroke-width: 4px;
         stroke-line-cap: round;
         commands: "M 100 100 L "
             + (100 + 74 * sin(root.minute-angle)) + " "
@@ -932,8 +939,13 @@ export component QuackHomeDock inherits Rectangle {
         width: (parent.width - 96px) / 2;
         height: 70px;
         border-radius: 16px;
+        transform-scale: sounds-touch.pressed ? 0.96 : 1.0;
         background: sounds-touch.pressed ? Theme.surface-2 : transparent;
 
+        animate transform-scale {
+            duration: root.still ? 0ms : 110ms;
+            easing: ease-out;
+        }
         animate background {
             duration: root.still ? 0ms : 140ms;
             easing: ease-out;
@@ -981,8 +993,13 @@ export component QuackHomeDock inherits Rectangle {
         width: (parent.width - 96px) / 2;
         height: 70px;
         border-radius: 16px;
+        transform-scale: apps-touch.pressed ? 0.96 : 1.0;
         background: apps-touch.pressed ? Theme.surface-2 : transparent;
 
+        animate transform-scale {
+            duration: root.still ? 0ms : 110ms;
+            easing: ease-out;
+        }
         animate background {
             duration: root.still ? 0ms : 140ms;
             easing: ease-out;
@@ -1113,13 +1130,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
     width: 100%;
     height: 100%;
     background: #000000eb;
-    opacity: root.open ? 1.0 : 0.0;
-    visible: self.opacity > 0.01;
-
-    animate opacity {
-        duration: root.still ? 0ms : 260ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
+    visible: root.open;
 
     // Background swipe area across the gallery.
     TouchArea {
@@ -1171,10 +1182,10 @@ export component QuackClockEditorOverlay inherits Rectangle {
 
     Rectangle {
         x: parent.width - 24px - self.width;
-        y: 24px;
+        y: 22px;
         width: 108px;
-        height: 44px;
-        border-radius: 10px;
+        height: 48px;
+        border-radius: 12px;
         transform-scale: done-touch.pressed ? 0.96 : 1.0;
         background: done-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
         border-width: 0px;
@@ -1197,6 +1208,8 @@ export component QuackClockEditorOverlay inherits Rectangle {
 
         done-touch := TouchArea {
             enabled: root.open;
+            accessible-role: button;
+            accessible-label: "Done";
             clicked => {
                 Feedback.tap();
                 root.open = false;
@@ -1212,20 +1225,20 @@ export component QuackClockEditorOverlay inherits Rectangle {
         width: parent.width;
         height: 444px;
         clip: true;
-        transform-scale: root.open ? 1.0 : 0.95;
+        transform-scale: root.open ? 1.0 : 0.97;
 
         animate transform-scale {
-            duration: root.still ? 0ms : 300ms;
+            duration: root.still ? 0ms : 220ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
         for face-idx in 4: Rectangle {
             property <int> rel: face-idx - root.selected-index;
             property <bool> is-center: self.rel == 0;
-            property <length> card-w: 660px;
+            property <length> card-w: min(660px, parent.width - 140px);
             property <length> card-h: 400px;
 
-            x: (parent.width - self.card-w) / 2 + self.rel * 716px + root.drag-x;
+            x: (parent.width - self.card-w) / 2 + self.rel * (self.card-w + 48px) + root.drag-x;
             y: self.is-center ? 16px : 34px;
             width: self.card-w;
             height: self.card-h;
@@ -5060,6 +5073,10 @@ export component QuackToggleSwitch inherits Rectangle {
     }
 
     TouchArea {
+        x: -6px;
+        y: -12px;
+        width: parent.width + 12px;
+        height: parent.height + 24px;
         enabled: root.enabled;
         clicked => {
             Feedback.tap();

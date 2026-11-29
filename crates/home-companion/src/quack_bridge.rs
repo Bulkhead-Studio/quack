@@ -2471,6 +2471,15 @@ impl QuackApplianceController {
                     } else {
                         ent.state.clone()
                     };
+                    let tone = if ent.domain == "climate" {
+                        match state_lower.as_str() {
+                            "cool" | "dry" | "fan_only" => "cool",
+                            "heat" => "heat",
+                            _ => "",
+                        }
+                    } else {
+                        ""
+                    };
                     let has_controls = matches!(
                         ent.domain.as_str(),
                         "climate" | "light" | "fan" | "cover"
@@ -2482,6 +2491,7 @@ impl QuackApplianceController {
                         available: !matches!(ent.state.as_str(), "unavailable" | "unknown"),
                         level: level.map(|level| level.min(100) as i32).unwrap_or(-1),
                         kind: ent.domain,
+                        tone: tone.to_string(),
                         on: is_on,
                         detail,
                         has_controls,

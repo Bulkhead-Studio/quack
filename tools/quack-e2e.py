@@ -1802,6 +1802,36 @@ def run_workflows(
                     f"state_unchanged={lp_state_unchanged} swipe_dismissed={lp_swipe_dismissed} stayed_home={lp_stayed_home}",
                 )
 
+                # Verify tapping the › chevron area on a dimmable light opens its sheet
+                # instead of being stolen by the bottom inline dimmer track.
+                chev_opened = False
+                if lp_tile is not None:
+                    bx, by, bw, _ = lp_tile["bounds"]
+                    client.call(
+                        "qa.act",
+                        action="tap",
+                        dispatch=dispatch,
+                        x=round(bx + bw - 22),
+                        y=round(by + 130),
+                        settle_ms=300,
+                    )
+                    chev_snap = client.call("qa.snapshot")
+                    chev_opened = (
+                        chev_snap.get("home_sheet_open") is True
+                        and chev_snap.get("home_sheet_entity_id") == lp_entity_id
+                    )
+                    if chev_snap.get("home_sheet_open"):
+                        client.call(
+                            "qa.act",
+                            action="swipe",
+                            dispatch=dispatch,
+                            points=[[30, 400], [230, 400]],
+                            duration_ms=200,
+                            settle_ms=240,
+                        )
+                        client.call("qa.wait_for", home_sheet_open=False, timeout_ms=3000)
+                check("04-gate3-dimmer-chevron-no-steal", chev_opened, f"chevron_opened_sheet={chev_opened}")
+
             client.call("qa.act", action="swipe", dispatch=dispatch,
                         points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
 
@@ -3835,6 +3865,29 @@ def run_workflows(
                     ):
                         hop_ok = False
                 check("12-transition-no-flash", hop_ok, f"hops={hop_audits}")
+
+                # Clock Face Editor long-press ergonomics check (hold Clock -> Done button visible -> tap Done).
+                reset_clock()
+                client.call("qa.act", action="long_press", dispatch=dispatch, x=640, y=380, hold_ms=650, settle_ms=320)
+                ed_tree = client.call("qa.ui_tree")
+                ed_done = next(
+                    (el for el in ed_tree.get("elements", [])
+                     if el.get("role") == "Button" and el.get("label") == "Done"),
+                    None,
+                )
+                ed_closed = False
+                if ed_done is not None:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=ed_done["ref"], settle_ms=240)
+                    ed_after_tree = client.call("qa.ui_tree")
+                    ed_closed = not any(
+                        el.get("role") == "Button" and el.get("label") == "Done"
+                        for el in ed_after_tree.get("elements", [])
+                    )
+                check(
+                    "12-clock-editor-long-press",
+                    ed_done is not None and ed_closed,
+                    f"opened={ed_done is not None} closed={ed_closed}",
+                )
 
         if unit01:
             with collect_workflow("unit01-kms-character-latency"):

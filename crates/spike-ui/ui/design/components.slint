@@ -1519,6 +1519,7 @@ export component ControlTile inherits Rectangle {
     in property <bool> tappable: true;
     // Three rows instead of two: 100 px tall, the lines closer.
     in property <bool> compact: false;
+    in property <bool> still: false;
     callback clicked();
     width: 208px;
     height: root.compact ? 100px : 120px;
@@ -1528,10 +1529,19 @@ export component ControlTile inherits Rectangle {
         width: parent.width;
         height: parent.height;
         border-radius: 14px;
+        transform-scale: touch.pressed ? 0.96 : 1.0;
         background: touch.pressed
             ? (root.on ? Theme.accent.darker(0.12) : Theme.surface-2)
             : (root.on ? Theme.accent : Theme.surface);
         border-width: 0px;
+        animate transform-scale {
+            duration: root.still ? 0ms : 110ms;
+            easing: ease-out;
+        }
+        animate background {
+            duration: root.still ? 0ms : 150ms;
+            easing: ease-out;
+        }
     }
     Icon {
         // Material/SVG 24x24 viewBoxes carry ~2px transparent edge inset; nudging x by -2px
@@ -1594,7 +1604,8 @@ export component LevelBar inherits Rectangle {
         width: root.fill-w;
         height: parent.height;
         border-radius: 12px;
-        background: root.dim ? Theme.surface-2 : Theme.accent;
+        background: root.dim ? Theme.surface-2
+            : (touch.pressed ? Theme.accent.darker(0.08) : Theme.accent);
     }
     Icon {
         x: 24px;
@@ -1614,7 +1625,7 @@ export component LevelBar inherits Rectangle {
         font-family: "Inter Tnum";
         font-size: 24px;
         color: root.dim ? Theme.text-3
-            : (root.fill-w >= parent.width - 64px ? Theme.on-accent : Theme.text);
+            : (root.fill-w >= parent.width - 104px ? Theme.on-accent : Theme.text);
         horizontal-alignment: right;
         vertical-alignment: center;
     }

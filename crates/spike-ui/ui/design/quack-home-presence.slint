@@ -150,6 +150,7 @@ export struct MintDevice {
     name: string,
     room: string,
     kind: string,      // "light" | "switch" | "plug" | "climate" | "cover" | "fan" | "lock" | "sensor"
+    tone: string,      // "cool" | "heat" | "" (explicit semantic tone for climate modes)
     on: bool,          // lights/switches: on; climate: heating/cooling; lock: locked
     level: int,        // 0..100 brightness/position; -1 when not dimmable
     detail: string,    // "21.5°", "Locked", ...; "" shows On/Off
@@ -318,33 +319,42 @@ component MintDeviceTile inherits Rectangle {
     property <bool> tappable: root.tile.available && !root.tile.pending
         && (root.controllable || (root.is-lock && root.locks-controllable));
     property <int> drag-level: root.tile.level;
-    property <int> shown-level: track-touch.pressed ? root.drag-level : root.tile.level;
+    property <bool> optimistic-level-active: false;
+    property <int> optimistic-level: 0;
+    property <int> shown-level: track-touch.pressed ? root.drag-level
+        : (root.optimistic-level-active ? root.optimistic-level : root.tile.level);
     property <length> track-x: 20px;
     property <length> track-w: root.width - 40px;
 
-    // Optimistic local toggle prevents the grey press/round-trip blink while HA confirms.
+    // Optimistic local toggle & dimmer level prevent snap-back while HA confirms.
     property <bool> optimistic-active: false;
     property <bool> optimistic-on: false;
     property <string> watched-id: root.tile.id;
     property <bool> watched-on: root.tile.on;
+    property <int> watched-level: root.tile.level;
     changed watched-id => {
         root.optimistic-active = false;
+        root.optimistic-level-active = false;
     }
     changed watched-on => {
         root.optimistic-active = false;
     }
+    changed watched-level => {
+        root.optimistic-level-active = false;
+    }
     Timer {
         interval: 2500ms;
-        running: root.optimistic-active;
+        running: root.optimistic-active || root.optimistic-level-active;
         triggered => {
             root.optimistic-active = false;
+            root.optimistic-level-active = false;
         }
     }
 
     property <bool> effective-on: root.optimistic-active ? root.optimistic-on : root.tile.on;
-    property <bool> lit: root.effective-on && root.tile.available;
+    property <bool> lit: (root.effective-on || (root.dimmable && track-touch.pressed && root.drag-level > 0)) && root.tile.available;
     property <bool> is-cooling: root.tile.kind == "fan"
-        || (root.tile.kind == "climate" && (root.tile.detail == "Cool" || root.tile.detail == "Dry"));
+        || (root.tile.kind == "climate" && (root.tile.tone == "cool" || root.tile.detail == "Cool" || root.tile.detail == "Dry"));
     property <color> sem-fg: root.tile.kind == "light" ? Theme.lamp
         : root.is-cooling ? Theme.cool
         : root.tile.kind == "climate" ? Theme.heat
@@ -357,7 +367,7 @@ component MintDeviceTile inherits Rectangle {
     width: 264px;
     height: 196px;
     border-radius: 16px;
-    transform-scale: (touch.pressed || badge-touch.pressed) && root.tappable ? 0.97 : 1.0;
+    transform-scale: touch.pressed && root.tappable ? 0.97 : 1.0;
     background: root.lit ? Theme.surface-2 : Theme.surface;
     opacity: root.tile.available ? 1.0 : 0.45;
     animate background { duration: root.still ? 0ms : 180ms; easing: ease-out; }
@@ -366,7 +376,7 @@ component MintDeviceTile inherits Rectangle {
     property <bool> lp-fired: false;
     Timer {
         interval: 450ms;
-        running: (touch.pressed || badge-touch.pressed) && root.tappable && root.tile.has-controls && !root.lp-fired;
+        running: badge-touch.pressed && root.tappable && root.tile.has-controls && !root.lp-fired;
         triggered => {
             root.lp-fired = true;
             Feedback.tap();
@@ -427,15 +437,17 @@ component MintDeviceTile inherits Rectangle {
         }
     }
 
-    // 36x36px rounded-square semantic icon badge.
+    // 36x36px rounded-square semantic icon badge (local press feedback for 1-tap toggle).
     Rectangle {
         x: 20px;
         y: 20px;
         width: 36px;
         height: 36px;
         border-radius: 10px;
-        background: root.lit ? root.sem-bg : Theme.surface-3;
+        transform-scale: badge-touch.pressed && root.tappable ? 0.90 : 1.0;
+        background: root.lit ? root.sem-bg : (badge-touch.pressed ? Theme.surface-2 : Theme.surface-3);
         animate background { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+        animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
 
         if !root.is-lock: Icon {
             x: 8px;
@@ -467,6 +479,7 @@ component MintDeviceTile inherits Rectangle {
         width: parent.width - 68px - 20px;
         text: !root.tile.available ? "Offline"
             : root.tile.pending ? "…"
+            : root.dimmable && (track-touch.pressed || root.optimistic-level-active) ? (root.shown-level > 0 ? root.shown-level + "%" : "Off")
             : root.optimistic-active ? (root.effective-on ? "On" : "Off")
             : root.tile.detail != "" ? root.tile.detail
             : root.is-lock ? (root.effective-on ? "Locked" : "Unlocked")
@@ -487,9 +500,9 @@ component MintDeviceTile inherits Rectangle {
         accessible-role: text;
         accessible-label: root.tile.name;
         x: 20px;
-        y: root.dimmable ? 74px : 80px;
+        y: root.dimmable ? 68px : 80px;
         width: parent.width - 40px;
-        height: root.dimmable ? 52px : 56px;
+        height: root.dimmable ? 50px : 56px;
         text: root.tile.name;
         font-size: root.dimmable ? 19px : 20px;
         font-weight: 500;
@@ -500,7 +513,7 @@ component MintDeviceTile inherits Rectangle {
     }
     Text {
         x: 20px;
-        y: root.dimmable ? 132px : 146px;
+        y: root.dimmable ? 124px : 146px;
         width: parent.width - (root.tile.has-controls ? 54px : 40px);
         text: !root.tile.available ? "Offline" : root.tile.room;
         font-size: 16px;
@@ -510,36 +523,38 @@ component MintDeviceTile inherits Rectangle {
 
     if root.tile.has-controls: Text {
         x: parent.width - 26px;
-        y: root.dimmable ? 130px : 144px;
+        y: root.dimmable ? 122px : 144px;
         text: "›";
         font-size: 18px;
         color: Theme.text-3;
     }
 
-    // Slim 4px dimmer track: drag along the bottom track; one service call on release.
+    // Inline dimmer track: thickens 4px -> 8px while dragging; restricted to bottom 44px so › stays tappable.
     if root.dimmable: Rectangle {
+        property <length> bar-h: track-touch.pressed ? 8px : 4px;
         x: root.track-x;
-        y: parent.height - 24px;
+        y: parent.height - 22px - self.bar-h / 2;
         width: root.track-w;
-        height: 4px;
-        border-radius: 2px;
+        height: self.bar-h;
+        border-radius: self.bar-h / 2;
         background: Theme.surface-3;
+        animate height { duration: root.still ? 0ms : 110ms; easing: ease-out; }
 
         Rectangle {
             x: 0;
             y: 0;
             height: parent.height;
-            width: parent.width * (root.effective-on || track-touch.pressed ? root.shown-level : 0) / 100;
-            border-radius: 2px;
+            width: parent.width * (root.effective-on || track-touch.pressed || root.optimistic-level-active ? root.shown-level : 0) / 100;
+            border-radius: parent.border-radius;
             background: root.lit ? root.sem-fg : Theme.accent;
             animate width { duration: track-touch.pressed || root.still ? 0ms : 160ms; easing: ease-out; }
         }
     }
     track-touch := TouchArea {
         x: 0;
-        y: parent.height - 64px;
+        y: parent.height - 44px;
         width: parent.width;
-        height: 64px;
+        height: 44px;
         enabled: root.dimmable && root.tappable;
         pointer-event(ev) => {
             if ev.kind == PointerEventKind.down {
@@ -547,6 +562,10 @@ component MintDeviceTile inherits Rectangle {
             }
             if ev.kind == PointerEventKind.up {
                 Feedback.tap();
+                root.optimistic-level = root.drag-level;
+                root.optimistic-level-active = true;
+                root.optimistic-on = root.drag-level > 0;
+                root.optimistic-active = true;
                 root.level-changed(root.tile.id, root.drag-level);
             }
         }

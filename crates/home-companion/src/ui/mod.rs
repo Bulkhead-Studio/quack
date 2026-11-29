@@ -247,6 +247,7 @@ pub struct HomeTileView {
     pub name: String,
     pub room: String,
     pub kind: String,
+    pub tone: String,
     pub on: bool,
     pub detail: String,
     pub level: i32,
@@ -2921,6 +2922,7 @@ macro_rules! impl_screen {
                 let rows: Vec<$m::MintDevice> = tiles.iter().map(|tile| $m::MintDevice {
                     id: tile.id.as_str().into(), name: tile.name.as_str().into(),
                     room: tile.room.as_str().into(), kind: tile.kind.as_str().into(),
+                    tone: tile.tone.as_str().into(),
                     on: tile.on, detail: tile.detail.as_str().into(), level: tile.level,
                     available: tile.available, pending: false, has_controls: tile.has_controls,
                 }).collect();

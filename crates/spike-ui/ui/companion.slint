@@ -639,7 +639,7 @@ export component CompanionWindow inherits Window {
     property <angle> orient-tilt: 0deg;
     out property <float> orient-settle-progress: root.orient-settle;
     animate orient-settle {
-        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 320ms;
+        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 240ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     orient-settle-timer := Timer {
@@ -1586,7 +1586,9 @@ export component CompanionWindow inherits Window {
         || root.quack-screensaver-setup-open
         || root.clock-editor-open
         || root.home-control-sheet.open
-        || root.quack-canvas-active;
+        || root.quack-canvas-active
+        || root.jobs-sheet-open
+        || root.youtube-link-overlay-open;
     property <bool> can-swipe-back: !CasaBridge.visible && !root.control-open
         && !root.wake-enroll-open && !root.quack-screensaver-active
         && root.page != "mirror" && !root.starting && !root.ringing
@@ -1649,6 +1651,10 @@ export component CompanionWindow inherits Window {
         } else if (root.quack-screensaver-setup-open) {
             root.quack-screensaver-setup-open = false;
             root.quack-screensaver-setup-closed();
+        } else if (root.jobs-sheet-open) {
+            root.jobs-sheet-open = false;
+        } else if (root.youtube-link-overlay-open) {
+            root.youtube-link-overlay-open = false;
         } else if (root.clock-editor-open) {
             root.clock-editor-open = false;
         } else if (root.home-control-sheet.open) {
@@ -1661,9 +1667,13 @@ export component CompanionWindow inherits Window {
         } else if (root.norm-page == "cameras") {
             root.camera-action("back", 0, "");
         } else if (root.norm-page == "youtube") {
-            root.youtube-link-overlay-open = false;
-            root.youtube-back();
-            root.page = "home";
+            if (root.youtube-playing) {
+                root.youtube-playing = false;
+                root.youtube-stop();
+            } else {
+                root.youtube-back();
+                root.page = "home";
+            }
         } else if (root.norm-page == "wake-words") {
             root.page = "quack-settings";
         } else if (root.norm-page == "play") {
@@ -1800,7 +1810,7 @@ export component CompanionWindow inherits Window {
     // - Swipe Left / Right: cycles cleanly between Clock / Home Glance / Character Stage toggle
     TouchArea {
         enabled: home-view.home-active && !root.control-open && !root.clock-editor-open;
-        x: root.desk-x + root.home-swipe-x;
+        x: root.desk-x;
         y: 56px;
         width: root.desk-width;
         height: root.home-dock-y - 56px;
@@ -2183,11 +2193,11 @@ export component CompanionWindow inherits Window {
         width: root.width;
         height: root.height;
         x: self.home-active ? root.home-swipe-x : 0px;
-        transform-scale: self.home-active ? 1.0 : (self.peek-under ? (0.97 + 0.03 * (root.back-drag-x / root.width)) : 1.0);
+        transform-scale: self.home-active ? (self.lp-armed ? 0.985 : 1.0) : (self.peek-under ? (0.97 + 0.03 * (root.back-drag-x / root.width)) : 1.0);
         visible: self.home-active || self.peek-under;
 
         animate transform-scale {
-            duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms;
+            duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 180ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
@@ -2270,26 +2280,27 @@ export component CompanionWindow inherits Window {
 
         // Quiet date + optional weather line aligned to the unified desk axis
         // (calm eyebrow above clock on Minimal/Night, lower line below clock on Flip/Analog).
+        property <length> eyebrow-y: (home-view.minimal-eyebrow
+            ? (root.portrait
+                ? (root.stage-active ? 66px : (home-view.has-cards ? 96px : 232px))
+                : (home-view.has-cards
+                    ? (root.gathering-active ? 88px : root.stage-active ? 82px : 72px)
+                    : (root.gathering-active ? 196px : root.stage-active ? 182px : 164px)))
+            : (root.portrait
+                ? (root.stage-active
+                    ? (root.clock-face == "analog" ? 316px : 298px)
+                    : home-view.has-cards
+                        ? (root.clock-face == "analog" ? 452px : 636px)
+                        : (root.clock-face == "analog" ? 632px : 792px))
+                : (home-view.has-cards
+                    ? (root.clock-face == "analog" ? (root.stage-active ? 334px : 352px)
+                        : (root.stage-active ? 330px : 346px))
+                    : (root.clock-face == "analog" ? (root.stage-active ? 394px : 412px)
+                        : (root.stage-active ? 392px : 408px)))));
+
         if root.clock-show-date || root.weather-shown: HorizontalLayout {
             x: root.desk-cx - self.width / 2;
-            y: (home-view.minimal-eyebrow
-                ? (root.portrait
-                    ? (root.stage-active ? 66px : (home-view.has-cards ? 96px : 232px))
-                    : (home-view.has-cards
-                        ? (root.gathering-active ? 88px : root.stage-active ? 82px : 72px)
-                        : (root.gathering-active ? 196px : root.stage-active ? 182px : 164px)))
-                : (root.portrait
-                    ? (root.stage-active
-                        ? (root.clock-face == "analog" ? 316px : 298px)
-                        : home-view.has-cards
-                            ? (root.clock-face == "analog" ? 452px : 636px)
-                            : (root.clock-face == "analog" ? 632px : 792px))
-                    : (home-view.has-cards
-                        ? (root.clock-face == "analog" ? (root.stage-active ? 334px : 352px)
-                            : (root.stage-active ? 330px : 346px))
-                        : (root.clock-face == "analog" ? (root.stage-active ? 394px : 412px)
-                            : (root.stage-active ? 392px : 408px)))))
-                - (1.0 - home-view.boot-eyebrow) * 16px;
+            y: home-view.eyebrow-y - (1.0 - home-view.boot-eyebrow) * 16px;
             opacity: home-view.boot-eyebrow;
             width: min(self.preferred-width, root.desk-width - 64px);
             height: home-view.minimal-eyebrow ? 32px : 40px;
@@ -2298,7 +2309,7 @@ export component CompanionWindow inherits Window {
                 text: root.date;
                 font-size: home-view.minimal-eyebrow ? 22px : 28px;
                 letter-spacing: home-view.minimal-eyebrow ? 1.5px : 0px;
-                color: home-view.minimal-eyebrow ? Theme.text-3 : Theme.text-2;
+                color: root.clock-face == "night" ? Theme.night : (home-view.minimal-eyebrow ? Theme.text-3 : Theme.text-2);
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -2309,7 +2320,7 @@ export component CompanionWindow inherits Window {
                     width: parent.width;
                     height: parent.width;
                     border-radius: parent.width / 2;
-                    background: Theme.accent;
+                    background: root.clock-face == "night" ? Theme.night : Theme.accent;
                 }
             }
             if root.weather-shown: Rectangle {
@@ -2320,7 +2331,7 @@ export component CompanionWindow inherits Window {
                     y: home-view.minimal-eyebrow ? 5px : 6px;
                     width: parent.width;
                     height: parent.width;
-                    color: Theme.text;
+                    color: root.clock-face == "night" ? Theme.night : Theme.text;
                     source: root.weather-kind == "sunny" ? Icons.weather-sunny-32
                         : root.weather-kind == "clear-night" ? Icons.weather-night-32
                         : root.weather-kind == "partlycloudy" ? Icons.weather-partly-cloudy-32
@@ -2341,25 +2352,17 @@ export component CompanionWindow inherits Window {
             if root.weather-shown: Text {
                 text: root.temperature;
                 font-size: home-view.minimal-eyebrow ? 22px : 28px;
-                color: Theme.text;
+                color: root.clock-face == "night" ? Theme.night : Theme.text;
                 vertical-alignment: center;
             }
         }
 
-        // A tap on the weather opens its page.
+        // A tap on the weather opens its page (shared eyebrow-y eliminates Portrait/Analog offset).
         if root.weather-shown: TouchArea {
             x: root.desk-x + 40px;
-            y: home-view.minimal-eyebrow
-                ? (root.portrait
-                    ? (root.stage-active ? 50px : (home-view.has-cards ? 80px : 216px))
-                    : (home-view.has-cards
-                        ? (root.gathering-active ? 72px : root.stage-active ? 66px : 56px)
-                        : (root.gathering-active ? 180px : root.stage-active ? 166px : 148px)))
-                : (root.portrait
-                    ? (root.stage-active ? 286px : (home-view.has-cards ? 620px : 704px))
-                    : (home-view.has-cards ? 320px : 372px));
+            y: home-view.eyebrow-y - 16px;
             width: root.desk-width - 80px;
-            height: 72px;
+            height: 68px;
             clicked => {
                 Feedback.tap();
                 root.page = "weather";
@@ -2371,15 +2374,15 @@ export component CompanionWindow inherits Window {
             x: root.desk-cx - home-view.card-w / 2;
             y: (root.portrait
                 ? (root.stage-active
-                    ? (root.clock-face == "minimal" ? 296px : 356px)
-                    : (root.clock-face == "minimal" ? 644px : 704px))
-                : (root.clock-face == "minimal" ? 364px : 412px))
+                    ? (home-view.minimal-eyebrow ? 296px : 356px)
+                    : (home-view.minimal-eyebrow ? 644px : 704px))
+                : (home-view.minimal-eyebrow ? 364px : 412px))
                 + (1.0 - home-view.boot-cards) * 26px;
             opacity: home-view.boot-cards;
             width: home-view.card-w;
             height: root.portrait
                 ? (root.stage-active ? 92px : 380px)
-                : (root.clock-face == "minimal" ? 276px : 228px);
+                : (home-view.minimal-eyebrow ? 276px : 228px);
             spacing: Grid.card-gap;
             alignment: start;
             if root.calendar-glance-shown: QuackCalendarGlanceCard {
@@ -6313,7 +6316,7 @@ export component CompanionWindow inherits Window {
     // bezel 0..18px over corners so corner buttons stay 100% tappable).
     // Stays mounted while `!root.control-open || root.control-dragging`, emits `control-refresh()`
     // during drag (never setting `control-open = true` mid-drag), and commits on `up` at peak > 64px.
-    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && !root.quack-screensaver-setup-open && !root.quack-companion-open && root.page != "mirror": TouchArea {
+    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.has-back-overlay && !root.wake-enroll-open && root.page != "mirror": TouchArea {
         x: 0px;
         y: 0px;
         width: root.width;
@@ -6356,17 +6359,13 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.clock-editor-open && !root.quack-screensaver-setup-open && !root.quack-companion-open && !(screensaver-overlay.active && root.quack-screensaver-toast != "") && root.page != "mirror": TouchArea {
+    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.has-back-overlay && !root.wake-enroll-open && !(screensaver-overlay.active && root.quack-screensaver-toast != "") && root.page != "mirror": TouchArea {
         x: (root.norm-page == "home" && !root.quack-canvas-active) ? 0px : 92px;
         y: 0px;
-        // Leave the Wake Words, Timers, Settings & Canvas Stage header actions tappable below the full-width bezel gesture.
-        width: root.quack-canvas-active ? max(0px, root.width - 320px - self.x)
-            : root.norm-page == "home" ? (root.width - 92px)
-            : root.norm-page == "wake-words" ? max(0px, wake-words-view.record-button-x - self.x)
-            : root.norm-page == "timers" ? max(0px, root.width - 270px - self.x)
-            : (root.norm-page == "quack-settings" || root.norm-page == "settings") ? max(0px, (root.portrait ? root.width - 170px : root.width - 280px) - self.x)
-            : (root.width - 184px);
-        height: 68px;
+        // Full 68px strip on Clock; compact 36px strip on sub-pages so QuackPageHeader buttons stay 100% tappable.
+        width: root.norm-page == "home" ? (root.width - 92px)
+            : max(0px, root.width - 184px);
+        height: root.norm-page == "home" ? 68px : 36px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 root.control-dragging = false;
@@ -6458,7 +6457,7 @@ export component CompanionWindow inherits Window {
         clip: true;
         visible: self.y > -self.height + 1px;
         animate y {
-            duration: (root.control-dragging || root.is-night || root.still || root.orient-snapping) ? 0ms : 300ms;
+            duration: (root.control-dragging || root.is-night || root.still || root.orient-snapping) ? 0ms : 220ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
         // The inset content never reaches the rounded bottom corners. Keep
@@ -6507,6 +6506,7 @@ export component CompanionWindow inherits Window {
             property <bool> is-solo-last: self.tile-row == control.last-row && control.last-row-count == 1;
             property <length> row-x: (control.width - (self.cols-here * control.tile-w + (self.cols-here - 1) * 24px)) / 2;
             compact: true;
+            still: root.is-night || root.still;
             clip: true;
             width: self.is-solo-last ? control.content-w : control.tile-w;
             x: self.is-solo-last ? 24px : (self.row-x + mod(i, 3) * (control.tile-w + 24px));
@@ -6516,7 +6516,8 @@ export component CompanionWindow inherits Window {
                 : t.key == "bluetooth" ? (t.on ? Icons.bluetooth-32 : Icons.bluetooth-off-32)
                 : t.key == "airplay" ? Icons.cast-audio-32
                 : t.key == "mic" ? (t.on ? Icons.microphone-32 : Icons.microphone-off-32)
-                : (t.key == "focus" || t.key == "night") ? Icons.weather-night-32
+                : t.key == "focus" ? (root.quack-focus-mode == "do_not_disturb" ? Icons.bell-off-32 : Icons.weather-night-32)
+                : t.key == "night" ? Icons.weather-night-32
                 : t.key == "dnd" ? (t.on ? Icons.bell-off-32 : Icons.bell-32)
                 : t.key == "camera" ? Icons.camera-32
                 : Icons.view-dashboard-32;
