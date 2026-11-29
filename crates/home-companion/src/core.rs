@@ -111,7 +111,7 @@ pub enum UiEvent {
 pub enum CoreEvent {
     Server(ServerEvent),
     WakeWord(wakeword::Detection),
-    /// Multi-engine wake detection (ADR 0018: microWakeWord v2 or Rustpotter + optional language hint).
+    /// Multi-engine wake detection (`microWakeWord v2` or `Rustpotter` + optional language hint).
     QuackWakeDetected(wakeword::WakeDetection),
     /// The stop word ("basta", "stop"), while the character thinks, speaks or rings.
     StopWord(wakeword::Detection),
@@ -320,7 +320,7 @@ pub enum MicMode {
     /// To the core, which streams them to Home Assistant / Gemini Live.
     Stream = 1,
     Off = 2,
-    /// Into the on-device wake-word enrollment worker (ADR 0018).
+    /// Into the on-device wake-word enrollment worker.
     Enroll = 3,
 }
 

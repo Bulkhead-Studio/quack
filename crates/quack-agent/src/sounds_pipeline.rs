@@ -30,7 +30,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ImageFormat, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+pub use crate::security::sha256_hex;
 use tokio::sync::broadcast;
 
 use crate::decisions::{DecisionChoice, DecisionRequest, DecisionSelector};
@@ -1989,13 +1989,6 @@ pub fn encode_pcm16_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec
         out.extend_from_slice(&s.to_le_bytes());
     }
     out
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn bundle_sha256(visual_sha: &str, audio_sha: &str) -> String {

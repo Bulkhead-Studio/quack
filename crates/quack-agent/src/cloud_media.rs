@@ -134,88 +134,22 @@ fn build_cloud_http_client(timeout: Duration) -> Result<reqwest::Client, String>
         .map_err(|e| format!("init cloud HTTP client: {e}"))
 }
 
-fn ipv6_to_ipv4_mapped(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
-    match v6.segments() {
-        [0, 0, 0, 0, 0, 0xffff, hi, lo] => {
-            let [a, b] = hi.to_be_bytes();
-            let [c, d] = lo.to_be_bytes();
-            Some(std::net::Ipv4Addr::new(a, b, c, d))
-        }
-        _ => None,
-    }
-}
-
-fn parse_url_host_ip(host: &str) -> Option<std::net::IpAddr> {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    bare.parse::<std::net::IpAddr>().ok()
-}
-
-fn is_forbidden_cloud_ip(ip: std::net::IpAddr, allow_local_http: bool) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
-            v4.is_unspecified()
-                || oct[0] == 0
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_private()
-                || is_cgnat
-                || (!allow_local_http && v4.is_loopback())
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = ipv6_to_ipv4_mapped(v6) {
-                return is_forbidden_cloud_ip(std::net::IpAddr::V4(v4), allow_local_http);
-            }
-            let seg0 = v6.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            v6.is_unspecified()
-                || is_link_local
-                || is_ula
-                || v6.is_multicast()
-                || (!allow_local_http && v6.is_loopback())
-        }
-    }
-}
-
 fn validate_cloud_url(url: &reqwest::Url, allow_local_http: bool) -> Result<(), String> {
-    let scheme_ok = if allow_local_http {
-        matches!(url.scheme(), "http" | "https")
-    } else {
-        url.scheme() == "https"
+    let policy = crate::security::SsrfPolicy {
+        scheme: if allow_local_http {
+            crate::security::HttpSchemePolicy::HttpAndHttps
+        } else {
+            crate::security::HttpSchemePolicy::HttpsOnly
+        },
+        allow_loopback: allow_local_http,
+        allow_private_lan: false,
+        allow_cgnat: false,
+        allow_query_or_fragment: true,
+        block_local_tld: !allow_local_http,
+        block_internal_tld: !allow_local_http,
+        block_env_placeholders: false,
     };
-    if !scheme_ok {
-        return Err(format!("disallowed cloud download URL scheme '{}'", url.scheme()));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("cloud download URL must not embed credentials".into());
-    }
-    let Some(host) = url.host_str() else {
-        return Err("cloud download URL missing host".into());
-    };
-    if let Some(ip) = parse_url_host_ip(host) {
-        if is_forbidden_cloud_ip(ip, allow_local_http) {
-            return Err("cloud download URL points to a forbidden IP address".into());
-        }
-        return Ok(());
-    }
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty() {
-        return Err("cloud download URL has an empty host".into());
-    }
-    if !allow_local_http
-        && (lower == "localhost"
-            || lower.ends_with(".localhost")
-            || lower.ends_with(".local")
-            || lower.ends_with(".internal"))
-    {
-        return Err("cloud download URL points to a local/internal host".into());
-    }
-    Ok(())
+    crate::security::validate_parsed_ssrf_url(url, policy).map_err(|e| e.to_string())
 }
 
 /// Validate a JSON-extracted cloud media download URL against SSRF targets.

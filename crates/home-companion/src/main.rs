@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! `home-companion`: home-companion's body. See `home-companion --help` and packaging/README.md.
+//! `home-companion`: home-companion's body. See `home-companion --help` and `packaging/INSTALL.md`.
 //!
 //! Start-up order matters: the screen (renderer) is set up first, on the main thread, before
 //! any other thread exists and before the sound card and the port are opened, so a failed GPU
@@ -367,7 +367,7 @@ fn go<S: Screen>(
         (None, None)
     };
 
-    // Declarative board orientation profile synced to the detected panel geometry (ADR 0013/0017).
+    // Declarative board orientation profile synced to the detected panel geometry.
     let mut orientation_profile = cfg.quack.orientation.clone();
     orientation_profile.native_width = prepared.panel_size.0;
     orientation_profile.native_height = prepared.panel_size.1;
@@ -389,7 +389,7 @@ fn go<S: Screen>(
                 Some(core_tx.clone()),
             );
         }
-        // The light sensor, read by the motion thread every 2 s (automatic brightness + ADR 0029).
+        // The light sensor, read by the motion thread every 2 s (automatic brightness + auto-presence).
         let light = if cfg.screen.auto_brightness || cfg.quack.enabled {
             match home_companion::ui::light::find_bus() {
                 Some(bus) => match home_companion::ui::light::Als::open(&bus) {

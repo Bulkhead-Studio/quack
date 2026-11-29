@@ -28,6 +28,7 @@
 - **Quiet Hardware tonal surfaces + Warm Ivory default + 5 curated presets over Alfred gold / freeform RGB / persistent dock:** Rejected keeping Alfred `#d4ab63` default, freeform color pickers (clutter, contrast bugs), bottom dock on sub-apps (steals ~150 px in portrait), and Night/Sleep ambient motion. *(2026-11-28)*
 - **On-demand WPE WebKit Canvas (`0 MiB` idle) over resident 24/7 WebKit or separate Slint game engine:** Rejected 24/7 WPE (100–160 MiB continuous RAM) and building a parallel Slint mini-game framework. *(2026-11-28)*
 - **GLES 3.0 + lazy FemtoVG shader compilation + `glInvalidateFramebuffer` + event-driven `UiDirtyWake` over eager GLES 2.0 / polling:** Compiles 5 core shaders at startup (vs 15 eager), discards tiled Adreno depth/stencil buffers to avoid system-RAM writeback, shadows GL state, and wakes Slint via `invoke_from_event_loop` instead of 100 ms polling. *(2026-11-29)*
+- **Direct smooth `QuackFamilyStage` entrance glide over Corner Peek bust overlay:** Retired the fixture-only top-left 44% bust crop (`extract_bust_rgba`), `128×128` upscale, and bordered `"Hi everyone!"` greeting pill (BPINP); reclaimed the per-sprite bust cache reservation and fixed `FamilyMember` ID-preserving row diffing + 60 fps `anim-left`/`anim-top`/`enter-dy` springs so Home Assistant arrivals glide directly onto the stage. *(2026-11-29)*
 
 ## Hardware, OS & Sensors
 

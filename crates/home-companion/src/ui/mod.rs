@@ -348,7 +348,7 @@ pub struct QuackSettingsView {
     pub can_undo: bool,
 }
 
-/// Snapshot of ADR 0029 Auto Presence Sensing UI & setup sheet state.
+/// Snapshot of Auto Presence Sensing UI & setup sheet state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuackAutoPresenceView {
     pub near: bool,
@@ -892,7 +892,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_calendar_glance_dismissed(&self, f: impl Fn() + 'static);
     fn set_family_stage(&self, sprites: &[FamilySpriteView]);
     fn update_family_motion(&self, sprites: &[(String, crate::presence::MemberMotion, Option<Image>)]);
-    fn set_stage_arrival(&self, frame: Option<&crate::presence::ArrivalFrame>);
     fn stage_music_playing(&self) -> bool;
     /// Return and clear one member tapped on the family stage.
     fn take_stage_tap(&self) -> Option<String>;
@@ -1061,7 +1060,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_canvas_save_pack(&self, f: impl Fn() + 'static);
     fn on_quack_canvas_interact(&self, f: impl Fn(String, String) + 'static);
 
-    // ---- ADR 0029 Auto Presence Sensing ----
+    // ---- Auto Presence Sensing ----
     fn set_quack_auto_presence(&self, v: &QuackAutoPresenceView);
     fn set_quack_presence_setup_open(&self, open: bool);
     fn get_quack_presence_setup_open(&self) -> bool;
@@ -1165,6 +1164,97 @@ macro_rules! set_timer_model {
             .collect();
         set_keyed_rows!($m, $screen, TimerRow, rows, $get, $set);
     }};
+}
+
+trait StageModelOps<T> {
+    fn stage_len(&self) -> usize;
+    fn stage_get(&self, index: usize) -> Option<T>;
+    fn stage_set(&self, index: usize, data: T);
+    fn stage_insert(&self, index: usize, data: T);
+    fn stage_push(&self, data: T);
+    fn stage_remove(&self, index: usize);
+}
+
+impl<T: Clone + 'static> StageModelOps<T> for VecModel<T> {
+    fn stage_len(&self) -> usize {
+        Model::row_count(self)
+    }
+
+    fn stage_get(&self, index: usize) -> Option<T> {
+        Model::row_data(self, index)
+    }
+
+    fn stage_set(&self, index: usize, data: T) {
+        Model::set_row_data(self, index, data);
+    }
+
+    fn stage_insert(&self, index: usize, data: T) {
+        VecModel::insert(self, index, data);
+    }
+
+    fn stage_push(&self, data: T) {
+        VecModel::push(self, data);
+    }
+
+    fn stage_remove(&self, index: usize) {
+        let _ = VecModel::remove(self, index);
+    }
+}
+
+/// Syncs a keyed stage model to `rows` while preserving row identity by `id` whenever surviving
+/// members keep their relative order (arrivals, departures, pose changes, height updates).
+/// Falls back to in-place slot updates when surviving members swap relative depth order.
+fn sync_family_stage_model<T, M>(model: &M, rows: Vec<T>, id_of: impl Fn(&T) -> &str)
+where
+    M: StageModelOps<T>,
+{
+    let current_ids = (0..model.stage_len())
+        .filter_map(|index| model.stage_get(index).map(|row| id_of(&row).to_owned()))
+        .collect::<Vec<_>>();
+    let order_preserved = current_ids
+        .iter()
+        .filter(|id| rows.iter().any(|row| id_of(row) == id.as_str()))
+        .map(String::as_str)
+        .eq(rows
+            .iter()
+            .map(|row| id_of(row))
+            .filter(|id| current_ids.iter().any(|cur_id| cur_id == id)));
+
+    if order_preserved {
+        for index in (0..model.stage_len()).rev() {
+            let keep = model
+                .stage_get(index)
+                .is_some_and(|row| rows.iter().any(|next| id_of(next) == id_of(&row)));
+            if !keep {
+                model.stage_remove(index);
+            }
+        }
+        for (index, row) in rows.into_iter().enumerate() {
+            let matches_id = index < model.stage_len()
+                && model
+                    .stage_get(index)
+                    .is_some_and(|existing| id_of(&existing) == id_of(&row));
+            if matches_id {
+                model.stage_set(index, row);
+            } else {
+                model.stage_insert(index, row);
+            }
+        }
+        return;
+    }
+
+    let count = rows.len();
+    // Explicit depth-order swap: update mounted slots in place so surviving rows stay mounted.
+    for (index, row) in rows.into_iter().enumerate() {
+        if index < model.stage_len() {
+            model.stage_set(index, row);
+        } else {
+            model.stage_push(row);
+        }
+    }
+    while model.stage_len() > count {
+        model.stage_remove(model.stage_len() - 1);
+    }
 }
 
 macro_rules! impl_screen {
@@ -2840,19 +2930,7 @@ macro_rules! impl_screen {
                 }).collect::<Vec<_>>();
                 let current = $m::CompanionWindow::get_family_sprites(self);
                 if let Some(model) = current.as_any().downcast_ref::<VecModel<$m::FamilySprite>>() {
-                    let count = rows.len();
-                    // Keep mounted rows during pose changes, depth edits, and arrivals.
-                    // Only new rows get the entrance fade.
-                    for (index, row) in rows.into_iter().enumerate() {
-                        if index < model.row_count() {
-                            model.set_row_data(index, row);
-                        } else {
-                            model.push(row);
-                        }
-                    }
-                    while model.row_count() > count {
-                        model.remove(model.row_count() - 1);
-                    }
+                    sync_family_stage_model(model, rows, |row| row.id.as_str());
                     return;
                 }
                 $m::CompanionWindow::set_family_sprites(self, model!(rows));
@@ -2885,24 +2963,6 @@ macro_rules! impl_screen {
                         }
                     }
                 }
-            }
-            fn set_stage_arrival(&self, frame: Option<&crate::presence::ArrivalFrame>) {
-                let (active, bust, greeting, x, y, w, h, opacity, greeting_opacity, member) = match frame {
-                    Some(f) => (true, f.bust.clone(), f.greeting.clone(), f.peek_x, f.peek_y,
-                        f.peek_w, f.peek_h, f.peek_opacity, f.greeting_opacity, f.slug.clone()),
-                    None => (false, Image::default(), String::new(), 0.0, 0.0, 0.0, 0.0,
-                        0.0, 0.0, String::new()),
-                };
-                $m::CompanionWindow::set_stage_arrival_active(self, active);
-                $m::CompanionWindow::set_stage_arrival_bust(self, bust);
-                $m::CompanionWindow::set_stage_arrival_greeting(self, greeting.into());
-                $m::CompanionWindow::set_stage_arrival_x(self, x);
-                $m::CompanionWindow::set_stage_arrival_y(self, y);
-                $m::CompanionWindow::set_stage_arrival_w(self, w);
-                $m::CompanionWindow::set_stage_arrival_h(self, h);
-                $m::CompanionWindow::set_stage_arrival_opacity(self, opacity);
-                $m::CompanionWindow::set_stage_arrival_greeting_opacity(self, greeting_opacity);
-                $m::CompanionWindow::set_stage_arrival_member(self, member.into());
             }
             fn stage_music_playing(&self) -> bool {
                 $m::CompanionWindow::get_music_playing(self) && !$m::CompanionWindow::get_music_paused(self)
@@ -3721,8 +3781,182 @@ impl_screen!(sw);
 
 #[cfg(test)]
 mod tests {
-    use super::{Screen, control::ControlTileView, renderer};
-    use slint::Model as _;
+    use super::{Screen, StageModelOps, control::ControlTileView, renderer, sync_family_stage_model};
+    use slint::{Model as _, VecModel};
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct StageTestRow {
+        id: &'static str,
+        slot: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ModelOp {
+        Set(usize, &'static str),
+        Insert(usize, &'static str),
+        Push(&'static str),
+        Remove(usize, &'static str),
+    }
+
+    struct RecordingStageModel {
+        rows: RefCell<Vec<StageTestRow>>,
+        ops: RefCell<Vec<ModelOp>>,
+    }
+
+    impl RecordingStageModel {
+        fn new(initial: &[(&'static str, i32)]) -> Self {
+            Self {
+                rows: RefCell::new(
+                    initial
+                        .iter()
+                        .map(|&(id, slot)| StageTestRow { id, slot })
+                        .collect(),
+                ),
+                ops: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn rows(&self) -> Vec<StageTestRow> {
+            self.rows.borrow().clone()
+        }
+
+        fn ops(&self) -> Vec<ModelOp> {
+            self.ops.borrow().clone()
+        }
+    }
+
+    impl StageModelOps<StageTestRow> for RecordingStageModel {
+        fn stage_len(&self) -> usize {
+            self.rows.borrow().len()
+        }
+
+        fn stage_get(&self, index: usize) -> Option<StageTestRow> {
+            self.rows.borrow().get(index).cloned()
+        }
+
+        fn stage_set(&self, index: usize, data: StageTestRow) {
+            self.ops.borrow_mut().push(ModelOp::Set(index, data.id));
+            self.rows.borrow_mut()[index] = data;
+        }
+
+        fn stage_insert(&self, index: usize, data: StageTestRow) {
+            self.ops.borrow_mut().push(ModelOp::Insert(index, data.id));
+            self.rows.borrow_mut().insert(index, data);
+        }
+
+        fn stage_push(&self, data: StageTestRow) {
+            self.ops.borrow_mut().push(ModelOp::Push(data.id));
+            self.rows.borrow_mut().push(data);
+        }
+
+        fn stage_remove(&self, index: usize) {
+            let removed = self.rows.borrow_mut().remove(index);
+            self.ops
+                .borrow_mut()
+                .push(ModelOp::Remove(index, removed.id));
+        }
+    }
+
+    fn test_rows(spec: &[(&'static str, i32)]) -> Vec<StageTestRow> {
+        spec.iter()
+            .map(|&(id, slot)| StageTestRow { id, slot })
+            .collect()
+    }
+
+    #[test]
+    fn stage_sync_arrival_at_front_middle_and_end_only_inserts_newcomer() {
+        // Front arrival: surviving rows update in place without removal/re-insertion.
+        let front_rec = RecordingStageModel::new(&[("b", 10), ("c", 20)]);
+        let front_next = test_rows(&[("a", 5), ("b", 15), ("c", 25)]);
+        sync_family_stage_model(&front_rec, front_next.clone(), |r| r.id);
+        assert_eq!(front_rec.rows(), front_next);
+        assert_eq!(
+            front_rec.ops(),
+            vec![
+                ModelOp::Insert(0, "a"),
+                ModelOp::Set(1, "b"),
+                ModelOp::Set(2, "c"),
+            ]
+        );
+        let front_vec = VecModel::from(test_rows(&[("b", 10), ("c", 20)]));
+        sync_family_stage_model(&front_vec, front_next.clone(), |r| r.id);
+        assert_eq!(front_vec.iter().collect::<Vec<_>>(), front_next);
+
+        // Middle arrival.
+        let mid_rec = RecordingStageModel::new(&[("a", 10), ("c", 20)]);
+        let mid_next = test_rows(&[("a", 12), ("b", 18), ("c", 28)]);
+        sync_family_stage_model(&mid_rec, mid_next.clone(), |r| r.id);
+        assert_eq!(mid_rec.rows(), mid_next);
+        assert_eq!(
+            mid_rec.ops(),
+            vec![
+                ModelOp::Set(0, "a"),
+                ModelOp::Insert(1, "b"),
+                ModelOp::Set(2, "c"),
+            ]
+        );
+        let mid_vec = VecModel::from(test_rows(&[("a", 10), ("c", 20)]));
+        sync_family_stage_model(&mid_vec, mid_next.clone(), |r| r.id);
+        assert_eq!(mid_vec.iter().collect::<Vec<_>>(), mid_next);
+
+        // End arrival.
+        let end_rec = RecordingStageModel::new(&[("a", 10), ("b", 20)]);
+        let end_next = test_rows(&[("a", 8), ("b", 16), ("c", 24)]);
+        sync_family_stage_model(&end_rec, end_next.clone(), |r| r.id);
+        assert_eq!(end_rec.rows(), end_next);
+        assert_eq!(
+            end_rec.ops(),
+            vec![
+                ModelOp::Set(0, "a"),
+                ModelOp::Set(1, "b"),
+                ModelOp::Insert(2, "c"),
+            ]
+        );
+        let end_vec = VecModel::from(test_rows(&[("a", 10), ("b", 20)]));
+        sync_family_stage_model(&end_vec, end_next.clone(), |r| r.id);
+        assert_eq!(end_vec.iter().collect::<Vec<_>>(), end_next);
+    }
+
+    #[test]
+    fn stage_sync_departure_removes_only_vanished_member() {
+        let rec = RecordingStageModel::new(&[("a", 10), ("b", 20), ("c", 30)]);
+        let next = test_rows(&[("a", 14), ("c", 26)]);
+        sync_family_stage_model(&rec, next.clone(), |r| r.id);
+        assert_eq!(rec.rows(), next);
+        assert_eq!(
+            rec.ops(),
+            vec![
+                ModelOp::Remove(1, "b"),
+                ModelOp::Set(0, "a"),
+                ModelOp::Set(1, "c"),
+            ]
+        );
+
+        let vec_model = VecModel::from(test_rows(&[("a", 10), ("b", 20), ("c", 30)]));
+        sync_family_stage_model(&vec_model, next.clone(), |r| r.id);
+        assert_eq!(vec_model.iter().collect::<Vec<_>>(), next);
+    }
+
+    #[test]
+    fn stage_sync_depth_swap_updates_in_place() {
+        let rec = RecordingStageModel::new(&[("a", 10), ("b", 20), ("c", 30)]);
+        let swapped = test_rows(&[("b", 10), ("a", 20), ("c", 30)]);
+        sync_family_stage_model(&rec, swapped.clone(), |r| r.id);
+        assert_eq!(rec.rows(), swapped);
+        assert_eq!(
+            rec.ops(),
+            vec![
+                ModelOp::Set(0, "b"),
+                ModelOp::Set(1, "a"),
+                ModelOp::Set(2, "c"),
+            ]
+        );
+
+        let vec_model = VecModel::from(test_rows(&[("a", 10), ("b", 20), ("c", 30)]));
+        sync_family_stage_model(&vec_model, swapped.clone(), |r| r.id);
+        assert_eq!(vec_model.iter().collect::<Vec<_>>(), swapped);
+    }
 
     #[test]
     fn control_tray_status_refresh_keeps_visible_rows_mounted() {

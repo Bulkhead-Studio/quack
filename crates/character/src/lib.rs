@@ -3,7 +3,8 @@
 
 //! Character packages: `characters/<id>/character.toml` plus `poses/<state>.png` and, optionally,
 //! `animations/*.png` (sheets of frames, decoded by [`Sheet::load`]).
-//! The format and its rules are in `characters/README.md`; [`load`] applies
+//! The schema and its validation rules are enforced here (see also
+//! `.agents/skills/quack-packs-and-canvas/SKILL.md`); [`load`] applies
 //! every rule and returns all the problems at once, so a pull request with a
 //! new character gets one complete list.
 
@@ -154,7 +155,7 @@ pub struct Character {
     animations: BTreeMap<String, Animation>,
 }
 
-/// The animations a character may have (characters/README.md, "Animations").
+/// The animations a character may have (legacy sheet animations).
 pub const ANIMATIONS: [&str; 12] = [
     "loading",
     "wake",
@@ -350,7 +351,7 @@ struct RawAnimation {
     rect: [f32; 4],
 }
 
-/// Characters the screen fonts carry (characters/README.md, "Text").
+/// Characters the screen fonts carry (Latin-1 + punctuation).
 /// Keep in step with `glyphs` in crates/spike-ui/ui/companion.slint.
 pub fn printable(c: char) -> bool {
     matches!(c, ' '..='~' | '\u{a0}'..='\u{ff}' | '…' | '–' | '—' | '•')
@@ -679,7 +680,7 @@ pub fn figure(path: &Path, background: Rgb) -> Result<Figure, String> {
     })
 }
 
-/// The rule "same place and same scale in every pose" (characters/README.md):
+/// The rule "same place and same scale in every pose":
 /// every pose without its own crop has the idle figure's height within 2%, its
 /// feet at the same height and centre within 1.5% of the picture height. A `sleeping` pose
 /// reached through a `fall_asleep` animation is exempt: the animation carries the figure there
@@ -815,7 +816,7 @@ pub fn flatten(rgba: &mut [u8], bg: Rgb, tolerance: u8) {
     }
 }
 
-/// A decoded animation sheet (characters/README.md, "Animations"): frame 0 complete, every
+/// A decoded animation sheet: frame 0 complete, every
 /// other frame as the pixels that change from the previous one. In memory only the changes are
 /// kept (Alfred: 1-6 % of the pixels per frame), so every animation stays loaded.
 #[derive(Clone, Debug)]

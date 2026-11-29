@@ -5,7 +5,7 @@
 // (crates/home-companion) uses companion.slint, in the "quiet desk" layout.
 //
 // The companion's screen in landscape (1280x800), for any character
-// (characters/README.md): the character on the left, on the right either the
+// (crates/character): the character on the left, on the right either the
 // home (clock, date, weather, timers and messages) or a
 // conversation state (sound wave, phrase, "Stop"). Layout first ported from
 // the Python screen of the ThinkSmart View. The character gives the poses,
@@ -295,7 +295,7 @@ export component CompanionWindow inherits Window {
 
     // Slint pre-renders only ASCII and the characters found in this file's
     // strings; text set from Rust (phrases, dates, names) may use any character
-    // of characters/README.md ("Text"), so they are listed here (public, so
+    // of character::printable (crates/character/src/lib.rs), so they are listed here (public, so
     // the compiler keeps the unused property).
     out property <string> glyphs: "\u{a0}¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ…–—•";
     property <color> state-color: state == "listening" ? color-listening

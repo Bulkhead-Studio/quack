@@ -5,7 +5,7 @@
 //!
 //! Combines streaming `microWakeWord v2` (TensorFlow Lite Micro with a shared `MwwFrontend`)
 //! and lean, zero-allocation `Rustpotter` (`.rpw` v3/v2 CBOR MFCC+DTW with multi-speaker clusters
-//! and on-device guided enrollment) behind ADR 0015 traits (`WakeEngine`, `WakeDetectorGroup`,
+//! and on-device guided enrollment) behind pluggable traits (`WakeEngine`, `WakeDetectorGroup`,
 //! `WakeManager`), supporting up to [`MAX_ACTIVE_WAKE_WORDS`] (4) simultaneous wake words.
 
 mod cpu;

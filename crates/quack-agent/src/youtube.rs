@@ -8,7 +8,7 @@
 //! - Pluggable `YouTubeCatalogProvider` (`FixtureYouTubeProvider` for offline/deterministic tests
 //!   + `HttpInvidiousProvider` querying standard `/api/v1/search` with bounded timeouts & 16:9 thumbs).
 //! - Google OAuth limited-input Device Flow (`https://oauth2.googleapis.com/device/code`) that
-//!   **explicitly omits Google Calendar scopes** per `docs/project-quack.md`.
+//!   **explicitly omits Google Calendar scopes** per `ETHOS.md` / `SECURITY.md`.
 //! - Single-mixer speaker ownership: starting YouTube playback stops any active Sound playback,
 //!   and `media.stop` stops both Sounds and YouTube.
 
@@ -327,7 +327,7 @@ impl fmt::Debug for YouTubeDeviceFlowConfig {
 
 impl YouTubeDeviceFlowConfig {
     /// Build a standard Google TV-code Device Flow config.
-    /// Explicitly omits Calendar scopes per `docs/project-quack.md`.
+    /// Explicitly omits Calendar scopes per `ETHOS.md` / `SECURITY.md`.
     pub fn google_default(client_id: impl Into<String>, client_secret: Option<String>) -> Self {
         Self {
             client_id: client_id.into(),

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
-"""Offline QuackOS simulation & verification suite (ADR 0033).
+"""Offline QuackOS simulation & verification suite (.agents/skills/quack-os-board/SKILL.md).
 
 Runs entirely offline without Unit 01 hardware:
   1. Generates boot splash assets via tools/build-boot-splash.py --previews,

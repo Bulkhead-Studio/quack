@@ -20,7 +20,7 @@
 //! and the character's name, for clients that look.
 //!
 //! The listener exists only while the page is shown and closes after the link: nothing listens
-//! on the port otherwise (the firewall must allow it from the LAN: packaging/README.md). One
+//! on the port otherwise (the firewall must allow it from the LAN: `packaging/home-companion.nft`). One
 //! connection at a time, a 3 s read timeout and an 8 KiB request cap.
 
 use std::io::{self, Read, Write};

@@ -31,6 +31,7 @@ pub mod pack_index;
 pub mod policy;
 pub mod prompt;
 pub mod screensaver;
+pub mod security;
 pub mod session;
 pub mod sounds_pipeline;
 pub mod state;
@@ -130,9 +131,10 @@ pub use voice_facade::{
 };
 pub use voice_inbox::{CanvasStateSnapshot, DEFAULT_PROMPT_DEBOUNCE, VoiceInbox, VoiceInboxEvent};
 pub use weather::{
-    AutoLocationWeatherProvider, DailyForecast, DiscoveredLocation, HourlyForecast,
+    AutoLocationWeatherProvider, DailyForecast, DiscoveredLocation, GeocodedPlace, HourlyForecast,
     OpenMeteoWeatherProvider, WeatherConfig, WeatherProvider, WeatherService, WeatherSnapshot,
-    WeatherSourceConfig, parse_geojs_location, parse_ha_config_location, parse_open_meteo_json,
+    WeatherSourceConfig, fetch_weather_for_place, geocode_place, parse_geojs_location,
+    parse_ha_config_location, parse_open_meteo_geocoding_json, parse_open_meteo_json,
     wmo_code_to_condition,
 };
 pub use youtube::{

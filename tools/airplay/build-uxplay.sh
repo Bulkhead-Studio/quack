@@ -23,7 +23,7 @@
 # What is left out: X11 (-DNO_X11_DEPS=ON; home-companion draws the mirrored frames itself) and D-Bus (only used by
 # UxPlay's -scrsv screensaver inhibitor). The binary needs at run time: libgstreamer1.0-0,
 # libgstreamer-plugins-base1.0-0, libplist-2.0-4, libavahi-compat-libdnssd1, libssl3t64 (and the GStreamer
-# plugins listed in packaging/README.md).
+# plugins installed by packaging/install.sh).
 set -eu
 
 VERSION=v1.73.7

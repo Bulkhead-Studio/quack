@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
-# Assemble and verify a QuackOS board overlay on top of a Debian 13 rootfs (ADR 0033).
+# Assemble and verify a QuackOS board overlay on top of a Debian 13 rootfs (see .agents/skills/quack-os-board/SKILL.md).
 
 set -euo pipefail
 

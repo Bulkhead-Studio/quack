@@ -15,7 +15,7 @@ ExecStart=/opt/home-companion/home-companion-brain --config /etc/home-companion/
 StateDirectory=home-companion-brain
 StateDirectoryMode=0700
 # The body's control socket /run/home-companion-brain/brain.sock (the "Ricordi" page, reminder cards): the
-# directory is group home-companion-brain, which the body's user home-companion is in (packaging/README.md); the socket
+# directory is group home-companion-brain, which the body's user home-companion is in (packaging/install.sh); the socket
 # itself 0660 (set by the brain)
 RuntimeDirectory=home-companion-brain
 RuntimeDirectoryMode=0750

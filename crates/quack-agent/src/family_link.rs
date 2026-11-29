@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Linked Units, Multi-Home Family Link, Shared Family Events & Calm Notes (ADR 0027).
+//! Linked Units, Multi-Home Family Link, Shared Family Events & Calm Notes (`DECISIONS.md`).
 //!
 //! Provides:
 //! - Explicit two-scope trust isolation (`SameHome` vs `FamilyHome`).
@@ -16,9 +16,8 @@
 //! - Opt-in shared album feed & peer photo pull sync into `ScreensaverService` (`linked_<peer_id>`).
 
 use std::collections::HashSet;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::fs;
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2200,67 +2199,26 @@ fn validate_peer_url(
     scope: LinkScope,
     allow_loopback_http_for_tests: bool,
 ) -> Result<Url, String> {
-    if raw.chars().any(char::is_control) {
-        return Err("peer URL contains control characters".into());
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("peer URL is empty".into());
-    }
-    let parsed = Url::parse(trimmed).map_err(|_| "invalid peer URL".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("peer URL must not embed credentials".into());
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("peer base URL must not contain query or fragment".into());
-    }
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err("peer URL scheme must be http or https".into());
-    }
-
-    let Some(raw_host) = parsed.host_str().map(str::trim).filter(|h| !h.is_empty()) else {
-        return Err("peer URL missing host".into());
-    };
-    let host_unbracketed = raw_host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(raw_host);
-    let is_loopback = if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
-        if is_forbidden_ip(ip) {
-            return Err("peer URL points to a forbidden IP range".into());
+    let scheme = if scope == LinkScope::FamilyHome {
+        if allow_loopback_http_for_tests {
+            crate::security::HttpSchemePolicy::HttpsOrLoopbackHttp
+        } else {
+            crate::security::HttpSchemePolicy::HttpsOnly
         }
-        ip.is_loopback()
     } else {
-        let lower = host_unbracketed.to_ascii_lowercase();
-        if lower == "0.0.0.0" {
-            return Err("peer URL has invalid host".into());
-        }
-        lower == "localhost" || lower.ends_with(".localhost")
+        crate::security::HttpSchemePolicy::HttpAndHttps
     };
-
-    if scope == LinkScope::FamilyHome
-        && scheme != "https"
-        && !(allow_loopback_http_for_tests && is_loopback)
-    {
-        return Err("family_home peer URLs require https://".into());
-    }
-
-    Ok(parsed)
-}
-
-fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast(),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_forbidden_ip(IpAddr::V4(v4));
-            }
-            let seg0 = v6.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_unspecified() || v6.is_multicast() || is_link_local
-        }
-    }
+    let policy = crate::security::SsrfPolicy {
+        scheme,
+        allow_loopback: true,
+        allow_private_lan: true,
+        allow_cgnat: true,
+        allow_query_or_fragment: false,
+        block_local_tld: false,
+        block_internal_tld: false,
+        block_env_placeholders: false,
+    };
+    crate::security::validate_ssrf_url(raw, policy).map_err(|e| e.to_string())
 }
 
 async fn read_response_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -2370,9 +2328,10 @@ fn unique_peer_id(unit_id: &str, peers: &[StoredPeer]) -> String {
     format!("peer_{}", Uuid::new_v4().simple())
 }
 
-#[allow(deprecated)]
+use crate::security::{constant_time_eq, sha256_hex};
+
 fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
+    constant_time_eq(a, b)
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
@@ -2381,15 +2340,6 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     rng.fill(&mut buf)
         .map_err(|_| "system CSPRNG failure".to_string())?;
     Ok(buf)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {

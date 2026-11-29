@@ -300,7 +300,7 @@ impl Default for DisplayOrientationSnapshot {
     }
 }
 
-/// Hard cap on simultaneously active wake words / languages (ADR 0018).
+/// Hard cap on simultaneously active wake words / languages.
 pub const MAX_ACTIVE_WAKE_WORDS: usize = 4;
 
 /// Summary of one discovered wake-word model surfaced by `wake.list` and Settings UI.
@@ -340,7 +340,7 @@ pub struct WakeEnrollSnapshot {
     pub error: Option<String>,
 }
 
-/// Narrow ADR 0015 backend trait connecting `quack-agent` `wake.*` tools to `home-companion`.
+/// Narrow backend trait connecting `quack-agent` `wake.*` tools to `home-companion`.
 pub trait WakeToolBackend: Send + Sync {
     fn list_models(&self, active_ids: &[String]) -> Vec<WakeModelSummary>;
     fn enroll_start(
@@ -408,7 +408,7 @@ pub struct DeviceSettings {
     /// Legacy single wake word model ID or manifest path override. Kept for backward compat.
     #[serde(default)]
     pub wake_word: Option<String>,
-    /// Up to 4 simultaneously active wake word IDs (ADR 0018). Empty falls back to `wake_word` / config.
+    /// Up to 4 simultaneously active wake word IDs. Empty falls back to `wake_word` / config.
     #[serde(default)]
     pub active_wake_words: Vec<String>,
     /// Household wake sensitivity (`"less" | "normal" | "more"`).
@@ -430,7 +430,7 @@ pub struct DeviceSettings {
     pub screensaver_show_caption: bool,
     #[serde(default = "default_true")]
     pub screensaver_on_this_day: bool,
-    /// Built-in VCNL4200 wave-to-wake and room/near approach wake (ADR 0029).
+    /// Built-in VCNL4200 wave-to-wake and room/near approach wake.
     #[serde(default = "default_true")]
     pub presence_auto_wake: bool,
     /// Opt-in auto soft-sleep (`backlight = 0`) when the room is dark or empty.
@@ -460,6 +460,18 @@ pub struct DeviceSettings {
     /// Auto-dismiss dwell duration in seconds (`5..=180`) for Morning Weather reveals.
     #[serde(default = "default_morning_weather_dwell_secs")]
     pub morning_weather_dwell_secs: u32,
+    /// Persistent user-selected Home weather location display name.
+    #[serde(default)]
+    pub weather_location_name: Option<String>,
+    /// Persistent user-selected Home weather latitude (`-90.0..=90.0`).
+    #[serde(default)]
+    pub weather_latitude: Option<f64>,
+    /// Persistent user-selected Home weather longitude (`-180.0..=180.0`).
+    #[serde(default)]
+    pub weather_longitude: Option<f64>,
+    /// Persistent weather unit preference (`Some(true)` = °F, `Some(false)` = °C).
+    #[serde(default)]
+    pub weather_fahrenheit: Option<bool>,
 }
 
 fn default_character_id() -> String {
@@ -544,6 +556,10 @@ impl Default for DeviceSettings {
             morning_weather_start_hour: default_morning_weather_start_hour(),
             morning_weather_end_hour: default_morning_weather_end_hour(),
             morning_weather_dwell_secs: default_morning_weather_dwell_secs(),
+            weather_location_name: None,
+            weather_latitude: None,
+            weather_longitude: None,
+            weather_fahrenheit: None,
         }
     }
 }
@@ -601,6 +617,11 @@ pub struct SettingsPatch {
     pub morning_weather_start_hour: Option<u8>,
     pub morning_weather_end_hour: Option<u8>,
     pub morning_weather_dwell_secs: Option<u32>,
+    pub weather_location_name: Option<String>,
+    pub weather_latitude: Option<f64>,
+    pub weather_longitude: Option<f64>,
+    pub weather_fahrenheit: Option<bool>,
+    pub weather_location_clear: Option<bool>,
 }
 
 /// Declarative layout proposal validated by `layout.preview` and committed by `layout.apply`.
@@ -819,6 +840,16 @@ impl SettingsStore {
                 && !(5..=180).contains(&dwell)
             {
                 return Err("morning_weather_dwell_secs must be within 5..=180".into());
+            }
+            if let Some(lat) = patch.weather_latitude
+                && (!lat.is_finite() || !(-90.0..=90.0).contains(&lat))
+            {
+                return Err("weather_latitude must be within -90.0..=90.0".into());
+            }
+            if let Some(lon) = patch.weather_longitude
+                && (!lon.is_finite() || !(-180.0..=180.0).contains(&lon))
+            {
+                return Err("weather_longitude must be within -180.0..=180.0".into());
             }
             let validated_screensaver_style = match patch.screensaver_style {
                 Some(s) => {
@@ -1090,6 +1121,26 @@ impl SettingsStore {
             }
             if let Some(v) = patch.morning_weather_dwell_secs {
                 cur.morning_weather_dwell_secs = v;
+            }
+            if patch.weather_location_clear == Some(true) {
+                cur.weather_location_name = None;
+                cur.weather_latitude = None;
+                cur.weather_longitude = None;
+                cur.weather_fahrenheit = None;
+            } else {
+                if let Some(name) = patch.weather_location_name {
+                    let clean = name.trim();
+                    cur.weather_location_name = (!clean.is_empty()).then(|| clean.to_string());
+                }
+                if let Some(lat) = patch.weather_latitude {
+                    cur.weather_latitude = Some(lat);
+                }
+                if let Some(lon) = patch.weather_longitude {
+                    cur.weather_longitude = Some(lon);
+                }
+                if let Some(f) = patch.weather_fahrenheit {
+                    cur.weather_fahrenheit = Some(f);
+                }
             }
             cur.revision += 1;
             Ok(())
@@ -3693,5 +3744,63 @@ path = "take.wav"
         assert_eq!(undone.morning_weather_start_hour, 5);
         assert_eq!(undone.morning_weather_end_hour, 11);
         assert_eq!(undone.morning_weather_dwell_secs, 25);
+    }
+
+    #[test]
+    fn weather_location_settings_patch_validates_bounds_clears_and_undoes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        assert!(store.get().weather_location_name.is_none());
+        assert!(store.get().weather_latitude.is_none());
+        assert!(store.get().weather_longitude.is_none());
+        assert!(store.get().weather_fahrenheit.is_none());
+
+        assert!(store
+            .patch(SettingsPatch {
+                weather_latitude: Some(95.0),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(store
+            .patch(SettingsPatch {
+                weather_longitude: Some(-185.0),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(store
+            .patch(SettingsPatch {
+                weather_latitude: Some(f64::NAN),
+                ..Default::default()
+            })
+            .is_err());
+
+        let pinned = store
+            .patch(SettingsPatch {
+                weather_location_name: Some("Tokyo, Japan".into()),
+                weather_latitude: Some(35.6895),
+                weather_longitude: Some(139.6917),
+                weather_fahrenheit: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pinned.weather_location_name.as_deref(), Some("Tokyo, Japan"));
+        assert_eq!(pinned.weather_latitude, Some(35.6895));
+        assert_eq!(pinned.weather_longitude, Some(139.6917));
+        assert_eq!(pinned.weather_fahrenheit, Some(false));
+
+        let cleared = store
+            .patch(SettingsPatch {
+                weather_location_clear: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(cleared.weather_location_name.is_none());
+        assert!(cleared.weather_latitude.is_none());
+        assert!(cleared.weather_longitude.is_none());
+        assert!(cleared.weather_fahrenheit.is_none());
+
+        let undone = store.undo().unwrap();
+        assert_eq!(undone.weather_location_name.as_deref(), Some("Tokyo, Japan"));
+        assert_eq!(undone.weather_latitude, Some(35.6895));
     }
 }

@@ -4,7 +4,6 @@
 //! Interactive Canvas service, durable SQLite FTS5 `CanvasPackIndex`, deterministic game state,
 //! monotonic `round_id` fencing, bounded 1-shot auto-heal, and canonical `canvas.*` tools.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,7 +14,7 @@ use adk_tool::FunctionTool;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use crate::security::sha256_hex;
 
 use crate::backup::write_file_atomic_durable;
 use crate::canvas_templates::{
@@ -2575,15 +2574,6 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 fn canvas_tool_err(msg: impl Into<String>) -> AdkError {

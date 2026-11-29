@@ -366,7 +366,7 @@ pub struct UiContext {
     )>,
     /// Committed accelerometer orientation changes in degrees clockwise (sensors.rs).
     pub orientation_rx: Option<Receiver<u16>>,
-    /// Declarative board orientation profile (ADR 0013 / ADR 0017).
+    /// Declarative board orientation profile.
     pub orientation_profile: BoardOrientationProfile,
     /// True when a hardware accelerometer was probed at startup.
     pub orientation_sensor_available: bool,

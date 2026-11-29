@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 //! What was said to the brain and what it answered, for the Conversazioni page: text only (never
-//! audio, design.md section 11), on the device in `<state_dir>/conversations.json` (readable by
+//! audio), on the device in `<state_dir>/conversations.json` (readable by
 //! the `home-companion` user only), the last 7 days or 50 exchanges, whichever is less. Settings → "Salva
 //! le conversazioni" off keeps nothing (and deletes the file). The brain keeps its own history
 //! regardless.

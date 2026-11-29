@@ -25,7 +25,7 @@ STANCE=$(tr -d '[:space:]' < "$ORIENTATION_FILE" 2>/dev/null || echo landscape)
 # Capture 1280x960 RGBA via GPU SoftISP (Adreno 506) and publish dual
 # Scrypted/HKSV-friendly H.264 streams (Constrained Baseline, repeat SPS/PPS on
 # every 1s IDR keyframe, zero B-frames). In portrait stance with policy=auto
-# (default per ADR 0017), transpose 90° CCW so the stream is upright (960x1280 / 480x640).
+# (the default), transpose 90° CCW so the stream is upright (960x1280 / 480x640).
 if [ "$STANCE" = "portrait" ] && [ "$PORTRAIT_POLICY" = "auto" ]; then
   FILTER_GRAPH='[0:v]transpose=2,split=2[vmain][vsub];[vmain]format=yuv420p[m];[vsub]fps=15,scale=480:640,format=yuv420p[s]'
 else

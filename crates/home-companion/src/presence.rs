@@ -16,7 +16,7 @@
 //! - [`GatheringSpriteLoader`] decodes each member's mood pose off the UI thread, trims it to the
 //!   figure, keys the background plate to transparent and preserves the stage drawing height
 //!   when the source and per-sprite pixel budget allow it, with a byte-budgeted LRU so a
-//!   gathering can never break ADR 0003's RAM discipline on Unit 01 (2 GB).
+//!   gathering stays within the 2 GB RAM discipline on Unit 01 (`ARCHITECTURE.md`).
 //!
 //! Nothing here touches the Slint tree: `main.rs` / `quack_bridge.rs` wire it to
 //! `QuackFamilyStage` (`crates/spike-ui/ui/design/quack-home-presence.slint`).
@@ -110,11 +110,11 @@ pub const COMPACT_CLOCK_WIDTH: i32 = 452;
 /// Tallest an adult is drawn on stage, independent of the sprite's decoded resolution.
 pub const MAX_UNIT_HEIGHT: i32 = 552;
 
-/// Shared cache budget for figures and bust thumbnails.
+/// Shared cache budget for stage figures.
 pub const SPRITE_CACHE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SPRITE_PIXELS: u32 = sprite_pixels(MAX_GATHERING);
 const fn sprite_pixels(capacity: usize) -> u32 {
-    (SPRITE_CACHE_BUDGET_BYTES / (capacity * 4) - 128 * 128) as u32
+    (SPRITE_CACHE_BUDGET_BYTES / (capacity * 4)) as u32
 }
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -273,8 +273,6 @@ pub struct PresenceConfig {
     pub order: Vec<String>,
     pub heartbeat_min_secs: Option<u32>,
     pub heartbeat_max_secs: Option<u32>,
-    /// Enables the cropped greeting in the simulator fixture.
-    pub arrival_animations: Option<bool>,
     /// Kit slug, entity ID or member slug → role. Unlabelled matched kits default to adult.
     pub roles: HashMap<String, MemberRole>,
     /// Measured heights in centimeters, keyed by entity ID, member slug, or kit slug.
@@ -296,9 +294,6 @@ impl PresenceConfig {
     pub fn heartbeat_window_secs(&self) -> (u32, u32) {
         let min = self.heartbeat_min_secs.unwrap_or(18).max(1);
         (min, self.heartbeat_max_secs.unwrap_or(40).max(min))
-    }
-    pub fn arrival_animations_enabled(&self) -> bool {
-        self.arrival_animations.unwrap_or(false)
     }
     fn role_for_pack(&self, pack: &CharacterPackMeta, kit_role: Option<MemberRole>) -> MemberRole {
         self.roles
@@ -654,19 +649,6 @@ impl PresenceRoster {
 
     pub fn kit_sleep_scale(&self, id: &str) -> f32 {
         self.kit_sleep_scales.get(id).copied().unwrap_or(1.0)
-    }
-
-    /// IDs with a known away-to-home edge. Initial discovery and unavailable→home
-    /// recovery are not arrivals.
-    pub fn arrivals_since<'a>(&'a self, previous: &'a Self) -> impl Iterator<Item = &'a str> {
-        self.entries.iter().filter_map(move |entry| {
-            let id = entry.slug.as_deref()?;
-            if !entry.home || entry.role.is_extra() {
-                return None;
-            }
-            let mut sources = previous.raw_sources.iter().filter(|s| s.canonical_key.eq_ignore_ascii_case(id)).peekable();
-            (sources.peek().is_some() && sources.all(|s| s.known && !s.home)).then_some(id)
-        })
     }
 
     /// Tracked people at home, one row per kit when HA provides multiple presence sources.
@@ -1200,7 +1182,7 @@ fn decode_pose_bounded(
         }
     };
     // Retain one texture pixel per display pixel for typical portraits while bounding the
-    // RGBA allocation even for unusually wide poses. Each cache entry reserves room for a bust thumbnail.
+    // RGBA allocation even for unusually wide poses.
     let aspect = f64::from(trimmed.width) / f64::from(trimmed.height);
     let budget_height = (f64::from(max_pixels) / aspect).sqrt() as u32;
     let max_height = target_height.min(budget_height).max(1);
@@ -1363,17 +1345,6 @@ fn read_prepared_idle(source: &Path, crop: Crop, bg: Rgb) -> Option<DecodedRgba>
     )
 }
 
-const ARRIVAL_BUST_FRACTION: f32 = 0.44;
-
-fn extract_bust_rgba(figure: &DecodedRgba) -> DecodedRgba {
-    let rows = ((figure.height as f32 * ARRIVAL_BUST_FRACTION).round() as u32).clamp(1, figure.height);
-    let crop = DecodedRgba {
-        width: figure.width,
-        height: rows,
-        pixels: figure.pixels[..(rows * figure.width * 4) as usize].to_vec(),
-    };
-    downscale_box(&crop, 128, 128)
-}
 fn decode_cropped_rgb_as_rgba(
     source: impl io::BufRead + io::Seek,
     crop: Crop,
@@ -1703,8 +1674,6 @@ impl SpriteKey {
 /// A decoded, pre-scaled idle sprite ready for `QuackFamilyStage` (UI thread only).
 #[derive(Clone)]
 pub struct IdleSprite {
-    pub bust: Image,
-    pub bust_bytes: usize,
     pub image: Image,
     pub width: u32,
     pub height: u32,
@@ -1735,7 +1704,7 @@ struct SpriteRequest {
 
 struct SpriteResult {
     key: SpriteKey,
-    outcome: Result<(DecodedRgba, DecodedRgba), String>,
+    outcome: Result<DecodedRgba, String>,
     #[cfg(feature = "qa")]
     decode_timing: SpriteDecodeTiming,
 }
@@ -1771,11 +1740,7 @@ impl GatheringSpriteLoader {
                         req.key.state,
                         req.key.height,
                         req.key.max_pixels,
-                    )
-                    .map(|rgba| {
-                        let bust = extract_bust_rgba(&rgba);
-                        (rgba, bust)
-                    });
+                    );
                     if worker_tx
                         .send(SpriteResult {
                             key: req.key,
@@ -1885,15 +1850,12 @@ impl GatheringSpriteLoader {
             return false;
         }
         match res.outcome {
-            Ok((rgba, bust)) => {
-                let bust_bytes = bust.pixels.len();
-                let bytes = rgba.pixels.len() + bust_bytes;
+            Ok(rgba) => {
+                let bytes = rgba.pixels.len();
                 if bytes > self.cache.budget_bytes {
                     return false;
                 }
                 let sprite = IdleSprite {
-                    bust: bust.into_image(),
-                    bust_bytes,
                     width: rgba.width,
                     height: rgba.height,
                     bytes,
@@ -1922,14 +1884,6 @@ impl GatheringSpriteLoader {
     /// The member's sprite without touching the LRU order (for layout closures).
     pub fn peek(&self, m: &GatheringMember) -> Option<&IdleSprite> {
         self.peek_state(m, State::Idle)
-    }
-    pub fn bust(&self, m: &GatheringMember) -> Option<&Image> {
-        self.desired
-            .iter()
-            .find(|k| k.pack_dir == m.pack_dir)
-            .and_then(|k| self.cache.peek(k))
-            .or_else(|| self.peek(m))
-            .map(|s| &s.bust)
     }
     pub fn peek_state(&self, m: &GatheringMember, state: State) -> Option<&IdleSprite> {
         self.cache.peek(&self.key(m, state))
@@ -2016,7 +1970,6 @@ pub enum SoloAction {
     Wiggle,
     Zoomie,
     GrooveSolo,
-    CornerPeek,
 }
 impl SoloAction {
     pub fn as_str(&self) -> &str {
@@ -2026,7 +1979,6 @@ impl SoloAction {
             Self::Wiggle => "wiggle",
             Self::Zoomie => "zoomie",
             Self::GrooveSolo => "groove_solo",
-            Self::CornerPeek => "corner_peek",
         }
     }
 }
@@ -2049,59 +2001,6 @@ impl Default for MemberMotion {
             tilt_deg: 0.,
             is_solo: false,
         }
-    }
-}
-#[derive(Clone)]
-pub struct ArrivalFrame {
-    pub slug: String,
-    pub name: String,
-    pub greeting: String,
-    pub bust: Image,
-    pub progress: f32,
-    pub peek_x: f32,
-    pub peek_y: f32,
-    pub peek_w: f32,
-    pub peek_h: f32,
-    pub peek_opacity: f32,
-    pub greeting_opacity: f32,
-}
-
-struct Arrival {
-    start: Instant,
-    slug: String,
-    name: String,
-    bust: Image,
-    slot: GatheringSlot,
-}
-
-impl Arrival {
-    fn progress(&self, now: Instant) -> f32 {
-        now.saturating_duration_since(self.start).as_secs_f32() / 3.0
-    }
-    fn frame(&self, now: Instant) -> Option<ArrivalFrame> {
-        let t = self.progress(now);
-        if t >= 1.0 {
-            return None;
-        }
-        let ease = |x: f32| {
-            let x = x.clamp(0.0, 1.0);
-            x * x * (3.0 - 2.0 * x)
-        };
-        let peek = ease(t / 0.24) - ease((t - 0.75) / 0.25);
-        let peek_w = self.slot.width as f32;
-        Some(ArrivalFrame {
-            slug: self.slug.clone(),
-            name: self.name.clone(),
-            greeting: format!("Hi everyone! · {}", self.name),
-            bust: self.bust.clone(),
-            progress: t,
-            peek_x: -peek_w + (peek_w + 20.0) * peek,
-            peek_y: 22.0 - 6.0 * (PI * 3.0 * t).sin().abs() * peek,
-            peek_w,
-            peek_h: self.slot.height as f32 * ARRIVAL_BUST_FRACTION,
-            peek_opacity: peek,
-            greeting_opacity: ease((t - 0.19) / 0.14) * (1.0 - ease((t - 0.72) / 0.24)),
-        })
     }
 }
 struct Clip {
@@ -2343,7 +2242,6 @@ pub struct StageDirector {
     speaker: Option<String>,
     rotation: Vec<String>,
     solo: Option<Solo>,
-    arrival: Option<Arrival>,
     motion_images: HashMap<String, Image>,
     tx: Sender<ClipCommand>,
     rx: Receiver<ClipReply>,
@@ -2376,7 +2274,6 @@ impl StageDirector {
             speaker: None,
             rotation: vec![],
             solo: None,
-            arrival: None,
             motion_images: HashMap::new(),
             tx,
             rx,
@@ -2436,7 +2333,6 @@ impl StageDirector {
         }
         self.rig_generation += 1;
         let _ = self.tx.send(ClipCommand::ClearCache);
-        self.arrival = None;
         self.members.clear();
         self.rotation.clear();
         self.speaker = None;
@@ -2483,9 +2379,6 @@ impl StageDirector {
                 let _ = self.tx.send(ClipCommand::ClearCache);
                 self.revision += 1;
             }
-            if self.arrival.take().is_some() {
-                self.revision += 1;
-            }
             return;
         }
         if changed && !mood.still() {
@@ -2500,11 +2393,7 @@ impl StageDirector {
         }
     }
     pub fn trigger_heartbeat_now(&mut self, now: Instant) -> Option<(String, String)> {
-        if self.mood.still()
-            || self.members.is_empty()
-            || self.solo.is_some()
-            || self.arrival.is_some()
-        {
+        if self.mood.still() || self.members.is_empty() || self.solo.is_some() {
             return None;
         }
         let slug = if self.mood == StageMood::Voice {
@@ -2531,7 +2420,7 @@ impl StageDirector {
 
     /// Give the tapped member an immediate turn while preserving the current mood.
     pub fn tap_member_now(&mut self, now: Instant, slug: &str) -> Option<(String, String)> {
-        if !matches!(self.mood, StageMood::Idle | StageMood::Music) || self.arrival.is_some() {
+        if !matches!(self.mood, StageMood::Idle | StageMood::Music) {
             return None;
         }
         let member = self.members.iter().find(|member| member.slug == slug)?;
@@ -2719,10 +2608,6 @@ impl StageDirector {
             self.stop();
             self.schedule(now);
         }
-        if self.arrival.as_ref().is_some_and(|a| a.progress(now) >= 1.) {
-            self.arrival = None;
-            self.revision += 1;
-        }
         if !self.mood.still() && (now >= self.next || self.mood == StageMood::Voice) {
             self.trigger_heartbeat_now(now);
         }
@@ -2733,7 +2618,7 @@ impl StageDirector {
                 .iter()
                 .any(|m| m.slug == s.slug && character::has_rig(&m.pack_dir))
         });
-        if legacy_solo_active || self.arrival.is_some() {
+        if legacy_solo_active {
             self.revision += 1;
         }
         self.revision != before
@@ -2787,42 +2672,6 @@ impl StageDirector {
             }
         }
         m
-    }
-    pub fn trigger_arrival(
-        &mut self,
-        now: Instant,
-        member: &GatheringMember,
-        target_slot: GatheringSlot,
-        bust: Image,
-        mood: StageMood,
-    ) -> bool {
-        if mood.still() {
-            self.stop();
-            if self.arrival.take().is_some() || self.mood != mood {
-                self.revision += 1;
-            }
-            self.mood = mood;
-            return false;
-        }
-        self.stop();
-        self.arrival = Some(Arrival {
-            start: now,
-            slug: member.slug.clone(),
-            name: member.name.clone(),
-            bust,
-            slot: target_slot,
-        });
-        self.revision += 1;
-        true
-    }
-    pub fn cancel_arrival(&mut self) {
-        if self.arrival.take().is_some() {
-            self.revision += 1;
-        }
-    }
-
-    pub fn active_arrival(&self, now: Instant) -> Option<ArrivalFrame> {
-        self.arrival.as_ref()?.frame(now)
     }
 }
 
@@ -2943,29 +2792,6 @@ mod tests {
         }
     }
     #[test]
-    fn bust_keeps_stage_aspect_and_excludes_lower_body() {
-        let mut figure = DecodedRgba {
-            width: 40,
-            height: 100,
-            pixels: vec![0; 40 * 100 * 4],
-        };
-        for y in 0..100 {
-            for x in 10..30 {
-                let i = (y * 40 + x) * 4;
-                figure.pixels[i..i + 4].copy_from_slice(if y < 44 {
-                    &[255, 0, 0, 255]
-                } else {
-                    &[0, 255, 0, 255]
-                });
-            }
-        }
-        let b = extract_bust_rgba(&figure);
-        assert_eq!((b.width, b.height), (40, 44));
-        assert!(b.pixels.chunks_exact(4).any(|p| p[0] == 255));
-        assert!(b.pixels.chunks_exact(4).all(|p| p[1] == 0));
-        assert_eq!(b.pixels[3], 0);
-    }
-    #[test]
     fn director_loads_a_vignette_and_discards_its_frame_on_sleep() {
         let kit = installed_kits()
             .into_iter()
@@ -3025,7 +2851,7 @@ rect = [0, 0, 10, 10]
     }
 
     #[test]
-    fn director_rotates_one_solo_and_freezes_arrivals() {
+    fn director_rotates_one_solo_and_freezes_on_quiet_moods() {
         let now = Instant::now();
         let members = ["atlas", "nova"].map(|id| GatheringMember {
             slug: id.into(),
@@ -3055,16 +2881,10 @@ rect = [0, 0, 10, 10]
         );
         for quiet in [StageMood::Dnd, StageMood::Sleep] {
             d.sync(now, StageMood::Idle, &members, None);
-            let slot = layout_gathering(&[LayoutMember::nominal(members[0].role)])[0];
-            assert!(d.trigger_arrival(now, &members[0], slot, Image::default(), StageMood::Idle));
-            let start = d.active_arrival(now).unwrap();
-            let mid = d.active_arrival(now + Duration::from_millis(1500)).unwrap();
-            assert!(start.peek_x < 0.0 && mid.peek_x > 0.0);
-            assert_eq!(mid.peek_w, slot.width as f32);
-            assert_eq!(mid.peek_h, slot.height as f32 * ARRIVAL_BUST_FRACTION);
-            assert_eq!(mid.greeting, "Hi everyone! · atlas");
+            d.tap_member_now(now, &members[0].slug).unwrap();
+            assert!(d.active_solo().is_some());
             d.sync(now, quiet, &members, None);
-            assert!(d.active_solo().is_none() && d.active_arrival(now).is_none());
+            assert!(d.active_solo().is_none());
             assert_eq!(d.member_motion(now, &members[0], 0), MemberMotion::default());
         }
         assert_eq!(StageMood::Music.pose_state(), State::Music);
@@ -3407,20 +3227,6 @@ rect = [0, 0, 10, 10]
             director.sync(now, mood, &members, None);
             assert!(director.tap_member_now(now, "ash").is_none());
         }
-    }
-
-    #[test]
-    fn arrivals_require_a_known_away_to_home_transition() {
-        let kits = family_kits();
-        let cfg = family_config();
-        let roster = |states| PresenceRoster::from_ha_states(&states, &kits, &cfg);
-        let home = roster(json!([state("person.ash", "home", None)]));
-        for initial in [json!([]), json!([state("person.ash", "unavailable", None)])] {
-            assert_eq!(home.arrivals_since(&roster(initial)).count(), 0);
-        }
-        let away = roster(json!([state("person.ash", "not_home", None)]));
-        assert_eq!(home.arrivals_since(&away).collect::<Vec<_>>(), ["ash"]);
-        assert_eq!(home.arrivals_since(&home).count(), 0);
     }
 
     #[test]

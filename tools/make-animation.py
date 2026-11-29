@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 """Turns a directory of animation frames (frame_000.png, frame_001.png, ...) into a character's
-animation sheet (characters/README.md, "Animations") and prints its [animations.<name>] table.
+animation sheet (see `crates/character/src/lib.rs` and `.agents/skills/quack-packs-and-canvas/SKILL.md`) and prints its [animations.<name>] table.
 
 usage: make-animation.py FRAMES_DIR POSE_PNG OUT_PNG [--name NAME] [--fps 16] [--pause 0]
                          [--part NAME:FIRST:END[:PAUSE]]... [--threshold 6] [--background "#03050d"]

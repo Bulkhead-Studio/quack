@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! Unified 3-zone local auto-presence fusion engine (ADR 0029).
+//! Unified 3-zone local auto-presence fusion engine.
 //!
 //! Pure, deterministic Rust state machine fusing built-in VCNL4200 Active Force IR proximity,
 //! opt-in pulsed FMCW ultrasonic sonar, ALS dark-room detection, and optional Home Assistant
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use quack_agent::state::DeviceSettings;
 use serde::{Deserialize, Serialize};
 
-/// Declarative source kinds supported by `[[quack.presence.sources]]` (ADR 0015).
+/// Declarative source kinds supported by `[[quack.presence.sources]]` (`ARCHITECTURE.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoPresenceSourceKind {

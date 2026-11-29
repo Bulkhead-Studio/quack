@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 # home-companion-web: the web helper behind "Casa" (Home Assistant's frontend in WPE WebKit, off screen; the body imports its
 # frames over /run/home-companion-web/home-companion-web.sock). Needs the web layer of thinksmart-view-debian (WEB=1: WPE WebKit 2.54,
-# bubblewrap) and runs only while [web] enabled = true in /etc/home-companion/home-companion.toml. Layout: packaging/README.md.
+# bubblewrap) and runs only while [web] enabled = true in /etc/home-companion/home-companion.toml. Layout: packaging/INSTALL.md.
 [Unit]
 Description=Home Companion web helper (Home Assistant's frontend for "Casa")
 Wants=network-online.target
@@ -21,7 +21,7 @@ ExecCondition=+/opt/home-companion/home-companion web-url --config /etc/home-com
 # The login (as root: the configuration and the token are readable by group home-companion only): `home-companion web-login` prints the
 # hassTokens line, read once from standard input below; the file lives on tmpfs, mode 600, and is removed as soon as
 # the helper has it open. The socket: /run/home-companion-web is group home-companion-web (0750), the body's user home-companion is in that group
-# (packaging/README.md), the socket itself 0660 (UMask). WebKit's own runtime directory (D-Bus proxy, sandbox) is
+# (packaging/install.sh), the socket itself 0660 (UMask). WebKit's own runtime directory (D-Bus proxy, sandbox) is
 # in the unit's private /tmp.
 ExecStartPre=+/bin/sh -c 'set -e; umask 077; d=/run/home-companion-web; rm -f $d/home-companion-web.sock; /opt/home-companion/home-companion web-url --config /etc/home-companion/home-companion.toml > $d/url; /opt/home-companion/home-companion web-login --config /etc/home-companion/home-companion.toml > $d/login; chown home-companion-web: $d/url $d/login'
 ExecStart=/bin/sh -c 'd=/run/home-companion-web; exec 3< $d/login; rm -f $d/login; mkdir -p -m 700 "$XDG_RUNTIME_DIR"; exec /opt/home-companion/home-companion-web --token-stdin --url "$(cat $d/url)" --socket $d/home-companion-web.sock --scale 1.25 --theme dark --hidden --data-dir /var/lib/home-companion-web/data --cache-dir /var/cache/home-companion-web <&3 3<&-'

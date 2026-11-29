@@ -167,7 +167,7 @@ pub fn spawn(
         })
 }
 
-/// Pluggable multi-slot wake thread (ADR 0018): runs up to 4 concurrent `microWakeWord v2`
+/// Pluggable multi-slot wake thread: runs up to 4 concurrent `microWakeWord v2`
 /// and/or `Rustpotter` wake words via [`wakeword::WakeManager`], shares a single `MwwFrontend`
 /// across stop words, supports zero-restart atomic slot swaps, and routes `MicMode::Enroll`
 /// frames non-blockingly to the on-device enrollment worker.

@@ -256,11 +256,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("weather")
-            .with_description("Get current weather and forecast, and optionally open the Weather screen.")
+            .with_description("Get or show weather for Home or any world city, or pin/reset Home location.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["get", "show"] }
+                    "action": { "type": "string", "enum": ["get", "show", "set_location"] },
+                    "location": { "type": "string", "description": "City/place for any world weather, or 'auto' with set_location." }
                 }
             })),
     );
@@ -757,9 +758,28 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             let action = non_empty_str(&obj, "action")
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| "show".to_string());
+            let location = non_empty_str(&obj, "location");
             match action.as_str() {
-                "get" => Ok(("weather.get".into(), json!({}))),
-                "show" => Ok(("weather.show".into(), json!({}))),
+                "get" => {
+                    let mut out = Map::new();
+                    if let Some(loc) = location {
+                        out.insert("location".into(), Value::String(loc.to_string()));
+                    }
+                    Ok(("weather.get".into(), Value::Object(out)))
+                }
+                "show" => {
+                    let mut out = Map::new();
+                    if let Some(loc) = location {
+                        out.insert("location".into(), Value::String(loc.to_string()));
+                    }
+                    Ok(("weather.show".into(), Value::Object(out)))
+                }
+                "set_location" => {
+                    let loc = location.ok_or_else(|| {
+                        "weather set_location requires location".to_string()
+                    })?;
+                    Ok(("weather.set_location".into(), json!({ "location": loc })))
+                }
                 other => Err(format!("unsupported weather action '{other}'")),
             }
         }
@@ -1188,5 +1208,49 @@ mod tests {
         let r4 = rt.invoke(CallerPrincipal::FamilyVoice, &c4, a4).await;
         assert!(!r4.ok);
         assert_eq!(r4.output["code"], "quack.policy.family_safe_blocked");
+    }
+
+    #[test]
+    fn weather_facade_resolves_world_locations_and_set_location() {
+        let (c_get, a_get) = resolve_voice_facade_call(
+            "weather",
+            json!({ "action": "get", "location": "Tokyo" }),
+        )
+        .unwrap();
+        assert_eq!(c_get, "weather.get");
+        assert_eq!(a_get, json!({ "location": "Tokyo" }));
+
+        let (c_show, a_show) = resolve_voice_facade_call(
+            "weather",
+            json!({ "action": "show", "location": "Tokyo" }),
+        )
+        .unwrap();
+        assert_eq!(c_show, "weather.show");
+        assert_eq!(a_show, json!({ "location": "Tokyo" }));
+
+        let (c_default, a_default) =
+            resolve_voice_facade_call("weather", json!({ "location": "Tokyo" })).unwrap();
+        assert_eq!(c_default, "weather.show");
+        assert_eq!(a_default, json!({ "location": "Tokyo" }));
+
+        let (c_set, a_set) = resolve_voice_facade_call(
+            "weather",
+            json!({ "action": "set_location", "location": "Tokyo" }),
+        )
+        .unwrap();
+        assert_eq!(c_set, "weather.set_location");
+        assert_eq!(a_set, json!({ "location": "Tokyo" }));
+
+        let (c_auto, a_auto) = resolve_voice_facade_call(
+            "weather",
+            json!({ "action": "set_location", "location": "auto" }),
+        )
+        .unwrap();
+        assert_eq!(c_auto, "weather.set_location");
+        assert_eq!(a_auto, json!({ "location": "auto" }));
+
+        assert!(
+            resolve_voice_facade_call("weather", json!({ "action": "set_location" })).is_err()
+        );
     }
 }

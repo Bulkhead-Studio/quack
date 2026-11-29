@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-// The companion's screen in landscape (1280x800), for any character (characters/README.md), in
+// The companion's screen in landscape (1280x800), for any character (crates/character), in
 // the "quiet desk" layout. Two zones: the character's stage on the left (x 0..512),
 // never drawn over, and the desk on the right, where every screen is the same three bands: the
 // top (the time, or a page header), the middle (context cards, a page's content, the
@@ -629,7 +629,7 @@ export component CompanionWindow inherits Window {
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
-    // Automatic Portrait Mode state & 60 fps rotation settle animation (ADR 0017).
+    // Automatic Portrait Mode state & 60 fps rotation settle animation.
     out property <bool> portrait: root.width < root.height;
     in-out property <string> orientation-mode: "auto";
     in property <bool> orientation-sensor-available: true;
@@ -793,7 +793,7 @@ export component CompanionWindow inherits Window {
     in property <string> quack-wake-word-subtitle: "1 of 4 active";
     in property <bool> quack-wake-word-switchable: true;
     callback quack-wake-word-cycled();
-    // Pluggable multilingual Wake Words page & 3-tap guided enrollment overlay (ADR 0018).
+    // Pluggable multilingual Wake Words page & 3-tap guided enrollment overlay.
     in property <[WakeWordRow]> wake-words-list: [];
     in property <int> wake-words-active-count: 1;
     in property <int> wake-words-max-active: 4;
@@ -849,7 +849,7 @@ export component CompanionWindow inherits Window {
     in property <bool> gpu-renderer: false;
     in property <float> flip-debug-t: -1.0;
     in property <string> flip-debug-prev-minutes: "";
-    // ADR 0030 chime-only startup welcome & staggered main-screen entrance (`0.0..1.64 s`, `-1.0` = settled).
+    // Chime-only startup welcome & staggered main-screen entrance (`0.0..1.64 s`, `-1.0` = settled, DESIGN.md).
     in property <float> startup-t: -1.0;
     in property <float> startup-rms: 0.0;
     callback startup-dismissed();
@@ -922,7 +922,7 @@ export component CompanionWindow inherits Window {
     callback quack-companion-approve-pairing();
     callback quack-companion-deny-pairing();
     callback quack-companion-unpair-all();
-    // Auto Presence Sensing (ADR 0029).
+    // Auto Presence Sensing.
     in property <bool> quack-presence-near: false;
     in property <string> quack-presence-zone: "Room";
     in property <string> quack-presence-glance-label: "";
@@ -944,7 +944,7 @@ export component CompanionWindow inherits Window {
     callback quack-presence-ultrasonic-pet-pause-changed(bool);
     callback quack-presence-empty-sleep-secs-changed(int);
     callback quack-presence-glance-action-clicked();
-    // Project Quack Play Library & Interactive Canvas Stage (ADR 0028).
+    // Project Quack Play Library & Interactive Canvas Stage.
     in property <[CanvasLibraryCard]> quack-play-cards: [];
     callback quack-play-open-pack(string);
     callback quack-play-toggle-pin(string);
@@ -995,16 +995,6 @@ export component CompanionWindow inherits Window {
     // Camera live streaming green dot (invisible when false) & 2-second shutter toast pill (Wave 2 camera_ui.rs).
     in property <[FamilySprite]> family-sprites: [];
     in-out property <string> stage-tap-pending: "";
-    in property <bool> stage-arrival-active: false;
-    in property <image> stage-arrival-bust;
-    in property <string> stage-arrival-greeting: "";
-    in property <float> stage-arrival-x: 0;
-    in property <float> stage-arrival-y: 0;
-    in property <float> stage-arrival-w: 0;
-    in property <float> stage-arrival-h: 0;
-    in property <float> stage-arrival-opacity: 0;
-    in property <float> stage-arrival-greeting-opacity: 0;
-    in property <string> stage-arrival-member: "";
     in property <[MintPresence]> home-people: [];
     in property <[MintRoom]> home-rooms: [];
     in-out property <string> home-room: "";
@@ -1921,29 +1911,9 @@ export component CompanionWindow inherits Window {
         members: root.family-sprites;
         still: root.is-night || root.still;
         night: root.night-home;
-        arrival-member: root.stage-arrival-member;
+        orient-snapping: root.orient-snapping;
         member-tapped(id) => {
             root.stage-tap-pending = id;
-        }
-    }
-    if root.stage-arrival-active: Rectangle {
-        z: 1000;
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-        background: transparent;
-        Image {
-            x: root.stage-arrival-x * 1px; y: root.stage-arrival-y * 1px;
-            width: root.stage-arrival-w * 1px; height: root.stage-arrival-h * 1px;
-            source: root.stage-arrival-bust; image-fit: fill; opacity: root.stage-arrival-opacity;
-        }
-        if root.stage-arrival-greeting-opacity > 0: Rectangle {
-            x: root.stage-arrival-x * 1px; y: root.stage-arrival-y * 1px + root.stage-arrival-h * 1px + 8px;
-            width: min(208px, max(126px, root.stage-arrival-w * 1px)); height: 32px; border-radius: 16px;
-            background: Theme.surface-2; border-width: 1px; border-color: Theme.line;
-            opacity: root.stage-arrival-greeting-opacity;
-            Text { width: parent.width - 12px; height: parent.height; text: root.stage-arrival-greeting; color: Theme.text; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
         }
     }
     // Shade the already-composited sprites as one stage, behind the clock and props.
@@ -2211,7 +2181,7 @@ export component CompanionWindow inherits Window {
         property <length> card-w: min(640px, root.desk-width - 80px);
         property <bool> lp-armed: false;
         property <bool> clock-gesture-moved: false;
-        // Staggered spring-out entrance choreography from the ADR 0030 startup welcome (1.14..1.64 s).
+        // Staggered spring-out entrance choreography from the chime-only startup welcome (1.14..1.64 s, DESIGN.md).
         property <bool> boot-anim: root.startup-t >= 0.0 && root.startup-t < 1.64 && !root.still && !root.is-night;
         property <float> boot-eyebrow-raw: clamp((root.startup-t - 1.14) / 0.30, 0.0, 1.0);
         property <float> boot-eyebrow: self.boot-anim
@@ -5399,7 +5369,7 @@ export component CompanionWindow inherits Window {
 
     // ---- Link Home Assistant (Settings → Home Assistant, or the first start without a token).
     // The code opens Home Assistant's authorisation page on the phone; once confirmed there, the
-    // body gets its tokens (design.md section 8, crates/home-companion/src/ha/link.rs).
+    // body gets its tokens (crates/home-companion/src/ha/link.rs).
     if root.desk && root.desk-page == "setup": Rectangle {
         Text {
             x: Grid.col-x;
@@ -6872,7 +6842,7 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Guided 3-tap On-Device Wake Word Enrollment Overlay (ADR 0018).
+    // ---- Guided 3-tap On-Device Wake Word Enrollment Overlay.
     if root.wake-enroll-open: QuackWakeEnrollOverlay {
         width: root.width;
         height: root.height;
@@ -6993,7 +6963,7 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Auto Presence & Auto-Wake Setup overlay (ADR 0029) ----
+    // ---- Auto Presence & Auto-Wake Setup overlay ----
     if root.quack-presence-setup-open: QuackPresenceSetupOverlay {
         x: 0;
         y: 0;
@@ -7386,7 +7356,7 @@ export component CompanionWindow inherits Window {
         title: root.mic-hud-text;
     }
 
-    // ---- ADR 0030 chime-only Pure Monolith Duck startup welcome (0.00..1.24 s).
+    // ---- Chime-only Pure Monolith Duck startup welcome (0.00..1.24 s, DESIGN.md).
     if root.startup-t >= 0.0 && root.startup-t < 1.24 && !root.still && !root.is-night: QuackStartupOverlay {
         x: 0px;
         y: 0px;

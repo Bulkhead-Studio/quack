@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 //! Pure-Rust Pulsed FMCW Ultrasonic Sonar DSP engine, `MixBus` probe emitter,
-//! and deterministic [`RoomEchoSimulator`] (ADR 0029).
+//! and deterministic [`RoomEchoSimulator`].
 //!
 //! Emits 20 ms Hann-windowed linear FM chirps (`18.5–21.5 kHz`, configurable
 //! `17.5–22.0 kHz`) at 6–8% duty cycle (`250 ms` default period) and runs a

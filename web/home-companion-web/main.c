@@ -4,7 +4,7 @@
 // home-companion-web: Home Assistant's frontend in WPE WebKit, rendered off screen. Each frame is a dma-buf for the
 // body (home-companion) to show. See README.md.
 //
-// With --socket PATH the helper listens on the protocol's socket (web/PROTOCOL.md) and the body takes the
+// With --socket PATH the helper listens on the protocol's socket (`crates/webview-proto`) and the body takes the
 // frames. While no body is connected (and without --socket), a local consumer stands in for it: it
 // "presents" each frame at once (paced at 60 Hz) and releases the previous buffer. Control is also line
 // based on standard input (show, hide, load, png, ...).

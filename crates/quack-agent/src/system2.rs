@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Declarative pluggable `System2Provider` engine (ADR 0015 & ADR 0028).
+//! Declarative pluggable `System2Provider` engine (`ARCHITECTURE.md`, `DECISIONS.md`).
 //!
 //! Provides bounded, role-routed async System-2 generation across Gemini, OpenAI-compatible,
 //! Anthropic, custom HTTP plugins, and deterministic offline fixtures with SSRF protection,
@@ -9,7 +9,6 @@
 //! throttling, and deterministic `check_family_safe` pre/post filtering.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -213,120 +212,26 @@ pub trait System2Provider: Send + Sync {
     async fn generate(&self, req: &System2Request) -> Result<System2Response, System2Error>;
 }
 
-fn is_blocked_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
-    let o = v4.octets();
-    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
-    let is_unspecified = v4.is_unspecified() || o[0] == 0;
-    if is_unspecified || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() || is_cgnat {
-        return true;
-    }
-    if v4.is_loopback() && !allow_loopback {
-        return true;
-    }
-    false
-}
-
-fn is_blocked_ipv6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
-    if v6.is_loopback() {
-        return !allow_loopback;
-    }
-    if v6.is_unspecified() {
-        return true;
-    }
-    if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-        return is_blocked_ipv4(mapped, allow_loopback);
-    }
-    let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
-    is_link_local || v6.is_multicast()
-}
-
 /// Validate a provider URL against SSRF, env-interpolation, control-char, and credential-leak rules.
 pub fn validate_provider_url(raw: &str, allow_loopback: bool) -> Result<reqwest::Url, System2Error> {
-    if raw.chars().any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control()) {
-        return Err(System2Error::SsrfBlocked(
-            "control characters are forbidden in provider URL".into(),
-        ));
-    }
-    if raw.contains("${") {
-        return Err(System2Error::SsrfBlocked(
-            "environment variable placeholders are forbidden in URLs".into(),
-        ));
-    }
-    let trimmed = raw.trim();
-    let url = reqwest::Url::parse(trimmed)
-        .map_err(|_| System2Error::InvalidConfig("invalid provider URL".into()))?;
-
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(System2Error::SsrfBlocked(format!(
-            "unsupported URL scheme '{}'",
-            url.scheme()
-        )));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(System2Error::SsrfBlocked(
-            "embedded URL userinfo credentials are forbidden".into(),
-        ));
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err(System2Error::SsrfBlocked(
-            "query strings and fragments are forbidden in base provider URLs".into(),
-        ));
-    }
-
-    let host_str = url
-        .host_str()
-        .ok_or_else(|| System2Error::InvalidConfig("provider URL missing host".into()))?;
-    let clean_host = host_str
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
-
-    let is_loopback = if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(v4) => {
-                if is_blocked_ipv4(v4, allow_loopback) {
-                    return Err(System2Error::SsrfBlocked(
-                        "blocked IPv4 target address".into(),
-                    ));
-                }
-                v4.is_loopback()
-            }
-            IpAddr::V6(v6) => {
-                if is_blocked_ipv6(v6, allow_loopback) {
-                    return Err(System2Error::SsrfBlocked(
-                        "blocked IPv6 target address".into(),
-                    ));
-                }
-                v6.is_loopback()
-                    || v6
-                        .to_ipv4_mapped()
-                        .or_else(|| v6.to_ipv4())
-                        .is_some_and(|v4| v4.is_loopback())
-            }
-        }
-    } else {
-        let lower = clean_host.to_ascii_lowercase();
-        if lower == "metadata.google.internal" || lower.ends_with(".internal") {
-            return Err(System2Error::SsrfBlocked(
-                "internal metadata hostnames are blocked".into(),
-            ));
-        }
-        let domain_loopback = lower == "localhost" || lower.ends_with(".localhost");
-        if domain_loopback && !allow_loopback {
-            return Err(System2Error::SsrfBlocked(
-                "loopback host is blocked when allow_loopback is false".into(),
-            ));
-        }
-        domain_loopback
+    let policy = crate::security::SsrfPolicy {
+        scheme: if allow_loopback {
+            crate::security::HttpSchemePolicy::HttpsOrLoopbackHttp
+        } else {
+            crate::security::HttpSchemePolicy::HttpsOnly
+        },
+        allow_loopback,
+        allow_private_lan: true,
+        allow_cgnat: false,
+        allow_query_or_fragment: false,
+        block_local_tld: false,
+        block_internal_tld: true,
+        block_env_placeholders: true,
     };
-
-    if url.scheme() == "http" && !(allow_loopback && is_loopback) {
-        return Err(System2Error::SsrfBlocked(
-            "plain http:// is only allowed for loopback when allow_loopback is true".into(),
-        ));
-    }
-
-    Ok(url)
+    crate::security::validate_ssrf_url(raw, policy).map_err(|err| match err {
+        crate::security::SsrfError::InvalidUrl(msg) => System2Error::InvalidConfig(msg),
+        crate::security::SsrfError::Blocked(msg) => System2Error::SsrfBlocked(msg),
+    })
 }
 
 fn resolve_api_key_env(spec: &str) -> Result<String, System2Error> {

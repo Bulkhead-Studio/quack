@@ -138,6 +138,7 @@ const ALLOWED_COMPANION_TOOLS: &[&str] = &[
     "link.set_shared_albums",
     "weather.get",
     "weather.show",
+    "weather.set_location",
     "events.recent",
 ];
 
@@ -3707,14 +3708,7 @@ fn now_epoch_u64() -> u64 {
         .as_secs()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
+use crate::security::{constant_time_eq, sha256_hex};
 
 fn csprng_bytes(len: usize) -> Result<Vec<u8>, String> {
     let mut buf = vec![0u8; len];
@@ -3748,17 +3742,6 @@ fn csprng_6digit_code() -> Result<String, String> {
             return Ok(format!("{:03} {:03}", code / 1000, code % 1000));
         }
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {

@@ -294,7 +294,7 @@ pub struct PromptContextSnapshot {
     pub active_canvas: Option<String>,
     #[serde(default)]
     pub locale: LocaleConfig,
-    /// Optional ISO-639-1 spoken language hint from the triggering wake word (ADR 0018).
+    /// Optional ISO-639-1 spoken language hint from the triggering wake word.
     #[serde(default)]
     pub wake_language_hint: Option<String>,
 }

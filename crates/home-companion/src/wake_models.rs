@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Post-install pluggable wake-word model discovery and multi-slot resolution (ADR 0018).
+//! Post-install pluggable wake-word model discovery and multi-slot resolution.
 //!
 //! Scans user-writable `<state_dir>/wakewords/`, system `/opt/home-companion/wakewords/`
 //! (or `<character_dir>/../../wakewords/`), and `<character_dir>/wakeword/` for BOTH:
@@ -239,7 +239,7 @@ pub fn discover_wake_models(
 }
 
 /// Discover all valid installed wake-word models and apply declarative `[[quack.wake.models]]`
-/// entries and metadata overrides (ADR 0018).
+/// entries and metadata overrides.
 pub fn discover_wake_models_with_config(
     state_dir: &Path,
     character_dir: &Path,

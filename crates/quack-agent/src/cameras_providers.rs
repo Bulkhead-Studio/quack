@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 //! Declarative multi-source camera providers, aggregator/deduplication, and SQLite preset store
-//! (ADR 0015).
+//! (`ARCHITECTURE.md`).
 //!
 //! Public OSS core ships only open, standard protocol providers (`rtsp`, `home_assistant`,
 //! `go2rtc`, and the generic `http_plugin` v1 contract). Third-party bridges (Scrypted, Frigate,
@@ -11,7 +11,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -576,7 +575,7 @@ impl fmt::Debug for HaCameraAuth {
     }
 }
 
-/// Pluggable camera source contract (ADR 0015).
+/// Pluggable camera source contract.
 #[async_trait]
 pub trait CameraProvider: Send + Sync {
     fn provider_id(&self) -> &str;
@@ -675,74 +674,22 @@ fn new_http_client() -> Client {
         .unwrap_or_else(|_| Client::new())
 }
 
-fn ipv6_to_ipv4_mapped(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
-    match v6.segments() {
-        [0, 0, 0, 0, 0, 0xffff, hi, lo] => {
-            let [a, b] = hi.to_be_bytes();
-            let [c, d] = lo.to_be_bytes();
-            Some(std::net::Ipv4Addr::new(a, b, c, d))
-        }
-        _ => None,
-    }
-}
-
-fn parse_url_host_ip(host: &str) -> Option<IpAddr> {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    bare.parse::<IpAddr>().ok()
-}
-
-fn is_forbidden_plugin_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified()
-                || v4.octets()[0] == 0
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || (!allow_loopback && v4.is_loopback())
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = ipv6_to_ipv4_mapped(v6) {
-                return is_forbidden_plugin_ip(IpAddr::V4(v4), allow_loopback);
-            }
-            let seg0 = v6.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_unspecified()
-                || is_link_local
-                || v6.is_multicast()
-                || (!allow_loopback && v6.is_loopback())
-        }
-    }
-}
-
 fn url_is_loopback(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    if let Some(ip) = parse_url_host_ip(host) {
-        return match ip {
-            IpAddr::V4(v4) => v4.is_loopback(),
-            IpAddr::V6(v6) => {
-                v6.is_loopback() || ipv6_to_ipv4_mapped(v6).is_some_and(|v4| v4.is_loopback())
-            }
-        };
-    }
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    lower == "localhost" || lower.ends_with(".localhost")
+    url.host_str().is_some_and(crate::security::is_loopback_host)
 }
 
 fn is_safe_plugin_http_target(url: &Url, allow_loopback: bool) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
+    let policy = crate::security::SsrfPolicy {
+        scheme: crate::security::HttpSchemePolicy::HttpAndHttps,
+        allow_loopback,
+        allow_private_lan: true,
+        allow_cgnat: true,
+        allow_query_or_fragment: true,
+        block_local_tld: false,
+        block_internal_tld: false,
+        block_env_placeholders: false,
     };
-    if let Some(ip) = parse_url_host_ip(host) {
-        return !is_forbidden_plugin_ip(ip, allow_loopback);
-    }
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    !lower.is_empty()
-        && (allow_loopback || (lower != "localhost" && !lower.ends_with(".localhost")))
+    crate::security::validate_parsed_ssrf_url(url, policy).is_ok()
 }
 
 fn same_http_origin(a: &Url, b: &Url) -> bool {

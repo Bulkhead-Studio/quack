@@ -149,9 +149,9 @@ public internet) while defending against realistic in-home and software threats:
   `canonicalize()`. Subprocess helpers use argv arrays (no shell interpolation) and reject control
   characters (`\r`, `\n`, `\0`) in headers and URLs.
 - **Supply-chain verification:**
-  Release builds use `cargo --locked`; third-party binaries (`btproxy`, `mediamtx`, Vosk models)
-  verify pinned SHA-256 digests; `tools/check-private.sh` and `tools/check-spdx.sh` gate commits and
-  bundles against leaked keys, private IPs, and household data.
+  Release builds use `cargo --locked`; third-party binaries (`btproxy`, `mediamtx`, release bundle
+  `SHA256SUMS`) verify pinned SHA-256 digests; `tools/check-private.sh` and `tools/check-spdx.sh`
+  gate commits and bundles against leaked keys, private IPs, and household data.
 
 ---
 

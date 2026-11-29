@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Power-loss durable file persistence and encrypted `.quack-backup` engine (ADR 0026).
+//! Power-loss durable file persistence and encrypted `.quack-backup` engine (`DECISIONS.md`).
 //!
 //! Provides:
 //! - [`write_file_atomic_durable`] and [`write_file_atomic_durable_with_bak`] (`write_all` ->
@@ -207,14 +207,7 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
+use crate::security::sha256_hex;
 
 fn append_suffix(path: &Path, suffix: &str) -> io::Result<PathBuf> {
     let name = path.file_name().ok_or_else(|| {

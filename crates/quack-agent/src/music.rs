@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Declarative, abstract, pluggable music provider architecture (ADR 0015 / ADR 0016).
+//! Declarative, abstract, pluggable music provider architecture (`ARCHITECTURE.md` / `DECISIONS.md`).
 //!
 //! Supports:
 //! - **Spotify**: native Spotify Connect Zeroconf (`_spotify-connect._tcp`) same-Wi-Fi zero-login
@@ -686,7 +686,7 @@ pub struct NowPlayingState {
     pub clock_confidence: ClockConfidence,
 }
 
-/// Narrow, testable async provider trait (ADR 0015 / ADR 0016).
+/// Narrow, testable async provider trait.
 #[async_trait]
 pub trait MusicProvider: Send + Sync {
     fn id(&self) -> &str;

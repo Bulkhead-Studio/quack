@@ -13,12 +13,12 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Rust-1.85%2B-dab46e?style=flat-square&logo=rust&logoColor=efe9df&labelColor=0e1016" alt="Rust 1.85+" /></a>
-  <a href="DESIGN.md"><img src="https://img.shields.io/badge/UI-Slint_60_fps-efe9df?style=flat-square&labelColor=0e1016" alt="Slint 60 fps UI" /></a>
-  <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Linux-ARM64-efe9df?style=flat-square&logo=linux&logoColor=efe9df&labelColor=0e1016" alt="Linux ARM64" /></a>
-  <a href="ETHOS.md"><img src="https://img.shields.io/badge/Local--First-Zero_Cloud_Lock--In-82cfa9?style=flat-square&labelColor=0e1016" alt="Local-First, Zero Cloud Lock-In" /></a>
-  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-SECURITY.md-82cfa9?style=flat-square&labelColor=0e1016" alt="Security Architecture" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-efe9df?style=flat-square&labelColor=0e1016" alt="GPL-3.0-or-later License" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Rust-1.85%2B-efe9df?style=flat-square&logo=rust&logoColor=efe9df&labelColor=101116" alt="Rust 1.85+" /></a>
+  <a href="DESIGN.md"><img src="https://img.shields.io/badge/UI-Slint_60_fps-efe9df?style=flat-square&labelColor=101116" alt="Slint 60 fps UI" /></a>
+  <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Linux-ARM64-efe9df?style=flat-square&logo=linux&logoColor=efe9df&labelColor=101116" alt="Linux ARM64" /></a>
+  <a href="ETHOS.md"><img src="https://img.shields.io/badge/Local--First-Zero_Cloud_Lock--In-6ec49c?style=flat-square&labelColor=101116" alt="Local-First, Zero Cloud Lock-In" /></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-SECURITY.md-6ec49c?style=flat-square&labelColor=101116" alt="Security Architecture" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-efe9df?style=flat-square&labelColor=101116" alt="GPL-3.0-or-later License" /></a>
 </p>
 
 ---
@@ -64,7 +64,7 @@ Build ARM64 release: `cargo build --release --target aarch64-unknown-linux-gnu -
 
 ## Agent-First Knowledge Map (No Prose `docs/`)
 
-Code, Rust schemas, `brand/tokens.json`, and `boards/*.toml` are the source of truth for *how* Quack works. Everything non-inferable lives in five thin root files and on-demand skills:
+Code, Rust schemas, `brand/tokens.json`, and `os/boards/*` are the source of truth for *how* Quack works. Everything non-inferable lives in five thin root files and on-demand skills:
 
 | Path | Role |
 |---|---|
@@ -89,7 +89,7 @@ Project Quack forks and evolves Andrea Mattera's [**`m0s4ik/home-companion`**](h
 
 - **Project Quack & `home-companion`:** [**GPL-3.0-or-later**](LICENSE).
 - **Reference Character (`characters/alfred`):** CC0-1.0 (see [`characters/alfred/stopword/README.md`](characters/alfred/stopword/README.md) for the upstream non-commercial Piper dataset note on `basta`/`stop_alfred`).
-- **Core OSS Components:** Slint (GPL-3.0), UxPlay (GPL-3.0), femtovg (MIT/Apache-2.0), Vosk (Apache-2.0), TensorFlow Lite Micro (Apache-2.0), `btproxy`, and modular `adk-rust` crates.
+- **Core OSS Components:** Slint (GPL-3.0), femtovg (MIT/Apache-2.0), WPE WebKit, UxPlay (GPL-3.0), TensorFlow Lite Micro (Apache-2.0) + Rustpotter (pluggable wakeword), `btproxy`, MediaMTX, and modular `adk-rust` + `tokio-tungstenite`/`rustls` voice crates.
 
 <p align="center">
   <picture>

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Native music receivers & frictionless LAN OAuth callback server (ADR 0016).
+//! Native music receivers & frictionless LAN OAuth callback server.
 //!
 //! - [`SpotifyConnectSupervisor`]: opt-in `librespot` v0.8.0 child supervisor (`--backend pipe`,
 //!   `--format S16`, `--zeroconf-backend avahi`, `--onevent`) feeding raw 44.1 kHz S16LE stereo

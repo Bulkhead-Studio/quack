@@ -5879,7 +5879,7 @@ export component QuackSettingsPage inherits Rectangle {
     }
 }
 
-// ---- 5. Pluggable Multilingual Wake Words Manager & 3-Tap On-Device Recorder (ADR 0018) ----
+// ---- 5. Pluggable Multilingual Wake Words Manager & 3-Tap On-Device Recorder ----
 
 export struct WakeWordRow {
     id: string,
@@ -6685,7 +6685,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
     }
 }
 
-// ---- 6. Auto Presence Approach Glance Pill & Setup Overlay (ADR 0029) ----
+// ---- 6. Auto Presence Approach Glance Pill & Setup Overlay ----
 
 export component QuackApproachGlancePill inherits Rectangle {
     in property <string> label: "";
@@ -7220,7 +7220,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
     }
 }
 
-// Chime-only Pure Monolith Duck startup welcome overlay (ADR 0030, DESIGN.md).
+// Chime-only Pure Monolith Duck startup welcome overlay (DESIGN.md).
 // Drives the Pure Ivory silhouette + soft ambient radial aura + title-case `Quack`
 // across 0.00..1.24 s using center-anchored geometry (100% GPU & software-renderer parity),
 // then clears cleanly as the staggered main-screen elements spring into place.

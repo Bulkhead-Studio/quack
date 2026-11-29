@@ -134,7 +134,7 @@ pub struct QuackCfg {
     /// Declarative System-2 reasoning and Canvas providers (`[quack.system2]`).
     #[serde(default)]
     pub system2: quack_agent::system2::System2Config,
-    /// Declarative board orientation & accelerometer profile (`[quack.orientation]`, ADR 0013/0017).
+    /// Declarative board orientation & accelerometer profile (`[quack.orientation]`).
     pub orientation: crate::ui::orientation::BoardOrientationProfile,
     /// Declarative pluggable multi-slot wake-word configuration (`[quack.wake]` + `[[quack.wake.models]]`).
     pub wake: QuackWakeCfg,
@@ -149,7 +149,7 @@ pub struct QuackCfg {
     pub weather: quack_agent::WeatherConfig,
 }
 
-/// Declarative pluggable wake-word settings (`[quack.wake]`, ADR 0018).
+/// Declarative pluggable wake-word settings (`[quack.wake]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct QuackWakeCfg {

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
-# home-companion on the ThinkSmart View (thinksmart-view-debian). Layout: packaging/README.md.
+# home-companion on the ThinkSmart View (thinksmart-view-debian). Layout: packaging/INSTALL.md.
 # First version (M1): no automatic rollback yet (M2b).
 [Unit]
 Description=Home Companion (voice satellite and screen)

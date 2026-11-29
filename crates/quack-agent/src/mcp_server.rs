@@ -237,16 +237,7 @@ fn is_peer_allowed(peer_ip: IpAddr, allow_ips: &[IpAddr], has_bearer_token: bool
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
-}
+use crate::security::constant_time_eq;
 
 pub async fn serve_http_with_options(
     runtime: Arc<QuackRuntime>,

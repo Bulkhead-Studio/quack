@@ -12,7 +12,7 @@
 #   ./install.sh --uninstall [--purge]
 #
 # Idempotent: run it again (or a newer bundle's) to upgrade; the configuration in /etc/home-companion and
-# the state in /var/lib/home-companion* are kept, the services restarted. Layout: packaging/README.md.
+# the state in /var/lib/home-companion* are kept, the services restarted. Layout: packaging/INSTALL.md.
 # The device must already be on the network (Wi-Fi is set when the system image is built).
 set -eu
 

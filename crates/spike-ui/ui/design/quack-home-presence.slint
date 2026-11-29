@@ -44,10 +44,9 @@ component FamilyMember inherits Rectangle {
     in property <FamilySprite> member;
     in property <bool> still: false;
     in property <bool> night: false;
+    in property <bool> orient-snapping: false;
     in property <bool> show-name: false;
-    in property <string> arrival-member: "";
     callback tapped(string);
-    property <bool> arrival-hidden: root.arrival-member == root.member.id;
 
     // Flipped one frame after creation so the entrance animates (initial values never do).
     property <bool> entered: false;
@@ -61,17 +60,38 @@ component FamilyMember inherits Rectangle {
         ? (root.member.h * self.active-sprite.width / self.active-sprite.height)
         : root.member.w;
 
+    // Smoothly glide slot layout changes & entrance rise without smearing Rust's
+    // 60 fps procedural motion (`dx`/`dy`) or animating during `still`/`night`/`orient-snapping`.
+    property <length> anim-left: root.member.left;
+    property <length> anim-top: root.member.top;
+    property <length> enter-dy: root.shown ? 0px : (root.show-name ? 0px : 18px);
+
+    animate anim-left {
+        duration: (root.still || root.night || root.orient-snapping) ? 0ms : 380ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate anim-top {
+        duration: (root.still || root.night || root.orient-snapping) ? 0ms : 380ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate enter-dy {
+        duration: (root.still || root.night) ? 0ms : 340ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
     // The feet remain planted while the pose squashes and stretches. Do not animate these
     // geometry values: Rust supplies the 60 fps procedural motion frames directly.
     width: self.natural-w * root.member.sx;
     height: root.member.h * root.member.sy;
-    x: root.member.left + root.member.dx * 1px + (root.member.w - self.width) / 2;
-    y: root.member.top + root.member.dy * 1px + root.member.h - self.height
-        + (root.shown ? 0px : root.show-name ? 0px : 18px);
+    x: root.anim-left + root.member.dx * 1px + (root.member.w - self.width) / 2;
+    y: root.anim-top + root.member.dy * 1px + root.member.h - self.height + root.enter-dy;
     z: root.member.z-order;
     opacity: root.shown ? 1.0 : 0.0;
 
-    animate opacity { duration: (root.still || root.night) ? 0ms : 320ms; easing: ease-out; }
+    animate opacity {
+        duration: (root.still || root.night) ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
 
     Timer {
         interval: 16ms;
@@ -88,13 +108,12 @@ component FamilyMember inherits Rectangle {
         width: parent.width;
         height: parent.height;
         source: root.active-sprite;
-        visible: !root.arrival-hidden;
         image-fit: fill;
         image-rendering: smooth;
         accessible-role: image;
         accessible-label: "stage-sprite:" + root.member.id;
     }
-    if !root.still && !root.night && !root.arrival-hidden: TouchArea {
+    if !root.still && !root.night: TouchArea {
         x: 0;
         y: 0;
         width: parent.width;
@@ -121,8 +140,8 @@ export component QuackFamilyStage inherits Rectangle {
     in property <[FamilySprite]> members: [];
     in property <bool> still: false;
     in property <bool> night: false;
+    in property <bool> orient-snapping: false;
     in property <bool> show-names: false;
-    in property <string> arrival-member: "";
     callback member-tapped(string);
     // Keep in sync with Rust's exit delay before dropping a `leaving` member.
     out property <duration> exit-ms: (root.still || root.night) ? 0ms : 320ms;
@@ -135,8 +154,8 @@ export component QuackFamilyStage inherits Rectangle {
         member: m;
         still: root.still;
         night: root.night;
+        orient-snapping: root.orient-snapping;
         show-name: root.show-names;
-        arrival-member: root.arrival-member;
         tapped(id) => { root.member-tapped(id); }
     }
 }

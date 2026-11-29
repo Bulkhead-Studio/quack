@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Pluggable, multi-engine, multi-language wake-word architecture (ADR 0015 & ADR 0018).
+//! Pluggable, multi-engine, multi-language wake-word architecture (`ARCHITECTURE.md`).
 //!
 //! Supports up to [`MAX_ACTIVE_WAKE_WORDS`] (4) simultaneous wake words/languages across
 //! neural `microWakeWord v2` (`.tflite` with a single shared `MwwFrontend`) and on-device
@@ -23,7 +23,7 @@ use crate::rustpotter_ref::{
 use crate::window::{Rules, SlidingWindow};
 use crate::{DetectorConfig, Error, FEATURES, Model, SAMPLE_RATE, Stats};
 
-/// Hard cap on simultaneously active wake words / languages (ADR 0018).
+/// Hard cap on simultaneously active wake words / languages.
 pub const MAX_ACTIVE_WAKE_WORDS: usize = 4;
 
 const MIN_AUTO_ARENA: usize = 32 * 1024;
@@ -159,7 +159,7 @@ pub trait WakeDetectorGroup: Send {
     }
 }
 
-/// Pluggable wake engine factory (ADR 0015).
+/// Pluggable wake engine factory.
 pub trait WakeEngine: Send + Sync {
     fn kind(&self) -> WakeEngineKind;
     fn build_group(&self, slots: &[WakeSlotSpec]) -> Result<Box<dyn WakeDetectorGroup>, Error>;

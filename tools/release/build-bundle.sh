@@ -4,7 +4,7 @@
 #
 # Builds the release bundle home-companion-<version>-arm64.tar.gz: the binaries cross-built for arm64 and
 # stripped, the character, the locales, the systemd units, the firewall and udev files, install.sh and the
-# licences, in one tree that install.sh installs on the device (packaging/README.md).
+# licences, in one tree that install.sh installs on the device (packaging/INSTALL.md).
 #
 #   tools/release/build-bundle.sh <version> [out-dir]        # out-dir defaults to out/release
 #

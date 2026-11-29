@@ -1663,10 +1663,51 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .get("morning_weather_dwell_secs")
                             .and_then(Value::as_u64)
                             .map(|v| v.min(u32::MAX as u64) as u32),
+                        weather_location_name: args
+                            .get("weather_location_name")
+                            .and_then(Value::as_str)
+                            .map(String::from),
+                        weather_latitude: args
+                            .get("weather_latitude")
+                            .and_then(Value::as_f64),
+                        weather_longitude: args
+                            .get("weather_longitude")
+                            .and_then(Value::as_f64),
+                        weather_fahrenheit: args
+                            .get("weather_fahrenheit")
+                            .and_then(Value::as_bool),
+                        weather_location_clear: args
+                            .get("weather_location_clear")
+                            .and_then(Value::as_bool),
                     };
+                    let weather_location_dirty = patch.weather_location_clear == Some(true)
+                        || patch.weather_location_name.is_some()
+                        || patch.weather_latitude.is_some()
+                        || patch.weather_longitude.is_some()
+                        || patch.weather_fahrenheit.is_some();
                     let screensaver_scheduler_dirty = patch.screensaver_on_this_day.is_some()
                         || patch.screensaver_album_mix.is_some();
                     let updated = c.settings.patch(patch).map_err(tool_err)?;
+                    if weather_location_dirty {
+                        match (updated.weather_latitude, updated.weather_longitude) {
+                            (Some(latitude), Some(longitude)) => {
+                                c.weather.set_home_override(Some(
+                                    crate::weather::DiscoveredLocation {
+                                        latitude,
+                                        longitude,
+                                        location_name: updated
+                                            .weather_location_name
+                                            .clone()
+                                            .unwrap_or_else(|| "Home".to_string()),
+                                        fahrenheit: updated.weather_fahrenheit.unwrap_or(false),
+                                    },
+                                ));
+                            }
+                            _ => {
+                                c.weather.set_home_override(None);
+                            }
+                        }
+                    }
                     if updated.focus_mode.is_sleep() {
                         c.canvas.suppress_for_sleep();
                     }
@@ -1759,6 +1800,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 props.insert("morning_weather_start_hour".into(), json!({ "type": "integer", "description": "Inclusive local start hour for Morning Weather reveals (0..23)." }));
                 props.insert("morning_weather_end_hour".into(), json!({ "type": "integer", "description": "Exclusive local end hour for Morning Weather reveals (0..23)." }));
                 props.insert("morning_weather_dwell_secs".into(), json!({ "type": "integer", "description": "Auto-dismiss dwell seconds for Morning Weather reveals (5..180)." }));
+                props.insert("weather_location_name".into(), json!({ "type": "string", "description": "Persistent pinned Home weather location display name." }));
+                props.insert("weather_latitude".into(), json!({ "type": "number", "description": "Persistent pinned Home weather latitude (-90..90)." }));
+                props.insert("weather_longitude".into(), json!({ "type": "number", "description": "Persistent pinned Home weather longitude (-180..180)." }));
+                props.insert("weather_fahrenheit".into(), json!({ "type": "boolean", "description": "Override weather temperature unit (true = °F, false = °C)." }));
+                props.insert("weather_location_clear".into(), json!({ "type": "boolean", "description": "When true, clear the pinned Home weather location back to automatic discovery." }));
             }
             schema
         }));
@@ -5595,11 +5641,40 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "weather.get",
-            "Read current cached weather conditions and forecast, optionally opening the Weather screen.",
+            "Read Home weather or fetch live weather for any world city/place, optionally opening the Weather screen.",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
                     let open = args.get("open").and_then(Value::as_bool).unwrap_or(false);
+                    let location = args
+                        .get("location")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+
+                    if let Some(loc) = location {
+                        let unit_pref = c.settings.get().weather_fahrenheit;
+                        let (place, snap) = crate::weather::fetch_weather_for_place(&loc, unit_pref)
+                            .await
+                            .map_err(tool_err)?;
+                        if open {
+                            c.weather.set_presented_snapshot(Some(snap.clone()));
+                            c.settings.set_active_app("weather").map_err(tool_err)?;
+                        }
+                        let mut out = json!({
+                            "available": true,
+                            "location": place.display_name,
+                            "is_home": false,
+                            "weather": snap,
+                        });
+                        if open && let Some(obj) = out.as_object_mut() {
+                            obj.insert("opened".into(), json!(true));
+                        }
+                        return Ok(out);
+                    }
+
+                    c.weather.clear_presented_snapshot();
                     match c.weather.snapshot() {
                         Some(snap) => {
                             if open {
@@ -5609,6 +5684,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 .map_err(|e| tool_err(e.to_string()))?;
                             if let Some(obj) = val.as_object_mut() {
                                 obj.insert("available".into(), json!(true));
+                                obj.insert("is_home".into(), json!(true));
                                 if open {
                                     obj.insert("opened".into(), json!(true));
                                 }
@@ -5624,6 +5700,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
+                "location": {
+                    "type": "string",
+                    "description": "Optional city or place name anywhere in the world; omit for Home weather."
+                },
                 "open": {
                     "type": "boolean",
                     "description": "When true and weather is available, also open the Weather screen."
@@ -5637,10 +5717,34 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "weather.show",
-            "Open the Weather screen and return current cached weather conditions and forecast.",
-            move |_tctx, _args| {
+            "Open the Weather screen for Home or any world city/place and return current weather conditions and forecast.",
+            move |_tctx, args| {
                 let c = c.clone();
                 async move {
+                    let location = args
+                        .get("location")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+
+                    if let Some(loc) = location {
+                        let unit_pref = c.settings.get().weather_fahrenheit;
+                        let (place, snap) = crate::weather::fetch_weather_for_place(&loc, unit_pref)
+                            .await
+                            .map_err(tool_err)?;
+                        c.weather.set_presented_snapshot(Some(snap.clone()));
+                        c.settings.set_active_app("weather").map_err(tool_err)?;
+                        return Ok(json!({
+                            "available": true,
+                            "opened": true,
+                            "is_home": false,
+                            "location": place.display_name,
+                            "weather": snap,
+                        }));
+                    }
+
+                    c.weather.clear_presented_snapshot();
                     c.settings.set_active_app("weather").map_err(tool_err)?;
                     match c.weather.snapshot() {
                         Some(snap) => {
@@ -5649,6 +5753,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             if let Some(obj) = val.as_object_mut() {
                                 obj.insert("available".into(), json!(true));
                                 obj.insert("opened".into(), json!(true));
+                                obj.insert("is_home".into(), json!(true));
                             }
                             Ok(val)
                         }
@@ -5660,7 +5765,94 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_concurrency_safe(true)
         .with_parameters_schema_value(json!({
             "type": "object",
-            "properties": {}
+            "properties": {
+                "location": {
+                    "type": "string",
+                    "description": "Optional city or place name anywhere in the world; omit for Home weather."
+                }
+            }
+        })));
+    }
+
+    // weather.set_location
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "weather.set_location",
+            "Persistently pin the Home weather location to a city/place, or reset to automatic location ('auto').",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let loc = args
+                        .get("location")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("weather.set_location requires a non-empty 'location'"))?;
+
+                    let lower = loc.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "auto" | "reset" | "default") {
+                        c.settings
+                            .patch(SettingsPatch {
+                                weather_location_clear: Some(true),
+                                ..Default::default()
+                            })
+                            .map_err(tool_err)?;
+                        c.weather.set_home_override(None);
+                        c.weather.clear_presented_snapshot();
+                        let _ = c.weather.refresh().await;
+                        let snap = c.weather.snapshot();
+                        let snap_loc = snap.as_ref().map(|s| s.location.clone());
+                        return Ok(json!({
+                            "mode": "auto",
+                            "location": snap_loc,
+                            "weather": snap,
+                        }));
+                    }
+
+                    let (place, snap) = crate::weather::fetch_weather_for_place(loc, None)
+                        .await
+                        .map_err(tool_err)?;
+                    let use_f = snap.unit == "°F";
+                    c.settings
+                        .patch(SettingsPatch {
+                            weather_location_name: Some(place.display_name.clone()),
+                            weather_latitude: Some(place.latitude),
+                            weather_longitude: Some(place.longitude),
+                            weather_fahrenheit: Some(use_f),
+                            ..Default::default()
+                        })
+                        .map_err(tool_err)?;
+                    c.weather.set_home_override(Some(
+                        crate::weather::DiscoveredLocation {
+                            latitude: place.latitude,
+                            longitude: place.longitude,
+                            location_name: place.display_name.clone(),
+                            fahrenheit: use_f,
+                        },
+                    ));
+                    c.weather.set_snapshot(snap.clone());
+                    c.weather.clear_presented_snapshot();
+                    c.settings.set_active_app("weather").map_err(tool_err)?;
+                    Ok(json!({
+                        "mode": "pinned",
+                        "location": place.display_name,
+                        "latitude": place.latitude,
+                        "longitude": place.longitude,
+                        "weather": snap,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "location": {
+                    "type": "string",
+                    "description": "City or place name to pin as Home weather, or 'auto'/'reset'/'default' to restore automatic location."
+                }
+            },
+            "required": ["location"]
         })));
     }
 
@@ -8072,5 +8264,42 @@ mod tests {
             .await;
         assert!(!denied_recent.ok);
         assert_eq!(denied_recent.output["code"], "quack.policy.principal_denied");
+
+        // 5. settings.patch persists weather_location_* and weather.set_location("auto") clears it.
+        let patched = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "settings.patch",
+                json!({
+                    "weather_location_name": "Tokyo, Japan",
+                    "weather_latitude": 35.6895,
+                    "weather_longitude": 139.6917,
+                    "weather_fahrenheit": false,
+                }),
+            )
+            .await;
+        assert!(patched.ok, "{:?}", patched.output);
+        assert!(rt.ctx.weather.home_override().is_some());
+
+        let mut world_snap = crate::weather::WeatherSnapshot::demo_for_condition("rainy", false);
+        world_snap.location = "Paris, France".to_string();
+        rt.ctx.weather.set_presented_snapshot(Some(world_snap));
+        assert_eq!(
+            rt.ctx.weather.active_view_snapshot().unwrap().location,
+            "Paris, France"
+        );
+
+        let cleared = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "weather.set_location",
+                json!({ "location": "auto" }),
+            )
+            .await;
+        assert!(cleared.ok, "{:?}", cleared.output);
+        assert_eq!(cleared.output["mode"], "auto");
+        assert!(rt.ctx.weather.home_override().is_none());
+        assert!(rt.ctx.settings.get().weather_latitude.is_none());
+        assert_eq!(rt.ctx.weather.active_view_snapshot().unwrap().location, "Home");
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! Automatic brightness and 16-bit Active Force proximity on the Vishay VCNL4200 (ADR 0029).
+//! Automatic brightness and 16-bit Active Force proximity on the Vishay VCNL4200.
 //!
 //! The ThinkSmart View has a Vishay VCNL4200 (light and proximity) at 0x51 on the sensor I²C bus,
 //! with the kernel's `vcnl4000` driver bound to it (thinksmart-view-debian, driver/vcnl4000).

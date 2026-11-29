@@ -1354,7 +1354,7 @@ def run_workflows(
         client.call("qa.wait_for", page="home", portrait=False, character_visible=False,
                     stage_order=[], settled=True, timeout_ms=4000)
 
-        # ---- 0. QuackStartupOverlay & Boot-Splash Handoff Alignment (ADR 0033) ---------------
+        # ---- 0. QuackStartupOverlay & Boot-Splash Handoff Alignment -------------------------
         if not unit01:
             with collect_workflow("startup-overlay-alignment"):
                 splash_mod = _load_boot_splash_module()
@@ -1511,7 +1511,7 @@ def run_workflows(
                             orient_settle=1.0, settled=True, timeout_ms=6000)
                 state, _ = grab(label, annotate=False, expect_non_black=0.002, expected_size=size)
                 check(label, state["stage_pose"] == pose and state["stage_order"] == focus_cast
-                      and state["stage_solo"] is None and state["stage_arrival"] is None,
+                      and state["stage_solo"] is None,
                       f"{len(focus_cast)} characters settled in {pose}")
 
             for expected_mode in ("sleep", "do_not_disturb", "off"):
@@ -1590,7 +1590,7 @@ def run_workflows(
             time.sleep(0.32)
             grab("06-settings", annotate=True, expect_non_black=0.015)
 
-            # Anti-gold regression guard on default ivory non-semantic screens (ADR 0032).
+            # Anti-gold regression guard on default ivory non-semantic screens (DESIGN.md).
             anti_gold_targets = (
                 "01-idle-flip-clock",
                 "03-control-tray-open",
@@ -3216,7 +3216,7 @@ def run_workflows(
                         headers={**auth_headers, "Content-Type": "application/json"},
                     )
 
-                # 10c. Linked Units, Family Events / Birthdays & Calm Notes (ADR 0027)
+                # 10c. Linked Units, Family Events / Birthdays & Calm Notes
                 close_for_clock = find_ui_el("done-touch", ("Done",))
                 if close_for_clock is None:
                     raise RuntimeError("Companion 'Done' button not found before 10c family checks")
@@ -3704,7 +3704,7 @@ def run_workflows(
             client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
             reset_clock()
 
-        # ---- 11. Auto Presence Sensing & Setup Overlay (ADR 0029) -------------------
+        # ---- 11. Auto Presence Sensing & Setup Overlay ------------------------------
         with collect_workflow("auto-presence"):
             test_presence_active = True
             client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
@@ -4294,23 +4294,23 @@ def run_workflows(
                         time.sleep(0.08)
 
                 def capture_arrival(id):
-                    client.call("qa.record", action="start", fps=8, max_frames=38)
+                    client.call("qa.record", action="start", fps=8, max_frames=24)
                     client.call("qa.stage_fixture", id=id, home=True)
                     stage = wait_for_stage(
-                        lambda stage: (stage.get("stage_arrival") or {}).get("id") == id
-                        and stage["stage_arrival"]["progress"] >= 0.42,
-                        f"{id} corner greeting did not advance",
+                        lambda stage: id in stage["stage_order"],
+                        f"{id} did not join stage cast",
                     )
-                    arrival = stage["stage_arrival"]
-                    slot = next(sprite["bounds"] for sprite in stage["stage_sprites"] if sprite["id"] == id)
-                    check(f"11-peek-scale-{id}", abs(arrival["height"] - 0.44 * slot[3]) < 0.01
-                          and abs(arrival["width"] - slot[2]) < 0.01, f"peek scales with {slot[2]}×{slot[3]} figure")
-                    grab(f"stage-14-corner-peek-{id}", annotate=False)
-                    wait_for_stage(lambda stage: stage["stage_arrival"] is None, f"{id} greeting did not settle")
+                    settled = client.call("qa.wait_for", page="home", settled=True, timeout_ms=4000)["snapshot"]
+                    check(
+                        f"11-arrival-direct-{id}",
+                        "stage_arrival" not in settled and id in settled["stage_order"],
+                        f"{id} joined stage directly without corner-peek overlay",
+                    )
+                    grab(f"stage-14-arrival-{id}", annotate=False)
                     film = client.call("qa.record", action="stop", include_base64=True, thumb_width=640, timeout=30)
-                    path = out_dir / f"stage-peek-{id}-filmstrip.png"
+                    path = out_dir / f"stage-arrival-{id}-filmstrip.png"
                     path.write_bytes(base64.b64decode(film["filmstrip_png_base64"]))
-                    check(f"11-peek-{id}", film["black_frames"] == 0, f"{film['frame_count']} frames")
+                    check(f"11-arrival-{id}", film["black_frames"] == 0, f"{film['frame_count']} frames")
                     return path, film["frame_count"]
 
                 def capture_visible_stage(label):
@@ -4326,7 +4326,7 @@ def run_workflows(
                                 and all(not row["leaving"] for row in rows))
 
                     client.call("qa.wait_for", page="home", portrait=portrait, stage_pose=pose,
-                                stage_solo=None, stage_arrival=None, settled=True, timeout_ms=5000)
+                                stage_solo=None, settled=True, timeout_ms=5000)
                     wait_for_stage(complete_cast, f"{label}: outgoing cast did not clear")
                     size = (800, 1280) if portrait else (1280, 800)
                     snapshot, _ = grab(label, annotate=False, expected_size=size)
@@ -4362,7 +4362,7 @@ def run_workflows(
                     check(f"11-visible-{label}", lit_ratio > 0.02, f"lit fraction on stage={lit_ratio:.3f}")
                     if pose == "Sleeping":
                         check("11-sleep-still-portrait" if portrait else "11-sleep-still",
-                              snapshot["stage_solo"] is None and snapshot["stage_arrival"] is None,
+                              snapshot["stage_solo"] is None,
                               f"{pose} pose with no active choreography")
                     return visible
 
@@ -4407,13 +4407,15 @@ def run_workflows(
                 client.call("qa.wait_for", stage_mood="idle", timeout_ms=4000)
                 wait_for_stage(lambda stage: set(stage["stage_order"]) == set(pinned) and stage["stage_pose"] == "Idle",
                                "initial cast did not load")
-                check("11-initial-presence", client.call("qa.snapshot")["stage_arrival"] is None,
-                      "startup presence did not greet")
+                initial_snap = client.call("qa.snapshot")
+                check("11-initial-presence",
+                      "stage_arrival" not in initial_snap and set(initial_snap["stage_order"]) == set(pinned),
+                      "startup cast loaded directly with no corner peek")
                 arrival_films = [capture_arrival(member_id) for member_id in arrivals]
-                peek_lit_ratio = build_stage_motion_proof(out_dir / "corner-peek.mp4", arrival_films)
-                check("11-peek-cast-stays-visible", peek_lit_ratio > 0.015,
-                      f"minimum lit fraction on stage={peek_lit_ratio:.3f}")
-                stage_motion["corner-peek.mp4"] = str(out_dir / "corner-peek.mp4")
+                arrival_lit_ratio = build_stage_motion_proof(out_dir / "stage-arrival.mp4", arrival_films)
+                check("11-arrival-cast-stays-visible", arrival_lit_ratio > 0.015,
+                      f"minimum lit fraction on stage={arrival_lit_ratio:.3f}")
+                stage_motion["stage-arrival.mp4"] = str(out_dir / "stage-arrival.mp4")
                 expected_cast = set(pinned) | set(arrivals)
                 cast = wait_for_stage(lambda stage: set(stage["stage_order"]) == expected_cast, "cast did not fill")
                 if stage_heights and len(stage_heights) >= 2:
@@ -4495,7 +4497,7 @@ def run_workflows(
                 stage = client.call("qa.wait_for", stage_mood="dnd", stage_pose="Muted", timeout_ms=5000)["snapshot"]
                 capture_visible_stage("stage-17-cast-dnd")
                 check_stage_aspect("11-stage-aspect-dnd")
-                check("11-dnd-still", stage["stage_solo"] is None and stage["stage_arrival"] is None,
+                check("11-dnd-still", stage["stage_solo"] is None,
                       "Muted pose with no active choreography")
 
                 client.call("qa.stage_fixture", music=False)

@@ -30,6 +30,9 @@ const WEATHER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTO_LOCATION_TIMEOUT: Duration = Duration::from_secs(8);
 const AUTO_LOCATION_MAX_BYTES: usize = 64 * 1024;
 const OPEN_METEO_ENDPOINT: &str = "https://api.open-meteo.com/v1/forecast";
+const OPEN_METEO_GEOCODING_ENDPOINT: &str = "https://geocoding-api.open-meteo.com/v1/search";
+const GEOCODING_TIMEOUT: Duration = Duration::from_secs(8);
+const GEOCODING_MAX_BYTES: usize = 32 * 1024;
 const GEOJS_ENDPOINT: &str = "https://get.geojs.io/v1/ip/geo.json";
 
 const fn default_true() -> bool {
@@ -1189,11 +1192,140 @@ impl WeatherProvider for AutoLocationWeatherProvider {
     }
 }
 
+/// Geocoded world place resolved via Open-Meteo Geocoding API.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeocodedPlace {
+    pub name: String,
+    pub admin1: Option<String>,
+    pub country: Option<String>,
+    pub country_code: Option<String>,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub display_name: String,
+}
+
+/// Pure parser turning an Open-Meteo `/v1/search` JSON response into a [`GeocodedPlace`].
+pub fn parse_open_meteo_geocoding_json(raw: &Value) -> Result<GeocodedPlace, String> {
+    let first = raw
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Location not found".to_string())?;
+
+    let name = first
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_text(s.trim(), 64))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Location not found".to_string())?;
+
+    let latitude = first
+        .get("latitude")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "invalid coordinates in geocoding response".to_string())?;
+    let longitude = first
+        .get("longitude")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "invalid coordinates in geocoding response".to_string())?;
+    if !valid_coordinates(latitude, longitude) {
+        return Err("invalid coordinates in geocoding response".to_string());
+    }
+
+    let admin1 = first
+        .get("admin1")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_text(s.trim(), 64))
+        .filter(|s| !s.is_empty());
+    let country = first
+        .get("country")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_text(s.trim(), 64))
+        .filter(|s| !s.is_empty());
+    let country_code = first
+        .get("country_code")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_text(s.trim(), 8).to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+
+    let display_name = match country.as_deref() {
+        Some(c) if !c.is_empty() && c != name => format!("{name}, {c}"),
+        _ => name.clone(),
+    };
+
+    Ok(GeocodedPlace {
+        name,
+        admin1,
+        country,
+        country_code,
+        latitude,
+        longitude,
+        display_name,
+    })
+}
+
+/// Geocode a city or place query anywhere in the world via Open-Meteo Geocoding API.
+pub async fn geocode_place(query: &str) -> Result<GeocodedPlace, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("location query must not be empty".to_string());
+    }
+    if q.chars().count() > 100 {
+        return Err("location query must be at most 100 characters".to_string());
+    }
+
+    ensure_rustls_crypto_provider();
+    let client = Client::builder()
+        .timeout(GEOCODING_TIMEOUT)
+        .build()
+        .map_err(|e| format!("failed to build geocoding HTTP client: {e}"))?;
+
+    let resp = client
+        .get(OPEN_METEO_GEOCODING_ENDPOINT)
+        .query(&[
+            ("name", q),
+            ("count", "1"),
+            ("language", "en"),
+            ("format", "json"),
+        ])
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("Open-Meteo geocoding request failed: {e}"))?;
+
+    let bytes = read_bounded_bytes(resp, GEOCODING_MAX_BYTES).await?;
+    let raw: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid Open-Meteo geocoding JSON payload: {e}"))?;
+    parse_open_meteo_geocoding_json(&raw)
+}
+
+/// Resolve any world place and fetch its live weather forecast via Open-Meteo.
+pub async fn fetch_weather_for_place(
+    query: &str,
+    fahrenheit: Option<bool>,
+) -> Result<(GeocodedPlace, WeatherSnapshot), String> {
+    let place = geocode_place(query).await?;
+    let use_f = fahrenheit
+        .unwrap_or_else(|| matches!(place.country_code.as_deref(), Some("US" | "LR" | "MM")));
+    let provider = OpenMeteoWeatherProvider::new(
+        "open_meteo_place",
+        0,
+        place.latitude,
+        place.longitude,
+        place.display_name.clone(),
+        use_f,
+    );
+    let snap = provider.fetch().await?;
+    Ok((place, snap))
+}
+
 /// Priority-ordered weather service with snapshot cache (held in `RuntimeContext`).
 pub struct WeatherService {
     config: WeatherConfig,
     providers: RwLock<Vec<Arc<dyn WeatherProvider>>>,
     cached: RwLock<Option<WeatherSnapshot>>,
+    presented: RwLock<Option<WeatherSnapshot>>,
+    home_override: RwLock<Option<DiscoveredLocation>>,
 }
 
 impl fmt::Debug for WeatherService {
@@ -1277,6 +1409,8 @@ impl WeatherService {
             config,
             providers: RwLock::new(providers),
             cached: RwLock::new(None),
+            presented: RwLock::new(None),
+            home_override: RwLock::new(None),
         }
     }
 
@@ -1308,6 +1442,35 @@ impl WeatherService {
             .clone()
     }
 
+    /// Snapshot currently displayed in the Weather screen (ephemeral world-city presentation if
+    /// active, otherwise the cached Home weather snapshot).
+    pub fn active_view_snapshot(&self) -> Option<WeatherSnapshot> {
+        self.presented
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.snapshot())
+    }
+
+    pub fn set_presented_snapshot(&self, snap: Option<WeatherSnapshot>) {
+        *self.presented.write().unwrap_or_else(|e| e.into_inner()) = snap;
+    }
+
+    pub fn clear_presented_snapshot(&self) {
+        *self.presented.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn set_home_override(&self, loc: Option<DiscoveredLocation>) {
+        *self.home_override.write().unwrap_or_else(|e| e.into_inner()) = loc;
+    }
+
+    pub fn home_override(&self) -> Option<DiscoveredLocation> {
+        self.home_override
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Store a weather snapshot in the cache (e.g. from HA WebSocket bridge or QA demo seed).
     pub fn set_snapshot(&self, snap: WeatherSnapshot) {
         *self.cached.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
@@ -1317,9 +1480,30 @@ impl WeatherService {
         *self.cached.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Query enabled providers ordered by `priority` ascending, caching and returning the first
-    /// successful snapshot.
+    /// Query pinned Home override first (if set), otherwise enabled providers ordered by
+    /// `priority` ascending, caching and returning the first successful snapshot.
     pub async fn refresh(&self) -> Result<WeatherSnapshot, String> {
+        let mut errors = Vec::new();
+        if let Some(loc) = self.home_override() {
+            let provider = OpenMeteoWeatherProvider::new(
+                "home_override",
+                0,
+                loc.latitude,
+                loc.longitude,
+                loc.location_name,
+                loc.fahrenheit,
+            );
+            match provider.fetch().await {
+                Ok(snap) => {
+                    self.set_snapshot(snap.clone());
+                    return Ok(snap);
+                }
+                Err(err) => {
+                    errors.push(format!("home_override: {err}"));
+                }
+            }
+        }
+
         let ordered = {
             let mut providers = self
                 .providers
@@ -1330,10 +1514,12 @@ impl WeatherService {
             providers
         };
         if ordered.is_empty() {
-            return Err("no weather providers configured".to_string());
+            if errors.is_empty() {
+                return Err("no weather providers configured".to_string());
+            }
+            return Err(format!("all weather providers failed: {}", errors.join("; ")));
         }
 
-        let mut errors = Vec::new();
         for provider in ordered {
             match provider.fetch().await {
                 Ok(snap) => {
@@ -1761,5 +1947,100 @@ mod tests {
         }));
         let fetched2 = svc.refresh().await.expect("higher priority wins");
         assert_eq!(fetched2.condition, "rainy");
+    }
+
+    #[test]
+    fn parse_open_meteo_geocoding_json_parses_and_validates() {
+        let valid = json!({
+            "results": [{
+                "name": "Tokyo",
+                "admin1": "Tokyo",
+                "country": "Japan",
+                "country_code": "jp",
+                "latitude": 35.6895,
+                "longitude": 139.6917
+            }]
+        });
+        let place = parse_open_meteo_geocoding_json(&valid).expect("valid Tokyo result");
+        assert_eq!(place.name, "Tokyo");
+        assert_eq!(place.admin1.as_deref(), Some("Tokyo"));
+        assert_eq!(place.country.as_deref(), Some("Japan"));
+        assert_eq!(place.country_code.as_deref(), Some("JP"));
+        assert!((place.latitude - 35.6895).abs() < 1e-6);
+        assert!((place.longitude - 139.6917).abs() < 1e-6);
+        assert_eq!(place.display_name, "Tokyo, Japan");
+
+        let city_state = json!({
+            "results": [{
+                "name": "Singapore",
+                "country": "Singapore",
+                "country_code": "SG",
+                "latitude": 1.28967,
+                "longitude": 103.85007
+            }]
+        });
+        let sg = parse_open_meteo_geocoding_json(&city_state).expect("valid city-state");
+        assert_eq!(sg.display_name, "Singapore");
+
+        assert_eq!(
+            parse_open_meteo_geocoding_json(&json!({})),
+            Err("Location not found".to_string())
+        );
+        assert_eq!(
+            parse_open_meteo_geocoding_json(&json!({ "results": [] })),
+            Err("Location not found".to_string())
+        );
+
+        let bad_lat = json!({
+            "results": [{
+                "name": "Nowhere",
+                "latitude": 91.5,
+                "longitude": 10.0
+            }]
+        });
+        assert!(parse_open_meteo_geocoding_json(&bad_lat).is_err());
+
+        let bad_lon = json!({
+            "results": [{
+                "name": "Nowhere",
+                "latitude": 10.0,
+                "longitude": -181.0
+            }]
+        });
+        assert!(parse_open_meteo_geocoding_json(&bad_lon).is_err());
+    }
+
+    #[test]
+    fn weather_service_presented_snapshot_overrides_active_view_without_clobbering_home() {
+        let svc = WeatherService::new(WeatherConfig::default());
+        assert!(svc.snapshot().is_none());
+        assert!(svc.active_view_snapshot().is_none());
+
+        let mut home = WeatherSnapshot::demo_for_condition("sunny", true);
+        home.location = "Tel Aviv".to_string();
+        svc.set_snapshot(home.clone());
+        assert_eq!(svc.snapshot(), Some(home.clone()));
+        assert_eq!(svc.active_view_snapshot(), Some(home.clone()));
+
+        let mut tokyo = WeatherSnapshot::demo_for_condition("rainy", false);
+        tokyo.location = "Tokyo, Japan".to_string();
+        svc.set_presented_snapshot(Some(tokyo.clone()));
+        assert_eq!(svc.snapshot(), Some(home.clone()));
+        assert_eq!(svc.active_view_snapshot(), Some(tokyo));
+
+        svc.clear_presented_snapshot();
+        assert_eq!(svc.snapshot(), Some(home.clone()));
+        assert_eq!(svc.active_view_snapshot(), Some(home));
+
+        let pinned = DiscoveredLocation {
+            latitude: 35.6895,
+            longitude: 139.6917,
+            location_name: "Tokyo, Japan".to_string(),
+            fahrenheit: false,
+        };
+        svc.set_home_override(Some(pinned.clone()));
+        assert_eq!(svc.home_override(), Some(pinned));
+        svc.set_home_override(None);
+        assert!(svc.home_override().is_none());
     }
 }

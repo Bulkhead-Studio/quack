@@ -3,7 +3,7 @@
 
 //! Declarative board-profile orientation configuration, pure-Rust accelerometer orientation
 //! classifier (hysteresis + dwell + flat/shake rejection), lock-free shared orientation state
-//! for touch/renderer threads, and non-blocking front-camera orientation handoff (ADR 0013, 0017).
+//! for touch/renderer threads, and non-blocking front-camera orientation handoff.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 /// Default runtime state file read by `packaging/quack-camera-publisher`.
 pub const CAMERA_ORIENTATION_FILE: &str = "/run/quack-camera/orientation";
 
-/// Default persistent state file watched by `packaging/quack-splash-sync.path` (ADR 0033).
+/// Default persistent state file watched by `packaging/quack-splash-sync.path`.
 pub const SETTLED_ORIENTATION_FILE: &str = "/var/lib/home-companion/settled-orientation";
 
-/// Declarative per-board display and accelerometer orientation profile (ADR 0013, ADR 0017).
+/// Declarative per-board display and accelerometer orientation profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BoardOrientationProfile {
@@ -373,7 +373,7 @@ pub fn write_camera_orientation_file(path: &Path, stance: &str) {
 
 /// Persist the settled orientation stance (`"portrait"` or `"landscape"`) atomically so
 /// `quack-splash-sync.path` can update `aboot`'s splash partition without giving `home-companion`
-/// root privileges (ADR 0033). Returns `true` only when the on-disk value changed (idempotent
+/// root privileges. Returns `true` only when the on-disk value changed (idempotent
 /// no-op when unchanged to avoid unnecessary eMMC writes).
 /// Always call from a background worker thread, never the Slint UI thread.
 pub fn write_settled_orientation_file(path: &Path, stance: &str) -> bool {

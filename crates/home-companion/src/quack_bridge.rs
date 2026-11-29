@@ -83,10 +83,10 @@ const DIRECT_VOICE_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Keep the default Home grid to two 16-device pages. Room and activity filters see all devices.
 const HOME_FAVORITES_LIMIT: usize = 32;
 
-/// Embedded ADR 0030 startup welcome chime (mono/stereo WAV decoded once on boot).
+/// Embedded chime-only startup welcome WAV decoded once on boot (`DESIGN.md`).
 const STARTUP_CHIME_WAV: &[u8] = include_bytes!("../../../brand/startup/chime.wav");
 
-/// Total ADR 0030 startup welcome + staggered home-screen entrance duration in seconds.
+/// Total startup welcome + staggered home-screen entrance duration in seconds (`DESIGN.md`).
 pub const STARTUP_WELCOME_DURATION_SECS: f32 = 1.64;
 
 /// Sampling rate (Hz) for the precomputed startup chime RMS envelope.
@@ -524,6 +524,24 @@ impl QuackApplianceController {
                 .weather
                 .set_snapshot(quack_agent::WeatherSnapshot::demo());
         } else {
+            let saved_settings = controller.runtime.ctx.settings.get();
+            if let (Some(latitude), Some(longitude)) = (
+                saved_settings.weather_latitude,
+                saved_settings.weather_longitude,
+            ) {
+                controller
+                    .runtime
+                    .ctx
+                    .weather
+                    .set_home_override(Some(quack_agent::DiscoveredLocation {
+                        latitude,
+                        longitude,
+                        location_name: saved_settings
+                            .weather_location_name
+                            .unwrap_or_else(|| "Home".to_string()),
+                        fahrenheit: saved_settings.weather_fahrenheit.unwrap_or(false),
+                    }));
+            }
             if !controller.runtime.ctx.weather.has_configured_sources() {
                 let (ha_url, ha_token) = if production {
                     discover_ha_weather_credentials(cfg)
@@ -3343,8 +3361,6 @@ pub struct QuackUiDriver {
     stage_director: Option<StageDirector>,
     stage_motion_revision: Option<u64>,
     stage_visible: bool,
-    stage_presence: Option<PresenceRoster>,
-    pending_arrival: Option<(String, Instant)>,
     active_sound_source: Option<SourceId>,
     active_sound_in_voice: bool,
     ready_events: tokio::sync::broadcast::Receiver<quack_agent::sounds_pipeline::PackReadyEvent>,
@@ -3487,8 +3503,6 @@ impl QuackUiDriver {
             stage_director,
             stage_motion_revision: None,
             stage_visible: false,
-            stage_presence: None,
-            pending_arrival: None,
             active_sound_source: None,
             active_sound_in_voice: false,
             ready_events,
@@ -3657,6 +3671,7 @@ impl QuackUiDriver {
             let c = Arc::clone(&self.controller);
             let s = screen.clone_handle();
             screen.on_quack_weather_back(move || {
+                c.runtime.ctx.weather.clear_presented_snapshot();
                 c.runtime.ctx.events.dismiss_moment();
                 c.invoke_touch("app.open", json!({ "app": "clock" }));
                 s.set_page("home");
@@ -3739,7 +3754,7 @@ impl QuackUiDriver {
         self.last_sync = Instant::now();
     }
 
-    /// Starts the ADR 0030 chime-only Pure Monolith Duck startup welcome + staggered home entrance.
+    /// Starts the chime-only Pure Monolith Duck startup welcome + staggered home entrance (`DESIGN.md`).
     pub fn begin_startup_welcome(&mut self, screen: &impl Screen, allow_animation: bool) -> bool {
         let settings = self.controller.runtime.ctx.settings.get();
         if !allow_animation
@@ -3837,7 +3852,6 @@ impl QuackUiDriver {
             self.last_portrait = portrait;
             // Re-layout pre-decoded gathering sprites for the new viewport with zero disk I/O.
             self.stage_motion_revision = None;
-            self.pending_arrival = None;
             if let Some(director) = self.stage_director.as_mut() {
                 director.clear();
             }
@@ -4104,8 +4118,6 @@ impl QuackUiDriver {
             .collect::<Vec<_>>());
         value["stage_solo"] = json!(self.stage_director.as_ref().and_then(|director| director.active_solo())
             .map(|(id, action, _, _)| json!({"id": id, "action": action})));
-        value["stage_arrival"] = json!(self.stage_director.as_ref().and_then(|director| director.active_arrival(Instant::now()))
-            .map(|arrival| json!({"id": arrival.slug, "progress": arrival.progress, "width": arrival.peek_w, "height": arrival.peek_h})));
         value["sound_playing"] = json!(self.active_sound_source.is_some_and(|id| self.player.is_active(id)));
         value["silent_lease_active"] = json!(self.qa.lease.as_ref().is_some_and(|l| !l.audible));
         value["audio_tap"] = serde_json::to_value(self.player.tap_snapshot()).unwrap_or_else(|_| json!({}));
@@ -6142,29 +6154,30 @@ impl QuackUiDriver {
     }
 
     fn sync_weather_ui(&mut self, screen: &impl Screen) {
-        let snap = self.controller.runtime.ctx.weather.snapshot();
+        let home_snap = self.controller.runtime.ctx.weather.snapshot();
+        let view_snap = self.controller.runtime.ctx.weather.active_view_snapshot();
         let active_moment = self.controller.runtime.ctx.events.active_moment();
-        let Some(snap) = snap else {
-            let empty = QuackWeatherView::default();
-            if self.weather_last_view.as_ref() != Some(&empty) {
-                if self
-                    .weather_last_view
-                    .as_ref()
-                    .is_some_and(|prev| prev.ready)
-                {
-                    screen.set_weather(None);
-                }
-                screen.set_quack_weather(&empty);
-                self.weather_last_view = Some(empty);
-            }
-            return;
+        let view = match view_snap.as_ref() {
+            Some(snap) => build_quack_weather_view(snap, active_moment.as_ref()),
+            None => QuackWeatherView::default(),
         };
-
-        let view = build_quack_weather_view(&snap, active_moment.as_ref());
         if self.weather_last_view.as_ref() != Some(&view) {
-            let rounded = format!("{}°", snap.temperature.round() as i64);
-            let cond_label = weather_condition_label(&snap.condition);
-            screen.set_weather(Some((&snap.condition, cond_label, &rounded)));
+            match home_snap.as_ref() {
+                Some(home) => {
+                    let rounded = format!("{}°", home.temperature.round() as i64);
+                    let cond_label = weather_condition_label(&home.condition);
+                    screen.set_weather(Some((&home.condition, cond_label, &rounded)));
+                }
+                None => {
+                    if self
+                        .weather_last_view
+                        .as_ref()
+                        .is_some_and(|prev| prev.ready)
+                    {
+                        screen.set_weather(None);
+                    }
+                }
+            }
             screen.set_quack_weather(&view);
             self.weather_last_view = Some(view);
         }
@@ -6375,32 +6388,6 @@ impl QuackUiDriver {
             },
         };
         self.stage_mood = mood;
-        let now = Instant::now();
-        // The cropped greeting is a simulator prototype. Device presence updates
-        // still add and remove stage members through the normal roster.
-        #[cfg(feature = "qa")]
-        let arrival_fixture = self.controller.qa_home_fixture.is_some();
-        #[cfg(not(feature = "qa"))]
-        let arrival_fixture = false;
-        let track_arrivals = arrival_fixture
-            && settings.character_visible
-            && settings.presence_auto_sync
-            && config.arrival_animations_enabled()
-            && matches!(mood, StageMood::Idle | StageMood::Music)
-            && screen.get_page() == "home"
-            && !screen.get_control_open();
-        if track_arrivals {
-            if let Some((next, previous)) = roster.as_ref().zip(self.stage_presence.as_ref())
-                && let Some(id) = next.arrivals_since(previous).next()
-            {
-                self.pending_arrival = Some((id.to_owned(), now));
-            }
-        } else {
-            self.pending_arrival = None;
-        }
-        // Keep the baseline current while the stage is hidden or in Focus so stale
-        // Home Assistant transitions do not play when it becomes visible again.
-        self.stage_presence = roster.clone();
 
         let Some(loader) = self.gathering_loader.as_mut() else {
             return;
@@ -6531,18 +6518,12 @@ impl QuackUiDriver {
                 self.stage_visible = false;
                 director.clear();
                 screen.update_family_motion(&[]);
-                screen.set_stage_arrival(None);
                 self.stage_motion_revision = None;
             }
-            self.pending_arrival = None;
             return;
         }
         self.stage_visible = true;
         let now = Instant::now();
-        if !settings.presence_auto_sync {
-            director.cancel_arrival();
-            self.pending_arrival = None;
-        }
         let speaker = if self.last_state == character::State::Speaking {
             self.stage_members.iter()
                 .find(|member| member.slug == settings.active_character_id)
@@ -6554,20 +6535,6 @@ impl QuackUiDriver {
         director.set_voice_state(self.last_state);
         director.set_rig_audio_rms(screen.wave_rms());
         director.sync(now, self.stage_mood, &self.stage_members, speaker);
-        if let Some((id, at)) = self.pending_arrival.take()
-            && now.duration_since(at) < Duration::from_secs(3)
-            && matches!(self.stage_mood, StageMood::Idle | StageMood::Music)
-            && settings.presence_auto_sync
-        {
-            if let Some(member) = self.stage_members.iter().find(|member| member.slug == id)
-                && let Some(sprite) = self.family_sprites.iter().find(|sprite| sprite.id == id)
-                && let Some(bust) = self.gathering_loader.as_ref().and_then(|loader| loader.bust(member))
-            {
-                director.trigger_arrival(now, member, sprite.slot, bust.clone(), self.stage_mood);
-            } else {
-                self.pending_arrival = Some((id, at));
-            }
-        }
         if let Some(id) = tapped {
             director.tap_member_now(now, &id);
         }
@@ -6581,7 +6548,6 @@ impl QuackUiDriver {
             (member.slug.clone(), director.member_motion(now, member, index), clip)
         }).collect::<Vec<_>>();
         screen.update_family_motion(&sprites);
-        screen.set_stage_arrival(director.active_arrival(now).as_ref());
         self.stage_motion_revision = Some(revision);
     }
 
@@ -7318,7 +7284,7 @@ fn build_quack_weather_view(
     }
 }
 
-/// ADR 0015 / ADR 0018 backend connecting `quack-agent` `wake.*` tools to `home-companion`.
+/// Pluggable backend connecting `quack-agent` `wake.*` tools to `home-companion`.
 struct QuackWakeBackend {
     state_dir: PathBuf,
     character_dir: PathBuf,

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
-# Idempotent sequential OS migration runner for QuackOS (ADR 0033).
+# Idempotent sequential OS migration runner for QuackOS (see .agents/skills/quack-os-board/SKILL.md).
 # Acquires a non-blocking flock on an inherited file descriptor, validates
 # migration filenames strictly, executes pending NNNN-*.sh scripts in order,
 # atomically records completion markers, and honors EX_TEMPFAIL (75) deferrals.
@@ -89,7 +89,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Security invariant (ADR 0033): ignore test-fixture root overrides when running as root.
+# Security invariant: ignore test-fixture root overrides when running as root.
 if [ "${EUID:-$(id -u)}" -eq 0 ]; then
     unset QUACK_TARGET_ROOT || true
 fi

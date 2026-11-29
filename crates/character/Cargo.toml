@@ -3,7 +3,7 @@
 
 [package]
 name = "character"
-description = "Loads and checks character packages (characters/<id>/, format in characters/README.md)"
+description = "Loads and checks character packages (characters/<id>/, schema enforced in crates/character)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

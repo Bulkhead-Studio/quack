@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Declarative multi-source Photos & Screensaver backend (ADR 0015 / ADR 0002 / ADR 0012).
+//! Declarative multi-source Photos & Screensaver backend (`ARCHITECTURE.md`, `DECISIONS.md`).
 //!
 //! Supports:
 //! - Direct zero-login **Google Photos Shared Albums** (`photos.app.goo.gl` / `photos.google.com/share/`
@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,7 +35,7 @@ use reqwest::{Client, Url};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use crate::security::{constant_time_eq_str, is_loopback_host, sha256_hex};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -205,7 +205,7 @@ impl fmt::Debug for ScreensaverConfig {
     }
 }
 
-/// Declarative `[[quack.screensaver.sources]]` entry (ADR 0015).
+/// Declarative `[[quack.screensaver.sources]]` entry.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScreensaverSourceConfig {
@@ -882,16 +882,6 @@ fn compute_focal_saliency(img: &DynamicImage) -> (f32, f32) {
     let fx = (wx_sum / weight_sum).clamp(0.1, 0.9) as f32;
     let fy = (wy_sum / weight_sum).clamp(0.1, 0.9) as f32;
     (fx, fy)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 fn now_epoch() -> i64 {
@@ -2363,62 +2353,8 @@ struct PluginManifestResponse {
     photos: Vec<PluginPhotoEntry>,
 }
 
-fn ipv6_to_ipv4_mapped(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
-    match v6.segments() {
-        [0, 0, 0, 0, 0, 0xffff, hi, lo] => {
-            let [a, b] = hi.to_be_bytes();
-            let [c, d] = lo.to_be_bytes();
-            Some(Ipv4Addr::new(a, b, c, d))
-        }
-        _ => None,
-    }
-}
-
-fn parse_url_host_ip(host: &str) -> Option<IpAddr> {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    bare.parse::<IpAddr>().ok()
-}
-
-fn is_forbidden_plugin_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified()
-                || v4.octets()[0] == 0
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || (!allow_loopback && v4.is_loopback())
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = ipv6_to_ipv4_mapped(v6) {
-                return is_forbidden_plugin_ip(IpAddr::V4(v4), allow_loopback);
-            }
-            let seg0 = v6.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_unspecified()
-                || is_link_local
-                || v6.is_multicast()
-                || (!allow_loopback && v6.is_loopback())
-        }
-    }
-}
-
 fn url_is_loopback(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    if let Some(ip) = parse_url_host_ip(host) {
-        return match ip {
-            IpAddr::V4(v4) => v4.is_loopback(),
-            IpAddr::V6(v6) => {
-                v6.is_loopback() || ipv6_to_ipv4_mapped(v6).is_some_and(|v4| v4.is_loopback())
-            }
-        };
-    }
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    lower == "localhost" || lower.ends_with(".localhost")
+    url.host_str().is_some_and(is_loopback_host)
 }
 
 fn same_http_origin(a: &Url, b: &Url) -> bool {
@@ -2430,41 +2366,21 @@ fn same_http_origin(a: &Url, b: &Url) -> bool {
 }
 
 fn validate_plugin_url(url: &Url, allow_loopback: bool) -> Result<(), ScreensaverError> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(ScreensaverError::InvalidSource(
-            "http_plugin URL must use http or https".into(),
-        ));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(ScreensaverError::InvalidSource(
-            "http_plugin URL must not embed credentials".into(),
-        ));
-    }
-    let Some(host) = url.host_str() else {
-        return Err(ScreensaverError::InvalidSource(
-            "http_plugin URL missing host".into(),
-        ));
+    let policy = crate::security::SsrfPolicy {
+        scheme: crate::security::HttpSchemePolicy::HttpAndHttps,
+        allow_loopback,
+        allow_private_lan: true,
+        allow_cgnat: true,
+        allow_query_or_fragment: true,
+        block_local_tld: false,
+        block_internal_tld: false,
+        block_env_placeholders: false,
     };
-    if let Some(ip) = parse_url_host_ip(host) {
-        if is_forbidden_plugin_ip(ip, allow_loopback) {
-            return Err(ScreensaverError::InvalidSource(
-                "http_plugin URL host IP is not permitted".into(),
-            ));
-        }
-        return Ok(());
-    }
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty()
-        || (!allow_loopback && (lower == "localhost" || lower.ends_with(".localhost")))
-    {
-        return Err(ScreensaverError::InvalidSource(
-            "http_plugin URL host is not permitted".into(),
-        ));
-    }
-    Ok(())
+    crate::security::validate_parsed_ssrf_url(url, policy)
+        .map_err(|e| ScreensaverError::InvalidSource(e.to_string()))
 }
 
-/// Open ADR 0015 HTTP plugin contract (`GET {endpoint}/v1/photos`).
+/// Open pluggable HTTP photo provider contract (`GET {endpoint}/v1/photos`).
 pub struct HttpPluginPhotoProvider {
     id: String,
     label: String,
@@ -6282,16 +6198,7 @@ fn save_dynamic_albums(
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    constant_time_eq_str(a, b)
 }
 
 fn url_decode_form(input: &str) -> String {

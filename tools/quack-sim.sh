@@ -195,7 +195,6 @@ follow_spoken_language = true
 max_members = 6
 heartbeat_min_secs = 4
 heartbeat_max_secs = 4
-arrival_animations = true
 
 [quack.presence.roles]
 atlas = "adult"

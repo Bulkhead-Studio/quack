@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 //! On-demand WPE WebKit Canvas Mode controller, canonical `quack-asset://` resolver,
-//! bidirectional `window.quack` event/command types, and headless simulator fallback (ADR 0028).
+//! bidirectional `window.quack` event/command types, and headless simulator fallback (`.agents/skills/quack-packs-and-canvas/SKILL.md`).
 
 use std::collections::VecDeque;
 use std::fs;
@@ -20,7 +20,7 @@ use webview_proto::{self as proto, CanvasLoad, Hello, Message, Recv, Resize};
 /// Inline HTML threshold: payloads larger than 48 KiB are staged to a `0600` file under
 /// `canvas_dir` and transferred via `CANVAS_LOAD_FILE_PATH` so packets never exceed 64 KiB.
 pub const MAX_INLINE_HTML_BYTES: usize = 48 * 1024;
-/// Hard ceiling on Canvas HTML size (ADR 0028).
+/// Hard ceiling on Canvas HTML size.
 pub const MAX_CANVAS_HTML_BYTES: usize = 128 * 1024;
 /// Hard ceiling on `quack-asset://` file size (8 MiB).
 pub const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;

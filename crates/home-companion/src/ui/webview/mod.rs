@@ -4,7 +4,7 @@
 //! "Casa": Home Assistant's own frontend inside the body.
 //!
 //! The web helper (`home-companion-web`, its own process) renders the page off screen and sends each
-//! frame as a dma-buf over a Unix socket (web/PROTOCOL.md). Here, on the UI thread:
+//! frame as a dma-buf over a Unix socket (`crates/webview-proto`). Here, on the UI thread:
 //!
 //! - the frames become GL textures of Slint's own context (gl.rs) and are drawn by
 //!   crates/spike-ui/ui/casa.slint over the companion screen; `presented` and `release` go
