@@ -92,7 +92,7 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/build-uxplay.s
 {
     echo "# Third-party software in home-companion $VERSION"
     echo
-    echo "home-companion itself is GPL-3.0-or-later (LICENSE); the character Alfred is CC0-1.0 (opt/characters/alfred),"
+    echo "home-companion itself is GPL-3.0-or-later (LICENSE); the built-in characters (alfred, bramble, truffle, tumble) are CC0-1.0 (opt/characters/*),"
     echo "except the wake and stop word models, whose licences are next to them (opt/characters/alfred/wakeword/LICENSE,"
     echo "opt/characters/alfred/stopword/LICENSE-stop and README.md: \"basta\" and \"stop_alfred\" were trained with"
     echo "synthetic voices that include Piper voices under non-commercial licences)."

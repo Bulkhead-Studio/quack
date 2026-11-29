@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: CC0-1.0
+# SPDX-FileCopyrightText: 2026 Project Quack contributors
+# Project Quack built-in character kit: Truffle
+
+format = 1
+id = "truffle"
+name = "Truffle"
+license = "CC0-1.0"
+authors = ["Project Quack contributors"]
+languages = ["en"]
+wake_word = "Okay Truffle"
+
+crop = [240, 0, 800, 1024]
+mouth = [470, 130, 570, 190]
+
+[colors]
+background = "#03050d"
+idle = "#8c689c"
+listening = "#28c8e6"
+thinking = "#966ef0"
+speaking = "#f5aa3c"
+error = "#eb4646"
+
+[phrases.en]
+idle = "Say \"Okay Truffle\""
+listening = "I'm listening…"
+thinking = "Let me think…"
+error = "I didn't understand"
+offline = "I'm on a break: I can't reach home"
+
+[voice]
+prefer = ["ash", "sage", "verse", "cedar", "charon"]
+
+[presence]
+role = "extra"
+height_cm = 195

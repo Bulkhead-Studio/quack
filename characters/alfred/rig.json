@@ -2,6 +2,7 @@
   "version": 1,
   "id": "alfred",
   "archetype": "adult",
+  "height_cm": 180.0,
   "canvas": [
     512,
     512

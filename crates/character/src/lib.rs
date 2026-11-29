@@ -993,6 +993,29 @@ mod tests {
         assert!(found > 0, "no characters found");
     }
 
+    /// Writes a tiny valid 8-bit non-interlaced RGBA vertical delta sheet (`w` x `h * frames`).
+    fn write_test_sheet(path: &Path, w: u32, h: u32, frames: u32) {
+        let mut data = vec![0u8; (w * h * frames * 4) as usize];
+        let frame_px = (w * h) as usize;
+        for p in 0..frame_px {
+            data[p * 4..p * 4 + 4].copy_from_slice(&[10, 20, 30, 255]);
+        }
+        for f in 1..frames as usize {
+            let px = f * frame_px + (f % frame_px);
+            data[px * 4..px * 4 + 4].copy_from_slice(&[(f as u8).wrapping_mul(17), 100, 50, 255]);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut enc = png::Encoder::new(
+            std::io::BufWriter::new(std::fs::File::create(path).unwrap()),
+            w,
+            h * frames,
+        );
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+    }
+
     #[test]
     fn alfred() {
         let c = load(&repo_characters().join("alfred")).unwrap();
@@ -1022,13 +1045,91 @@ mod tests {
         assert!(c.pose(State::Sleeping).0.ends_with("poses/sleeping.png"));
         assert!(c.has_pose(State::Sleeping));
         assert_eq!(c.color(State::Muted), c.color(State::Idle));
-        // Animations: the loading sheet holds idle and wake-up; the ringing timer moves like speaking.
+        assert!(has_rig(&c.dir));
+        assert!(check_rig(&c.dir).is_empty());
+        assert!(c.state_animation(State::Idle).is_none());
+        assert!(c.state_animation(State::Offline).is_none());
+    }
+
+    #[test]
+    fn state_and_night_animations_parse_from_manifest() {
+        let source = repo_characters().join("alfred");
+        let dir = std::env::temp_dir()
+            .join(format!("character-anim-manifest-{}", std::process::id()))
+            .join("alfred");
+        std::fs::create_dir_all(dir.join("poses")).unwrap();
+        for entry in std::fs::read_dir(source.join("poses")).unwrap() {
+            let entry = entry.unwrap();
+            std::os::unix::fs::symlink(entry.path(), dir.join("poses").join(entry.file_name()))
+                .unwrap();
+        }
+        write_test_sheet(&dir.join("animations/loading.png"), 4, 4, 208);
+        write_test_sheet(&dir.join("animations/speaking.png"), 4, 4, 64);
+        write_test_sheet(&dir.join("animations/night.png"), 4, 4, 224);
+
+        let mut contents = std::fs::read_to_string(source.join("character.toml")).unwrap();
+        contents.push_str(
+            r#"
+[animations.loading]
+file = "animations/loading.png"
+size = [4, 4]
+frames = [0, 208]
+fps = 16
+rect = [100.0, 100.0, 200.0, 200.0]
+
+[animations.idle]
+file = "animations/loading.png"
+size = [4, 4]
+frames = [0, 64]
+fps = 16
+pause = 5
+rect = [100.0, 100.0, 200.0, 200.0]
+
+[animations.wake]
+file = "animations/loading.png"
+size = [4, 4]
+frames = [96, 176]
+fps = 16
+rect = [100.0, 100.0, 200.0, 200.0]
+
+[animations.speaking]
+file = "animations/speaking.png"
+size = [4, 4]
+frames = [0, 64]
+fps = 16
+rect = [100.0, 100.0, 200.0, 200.0]
+
+[animations.fall_asleep]
+file = "animations/night.png"
+size = [4, 4]
+frames = [0, 80]
+fps = 16
+rect = [100.0, 100.0, 200.0, 200.0]
+
+[animations.sleeping]
+file = "animations/night.png"
+size = [4, 4]
+frames = [80, 144]
+fps = 16
+pause = 60
+rect = [100.0, 100.0, 200.0, 200.0]
+
+[animations.wake_from_sleep]
+file = "animations/night.png"
+size = [4, 4]
+frames = [144, 224]
+fps = 16
+rect = [100.0, 100.0, 200.0, 200.0]
+"#,
+        );
+        std::fs::write(dir.join("character.toml"), contents).unwrap();
+
+        let c = load(&dir).unwrap();
         assert_eq!(
             c.animation("idle").unwrap().file,
             c.animation("loading").unwrap().file
         );
         assert_eq!(c.animation("wake").unwrap().frames(), 80);
-        // The night: one sheet, fall asleep, sleep (now and then), wake up.
         let night = ["fall_asleep", "sleeping", "wake_from_sleep"].map(|n| c.animation(n).unwrap());
         assert!(night.iter().all(|a| a.file == night[0].file));
         assert_eq!(night[1].pause, 60.0);
@@ -1039,6 +1140,7 @@ mod tests {
         );
         assert!(c.state_animation(State::Idle).is_none());
         assert!(c.state_animation(State::Offline).is_none());
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     /// The sheet format: frame 0 complete, then only the changed pixels.
@@ -1102,15 +1204,26 @@ mod tests {
                     .unwrap();
             }
         }
-        std::os::unix::fs::symlink(source.join("animations"), dir.join("animations")).unwrap();
+        write_test_sheet(&dir.join("animations/idle.png"), 4, 4, 8);
         let contents = std::fs::read_to_string(source.join("character.toml")).unwrap();
         let mut manifest: toml::Table = toml::from_str(&contents).unwrap();
-        let idle = manifest["animations"]["idle"].clone();
+        let sample_anim: toml::Value = toml::from_str(
+            r#"
+file = "animations/idle.png"
+size = [4, 4]
+frames = [0, 8]
+fps = 16
+rect = [100.0, 100.0, 200.0, 200.0]
+"#,
+        )
+        .unwrap();
+        let anims = manifest
+            .entry("animations")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .unwrap();
         for name in ["music", "vignette_snack", "vignette_blink"] {
-            manifest["animations"]
-                .as_table_mut()
-                .unwrap()
-                .insert(name.into(), idle.clone());
+            anims.insert(name.into(), sample_anim.clone());
         }
         let path = dir.join("character.toml");
         std::fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
@@ -1136,7 +1249,7 @@ mod tests {
             manifest["animations"]
                 .as_table_mut()
                 .unwrap()
-                .insert(name.into(), idle.clone());
+                .insert(name.into(), sample_anim.clone());
             std::fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
             assert!(
                 load(&dir)
@@ -1158,7 +1271,6 @@ mod tests {
             .join("alfred");
         std::fs::create_dir_all(dir.join("poses")).unwrap();
         std::fs::copy(alfred.join("character.toml"), dir.join("character.toml")).unwrap();
-        std::os::unix::fs::symlink(alfred.join("animations"), dir.join("animations")).unwrap();
         for e in std::fs::read_dir(alfred.join("poses")).unwrap() {
             let e = e.unwrap();
             std::fs::copy(e.path(), dir.join("poses").join(e.file_name())).unwrap();

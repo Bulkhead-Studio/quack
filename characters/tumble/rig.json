@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "id": "tumble",
+  "archetype": "extra",
+  "height_cm": 190.0,
+  "canvas": [
+    512,
+    512
+  ],
+  "content_box": [
+    179.0,
+    22.0,
+    340.0,
+    492.0
+  ],
+  "parts": {},
+  "bones": [],
+  "clips": {
+    "idle": {
+      "file": "rig/idle.webp",
+      "fps_cap": 0,
+      "duration": 1.0,
+      "loop": true,
+      "fx": []
+    },
+    "listening": {
+      "file": "rig/listening.webp",
+      "fps_cap": 0,
+      "duration": 1.0,
+      "loop": true,
+      "fx": []
+    },
+    "thinking": {
+      "file": "rig/thinking.webp",
+      "fps_cap": 0,
+      "duration": 1.0,
+      "loop": true,
+      "fx": []
+    },
+    "speaking": {
+      "file": "rig/speaking.webp",
+      "fps_cap": 0,
+      "duration": 1.0,
+      "loop": true,
+      "fx": []
+    },
+    "music": {
+      "file": "rig/music.webp",
+      "fps_cap": 0,
+      "duration": 1.0,
+      "loop": true,
+      "fx": []
+    },
+    "error": {
+      "file": "rig/error.webp",
+      "fps_cap": 0,
+      "duration": 1.0,
+      "loop": true,
+      "fx": []
+    },
+    "dnd": {
+      "file": "rig/dnd.webp",
+      "fps_cap": 0,
+      "duration": 1.0,
+      "loop": true,
+      "fx": []
+    },
+    "sleep": {
+      "file": "rig/sleep.webp",
+      "fps_cap": 0,
+      "duration": 1.0,
+      "loop": true,
+      "fx": []
+    }
+  }
+}

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: CC0-1.0
+# SPDX-FileCopyrightText: 2026 Project Quack contributors
+# Project Quack built-in character kit: Tumble
+
+format = 1
+id = "tumble"
+name = "Tumble"
+license = "CC0-1.0"
+authors = ["Project Quack contributors"]
+languages = ["en"]
+wake_word = "Okay Tumble"
+
+crop = [237, 0, 797, 1024]
+mouth = [467, 152, 567, 212]
+
+[colors]
+background = "#03050d"
+idle = "#4c969b"
+listening = "#28c8e6"
+thinking = "#966ef0"
+speaking = "#f5aa3c"
+error = "#eb4646"
+
+[phrases.en]
+idle = "Say \"Okay Tumble\""
+listening = "I'm listening…"
+thinking = "Let me think…"
+error = "I didn't understand"
+offline = "I'm on a break: I can't reach home"
+
+[voice]
+prefer = ["puck", "ballad", "alloy", "echo", "leda"]
+
+[presence]
+role = "extra"
+height_cm = 190

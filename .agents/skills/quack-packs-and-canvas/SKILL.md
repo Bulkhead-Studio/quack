@@ -26,7 +26,7 @@ description: >-
 ## 2. Character Kits & Streaming Transparent WebP Rigs
 
 - **Authoritative code:** `crates/character/src/lib.rs` (`character.toml` loader, foreground/feet alignment math) and `crates/character/src/rig.rs` (`rig.json` v1 schema & all `RIG_MAX_*` security/RAM bounds).
-- **Direction:** Ship cohesive, zero-slicing transparent WebP / Animated WebP clips in `rig/` (`sleep`/`dnd` always `0 fps` stills); cutout body-part slicing is retired. Keep only `characters/alfred/` in public releases (`./tools/check-private.sh`).
+- **Direction:** Ship cohesive, zero-slicing transparent WebP / Animated WebP clips in `rig/` (`sleep`/`dnd` always `0 fps` stills); cutout body-part slicing is retired. Keep only built-in `characters/{alfred,bramble,truffle,tumble}/` in public releases (`./tools/check-private.sh`); see [`quack-character-kit`](../quack-character-kit/SKILL.md) for creating built-in and BYOC character packs.
 - **Verify:** `cargo test -p character`
 
 ## 3. Locales

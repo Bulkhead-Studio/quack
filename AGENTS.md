@@ -30,7 +30,7 @@ When changing structs, flags, ports, limits, schemas, or tuning knobs, update co
 | [`DECISIONS.md`](DECISIONS.md) | Architectural choices—check the append-only rejected-alternatives graveyard before proposing changes |
 | [`DESIGN.md`](DESIGN.md) | Visual, motion, typography, and brand thesis (`brand/tokens.json` + `sync-brand-assets.py`) |
 | [`SECURITY.md`](SECURITY.md) | Threat model, defense-in-depth boundaries, privacy fail-closed rules, vulnerability policy |
-| [`.agents/skills/`](.agents/skills/) | Executable workflows: `quack-setup`, `quack-arch-view`, `quack-visual-qa`, `quack-integrations`, `quack-os-board`, `quack-packs-and-canvas` |
+| [`.agents/skills/`](.agents/skills/) | Executable workflows: `quack-setup`, `quack-arch-view`, `quack-visual-qa`, `quack-integrations`, `quack-os-board`, `quack-packs-and-canvas`, `quack-character-kit` |
 
 ## Commands & Verification Gates
 
@@ -66,6 +66,6 @@ ARM64 build: `cargo build --release --target aarch64-unknown-linux-gnu -p home-c
 ## Repo Hygiene
 
 - **English only**, SPDX headers required (`crates/home-companion/` keeps `2026 Andrea Mattera`; character assets CC0). Justify any new dependency with binary size impact.
-- **Zero private data:** No real IPs, family names, household entity IDs, or tokens (`ha.example`, `192.0.2.x` only); keep only `characters/alfred/` in public releases (`check-private.sh`).
+- **Zero private data:** No real IPs, family names, household entity IDs, or tokens (`ha.example`, `192.0.2.x` only); keep only built-in `characters/{alfred,bramble,truffle,tumble}/` in public releases (`check-private.sh`).
 - **Regression-first:** Every bug fix ships with a failing-then-passing test (and `tools/quack-e2e.py` + `quack-visual-qa/SKILL.md` coverage for UI/UX/hardware bugs).
 - **Pre-merge bar:** All hygiene, test, and `0 dB` visual gates green with concrete verification proof on referenced issues/PRs.

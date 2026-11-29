@@ -27,6 +27,19 @@ if [ -n "$rtsp_out" ]; then
     printf '%s\n' "$rtsp_out"
     found=1
 fi
+if [ -d characters ]; then
+    for d in characters/*; do
+        [ -d "$d" ] || continue
+        id=$(basename "$d")
+        case "$id" in
+            alfred|bramble|truffle|tumble) ;;
+            *)
+                echo "unexpected non-builtin character pack in OSS repo: $d"
+                found=1
+                ;;
+        esac
+    done
+fi
 if [ -f .private-patterns ]; then
     while IFS= read -r p; do
         [ -n "$p" ] && check "$p"

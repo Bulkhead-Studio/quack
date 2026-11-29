@@ -718,8 +718,37 @@ mod tests {
 
     #[test]
     fn playhead_applies_changes_and_seeks() {
-        let c = character::load(&character::repo_characters().join("alfred")).unwrap();
-        let a = c.animation("wake").unwrap().clone();
+        let dir = std::env::temp_dir().join(format!("anim-playhead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wake.png");
+        let (w, h, total_frames) = (4u32, 4u32, 16u32);
+        let frame_px = (w * h) as usize;
+        let mut data = vec![0u8; frame_px * total_frames as usize * 4];
+        for p in 0..frame_px {
+            data[p * 4..p * 4 + 4].copy_from_slice(&[10, 20, 30, 255]);
+        }
+        for f in 1..total_frames as usize {
+            let px = f * frame_px + (f % frame_px);
+            data[px * 4..px * 4 + 4].copy_from_slice(&[(f as u8).wrapping_mul(19), 90, 40, 255]);
+        }
+        let mut enc = png::Encoder::new(
+            std::io::BufWriter::new(std::fs::File::create(&path).unwrap()),
+            w,
+            h * total_frames,
+        );
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+
+        let a = Animation {
+            name: "wake".into(),
+            file: path.clone(),
+            size: (w, h),
+            first: 2,
+            end: 14,
+            fps: 16.0,
+            pause: 0.0,
+            rect: [0.0, 0.0, 100.0, 100.0],
+        };
         let sheet = Arc::new(Sheet::load(&a.file, a.size).unwrap());
         let clip = Arc::new(Clip::new(a.clone(), sheet.clone()));
         let mut p = Playhead::new(clip);
@@ -734,6 +763,7 @@ mod tests {
         // Past the end: the last frame.
         p.seek(10_000);
         assert_eq!(p.index, a.frames() - 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

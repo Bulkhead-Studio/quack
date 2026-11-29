@@ -793,7 +793,11 @@ async fn discovers_five_character_kits_with_props() {
             .find(|c| c["id"].as_str() == Some(expected))
             .unwrap();
         assert_eq!(item["enabled"], true, "{expected} should be enabled by default");
-        assert!(item["poses_count"].as_u64().unwrap() >= 10);
+        assert!(
+            item["poses_count"].as_u64().unwrap() >= 8,
+            "{expected} expected >= 8 poses (retired floating props removed), got {}",
+            item["poses_count"]
+        );
     }
 }
 
