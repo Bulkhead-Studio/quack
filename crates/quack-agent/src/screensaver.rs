@@ -3707,10 +3707,17 @@ pub struct QrLinkSession {
     pub url: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QrImportState {
+    Pending,
+    Committing,
+    Linked,
+}
+
 struct QrSessionHandle {
     info: QrLinkSession,
     deadline: std::time::Instant,
-    linked: bool,
+    import: QrImportState,
 }
 
 const MAX_LAST_HIDDEN_BATCHES: usize = 20;
@@ -6043,7 +6050,7 @@ impl ScreensaverService {
         *self.qr_session.lock().unwrap() = Some(QrSessionHandle {
             info: info.clone(),
             deadline: std::time::Instant::now() + ttl,
-            linked: false,
+            import: QrImportState::Pending,
         });
         info
     }
@@ -6059,7 +6066,7 @@ impl ScreensaverService {
             return None;
         }
         self.qr_session.lock().unwrap().as_ref()
-            .filter(|session| !session.linked && session.deadline > std::time::Instant::now())
+            .filter(|session| session.import == QrImportState::Pending && session.deadline > std::time::Instant::now())
             .map(|session| session.info.url.clone())
     }
 
@@ -6070,8 +6077,8 @@ impl ScreensaverService {
             .unwrap()
             .as_ref()
             .filter(|session| constant_time_eq_str(session_id, &session.info.session_id))
-            .filter(|session| session.linked || session.deadline > std::time::Instant::now())
-            .map(|session| session.linked)
+            .filter(|session| session.import != QrImportState::Pending || session.deadline > std::time::Instant::now())
+            .map(|session| session.import == QrImportState::Linked)
     }
 
     async fn first_qr_photo(
@@ -6114,29 +6121,35 @@ impl ScreensaverService {
             .map_err(|_| "The photo provider took too long. Try again.")?
             .map_err(|_| "No photo could be imported. Check the share link and try again.")?;
 
-        // Closing or replacing the QR while the provider is in flight must prevent the commit.
-        let mut guard = self.qr_session.lock().unwrap();
-        let Some(session) = guard.as_mut().filter(|session| {
-            !session.linked && session.deadline > std::time::Instant::now()
-                && constant_time_eq_str(nonce, &session.info.session_id)
-        }) else {
-            return Err("Open a new QR link on Quack.");
-        };
+        // Claim the commit before touching storage. Dismissal can revoke a pending
+        // session, and the UI never needs to wait for a claimed commit to finish.
+        {
+            let mut guard = self.qr_session.lock().unwrap();
+            let Some(session) = guard.as_mut().filter(|session| {
+                session.import == QrImportState::Pending
+                    && session.deadline > std::time::Instant::now()
+                    && constant_time_eq_str(nonce, &session.info.session_id)
+            }) else {
+                return Err("Open a new QR link on Quack.");
+            };
+            session.import = QrImportState::Committing;
+        }
         let id = source.id().to_string();
         let label = source.label().to_string();
         let protect = guid.clone();
-        if self.commit_manifest_and_assets(&manifest, vec![(guid, photo)])
+        let saved = self.commit_manifest_and_assets(&manifest, vec![(guid, photo)])
             .and_then(|_| self.enforce_cache_budget_protecting(&[(&id, &protect)]))
             .and_then(|_| self.persist_album(source))
-            .and_then(|_| self.rebuild_scheduler(&self.config.album_mix))
-            .is_err()
-        {
-            if let Err(error) = self.remove_album(&id) {
-                tracing::warn!(%error, "failed to clean up incomplete QR photo import");
-            }
-            return Err("Quack could not save the album. Try again.");
+            .and_then(|_| self.rebuild_scheduler(&self.config.album_mix));
+        if saved.is_err() && let Err(error) = self.remove_album(&id) {
+            tracing::warn!(%error, "failed to clean up incomplete QR photo import");
         }
-        session.linked = true;
+        if let Some(session) = self.qr_session.lock().unwrap().as_mut()
+            .filter(|session| constant_time_eq_str(nonce, &session.info.session_id))
+        {
+            session.import = if saved.is_ok() { QrImportState::Linked } else { QrImportState::Pending };
+        }
+        saved.map_err(|_| "Quack could not save the album. Try again.")?;
         Ok(label)
     }
 }

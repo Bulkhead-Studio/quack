@@ -3921,7 +3921,10 @@ mod tests {
         let fixture_share_id = "SyntheticAlbum123";
         svc.set_mock_base_url(fixture_share_id, fixture_url);
         let jpeg = make_fake_exif_jpeg_bytes();
+        let (provider_started, waiting_for_provider) = oneshot::channel();
+        let (resume_provider, provider_may_continue) = oneshot::channel();
         let server = tokio::spawn(async move {
+            let mut pause = Some((provider_started, provider_may_continue));
             let mut manifest_requests = 0;
             while let Ok((mut stream, _)) = fixture.accept().await {
                 let mut request = [0; 4096];
@@ -3930,6 +3933,10 @@ mod tests {
                 let path = target.split_whitespace().nth(1).unwrap();
                 let body = if path.ends_with("/sharedstreams/webstream") {
                     manifest_requests += 1;
+                    if manifest_requests == 2 && let Some((started, resume)) = pause.take() {
+                        started.send(()).unwrap();
+                        resume.await.unwrap();
+                    }
                     let photos = if manifest_requests == 1 { json!([]) } else {
                         json!([{
                             "photoGuid": "first-photo",
@@ -3954,22 +3961,32 @@ mod tests {
             }
         });
 
-        let submit = || client.post(&session.url)
+        let submit = |url: &str| client.post(url)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(format!("kind=icloud_shared_album&label=Synthetic+Album&url_or_token={fixture_share_id}"));
-        let failed = submit().send().await.unwrap();
+        let failed = submit(&session.url).send().await.unwrap();
         assert_eq!(failed.status(), 422);
         assert!(failed.text().await.unwrap().contains("No photo could be imported"));
         assert!(svc.list_albums().unwrap().is_empty());
 
-        let imported = submit().send().await.unwrap();
+        let dismissed = tokio::spawn(submit(&session.url).send());
+        tokio::time::timeout(Duration::from_secs(5), waiting_for_provider).await.unwrap().unwrap();
+        svc.stop_qr_link_session();
+        resume_provider.send(()).unwrap();
+        let canceled = dismissed.await.unwrap().unwrap();
+        assert_eq!(canceled.status(), 422);
+        assert!(canceled.text().await.unwrap().contains("Open a new QR link"));
+        assert!(svc.list_albums().unwrap().is_empty());
+
+        let session = svc.start_qr_link_session(addr.ip(), addr.port());
+        let imported = submit(&session.url).send().await.unwrap();
         assert_eq!(imported.status(), 200);
         assert!(imported.text().await.unwrap().contains("first photo is saved"));
         let albums = svc.list_albums().unwrap();
         assert_eq!(albums.len(), 1);
         assert_eq!(albums[0].cached_count, 1);
         assert_eq!(svc.qr_link_result(&session.session_id), Some(true));
-        assert_eq!(submit().send().await.unwrap().status(), 403);
+        assert_eq!(submit(&session.url).send().await.unwrap().status(), 403);
 
         let restarted = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("runtime"))).unwrap();
         assert_eq!(restarted.ctx.screensaver.list_albums().unwrap()[0].cached_count, 1);
