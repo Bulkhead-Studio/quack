@@ -38,6 +38,26 @@ MAX_QUESTION_BYTES = 4096
 LLM_TIMEOUT_SECONDS = 15.0
 SUPPORTED_MCP_PROTOCOLS = ("2025-03-26", "2024-11-05")
 
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_OPENAI_MODEL = "gpt-6-luna"
+DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5"
+_MODEL_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _resolve_llm_model(provider: str) -> str:
+    env_defaults = {
+        "gemini": ("QUACK_DOCS_GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
+        "openai": ("QUACK_DOCS_OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
+        "anthropic": ("QUACK_DOCS_ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL),
+    }
+    env_var, default = env_defaults[provider]
+    raw = os.environ.get(env_var, "").strip() or default
+    if provider == "gemini" and raw.startswith("models/"):
+        raw = raw[len("models/") :]
+    if not _MODEL_SEGMENT_RE.fullmatch(raw):
+        raise ValueError(f"invalid {env_var} model identifier: {raw!r}")
+    return raw
+
 STOPWORDS = frozenset(
     {
         "a",
@@ -696,7 +716,8 @@ class QuackDocsEngine:
 
         try:
             if self.active_provider == "gemini":
-                url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+                model = _resolve_llm_model("gemini")
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 payload = {
                     "systemInstruction": {"parts": [{"text": system_prompt}]},
                     "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -709,16 +730,18 @@ class QuackDocsEngine:
                 data = self._post_json(url, payload, headers)
                 candidates = data.get("candidates") or []
                 parts = (candidates[0].get("content") or {}).get("parts") or []
-                text = "".join(str(p.get("text", "")) for p in parts).strip()
+                text = "".join(
+                    str(p.get("text", "")) for p in parts if not p.get("thought")
+                ).strip()
                 return text or None
 
             if self.active_provider == "openai":
                 url = "https://api.openai.com/v1/chat/completions"
-                model = os.environ.get("QUACK_DOCS_OPENAI_MODEL", "gpt-4o-mini")
+                model = _resolve_llm_model("openai")
                 payload = {
                     "model": model,
                     "temperature": 0.1,
-                    "max_tokens": 600,
+                    "max_completion_tokens": 600,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
@@ -735,7 +758,7 @@ class QuackDocsEngine:
 
             if self.active_provider == "anthropic":
                 url = "https://api.anthropic.com/v1/messages"
-                model = os.environ.get("QUACK_DOCS_ANTHROPIC_MODEL", "claude-3-5-haiku-latest")
+                model = _resolve_llm_model("anthropic")
                 payload = {
                     "model": model,
                     "max_tokens": 600,

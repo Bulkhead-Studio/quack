@@ -11,6 +11,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -501,6 +502,49 @@ def verify_mcp_stdio(rec: CheckRecorder, bundle_dir: Path) -> None:
     )
 
 
+def verify_llm_model_defaults(rec: CheckRecorder) -> None:
+    docs_agent = _load_docs_agent_module()
+    saved = {
+        k: os.environ.pop(k, None)
+        for k in ("QUACK_DOCS_GEMINI_MODEL", "QUACK_DOCS_OPENAI_MODEL", "QUACK_DOCS_ANTHROPIC_MODEL")
+    }
+    try:
+        rec.check(
+            "docs_agent_gemini_default_sota",
+            docs_agent._resolve_llm_model("gemini") == "gemini-3.8-flash",
+            repr(docs_agent._resolve_llm_model("gemini")),
+        )
+        rec.check(
+            "docs_agent_openai_default_sota",
+            docs_agent._resolve_llm_model("openai") == "gpt-6-luna",
+            repr(docs_agent._resolve_llm_model("openai")),
+        )
+        rec.check(
+            "docs_agent_anthropic_default_sota",
+            docs_agent._resolve_llm_model("anthropic") == "claude-haiku-5-5",
+            repr(docs_agent._resolve_llm_model("anthropic")),
+        )
+        os.environ["QUACK_DOCS_GEMINI_MODEL"] = "models/gemini-3.5-flash-lite"
+        rec.check(
+            "docs_agent_gemini_override_strips_prefix",
+            docs_agent._resolve_llm_model("gemini") == "gemini-3.5-flash-lite",
+            repr(docs_agent._resolve_llm_model("gemini")),
+        )
+        os.environ["QUACK_DOCS_GEMINI_MODEL"] = "../bad?key=leak"
+        rejected = False
+        try:
+            docs_agent._resolve_llm_model("gemini")
+        except ValueError:
+            rejected = True
+        rec.check("docs_agent_rejects_bad_model_segment", rejected, "expected ValueError")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -518,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
             bundle_dir = verify_build_knowledge(rec, Path(td))
             verify_http_and_mcp(rec, bundle_dir)
             verify_mcp_stdio(rec, bundle_dir)
+            verify_llm_model_defaults(rec)
     except Exception as exc:  # noqa: BLE001
         error_msg = str(exc)
 
