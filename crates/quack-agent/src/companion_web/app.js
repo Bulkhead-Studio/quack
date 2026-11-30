@@ -4,6 +4,10 @@
 (function () {
   "use strict";
 
+  const MAX_UPLOAD_EDGE = 2048;
+  const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+  const JPEG_QUALITY = 0.88;
+
   const state = {
     info: null,
     paired: false,
@@ -17,6 +21,12 @@
     pollTimer: null,
     activeTab: "home",
     pendingLinkCode: null,
+    addAlbumOpen: false,
+    addAlbumMode: "shared",
+    expandedAlbumSlug: null,
+    confirmRemoveAlbumId: null,
+    albumAssetsCache: new Map(), // slug -> assets[]
+    uploadTargetAlbum: null,     // { slug, label } for "Add More Photos"
   };
 
   const ACCENT_PRESETS = {
@@ -26,6 +36,8 @@
     amber: { accent: "#dfb46c", onAccent: "#0b0c0f", dim: "rgba(223, 180, 108, 0.14)" },
     terracotta: { accent: "#e0866c", onAccent: "#0b0c0f", dim: "rgba(224, 134, 108, 0.14)" },
   };
+
+  const $ = (id) => document.getElementById(id);
 
   function applyAccentPreset(rawPreset) {
     const key = String(rawPreset || "ivory").trim().toLowerCase();
@@ -42,18 +54,93 @@
     });
   }
 
-  const $ = (id) => document.getElementById(id);
-
-  function showToast(msg) {
+  function showToast(msg, kind) {
     const el = $("toast");
-    el.textContent = msg;
-    el.classList.remove("hidden");
+    if (!el) return;
+    el.textContent = String(msg || "");
+    el.classList.remove("hidden", "toast-error", "toast-ok");
+    if (kind === "error") el.classList.add("toast-error");
+    else if (kind === "ok") el.classList.add("toast-ok");
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.add("hidden"), 2600);
+    showToast._t = setTimeout(() => el.classList.add("hidden"), kind === "error" ? 4200 : 2800);
+  }
+
+  function setButtonLoading(btn, loading) {
+    if (!btn) return;
+    btn.disabled = Boolean(loading);
+    btn.classList.toggle("is-loading", Boolean(loading));
+    btn.setAttribute("aria-busy", loading ? "true" : "false");
+  }
+
+  async function runAction(btn, fn, opts) {
+    const errorPrefix = (opts && opts.errorPrefix) || "";
+    const silent401 = Boolean(opts && opts.silent401);
+    setButtonLoading(btn, true);
+    try {
+      return await fn();
+    } catch (err) {
+      if (err && err.status === 401 && silent401) {
+        return undefined;
+      }
+      const msg = (err && err.message) ? err.message : "Something went wrong";
+      showToast(errorPrefix ? (errorPrefix + ": " + msg) : msg, "error");
+      return undefined;
+    } finally {
+      setButtonLoading(btn, false);
+    }
+  }
+
+  function handleSessionExpired(message) {
+    const wasPaired = state.paired;
+    stopPairPoll();
+    clearTimeout(state.voiceMemoryTimer);
+    state.voiceMemoryTimer = null;
+    state.voiceConsentDeadline = 0;
+    setPairedUi(false);
+    const banner = $("session-expired-banner");
+    const msgEl = $("session-expired-message");
+    if (banner && wasPaired) {
+      if (msgEl) {
+        msgEl.textContent = message || "Pair this phone again to reconnect to your display.";
+      }
+      banner.classList.remove("hidden");
+    }
+  }
+
+  function clearSessionExpiredBanner() {
+    const banner = $("session-expired-banner");
+    if (banner) banner.classList.add("hidden");
+  }
+
+  function extractErrorMessage(json, status) {
+    if (json && typeof json.error === "string" && json.error.trim()) {
+      return json.error.trim();
+    }
+    if (json && json.error && typeof json.error.message === "string") {
+      return json.error.message.trim();
+    }
+    if (json && json.result && typeof json.result.error === "string") {
+      return json.result.error.trim();
+    }
+    return "Request failed (HTTP " + status + ")";
   }
 
   async function apiFetch(path, opts) {
-    const res = await fetch(path, Object.assign({ credentials: "same-origin" }, opts));
+    const options = opts || {};
+    const skipAuthReset = Boolean(options._skipAuthReset);
+    const fetchOpts = Object.assign({ credentials: "same-origin" }, options);
+    delete fetchOpts._skipAuthReset;
+
+    let res;
+    try {
+      res = await fetch(path, fetchOpts);
+    } catch (networkErr) {
+      const err = new Error("Cannot reach display. Check your Wi-Fi connection.");
+      err.cause = networkErr;
+      err.status = 0;
+      throw err;
+    }
+
     const text = await res.text();
     let json = null;
     try {
@@ -62,9 +149,12 @@
       json = { error: text };
     }
     if (!res.ok) {
-      const err = new Error((json && json.error) || ("HTTP " + res.status));
+      const err = new Error(extractErrorMessage(json, res.status));
       err.status = res.status;
       err.body = json;
+      if (res.status === 401 && !skipAuthReset) {
+        handleSessionExpired(err.message);
+      }
       throw err;
     }
     return json;
@@ -76,6 +166,12 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ tool, args: args || {} }),
     });
+    if (res && res.ok === false) {
+      const err = new Error(extractErrorMessage(res, 400));
+      err.status = 400;
+      err.body = res;
+      throw err;
+    }
     return res.result;
   }
 
@@ -102,12 +198,31 @@
     $("app-main").classList.toggle("hidden", !paired);
     $("tab-bar").classList.toggle("hidden", !paired);
     $("btn-refresh").classList.toggle("hidden", !paired);
+    if (paired) {
+      clearSessionExpiredBanner();
+    }
   }
 
-  async function claimQrCode(code) {
+  function showPairError(msg) {
+    const el = $("pair-error");
+    if (!el) return;
+    if (!msg) {
+      el.textContent = "";
+      el.classList.add("hidden");
+    } else {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+  }
+
+  async function claimQrCode(code, triggerBtn) {
     const clean = (code || "").trim();
-    if (!clean) return;
-    $("pair-error").classList.add("hidden");
+    if (!clean) {
+      showPairError("Enter a pairing code first.");
+      return;
+    }
+    showPairError("");
+    setButtonLoading(triggerBtn, true);
     try {
       const headers = { "Content-Type": "application/json" };
       if (window.QuackNative) {
@@ -116,6 +231,7 @@
       const res = await apiFetch("/api/pair/claim", {
         method: "POST",
         headers,
+        _skipAuthReset: true,
         body: JSON.stringify({
           code: clean,
           device_name: $("pair-device-name").value.trim() || defaultDeviceName(),
@@ -125,20 +241,25 @@
       if (res && res.token && window.QuackNative) {
         await window.QuackNative.storeBearerToken?.(res.token);
       }
+      clearSessionExpiredBanner();
       await loadAppState();
-      showToast("Paired with " + ((state.info && state.info.name) || "Quack"));
+      showToast("Paired with " + ((state.info && state.info.name) || "Quack"), "ok");
     } catch (err) {
-      $("pair-error").textContent = "QR pairing failed: " + err.message;
-      $("pair-error").classList.remove("hidden");
+      showPairError("QR pairing failed: " + err.message);
+    } finally {
+      setButtonLoading(triggerBtn, false);
     }
   }
 
   async function requestTapPairing() {
-    $("pair-error").classList.add("hidden");
+    showPairError("");
+    const btn = $("btn-pair-request");
+    setButtonLoading(btn, true);
     try {
       const res = await apiFetch("/api/pair/request", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        _skipAuthReset: true,
         body: JSON.stringify({
           device_name: $("pair-device-name").value.trim() || defaultDeviceName(),
           client_kind: window.QuackNative ? "ios" : "web",
@@ -149,8 +270,9 @@
       $("pair-code-display").textContent = res.verification_code;
       startPairPoll(res.request_id, res.poll_token, res.expires_at);
     } catch (err) {
-      $("pair-error").textContent = err.message;
-      $("pair-error").classList.remove("hidden");
+      showPairError(err.message);
+    } finally {
+      setButtonLoading(btn, false);
     }
   }
 
@@ -174,7 +296,7 @@
         }
         const res = await apiFetch(
           "/api/pair/status?id=" + encodeURIComponent(id) + "&poll=" + encodeURIComponent(pollToken),
-          { method: "GET", headers }
+          { method: "GET", headers, _skipAuthReset: true }
         );
         if (res.status === "approved") {
           stopPairPoll();
@@ -183,16 +305,16 @@
           }
           $("pair-pending").classList.add("hidden");
           $("pair-idle").classList.remove("hidden");
+          clearSessionExpiredBanner();
           await loadAppState();
-          showToast("Paired!");
+          showToast("Paired with " + ((state.info && state.info.name) || "Quack"), "ok");
         }
       } catch (err) {
         if (err.status === 403 || err.status === 410 || err.status === 401) {
           stopPairPoll();
           $("pair-pending").classList.add("hidden");
           $("pair-idle").classList.remove("hidden");
-          $("pair-error").textContent = err.status === 403 ? "Pairing denied on display." : "Pairing request expired.";
-          $("pair-error").classList.remove("hidden");
+          showPairError(err.status === 403 ? "Pairing denied on display." : "Pairing request expired.");
         }
       }
     };
@@ -226,7 +348,7 @@
     applyAccentPreset(settings.accent || "ivory");
 
     renderTimers((data.timers && data.timers.timers) || []);
-    renderAlbums((data.screensaver && data.screensaver.albums) || []);
+    renderPhotosTab(data.screensaver || {});
     renderFamily(data.family || {}, (data.screensaver && data.screensaver.albums) || []);
     renderAuthProviders((data.auth && data.auth.providers) || []);
     renderMusicWake(data.music || {}, data.wake || {});
@@ -236,10 +358,10 @@
 
   function renderTimers(timers) {
     const root = $("timers-list");
-    root.innerHTML = "";
+    root.replaceChildren();
     if (!timers.length) {
       const p = document.createElement("p");
-      p.className = "muted small";
+      p.className = "muted small m-0";
       p.textContent = "No active timers.";
       root.appendChild(p);
       return;
@@ -255,47 +377,422 @@
       btn.className = "btn btn-danger btn-sm";
       btn.type = "button";
       btn.textContent = "Cancel";
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => runAction(btn, async () => {
         await invokeTool("timer.cancel", { id: t.id });
         await loadAppState();
-      });
+        showToast("Timer canceled");
+      }, { errorPrefix: "Cancel timer failed" }));
       row.append(info, btn);
       root.appendChild(row);
     });
   }
 
-  function renderAlbums(albums) {
-    const root = $("albums-list");
-    root.innerHTML = "";
-    if (!albums.length) {
-      const p = document.createElement("p");
-      p.className = "muted small";
-      p.textContent = "No albums configured yet.";
-      root.appendChild(p);
+  // ---- Unified Photos & Albums ----------------------------------------------------------------
+
+  function albumSourceMeta(album) {
+    const id = String(album.id || "");
+    const kind = String(album.kind || "").toLowerCase();
+    if (id.startsWith("companion_")) {
+      return { label: "Phone", pillClass: "pill-sage", isPhone: true, slug: id.slice("companion_".length), isSyncable: false };
+    }
+    if (kind.includes("icloud")) {
+      return { label: "iCloud", pillClass: "pill-accent", isPhone: false, slug: null, isSyncable: true };
+    }
+    if (kind.includes("google")) {
+      return { label: "Google Photos", pillClass: "pill-accent", isPhone: false, slug: null, isSyncable: true };
+    }
+    if (kind.includes("plugin")) {
+      return { label: "Plugin", pillClass: "", isPhone: false, slug: null, isSyncable: true };
+    }
+    return { label: "Local", pillClass: "", isPhone: false, slug: null, isSyncable: true };
+  }
+
+  function isAlbumSelected(albumId, selectedAlbums) {
+    if (!Array.isArray(selectedAlbums) || selectedAlbums.length === 0) {
+      return true;
+    }
+    return selectedAlbums.includes(albumId);
+  }
+
+  function setAddAlbumOpen(open, mode) {
+    state.addAlbumOpen = Boolean(open);
+    if (mode) state.addAlbumMode = mode;
+    const drawer = $("add-album-drawer");
+    const toggle = $("btn-toggle-add-album");
+    if (drawer) drawer.classList.toggle("hidden", !state.addAlbumOpen);
+    if (toggle) {
+      toggle.setAttribute("aria-expanded", state.addAlbumOpen ? "true" : "false");
+      toggle.textContent = state.addAlbumOpen ? "Close" : "+ Add Album";
+    }
+    renderAddAlbumMode();
+  }
+
+  function renderAddAlbumMode() {
+    const isShared = state.addAlbumMode === "shared";
+    const sharedForm = $("form-add-album");
+    const phonePane = $("pane-phone-upload");
+    if (sharedForm) sharedForm.classList.toggle("hidden", !isShared);
+    if (phonePane) phonePane.classList.toggle("hidden", isShared);
+    document.querySelectorAll("[data-album-mode]").forEach((btn) => {
+      const active = btn.dataset.albumMode === state.addAlbumMode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+  }
+
+  function setAddAlbumStatus(text, kind) {
+    const el = $("add-album-status");
+    if (!el) return;
+    if (!text) {
+      el.textContent = "";
+      el.classList.add("hidden");
+      el.classList.remove("alert-error", "alert-warn", "alert-ok");
       return;
     }
-    albums.forEach((a) => {
-      const row = document.createElement("div");
-      row.className = "list-item";
-      const left = document.createElement("div");
-      const name = document.createElement("div");
-      name.textContent = a.label || a.id;
-      const meta = document.createElement("div");
-      meta.className = "muted small";
-      meta.textContent = (a.kind || "album") + " · " + (a.photo_count ?? 0) + " photos";
-      left.append(name, meta);
+    el.textContent = text;
+    el.classList.remove("hidden", "alert-error", "alert-warn", "alert-ok");
+    if (kind === "error") el.classList.add("alert-error");
+    else if (kind === "warn") el.classList.add("alert-warn");
+    else if (kind === "ok") el.classList.add("alert-ok");
+  }
 
-      const syncBtn = document.createElement("button");
-      syncBtn.className = "btn btn-ghost btn-sm";
-      syncBtn.type = "button";
-      syncBtn.textContent = "Sync";
-      syncBtn.addEventListener("click", async () => {
-        await invokeTool("screensaver.sync_now", { album_id: a.id });
-        await loadAppState();
-        showToast("Synced " + (a.label || a.id));
+  async function refreshPhoneAlbumAssets(slug) {
+    if (!slug) return [];
+    try {
+      const res = await apiFetch("/api/photos/synced?album=" + encodeURIComponent(slug));
+      const assets = Array.isArray(res.assets) ? res.assets : [];
+      state.albumAssetsCache.set(slug, assets);
+      return assets;
+    } catch (_) {
+      return state.albumAssetsCache.get(slug) || [];
+    }
+  }
+
+  async function prefetchPhoneThumbnails(albums) {
+    const phoneSlugs = (albums || [])
+      .filter((a) => typeof a.id === "string" && a.id.startsWith("companion_"))
+      .map((a) => a.id.slice("companion_".length));
+    if (!phoneSlugs.length) return;
+    let updated = false;
+    await Promise.all(phoneSlugs.map(async (slug) => {
+      const prev = state.albumAssetsCache.get(slug);
+      const next = await refreshPhoneAlbumAssets(slug);
+      if (!prev || prev.length !== next.length) {
+        updated = true;
+      }
+    }));
+    if (updated && state.snapshot && state.snapshot.screensaver) {
+      renderAlbums(
+        state.snapshot.screensaver.albums || [],
+        state.snapshot.screensaver.selected_albums || []
+      );
+    }
+  }
+
+  function renderPhotosTab(screensaver) {
+    const albums = Array.isArray(screensaver.albums) ? screensaver.albums : [];
+    const selectedAlbums = Array.isArray(screensaver.selected_albums) ? screensaver.selected_albums : [];
+    const totalPhotos = Number(screensaver.photo_count || 0);
+    const summaryEl = $("photos-summary-line");
+    if (summaryEl) {
+      const activeTag = screensaver.active ? " · Showing now" : "";
+      summaryEl.textContent = totalPhotos + (totalPhotos === 1 ? " photo ready" : " photos ready") + activeTag;
+    }
+    const syncAllBtn = $("btn-sync-albums");
+    if (syncAllBtn) {
+      const hasSyncable = albums.some((a) => albumSourceMeta(a).isSyncable);
+      syncAllBtn.classList.toggle("hidden", !hasSyncable);
+    }
+    renderAlbums(albums, selectedAlbums);
+  }
+
+  async function toggleAlbumSelection(albumId, enable, allAlbums, currentSelected, toggleInput) {
+    const allIds = allAlbums.map((a) => a.id);
+    const activeSet = new Set(
+      (!Array.isArray(currentSelected) || currentSelected.length === 0) ? allIds : currentSelected
+    );
+    if (enable) {
+      activeSet.add(albumId);
+    } else {
+      if (activeSet.size <= 1 && activeSet.has(albumId)) {
+        toggleInput.checked = true;
+        showToast("Keep at least one album enabled, or remove it instead.", "error");
+        return;
+      }
+      activeSet.delete(albumId);
+    }
+    const nextIds = activeSet.size === allIds.length ? [] : Array.from(activeSet);
+    toggleInput.disabled = true;
+    try {
+      await invokeTool("screensaver.set_albums", { album_ids: nextIds });
+      await loadAppState();
+      showToast(enable ? "Album enabled" : "Album paused");
+    } catch (err) {
+      toggleInput.checked = !enable;
+      showToast("Update failed: " + err.message, "error");
+    } finally {
+      toggleInput.disabled = false;
+    }
+  }
+
+  function renderAlbums(albums, selectedAlbums) {
+    const root = $("albums-list");
+    if (!root) return;
+    root.replaceChildren();
+
+    if (!albums.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-albums";
+      const p = document.createElement("p");
+      p.textContent = "No photo albums yet. Add an iCloud Shared Album or upload directly from this phone.";
+      const btn = document.createElement("button");
+      btn.className = "btn btn-primary";
+      btn.type = "button";
+      btn.textContent = "+ Add Your First Album";
+      btn.addEventListener("click", () => setAddAlbumOpen(true, "shared"));
+      empty.append(p, btn);
+      root.appendChild(empty);
+      return;
+    }
+
+    albums.forEach((a) => {
+      const meta = albumSourceMeta(a);
+      const enabled = isAlbumSelected(a.id, selectedAlbums);
+
+      const card = document.createElement("div");
+      card.className = "album-card" + (enabled ? "" : " is-disabled");
+
+      // Header row: name + badge + count + enable toggle
+      const head = document.createElement("div");
+      head.className = "album-card-head";
+
+      const titleBlock = document.createElement("div");
+      titleBlock.className = "album-title-block";
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "album-title-row";
+      const title = document.createElement("span");
+      title.className = "album-title";
+      title.textContent = a.label || a.id;
+      const badge = document.createElement("span");
+      badge.className = "pill " + meta.pillClass;
+      badge.textContent = meta.label;
+      titleRow.append(title, badge);
+
+      const countLine = document.createElement("div");
+      countLine.className = "album-meta";
+      const count = Number(a.photo_count ?? 0);
+      const countText = count + (count === 1 ? " photo" : " photos");
+      countLine.textContent = enabled ? countText : (countText + " · Paused");
+      titleBlock.append(titleRow, countLine);
+
+      const toggleLabel = document.createElement("label");
+      toggleLabel.className = "toggle-switch";
+      toggleLabel.title = enabled ? "Pause album in rotation" : "Enable album in rotation";
+      const toggleInput = document.createElement("input");
+      toggleInput.type = "checkbox";
+      toggleInput.checked = enabled;
+      toggleInput.setAttribute("aria-label", "Enable " + (a.label || a.id));
+      toggleInput.addEventListener("change", () => {
+        toggleAlbumSelection(a.id, toggleInput.checked, albums, selectedAlbums, toggleInput);
       });
-      row.append(left, syncBtn);
-      root.appendChild(row);
+      const toggleTrack = document.createElement("span");
+      toggleTrack.className = "toggle-track";
+      toggleLabel.append(toggleInput, toggleTrack);
+
+      head.append(titleBlock, toggleLabel);
+      card.appendChild(head);
+
+      // Thumbnail strip for phone albums
+      if (meta.isPhone && meta.slug) {
+        const assets = state.albumAssetsCache.get(meta.slug) || [];
+        if (assets.length > 0) {
+          const strip = document.createElement("div");
+          strip.className = "album-thumbs";
+          assets.slice(0, 4).forEach((item, idx) => {
+            if (!item.filename) return;
+            const img = document.createElement("img");
+            img.className = "album-thumb";
+            img.loading = "lazy";
+            img.alt = formatFriendlyPhotoName(item, idx);
+            img.src = "/api/photos/thumb?album=" + encodeURIComponent(meta.slug) + "&file=" + encodeURIComponent(item.filename);
+            strip.appendChild(img);
+          });
+          if (strip.children.length > 0) {
+            card.appendChild(strip);
+          }
+        }
+      }
+
+      // Surface album last_error clearly in amber/coral
+      if (a.last_error) {
+        const errBox = document.createElement("div");
+        errBox.className = "album-error";
+        errBox.setAttribute("role", "alert");
+        errBox.textContent = "Sync issue: " + a.last_error;
+        card.appendChild(errBox);
+      }
+
+      // Action row
+      const actions = document.createElement("div");
+      actions.className = "album-actions";
+      const leftBtns = document.createElement("div");
+      leftBtns.className = "row gap-xs wrap";
+
+      if (meta.isSyncable) {
+        const syncBtn = document.createElement("button");
+        syncBtn.className = "btn btn-secondary btn-sm";
+        syncBtn.type = "button";
+        syncBtn.textContent = "Sync Now";
+        syncBtn.addEventListener("click", () => runAction(syncBtn, async () => {
+          const res = await invokeTool("screensaver.sync_now", { album_id: a.id });
+          await loadAppState();
+          const synced = res && Array.isArray(res.synced) ? res.synced[0] : null;
+          if (synced && synced.last_error) {
+            showToast("Sync issue: " + synced.last_error, "error");
+          } else {
+            const n = synced ? Number(synced.photo_count ?? 0) : 0;
+            showToast("Synced " + (a.label || a.id) + " (" + n + (n === 1 ? " photo)" : " photos)"), "ok");
+          }
+        }, { errorPrefix: "Sync failed" }));
+        leftBtns.appendChild(syncBtn);
+      }
+
+      if (meta.isPhone && meta.slug) {
+        const addMoreBtn = document.createElement("button");
+        addMoreBtn.className = "btn btn-secondary btn-sm";
+        addMoreBtn.type = "button";
+        addMoreBtn.textContent = "Add More Photos";
+        addMoreBtn.addEventListener("click", () => {
+          state.uploadTargetAlbum = { slug: meta.slug, label: a.label || meta.slug };
+          $("album-add-more-input").click();
+        });
+        leftBtns.appendChild(addMoreBtn);
+
+        const manageBtn = document.createElement("button");
+        manageBtn.className = "btn btn-ghost btn-sm";
+        manageBtn.type = "button";
+        const isExpanded = state.expandedAlbumSlug === meta.slug;
+        manageBtn.textContent = isExpanded ? "Hide Photos" : "Manage";
+        manageBtn.addEventListener("click", async () => {
+          if (state.expandedAlbumSlug === meta.slug) {
+            state.expandedAlbumSlug = null;
+          } else {
+            state.expandedAlbumSlug = meta.slug;
+            await refreshPhoneAlbumAssets(meta.slug);
+          }
+          renderAlbums(albums, selectedAlbums);
+        });
+        leftBtns.appendChild(manageBtn);
+      }
+
+      const removeBtn = document.createElement("button");
+      removeBtn.className = "btn btn-danger btn-sm";
+      removeBtn.type = "button";
+      removeBtn.textContent = "Remove";
+      removeBtn.addEventListener("click", () => {
+        state.confirmRemoveAlbumId = (state.confirmRemoveAlbumId === a.id) ? null : a.id;
+        renderAlbums(albums, selectedAlbums);
+      });
+
+      actions.append(leftBtns, removeBtn);
+      card.appendChild(actions);
+
+      // Inline two-step Remove confirmation
+      if (state.confirmRemoveAlbumId === a.id) {
+        const confirmRow = document.createElement("div");
+        confirmRow.className = "album-confirm-row";
+        const msg = document.createElement("span");
+        msg.textContent = "Remove \"" + (a.label || a.id) + "\"?";
+        const btnGroup = document.createElement("div");
+        btnGroup.className = "row gap-xs";
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.className = "btn btn-ghost btn-sm";
+        cancelBtn.type = "button";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", () => {
+          state.confirmRemoveAlbumId = null;
+          renderAlbums(albums, selectedAlbums);
+        });
+
+        const okBtn = document.createElement("button");
+        okBtn.className = "btn btn-danger btn-sm";
+        okBtn.type = "button";
+        okBtn.textContent = "Confirm Remove";
+        okBtn.addEventListener("click", () => runAction(okBtn, async () => {
+          await invokeTool("screensaver.remove_album", { album_id: a.id });
+          if (meta.slug) {
+            state.albumAssetsCache.delete(meta.slug);
+            if (state.expandedAlbumSlug === meta.slug) state.expandedAlbumSlug = null;
+          }
+          state.confirmRemoveAlbumId = null;
+          await loadAppState();
+          showToast("Removed " + (a.label || a.id), "ok");
+        }, { errorPrefix: "Remove failed" }));
+
+        btnGroup.append(cancelBtn, okBtn);
+        confirmRow.append(msg, btnGroup);
+        card.appendChild(confirmRow);
+      }
+
+      // Expanded inline photo manager for phone album
+      if (meta.isPhone && meta.slug && state.expandedAlbumSlug === meta.slug) {
+        const drawer = document.createElement("div");
+        drawer.className = "album-photos-drawer";
+        const assets = state.albumAssetsCache.get(meta.slug) || [];
+        if (!assets.length) {
+          const p = document.createElement("p");
+          p.className = "muted small m-0";
+          p.textContent = "No photos in this album yet.";
+          drawer.appendChild(p);
+        } else {
+          assets.forEach((item, index) => {
+            const row = document.createElement("div");
+            row.className = "photo-item";
+
+            const left = document.createElement("div");
+            left.className = "photo-item-left";
+            if (item.filename) {
+              const thumb = document.createElement("img");
+              thumb.className = "photo-item-thumb";
+              thumb.loading = "lazy";
+              thumb.alt = "";
+              thumb.src = "/api/photos/thumb?album=" + encodeURIComponent(meta.slug) + "&file=" + encodeURIComponent(item.filename);
+              left.appendChild(thumb);
+            }
+            const info = document.createElement("div");
+            const titleEl = document.createElement("div");
+            titleEl.className = "small";
+            titleEl.textContent = formatFriendlyPhotoName(item, index);
+            const subEl = document.createElement("div");
+            subEl.className = "muted small";
+            subEl.textContent = formatPhotoSubtitle(item);
+            info.append(titleEl, subEl);
+            left.appendChild(info);
+
+            const del = document.createElement("button");
+            del.className = "btn btn-danger btn-sm";
+            del.type = "button";
+            del.textContent = "Remove";
+            del.addEventListener("click", () => runAction(del, async () => {
+              await apiFetch(
+                "/api/photos/upload?album=" + encodeURIComponent(meta.slug) + "&asset_id=" + encodeURIComponent(item.asset_id),
+                { method: "DELETE" }
+              );
+              await refreshPhoneAlbumAssets(meta.slug);
+              await loadAppState();
+              showToast("Photo removed");
+            }, { errorPrefix: "Remove photo failed" }));
+
+            row.append(left, del);
+            drawer.appendChild(row);
+          });
+        }
+        card.appendChild(drawer);
+      }
+
+      root.appendChild(card);
     });
   }
 
@@ -303,7 +800,6 @@
     const rawId = String((item && item.asset_id) || "").trim();
     const fallback = "Photo " + (index + 1);
     if (!rawId) return fallback;
-    // Hide raw sha256 hex digests or PhotoKit/UUID identifiers behind a friendly label.
     if (/^[0-9a-f]{16,}$/i.test(rawId) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(rawId)) {
       return fallback;
     }
@@ -315,152 +811,261 @@
     const uploadedAt = item && Number(item.uploaded_at);
     if (uploadedAt > 0) {
       try {
-        return "Synced " + new Date(uploadedAt * 1000).toLocaleString(undefined, {
+        return "Added " + new Date(uploadedAt * 1000).toLocaleString(undefined, {
           dateStyle: "medium",
           timeStyle: "short",
         });
       } catch (_) {
-        // Fall through to simple label.
+        // Fallback below.
       }
     }
-    return "Synced photo";
+    return "Phone photo";
   }
 
-  async function loadSyncedPhotos() {
-    const slug = cleanSlug($("photo-album-slug").value);
-    const root = $("synced-photos-list");
-    root.innerHTML = "";
-    if (!slug) return;
-    try {
-      const res = await apiFetch("/api/photos/synced?album=" + encodeURIComponent(slug));
-      const assets = res.assets || [];
-      if (!assets.length) {
-        const p = document.createElement("p");
-        p.className = "muted small";
-        p.textContent = "No synced photos in this album yet.";
-        root.appendChild(p);
-        return;
-      }
-      assets.forEach((item, index) => {
-        const row = document.createElement("div");
-        row.className = "list-item";
-        if (item.asset_id || item.sha256) {
-          row.title = [item.asset_id, item.sha256 ? item.sha256.slice(0, 12) : ""].filter(Boolean).join(" · ");
-        }
-        const left = document.createElement("div");
-        const title = document.createElement("div");
-        title.textContent = formatFriendlyPhotoName(item, index);
-        const sub = document.createElement("div");
-        sub.className = "muted small";
-        sub.textContent = formatPhotoSubtitle(item);
-        left.append(title, sub);
-        const del = document.createElement("button");
-        del.className = "btn btn-danger btn-sm";
-        del.type = "button";
-        del.textContent = "Remove";
-        del.addEventListener("click", async () => {
-          await apiFetch(
-            "/api/photos/upload?album=" + encodeURIComponent(slug) + "&asset_id=" + encodeURIComponent(item.asset_id),
-            { method: "DELETE" }
-          );
-          await loadSyncedPhotos();
-          await loadAppState();
-          showToast("Photo removed");
-        });
-        row.append(left, del);
-        root.appendChild(row);
-      });
-    } catch (err) {
-      const p = document.createElement("p");
-      p.className = "error-text";
-      p.textContent = err.message;
-      root.appendChild(p);
-    }
-  }
-
-  function cleanSlug(val) {
-    return (val || "")
-      .trim()
+  function deriveAlbumSlug(label) {
+    const trimmed = String(label || "").trim();
+    const ascii = trimmed
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 48);
+    if (ascii) return ascii;
+    // Deterministic ASCII slug for Hebrew, Russian, emoji, or other non-Latin album names.
+    let hash = 2166136261;
+    for (let i = 0; i < trimmed.length; i++) {
+      hash ^= trimmed.charCodeAt(i);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    return "album-" + hash.toString(16).padStart(8, "0");
   }
 
-  async function uploadPhotoFiles(files) {
-    if (!files || !files.length) return;
-    const slug = cleanSlug($("photo-album-slug").value) || "family-favorites";
-    $("photo-album-slug").value = slug;
-    const label = $("photo-album-label").value.trim() || "Family Favorites";
-    const progress = $("upload-progress");
-    progress.classList.remove("hidden");
+  async function decodeImageForCanvas(file) {
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bmp = await createImageBitmap(file);
+        return {
+          width: bmp.width,
+          height: bmp.height,
+          draw: (ctx, w, h) => ctx.drawImage(bmp, 0, 0, w, h),
+          close: () => { try { bmp.close(); } catch (_) {} },
+        };
+      } catch (_) {
+        // Fall through to HTMLImageElement (Safari decodes HEIC via <img> as well).
+      }
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("Unsupported image format"));
+        el.src = url;
+      });
+      return {
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        draw: (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h),
+        close: () => URL.revokeObjectURL(url),
+      };
+    } catch (err) {
+      URL.revokeObjectURL(url);
+      throw err;
+    }
+  }
 
-    const synced = await apiFetch("/api/photos/synced?album=" + encodeURIComponent(slug));
-    const existingIds = new Set((synced.assets || []).map((a) => a.asset_id));
+  async function preparePhotoForUpload(file) {
+    const mime = String(file.type || "").toLowerCase();
+    const isHeic = /heic|heif/i.test(mime) || /\.(heic|heif)$/i.test(file.name || "");
+    const isStandardSmall = /^image\/(jpeg|png|webp)$/i.test(mime) && file.size > 0 && file.size <= 2 * 1024 * 1024;
+    if (!isHeic && isStandardSmall) {
+      return { body: await file.arrayBuffer(), contentType: mime };
+    }
+
+    try {
+      const src = await decodeImageForCanvas(file);
+      try {
+        const longEdge = Math.max(src.width, src.height);
+        const scale = longEdge > MAX_UPLOAD_EDGE ? (MAX_UPLOAD_EDGE / longEdge) : 1;
+        const w = Math.max(1, Math.round(src.width * scale));
+        const h = Math.max(1, Math.round(src.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("Canvas context unavailable");
+        src.draw(ctx, w, h);
+
+        const toJpegBlob = (quality) => new Promise((resolve, reject) => {
+          canvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error("JPEG conversion failed"))),
+            "image/jpeg",
+            quality
+          );
+        });
+
+        let blob = await toJpegBlob(JPEG_QUALITY);
+        if (blob.size > MAX_UPLOAD_BYTES) {
+          blob = await toJpegBlob(0.72);
+        }
+        return { body: await blob.arrayBuffer(), contentType: "image/jpeg" };
+      } finally {
+        src.close();
+      }
+    } catch (err) {
+      if (!isHeic && /^image\/(jpeg|png|webp)$/i.test(mime) && file.size <= MAX_UPLOAD_BYTES) {
+        return { body: await file.arrayBuffer(), contentType: mime };
+      }
+      if (isHeic) {
+        throw new Error("Could not convert HEIC photo in this browser");
+      }
+      if (file.size > MAX_UPLOAD_BYTES) {
+        throw new Error("Photo exceeds 10 MB limit and could not be resized");
+      }
+      throw new Error((err && err.message) || "Unsupported image file");
+    }
+  }
+
+  async function uploadPhotoFilesToAlbum(files, target, progressUi) {
+    if (!files || !files.length) return;
+    const label = String((target && target.label) || "").trim() || "Family Favorites";
+    const slug = (target && target.slug) ? target.slug : deriveAlbumSlug(label);
+    const wrap = progressUi.wrap;
+    const bar = progressUi.bar;
+    const text = progressUi.text;
+
+    if (wrap) wrap.classList.remove("hidden");
+    if (bar) bar.style.width = "4%";
+    if (text) {
+      text.className = "small m-0 muted";
+      text.textContent = "Checking synced photos…";
+    }
+
+    let existingIds = new Set();
+    try {
+      const synced = await apiFetch("/api/photos/synced?album=" + encodeURIComponent(slug));
+      existingIds = new Set((synced.assets || []).map((a) => a.asset_id));
+    } catch (err) {
+      if (err.status === 401) return;
+      // Non-fatal: proceed with upload and let server handle dedup.
+    }
 
     let uploaded = 0;
     let skipped = 0;
-    for (let i = 0; i < files.length; i++) {
+    const failures = [];
+    const total = files.length;
+
+    for (let i = 0; i < total; i++) {
       const file = files[i];
-      const assetId = (file.name + "-" + file.size + "-" + file.lastModified).replace(/[^\w.-]/g, "_").slice(0, 64);
+      const pct = Math.max(8, Math.round(((i + 0.5) / total) * 100));
+      if (bar) bar.style.width = pct + "%";
+      if (text) {
+        text.className = "small m-0 muted";
+        text.textContent = "Uploading " + (i + 1) + " of " + total + "…";
+      }
+
+      const rawAssetId = (file.name + "-" + file.size + "-" + file.lastModified)
+        .replace(/[^A-Za-z0-9._-]/g, "_")
+        .slice(0, 64);
+      const assetId = rawAssetId || ("photo-" + Date.now() + "-" + i);
       if (existingIds.has(assetId)) {
         skipped++;
         continue;
       }
-      progress.textContent = "Uploading " + (i + 1) + " of " + files.length + "...";
-      const buf = await file.arrayBuffer();
-      await apiFetch("/api/photos/upload", {
-        method: "POST",
-        headers: {
-          "Content-Type": file.type || "application/octet-stream",
-          "X-Quack-Album": slug,
-          "X-Quack-Album-Label": label,
-          "X-Quack-Asset-Id": assetId,
-          "X-Quack-Taken-At": String(Math.floor((file.lastModified || Date.now()) / 1000)),
-        },
-        body: buf,
-      });
-      uploaded++;
+
+      try {
+        const prepared = await preparePhotoForUpload(file);
+        await apiFetch(
+          "/api/photos/upload?album=" + encodeURIComponent(slug) + "&label=" + encodeURIComponent(label),
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": prepared.contentType,
+              "X-Quack-Album": slug,
+              "X-Quack-Album-Label-Utf8": encodeURIComponent(label),
+              "X-Quack-Asset-Id": assetId,
+              "X-Quack-Taken-At": String(Math.floor((file.lastModified || Date.now()) / 1000)),
+            },
+            body: prepared.body,
+          }
+        );
+        existingIds.add(assetId);
+        uploaded++;
+      } catch (err) {
+        if (err.status === 401) {
+          if (wrap) wrap.classList.add("hidden");
+          return;
+        }
+        failures.push((file.name || ("Photo " + (i + 1))) + ": " + err.message);
+      }
     }
-    progress.textContent = "Done: " + uploaded + " uploaded, " + skipped + " skipped (already synced).";
-    await loadSyncedPhotos();
+
+    if (bar) bar.style.width = "100%";
+    const summaryParts = [];
+    if (uploaded > 0) summaryParts.push("Uploaded " + uploaded + " of " + total);
+    if (skipped > 0) summaryParts.push(skipped + " already synced");
+    if (failures.length > 0) summaryParts.push(failures.length + " failed");
+
+    if (text) {
+      if (failures.length > 0) {
+        text.className = "small m-0 error-text";
+        text.textContent = summaryParts.join(" · ") + " (" + failures[0] + ")";
+      } else {
+        text.className = "small m-0 success-text";
+        text.textContent = summaryParts.join(" · ") || "No new photos uploaded.";
+      }
+    }
+
+    await refreshPhoneAlbumAssets(slug);
     await loadAppState();
+    if (failures.length > 0) {
+      showToast(summaryParts.join(" · "), "error");
+    } else if (uploaded > 0) {
+      showToast("Uploaded " + uploaded + (uploaded === 1 ? " photo" : " photos") + " to " + label, "ok");
+    } else if (skipped > 0) {
+      showToast("All selected photos are already synced");
+    }
   }
 
-  async function searchSounds() {
-    const query = $("sounds-query").value.trim();
-    const res = await invokeTool("sounds.search", { query: query || "*", limit: 12 });
-    const root = $("sounds-list");
-    root.innerHTML = "";
-    const hits = (res && (res.hits || res.packs || res.results)) || [];
-    if (!hits.length) {
-      const p = document.createElement("p");
-      p.className = "muted small";
-      p.textContent = "No matching sounds.";
-      root.appendChild(p);
-      return;
-    }
-    hits.forEach((h) => {
-      const row = document.createElement("div");
-      row.className = "list-item";
-      const left = document.createElement("div");
-      left.textContent = h.title || h.subject || h.canonical_id;
-      const play = document.createElement("button");
-      play.className = "btn btn-secondary btn-sm";
-      play.type = "button";
-      play.textContent = "Play";
-      play.addEventListener("click", async () => {
-        await invokeTool("sounds.play", { subject: h.subject || h.canonical_id });
-        showToast("Playing " + (h.title || h.subject || h.canonical_id));
+  // ---- Sounds ---------------------------------------------------------------------------------
+
+  async function searchSounds(triggerBtn) {
+    return runAction(triggerBtn, async () => {
+      const query = $("sounds-query").value.trim();
+      const res = await invokeTool("sounds.search", { query: query || "*", limit: 12 });
+      const root = $("sounds-list");
+      root.replaceChildren();
+      const hits = (res && (res.hits || res.packs || res.results)) || [];
+      if (!hits.length) {
+        const p = document.createElement("p");
+        p.className = "muted small m-0";
+        p.textContent = "No matching sounds.";
+        root.appendChild(p);
+        return;
+      }
+      hits.forEach((h) => {
+        const row = document.createElement("div");
+        row.className = "list-item";
+        const left = document.createElement("div");
+        left.textContent = h.title || h.subject || h.canonical_id;
+        const play = document.createElement("button");
+        play.className = "btn btn-secondary btn-sm";
+        play.type = "button";
+        play.textContent = "Play";
+        play.addEventListener("click", () => runAction(play, async () => {
+          await invokeTool("sounds.play", { subject: h.subject || h.canonical_id });
+          showToast("Playing " + (h.title || h.subject || h.canonical_id), "ok");
+        }, { errorPrefix: "Play failed" }));
+        row.append(left, play);
+        root.appendChild(row);
       });
-      row.append(left, play);
-      root.appendChild(row);
-    });
+    }, { errorPrefix: "Sound search failed" });
   }
+
+  // ---- Settings: AI Providers, Music/Wake, Family, Voice Memory, Paired Devices, Backup -------
 
   function renderAuthProviders(providers) {
     const root = $("auth-providers-list");
-    root.innerHTML = "";
+    root.replaceChildren();
     providers.forEach((p) => {
       const card = document.createElement("div");
       card.className = "list-item";
@@ -484,7 +1089,9 @@
         oauthBtn.className = "btn btn-secondary btn-sm";
         oauthBtn.type = "button";
         oauthBtn.textContent = window.QuackNative ? "Sign in via iOS Sheet" : "Connect OAuth";
-        oauthBtn.addEventListener("click", () => startOAuth(p.id));
+        oauthBtn.addEventListener("click", () => runAction(oauthBtn, () => startOAuth(p.id), {
+          errorPrefix: "OAuth start failed",
+        }));
         controls.appendChild(oauthBtn);
       }
 
@@ -498,17 +1105,22 @@
       saveBtn.className = "btn btn-primary btn-sm";
       saveBtn.type = "button";
       saveBtn.textContent = "Save";
-      saveBtn.addEventListener("click", async () => {
+      saveBtn.addEventListener("click", () => {
         const val = keyInput.value.trim();
-        if (!val) return;
-        await apiFetch("/api/auth/provider", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ provider: p.id, api_key: val }),
-        });
-        keyInput.value = "";
-        await loadAppState();
-        showToast(p.label + " key saved");
+        if (!val) {
+          showToast("Paste an API key first", "error");
+          return;
+        }
+        runAction(saveBtn, async () => {
+          await apiFetch("/api/auth/provider", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ provider: p.id, api_key: val }),
+          });
+          keyInput.value = "";
+          await loadAppState();
+          showToast(p.label + " key saved", "ok");
+        }, { errorPrefix: "Save key failed" });
       });
       controls.append(keyInput, saveBtn);
 
@@ -517,7 +1129,7 @@
         discBtn.className = "btn btn-danger btn-sm";
         discBtn.type = "button";
         discBtn.textContent = "Disconnect";
-        discBtn.addEventListener("click", async () => {
+        discBtn.addEventListener("click", () => runAction(discBtn, async () => {
           await apiFetch("/api/auth/provider", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -525,7 +1137,7 @@
           });
           await loadAppState();
           showToast(p.label + " disconnected");
-        });
+        }, { errorPrefix: "Disconnect failed" }));
         controls.appendChild(discBtn);
       }
 
@@ -554,14 +1166,25 @@
 
   function renderMusicWake(music, wake) {
     const root = $("music-wake-summary");
-    root.innerHTML = "";
+    root.replaceChildren();
     const mRow = document.createElement("div");
     mRow.className = "list-item";
-    mRow.innerHTML = "<span>Default music provider</span><span class='gold'>" + escapeHtml(music.default_provider || "none") + "</span>";
+    const mLeft = document.createElement("span");
+    mLeft.textContent = "Default music provider";
+    const mRight = document.createElement("span");
+    mRight.className = "accent-val";
+    mRight.textContent = music.default_provider || "none";
+    mRow.append(mLeft, mRight);
+
     const wRow = document.createElement("div");
     wRow.className = "list-item";
-    const activeWake = (wake.active || []).join(", ") || "none";
-    wRow.innerHTML = "<span>Active wake words</span><span class='gold'>" + escapeHtml(activeWake) + "</span>";
+    const wLeft = document.createElement("span");
+    wLeft.textContent = "Active wake words";
+    const wRight = document.createElement("span");
+    wRight.className = "accent-val";
+    wRight.textContent = (wake.active || []).join(", ") || "none";
+    wRow.append(wLeft, wRight);
+
     root.append(mRow, wRow);
   }
 
@@ -601,7 +1224,7 @@
     root.replaceChildren();
     if (!upcoming.length) {
       const p = document.createElement("p");
-      p.className = "muted small";
+      p.className = "muted small m-0";
       p.textContent = "No upcoming birthdays or family events yet.";
       root.appendChild(p);
       return;
@@ -621,7 +1244,7 @@
 
       if (u.is_today) {
         const badge = document.createElement("span");
-        badge.className = "pill pill-gold";
+        badge.className = "pill pill-accent";
         badge.textContent = "Today";
         titleRow.appendChild(badge);
       }
@@ -629,9 +1252,7 @@
       const meta = document.createElement("div");
       meta.className = "muted small";
       const parts = [formatCountdownMeta(u, ev), formatEventSource(ev.source)];
-      if (ev.share_with_linked) {
-        parts.push("Shared");
-      }
+      if (ev.share_with_linked) parts.push("Shared");
       meta.textContent = parts.join(" · ");
 
       left.append(titleRow, meta);
@@ -642,15 +1263,11 @@
         del.className = "btn btn-danger btn-sm";
         del.type = "button";
         del.textContent = "Delete";
-        del.addEventListener("click", async () => {
-          try {
-            await apiFetch("/api/family/events?id=" + encodeURIComponent(ev.id), { method: "DELETE" });
-            await loadAppState();
-            showToast("Event deleted");
-          } catch (err) {
-            showToast("Delete failed: " + err.message);
-          }
-        });
+        del.addEventListener("click", () => runAction(del, async () => {
+          await apiFetch("/api/family/events?id=" + encodeURIComponent(ev.id), { method: "DELETE" });
+          await loadAppState();
+          showToast("Event deleted");
+        }, { errorPrefix: "Delete failed" }));
         row.appendChild(del);
       }
       root.appendChild(row);
@@ -663,7 +1280,7 @@
       root.replaceChildren();
       if (!notes.length) {
         const p = document.createElement("p");
-        p.className = "muted small";
+        p.className = "muted small m-0";
         p.textContent = "No active family notes.";
         root.appendChild(p);
       } else {
@@ -683,19 +1300,15 @@
           dismiss.className = "btn btn-ghost btn-sm";
           dismiss.type = "button";
           dismiss.textContent = "Dismiss";
-          dismiss.addEventListener("click", async () => {
-            try {
-              await apiFetch("/api/family/notes/dismiss", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ id: n.id }),
-              });
-              await loadAppState();
-              showToast("Note dismissed");
-            } catch (err) {
-              showToast("Dismiss failed: " + err.message);
-            }
-          });
+          dismiss.addEventListener("click", () => runAction(dismiss, async () => {
+            await apiFetch("/api/family/notes/dismiss", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: n.id }),
+            });
+            await loadAppState();
+            showToast("Note dismissed");
+          }, { errorPrefix: "Dismiss failed" }));
           row.append(left, dismiss);
           root.appendChild(row);
         });
@@ -743,7 +1356,7 @@
     root.replaceChildren();
     if (!peers.length) {
       const p = document.createElement("p");
-      p.className = "muted small";
+      p.className = "muted small m-0";
       p.textContent = "No linked units yet.";
       root.appendChild(p);
       return;
@@ -762,7 +1375,7 @@
       name.textContent = p.name || p.id;
       const scopeBadge = document.createElement("span");
       const isSameHome = p.scope === "same_home";
-      scopeBadge.className = "pill " + (isSameHome ? "pill-gold" : "pill-sage");
+      scopeBadge.className = "pill " + (isSameHome ? "pill-accent" : "pill-sage");
       scopeBadge.textContent = isSameHome ? "Same Home" : "Linked Home";
       left.append(name, scopeBadge);
 
@@ -773,36 +1386,25 @@
       syncBtn.className = "btn btn-secondary btn-sm";
       syncBtn.type = "button";
       syncBtn.textContent = "Sync";
-      syncBtn.addEventListener("click", async () => {
-        syncBtn.disabled = true;
-        try {
-          await apiFetch("/api/link/sync", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ peer_id: p.id }),
-          });
-          await loadAppState();
-          showToast("Synced " + (p.name || p.id));
-        } catch (err) {
-          showToast("Sync failed: " + err.message);
-        } finally {
-          syncBtn.disabled = false;
-        }
-      });
+      syncBtn.addEventListener("click", () => runAction(syncBtn, async () => {
+        await apiFetch("/api/link/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ peer_id: p.id }),
+        });
+        await loadAppState();
+        showToast("Synced " + (p.name || p.id), "ok");
+      }, { errorPrefix: "Sync failed" }));
 
       const unlinkBtn = document.createElement("button");
       unlinkBtn.className = "btn btn-danger btn-sm";
       unlinkBtn.type = "button";
       unlinkBtn.textContent = "Unlink";
-      unlinkBtn.addEventListener("click", async () => {
-        try {
-          await apiFetch("/api/link/peer?id=" + encodeURIComponent(p.id), { method: "DELETE" });
-          await loadAppState();
-          showToast("Unlinked " + (p.name || p.id));
-        } catch (err) {
-          showToast("Unlink failed: " + err.message);
-        }
-      });
+      unlinkBtn.addEventListener("click", () => runAction(unlinkBtn, async () => {
+        await apiFetch("/api/link/peer?id=" + encodeURIComponent(p.id), { method: "DELETE" });
+        await loadAppState();
+        showToast("Unlinked " + (p.name || p.id));
+      }, { errorPrefix: "Unlink failed" }));
 
       actions.append(syncBtn, unlinkBtn);
       head.append(left, actions);
@@ -833,9 +1435,7 @@
         ["share_photos", "Photos"],
         ["share_notes", "Notes"],
       ];
-      if (isSameHome) {
-        capItems.push(["sync_focus", "Sync Focus"]);
-      }
+      if (isSameHome) capItems.push(["sync_focus", "Sync Focus"]);
       capItems.forEach(([key, labelText]) => {
         const lbl = document.createElement("label");
         lbl.className = "switch";
@@ -845,6 +1445,7 @@
         cb.addEventListener("change", async () => {
           const patch = { peer_id: p.id };
           patch[key] = cb.checked;
+          cb.disabled = true;
           try {
             await apiFetch("/api/link/update", {
               method: "POST",
@@ -852,10 +1453,12 @@
               body: JSON.stringify(patch),
             });
             await loadAppState();
-            showToast("Updated " + (p.name || p.id));
+            showToast("Updated " + (p.name || p.id), "ok");
           } catch (err) {
             cb.checked = !cb.checked;
-            showToast("Update failed: " + err.message);
+            showToast("Update failed: " + err.message, "error");
+          } finally {
+            cb.disabled = false;
           }
         });
         const span = document.createElement("span");
@@ -878,8 +1481,8 @@
     );
     if (!companionAlbums.length) {
       const p = document.createElement("p");
-      p.className = "muted small";
-      p.textContent = "Upload a Companion photo album in Photos first to share it.";
+      p.className = "muted small m-0";
+      p.textContent = "Add a Phone photo album in Photos first to share it.";
       root.appendChild(p);
       return;
     }
@@ -910,10 +1513,10 @@
 
   function renderPairedDevices(devices) {
     const root = $("paired-devices-list");
-    root.innerHTML = "";
+    root.replaceChildren();
     if (!devices.length) {
       const p = document.createElement("p");
-      p.className = "muted small";
+      p.className = "muted small m-0";
       p.textContent = "No paired devices.";
       root.appendChild(p);
       return;
@@ -933,20 +1536,14 @@
       rev.className = "btn btn-danger btn-sm";
       rev.type = "button";
       rev.textContent = "Revoke";
-      rev.addEventListener("click", async () => {
+      rev.addEventListener("click", () => runAction(rev, async () => {
         await apiFetch("/api/pair/devices?id=" + encodeURIComponent(d.id), { method: "DELETE" });
         await loadAppState();
         showToast("Device revoked");
-      });
+      }, { errorPrefix: "Revoke failed" }));
       row.append(left, rev);
       root.appendChild(row);
     });
-  }
-
-  function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, (ch) => (
-      { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[ch]
-    ));
   }
 
   function formatBytes(bytes) {
@@ -970,7 +1567,7 @@
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
-        showToast((label || "Text") + " copied");
+        showToast((label || "Text") + " copied", "ok");
         return;
       }
     } catch (_) {
@@ -990,7 +1587,7 @@
       ok = false;
     }
     document.body.removeChild(ta);
-    showToast(ok ? (label || "Text") + " copied" : "Select and copy manually");
+    showToast(ok ? (label || "Text") + " copied" : "Select and copy manually", ok ? "ok" : undefined);
   }
 
   function triggerBlobDownload(blob, filename) {
@@ -1105,7 +1702,7 @@
   function shouldPollVoiceMemory() {
     return state.paired && !document.hidden && (
       state.voiceConsentDeadline
-      || (state.activeTab === "accounts" && state.snapshot?.voice_memory?.enabled)
+      || (state.activeTab === "settings" && state.snapshot?.voice_memory?.enabled)
     );
   }
 
@@ -1123,11 +1720,7 @@
       state.snapshot.voice_memory = memory;
       renderVoiceMemory(memory);
     } catch (err) {
-      if (err.status === 401) {
-        setPairedUi(false);
-        clearTimeout(state.voiceMemoryTimer);
-        state.voiceConsentDeadline = 0;
-      } else if (!state.voiceMemoryBusy && previous === state.snapshot?.voice_memory) {
+      if (err.status !== 401 && !state.voiceMemoryBusy && previous === state.snapshot?.voice_memory) {
         state.snapshot.voice_memory = { ...previous, private_request: null };
         renderVoiceMemory(state.snapshot.voice_memory);
       }
@@ -1162,13 +1755,15 @@
       state.snapshot.voice_memory = memory;
       if (action === "erase") showToast("Voice memory erased");
       if (action === "forget_me") showToast("Personal voice memory removed from this display");
-      if (action === "confirm") showToast("Voice learning confirmed");
-      if (action === "allow_private") showToast("Memory allowed for this request");
+      if (action === "confirm") showToast("Voice learning confirmed", "ok");
+      if (action === "allow_private") showToast("Memory allowed for this request", "ok");
       if (action === "deny_private") showToast("Memory declined for this request");
     } catch (err) {
       if (request && err.status === 409) state.decidedVoiceRequest = request;
-      showToast(err.message);
-      await loadAppState();
+      if (err.status !== 401) {
+        showToast(err.message, "error");
+        await loadAppState();
+      }
     } finally {
       state.voiceMemoryBusy = false;
       renderVoiceMemory(state.snapshot?.voice_memory);
@@ -1187,7 +1782,7 @@
       badge.className = "pill pill-sage";
     } else if (status.recovery_key_initialized) {
       badge.textContent = "Key Ready";
-      badge.className = "pill pill-gold";
+      badge.className = "pill pill-accent";
     } else {
       badge.textContent = "Manual";
       badge.className = "pill";
@@ -1205,49 +1800,40 @@
     try {
       const status = await apiFetch("/api/backup/status");
       renderBackupStatus(status);
-    } catch (_) {
+    } catch (err) {
+      if (err.status === 401) return;
       const summary = $("backup-status-summary");
       if (summary) summary.textContent = "Backup status unavailable";
     }
   }
 
   async function revealRecoveryKey() {
-    const btn = $("btn-backup-recovery-key");
-    btn.disabled = true;
-    try {
+    return runAction($("btn-backup-recovery-key"), async () => {
       const res = await apiFetch("/api/backup/recovery-key", { method: "POST" });
       $("backup-recovery-value").textContent = res.recovery_key || "";
       $("backup-recovery-panel").classList.remove("hidden");
       await loadBackupStatus();
-    } catch (err) {
-      showToast("Failed to load Recovery Key: " + err.message);
-    } finally {
-      btn.disabled = false;
-    }
+    }, { errorPrefix: "Failed to load Recovery Key" });
   }
 
   async function generateHaPullToken() {
-    const btn = $("btn-backup-pull-token");
-    btn.disabled = true;
-    try {
+    return runAction($("btn-backup-pull-token"), async () => {
       const res = await apiFetch("/api/backup/pull-token", { method: "POST" });
       $("backup-pull-token-value").textContent = res.pull_token || "";
       $("backup-ha-snippet").textContent = buildHaSnippet(res.pull_url, res.pull_token);
       $("backup-ha-token-panel").classList.remove("hidden");
       await loadBackupStatus();
-      showToast("HA pull token generated");
-    } catch (err) {
-      showToast("Token generation failed: " + err.message);
-    } finally {
-      btn.disabled = false;
-    }
+      showToast("Sync token generated", "ok");
+    }, { errorPrefix: "Token generation failed" });
   }
 
   async function downloadBackupNow() {
-    const btn = $("btn-backup-download");
-    btn.disabled = true;
-    try {
+    return runAction($("btn-backup-download"), async () => {
       const res = await fetch("/api/backup/latest", { credentials: "same-origin" });
+      if (res.status === 401) {
+        handleSessionExpired("Your pairing session expired. Pair again to download backups.");
+        return;
+      }
       if (!res.ok) {
         let msg = "HTTP " + res.status;
         try {
@@ -1259,12 +1845,8 @@
       const blob = await res.blob();
       triggerBlobDownload(blob, "quack-backup.quack-backup");
       await loadBackupStatus();
-      showToast("Encrypted backup downloaded");
-    } catch (err) {
-      showToast("Download failed: " + err.message);
-    } finally {
-      btn.disabled = false;
-    }
+      showToast("Encrypted backup downloaded", "ok");
+    }, { errorPrefix: "Download failed" });
   }
 
   async function restoreBackupFromFile() {
@@ -1275,7 +1857,7 @@
 
     const key = (keyInput.value || "").trim();
     const file = fileInput.files && fileInput.files[0];
-    resultEl.classList.remove("hidden", "error-text", "success-text");
+    resultEl.classList.remove("hidden", "error-text", "success-text", "muted");
 
     if (!key) {
       resultEl.classList.add("error-text");
@@ -1288,9 +1870,9 @@
       return;
     }
 
-    btn.disabled = true;
+    setButtonLoading(btn, true);
     resultEl.classList.add("muted");
-    resultEl.textContent = "Decrypting and restoring backup...";
+    resultEl.textContent = "Decrypting and restoring backup…";
     try {
       const buf = await file.arrayBuffer();
       const res = await apiFetch("/api/backup/restore", {
@@ -1310,21 +1892,22 @@
       resultEl.classList.remove("muted");
       resultEl.classList.add("success-text");
       resultEl.textContent = "Restored " + count + " files." + restartNote;
-      showToast("Backup restored (" + count + " files)");
+      showToast("Backup restored (" + count + " files)", "ok");
       await loadAppState();
     } catch (err) {
       resultEl.classList.remove("muted");
       resultEl.classList.add("error-text");
       resultEl.textContent = "Restore failed: " + err.message;
-      showToast("Restore failed: " + err.message);
+      showToast("Restore failed: " + err.message, "error");
     } finally {
-      btn.disabled = false;
+      setButtonLoading(btn, false);
     }
   }
 
-  async function loadAppState() {
+  async function loadAppState(triggerBtn) {
+    setButtonLoading(triggerBtn, true);
     try {
-      const info = await apiFetch("/api/info");
+      const info = await apiFetch("/api/info", { _skipAuthReset: true });
       state.info = info;
       $("unit-name").textContent = info.name || "Quack";
       $("unit-subtitle").textContent = info.friendly_url || "Local Companion";
@@ -1332,25 +1915,38 @@
       $("pair-btn-name").textContent = info.name || "Quack";
 
       if (!info.paired) {
-        setPairedUi(false);
+        if (state.paired) {
+          handleSessionExpired("Pair this phone again to reconnect to your display.");
+        } else {
+          setPairedUi(false);
+        }
         return;
       }
       const data = await apiFetch("/api/state");
       setPairedUi(true);
       renderState(data);
+      if (state.activeTab === "photos") {
+        prefetchPhoneThumbnails((data.screensaver && data.screensaver.albums) || []);
+      }
       loadBackupStatus();
     } catch (err) {
-      if (err.status === 401) {
-        setPairedUi(false);
-      } else {
-        showToast("Sync error: " + err.message);
+      if (err.status !== 401) {
+        showToast("Sync error: " + err.message, "error");
       }
+    } finally {
+      setButtonLoading(triggerBtn, false);
     }
   }
 
-  function switchTab(name) {
+  function switchTab(rawName) {
+    let name = rawName;
+    let scrollToFamily = false;
+    if (name === "family" || name === "accounts") {
+      scrollToFamily = name === "family";
+      name = "settings";
+    }
     state.activeTab = name;
-    if (name !== "accounts" && state.snapshot?.voice_memory) {
+    if (name !== "settings" && state.snapshot?.voice_memory) {
       state.snapshot.voice_memory = { ...state.snapshot.voice_memory, private_request: null };
     }
     renderVoiceMemory(state.snapshot?.voice_memory);
@@ -1360,15 +1956,21 @@
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === name);
     });
-    if (name !== "accounts") {
+    if (name !== "settings") {
       hideRecoveryKeyPanel();
     }
     if (name === "photos") {
-      loadSyncedPhotos();
+      prefetchPhoneThumbnails((state.snapshot && state.snapshot.screensaver && state.snapshot.screensaver.albums) || []);
     } else if (name === "sounds") {
       searchSounds();
-    } else if (name === "accounts") {
+    } else if (name === "settings") {
       loadBackupStatus();
+      if (scrollToFamily) {
+        const fam = $("family-section");
+        if (fam && typeof fam.scrollIntoView === "function") {
+          fam.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
     }
   }
 
@@ -1401,7 +2003,7 @@
       }
     }
 
-    $("btn-refresh").addEventListener("click", loadAppState);
+    $("btn-refresh").addEventListener("click", () => loadAppState($("btn-refresh")));
     $("btn-pair-request").addEventListener("click", requestTapPairing);
     $("btn-pair-cancel").addEventListener("click", () => {
       stopPairPoll();
@@ -1409,7 +2011,7 @@
       $("pair-idle").classList.remove("hidden");
     });
     $("btn-manual-claim").addEventListener("click", () => {
-      claimQrCode($("manual-pair-code").value);
+      claimQrCode($("manual-pair-code").value, $("btn-manual-claim"));
     });
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -1417,53 +2019,51 @@
     });
 
     document.querySelectorAll("[data-focus]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => runAction(btn, async () => {
         await invokeTool("focus.set", { mode: btn.dataset.focus });
         await loadAppState();
-      });
+      }, { errorPrefix: "Focus update failed" }));
     });
 
     document.querySelectorAll("[data-clock]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => runAction(btn, async () => {
         await invokeTool("settings.patch", { clock_face: btn.dataset.clock });
         await loadAppState();
-      });
+      }, { errorPrefix: "Clock face update failed" }));
     });
 
     document.querySelectorAll("[data-accent]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const accent = btn.dataset.accent;
         applyAccentPreset(accent);
-        try {
+        runAction(btn, async () => {
           await invokeTool("settings.patch", { accent });
           await loadAppState();
-        } catch (err) {
-          showToast("Accent update failed: " + err.message);
-        }
+        }, { errorPrefix: "Accent update failed" });
       });
     });
 
     $("range-volume").addEventListener("input", () => {
       $("val-volume").textContent = $("range-volume").value + "%";
     });
-    $("range-volume").addEventListener("change", async () => {
+    $("range-volume").addEventListener("change", () => runAction(null, async () => {
       await invokeTool("settings.patch", { volume: Number($("range-volume").value) });
-    });
+    }, { errorPrefix: "Volume update failed" }));
 
     $("range-brightness").addEventListener("input", () => {
       $("val-brightness").textContent = $("range-brightness").value + "%";
     });
-    $("range-brightness").addEventListener("change", async () => {
+    $("range-brightness").addEventListener("change", () => runAction(null, async () => {
       await invokeTool("settings.patch", { brightness: Number($("range-brightness").value) });
-    });
+    }, { errorPrefix: "Brightness update failed" }));
 
-    $("btn-mute").addEventListener("click", async () => {
+    $("btn-mute").addEventListener("click", () => runAction($("btn-mute"), async () => {
       const curMuted = Boolean(
         state.snapshot && state.snapshot.settings && state.snapshot.settings.settings && state.snapshot.settings.settings.muted
       );
       await invokeTool("settings.patch", { muted: !curMuted });
       await loadAppState();
-    });
+    }, { errorPrefix: "Mute toggle failed" }));
 
     $("weather-city-form").addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -1473,60 +2073,174 @@
       const location = automatic ? "auto" : city.value.trim();
       if (!location || form.getAttribute("aria-busy") === "true") return;
       const status = $("weather-city-status");
+      const btn = automatic ? $("btn-weather-auto") : $("btn-weather-save");
       form.setAttribute("aria-busy", "true");
+      setButtonLoading(btn, true);
+      status.classList.remove("hidden", "error-text", "success-text");
+      status.classList.add("muted");
       status.textContent = "Updating location…";
       try {
         const result = await invokeTool("weather.set_location", { location });
         city.value = "";
+        status.classList.remove("muted");
+        status.classList.add("success-text");
         status.textContent = result.mode === "auto" ? "Using automatic location." : "Home city updated.";
         await loadAppState();
       } catch (error) {
+        status.classList.remove("muted");
+        status.classList.add("error-text");
         status.textContent = error.message || "Could not update the home city. Try again.";
       } finally {
+        setButtonLoading(btn, false);
         form.removeAttribute("aria-busy");
       }
     });
 
     document.querySelectorAll("[data-timer-secs]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => runAction(btn, async () => {
         await invokeTool("timer.set", { duration_secs: Number(btn.dataset.timerSecs) });
         await loadAppState();
-        showToast("Timer started");
+        showToast("Timer started", "ok");
+      }, { errorPrefix: "Timer failed" }));
+    });
+
+    // Unified Photos & Albums controls
+    $("btn-toggle-add-album").addEventListener("click", () => {
+      setAddAlbumStatus("");
+      setAddAlbumOpen(!state.addAlbumOpen);
+    });
+    $("btn-cancel-add-album").addEventListener("click", () => {
+      setAddAlbumStatus("");
+      setAddAlbumOpen(false);
+    });
+    $("btn-cancel-phone-album").addEventListener("click", () => {
+      setAddAlbumOpen(false);
+    });
+
+    document.querySelectorAll("[data-album-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.addAlbumMode = btn.dataset.albumMode;
+        setAddAlbumStatus("");
+        renderAddAlbumMode();
       });
+    });
+
+    $("btn-screensaver-start").addEventListener("click", () => runAction($("btn-screensaver-start"), async () => {
+      await invokeTool("screensaver.start", {});
+      await loadAppState();
+      showToast("Photo frame started", "ok");
+    }, { errorPrefix: "Could not start photo frame" }));
+
+    $("btn-screensaver-next").addEventListener("click", () => runAction($("btn-screensaver-next"), async () => {
+      await invokeTool("screensaver.next", {});
+    }, { errorPrefix: "Next photo failed" }));
+
+    $("btn-screensaver-stop").addEventListener("click", () => runAction($("btn-screensaver-stop"), async () => {
+      await invokeTool("screensaver.stop", {});
+      await loadAppState();
+      showToast("Photo frame stopped");
+    }, { errorPrefix: "Stop failed" }));
+
+    $("btn-sync-albums").addEventListener("click", () => runAction($("btn-sync-albums"), async () => {
+      const res = await invokeTool("screensaver.sync_now", {});
+      await loadAppState();
+      const list = (res && Array.isArray(res.synced)) ? res.synced : [];
+      const errored = list.find((item) => item && item.last_error);
+      if (errored) {
+        showToast("Sync issue on " + (errored.label || errored.id) + ": " + errored.last_error, "error");
+      } else {
+        const total = list.reduce((sum, item) => sum + Number((item && item.photo_count) || 0), 0);
+        showToast("Synced " + total + (total === 1 ? " photo" : " photos"), "ok");
+      }
+    }, { errorPrefix: "Album sync failed" }));
+
+    $("form-add-album").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const urlInput = $("shared-album-url");
+      const labelInput = $("shared-album-label");
+      const submitBtn = $("btn-add-shared-submit");
+      const rawUrl = urlInput.value.trim();
+      const rawLabel = labelInput.value.trim();
+      if (!rawUrl) {
+        setAddAlbumStatus("Paste an iCloud Shared Album link, Google Photos link, or bare iCloud token.", "error");
+        return;
+      }
+
+      setButtonLoading(submitBtn, true);
+      setAddAlbumStatus("Adding album…");
+      try {
+        const added = await invokeTool("screensaver.add_album", {
+          label: rawLabel,
+          url_or_token: rawUrl,
+        });
+        const album = added && added.album;
+        const albumId = album && album.id;
+        const albumLabel = (album && album.label) || rawLabel || "Album";
+
+        setAddAlbumStatus("Syncing album…");
+        let syncResult = null;
+        let syncErr = null;
+        if (albumId) {
+          try {
+            const syncResp = await invokeTool("screensaver.sync_now", { album_id: albumId });
+            syncResult = syncResp && Array.isArray(syncResp.synced) ? syncResp.synced[0] : null;
+          } catch (err) {
+            syncErr = err.message || "Sync failed";
+          }
+        }
+
+        await loadAppState();
+
+        const effectiveErr = syncErr || (syncResult && syncResult.last_error);
+        if (effectiveErr) {
+          setAddAlbumStatus(
+            "Album saved, but sync failed: " + effectiveErr + " Check that the link is valid and Public Website is turned on.",
+            "warn"
+          );
+          showToast("Album added with sync issue", "error");
+        } else {
+          const count = syncResult ? Number(syncResult.photo_count ?? 0) : 0;
+          urlInput.value = "";
+          labelInput.value = "";
+          setAddAlbumStatus("");
+          setAddAlbumOpen(false);
+          showToast("Added " + albumLabel + " · " + count + (count === 1 ? " photo" : " photos"), "ok");
+        }
+      } catch (err) {
+        if (err.status !== 401) {
+          setAddAlbumStatus("Could not add album: " + err.message, "error");
+        }
+      } finally {
+        setButtonLoading(submitBtn, false);
+      }
     });
 
     $("photo-file-input").addEventListener("change", async (e) => {
-      await uploadPhotoFiles(e.target.files);
+      const files = Array.from(e.target.files || []);
       e.target.value = "";
-    });
-    $("btn-refresh-synced").addEventListener("click", loadSyncedPhotos);
-    $("btn-screensaver-start").addEventListener("click", async () => {
-      await invokeTool("screensaver.start", {});
-      showToast("Photo frame started");
-    });
-    $("btn-screensaver-next").addEventListener("click", async () => {
-      await invokeTool("screensaver.next", {});
-    });
-    $("btn-screensaver-stop").addEventListener("click", async () => {
-      await invokeTool("screensaver.stop", {});
-    });
-    $("btn-sync-albums").addEventListener("click", async () => {
-      await invokeTool("screensaver.sync_now", {});
-      await loadAppState();
-      showToast("Albums synced");
-    });
-    $("form-add-album").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      await invokeTool("screensaver.add_album", {
-        label: $("shared-album-label").value.trim(),
-        url_or_token: $("shared-album-url").value.trim(),
+      if (!files.length) return;
+      const label = $("phone-album-label").value.trim() || "Family Favorites";
+      await uploadPhotoFilesToAlbum(files, { label }, {
+        wrap: $("upload-progress-wrap"),
+        bar: $("upload-progress-bar"),
+        text: $("upload-progress"),
       });
-      $("shared-album-label").value = "";
-      $("shared-album-url").value = "";
-      await loadAppState();
-      showToast("Album linked");
     });
 
+    $("album-add-more-input").addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = "";
+      const target = state.uploadTargetAlbum;
+      state.uploadTargetAlbum = null;
+      if (!files.length || !target) return;
+      await uploadPhotoFilesToAlbum(files, target, {
+        wrap: $("album-upload-banner"),
+        bar: $("album-upload-bar"),
+        text: $("album-upload-text"),
+      });
+    });
+
+    // Family & Linked Units
     $("form-add-family-event").addEventListener("submit", async (e) => {
       e.preventDefault();
       const title = $("family-event-title").value.trim();
@@ -1536,7 +2250,7 @@
       const yearRaw = $("family-event-year").value.trim();
       const year = yearRaw ? Number(yearRaw) : null;
       const share = $("family-event-share").checked;
-      try {
+      await runAction($("btn-save-family-event"), async () => {
         await apiFetch("/api/family/events", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1555,10 +2269,8 @@
         $("family-event-day").value = "";
         $("family-event-year").value = "";
         await loadAppState();
-        showToast("Event saved");
-      } catch (err) {
-        showToast("Save failed: " + err.message);
-      }
+        showToast("Event saved", "ok");
+      }, { errorPrefix: "Save failed" });
     });
 
     $("form-send-family-note").addEventListener("submit", async (e) => {
@@ -1566,52 +2278,38 @@
       const peerId = $("family-note-peer").value;
       const text = $("family-note-text").value.trim();
       if (!peerId || !text) return;
-      const btn = $("btn-send-family-note");
-      btn.disabled = true;
-      try {
+      await runAction($("btn-send-family-note"), async () => {
         await apiFetch("/api/family/notes/send", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ peer_id: peerId, text }),
         });
         $("family-note-text").value = "";
-        showToast("Note sent");
-      } catch (err) {
-        showToast("Send failed: " + err.message);
-      } finally {
-        btn.disabled = false;
-      }
+        showToast("Note sent", "ok");
+      }, { errorPrefix: "Send failed" });
     });
 
-    $("btn-create-invite").addEventListener("click", async () => {
-      const btn = $("btn-create-invite");
-      btn.disabled = true;
-      try {
-        const res = await apiFetch("/api/link/invite", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ scope: $("invite-scope").value }),
-        });
-        $("invite-code-value").textContent = res.code || "";
-        const urlEl = $("invite-url-value");
-        const copyUrlBtn = $("btn-copy-invite-url");
-        if (res.invite_url) {
-          urlEl.textContent = res.invite_url;
-          urlEl.classList.remove("hidden");
-          copyUrlBtn.classList.remove("hidden");
-        } else {
-          urlEl.textContent = "";
-          urlEl.classList.add("hidden");
-          copyUrlBtn.classList.add("hidden");
-        }
-        $("invite-result-panel").classList.remove("hidden");
-        showToast("Invite created");
-      } catch (err) {
-        showToast("Invite failed: " + err.message);
-      } finally {
-        btn.disabled = false;
+    $("btn-create-invite").addEventListener("click", () => runAction($("btn-create-invite"), async () => {
+      const res = await apiFetch("/api/link/invite", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: $("invite-scope").value }),
+      });
+      $("invite-code-value").textContent = res.code || "";
+      const urlEl = $("invite-url-value");
+      const copyUrlBtn = $("btn-copy-invite-url");
+      if (res.invite_url) {
+        urlEl.textContent = res.invite_url;
+        urlEl.classList.remove("hidden");
+        copyUrlBtn.classList.remove("hidden");
+      } else {
+        urlEl.textContent = "";
+        urlEl.classList.add("hidden");
+        copyUrlBtn.classList.add("hidden");
       }
-    });
+      $("invite-result-panel").classList.remove("hidden");
+      showToast("Invite created", "ok");
+    }, { errorPrefix: "Invite failed" }));
 
     $("btn-copy-invite-code").addEventListener("click", () => {
       copyText($("invite-code-value").textContent, "Invite Code");
@@ -1627,7 +2325,7 @@
       const peerName = $("join-peer-name").value.trim();
       const scope = $("join-scope").value;
       if (!peerUrl || !inviteCode) return;
-      try {
+      await runAction($("btn-link-join-submit"), async () => {
         await apiFetch("/api/link/join", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1642,55 +2340,48 @@
         $("join-invite-code").value = "";
         $("join-peer-name").value = "";
         await loadAppState();
-        showToast("Unit linked");
-      } catch (err) {
-        showToast("Link failed: " + err.message);
-      }
+        showToast("Unit linked", "ok");
+      }, { errorPrefix: "Link failed" });
     });
 
-    $("btn-link-sync-all").addEventListener("click", async () => {
-      const btn = $("btn-link-sync-all");
-      btn.disabled = true;
-      try {
-        await apiFetch("/api/link/sync", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({}),
-        });
-        await loadAppState();
-        showToast("Linked units synced");
-      } catch (err) {
-        showToast("Sync failed: " + err.message);
-      } finally {
-        btn.disabled = false;
-      }
-    });
+    $("btn-link-sync-all").addEventListener("click", () => runAction($("btn-link-sync-all"), async () => {
+      await apiFetch("/api/link/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      await loadAppState();
+      showToast("Linked units synced", "ok");
+    }, { errorPrefix: "Sync failed" }));
 
-    $("btn-save-shared-albums").addEventListener("click", async () => {
+    $("btn-save-shared-albums").addEventListener("click", () => runAction($("btn-save-shared-albums"), async () => {
       const albums = [];
       document.querySelectorAll("#shared-albums-list input[type='checkbox'][data-shared-slug]").forEach((cb) => {
-        if (cb.checked && cb.dataset.sharedSlug) {
-          albums.push(cb.dataset.sharedSlug);
-        }
+        if (cb.checked && cb.dataset.sharedSlug) albums.push(cb.dataset.sharedSlug);
       });
-      try {
-        await apiFetch("/api/link/shared-albums", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ albums }),
-        });
-        await loadAppState();
-        showToast("Shared albums saved");
-      } catch (err) {
-        showToast("Save failed: " + err.message);
+      await apiFetch("/api/link/shared-albums", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ albums }),
+      });
+      await loadAppState();
+      showToast("Shared albums saved", "ok");
+    }, { errorPrefix: "Save failed" }));
+
+    // Sounds
+    $("btn-sounds-search").addEventListener("click", () => searchSounds($("btn-sounds-search")));
+    $("sounds-query").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        searchSounds($("btn-sounds-search"));
       }
     });
-
-    $("btn-sounds-search").addEventListener("click", searchSounds);
-    $("btn-sounds-close").addEventListener("click", async () => {
+    $("btn-sounds-close").addEventListener("click", () => runAction($("btn-sounds-close"), async () => {
       await invokeTool("sounds.close", {});
-    });
+      showToast("Sound stopped");
+    }, { errorPrefix: "Stop sound failed" }));
 
+    // Voice Memory
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && state.snapshot?.voice_memory) {
         state.snapshot.voice_memory = { ...state.snapshot.voice_memory, private_request: null };
@@ -1719,6 +2410,7 @@
       if (state.voiceEraseAction) changeVoiceMemory(state.voiceEraseAction);
     });
 
+    // Backup & Restore
     $("btn-backup-download").addEventListener("click", downloadBackupNow);
     $("btn-backup-recovery-key").addEventListener("click", revealRecoveryKey);
     $("btn-backup-hide-key").addEventListener("click", hideRecoveryKeyPanel);
@@ -1739,7 +2431,7 @@
         "Keep this key safe. It is required to decrypt .quack-backup archives.",
       ].join("\n");
       triggerBlobDownload(new Blob([content], { type: "text/plain;charset=utf-8" }), "quack-recovery-key.txt");
-      showToast("Saved quack-recovery-key.txt");
+      showToast("Saved quack-recovery-key.txt", "ok");
     });
     $("btn-backup-pull-token").addEventListener("click", generateHaPullToken);
     $("btn-backup-copy-token").addEventListener("click", () => {
@@ -1795,9 +2487,11 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ provider: oauthProvider, state: oauthState, code: oauthCode }),
         });
-        showToast(oauthProvider + " connected");
+        showToast(oauthProvider + " connected", "ok");
       } catch (err) {
-        showToast("OAuth failed: " + err.message);
+        if (err.status !== 401) {
+          showToast("OAuth failed: " + err.message, "error");
+        }
       }
     }
 

@@ -150,32 +150,24 @@ impl CompanionUiState {
     }
 
     /// Resolve the host authority to embed in QR pairing URLs.
+    ///
+    /// Prefers the device's LAN IPv4 address over `.local` mDNS so iPhones and
+    /// segmented Wi-Fi clients connect immediately without mDNS resolution delays,
+    /// falling back to `.local` only when no LAN IPv4 address is available.
     pub fn qr_host(&self) -> String {
-        if let Some(ref handle) = self.handle
-            && handle.local_addr().ip().is_loopback()
-        {
-            return "127.0.0.1".to_string();
-        }
-        if self.avahi.as_ref().is_some_and(AvahiPublisher::is_active)
-            && !self.mdns_hostname.trim().is_empty()
-        {
-            return mdns_fqdn(&self.mdns_hostname);
-        }
-        detect_lan_ipv4()
+        let is_loopback = self
+            .handle
+            .as_ref()
+            .is_some_and(|h| h.local_addr().ip().is_loopback());
+        let lan_ip = try_detect_lan_ipv4();
+        let avahi_active = self.avahi.as_ref().is_some_and(AvahiPublisher::is_active);
+        resolve_qr_host(is_loopback, lan_ip.as_deref(), avahi_active, &self.mdns_hostname)
     }
 
     fn address_for_snapshot(&self, snap: &CompanionUiSnapshot) -> String {
-        if self.avahi.as_ref().is_some_and(AvahiPublisher::is_active)
-            && !snap.friendly_url.is_empty()
-        {
-            return snap.friendly_url.clone();
-        }
         let host = self.qr_host();
-        if snap.bind_port == 80 {
-            format!("http://{host}")
-        } else {
-            format!("http://{host}:{}", snap.bind_port)
-        }
+        let avahi_active = self.avahi.as_ref().is_some_and(AvahiPublisher::is_active);
+        format_companion_address(&host, snap.bind_port, avahi_active, &snap.friendly_url)
     }
 
     fn enqueue_qr_render(&mut self, url: String) {
@@ -450,17 +442,61 @@ fn sanitize_hostname(raw: &str) -> String {
     }
 }
 
-pub fn detect_lan_ipv4() -> String {
+fn resolve_qr_host(
+    is_loopback: bool,
+    lan_ipv4: Option<&str>,
+    avahi_active: bool,
+    mdns_hostname: &str,
+) -> String {
+    if is_loopback {
+        return "127.0.0.1".to_string();
+    }
+    if let Some(ip) = lan_ipv4
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty() && *ip != "127.0.0.1" && *ip != "0.0.0.0")
+    {
+        return ip.to_string();
+    }
+    if avahi_active && !mdns_hostname.trim().is_empty() {
+        return mdns_fqdn(mdns_hostname);
+    }
+    "127.0.0.1".to_string()
+}
+
+fn format_companion_address(
+    qr_host: &str,
+    bind_port: u16,
+    avahi_active: bool,
+    friendly_url: &str,
+) -> String {
+    let primary = if bind_port == 80 {
+        format!("http://{qr_host}")
+    } else {
+        format!("http://{qr_host}:{bind_port}")
+    };
+    let friendly = friendly_url.trim();
+    if avahi_active && !friendly.is_empty() && !friendly.eq_ignore_ascii_case(&primary) {
+        format!("{primary} · {friendly}")
+    } else {
+        primary
+    }
+}
+
+pub fn try_detect_lan_ipv4() -> Option<String> {
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
         && sock.connect("1.1.1.1:80").is_ok()
         && let Ok(addr) = sock.local_addr()
     {
         let ip = addr.ip();
         if !ip.is_loopback() && !ip.is_unspecified() {
-            return ip.to_string();
+            return Some(ip.to_string());
         }
     }
-    "127.0.0.1".to_string()
+    None
+}
+
+pub fn detect_lan_ipv4() -> String {
+    try_detect_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
 pub fn encode_qr_rgba(text: &str, target_size: usize) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
@@ -537,6 +573,43 @@ mod tests {
                 b: 255,
                 a: 255
             }
+        );
+    }
+
+    #[test]
+    fn qr_host_prefers_lan_ipv4_over_mdns_local_and_falls_back_cleanly() {
+        let mdns = mdns_fqdn("quack");
+        assert_eq!(
+            resolve_qr_host(false, Some("192.0.2.42"), true, "quack"),
+            "192.0.2.42"
+        );
+        assert_eq!(resolve_qr_host(false, None, true, "quack"), mdns);
+        assert_eq!(
+            resolve_qr_host(false, Some("127.0.0.1"), true, "quack"),
+            mdns
+        );
+        assert_eq!(
+            resolve_qr_host(true, Some("192.0.2.42"), true, "quack"),
+            "127.0.0.1"
+        );
+        assert_eq!(resolve_qr_host(false, None, false, "quack"), "127.0.0.1");
+    }
+
+    #[test]
+    fn format_companion_address_displays_both_ip_and_local_when_avahi_active() {
+        let mdns = mdns_fqdn("quack");
+        let friendly = format!("http://{mdns}:8080");
+        assert_eq!(
+            format_companion_address("192.0.2.42", 8080, true, &friendly),
+            format!("http://192.0.2.42:8080 · {friendly}")
+        );
+        assert_eq!(
+            format_companion_address("192.0.2.42", 8080, false, &friendly),
+            "http://192.0.2.42:8080"
+        );
+        assert_eq!(
+            format_companion_address(&mdns, 8080, true, &friendly),
+            friendly
         );
     }
 }

@@ -4792,13 +4792,18 @@ impl ScreensaverService {
         url_or_token: &str,
         kind: Option<&str>,
     ) -> Result<ScreensaverSourceConfig, ScreensaverError> {
-        let clean_label = sanitize_text(label, 64).trim().to_string();
-        if clean_label.is_empty() {
-            return Err(ScreensaverError::InvalidSource(
-                "album label cannot be empty".into(),
-            ));
-        }
         let kind_str = infer_album_kind(url_or_token, kind);
+        let raw_label = sanitize_text(label, 64).trim().to_string();
+        let clean_label = if raw_label.is_empty() {
+            match kind_str.as_str() {
+                "icloud" | "icloud_shared_album" => "iCloud Shared Album".to_string(),
+                "google_photos" | "google_photos_shared_album" => "Google Photos Album".to_string(),
+                "local" | "local_folder" => "Local Album".to_string(),
+                _ => "Shared Album".to_string(),
+            }
+        } else {
+            raw_label
+        };
 
         let id = make_album_id(&clean_label);
         Ok(match kind_str.as_str() {

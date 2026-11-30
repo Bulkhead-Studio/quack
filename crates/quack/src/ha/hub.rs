@@ -9,13 +9,17 @@
 //! - **the screen**: `home_companion_screen` wakes or sleeps it;
 //! - **events for Home Assistant's bus** (`fire_event`), asked by the screen.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use quack_agent::home_ha::parse_ha_state_value;
+use quack_agent::state::HomeEntity;
 use serde_json::{Value, json};
 
 use super::auth;
@@ -326,6 +330,207 @@ fn session(
     }
 }
 
+/// Home app entity domains accepted by the HA WebSocket `state_changed` listener.
+pub const HOME_STATE_DOMAINS: &[&str] = &[
+    "light",
+    "switch",
+    "fan",
+    "climate",
+    "cover",
+    "media_player",
+    "scene",
+    "input_boolean",
+];
+
+/// True when `domain` is one of the Home app domains synced over WebSocket `state_changed`.
+pub fn is_home_state_domain(domain: &str) -> bool {
+    HOME_STATE_DOMAINS.contains(&domain)
+}
+
+/// The `subscribe_events` message for Home Assistant `state_changed` events.
+pub fn state_changed_subscription(id: u64) -> String {
+    json!({"id": id, "type": "subscribe_events", "event_type": "state_changed"}).to_string()
+}
+
+/// Extract and filter a `HomeEntity` from a Home Assistant WebSocket `state_changed` event frame.
+/// Strictly restricts to [`HOME_STATE_DOMAINS`] and, when non-empty, `allowlist`.
+pub fn parse_home_state_changed(v: &Value, allowlist: &HashSet<String>) -> Option<HomeEntity> {
+    if v.get("type").and_then(Value::as_str) != Some("event") {
+        return None;
+    }
+    let event = v.get("event")?;
+    if event.get("event_type").and_then(Value::as_str) != Some("state_changed") {
+        return None;
+    }
+    let new_state = event.pointer("/data/new_state")?;
+    if !new_state.is_object() {
+        return None;
+    }
+    let entity_id = new_state.get("entity_id").and_then(Value::as_str)?.trim();
+    let domain = entity_id.split('.').next()?;
+    if !is_home_state_domain(domain) {
+        return None;
+    }
+    if !allowlist.is_empty() && !allowlist.contains(entity_id) {
+        return None;
+    }
+    parse_ha_state_value(new_state.clone())
+}
+
+/// Configuration for the dedicated Home app WebSocket `state_changed` listener.
+pub struct HomeStateStreamConfig {
+    pub url: String,
+    pub token_provider: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
+    pub allowlist: HashSet<String>,
+}
+
+/// Spawn a background thread subscribing to Home Assistant `state_changed` events over WebSocket
+/// for Home app domains (`light`, `switch`, `fan`, `climate`, `cover`, `media_player`, `scene`,
+/// `input_boolean`). Reconnects automatically with backoff and stops cleanly when `stop` is set.
+pub fn spawn_home_state_listener(
+    cfg: HomeStateStreamConfig,
+    on_state: Arc<dyn Fn(HomeEntity) + Send + Sync>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("ha-home-ws".into())
+        .spawn(move || run_home_state_listener(cfg, on_state, stop))
+}
+
+fn pause_atomic(d: Duration, stop: &AtomicBool) -> bool {
+    let until = Instant::now() + d;
+    while Instant::now() < until {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        std::thread::sleep((until - Instant::now()).min(Duration::from_millis(100)));
+    }
+    !stop.load(Ordering::Acquire)
+}
+
+fn run_home_state_listener(
+    cfg: HomeStateStreamConfig,
+    on_state: Arc<dyn Fn(HomeEntity) + Send + Sync>,
+    stop: Arc<AtomicBool>,
+) {
+    let ep = match endpoint(&cfg.url) {
+        Ok(e) => e,
+        Err(e) => {
+            log::warn!(event = "ha_home_ws"; "home state WS off: url = {e}");
+            return;
+        }
+    };
+    let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let token = match (cfg.token_provider)() {
+            Ok(t) if !t.trim().is_empty() => t,
+            Ok(_) => {
+                if !pause_atomic(Duration::from_secs(10), &stop) {
+                    return;
+                }
+                continue;
+            }
+            Err(e) => {
+                log::debug!("ha_home_ws token unavailable: {e}");
+                if !pause_atomic(Duration::from_secs(15), &stop) {
+                    return;
+                }
+                continue;
+            }
+        };
+        let started = Instant::now();
+        match home_state_session(&ep, &token, &cfg.allowlist, &on_state, &stop) {
+            Ok(()) => return,
+            Err(why) => {
+                if started.elapsed() >= Duration::from_secs(30) {
+                    backoff.reset();
+                }
+                log::info!(event = "ha_home_ws"; "home state WS: {why}, retrying");
+            }
+        }
+        if !pause_atomic(backoff.next_delay(), &stop) {
+            return;
+        }
+    }
+}
+
+fn home_state_session(
+    ep: &Endpoint,
+    token: &str,
+    allowlist: &HashSet<String>,
+    on_state: &Arc<dyn Fn(HomeEntity) + Send + Sync>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let lost = |e: io::Error| format!("{}:{}: {e}", ep.host, ep.port);
+    let mut ws: WebSocket<TcpStream> =
+        WebSocket::connect(&ep.host, ep.port, &ep.path, Duration::from_secs(10)).map_err(lost)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            ws.close();
+            return Ok(());
+        }
+        let msg = match ws.read().map_err(lost)? {
+            Some(Message::Text(t)) => t,
+            Some(Message::Close) => return Err("closed during authentication".into()),
+            None if Instant::now() < deadline => continue,
+            None => return Err("no answer to authentication".into()),
+        };
+        let v: Value = serde_json::from_str(&msg).unwrap_or(Value::Null);
+        match v.get("type").and_then(Value::as_str) {
+            Some("auth_required") => {
+                let auth = json!({"type": "auth", "access_token": token}).to_string();
+                ws.send_text(&auth).map_err(lost)?;
+            }
+            Some("auth_ok") => break,
+            Some("auth_invalid") => return Err("token refused".into()),
+            _ => {}
+        }
+    }
+    let mut next_id = 1u64;
+    let sub_id = next_id;
+    next_id += 1;
+    ws.send_text(&state_changed_subscription(sub_id))
+        .map_err(lost)?;
+    log::info!(event = "ha_home_ws"; "subscribed to Home Assistant state_changed events");
+    ws.set_read_timeout(Duration::from_millis(100))
+        .map_err(lost)?;
+
+    let mut last_rx = Instant::now();
+    let mut last_ping = Instant::now();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            ws.close();
+            return Ok(());
+        }
+        match ws.read().map_err(lost)? {
+            Some(Message::Text(t)) => {
+                last_rx = Instant::now();
+                if let Ok(v) = serde_json::from_str::<Value>(&t)
+                    && let Some(entity) = parse_home_state_changed(&v, allowlist)
+                {
+                    on_state(entity);
+                }
+            }
+            Some(Message::Close) => return Err("Home Assistant closed the connection".into()),
+            None => {}
+        }
+        if last_rx.elapsed() >= Duration::from_secs(90) {
+            return Err("no message from Home Assistant".into());
+        }
+        if last_ping.elapsed() >= Duration::from_secs(30) {
+            last_ping = Instant::now();
+            let id = next_id;
+            next_id += 1;
+            ws.send_text(&json!({"id": id, "type": "ping"}).to_string())
+                .map_err(lost)?;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +687,115 @@ mod tests {
         let fire2 = read_frame(&mut s, &mut buf);
         assert_eq!(fire2["event_data"]["handled_by"], "reflex");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn home_state_listener_receives_filtered_state_changed_over_mock_ws() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = channel::<HomeEntity>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut allowlist = HashSet::new();
+        allowlist.insert("light.kitchen".to_string());
+        allowlist.insert("climate.living_room".to_string());
+
+        let handle = spawn_home_state_listener(
+            HomeStateStreamConfig {
+                url,
+                token_provider: Arc::new(|| Ok("mock-ha-token".to_string())),
+                allowlist,
+            },
+            Arc::new(move |ent| {
+                let _ = tx.send(ent);
+            }),
+            Arc::clone(&stop),
+        )
+        .unwrap();
+
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut req_buf = Vec::new();
+        while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut c = [0u8; 1024];
+            let n = s.read(&mut c).unwrap();
+            req_buf.extend_from_slice(&c[..n]);
+        }
+        s.write_all(super::super::ws::accept_response_for_request(&req_buf).as_bytes())
+            .unwrap();
+
+        let mut buf = Vec::new();
+        send(&mut s, &json!({"type": "auth_required"}));
+        assert_eq!(read_frame(&mut s, &mut buf)["access_token"], "mock-ha-token");
+        send(&mut s, &json!({"type": "auth_ok"}));
+
+        let sub = read_frame(&mut s, &mut buf);
+        assert_eq!(sub["type"], "subscribe_events");
+        assert_eq!(sub["event_type"], "state_changed");
+
+        // 1. Sensor domain must be filtered out.
+        send(
+            &mut s,
+            &json!({
+                "id": sub["id"],
+                "type": "event",
+                "event": {
+                    "event_type": "state_changed",
+                    "data": {
+                        "entity_id": "sensor.cpu_temp",
+                        "new_state": {
+                            "entity_id": "sensor.cpu_temp",
+                            "state": "42",
+                            "attributes": { "friendly_name": "CPU Temp" }
+                        }
+                    }
+                }
+            }),
+        );
+        // 2. Non-allowlisted light must be filtered out.
+        send(
+            &mut s,
+            &json!({
+                "id": sub["id"],
+                "type": "event",
+                "event": {
+                    "event_type": "state_changed",
+                    "data": {
+                        "entity_id": "light.unlisted",
+                        "new_state": {
+                            "entity_id": "light.unlisted",
+                            "state": "on",
+                            "attributes": { "friendly_name": "Unlisted" }
+                        }
+                    }
+                }
+            }),
+        );
+        // 3. Allowlisted light must be delivered immediately.
+        send(
+            &mut s,
+            &json!({
+                "id": sub["id"],
+                "type": "event",
+                "event": {
+                    "event_type": "state_changed",
+                    "data": {
+                        "entity_id": "light.kitchen",
+                        "new_state": {
+                            "entity_id": "light.kitchen",
+                            "state": "on",
+                            "attributes": { "friendly_name": "Kitchen Light", "brightness": 204 }
+                        }
+                    }
+                }
+            }),
+        );
+
+        let received = rx.recv_timeout(Duration::from_secs(5)).expect("light state_changed");
+        assert_eq!(received.entity_id, "light.kitchen");
+        assert_eq!(received.state, "on");
+        assert!(rx.try_recv().is_err(), "filtered events must not be delivered");
+
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
     }
 }

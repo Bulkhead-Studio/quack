@@ -21,21 +21,28 @@
     <div class="brand">
       <img class="brand-mark" src="/icon.svg" width="28" height="28" alt="" aria-hidden="true">
       <span class="status-dot" id="status-dot" aria-hidden="true"></span>
-      <div>
+      <div class="brand-text">
         <h1 id="unit-name">Quack</h1>
-        <p id="unit-subtitle" class="muted small">Local Companion</p>
+        <p id="unit-subtitle" class="muted small m-0">Local Companion</p>
       </div>
     </div>
     <div class="topbar-actions">
-      <button id="btn-switch-unit" class="btn btn-ghost hidden" type="button">Switch Unit</button>
-      <button id="btn-refresh" class="btn btn-ghost hidden" type="button">Refresh</button>
+      <button id="btn-switch-unit" class="btn btn-ghost btn-sm hidden" type="button">Switch Unit</button>
+      <button id="btn-refresh" class="btn btn-ghost btn-sm hidden" type="button">Refresh</button>
     </div>
   </header>
 
   <main class="container">
+    <section id="session-expired-banner" class="alert-banner alert-warn hidden" role="alert">
+      <div class="alert-body">
+        <strong>Session expired</strong>
+        <span id="session-expired-message">Pair this phone again to reconnect to your display.</span>
+      </div>
+    </section>
+
     <section id="pairing-gate" class="card gate-card">
-      <div class="gate-badge">Household Pairing</div>
-      <h2 id="pair-heading">Connect to <span id="pair-unit-name">Quack</span></h2>
+      <div class="gate-badge">Local Pairing</div>
+      <h2 id="pair-heading" class="gate-title">Connect to <span id="pair-unit-name">Quack</span></h2>
       <p class="muted" id="pair-description">
         Pair directly over your local Wi-Fi. No cloud account required.
       </p>
@@ -61,14 +68,15 @@
       <div id="pair-pending" class="hidden">
         <p class="muted small">Confirm this code on the display screen:</p>
         <div id="pair-code-display" class="pair-code">--- ---</div>
-        <p class="muted small" id="pair-countdown">Waiting for tap approval...</p>
+        <p class="muted small" id="pair-countdown">Waiting for tap approval…</p>
         <button id="btn-pair-cancel" class="btn btn-ghost btn-block mt-sm" type="button">Cancel</button>
       </div>
 
-      <p id="pair-error" class="error-text hidden" role="alert"></p>
+      <p id="pair-error" class="alert-banner alert-error hidden mt-sm" role="alert"></p>
     </section>
 
     <div id="app-main" class="hidden">
+      <!-- HOME TAB -->
       <section id="tab-home" class="tab-panel">
         <div class="card">
           <div class="card-head">
@@ -88,11 +96,11 @@
             <button id="btn-mute" class="btn btn-ghost btn-sm" type="button">Mute</button>
           </div>
           <div class="slider-group">
-            <label for="range-volume">Volume <span id="val-volume" class="gold">50%</span></label>
+            <label for="range-volume">Volume <span id="val-volume" class="accent-val">50%</span></label>
             <input id="range-volume" type="range" min="0" max="100" value="50">
           </div>
           <div class="slider-group">
-            <label for="range-brightness">Brightness <span id="val-brightness" class="gold">75%</span></label>
+            <label for="range-brightness">Brightness <span id="val-brightness" class="accent-val">75%</span></label>
             <input id="range-brightness" type="range" min="5" max="100" value="75">
           </div>
           <div class="mt-md">
@@ -136,15 +144,15 @@
             <h2>Weather</h2>
             <span id="weather-city-current" class="muted small"></span>
           </div>
-          <div class="field">
+          <div class="field mb-0">
             <label for="weather-city">Home city</label>
-            <input id="weather-city" type="text" maxlength="100" autocomplete="address-level2" required>
+            <input id="weather-city" type="text" maxlength="100" autocomplete="address-level2" placeholder="Enter city name" required>
           </div>
           <div class="row gap-sm wrap">
-            <button class="btn btn-primary" type="submit">Set home city</button>
-            <button class="btn btn-secondary" type="submit" name="automatic" formnovalidate>Use automatic location</button>
+            <button id="btn-weather-save" class="btn btn-primary" type="submit">Set Home City</button>
+            <button id="btn-weather-auto" class="btn btn-secondary" type="submit" name="automatic" formnovalidate>Use Automatic</button>
           </div>
-          <p id="weather-city-status" class="small" role="status"></p>
+          <p id="weather-city-status" class="small m-0 hidden" role="status"></p>
         </form>
 
         <div class="card">
@@ -157,218 +165,111 @@
             </div>
           </div>
           <div id="timers-list" class="stack-sm">
-            <p class="muted small">No active timers.</p>
+            <p class="muted small m-0">No active timers.</p>
           </div>
         </div>
       </section>
 
+      <!-- PHOTOS TAB (UNIFIED ALBUMS EXPERIENCE) -->
       <section id="tab-photos" class="tab-panel hidden">
         <div id="ios-photokit-bar" class="card hidden">
           <div class="card-head">
             <h2>iPhone Photo Library</h2>
-            <span class="pill pill-gold">iOS Native</span>
+            <span class="pill pill-accent">iOS Native</span>
           </div>
-          <p class="muted small">Sync an Apple Photos album straight to this display with delta de-duplication.</p>
+          <p class="muted small m-0">Sync an Apple Photos album straight to this display with delta de-duplication.</p>
           <div class="row gap-sm mt-sm wrap">
-            <button id="btn-ios-album" class="btn btn-primary" type="button">Sync iPhone Photos (PhotoKit)</button>
+            <button id="btn-ios-album" class="btn btn-primary" type="button">Sync iPhone Photos</button>
             <button id="btn-ios-picks" class="btn btn-secondary" type="button">Pick Photos</button>
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>Upload Photos</h2>
-            <span class="muted small">EXIF &amp; GPS stripped on device</span>
-          </div>
-          <div class="grid-2">
-            <div class="field">
-              <label for="photo-album-slug">Album slug</label>
-              <input id="photo-album-slug" type="text" value="family-favorites" maxlength="48" pattern="[a-z0-9_-]+">
+        <div class="card frame-bar-card">
+          <div class="row between wrap gap-sm">
+            <div>
+              <h2 class="frame-bar-title">Photo Frame</h2>
+              <p id="photos-summary-line" class="muted small m-0">0 photos ready</p>
             </div>
-            <div class="field">
-              <label for="photo-album-label">Display name</label>
-              <input id="photo-album-label" type="text" value="Family Favorites" maxlength="64">
+            <div class="row gap-xs wrap">
+              <button id="btn-screensaver-start" class="btn btn-primary btn-sm" type="button">Show Frame</button>
+              <button id="btn-screensaver-next" class="btn btn-secondary btn-sm" type="button">Next</button>
+              <button id="btn-screensaver-stop" class="btn btn-ghost btn-sm" type="button">Stop</button>
             </div>
-          </div>
-          <div class="row gap-sm mt-sm wrap">
-            <label class="btn btn-primary file-btn" for="photo-file-input">Choose Photos</label>
-            <input id="photo-file-input" type="file" accept="image/*" multiple class="sr-only">
-            <button id="btn-screensaver-start" class="btn btn-secondary" type="button">Show Frame</button>
-            <button id="btn-screensaver-next" class="btn btn-ghost" type="button">Next</button>
-            <button id="btn-screensaver-stop" class="btn btn-ghost" type="button">Stop</button>
-          </div>
-          <div id="upload-progress" class="muted small mt-sm hidden"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Synced Photos</h2>
-            <button id="btn-refresh-synced" class="btn btn-ghost btn-sm" type="button">Reload</button>
-          </div>
-          <div id="synced-photos-list" class="stack-sm">
-            <p class="muted small">No synced photos in this album yet.</p>
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <h2>Screensaver Albums</h2>
-            <button id="btn-sync-albums" class="btn btn-ghost btn-sm" type="button">Sync All</button>
-          </div>
-          <div id="albums-list" class="stack-sm"></div>
-          <form id="form-add-album" class="mt-md stack-sm">
-            <span class="label-text">Link iCloud or Google Photos Shared Album</span>
-            <input id="shared-album-label" type="text" placeholder="Album title" maxlength="64" required>
-            <div class="row gap-sm">
-              <input id="shared-album-url" type="url" placeholder="https://www.icloud.com/sharedalbum/..." required>
-              <button class="btn btn-secondary" type="submit">Add</button>
-            </div>
-          </form>
-        </div>
-      </section>
-
-      <section id="tab-family" class="tab-panel hidden">
-        <div class="card">
-          <div class="card-head">
-            <h2>Birthdays &amp; Family Events</h2>
-            <span class="pill" id="family-events-count">0 upcoming</span>
-          </div>
-
-          <div id="ios-eventkit-bar" class="backup-section mb-sm hidden">
-            <div class="row between wrap gap-sm">
-              <div>
-                <div class="label-text">iPhone Contacts &amp; Calendar</div>
-                <p class="muted small m-0">Sync birthdays and household events from Apple EventKit.</p>
-              </div>
-              <button id="btn-ios-eventkit" class="btn btn-secondary btn-sm" type="button">
-                Sync iPhone Birthdays &amp; Calendar
-              </button>
+            <h2>Albums</h2>
+            <div class="row gap-xs">
+              <button id="btn-sync-albums" class="btn btn-ghost btn-sm hidden" type="button">Sync All</button>
+              <button id="btn-toggle-add-album" class="btn btn-primary btn-sm" type="button" aria-expanded="false" aria-controls="add-album-drawer">+ Add Album</button>
             </div>
           </div>
 
-          <div id="family-events-list" class="stack-sm">
-            <p class="muted small">No upcoming birthdays or family events yet.</p>
-          </div>
+          <div id="add-album-drawer" class="add-album-drawer hidden">
+            <div class="segmented mb-sm" id="add-album-mode" role="tablist" aria-label="Album source">
+              <button class="seg-btn active" data-album-mode="shared" type="button" role="tab" aria-selected="true">iCloud / Shared Link</button>
+              <button class="seg-btn" data-album-mode="phone" type="button" role="tab" aria-selected="false">From This Phone</button>
+            </div>
 
-          <details class="backup-section mt-md">
-            <summary class="ha-summary">+ Add Birthday or Event</summary>
-            <form id="form-add-family-event" class="stack-sm mt-sm">
-              <div class="grid-2">
-                <div class="field mb-0">
-                  <label for="family-event-title">Title</label>
-                  <input id="family-event-title" type="text" maxlength="120" placeholder="Alex's Birthday" required>
-                </div>
-                <div class="field mb-0">
-                  <label for="family-event-kind">Kind</label>
-                  <select id="family-event-kind">
-                    <option value="birthday">Birthday</option>
-                    <option value="anniversary">Anniversary</option>
-                    <option value="holiday">Holiday</option>
-                    <option value="milestone">Milestone</option>
-                    <option value="event">Event</option>
-                  </select>
-                </div>
+            <!-- Choice 1: iCloud / Shared Link -->
+            <form id="form-add-album" class="stack-sm">
+              <div class="field mb-0">
+                <label for="shared-album-url">Shared album link or iCloud token</label>
+                <input
+                  id="shared-album-url"
+                  type="text"
+                  autocomplete="off"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  placeholder="https://www.icloud.com/sharedalbum/#… or bare token"
+                  required
+                >
               </div>
-              <div class="grid-3">
-                <div class="field mb-0">
-                  <label for="family-event-month">Month</label>
-                  <input id="family-event-month" type="number" min="1" max="12" placeholder="1-12" required>
-                </div>
-                <div class="field mb-0">
-                  <label for="family-event-day">Day</label>
-                  <input id="family-event-day" type="number" min="1" max="31" placeholder="1-31" required>
-                </div>
-                <div class="field mb-0">
-                  <label for="family-event-year">Year (opt)</label>
-                  <input id="family-event-year" type="number" min="1850" max="2200" placeholder="1990">
-                </div>
+              <div class="field mb-0">
+                <label for="shared-album-label">Album name <span class="muted">(optional)</span></label>
+                <input id="shared-album-label" type="text" maxlength="64" placeholder="e.g. Family Favorites">
               </div>
-              <label class="switch">
-                <input id="family-event-share" type="checkbox" checked>
-                <span>Share with linked units/homes</span>
-              </label>
-              <button class="btn btn-primary btn-sm" type="submit">Save Event</button>
+              <p class="muted small m-0">Make sure Public Website is enabled in iCloud Shared Album settings.</p>
+              <div class="row gap-sm wrap">
+                <button id="btn-add-shared-submit" class="btn btn-primary" type="submit">Add &amp; Sync Album</button>
+                <button id="btn-cancel-add-album" class="btn btn-ghost" type="button">Cancel</button>
+              </div>
+              <div id="add-album-status" class="alert-banner hidden" role="status"></div>
             </form>
-          </details>
-        </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>Family Notes</h2>
-            <span class="muted small">Calm postcards · auto-expire</span>
-          </div>
-          <div id="family-notes-list" class="stack-sm">
-            <p class="muted small">No active family notes.</p>
-          </div>
-          <form id="form-send-family-note" class="backup-section mt-md stack-sm">
-            <span class="label-text">Send Note to a Linked Unit</span>
-            <p id="family-note-helper" class="muted small m-0">Link another unit below to send calm family notes.</p>
-            <select id="family-note-peer"></select>
-            <div class="row gap-sm">
-              <input id="family-note-text" type="text" maxlength="140" placeholder="Short note (max 140 chars)..." required>
-              <button id="btn-send-family-note" class="btn btn-secondary" type="submit">Send Note</button>
-            </div>
-          </form>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Linked Units &amp; Homes</h2>
-            <button id="btn-link-sync-all" class="btn btn-ghost btn-sm" type="button">Sync All</button>
-          </div>
-          <div id="linked-peers-list" class="stack-sm">
-            <p class="muted small">No linked units yet.</p>
-          </div>
-
-          <div class="backup-section mt-md">
-            <span class="label-text">Create Single-Use Invite</span>
-            <div class="row gap-sm mt-xs wrap">
-              <select id="invite-scope" class="flex-1">
-                <option value="same_home">Same Home</option>
-                <option value="family_home">Linked Home</option>
-              </select>
-              <button id="btn-create-invite" class="btn btn-secondary" type="button">Create Invite Code</button>
-            </div>
-            <div id="invite-result-panel" class="backup-secret-box hidden mt-sm">
-              <div class="muted small">Single-use invite code · expires in 5m</div>
-              <code id="invite-code-value" class="secret-code"></code>
-              <code id="invite-url-value" class="secret-code hidden"></code>
-              <div class="row gap-xs wrap mt-xs">
-                <button id="btn-copy-invite-code" class="btn btn-secondary btn-sm" type="button">Copy Code</button>
-                <button id="btn-copy-invite-url" class="btn btn-primary btn-sm hidden" type="button">Copy Invite URL</button>
+            <!-- Choice 2: From This Phone -->
+            <div id="pane-phone-upload" class="stack-sm hidden">
+              <div class="field mb-0">
+                <label for="phone-album-label">Album name</label>
+                <input id="phone-album-label" type="text" maxlength="64" value="Family Favorites" placeholder="e.g. Summer Trip, חופשה, Отпуск">
+              </div>
+              <p class="muted small m-0">Photos are resized on your phone (including iPhone HEIC) and EXIF/GPS metadata is stripped on device.</p>
+              <div class="row gap-sm wrap">
+                <label id="lbl-choose-photos" class="btn btn-primary file-btn" for="photo-file-input">Choose Photos</label>
+                <input id="photo-file-input" type="file" accept="image/*" multiple class="sr-only">
+                <button id="btn-cancel-phone-album" class="btn btn-ghost" type="button">Cancel</button>
+              </div>
+              <div id="upload-progress-wrap" class="upload-progress-wrap hidden">
+                <div class="progress-track"><div id="upload-progress-bar" class="progress-fill" style="width:0%"></div></div>
+                <p id="upload-progress" class="small m-0" role="status"></p>
               </div>
             </div>
           </div>
 
-          <form id="form-link-join" class="backup-section mt-md stack-sm">
-            <span class="label-text">Link Another Unit</span>
-            <input id="join-peer-url" type="url" placeholder="Unit URL (https://... or LAN address)" required>
-            <div class="grid-2">
-              <input id="join-invite-code" type="text" placeholder="Invite Code" autocomplete="off" required>
-              <input id="join-peer-name" type="text" maxlength="48" placeholder="Friendly Name (optional)">
-            </div>
-            <div class="row gap-sm wrap">
-              <select id="join-scope" class="flex-1">
-                <option value="same_home">Same Home</option>
-                <option value="family_home">Linked Home</option>
-              </select>
-              <button class="btn btn-primary" type="submit">Link Unit</button>
-            </div>
-          </form>
-        </div>
+          <input id="album-add-more-input" type="file" accept="image/*" multiple class="sr-only">
+          <div id="album-upload-banner" class="upload-progress-wrap hidden mb-sm">
+            <div class="progress-track"><div id="album-upload-bar" class="progress-fill" style="width:0%"></div></div>
+            <p id="album-upload-text" class="small m-0" role="status"></p>
+          </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>Shared Family Albums (&ldquo;On This Day&rdquo;)</h2>
-            <button id="btn-save-shared-albums" class="btn btn-secondary btn-sm" type="button">Save Shared Albums</button>
-          </div>
-          <p class="muted small m-0 mb-sm">Choose which local Companion photo albums are shared with linked units.</p>
-          <div id="shared-albums-list" class="stack-sm">
-            <p class="muted small">Upload a Companion photo album in Photos first to share it.</p>
-          </div>
+          <div id="albums-list" class="stack-md"></div>
         </div>
       </section>
 
+      <!-- SOUNDS TAB -->
       <section id="tab-sounds" class="tab-panel hidden">
         <div class="card">
           <div class="card-head">
@@ -376,14 +277,15 @@
             <button id="btn-sounds-close" class="btn btn-ghost btn-sm" type="button">Stop Sound</button>
           </div>
           <div class="row gap-sm">
-            <input id="sounds-query" type="search" placeholder="Search sounds (duck, rain, train)...">
+            <input id="sounds-query" type="search" placeholder="Search sounds (duck, rain, train)…">
             <button id="btn-sounds-search" class="btn btn-secondary" type="button">Find</button>
           </div>
           <div id="sounds-list" class="stack-sm mt-sm"></div>
         </div>
       </section>
 
-      <section id="tab-accounts" class="tab-panel hidden">
+      <!-- SETTINGS TAB (AI, FAMILY & LINKED UNITS, VOICE MEMORY, DEVICES, BACKUP) -->
+      <section id="tab-settings" class="tab-panel hidden">
         <div class="card">
           <div class="card-head">
             <h2>AI Providers</h2>
@@ -397,13 +299,6 @@
             <h2>Music &amp; Wake Words</h2>
           </div>
           <div id="music-wake-summary" class="stack-sm"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Paired Devices</h2>
-          </div>
-          <div id="paired-devices-list" class="stack-sm"></div>
         </div>
 
         <section class="card" id="voice-memory-card" aria-labelledby="voice-memory-heading">
@@ -452,13 +347,157 @@
           </div>
         </section>
 
+        <!-- FAMILY & LINKED UNITS SECTION -->
+        <div id="family-section" class="card">
+          <div class="card-head">
+            <h2>Birthdays &amp; Family Events</h2>
+            <span class="pill" id="family-events-count">0 upcoming</span>
+          </div>
+
+          <div id="ios-eventkit-bar" class="backup-section mb-sm hidden">
+            <div class="row between wrap gap-sm">
+              <div>
+                <div class="label-text">iPhone Contacts &amp; Calendar</div>
+                <p class="muted small m-0">Sync birthdays and household events from Apple EventKit.</p>
+              </div>
+              <button id="btn-ios-eventkit" class="btn btn-secondary btn-sm" type="button">
+                Sync iPhone Calendar
+              </button>
+            </div>
+          </div>
+
+          <div id="family-events-list" class="stack-sm">
+            <p class="muted small m-0">No upcoming birthdays or family events yet.</p>
+          </div>
+
+          <details class="backup-section mt-md">
+            <summary class="ha-summary">+ Add Birthday or Event</summary>
+            <form id="form-add-family-event" class="stack-sm mt-sm">
+              <div class="grid-2">
+                <div class="field mb-0">
+                  <label for="family-event-title">Title</label>
+                  <input id="family-event-title" type="text" maxlength="120" placeholder="Alex's Birthday" required>
+                </div>
+                <div class="field mb-0">
+                  <label for="family-event-kind">Kind</label>
+                  <select id="family-event-kind">
+                    <option value="birthday">Birthday</option>
+                    <option value="anniversary">Anniversary</option>
+                    <option value="holiday">Holiday</option>
+                    <option value="milestone">Milestone</option>
+                    <option value="event">Event</option>
+                  </select>
+                </div>
+              </div>
+              <div class="grid-3">
+                <div class="field mb-0">
+                  <label for="family-event-month">Month</label>
+                  <input id="family-event-month" type="number" min="1" max="12" placeholder="1-12" required>
+                </div>
+                <div class="field mb-0">
+                  <label for="family-event-day">Day</label>
+                  <input id="family-event-day" type="number" min="1" max="31" placeholder="1-31" required>
+                </div>
+                <div class="field mb-0">
+                  <label for="family-event-year">Year (opt)</label>
+                  <input id="family-event-year" type="number" min="1850" max="2200" placeholder="1990">
+                </div>
+              </div>
+              <label class="switch">
+                <input id="family-event-share" type="checkbox" checked>
+                <span>Share with linked units/homes</span>
+              </label>
+              <button id="btn-save-family-event" class="btn btn-primary btn-sm" type="submit">Save Event</button>
+            </form>
+          </details>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Family Notes &amp; Linked Units</h2>
+            <button id="btn-link-sync-all" class="btn btn-ghost btn-sm" type="button">Sync All</button>
+          </div>
+          <div id="family-notes-list" class="stack-sm">
+            <p class="muted small m-0">No active family notes.</p>
+          </div>
+          <form id="form-send-family-note" class="backup-section mt-md stack-sm">
+            <span class="label-text">Send Note to a Linked Unit</span>
+            <p id="family-note-helper" class="muted small m-0">Link another unit below to send calm family notes.</p>
+            <select id="family-note-peer"></select>
+            <div class="row gap-sm">
+              <input id="family-note-text" type="text" maxlength="140" placeholder="Short note (max 140 chars)…" required>
+              <button id="btn-send-family-note" class="btn btn-secondary" type="submit">Send</button>
+            </div>
+          </form>
+
+          <div class="backup-section mt-md">
+            <div class="label-text mb-xs">Linked Units</div>
+            <div id="linked-peers-list" class="stack-sm">
+              <p class="muted small m-0">No linked units yet.</p>
+            </div>
+          </div>
+
+          <div class="backup-section mt-md">
+            <span class="label-text">Create Single-Use Invite</span>
+            <div class="row gap-sm mt-xs wrap">
+              <select id="invite-scope" class="flex-1">
+                <option value="same_home">Same Home</option>
+                <option value="family_home">Linked Home</option>
+              </select>
+              <button id="btn-create-invite" class="btn btn-secondary" type="button">Create Invite</button>
+            </div>
+            <div id="invite-result-panel" class="backup-secret-box hidden mt-sm">
+              <div class="muted small">Single-use invite code · expires in 5m</div>
+              <code id="invite-code-value" class="secret-code"></code>
+              <code id="invite-url-value" class="secret-code hidden"></code>
+              <div class="row gap-xs wrap mt-xs">
+                <button id="btn-copy-invite-code" class="btn btn-secondary btn-sm" type="button">Copy Code</button>
+                <button id="btn-copy-invite-url" class="btn btn-primary btn-sm hidden" type="button">Copy Invite URL</button>
+              </div>
+            </div>
+          </div>
+
+          <form id="form-link-join" class="backup-section mt-md stack-sm">
+            <span class="label-text">Link Another Unit</span>
+            <input id="join-peer-url" type="text" placeholder="Unit URL (https://… or LAN address)" required>
+            <div class="grid-2">
+              <input id="join-invite-code" type="text" placeholder="Invite Code" autocomplete="off" required>
+              <input id="join-peer-name" type="text" maxlength="48" placeholder="Friendly Name (optional)">
+            </div>
+            <div class="row gap-sm wrap">
+              <select id="join-scope" class="flex-1">
+                <option value="same_home">Same Home</option>
+                <option value="family_home">Linked Home</option>
+              </select>
+              <button id="btn-link-join-submit" class="btn btn-primary" type="submit">Link Unit</button>
+            </div>
+          </form>
+
+          <div class="backup-section mt-md">
+            <div class="row between gap-sm mb-xs">
+              <span class="label-text">Shared Family Albums (&ldquo;On This Day&rdquo;)</span>
+              <button id="btn-save-shared-albums" class="btn btn-secondary btn-sm" type="button">Save</button>
+            </div>
+            <div id="shared-albums-list" class="stack-sm">
+              <p class="muted small m-0">Add a Phone photo album in Photos first to share it.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Paired Devices</h2>
+          </div>
+          <div id="paired-devices-list" class="stack-sm"></div>
+        </div>
+
         <div class="card" id="backup-card">
           <div class="card-head">
             <h2>Backup &amp; Restore</h2>
             <span class="pill" id="backup-ha-badge">Manual</span>
           </div>
           <div class="row between wrap gap-sm">
-            <p id="backup-status-summary" class="muted small m-0">Checking backup status...</p>
+            <p id="backup-status-summary" class="muted small m-0">Checking backup status…</p>
             <button id="btn-backup-download" class="btn btn-ghost btn-sm" type="button">Download Now</button>
           </div>
 
@@ -468,7 +507,7 @@
                 <div class="label-text">Emergency Recovery Key</div>
                 <p class="muted small m-0">Required to decrypt backups on a new display.</p>
               </div>
-              <button id="btn-backup-recovery-key" class="btn btn-secondary btn-sm" type="button">Show / Save Emergency Kit</button>
+              <button id="btn-backup-recovery-key" class="btn btn-secondary btn-sm" type="button">Show / Save Key</button>
             </div>
             <div id="backup-recovery-panel" class="backup-secret-box hidden mt-sm">
               <div class="muted small">Save this key somewhere safe. Never share it.</div>
@@ -526,11 +565,22 @@
   </main>
 
   <nav id="tab-bar" class="tabbar hidden" aria-label="Primary">
-    <button class="tab-btn active" data-tab="home" type="button">Home</button>
-    <button class="tab-btn" data-tab="photos" type="button">Photos</button>
-    <button class="tab-btn" data-tab="family" type="button">Family</button>
-    <button class="tab-btn" data-tab="sounds" type="button">Sounds</button>
-    <button class="tab-btn" data-tab="accounts" type="button">Accounts</button>
+    <button class="tab-btn active" data-tab="home" type="button">
+      <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.2L12 4.5l8 6.7V19.5a1 1 0 0 1-1 1h-4.5v-6h-5v6H5a1 1 0 0 1-1-1z"/></svg>
+      <span>Home</span>
+    </button>
+    <button class="tab-btn" data-tab="photos" type="button">
+      <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.5"/><path d="M4.5 16.5l4.2-4.2 3.3 3.2 2.8-2.8 4.7 4.3"/></svg>
+      <span>Photos</span>
+    </button>
+    <button class="tab-btn" data-tab="sounds" type="button">
+      <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17.5a2.5 2.5 0 1 1-2.5-2.5 2.5 2.5 0 0 1 2.5 2.5zm10-2a2.5 2.5 0 1 1-2.5-2.5 2.5 2.5 0 0 1 2.5 2.5zM9 15V6.5l10-2V13"/></svg>
+      <span>Sounds</span>
+    </button>
+    <button class="tab-btn" data-tab="settings" type="button">
+      <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 3.8v2.2M12 18v2.2M3.8 12H6M18 12h2.2M6.2 6.2l1.6 1.6M16.2 16.2l1.6 1.6M17.8 6.2l-1.6 1.6M7.8 16.2l-1.6 1.6"/></svg>
+      <span>Settings</span>
+    </button>
   </nav>
 </body>
 </html>
