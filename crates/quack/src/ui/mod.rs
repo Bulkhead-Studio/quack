@@ -1203,8 +1203,6 @@ macro_rules! impl_screen {
                     "control_tiles": self.get_control_tiles().iter().map(|tile| tile.key.to_string()).collect::<Vec<_>>(),
                     "volume_shown": self.get_volume_shown(),
                     "volume": self.get_quack_volume(),
-                    "speaker_volume_percent": self.get_volume_hud_percent(),
-                    "speaker_muted": self.get_volume_hud_muted(),
                     "brightness": self.get_quack_brightness(),
                     "character_visible": self.get_character_visible(),
                     "character_ready": self.get_character_visible() && self.get_pose().size().width > 0,
@@ -1234,6 +1232,8 @@ macro_rules! impl_screen {
                 });
                 if let Some(obj) = snap.as_object_mut() {
                     let sz = ComponentHandle::window(self).size();
+                    obj.insert("speaker_volume_percent".into(), serde_json::json!(self.get_volume_hud_percent()));
+                    obj.insert("speaker_muted".into(), serde_json::json!(self.get_volume_hud_muted()));
                     obj.insert("orientation_mode".into(), serde_json::json!(self.get_orientation_mode().as_str()));
                     obj.insert("portrait".into(), serde_json::json!(self.get_portrait()));
                     obj.insert("orient_settle".into(), serde_json::json!(self.get_orient_settle_progress()));
