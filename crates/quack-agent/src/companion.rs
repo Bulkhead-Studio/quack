@@ -3907,6 +3907,11 @@ mod tests {
         assert!(form.text().await.unwrap().contains("Add Photo Album"));
         let unauthorized = client.get(format!("http://{addr}{QR_LINK_PATH}?s=invalid")).send().await.unwrap();
         assert_eq!(unauthorized.status(), 403);
+        let bad_submission = client.post(&session.url)
+            .header("Content-Type", "Application/JSON; charset=utf-8")
+            .body(r#"{"s":"invalid"}"#)
+            .send().await.unwrap();
+        assert_eq!(bad_submission.status(), 403);
         let wrong_origin = client.post(&session.url)
             .header("Origin", "http://example.test")
             .send().await.unwrap();

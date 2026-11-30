@@ -6393,7 +6393,11 @@ pub(crate) async fn handle_qr_link(
 
     if method == "POST" {
         let body_str = String::from_utf8_lossy(body);
-        let (submitted_nonce, label, url_or_token, kind) = if content_type.contains("application/json") {
+        let is_json = content_type
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"));
+        let (submitted_nonce, label, url_or_token, kind) = if is_json {
             let Ok(v) = serde_json::from_str::<Value>(&body_str) else {
                 return ("400 Bad Request", "Invalid album request.".into());
             };
