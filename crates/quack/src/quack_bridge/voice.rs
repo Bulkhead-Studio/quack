@@ -5,6 +5,7 @@
 //! Direct and live voice turn execution, audio draining, and VoiceFacade helpers.
 
 use quack_agent::jobs::JobEvent;
+use quack_agent::voice_memory::VoiceMemoryRequest;
 use quack_agent::voice::VoiceToolCallIds;
 
 use super::*;
@@ -121,10 +122,94 @@ pub const LIVE_VOICE_PCM_CHANNEL_CAPACITY: usize = 256;
 /// (16,000 B = 500 ms at 16 kHz mono PCM16). Steady-state live frames flush immediately at 40 ms.
 pub const LIVE_VOICE_MAX_BURST_BYTES: usize = 16_000;
 
+// Trim silence before speech without dropping any admitted frames after onset.
+const SPEAKER_LEAD_IN_DBFS: f32 = -48.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureWindow {
+    Armed,
+    WaitingForPlayback,
+    Sealed,
+}
+
+struct VoiceCapture {
+    request: Arc<VoiceMemoryRequest>,
+    window: CaptureWindow,
+    last_frame: Option<u64>,
+}
+
+impl VoiceCapture {
+    fn new(request: Arc<VoiceMemoryRequest>, window: CaptureWindow) -> Self {
+        Self {
+            request,
+            window,
+            last_frame: None,
+        }
+    }
+
+    fn arm_after_playback(&mut self) {
+        if self.window == CaptureWindow::WaitingForPlayback && self.request.is_current_consent() {
+            self.window = CaptureWindow::Armed;
+        }
+    }
+
+    fn push(&mut self, frame: &audio::CaptureFrame, eligible: bool, bytes: &[u8]) {
+        if !self.request.enabled() {
+            return;
+        }
+        let onset = frame.level.rms_dbfs >= SPEAKER_LEAD_IN_DBFS;
+        if self.window == CaptureWindow::WaitingForPlayback && onset {
+            // The provider can transcribe this speech only after the previous drain.
+            // Reject the overlapped request before that transcript arrives.
+            self.cancel();
+            return;
+        }
+        if !eligible || self.window != CaptureWindow::Armed || (self.last_frame.is_none() && !onset) {
+            return;
+        }
+        if self.last_frame.is_some_and(|last| last.wrapping_add(1) != frame.index) {
+            self.cancel();
+            return;
+        }
+        self.last_frame = Some(frame.index);
+        self.request.push_pcm(bytes);
+    }
+
+    fn dropped(&mut self, frame: &audio::CaptureFrame, eligible: bool) {
+        let onset = frame.level.rms_dbfs >= SPEAKER_LEAD_IN_DBFS;
+        if self.request.enabled()
+            && match self.window {
+                CaptureWindow::Armed => eligible && (self.last_frame.is_some() || onset),
+                CaptureWindow::WaitingForPlayback => onset,
+                CaptureWindow::Sealed => false,
+            }
+        {
+            self.cancel();
+        }
+    }
+
+    fn seal(&mut self, overlaps_playback: bool) {
+        if overlaps_playback && self.request.enabled() {
+            self.cancel();
+            return;
+        }
+        self.window = CaptureWindow::Sealed;
+        self.request.seal();
+    }
+
+    fn cancel(&mut self) {
+        self.window = CaptureWindow::Sealed;
+        self.request.cancel();
+    }
+}
+
 /// Active live direct-voice turn handle held by `Core` for streaming 16 kHz mic PCM16
 /// and instant (<1 ms) local Stop / barge-in cancellation.
 pub struct LiveVoiceTurnHandle {
     pub(super) pcm_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    memory_capture: Arc<Mutex<VoiceCapture>>,
+    memory_input_blocked: Arc<AtomicBool>,
+    dialogue_tx: std::sync::mpsc::Sender<UiCommand>,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) preserve_resume: Arc<AtomicBool>,
     pub(super) cancel_wake: Arc<tokio::sync::Notify>,
@@ -136,15 +221,49 @@ pub struct LiveVoiceTurnHandle {
 impl LiveVoiceTurnHandle {
     /// Non-blocking enqueue of a 20 ms 16 kHz mono capture frame into the Gemini Live uplink.
     pub fn push_pcm(&self, samples: &[i16]) {
-        if self.cancel.load(Ordering::Acquire) {
+        self.queue_pcm(samples, None);
+    }
+
+    pub fn push_capture_frame(&self, frame: &audio::CaptureFrame, eligible: bool) {
+        self.queue_pcm(&frame.samples, Some((frame, eligible)));
+    }
+
+    fn queue_pcm(&self, samples: &[i16], frame: Option<(&audio::CaptureFrame, bool)>) {
+        if self.cancel.load(Ordering::Acquire) || self.memory_input_blocked.load(Ordering::Acquire) {
             return;
         }
         let mut bytes = Vec::with_capacity(samples.len() * 2);
         for &s in samples {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.pcm_tx.try_send(bytes) {
-            self.dropped_pcm_frames.fetch_add(1, Ordering::Relaxed);
+        match self.pcm_tx.try_reserve() {
+            Ok(admitted) => {
+                // Attach only admitted frames before queueing, independent of uplink backlog.
+                if let Some((frame, eligible)) = frame {
+                    self.memory_capture.lock().unwrap().push(frame, eligible, &bytes);
+                }
+                admitted.send(bytes);
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                self.dropped_pcm_frames.fetch_add(1, Ordering::Relaxed);
+                if let Some((frame, eligible)) = frame {
+                    self.memory_capture.lock().unwrap().dropped(frame, eligible);
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    fn cancel_memory_capture(&self) {
+        let mut capture = self.memory_capture.lock().unwrap();
+        let isolated = self.memory_input_blocked.load(Ordering::Acquire)
+            || capture.request.used_memory();
+        capture.cancel();
+        if isolated {
+            let _ = self.dialogue_tx.send(UiCommand::Dialogue {
+                session_id: self.turn_id,
+                update: DialogueUpdate::ForgetThread,
+            });
         }
     }
 
@@ -158,6 +277,7 @@ impl LiveVoiceTurnHandle {
     pub fn cancel(&self, controller: &QuackApplianceController) {
         self.preserve_resume.store(false, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
+        self.cancel_memory_capture();
         self.cancel_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
         controller.runtime().ctx.sessions.barge_in();
@@ -180,6 +300,7 @@ impl LiveVoiceTurnHandle {
     pub fn finish_idle(&self, controller: &QuackApplianceController) {
         self.preserve_resume.store(true, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
+        self.cancel_memory_capture();
         self.cancel_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
         if let Some(stream) = self.voice_stream.lock().unwrap().take() {
@@ -237,10 +358,16 @@ impl QuackApplianceController {
         let dropped_pcm_frames = Arc::new(AtomicU64::new(0));
 
         let runtime = Arc::clone(&self.runtime);
+        let mut memory_request = runtime.ctx.voice_memory.begin_request();
+        let memory_capture = Arc::new(Mutex::new(VoiceCapture::new(memory_request.clone(), CaptureWindow::Armed)));
+        let capture_bg = memory_capture.clone();
+        let memory_input_blocked = Arc::new(AtomicBool::new(false));
+        let memory_input_blocked_bg = memory_input_blocked.clone();
         let initial_turn_id = runtime.ctx.sessions.begin_turn();
         let dialogue_tx = ui_tx.clone();
+        let worker_dialogue = dialogue_tx.clone();
         let dialogue = move |update| {
-            let _ = dialogue_tx.send(UiCommand::Dialogue {
+            let _ = worker_dialogue.send(UiCommand::Dialogue {
                 session_id: initial_turn_id,
                 update,
             });
@@ -272,6 +399,7 @@ impl QuackApplianceController {
                 started_ms: u64,
                 arguments: Value,
                 res: ToolInvocationResult,
+                memory_request: Arc<VoiceMemoryRequest>,
             }
             struct VoiceAudioFeeder {
                 tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
@@ -300,8 +428,16 @@ impl QuackApplianceController {
                 manual_vad: false,
             };
 
-            let opts = VoiceConnectOptions::default()
-                .with_resume_handle(runtime.ctx.sessions.resume_token());
+            // Recognition opt-in must never inherit another request's provider context.
+            let recognition_transport = memory_request.enabled();
+            if recognition_transport {
+                runtime.ctx.clear_resume_token();
+            }
+            let opts = VoiceConnectOptions::default().with_resume_handle(
+                (!recognition_transport)
+                    .then(|| runtime.ctx.sessions.resume_token())
+                    .flatten(),
+            );
             let connection = if let Some(session) = injected {
                 Ok(session)
             } else {
@@ -313,6 +449,11 @@ impl QuackApplianceController {
             let session = match connection {
                 Ok(session) => session,
                 Err(_) => {
+                    let mut capture = capture_bg.lock().unwrap();
+                    if capture.request.used_memory() {
+                        dialogue(DialogueUpdate::ForgetThread);
+                    }
+                    capture.cancel();
                     runtime.ctx.traces.push(timer.finish("connection_error"));
                     drop(activity);
                     if runtime.ctx.sessions.is_turn_current(turn_id) {
@@ -331,6 +472,7 @@ impl QuackApplianceController {
             let setup_ready_notify = Arc::new(tokio::sync::Notify::new());
             let uplink_session = Arc::clone(&session);
             let uplink_cancel = Arc::clone(&cancel_bg);
+            let uplink_memory_blocked = memory_input_blocked_bg.clone();
             let uplink_cancel_wake = Arc::clone(&wake_bg);
             let uplink_ready = Arc::clone(&setup_ready);
             let uplink_ready_notify = Arc::clone(&setup_ready_notify);
@@ -354,7 +496,9 @@ impl QuackApplianceController {
                             Err(_) => break,
                         }
                     }
-                    if uplink_session.send_pcm16_16k(&chunk).await.is_err() {
+                    if uplink_memory_blocked.load(Ordering::Acquire)
+                        || uplink_session.send_pcm16_16k(&chunk).await.is_err()
+                    {
                         break;
                     }
                 }
@@ -377,6 +521,10 @@ impl QuackApplianceController {
             let mut provider_turn = 0u64;
 
             let mut heard = String::new();
+            let mut finalized_input = false;
+            let mut memory_socket_used = false;
+            let mut private_reply_complete = false;
+            let mut abort_playback = false;
             let mut answer = String::new();
             let mut speaking_notified = false;
             let mut thinking_notified = false;
@@ -426,6 +574,22 @@ impl QuackApplianceController {
                 if cancel_bg.load(Ordering::Acquire) || !runtime.ctx.sessions.is_turn_current(turn_id) {
                     break;
                 }
+                if memory_request.used_memory() {
+                    // The first accepted PCM can claim an enrollment. Seal that original
+                    // request before blocking input, rather than truncating its utterance.
+                    memory_socket_used = true;
+                    if matches!(
+                        &action,
+                        LoopAction::Voice(Ok(Some(
+                            VoiceEvent::InputTranscriptComplete(_)
+                                | VoiceEvent::OutputTranscript(_)
+                                | VoiceEvent::AudioPcm24k(_)
+                                | VoiceEvent::ToolCall { .. }
+                        )))
+                    ) {
+                        memory_input_blocked_bg.store(true, Ordering::Release);
+                    }
+                }
                 match action {
                     LoopAction::Cancelled => break,
                     LoopAction::AudioDrained => {
@@ -435,6 +599,7 @@ impl QuackApplianceController {
                         turn_complete_pending = true;
                     }
                     LoopAction::PlaybackComplete => {
+                        capture_bg.lock().unwrap().arm_after_playback();
                         speaking_notified = false;
                         restart_confirmation_requested = false;
                         thinking_notified = std::mem::take(&mut next_input_complete);
@@ -519,6 +684,12 @@ impl QuackApplianceController {
                             }
                             continue;
                         }
+                        if completed.res.tool == "memory"
+                            && (!Arc::ptr_eq(&completed.memory_request, &memory_request)
+                                || (completed.res.ok && !memory_request.tools_current()))
+                        {
+                            continue;
+                        }
                         if !late {
                             timer.mark_tool_done();
                         }
@@ -587,9 +758,23 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::ResumeToken(tok))) => {
                             mark_setup_ready();
-                            runtime.ctx.sessions.set_resume_token(tok);
+                            if !recognition_transport
+                                && !runtime.ctx.voice_memory.enabled()
+                                && !memory_socket_used
+                            {
+                                runtime.ctx.sessions.set_resume_token(tok);
+                            }
                         }
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
+                            if memory_socket_used && finalized_input {
+                                abort_playback = true;
+                                break;
+                            }
+                            if (finalized_input || audio_drain_rx.is_some() || turn_complete_pending)
+                                && memory_request.enabled()
+                            {
+                                capture_bg.lock().unwrap().cancel();
+                            }
                             if (!thinking_notified && !speaking_notified)
                                 || audio_drain_rx.is_some() || turn_complete_pending
                             {
@@ -601,6 +786,12 @@ impl QuackApplianceController {
                             dialogue(DialogueUpdate::Heard(heard.clone()));
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
+                            if memory_socket_used && finalized_input {
+                                abort_playback = true;
+                                break;
+                            }
+                            capture_bg.lock().unwrap()
+                                .seal(audio_drain_rx.is_some() || turn_complete_pending);
                             if (!thinking_notified && !speaking_notified)
                                 || audio_drain_rx.is_some() || turn_complete_pending
                             {
@@ -613,6 +804,8 @@ impl QuackApplianceController {
 
                                 dialogue(DialogueUpdate::Heard(heard.clone()));
                             }
+                            finalized_input = true;
+                            memory_request.set_final_input(&heard);
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
                                 timer.mark_end_of_speech();
@@ -623,6 +816,8 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(event)) if event.spoken_caption_delta().is_some() => {
+                            capture_bg.lock().unwrap()
+                                .seal(audio_drain_rx.is_some() || turn_complete_pending);
                             mark_setup_ready();
                             if !runtime.ctx.sessions.is_turn_current(turn_id) {
                                 continue;
@@ -639,6 +834,8 @@ impl QuackApplianceController {
                             dialogue(DialogueUpdate::Answer(answer.clone()));
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
+                            capture_bg.lock().unwrap()
+                                .seal(audio_drain_rx.is_some() || turn_complete_pending);
                             mark_setup_ready();
                             if cancel_bg.load(Ordering::Acquire)
                                 || !runtime.ctx.sessions.is_turn_current(turn_id)
@@ -704,6 +901,13 @@ impl QuackApplianceController {
                             {
                                 continue;
                             }
+                            if name == "memory" {
+                                // Receipt is already request-sensitive, including rejected calls
+                                // and work waiting for the owning phone's approval.
+                                memory_socket_used = true;
+                                memory_input_blocked_bg.store(true, Ordering::Release);
+                                runtime.ctx.clear_resume_token();
+                            }
                             // A repeated provider call ID cannot reopen the same effect,
                             // change listening state, or provoke another response generation.
                             match seen_tool_calls.accept(&call_id) {
@@ -749,6 +953,9 @@ impl QuackApplianceController {
                                 });
                             }
                             remove_model_confirmation(&mut arguments);
+                            capture_bg.lock().unwrap()
+                                .seal(audio_drain_rx.is_some() || turn_complete_pending);
+                            let request_bg = memory_request.clone();
                             let rt_bg = Arc::clone(&runtime);
                             let tx_bg = tool_res_tx.clone();
                             let call_id_bg = call_id.clone();
@@ -756,7 +963,7 @@ impl QuackApplianceController {
                             let args_bg = arguments.clone();
                             let handle = tokio::spawn(async move {
                                 let res = rt_bg
-                                    .invoke(CallerPrincipal::FamilyVoice, &wire_name_bg, args_bg.clone())
+                                    .invoke_for_voice(&request_bg, &wire_name_bg, args_bg.clone())
                                     .await;
                                 let _ = tx_bg.send(CompletedToolCall {
                                     provider_turn,
@@ -765,6 +972,7 @@ impl QuackApplianceController {
                                     started_ms,
                                     arguments: args_bg,
                                     res,
+                                    memory_request: request_bg,
                                 });
                             });
                             if let Some(prev) = in_flight_tools.insert(call_id, handle) {
@@ -828,12 +1036,36 @@ impl QuackApplianceController {
                                 runtime.ctx.sounds.stop_presentation(id);
                             }
                             next_input_complete = false;
+                            capture_bg.lock().unwrap().cancel();
+                            finalized_input = false;
                             dialogue(DialogueUpdate::Clear);
-                            let _ = core_tx.send(CoreEvent::QuackVoiceInterrupted);
                             ui_dirty.mark();
+                            if memory_socket_used {
+                                break;
+                            }
+                            // A barging utterance has its own caption lifetime. Its
+                            // overlap with the prior reply disqualifies speaker attribution.
+                            memory_request = runtime.ctx.voice_memory.begin_request();
+                            if memory_request.enabled() {
+                                memory_request.cancel();
+                            }
+                            *capture_bg.lock().unwrap() =
+                                VoiceCapture::new(memory_request.clone(), CaptureWindow::Sealed);
+                            let _ = core_tx.send(CoreEvent::QuackVoiceInterrupted);
                         }
                         Ok(Some(VoiceEvent::TurnComplete)) => {
                             mark_setup_ready();
+                            capture_bg.lock().unwrap()
+                                .seal(audio_drain_rx.is_some() || turn_complete_pending);
+                            memory_socket_used |= memory_request.used_memory();
+                            if memory_socket_used {
+                                memory_input_blocked_bg.store(true, Ordering::Release);
+                            }
+                            if memory_socket_used && !in_flight_tools.is_empty() {
+                                // Do not rotate the capability before its original tool reply.
+                                // The provider emits completion again after receiving that result.
+                                continue;
+                            }
                             provider_turn = provider_turn.wrapping_add(1);
                             let playback_pending =
                                 audio_feeder.is_some() || stream_bg.lock().unwrap().is_some();
@@ -846,14 +1078,32 @@ impl QuackApplianceController {
                             timer.mark_ws_ready();
                             let (heard, answer) =
                                 (std::mem::take(&mut heard), std::mem::take(&mut answer));
+                            let save_shared_history = memory_request.allows_shared_history();
+                            memory_request.close_tools();
+                            if std::mem::take(&mut finalized_input) {
+                                memory_request.finish(&heard);
+                            } else {
+                                memory_request.cancel();
+                            }
+                            memory_request = runtime.ctx.voice_memory.begin_request();
+                            *capture_bg.lock().unwrap() = VoiceCapture::new(
+                                memory_request.clone(),
+                                CaptureWindow::WaitingForPlayback,
+                            );
                             if !heard.trim().is_empty() || !answer.trim().is_empty() {
                                 dialogue(DialogueUpdate::Complete {
                                     heard,
                                     answer,
                                     playback_pending: playback_pending || audio_drain_rx.is_some(),
+                                    save_shared_history,
                                 });
                             }
                             next_input_complete = false;
+                            if memory_socket_used {
+                                // Teardown drains the existing reply and keeps touch Stop usable.
+                                private_reply_complete = true;
+                                break;
+                            }
                             if audio_drain_rx.is_some() {
                                 draining_sound = pending_sound.take().or(draining_sound);
                                 continue;
@@ -937,6 +1187,14 @@ impl QuackApplianceController {
                 }
             }
 
+            {
+                let mut capture = capture_bg.lock().unwrap();
+                memory_socket_used |= capture.request.used_memory();
+                capture.cancel();
+            }
+            if memory_socket_used && !private_reply_complete {
+                dialogue(DialogueUpdate::ForgetThread);
+            }
             uplink_task.abort();
             for (_, handle) in in_flight_tools.drain() {
                 handle.abort();
@@ -950,6 +1208,9 @@ impl QuackApplianceController {
             let preserve_idle = preserve_resume_bg.load(Ordering::Acquire);
             if runtime.ctx.sessions.is_turn_current(turn_id) {
                 if !outcome_ok
+                    || recognition_transport
+                    || runtime.ctx.voice_memory.enabled()
+                    || memory_socket_used
                     || (cancel_bg.load(Ordering::Acquire) && !preserve_idle)
                     || runtime.ctx.is_conversation_ended(turn_id)
                 {
@@ -960,7 +1221,7 @@ impl QuackApplianceController {
             runtime.ctx.sessions.mark_closed();
             let _ = session.close().await;
 
-            if cancel_bg.load(Ordering::Acquire) {
+            if cancel_bg.load(Ordering::Acquire) || abort_playback {
                 if let Some(handle) = audio_drain_task.take() {
                     handle.abort();
                 }
@@ -982,6 +1243,9 @@ impl QuackApplianceController {
                 drain_voice_audio(&stream_bg, &player, &cancel_bg).await;
             }
 
+            if private_reply_complete {
+                dialogue(DialogueUpdate::ForgetThread);
+            }
             let dropped = dropped_bg.load(Ordering::Relaxed);
             if dropped > 0 {
                 log::warn!(
@@ -1009,6 +1273,9 @@ impl QuackApplianceController {
 
         Ok(LiveVoiceTurnHandle {
             pcm_tx,
+            memory_capture,
+            memory_input_blocked,
+            dialogue_tx,
             cancel,
             preserve_resume,
             cancel_wake,
@@ -1224,5 +1491,31 @@ pub(super) fn remove_model_confirmation(arguments: &mut Value) {
     // A model-generated tool argument cannot attest to the user's confirmation.
     if let Some(params) = arguments.as_object_mut() {
         params.remove("confirmed");
+    }
+}
+
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn speech_during_previous_playback_cannot_attribute_the_quiet_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("voice-learning-consent"), b"enabled").unwrap();
+        let service = quack_agent::voice_memory::VoiceMemory::open(dir.path());
+        assert!(service.enabled());
+        let request = service.begin_request();
+        let mut capture = VoiceCapture::new(request.clone(), CaptureWindow::WaitingForPlayback);
+        let samples = vec![8_000; 320];
+        let frame = audio::CaptureFrame {
+            level: audio::Level::of(&samples),
+            samples: samples.into(),
+            index: 1,
+        };
+        capture.push(&frame, false, &[0; 640]);
+        capture.arm_after_playback();
+        assert!(!request.is_current_consent());
+        assert!(matches!(capture.window, CaptureWindow::Sealed));
     }
 }

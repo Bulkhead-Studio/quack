@@ -131,7 +131,7 @@ pub fn spawn(
                                 }
                                 let mut gone = false;
                                 for f in recent.drain(..) {
-                                    if core.send(CoreEvent::MicFrame(f)).is_err() {
+                                    if core.send(CoreEvent::MicFrame { frame: f, wake_preroll: true }).is_err() {
                                         gone = true;
                                         break;
                                     }
@@ -146,7 +146,7 @@ pub fn spawn(
                     }
                     MicMode::Stream => {
                         recent.clear();
-                        if core.send(CoreEvent::MicFrame(frame)).is_err() {
+                        if core.send(CoreEvent::MicFrame { frame, wake_preroll: false }).is_err() {
                             break;
                         }
                     }
@@ -328,7 +328,7 @@ pub fn spawn_manager(
                                     }
                                     let mut gone = false;
                                     for f in recent.drain(..) {
-                                        if core.send(CoreEvent::MicFrame(f)).is_err() {
+                                        if core.send(CoreEvent::MicFrame { frame: f, wake_preroll: true }).is_err() {
                                             gone = true;
                                             break;
                                         }
@@ -343,7 +343,7 @@ pub fn spawn_manager(
                         }
                         MicMode::Stream => {
                             recent.clear();
-                            if core.send(CoreEvent::MicFrame(frame)).is_err() {
+                            if core.send(CoreEvent::MicFrame { frame, wake_preroll: false }).is_err() {
                                 break;
                             }
                         }

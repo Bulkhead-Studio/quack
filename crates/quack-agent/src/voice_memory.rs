@@ -278,6 +278,7 @@ impl VoiceMemory {
             result,
             cancelled: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            tools_open: AtomicBool::new(true),
             used: AtomicBool::new(false),
             claimed: AtomicBool::new(false),
             onset: AtomicBool::new(false),
@@ -299,6 +300,7 @@ pub struct VoiceMemoryRequest {
     result: watch::Sender<Option<Option<SpeakerEmbedding>>>,
     cancelled: AtomicBool,
     finished: AtomicBool,
+    tools_open: AtomicBool,
     used: AtomicBool,
     claimed: AtomicBool,
     onset: AtomicBool,
@@ -327,6 +329,16 @@ impl VoiceMemoryRequest {
     pub fn is_current_consent(&self) -> bool {
         !self.cancelled.load(Ordering::Acquire)
             && self.generation == self.service.generation.load(Ordering::Acquire)
+    }
+
+    /// Stop accepting tools at the provider boundary. Finalized input can still
+    /// follow the notebook's independent persistence and phone consent path.
+    pub fn close_tools(&self) {
+        self.tools_open.store(false, Ordering::Release);
+    }
+
+    pub fn tools_current(&self) -> bool {
+        self.tools_open.load(Ordering::Acquire) && self.matches_current_onset()
     }
 
     pub fn used_memory(&self) -> bool {
@@ -444,6 +456,18 @@ impl VoiceMemoryRequest {
             return Err("Voice memory unavailable for this request.".into());
         }
         f(stores.as_mut().ok_or("Voice memory paused.")?)
+    }
+
+    fn with_current_tool<T>(
+        &self,
+        f: impl FnOnce(&mut Stores) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.with_current(|stores| {
+            if !self.tools_current() {
+                return Err("This voice request has ended.".into());
+            }
+            f(stores)
+        })
     }
 
     fn matches_current_onset(&self) -> bool {
@@ -577,7 +601,7 @@ impl VoiceMemoryRequest {
     }
 
     pub(crate) async fn played(self: &Arc<Self>, output: &Value) {
-        if !self.active() {
+        if !self.tools_current() {
             return;
         }
         if let Some(entry) = self.track(output) {
@@ -585,7 +609,7 @@ impl VoiceMemoryRequest {
             tokio::spawn(async move {
                 let embedding = request.embedding().await;
                 let _ = tokio::task::spawn_blocking(move || {
-                    request.with_current(|stores| {
+                    request.with_current_tool(|stores| {
                         stores
                             .notes
                             .record_turn(
@@ -691,7 +715,7 @@ impl VoiceMemoryRequest {
         router: &System2Router,
     ) -> Result<Value, String> {
         self.used.store(true, Ordering::Release);
-        if !self.active() || {
+        if !self.tools_current() || {
             let mut left = self.budget.lock().unwrap();
             let allowed = *left > 0;
             *left = left.saturating_sub(1);
@@ -716,7 +740,7 @@ impl VoiceMemoryRequest {
         let matched = if let Some(embedding) = embedding {
             let request = self.clone();
             tokio::task::spawn_blocking(move || {
-                request.with_current(|stores| {
+                request.with_current_tool(|stores| {
                     Ok(stores.profiles.identify(&embedding).and_then(|id| {
                         stores
                             .profiles
@@ -735,7 +759,10 @@ impl VoiceMemoryRequest {
             let (_, owner) = matched
                 .as_ref()
                 .ok_or("Speaker unknown. Shared plays are available.")?;
-            if !self.allow_private(owner, Duration::from_secs(20)).await {
+            if !self.tools_current()
+                || !self.allow_private(owner, Duration::from_secs(20)).await
+                || !self.tools_current()
+            {
                 self.skip_text.store(true, Ordering::Release);
                 return Err(
                     "The paired phone did not approve personal memory for this request.".into(),
@@ -746,10 +773,7 @@ impl VoiceMemoryRequest {
         let search = q.action == "search";
         let terms = q.terms.clone();
         let results = tokio::task::spawn_blocking(move || {
-            request.with_current(|stores| {
-                if !request.matches_current_onset() && !q.shared {
-                    return Err("This voice request has ended.".into());
-                }
+            request.with_current_tool(|stores| {
                 let scope = if q.shared || (q.action == "variety" && matched.is_none()) {
                     NotebookScope::Household
                 } else {
@@ -773,7 +797,7 @@ impl VoiceMemoryRequest {
         } else {
             results
         };
-        if !self.matches_current_onset() {
+        if !self.tools_current() {
             return Err("Request cancelled.".into());
         }
         Ok(results)
@@ -922,6 +946,25 @@ mod tests {
             .result
             .send_replace(Some(Some(policy_embedding(axis))));
         request
+    }
+
+    #[tokio::test]
+    async fn provider_boundary_revokes_shared_and_private_tool_access() {
+        let (_dir, service) = with_memory();
+        let request = scoped_request(&service, 1);
+        assert!(request.tools_current());
+        assert!(request.with_current_tool(|_| Ok(())).is_ok());
+
+        request.close_tools();
+        assert!(request.is_current_consent());
+        assert!(request.with_current_tool(|_| Ok(())).is_err());
+        // Finalized transcript persistence has a separate scope.
+        assert!(request.with_current(|_| Ok(())).is_ok());
+
+        let router = System2Router::with_providers(vec![], 1, 1);
+        for shared in [true, false] {
+            assert!(request.call(json!({"action": "recent", "shared": shared}), &router).await.is_err());
+        }
     }
 
     #[tokio::test]

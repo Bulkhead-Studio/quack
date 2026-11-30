@@ -257,7 +257,8 @@ impl LiveDialogue {
             }
             DialogueUpdate::PlaybackSettled => self.playing_finalized = false,
             DialogueUpdate::Clear => self.clear_caption(),
-            DialogueUpdate::Complete { heard, answer, playback_pending } => {
+            DialogueUpdate::ForgetThread => *self = Self::default(),
+            DialogueUpdate::Complete { heard, answer, playback_pending, .. } => {
                 self.clear_caption();
                 if !heard.trim().is_empty() || !answer.trim().is_empty() {
                     if self.finalized.len() == LIVE_DIALOGUE_EXCHANGES {
@@ -1332,16 +1333,20 @@ impl<S: Screen> Ui<S> {
             UiCommand::QuackRestartRequested => self.screen.request_quack_restart(),
             UiCommand::Dialogue { session_id, update } => {
                 let started = update == DialogueUpdate::Start;
+                let reset_thread = started || update == DialogueUpdate::ForgetThread;
+                let save_shared_history = matches!(&update, DialogueUpdate::Complete {
+                    save_shared_history: true, ..
+                });
                 let mut desk = self.desk.borrow_mut();
                 if !started && desk.dialogue.session_id != Some(session_id) {
                     return;
                 }
                 let finalized = desk.dialogue.update(session_id, update);
                 drop(desk);
-                if started {
+                if reset_thread {
                     self.close_dialogue_thread();
                 }
-                if let Some((heard, answer)) = finalized {
+                if save_shared_history && let Some((heard, answer)) = finalized {
                     self.history
                         .borrow_mut()
                         .push(now_unix() as i64, BRAIN, &heard, &answer);

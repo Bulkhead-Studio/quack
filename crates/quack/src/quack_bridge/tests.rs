@@ -1561,6 +1561,104 @@ mod voice_canvas_tests {
         handle.cancel(&controller);
     }
 
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn recognition_opt_in_blocks_ordinary_shared_voice_history() {
+        use crate::core::DialogueUpdate;
+        let dir = TestDir::new("recognized-voice-shared-history");
+        let cfg = test_config(&dir.0);
+        let marker = dir.0.join("voice-learning-consent");
+        std::fs::write(&marker, b"enabled").unwrap();
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        assert!(controller.runtime().ctx.voice_memory.enabled());
+        let sessions = &controller.runtime().ctx.sessions;
+        sessions.set_resume_token("prior token");
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        session.push(VoiceEvent::ResumeToken("new token".into()));
+        session.push(VoiceEvent::InputTranscriptComplete(Some("Private example".into())));
+        session.push(VoiceEvent::OutputTranscript("Fixture reply".into()));
+        session.push(VoiceEvent::TurnComplete);
+        controller.inject_qa_voice(session);
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        loop {
+            if let UiCommand::Dialogue {
+                update: DialogueUpdate::Complete { save_shared_history, .. },
+                ..
+            } = ui_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                assert!(!save_shared_history);
+                break;
+            }
+        }
+        assert!(sessions.resume_token().is_none());
+        handle.cancel(&controller);
+        assert!(!dir.0.join(quack_agent::voice_memory::NOTEBOOK_FILE).exists());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn memory_receipt_isolates_socket_even_when_scope_is_rejected() {
+        use crate::core::DialogueUpdate;
+        let dir = TestDir::new("rejected-memory-receipt");
+        std::fs::write(dir.0.join("voice-learning-consent"), b"enabled").unwrap();
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        for line in ["First question", "Second question"] {
+            session.push(VoiceEvent::InputTranscriptComplete(Some(line.into())));
+            session.push(VoiceEvent::OutputTranscript("Ordinary reply".into()));
+            session.push(VoiceEvent::TurnComplete);
+            while !matches!(
+                core_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                CoreEvent::QuackVoiceResumeListening
+            ) {}
+            assert!(!session.is_closed(), "ordinary follow-ups stay on the socket");
+        }
+
+        session.push(VoiceEvent::InputTranscriptComplete(Some("Find a note".into())));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "memory-reply".into(),
+            name: "memory".into(),
+            arguments: json!({"action": "recent"}),
+        });
+        // Completion can arrive before a tool result or phone approval. The original
+        // request retains its response slot and the next speaker cannot inherit it.
+        session.push(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some((id, _, result)) = session.tool_responses().first() {
+                assert_eq!(id, "memory-reply");
+                assert!(result.get("error").is_some(), "an unattributed request must fail");
+                break;
+            }
+            assert!(Instant::now() < deadline, "memory fallback was not delivered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!session.is_closed());
+        session.push(VoiceEvent::Interrupted);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.is_closed() {
+            assert!(Instant::now() < deadline, "barge-in did not close the one-shot socket");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ui_rx.try_iter().any(|command| matches!(
+            command,
+            UiCommand::Dialogue { update: DialogueUpdate::ForgetThread, .. }
+        )));
+        handle.cancel(&controller);
+    }
+
     #[cfg(feature = "qa")]
     #[test]
     fn live_voice_caption_clears_when_a_silent_turn_settles() {
@@ -1606,6 +1704,7 @@ mod voice_canvas_tests {
                     heard: "Final input".into(),
                     answer: "Final answer".into(),
                     playback_pending: false,
+                    save_shared_history: true,
                 },
             ]
         );
@@ -1648,6 +1747,7 @@ mod voice_canvas_tests {
             heard: "First prompt".into(),
             answer: "First reply".into(),
             playback_pending: true,
+            save_shared_history: true,
         });
         assert_eq!(next_update(), DialogueUpdate::Heard("Next prompt".into()));
 
@@ -1669,6 +1769,7 @@ mod voice_canvas_tests {
             heard: "Next prompt".into(),
             answer: "Next reply".into(),
             playback_pending: false,
+            save_shared_history: true,
         });
         handle.cancel(&controller);
     }

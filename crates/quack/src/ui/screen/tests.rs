@@ -462,6 +462,7 @@ fn live_dialogue_only_records_settled_exchanges_and_rejects_stale_sessions() {
         heard: finalized.0.clone(),
         answer: finalized.1.clone(),
         playback_pending: false,
+        save_shared_history: true,
     }), Some(finalized));
     assert!(dialogue.heard.is_empty() && dialogue.answer.is_empty());
     assert_eq!(dialogue.rows(), [
@@ -474,6 +475,7 @@ fn live_dialogue_only_records_settled_exchanges_and_rejects_stale_sessions() {
         heard: "Stale question".into(),
         answer: "Stale answer".into(),
         playback_pending: false,
+        save_shared_history: true,
     }), None);
     assert!(dialogue.rows().is_empty());
 }
@@ -487,6 +489,7 @@ fn live_dialogue_keeps_the_most_recent_exchanges_in_role_order() {
             heard: format!("Question {i}"),
             answer: format!("Answer {i}"),
             playback_pending: false,
+            save_shared_history: true,
         });
     }
     let rows = dialogue.rows();
@@ -505,6 +508,7 @@ fn live_dialogue_playback_settlement_and_hard_stop_respect_active_caption() {
         heard: "First prompt".into(),
         answer: "First reply".into(),
         playback_pending: true,
+        save_shared_history: true,
     });
     assert_eq!(dialogue.caption(), ("First prompt", "First reply"));
     assert_eq!(dialogue.rows().len(), 2, "playback preview must not duplicate thread rows");
@@ -525,6 +529,25 @@ fn live_dialogue_playback_settlement_and_hard_stop_respect_active_caption() {
         heard: "Next prompt".into(),
         answer: "Late reply".into(),
         playback_pending: false,
+        save_shared_history: true,
     }), None);
     assert_eq!(dialogue.rows().len(), 2);
+}
+
+
+#[test]
+fn isolated_memory_closure_forgets_finalized_and_partial_text() {
+    let mut dialogue = LiveDialogue::default();
+    dialogue.update(1, DialogueUpdate::Start);
+    dialogue.update(1, DialogueUpdate::Complete {
+        heard: "Fixture question".into(),
+        answer: "Fixture private reply".into(),
+        playback_pending: true,
+        save_shared_history: false,
+    });
+    assert!(!dialogue.rows().is_empty());
+    dialogue.update(1, DialogueUpdate::ForgetThread);
+    dialogue.update(1, DialogueUpdate::Answer("Late text".into()));
+    assert!(dialogue.rows().is_empty());
+    assert_eq!(dialogue.caption(), ("", ""));
 }

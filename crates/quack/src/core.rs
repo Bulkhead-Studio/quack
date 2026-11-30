@@ -93,7 +93,7 @@ pub enum CoreEvent {
     /// The stop word ("basta", "stop"), while the character thinks, speaks or rings.
     StopWord(wakeword::Detection),
     /// Captured audio while streaming to the live voice session.
-    MicFrame(CaptureFrame),
+    MicFrame { frame: CaptureFrame, wake_preroll: bool },
     Audio(AudioEvent),
     Ui(UiEvent),
     /// A volume key, AirPlay, or the screen's percentage slider.
@@ -218,9 +218,11 @@ pub enum DialogueUpdate {
         heard: String,
         answer: String,
         playback_pending: bool,
+        save_shared_history: bool,
     },
     PlaybackSettled,
     Clear,
+    ForgetThread,
 }
 
 /// What the core tells the screen (plain data: Slint objects stay on the UI thread).
@@ -658,7 +660,7 @@ impl Core {
             CoreEvent::WakeWord(d) => self.on_wake(d),
             CoreEvent::QuackWakeDetected(d) => self.on_quack_wake(d),
             CoreEvent::StopWord(d) => self.on_stop_word(d),
-            CoreEvent::MicFrame(f) => self.on_mic(f),
+            CoreEvent::MicFrame { frame, wake_preroll } => self.on_mic(frame, wake_preroll),
             CoreEvent::Audio(e) => self.on_audio(e),
             CoreEvent::Ui(e) => self.on_ui(e),
             CoreEvent::Volume(r) => self.on_volume(r),
@@ -1012,7 +1014,7 @@ impl Core {
         }
     }
 
-    fn on_mic(&mut self, f: CaptureFrame) {
+    fn on_mic(&mut self, f: CaptureFrame, wake_preroll: bool) {
         let Some(handle) = &self.quack_voice else {
             return;
         };
@@ -1025,7 +1027,7 @@ impl Core {
         if self.phase != Phase::Listening && !quack_bg_stream {
             return;
         }
-        handle.push_pcm(&f.samples);
+        handle.push_capture_frame(&f, !wake_preroll && self.phase == Phase::Listening);
         if !quack_bg_stream {
             if self.wave.len() == BARS / 2 {
                 self.wave.pop_back();
