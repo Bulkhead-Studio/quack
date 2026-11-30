@@ -46,8 +46,8 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
 
     def avatar_free_voice(portrait, orientation, size):
         client.call("app.open", app="clock")
-        before = client.call("settings.get")["settings"]
-        legacy_available = legacy_stage_fixture and "character_visible" in before and "presence_auto_sync" in before
+        before = client.call("settings.get")["settings"] if legacy_stage_fixture else {}
+        legacy_available = "character_visible" in before and "presence_auto_sync" in before
         if legacy_available:
             client.call("settings.patch", character_visible=True, presence_auto_sync=False)
         try:
@@ -93,8 +93,13 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 raise AssertionError(f"expected saving enabled={enabled}, got {value!r}")
 
         def expect_file(exists):
-            if history_file_exists is not None and history_file_exists() != exists:
-                raise AssertionError(f"expected local conversation file exists={exists}")
+            if history_file_exists is None:
+                return
+            deadline = time.monotonic() + 3
+            while history_file_exists() != exists:
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"expected local conversation file exists={exists}")
+                time.sleep(0.08)
 
         def completed_turn():
             client.call("qa.voice_turn", utterance="Why can we see the moon?",
