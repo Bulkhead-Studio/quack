@@ -175,6 +175,34 @@ mod tests {
         locale::load(&locale::repo_locales(), code).unwrap()
     }
 
+    fn synthetic_comma_locale(tag: &str) -> Locale {
+        let dir = std::env::temp_dir().join(format!(
+            "weather-locale-{tag}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(locale::repo_locales().join("en.toml"), dir.join("en.toml")).unwrap();
+        std::fs::write(
+            dir.join("it.toml"),
+            r#"format = 1
+name = "Italiano"
+days = ["domenica", "lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato"]
+months = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"]
+
+[text]
+decimal_separator = ","
+weather_cloudy = "Nuvoloso"
+weather_rainy = "Pioggia"
+
+[sample]
+"#,
+        )
+        .unwrap();
+        let l = locale::load(&dir, "it").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        l
+    }
+
     #[test]
     fn numbers() {
         assert_eq!(number(13.7, "."), "13.7");
@@ -200,7 +228,7 @@ mod tests {
                 low: "8°".into(),
             }
         );
-        let it = text(&w, &locale("it"));
+        let it = text(&w, &synthetic_comma_locale("sample"));
         assert_eq!(it.temperature, "13,7°C");
         assert_eq!(it.condition, "Nuvoloso");
     }
@@ -270,7 +298,7 @@ mod tests {
         assert_eq!(en[1].high, "12°");
         assert_eq!(en[2].day, "Tuesday 10");
         assert_eq!(en[2].rain, "60%");
-        let it = forecast_rows(&w, &locale("it"), "2026-11-08", 7);
+        let it = forecast_rows(&w, &synthetic_comma_locale("forecast"), "2026-11-08", 7);
         assert_eq!(it.len(), 4);
         assert_eq!(it[3].day, "Mercoledì 11");
         assert_eq!(it[1].rain, "2,5 mm");

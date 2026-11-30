@@ -3,8 +3,7 @@
 
 //! The body's own words per language: `locales/<code>.toml` (workflow in
 //! `.agents/skills/quack-packs-and-canvas/SKILL.md`). English (`locales/en.toml`) is the default and the reference: a key another file
-//! lacks is taken from English, one by one (a new feature ships in English and Italian,
-//! and the other languages catch up when someone translates it); a key English does not
+//! lacks is taken from English, one by one; a key English does not
 //! have is an error (a typo). [`load_or_english`] falls back to English as a whole only
 //! when the file is missing or broken.
 
@@ -185,11 +184,29 @@ mod tests {
     }
 
     #[test]
-    fn italian_and_fallback() {
-        let it = load(&repo_locales(), "it").unwrap();
+    fn synthetic_locale_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("locale-synth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(repo_locales().join("en.toml"), dir.join("en.toml")).unwrap();
+        std::fs::write(
+            dir.join("it.toml"),
+            r#"format = 1
+name = "Italiano"
+days = ["domenica", "lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato"]
+months = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"]
+
+[text]
+talk = "Parla"
+
+[sample]
+"#,
+        )
+        .unwrap();
+        let it = load(&dir, "it").unwrap();
         assert_eq!(it.text("talk"), "Parla");
         assert_eq!(it.date(2, 3, 10), "martedì 3 novembre");
         assert_eq!(load_or_english(&repo_locales(), "xx").unwrap().code, "en");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -215,10 +232,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("locale-fallback-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::copy(repo_locales().join("en.toml"), dir.join("en.toml")).unwrap();
-        // Italian without one key: the rest stays Italian, that key is English.
-        let it = std::fs::read_to_string(repo_locales().join("it.toml")).unwrap();
-        let it: String = it.lines().filter(|l| !l.starts_with("talk =")).map(|l| format!("{l}\n")).collect();
-        std::fs::write(dir.join("it.toml"), it).unwrap();
+        // Synthetic locale derived from en.toml with one key translated and one key dropped:
+        // the translated key stays localized, and the missing key falls back to English alone.
+        let en = std::fs::read_to_string(repo_locales().join("en.toml")).unwrap();
+        let synth: String = en
+            .lines()
+            .filter(|l| !l.starts_with("talk ="))
+            .map(|l| {
+                if l.starts_with("home_compact =") {
+                    "home_compact = \"Home compatta\"\n".to_string()
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        std::fs::write(dir.join("it.toml"), synth).unwrap();
         let l = load_or_english(&dir, "it").unwrap();
         assert_eq!(l.code, "it");
         assert_eq!(l.text("talk"), "Talk");
