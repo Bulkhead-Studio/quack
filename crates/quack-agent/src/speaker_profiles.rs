@@ -206,6 +206,41 @@ impl SpeakerProfiles {
             .map(|profile| profile.owner.as_str())
     }
 
+    /// Inventory the established scopes associated with the paired principal.
+    pub fn owned_profiles(&self, owner: &str) -> Vec<SpeakerProfileId> {
+        self.profiles
+            .iter()
+            .filter(|profile| profile.owner == owner)
+            .map(|profile| SpeakerProfileId(profile.id.clone()))
+            .collect()
+    }
+
+    /// Revoke only this principal's voice profiles and unconfirmed candidates.
+    pub fn forget_owner(&mut self, owner: &str) -> Result<(), SpeakerProfileError> {
+        if !valid_owner(owner) {
+            return Err(SpeakerProfileError::InvalidSeedOwner);
+        }
+        self.pending.retain(|candidate| candidate.owner != owner);
+        if self.write_failed {
+            return Err(SpeakerProfileError::InvalidState);
+        }
+        let remaining: Vec<_> = self
+            .profiles
+            .iter()
+            .filter(|profile| profile.owner != owner)
+            .collect();
+        if remaining.len() == self.profiles.len() {
+            return Ok(());
+        }
+        if let Err(error) = self.persist(&remaining) {
+            // The write may have reached rename before a sync failed.
+            self.write_failed = true;
+            return Err(error);
+        }
+        self.profiles.retain(|profile| profile.owner != owner);
+        Ok(())
+    }
+
     /// Call once per request with a fresh monotonic ID. A verified paired principal
     /// may seed a candidate with explicit speaker consent. Later ordinary requests
     /// may confirm an existing candidate. Absence, ambiguity, stale request IDs
@@ -324,7 +359,7 @@ impl SpeakerProfiles {
                 .ok()
                 .expect("complete candidate"),
         });
-        if let Err(error) = self.persist() {
+        if let Err(error) = self.persist(&self.profiles) {
             // A failed directory sync can occur after rename. Require a fresh read
             // before issuing more matches or making any more changes.
             self.profiles.pop();
@@ -334,11 +369,11 @@ impl SpeakerProfiles {
         Ok(())
     }
 
-    fn persist(&self) -> Result<(), SpeakerProfileError> {
+    fn persist(&self, profiles: &[impl Serialize]) -> Result<(), SpeakerProfileError> {
         let bytes = serde_json::to_vec(&ProfileFile {
             version: DISK_VERSION,
             model: SPEAKER_EMBEDDING_MODEL,
-            profiles: &self.profiles,
+            profiles,
         })
         .map_err(|_| SpeakerProfileError::InvalidState)?;
         if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -447,7 +482,23 @@ mod tests {
         y: f32,
         now: Instant,
     ) -> SpeakerProfileId {
-        assert_eq!(seed(store, first, &voice(x, y, 0.0), now), None);
+        promote_owned(store, first, x, y, now, OWNER)
+    }
+
+    fn promote_owned(
+        store: &mut SpeakerProfiles,
+        first: u64,
+        x: f32,
+        y: f32,
+        now: Instant,
+        owner: &str,
+    ) -> SpeakerProfileId {
+        assert_eq!(
+            store
+                .observe(first, Some(&voice(x, y, 0.0)), now, Some(owner))
+                .unwrap(),
+            None
+        );
         for (offset, variation) in [0.02, -0.02].into_iter().enumerate() {
             assert_eq!(
                 observe(
@@ -460,6 +511,55 @@ mod tests {
             );
         }
         observe(store, first + 3, Some(&voice(x, y, 0.01)), now).unwrap()
+    }
+
+    #[test]
+    fn forget_owner_removes_all_matching_state_and_preserves_other_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = SpeakerProfiles::open(&path).unwrap();
+        let now = Instant::now();
+        let first = promote(&mut store, 1, 1.0, 0.0, now);
+        let second = promote_owned(&mut store, 5, 0.0, 1.0, now, OTHER_OWNER);
+        let third = promote(&mut store, 9, -1.0, 0.0, now);
+        seed(&mut store, 13, &voice(0.0, -1.0, 0.0), now);
+        store
+            .observe(14, Some(&voice(0.0, 0.0, 1.0)), now, Some(OTHER_OWNER))
+            .unwrap();
+
+        assert_eq!(store.owned_profiles(OWNER), [first.clone(), third.clone()]);
+        assert_eq!(store.owned_profiles(OTHER_OWNER), [second.clone()]);
+        store.forget_owner(OWNER).unwrap();
+        assert!(store.owned_profiles(OWNER).is_empty());
+        assert_eq!(store.pending.len(), 1);
+        assert_eq!(store.pending[0].owner, OTHER_OWNER);
+        assert_eq!(store.owner_for(&first), None);
+        assert_eq!(store.owner_for(&third), None);
+        assert_eq!(store.owner_for(&second), Some(OTHER_OWNER));
+        assert_eq!(store.identify(&voice(0.0, 1.0, 0.0)), Some(second.clone()));
+
+        let reopened = SpeakerProfiles::open(&path).unwrap();
+        assert!(reopened.owned_profiles(OWNER).is_empty());
+        assert_eq!(reopened.owned_profiles(OTHER_OWNER), [second]);
+    }
+
+    #[test]
+    fn failed_owner_forget_disables_profile_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = SpeakerProfiles::open(&path).unwrap();
+        let now = Instant::now();
+        let id = promote(&mut store, 1, 1.0, 0.0, now);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(store.forget_owner(OWNER).is_err());
+        assert_eq!(store.owner_for(&id), None);
+        assert_eq!(store.identify(&voice(1.0, 0.0, 0.0)), None);
+        assert!(
+            store
+                .observe(5, Some(&voice(1.0, 0.0, 0.0)), now, None)
+                .is_err()
+        );
     }
 
     #[test]
