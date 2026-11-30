@@ -1932,8 +1932,6 @@ export component CompanionWindow inherits Window {
                     root.page = "youtube";
                 } else if (id == "airplay") {
                     root.page = "airplay";
-                } else if (id == "photos") {
-                    root.page = "home";
                 } else if (id == "play") {
                     root.page = "play";
                 } else if (id == "weather") {
@@ -4421,6 +4419,7 @@ export component CompanionWindow inherits Window {
         width: root.width;
         height: root.height;
         active: root.quack-screensaver-active && !root.is-night && root.desk;
+        exit-label: root.norm-page == "home" ? "Clock" : "Done";
         paused: root.quack-screensaver-paused;
         still: root.is-night || root.still;
         orient-snapping: root.orient-snapping;

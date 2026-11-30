@@ -3002,7 +3002,7 @@ def run_workflows(
                 photos_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=4000)["snapshot"]
                 check(
                     "10-photos-app-1tap-start",
-                    photos_snap.get("screensaver_active") is True,
+                    photos_snap.get("screensaver_active") is True and photos_snap["page"] == "apps",
                     f"active={photos_snap.get('screensaver_active')} page={photos_snap.get('page')}",
                 )
 
@@ -3098,12 +3098,34 @@ def run_workflows(
                 client.call("focus.set", mode="off")
                 client.call("display.orientation_set", mode="landscape")
                 client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
-                client.call("screensaver.stop")
+                def leave_photo_overlay():
+                    def exit_target():
+                        return next(
+                            (el for el in client.call("qa.ui_tree")["elements"]
+                             if "exit-touch" in el.get("id", "")),
+                            None,
+                        )
+
+                    photo_exit = exit_target()
+                    if photo_exit is None:
+                        client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
+                        photo_exit = exit_target()
+                    if photo_exit is None:
+                        raise AssertionError("Photos HUD has no exit control")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=photo_exit["ref"], settle_ms=300)
+                    return client.call("qa.wait_for", screensaver_active=False, timeout_ms=3000)["snapshot"]["page"]
+
+                page = leave_photo_overlay()
+                check("10-photos-return-to-apps", page == "apps", f"page={page}")
                 if not unit01:
                     client.call("screensaver.restore_hidden")
                     client.call("screensaver.set_albums", album_ids=[])
                 client.call("app.open", app="clock")
                 client.call("qa.wait_for", page="home", screensaver_active=False, timeout_ms=3000)
+                client.call("app.open", app="photos")
+                client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)
+                page = leave_photo_overlay()
+                check("10-photos-return-to-clock", page == "home", f"page={page}")
             else:
                 if qr_closed.get("screensaver_setup_open"):
                     client.call("qa.act", action="tap", dispatch=dispatch, x=50, y=46, settle_ms=260)
