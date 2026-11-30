@@ -300,18 +300,18 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_show")
-            .with_description("Show/update an interactive quiz, game, or story on Play.")
+            .with_description("Show or update a Play activity.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "brief": { "type": "string", "description": "Topic/brief." },
+                    "brief": { "type": "string" },
                     "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"] },
-                    "pack_id": { "type": "string", "description": "Built-in or saved pack ID. Use builtin-duck-story for an invited character cameo." },
-                    "cameo_character_id": { "type": "string", "description": "Enabled Character Pack ID, only when the user invites that character into builtin-duck-story. Keep the current narrator." },
-                    "lang": { "type": "string", "description": "Lang tag." },
-                    "update_current": { "type": "boolean", "description": "Update in place." },
-                    "save_title": { "type": "string", "description": "Save title." }
+                    "pack_id": { "type": "string" },
+                    "cameo_character_id": { "type": "string", "description": "Character ID when invited by the user. Set pack_id to builtin-duck-story." },
+                    "lang": { "type": "string" },
+                    "update_current": { "type": "boolean" },
+                    "save_title": { "type": "string" }
                 },
                 "required": ["brief"]
             })),
