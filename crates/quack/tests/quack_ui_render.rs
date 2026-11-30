@@ -1739,3 +1739,652 @@ fn render_startup_welcome_for_size(
         "{strip_filename}: night mode must suppress startup welcome"
     );
 }
+
+// ---- Lane B Regression Tests (Bugs #3, #9, #10, #17, #18, #19, #20, #23) --------------------
+
+fn lane_b_dispatch_swipe(window: &slint::Window, x0: f32, y0: f32, x1: f32, y1: f32, steps: usize) {
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let button = PointerEventButton::Left;
+    let start = LogicalPosition::new(x0, y0);
+    window.dispatch_event(WindowEvent::PointerMoved { position: start });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button,
+    });
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let pos = LogicalPosition::new(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+        window.dispatch_event(WindowEvent::PointerMoved { position: pos });
+    }
+    let end = LogicalPosition::new(x1, y1);
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: end,
+        button,
+    });
+    slint::platform::update_timers_and_animations();
+}
+
+fn lane_b_dispatch_tap(window: &slint::Window, x: f32, y: f32) {
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let button = PointerEventButton::Left;
+    let pos = LogicalPosition::new(x, y);
+    window.dispatch_event(WindowEvent::PointerMoved { position: pos });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: pos,
+        button,
+    });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: pos,
+        button,
+    });
+    slint::platform::update_timers_and_animations();
+}
+
+#[test]
+fn lane_b_home_swipe_down_state_machine_both_orientations() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    Screen::set_still(w, true);
+    Screen::set_night(w, false, "", false);
+    Screen::set_clock_face(w, "minimal");
+    Screen::set_clock(w, "09:41");
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+
+    for (width, height, label) in [(1280u32, 800u32, "landscape"), (800, 1280, "portrait")] {
+        if let Some(fb_win) = prepared.fb_window() {
+            fb_win.set_size(slint::PhysicalSize::new(width, height));
+        }
+        w.set_control_open(false);
+        w.invoke_hide_clock_controls();
+        let _ = w.window().take_snapshot();
+
+        let cx = width as f32 * 0.5;
+
+        // 1. Idle Home body swipe down -> opens Control Tray from anywhere on Home.
+        assert!(!w.get_clock_controls_shown(), "{label}: starts idle");
+        assert!(!w.get_control_open(), "{label}: tray starts closed");
+        lane_b_dispatch_swipe(w.window(), cx, 260.0, cx, 460.0, 10);
+        assert!(
+            w.get_control_open(),
+            "{label}: idle Home body swipe-down must open Control Tray"
+        );
+        w.set_control_open(false);
+        let _ = w.window().take_snapshot();
+
+        // 2. Expanded Home body swipe down -> hides controls/notifications WITHOUT opening tray.
+        w.invoke_reveal_clock_controls();
+        let _ = w.window().take_snapshot();
+        assert!(w.get_clock_controls_shown(), "{label}: controls revealed");
+        lane_b_dispatch_swipe(w.window(), cx, 260.0, cx, 460.0, 10);
+        assert!(
+            !w.get_clock_controls_shown(),
+            "{label}: expanded Home body swipe-down must hide controls"
+        );
+        assert!(
+            !w.get_control_open(),
+            "{label}: expanded Home body swipe-down must NOT open tray yet"
+        );
+
+        // 3. Second body swipe down on now-idle Home -> opens Control Tray.
+        lane_b_dispatch_swipe(w.window(), cx, 260.0, cx, 460.0, 10);
+        assert!(
+            w.get_control_open(),
+            "{label}: second body swipe-down on idle Home must open Control Tray"
+        );
+        w.set_control_open(false);
+        let _ = w.window().take_snapshot();
+
+        // 4. Expanded Home top-tip strip swipe down (y <= 68) -> opens Control Tray directly.
+        w.invoke_reveal_clock_controls();
+        let _ = w.window().take_snapshot();
+        assert!(w.get_clock_controls_shown(), "{label}: controls revealed again");
+        lane_b_dispatch_swipe(w.window(), cx, 24.0, cx, 200.0, 10);
+        assert!(
+            w.get_control_open(),
+            "{label}: top-tip swipe-down on expanded Home must open tray directly"
+        );
+        w.set_control_open(false);
+        w.invoke_hide_clock_controls();
+        let _ = w.window().take_snapshot();
+
+        // 5. Stationary tap on idle Home -> reveals controls (tray stays closed).
+        lane_b_dispatch_tap(w.window(), cx, 300.0);
+        assert!(
+            w.get_clock_controls_shown(),
+            "{label}: stationary tap on Home must still reveal controls"
+        );
+        assert!(
+            !w.get_control_open(),
+            "{label}: stationary tap must not open tray"
+        );
+    }
+}
+
+#[test]
+fn lane_b_control_tray_zero_flash_on_airplay_start() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    Screen::set_still(w, true);
+    Screen::set_night(w, false, "", false);
+    Screen::set_page(w, "apps");
+    Screen::set_state(w, "home");
+    Screen::set_music(w, None);
+    w.set_control_open(false);
+    let _ = w.window().take_snapshot().expect("initial settled apps frame");
+
+    // Re-enable live animations and let any startup/page animations fully settle before baseline.
+    Screen::set_still(w, false);
+    let settle_start = Instant::now();
+    while settle_start.elapsed() < Duration::from_millis(260) {
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    slint::platform::update_timers_and_animations();
+    let baseline = w.window().take_snapshot().expect("baseline apps frame");
+    assert!(
+        !w.get_qa_control_visible(),
+        "control tray must start invisible on apps screen"
+    );
+
+    // Flip music-playing=true (growing control.height by +116px) while tray is closed.
+    Screen::set_music(
+        w,
+        Some(&MusicView {
+            title: "Morning Jazz".into(),
+            artist: "Quartet".into(),
+            album: "Studio".into(),
+            source: "AirPlay".into(),
+        }),
+    );
+
+    let start = Instant::now();
+    for &ms in &[0u64, 50, 100, 190] {
+        while start.elapsed() < Duration::from_millis(ms) {
+            slint::platform::update_timers_and_animations();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        slint::platform::update_timers_and_animations();
+        let snap = w.window().take_snapshot().expect("step snapshot");
+        assert!(
+            !w.get_qa_control_visible(),
+            "control tray flashed visible at {ms}ms after AirPlay started"
+        );
+        assert!(
+            !w.get_control_open(),
+            "control-open must stay false at {ms}ms"
+        );
+        // Verify zero pixel diff in the top 160px strip where the tray bottom would flash.
+        let b_px = baseline.as_slice();
+        let s_px = snap.as_slice();
+        let stride = snap.width() as usize;
+        let mut diff_px = 0usize;
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (stride, 0usize, 160usize, 0usize);
+        for y in 0..160usize {
+            for x in 0..stride {
+                let a = b_px[y * stride + x];
+                let b = s_px[y * stride + x];
+                if a.r.abs_diff(b.r) > 2 || a.g.abs_diff(b.g) > 2 || a.b.abs_diff(b.b) > 2 {
+                    diff_px += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert_eq!(
+            diff_px, 0,
+            "top 160px strip changed by {diff_px} px (bounds x={min_x}..={max_x}, y={min_y}..={max_y}) at {ms}ms when AirPlay started on apps"
+        );
+        if ms == 50 {
+            save_png(w, &out_dir.join("lane-b-tray-zero-flash.png")).expect("save tray proof png");
+        }
+    }
+}
+
+#[test]
+fn lane_b_weather_overview_and_daily_view_both_orientations() {
+    use quack::ui::{QuackWeatherDayView, QuackWeatherHourView, QuackWeatherView};
+
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    Screen::set_still(w, true);
+    Screen::set_night(w, false, "", false);
+    Screen::set_clock(w, "09:41");
+    Screen::set_page(w, "weather");
+    Screen::set_state(w, "home");
+
+    let weather = QuackWeatherView {
+        ready: true,
+        ambient_moment: false,
+        location: "Coastal Town".into(),
+        condition_kind: "partlycloudy".into(),
+        condition_label: "Partly Cloudy".into(),
+        is_day: true,
+        temperature: "22°".into(),
+        high_low: "H: 26°  L: 14°".into(),
+        summary: "Partly cloudy with a mild afternoon breeze.".into(),
+        feels_like: "21°".into(),
+        humidity: "54%".into(),
+        wind: "14 km/h".into(),
+        uv_sun: "UV 5 · 17:18".into(),
+        ambient_hint: String::new(),
+        hourly: vec![
+            QuackWeatherHourView {
+                time: "Now".into(),
+                kind: "partlycloudy".into(),
+                temp: "22°".into(),
+                precip: String::new(),
+                detail: "Partly cloudy · 22°".into(),
+            },
+            QuackWeatherHourView {
+                time: "11:00".into(),
+                kind: "sunny".into(),
+                temp: "24°".into(),
+                precip: String::new(),
+                detail: "Sunny · 24°".into(),
+            },
+            QuackWeatherHourView {
+                time: "12:00".into(),
+                kind: "sunny".into(),
+                temp: "25°".into(),
+                precip: String::new(),
+                detail: "Sunny · 25°".into(),
+            },
+            QuackWeatherHourView {
+                time: "13:00".into(),
+                kind: "partlycloudy".into(),
+                temp: "26°".into(),
+                precip: "10%".into(),
+                detail: "Partly cloudy · 26°".into(),
+            },
+            QuackWeatherHourView {
+                time: "14:00".into(),
+                kind: "cloudy".into(),
+                temp: "25°".into(),
+                precip: "20%".into(),
+                detail: "Cloudy · 25°".into(),
+            },
+            QuackWeatherHourView {
+                time: "15:00".into(),
+                kind: "rainy".into(),
+                temp: "22°".into(),
+                precip: "60%".into(),
+                detail: "Light rain · 22°".into(),
+            },
+            QuackWeatherHourView {
+                time: "16:00".into(),
+                kind: "partlycloudy".into(),
+                temp: "21°".into(),
+                precip: "15%".into(),
+                detail: "Clearing · 21°".into(),
+            },
+            QuackWeatherHourView {
+                time: "17:00".into(),
+                kind: "sunny".into(),
+                temp: "19°".into(),
+                precip: String::new(),
+                detail: "Clear · 19°".into(),
+            },
+        ],
+        daily: vec![
+            QuackWeatherDayView {
+                date: "Monday, 30 November".into(),
+                day: "Today".into(),
+                kind: "partlycloudy".into(),
+                condition: "Partly Cloudy".into(),
+                rain: "15% chance of rain".into(),
+                sunlight: "Sunrise 06:34 · Sunset 17:18".into(),
+                precip: "15%".into(),
+                low: "16°".into(),
+                high: "26°".into(),
+                low_frac: 0.25,
+                high_frac: 1.0,
+                show_current_dot: true,
+                current_frac: 0.65,
+            },
+            QuackWeatherDayView {
+                date: "Tuesday, 1 December".into(),
+                day: "Tomorrow".into(),
+                kind: "rainy".into(),
+                condition: "Showers".into(),
+                rain: "70% chance of rain".into(),
+                sunlight: "Sunrise 06:35 · Sunset 17:18".into(),
+                precip: "70%".into(),
+                low: "13°".into(),
+                high: "21°".into(),
+                low_frac: 0.0,
+                high_frac: 0.62,
+                show_current_dot: false,
+                current_frac: 0.0,
+            },
+            QuackWeatherDayView {
+                date: "Wednesday, 2 December".into(),
+                day: "Wed".into(),
+                kind: "sunny".into(),
+                condition: "Sunny".into(),
+                rain: String::new(),
+                sunlight: "Sunrise 06:36 · Sunset 17:18".into(),
+                precip: String::new(),
+                low: "14°".into(),
+                high: "23°".into(),
+                low_frac: 0.08,
+                high_frac: 0.77,
+                show_current_dot: false,
+                current_frac: 0.0,
+            },
+            QuackWeatherDayView {
+                date: "Thursday, 3 December".into(),
+                day: "Thu".into(),
+                kind: "cloudy".into(),
+                condition: "Cloudy".into(),
+                rain: "20% chance of rain".into(),
+                sunlight: "Sunrise 06:37 · Sunset 17:18".into(),
+                precip: "20%".into(),
+                low: "15°".into(),
+                high: "22°".into(),
+                low_frac: 0.15,
+                high_frac: 0.69,
+                show_current_dot: false,
+                current_frac: 0.0,
+            },
+            QuackWeatherDayView {
+                date: "Friday, 4 December".into(),
+                day: "Fri".into(),
+                kind: "sunny".into(),
+                condition: "Clear".into(),
+                rain: String::new(),
+                sunlight: "Sunrise 06:38 · Sunset 17:18".into(),
+                precip: String::new(),
+                low: "16°".into(),
+                high: "25°".into(),
+                low_frac: 0.25,
+                high_frac: 0.92,
+                show_current_dot: false,
+                current_frac: 0.0,
+            },
+            QuackWeatherDayView {
+                date: "Saturday, 5 December".into(),
+                day: "Sat".into(),
+                kind: "partlycloudy".into(),
+                condition: "Partly Cloudy".into(),
+                rain: String::new(),
+                sunlight: "Sunrise 06:39 · Sunset 17:18".into(),
+                precip: String::new(),
+                low: "15°".into(),
+                high: "24°".into(),
+                low_frac: 0.15,
+                high_frac: 0.85,
+                show_current_dot: false,
+                current_frac: 0.0,
+            },
+            QuackWeatherDayView {
+                date: "Sunday, 6 December".into(),
+                day: "Sun".into(),
+                kind: "sunny".into(),
+                condition: "Sunny".into(),
+                rain: String::new(),
+                sunlight: "Sunrise 06:40 · Sunset 17:18".into(),
+                precip: String::new(),
+                low: "17°".into(),
+                high: "26°".into(),
+                low_frac: 0.31,
+                high_frac: 1.0,
+                show_current_dot: false,
+                current_frac: 0.0,
+            },
+        ],
+    };
+    Screen::set_quack_weather(w, &weather);
+
+    let count_diff = |a: &SharedPixelBuffer<Rgba8Pixel>, b: &SharedPixelBuffer<Rgba8Pixel>, tol: u8| -> usize {
+        a.as_slice()
+            .iter()
+            .zip(b.as_slice().iter())
+            .filter(|(pa, pb)| {
+                pa.r.abs_diff(pb.r) > tol || pa.g.abs_diff(pb.g) > tol || pa.b.abs_diff(pb.b) > tol
+            })
+            .count()
+    };
+
+    for (width, height, orient, day_tap_x, day_tap_y) in [
+        (1280u32, 800u32, "landscape", 720.0f32, 340.0f32),
+        (800, 1280, "portrait", 400.0, 600.0),
+    ] {
+        if let Some(fb_win) = prepared.fb_window() {
+            fb_win.set_size(slint::PhysicalSize::new(width, height));
+        }
+        Screen::set_page(w, "weather");
+        let overview_snap = w.window().take_snapshot().expect("weather overview snap");
+        save_png(
+            w,
+            &out_dir.join(format!("lane-b-weather-overview-{orient}.png")),
+        )
+        .expect("save weather overview png");
+
+        // Tap first daily forecast row to open DailyForecastPage (index 0 / Today) and capture PNG.
+        lane_b_dispatch_tap(w.window(), day_tap_x, day_tap_y);
+        let daily_snap = w.window().take_snapshot().expect("weather daily snap");
+        assert!(
+            count_diff(&daily_snap, &overview_snap, 10) > 100_000,
+            "{orient}: tapping daily forecast row must open DailyForecastPage"
+        );
+        save_png(
+            w,
+            &out_dir.join(format!("lane-b-weather-daily-{orient}.png")),
+        )
+        .expect("save weather daily png");
+
+        // Tapping top-left Back to Weather chevron returns to Weather overview (never exits Weather).
+        lane_b_dispatch_tap(w.window(), 48.0, 42.0);
+        let after_back_snap = w.window().take_snapshot().expect("weather after back snap");
+        assert_eq!(
+            w.get_page().as_str(),
+            "weather",
+            "{orient}: tapping Back to Weather must stay on Weather"
+        );
+        let back_diff_overview = count_diff(&after_back_snap, &overview_snap, 12);
+        let back_diff_daily = count_diff(&after_back_snap, &daily_snap, 12);
+        assert!(
+            back_diff_overview < 80_000 && back_diff_daily > 500_000,
+            "{orient}: tapping Back to Weather must restore Weather overview (diff_overview={back_diff_overview}, diff_daily={back_diff_daily})"
+        );
+
+        // Re-open DailyForecastPage and swipe right from left edge -> returns to Weather overview.
+        lane_b_dispatch_tap(w.window(), day_tap_x, day_tap_y);
+        let reopened_snap = w.window().take_snapshot().expect("weather reopened snap");
+        assert!(
+            count_diff(&reopened_snap, &daily_snap, 4) < 500,
+            "{orient}: re-tapping daily row must re-open DailyForecastPage"
+        );
+        let mid_y = height as f32 * 0.5;
+        lane_b_dispatch_swipe(w.window(), 16.0, mid_y, 240.0, mid_y, 10);
+        let after_swipe_snap = w.window().take_snapshot().expect("weather after swipe snap");
+        assert_eq!(
+            w.get_page().as_str(),
+            "weather",
+            "{orient}: left-edge swipe on DailyForecastPage must stay on Weather"
+        );
+        let swipe_diff_overview = count_diff(&after_swipe_snap, &overview_snap, 12);
+        let swipe_diff_daily = count_diff(&after_swipe_snap, &daily_snap, 12);
+        assert!(
+            swipe_diff_overview < 80_000 && swipe_diff_daily > 500_000,
+            "{orient}: left-edge swipe on DailyForecastPage must restore Weather overview (diff_overview={swipe_diff_overview}, diff_daily={swipe_diff_daily})"
+        );
+    }
+}
+
+#[test]
+fn lane_b_volume_hud_muted_render() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    Screen::set_still(w, true);
+    Screen::set_night(w, false, "", false);
+    Screen::set_clock_face(w, "minimal");
+    Screen::set_clock(w, "09:41");
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+
+    // 1. Muted explicitly at 0%.
+    Screen::set_volume_hud(w, 0, true);
+    Screen::set_volume_shown(w, true);
+    let snap_muted = w.window().take_snapshot().expect("muted hud snap");
+    save_png(w, &out_dir.join("lane-b-volume-hud-muted-landscape.png"))
+        .expect("save volume hud muted png");
+
+    // Bar track sits at y=41..47, x=76..1148. With Muted (fill=0), zero bright white fill pixels.
+    let fill_bright = count_bright_pixels(&snap_muted, 80, 41, 1140, 47, 180);
+    assert_eq!(
+        fill_bright, 0,
+        "VolumeHud bar must be completely empty when muted, found {fill_bright} bright px"
+    );
+    // Right readout ("Muted") must render visible bright pixels inside x=1160..1260, y=20..68.
+    let readout_bright = count_bright_pixels(&snap_muted, 1160, 20, 1260, 68, 120);
+    assert!(
+        readout_bright > 120,
+        "VolumeHud 'Muted' readout must render clearly, got {readout_bright} bright px"
+    );
+
+    // 2. level == 0 even with muted=false must also render identical Muted HUD (never "1").
+    Screen::set_volume_hud(w, 0, false);
+    let snap_zero = w.window().take_snapshot().expect("zero hud snap");
+    assert_eq!(
+        snap_zero.as_bytes(),
+        snap_muted.as_bytes(),
+        "VolumeHud at level=0 must render identically to muted=true"
+    );
+}
+
+#[test]
+fn lane_b_conversations_states_both_orientations() {
+    use quack::history::History;
+
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    Screen::set_still(w, true);
+    Screen::set_night(w, false, "", false);
+    Screen::set_page(w, "chat");
+    Screen::set_state(w, "home");
+
+    let mut history = History::in_memory();
+    history.push(
+        1_000,
+        "Quack",
+        "What's the weather like this afternoon?",
+        "Partly cloudy with a high of 25 degrees and a gentle breeze.",
+    );
+    history.push(
+        1_090,
+        "Quack",
+        "Should I bring a light jacket?",
+        "Yes, it cools down to 16 degrees after sunset.",
+    );
+    history.push(
+        3_600,
+        "Quack",
+        "Set a pasta timer for ten minutes",
+        "Started a 10 minute timer named Pasta.",
+    );
+    history.start_over();
+    history.push(
+        3_720,
+        "Quack",
+        "Why can we see the moon during the day?",
+        "The moon reflects sunlight bright enough to stand out against blue sky.",
+    );
+    let grouped = history.grouped_rows(|t| match t {
+        1_000 => "Today · 08:15".into(),
+        3_600 => "Today · 12:40".into(),
+        _ => "Today · 14:10".into(),
+    });
+
+    for (width, height, orient) in [(1280u32, 800u32, "landscape"), (800, 1280, "portrait")] {
+        if let Some(fb_win) = prepared.fb_window() {
+            fb_win.set_size(slint::PhysicalSize::new(width, height));
+        }
+        Screen::set_page(w, "chat");
+
+        // 1. History OFF state.
+        w.set_save_chat(false);
+        w.set_chat_open_session_id("".into());
+        Screen::set_chat(w, &[]);
+        let off_snap = w.window().take_snapshot().expect("chat off snap");
+        save_png(w, &out_dir.join(format!("lane-b-chat-off-{orient}.png")))
+            .expect("save chat off png");
+        assert!(
+            count_bright_pixels(&off_snap, 48, 140, width as usize - 48, height as usize - 160, 80)
+                > 1_000,
+            "{orient}: chat off state must render calm empty prompt + turn-on pill"
+        );
+
+        // 2. History ON — Session list view (3 distinct session cards).
+        w.set_save_chat(true);
+        w.set_chat_open_session_id("".into());
+        Screen::set_chat(w, &grouped);
+        let list_snap = w.window().take_snapshot().expect("chat sessions snap");
+        save_png(
+            w,
+            &out_dir.join(format!("lane-b-chat-sessions-{orient}.png")),
+        )
+        .expect("save chat sessions png");
+        assert!(
+            count_bright_pixels(
+                &list_snap,
+                48,
+                96,
+                width as usize - 48,
+                height as usize - 160,
+                60
+            ) > 3_000,
+            "{orient}: session list must render distinct session cards"
+        );
+
+        // 3. History ON — Open single session thread (session "0" with 2 exchanges).
+        w.set_chat_open_session_title("What's the weather like this afternoon?".into());
+        w.set_chat_open_session_meta("Today · 08:15 · 2 turns".into());
+        w.set_chat_open_session_id("0".into());
+        let thread_snap = w.window().take_snapshot().expect("chat thread snap");
+        save_png(w, &out_dir.join(format!("lane-b-chat-thread-{orient}.png")))
+            .expect("save chat thread png");
+        assert_ne!(
+            list_snap.as_bytes(),
+            thread_snap.as_bytes(),
+            "{orient}: opening a session card must switch from session list to thread view"
+        );
+
+        // 4. Left-edge swipe right returns from open session back to session list (not out of chat).
+        let mid_y = height as f32 * 0.5;
+        lane_b_dispatch_swipe(w.window(), 16.0, mid_y, 240.0, mid_y, 10);
+        assert_eq!(
+            w.get_chat_open_session_id().as_str(),
+            "",
+            "{orient}: left-edge swipe in open session must return to session list"
+        );
+        assert_eq!(
+            w.get_page().as_str(),
+            "chat",
+            "{orient}: left-edge swipe in open session must remain on Conversations"
+        );
+    }
+}

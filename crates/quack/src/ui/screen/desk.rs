@@ -697,7 +697,7 @@ impl<S: Screen> Ui<S> {
     pub(super) fn refresh_chat(&self) {
         let l = self.locale.borrow();
         let today = local_hm(self.now() as i64).1;
-        let lines = self.history.borrow().lines(|t| {
+        let lines = self.history.borrow().grouped_rows(|t| {
             let (hm, day) = local_hm(t);
             match today - day {
                 0 => format!("{} · {hm}", l.text("today")),
