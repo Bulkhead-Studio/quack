@@ -69,3 +69,7 @@
 - **A speaker match can personalize room playback. Private conversations require the matched person's paired phone to approve that request.** An ordinary request can seed a voice only with that person's explicit opt-in. Shared listening history cannot establish a favorite. We rejected identity from names, language, characters, or acoustic similarity alone after overlapping public speech produced an incorrect private match. *(2026-11-30)*
 - **Preserve the inherited splash through initramfs.** Keep the board's framebuffer bypass and retain diagnostics in the boot log and journal. Enabling the stock splash would replace the inherited frame and can stall boot while waiting for a framebuffer. Trial replacement initramfs images from RAM before changing persistent boot files. *(2026-11-30)*
 - **Keep lower-energy proximity opt-in until wake range is measured.** Disabling infrared proximity removes its approach signal. Reducing pulse energy by default could cause missed approaches. Keep ambient-light sensing available with either proximity profile. *(2026-11-30)*
+
+## Daily forecast navigation
+
+A forecast day opens a full-screen Weather view. Selecting another day updates that view in place, so one Back action always restores the forecast overview. The compact popup left too little space to compare daily temperature ranges.
