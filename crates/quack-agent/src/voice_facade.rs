@@ -353,6 +353,9 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
+    if runtime.ctx.voice_memory.enabled() {
+        defs.push(crate::voice_memory::definition());
+    }
     defs
 }
 

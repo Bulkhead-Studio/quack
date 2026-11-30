@@ -1388,13 +1388,13 @@ async fn dispatch_request(
         return handle_backup_latest(state, req).await;
     }
 
-    let Some(_device) = authenticated_device else {
+    let Some(device) = authenticated_device else {
         return HttpResponse::json("401 Unauthorized", json!({ "error": "authentication required" }));
     };
 
     // 4. Authenticated API routes
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/state") => handle_get_state(state).await,
+        ("GET", "/api/state") => handle_get_state(state, &device).await,
         ("POST", "/api/tool") => handle_post_tool(state, req).await,
         ("GET", "/api/family/events") => handle_family_events_list(state),
         ("POST", "/api/family/events") => handle_family_events_add(state, req),
@@ -1414,6 +1414,20 @@ async fn dispatch_request(
         ("POST", "/api/backup/recovery-key") => handle_backup_recovery_key(state).await,
         ("POST", "/api/backup/pull-token") => handle_backup_pull_token(state, req, peer).await,
         ("POST", "/api/backup/restore") => handle_backup_restore(state, req).await,
+        ("GET", "/api/voice-memory") => {
+            let runtime = state.runtime.clone();
+            let principal = sha256_hex(device.id.as_bytes());
+            match tokio::task::spawn_blocking(move || voice_memory_status(&runtime, &principal))
+                .await
+            {
+                Ok(status) => HttpResponse::json("200 OK", status),
+                Err(_) => HttpResponse::json(
+                    "503 Service Unavailable",
+                    json!({ "error": "Voice memory settings are unavailable." }),
+                ),
+            }
+        }
+        ("POST", "/api/voice-memory") => handle_voice_memory(state, req, &device).await,
         ("GET", "/api/pair/devices") => {
             let devices = state.paired_device_summaries();
             HttpResponse::json("200 OK", json!({ "devices": devices }))
@@ -1767,8 +1781,13 @@ async fn handle_pair_status(
     }
 }
 
-async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
+async fn handle_get_state(
+    state: &Arc<CompanionState>,
+    device: &PairedDeviceSummary,
+) -> HttpResponse {
     let rt = &state.runtime;
+    let memory_rt = rt.clone();
+    let principal = sha256_hex(device.id.as_bytes());
     let (
         device_status,
         settings,
@@ -1778,6 +1797,7 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
         timers,
         music,
         wake,
+        voice_memory,
     ) = tokio::join!(
         rt.invoke(CallerPrincipal::TouchUi, "device.status", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "settings.get", json!({})),
@@ -1787,6 +1807,7 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
         rt.invoke(CallerPrincipal::TouchUi, "timer.list", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "music.status", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "wake.list", json!({})),
+        tokio::task::spawn_blocking(move || voice_memory_status(&memory_rt, &principal)),
     );
     let auth = build_auth_status(&state.ai_auth_path);
     let paired_devices = state.paired_device_summaries();
@@ -1812,6 +1833,7 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
             "wake": wake.output,
             "auth": auth,
             "paired_devices": paired_devices,
+            "voice_memory": voice_memory.unwrap_or_else(|_| json!({ "enabled": false, "available": false, "consent": "idle", "private_request": null })),
             "family": {
                 "unit_id": fl.unit_id(),
                 "unit_name": fl.unit_name(),
@@ -1823,6 +1845,131 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
             },
         }),
     )
+}
+
+fn voice_memory_status(runtime: &QuackRuntime, principal: &str) -> Value {
+    let memory = &runtime.ctx.voice_memory;
+    json!({ "enabled": memory.enabled(), "available": memory.available(), "consent": memory.consent_status(principal), "private_request": memory.private_request(principal) })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum VoiceMemoryAction {
+    Enable,
+    Pause,
+    Erase,
+    Arm,
+    Confirm,
+    Cancel,
+    AllowPrivate,
+    DenyPrivate,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceMemoryRequest {
+    action: VoiceMemoryAction,
+    request: Option<String>,
+}
+
+async fn handle_voice_memory(
+    state: &CompanionState,
+    req: &ParsedRequest,
+    device: &PairedDeviceSummary,
+) -> HttpResponse {
+    let mut content_types = req
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "content-type");
+    let json_content = content_types.next().is_some_and(|(_, value)| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if !json_content || content_types.next().is_some() {
+        return HttpResponse::json(
+            "415 Unsupported Media Type",
+            json!({ "error": "Send voice memory changes as JSON." }),
+        );
+    }
+    let Ok(change) = serde_json::from_slice::<VoiceMemoryRequest>(&req.body) else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "Invalid voice memory action." }),
+        );
+    };
+    let is_private_decision = matches!(
+        change.action,
+        VoiceMemoryAction::AllowPrivate | VoiceMemoryAction::DenyPrivate
+    );
+    let is_valid_request = match change.request.as_deref() {
+        Some(request) => {
+            is_private_decision
+                && request.len() == 36
+                && uuid::Uuid::parse_str(request).is_ok_and(|uuid| uuid.to_string() == request)
+        }
+        None => !is_private_decision,
+    };
+    if !is_valid_request {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "A private memory decision needs its exact request." }),
+        );
+    }
+
+    let runtime = state.runtime.clone();
+    let principal = sha256_hex(device.id.as_bytes());
+    match tokio::task::spawn_blocking(move || {
+        let memory = &runtime.ctx.voice_memory;
+        match change.action {
+            VoiceMemoryAction::AllowPrivate | VoiceMemoryAction::DenyPrivate => {
+                memory.private_decision(
+                    &principal,
+                    change.request.as_deref().unwrap_or_default(),
+                    matches!(change.action, VoiceMemoryAction::AllowPrivate),
+                ).map_err(|_| (
+                    "409 Conflict",
+                    "This memory request is unavailable or expired.",
+                ))?;
+            }
+            VoiceMemoryAction::Arm | VoiceMemoryAction::Confirm | VoiceMemoryAction::Cancel => {
+                let action = match change.action {
+                    VoiceMemoryAction::Arm => "arm",
+                    VoiceMemoryAction::Confirm => "confirm",
+                    _ => "cancel",
+                };
+                memory.consent_step(&principal, action).map_err(|_| (
+                    "409 Conflict",
+                    "Voice learning couldn't continue. Check its status and try again.",
+                ))?;
+            }
+            VoiceMemoryAction::Enable | VoiceMemoryAction::Pause | VoiceMemoryAction::Erase => {
+                let action = match change.action {
+                    VoiceMemoryAction::Enable => "enable",
+                    VoiceMemoryAction::Pause => "pause",
+                    _ => "erase",
+                };
+                if action == "enable" && !memory.available() {
+                    return Err(("503 Service Unavailable", "Voice learning is unavailable on this display."));
+                }
+                memory.configure(action).map_err(|_| (
+                    "503 Service Unavailable",
+                    "Voice memory settings could not be saved. Check its status before trying again.",
+                ))?;
+            }
+        }
+        Ok(voice_memory_status(&runtime, &principal))
+    })
+    .await
+    {
+        Ok(Ok(status)) => HttpResponse::json("200 OK", status),
+        Ok(Err((status, message))) => HttpResponse::json(status, json!({ "error": message })),
+        Err(_) => HttpResponse::json(
+            "503 Service Unavailable",
+            json!({ "error": "Voice memory settings are unavailable." }),
+        ),
+    }
 }
 
 async fn handle_post_tool(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
@@ -3483,8 +3630,11 @@ async fn handle_backup_restore(state: &Arc<CompanionState>, req: &ParsedRequest)
 
     let state_dir = state.config.state_dir.clone();
     let archive = req.body.clone();
+    let memory = state.runtime.ctx.voice_memory.clone();
     match tokio::task::spawn_blocking(move || {
-        backup::restore_encrypted_backup(&state_dir, &archive, &recovery_key, None)
+        memory.during_restore(|| {
+            backup::restore_encrypted_backup(&state_dir, &archive, &recovery_key, None)
+        })
     })
     .await
     {
@@ -4910,6 +5060,227 @@ mod tests {
         assert_eq!(&slim_bytes[..4], b"QBK1");
 
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn voice_memory_requires_paired_session_and_strict_json_actions() {
+        use crate::notebook::{Notebook, NotebookScope, NotebookTurn};
+
+        let dir = tempdir().unwrap();
+        let (runtime, handle, _) = spawn_test_server(dir.path()).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{}", handle.local_addr());
+        let endpoint = format!("{base}/api/voice-memory");
+
+        let response = client
+            .post(&endpoint)
+            .json(&json!({ "action": "erase" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 401);
+        let response = client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 401);
+
+        let token = pair_via_qr(&handle, &client).await;
+        let post = || client.post(&endpoint).bearer_auth(&token);
+
+        let response = post()
+            .header("Origin", "http://other.example")
+            .json(&json!({ "action": "erase" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 403);
+
+        let response = post()
+            .header("Content-Type", "text/plain")
+            .body(r#"{"action":"erase"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 415);
+        for invalid in [
+            json!({ "action": "download" }),
+            json!({ "action": "enable", "person": "untrusted" }),
+            json!({ "action": "allow_private" }),
+            json!({ "action": "deny_private", "request": "untrusted" }),
+            json!({}),
+        ] {
+            let response = post().json(&invalid).send().await.unwrap();
+            assert_eq!(response.status().as_u16(), 400);
+        }
+
+        let response = client
+            .get(&endpoint)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let standalone = response.json::<Value>().await.unwrap();
+        let response = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let snapshot: Value = response.json().await.unwrap();
+        assert_eq!(
+            snapshot["voice_memory"],
+            json!({
+                "enabled": false,
+                "available": runtime.ctx.voice_memory.available(),
+                "consent": "idle",
+                "private_request": null,
+            })
+        );
+
+        assert_eq!(standalone, snapshot["voice_memory"]);
+
+        let stale = "e8d75a2a-88dd-4c91-9376-154d5a5744a1";
+        for action in ["allow_private", "deny_private"] {
+            let response = post()
+                .json(&json!({ "action": action, "request": stale }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 409);
+        }
+
+        let notebook_path = dir
+            .path()
+            .join("runtime")
+            .join(crate::voice_memory::NOTEBOOK_FILE);
+        Notebook::open(&notebook_path)
+            .unwrap()
+            .record_turn(
+                NotebookScope::Personal("fixture-profile"),
+                NotebookTurn {
+                    text: "Original request".into(),
+                    source: "fixture-turn".into(),
+                    unix_time: 1,
+                },
+            )
+            .unwrap();
+
+        let response = post()
+            .json(&json!({ "action": "enable" }))
+            .send()
+            .await
+            .unwrap();
+        if runtime.ctx.voice_memory.available() {
+            assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(response.json::<Value>().await.unwrap()["enabled"], true);
+            let response = post()
+                .json(&json!({ "action": "arm" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(response.json::<Value>().await.unwrap()["consent"], "armed");
+
+            let other_token = pair_via_qr(&handle, &client).await;
+            let response = client
+                .get(&endpoint)
+                .bearer_auth(&other_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.json::<Value>().await.unwrap()["consent"], "idle");
+
+            for rejected_token in [&other_token, &token] {
+                let response = client
+                    .post(&endpoint)
+                    .bearer_auth(rejected_token)
+                    .json(&json!({ "action": "confirm" }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 409);
+            }
+            let response = post()
+                .json(&json!({ "action": "cancel" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(response.json::<Value>().await.unwrap()["consent"], "idle");
+
+            let owner = handle.state.authenticate_token(&token).unwrap();
+            let principal = sha256_hex(owner.id.as_bytes());
+            let request = runtime.ctx.voice_memory.fixture_private_request(&principal);
+            let owner_status = client
+                .get(&endpoint)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                owner_status.json::<Value>().await.unwrap()["private_request"],
+                request
+            );
+            let foreign_status = client
+                .get(&endpoint)
+                .bearer_auth(&other_token)
+                .send()
+                .await
+                .unwrap();
+            assert!(foreign_status.json::<Value>().await.unwrap()["private_request"].is_null());
+
+            let foreign = client
+                .post(&endpoint)
+                .bearer_auth(&other_token)
+                .json(&json!({ "action": "allow_private", "request": &request }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(foreign.status().as_u16(), 409);
+            let first = post()
+                .json(&json!({ "action": "deny_private", "request": &request }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(first.status().as_u16(), 200);
+            assert!(first.json::<Value>().await.unwrap()["private_request"].is_null());
+            let replay = post()
+                .json(&json!({ "action": "allow_private", "request": &request }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(replay.status().as_u16(), 409);
+        } else {
+            assert_eq!(response.status().as_u16(), 503);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["error"],
+                "Voice learning is unavailable on this display.",
+            );
+            assert!(!runtime.ctx.voice_memory.enabled());
+        }
+
+        for action in ["pause", "erase"] {
+            let response = post()
+                .json(&json!({ "action": action }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{action}");
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({ "enabled": false, "available": runtime.ctx.voice_memory.available(), "consent": "idle", "private_request": null })
+            );
+            assert_eq!(notebook_path.exists(), action == "pause");
+        }
+        assert!(!runtime.ctx.voice_memory.enabled());
+        handle.shutdown();
+        let restored =
+            QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("runtime"))).unwrap();
+        assert!(!restored.ctx.voice_memory.enabled());
     }
 
     #[tokio::test]
