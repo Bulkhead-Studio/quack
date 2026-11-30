@@ -17,6 +17,7 @@ use slint::Color;
 
 fn render_and_verify<S: Screen>(w: &S) {
     // Show the chat page with distinct rows for English, Hebrew, Russian, and mixed BiDi phrases.
+    w.set_still(true);
     w.set_character_background(Color::from_rgb_u8(0x03, 0x05, 0x0d));
     w.set_character_name("Alfred");
     w.set_clock("14:30");
@@ -48,6 +49,10 @@ fn render_and_verify<S: Screen>(w: &S) {
         .expect("headless snapshot renders");
     assert_eq!(snapshot.width(), 1280);
     assert_eq!(snapshot.height(), 800);
+    let out_path = std::env::var_os("QUACK_BIDI_SCREENSHOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("gate2_bidi_render.png"));
+    save_png(w, &out_path).expect("save bidi screenshot");
 
     // Count bright text pixels inside the centered column (x: 48..1232, y: 112..608) to verify
     // glyphs actually rasterized (not blank missing-font spaces).
@@ -88,10 +93,6 @@ fn render_and_verify<S: Screen>(w: &S) {
         "Talk disc must center at x=640, got bounds {left}..{right}"
     );
 
-    let out_path = std::env::var_os("QUACK_BIDI_SCREENSHOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("gate2_bidi_render.png"));
-    save_png(w, &out_path).expect("save bidi screenshot");
     assert!(
         std::fs::metadata(&out_path).is_ok_and(|m| m.len() > 2048),
         "screenshot {} should be a non-trivial PNG",
