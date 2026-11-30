@@ -688,12 +688,9 @@ impl QuackUiDriver {
         }
         {
             let c = Arc::clone(&self.controller);
-            let s = screen.clone_handle();
             screen.on_quack_weather_back(move || {
                 c.runtime.ctx.weather.clear_presented_snapshot();
                 c.runtime.ctx.events.dismiss_moment();
-                c.invoke_touch("app.open", json!({ "app": "clock" }));
-                s.set_page("home");
                 c.mark_ui_dirty();
             });
         }

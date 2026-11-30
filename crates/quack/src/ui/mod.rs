@@ -309,6 +309,7 @@ pub struct QuackAutoPresenceView {
 /// One hourly forecast slot on the Apple Weather-grade `QuackWeatherApp` page.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuackWeatherHourView {
+    pub detail: String,
     pub time: String,
     pub kind: String,
     pub temp: String,
@@ -318,6 +319,7 @@ pub struct QuackWeatherHourView {
 /// One daily forecast row on `QuackWeatherApp` with normalized 7-day range-bar fractions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuackWeatherDayView {
+    pub detail: String,
     pub day: String,
     pub kind: String,
     pub precip: String,
@@ -3311,6 +3313,7 @@ macro_rules! impl_screen {
                     .iter()
                     .map(|h| $m::QuackWeatherHour {
                         time: h.time.as_str().into(),
+                        detail: h.detail.as_str().into(),
                         kind: h.kind.as_str().into(),
                         temp: h.temp.as_str().into(),
                         precip: h.precip.as_str().into(),
@@ -3325,6 +3328,7 @@ macro_rules! impl_screen {
                     .iter()
                     .map(|d| $m::QuackWeatherDay {
                         day: d.day.as_str().into(),
+                        detail: d.detail.as_str().into(),
                         kind: d.kind.as_str().into(),
                         precip: d.precip.as_str().into(),
                         low: d.low.as_str().into(),

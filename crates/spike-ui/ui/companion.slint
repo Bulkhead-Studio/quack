@@ -473,6 +473,7 @@ export component CompanionWindow inherits Window {
     in property <string> quack-weather-ambient-hint: "Good morning · Tap to explore";
     in property <[QuackWeatherHour]> quack-weather-hourly: [];
     in property <[QuackWeatherDay]> quack-weather-daily: [];
+    property <string> quack-weather-detail-kind;
     callback quack-weather-engaged();
     callback quack-weather-back();
     // Camera live streaming green dot (invisible when false) & 2-second shutter toast pill (Wave 2 camera_ui.rs).
@@ -929,6 +930,7 @@ export component CompanionWindow inherits Window {
     }
     changed page => {
         root.restart-confirmation-open = false;
+        root.quack-weather-detail-kind = "";
         if (root.page != "mirror") {
             root.page-under = root.page;
         }
@@ -3284,6 +3286,7 @@ export component CompanionWindow inherits Window {
             sleep-mode: root.is-night;
             ambient-moment: root.quack-weather-ambient-moment;
             clock: root.clock;
+            detail-kind <=> root.quack-weather-detail-kind;
             location: root.quack-weather-location;
             condition-kind: root.quack-weather-condition-kind;
             condition-label: root.quack-weather-condition-label;
@@ -3302,6 +3305,8 @@ export component CompanionWindow inherits Window {
                 root.page = "home";
                 root.quack-weather-back();
             }
+            edit-location => { root.quack-companion-open-requested(); }
+            ask-location => { root.talk-clicked(); }
             engaged => {
                 root.quack-weather-engaged();
             }

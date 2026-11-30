@@ -10,6 +10,7 @@ import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
 
 export struct QuackWeatherHour {
+    detail: string,
     time: string,
     kind: string,
     temp: string,
@@ -17,6 +18,7 @@ export struct QuackWeatherHour {
 }
 
 export struct QuackWeatherDay {
+    detail: string,
     day: string,
     kind: string,
     precip: string,
@@ -47,6 +49,26 @@ component WeatherGlyph inherits Icon {
         : root.kind == "windy" ? Icons.weather-windy-32
         : root.kind == "windy-variant" ? Icons.weather-windy-variant-32
         : Icons.weather-cloudy-32;
+}
+
+component ForecastButton inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+    horizontal-stretch: 1;
+    border-radius: 10px;
+    background: touch.pressed ? #ffffff40 : #ffffff1c;
+    Text {
+        text: root.label;
+        color: white;
+        font-size: 18px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { Feedback.tap(); root.clicked(); }
+    }
 }
 
 component WeatherDetailCard inherits Rectangle {
@@ -85,6 +107,7 @@ component WeatherDetailCard inherits Rectangle {
 }
 
 component HourlyForecastCard inherits Rectangle {
+    callback selected(int);
     in property <[QuackWeatherHour]> hourly: [];
     in property <bool> is-day: true;
     in property <bool> portrait: false;
@@ -138,6 +161,12 @@ component HourlyForecastCard inherits Rectangle {
                 overflow: elide;
             }
 
+            TouchArea {
+                accessible-role: button;
+                accessible-label: "Hourly forecast, " + h-col.h.time;
+                clicked => { root.selected(i); }
+            }
+
             WeatherGlyph {
                 x: (parent.width - self.width) / 2;
                 y: 30px;
@@ -177,6 +206,7 @@ component HourlyForecastCard inherits Rectangle {
 }
 
 component DailyForecastCard inherits Rectangle {
+    callback selected(int);
     in property <[QuackWeatherDay]> daily: [];
     in property <bool> is-day: true;
 
@@ -212,6 +242,12 @@ component DailyForecastCard inherits Rectangle {
                 width: parent.width;
                 height: 1px;
                 background: #ffffff18;
+            }
+
+            TouchArea {
+                accessible-role: button;
+                accessible-label: "Daily forecast, " + day-row.d.day;
+                clicked => { root.selected(i); }
             }
 
             HorizontalLayout {
@@ -342,6 +378,16 @@ export component QuackWeatherApp inherits Rectangle {
     in property <string> ambient-hint: "Good morning · Tap to explore";
     in property <[QuackWeatherHour]> hourly: [];
     in property <[QuackWeatherDay]> daily: [];
+    callback ask-location();
+    callback edit-location();
+    in-out property <string> detail-kind;
+    private property <int> detail-index;
+    function open-detail(kind: string, index: int) {
+        if root.ambient-moment { root.engaged(); }
+        root.detail-index = index;
+        root.detail-kind = kind;
+        Feedback.tap();
+    }
     callback back();
     callback engaged();
 
@@ -619,16 +665,26 @@ export component QuackWeatherApp inherits Rectangle {
 
         Text {
             x: 96px;
-            y: 0;
+            y: 36px;
             width: parent.width - 192px;
-            height: parent.height;
-            text: root.location;
+            height: 44px;
+            text: root.location + "  ⌄";
             font-size: 24px;
             font-weight: 600;
             color: #ffffff;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
+        }
+
+        TouchArea {
+            x: 160px;
+            y: 36px;
+            width: parent.width - 320px;
+            height: 44px;
+            accessible-role: button;
+            accessible-label: "Forecast location, " + root.location;
+            clicked => { root.open-detail("location", 0); }
         }
 
         Text {
@@ -762,6 +818,7 @@ export component QuackWeatherApp inherits Rectangle {
             height: parent.height;
 
             HourlyForecastCard {
+                selected(index) => { root.open-detail("hourly", index); }
                 x: 0;
                 y: 0;
                 width: parent.width;
@@ -772,6 +829,7 @@ export component QuackWeatherApp inherits Rectangle {
             }
 
             DailyForecastCard {
+                selected(index) => { root.open-detail("daily", index); }
                 x: 0;
                 y: 184px;
                 width: parent.width;
@@ -851,6 +909,7 @@ export component QuackWeatherApp inherits Rectangle {
         }
 
         HourlyForecastCard {
+            selected(index) => { root.open-detail("hourly", index); }
             x: 0;
             y: 266px;
             width: parent.width;
@@ -861,6 +920,7 @@ export component QuackWeatherApp inherits Rectangle {
         }
 
         DailyForecastCard {
+            selected(index) => { root.open-detail("daily", index); }
             x: 0;
             y: 454px;
             width: parent.width;
@@ -937,4 +997,72 @@ export component QuackWeatherApp inherits Rectangle {
             overflow: elide;
         }
     }
+    if root.detail-kind != "": Rectangle {
+        background: #00000088;
+        TouchArea { clicked => { root.detail-kind = ""; } }
+        panel := Rectangle {
+            property <bool> hourly-detail: root.detail-kind == "hourly";
+            property <bool> location-detail: root.detail-kind == "location";
+            property <int> count: self.hourly-detail ? root.hourly.length : root.daily.length;
+            property <int> idx: clamp(root.detail-index, 0, max(0, self.count - 1));
+            property <QuackWeatherHour> hour: root.hourly[self.idx];
+            property <QuackWeatherDay> day: root.daily[self.idx];
+            width: min(520px, parent.width - 48px);
+            height: 254px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: #182332;
+            border-radius: 20px;
+            TouchArea {}
+            VerticalLayout {
+                padding: 24px;
+                spacing: 10px;
+                Text {
+                    text: panel.location-detail ? "Forecast location" : root.location;
+                    font-size: 17px;
+                    color: #bfc8d2;
+                }
+                Text {
+                    text: panel.location-detail ? root.location : panel.hourly-detail
+                        ? panel.hour.time + "   " + panel.hour.temp
+                        : panel.day.day + "   " + panel.day.low + " – " + panel.day.high;
+                    font-size: 32px;
+                    font-weight: 600;
+                    color: white;
+                    overflow: elide;
+                }
+                Text {
+                    text: panel.location-detail ? "Ask about another city, or set your home city on your phone." : panel.hourly-detail ? panel.hour.detail : panel.day.detail;
+                    font-size: 18px;
+                    color: #efe9df;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    height: 48px;
+                    spacing: 10px;
+                    if panel.location-detail: ForecastButton {
+                        label: "Ask about a city";
+                        clicked => { root.detail-kind = ""; root.ask-location(); }
+                    }
+                    if panel.location-detail: ForecastButton {
+                        label: "Set home city";
+                        clicked => { root.detail-kind = ""; root.edit-location(); }
+                    }
+                    if !panel.location-detail && panel.idx > 0: ForecastButton {
+                        label: "Previous";
+                        clicked => { root.detail-index = panel.idx - 1; }
+                    }
+                    if !panel.location-detail && panel.idx + 1 < panel.count: ForecastButton {
+                        label: "Next";
+                        clicked => { root.detail-index = panel.idx + 1; }
+                    }
+                    ForecastButton {
+                        label: "Done";
+                        clicked => { root.detail-kind = ""; }
+                    }
+                }
+            }
+        }
+    }
+
 }

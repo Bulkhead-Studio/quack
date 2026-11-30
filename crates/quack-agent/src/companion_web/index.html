@@ -139,6 +139,22 @@
           </div>
         </div>
 
+        <form id="weather-city-form" class="card stack-sm">
+          <div class="card-head">
+            <h2>Weather</h2>
+            <span id="weather-city-current" class="muted small"></span>
+          </div>
+          <div class="field">
+            <label for="weather-city">Home city</label>
+            <input id="weather-city" type="text" maxlength="100" autocomplete="address-level2" required>
+          </div>
+          <div class="row gap-sm wrap">
+            <button class="btn btn-primary" type="submit">Set home city</button>
+            <button class="btn btn-secondary" type="submit" name="automatic" formnovalidate>Use automatic location</button>
+          </div>
+          <p id="weather-city-status" class="small" role="status"></p>
+        </form>
+
         <div class="card">
           <div class="card-head">
             <h2>Timers</h2>

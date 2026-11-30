@@ -126,6 +126,49 @@ def run_volume_hud_checks(client, check, grab, record_clip):
         client.call("qa.wait_for", portrait=False, volume_shown=False, timeout_ms=5000)
 
 
+def check_weather_details(client, dispatch, grab, portrait):
+    def elements():
+        return client.call("qa.ui_tree")["elements"]
+
+    def tap(prefix):
+        target = next(e for e in elements() if e.get("role") == "Button"
+                      and e.get("label", "").startswith(prefix))
+        client.call("qa.act", action="tap", dispatch=dispatch, ref=target["ref"], settle_ms=160)
+        return target["label"]
+
+    def visible(text):
+        return any(e.get("role") == "Text" and text in e.get("label", "") for e in elements())
+
+    size = (800, 1280) if portrait else (1280, 800)
+    orientation = "portrait" if portrait else "landscape"
+    for prefix in ("Hourly forecast, ", "Daily forecast, "):
+        rows = [e["label"][len(prefix):] for e in elements()
+                if e.get("role") == "Button" and e.get("label", "").startswith(prefix)]
+        if len(rows) < 2:
+            raise RuntimeError(f"Need two {prefix}entries for touch replay")
+        tap(prefix + rows[0])
+        assert visible(rows[0] + "   "), "First forecast detail did not open"
+        tap("Next")
+        assert visible(rows[1] + "   "), "Next forecast detail did not open"
+        grab(f"weather-{orientation}-{prefix.split()[0].lower()}", annotate=False, expected_size=size)
+        tap("Previous")
+        assert visible(rows[0] + "   "), "Previous forecast detail did not return"
+        if prefix.startswith("Daily"):
+            y = size[1] // 2
+            client.call("qa.act", action="swipe", dispatch=dispatch,
+                        points=[[16, y], [224, y]], duration_ms=240, settle_ms=300)
+            assert client.call("qa.snapshot")["page"] == "weather"
+            assert not visible(rows[0] + "   "), "Back left forecast detail open"
+        else:
+            tap("Done")
+    tap("Forecast location, ")
+    assert visible("set your home city on your phone.")
+    tap("Set home city")
+    client.call("qa.wait_for", companion_open=True, timeout_ms=4000)
+    tap("Done")
+    client.call("qa.wait_for", page="weather", companion_open=False, timeout_ms=3000)
+
+
 def build_unit01_ssh_base(unit_dir: Path) -> tuple[list[str], str]:
     """Return pinned SSH command prefix and target host for Unit 01."""
     ip_file = unit_dir / "debian-ip"
@@ -2712,6 +2755,15 @@ def run_workflows(
 
             client.call("display.orientation_set", mode="landscape")
             client.call("qa.wait_for", portrait=False, timeout_ms=4000)
+
+        with collect_workflow("weather-forecast-details"):
+            for portrait in (False, True):
+                client.call("display.orientation_set", mode="portrait" if portrait else "landscape")
+                client.call("qa.wait_for", portrait=portrait, settled=True, timeout_ms=5000)
+                launch_from_grid("Weather", "weather")
+                check_weather_details(client, dispatch, grab, portrait)
+                check("weather-forecast-details", True,
+                      f"hour, day and location controls responded in portrait={portrait}")
 
         # ---- 10. Photo Screen Saver & Zero-Typing QR Setup -----------------------------
         with collect_workflow("screensaver-and-setup"):
