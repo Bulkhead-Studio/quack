@@ -119,13 +119,14 @@ export component CasaScreen inherits Rectangle {
         }
 
         // The page follows the finger of the swipe and its way in and out (translate only).
+        // Use `contain` so landscape/portrait orientation switches never stretch or squash frames.
         if CasaBridge.has-frame && !root.notice: Image {
             x: root.off-x;
             y: root.off-y;
             width: parent.width;
             height: parent.height;
             source: CasaBridge.frame;
-            image-fit: fill;
+            image-fit: contain;
         }
 
         // Loading over a picture (stale page): a thin gold line at the top.
@@ -382,7 +383,7 @@ export component CasaScreen inherits Rectangle {
             Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                width: 640px;
+                width: min(640px, parent.width - 64px);
                 height: (CasaBridge.menu-label != "" ? 72px : 16px) + parent.list-height + 96px;
                 border-radius: 28px;
                 background: Theme.surface;

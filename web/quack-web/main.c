@@ -834,13 +834,15 @@ static void apply_resize(guint32 width, guint32 height, guint32 scale_milli)
 {
     if (width < 64 || width > 4096 || height < 64 || height > 4096 || !app.view)
         return;
+    double next_scale = (scale_milli >= 500 && scale_milli <= 4000) ? scale_milli / 1000.0 : app.scale;
+    if ((int)width == app.width && (int)height == app.height && fabs(next_scale - app.scale) < 0.001)
+        return;
     WPEToplevel *toplevel = wpe_view_get_toplevel(WPE_VIEW(app.view));
     if (!toplevel)
         return;
     app.width = (int)width;
     app.height = (int)height;
-    if (scale_milli >= 500 && scale_milli <= 4000)
-        app.scale = scale_milli / 1000.0;
+    app.scale = next_scale;
     hc_toplevel_configure(HC_TOPLEVEL(toplevel), (int)(app.width / app.scale + 0.5),
                            (int)(app.height / app.scale + 0.5), app.scale);
     say("resize %dx%d at scale %.2f", app.width, app.height, app.scale);
@@ -1503,7 +1505,7 @@ static void on_body_message(const void *buf, size_t len)
         if (m) {
             say("body hello: version %u, view %ux%u at scale %.2f", m->version, m->width, m->height,
                 m->scale_milli / 1000.0);
-            if (app.canvas_mode && m->width && m->height)
+            if (m->width && m->height)
                 apply_resize(m->width, m->height, m->scale_milli);
             else if (m->scale_milli)
                 apply_scale(m->scale_milli / 1000.0);

@@ -107,10 +107,19 @@ impl Default for EdgeSwipe {
 }
 
 impl EdgeSwipe {
-    /// The edge the swipe starts from (the view is 1280 x `height`).
+    /// The edge the swipe starts from.
     pub fn set_side(&mut self, side: Edge) {
         if self.side != side {
             self.side = side;
+            self.reset();
+        }
+    }
+
+    /// Update the active viewport dimensions (e.g. 1280×800 landscape ↔ 800×1280 portrait).
+    pub fn set_viewport(&mut self, width: f32, height: f32) {
+        if (self.width - width).abs() > 0.5 || (self.height - height).abs() > 0.5 {
+            self.width = width;
+            self.height = height;
             self.reset();
         }
     }
@@ -393,5 +402,23 @@ mod tests {
         g.event(Kind::Move, 641.0, 80.0);
         g.event(Kind::Move, 641.0, 140.0);
         assert_eq!(g.event(Kind::Up, 641.0, 140.0), Route::Home);
+    }
+
+    #[test]
+    fn portrait_viewport_updates_bottom_and_right_edges() {
+        let mut g = EdgeSwipe::default();
+        g.set_viewport(800.0, 1280.0);
+        // Bottom edge in portrait is y=1280 (not 800!).
+        assert_eq!(g.event(Kind::Down, 400.0, 795.0), Route::Page);
+        assert_eq!(g.event(Kind::Up, 400.0, 795.0), Route::Page);
+        assert_eq!(g.event(Kind::Down, 400.0, 1270.0), Route::Hold);
+        assert_eq!(g.event(Kind::Move, 400.0, 1100.0), Route::Hold);
+        assert_eq!(g.event(Kind::Up, 400.0, 1100.0), Route::Home);
+
+        // Right edge in portrait is x=800 (not 1280!).
+        g.set_side(Edge::Right);
+        assert_eq!(g.event(Kind::Down, 790.0, 640.0), Route::Hold);
+        assert_eq!(g.event(Kind::Move, 620.0, 640.0), Route::Hold);
+        assert_eq!(g.event(Kind::Up, 620.0, 640.0), Route::Home);
     }
 }

@@ -1598,8 +1598,16 @@ impl Core {
                 if self.d.music.as_ref().is_some_and(|m| m.muted()) {
                     n.set_playing(false);
                 }
+                let changed = self.now_playing.as_ref().is_none_or(|prev| {
+                    prev.playing != n.playing
+                        || prev.title != n.title
+                        || prev.artist != n.artist
+                        || prev.source != n.source
+                });
                 self.set_airplay_now_playing(Some(n.clone()));
-                log::info!(event = "airplay_now", playing = n.playing, title = n.title.as_str(), artist = n.artist.as_str(), source = n.source.as_str(); "AirPlay: {} \"{}\" {} ({})", if n.playing { "playing" } else { "paused" }, n.title, n.artist, n.source)
+                if changed {
+                    log::info!(event = "airplay_now", playing = n.playing, title = n.title.as_str(), artist = n.artist.as_str(), source = n.source.as_str(); "AirPlay: {} \"{}\" {} ({})", if n.playing { "playing" } else { "paused" }, n.title, n.artist, n.source);
+                }
             }
             crate::airplay::MusicEvent::Spectrum(b, p) => {
                 self.ui(UiCommand::MusicSpectrum(b.to_vec(), p.to_vec()));

@@ -1856,3 +1856,154 @@ fn render_startup_welcome_for_size(
         "{strip_filename}: night mode must suppress startup welcome"
     );
 }
+
+#[test]
+fn render_airplay_apple_music_and_mirror_transport_visuals() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+    let yt_dir = root.join("crates/spike-ui/fixtures/youtube");
+    let cover = load_rgba_png(&yt_dir.join("airplay-cover.png"));
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    render_airplay_landscape_and_mirror(&prepared.screen, &out_dir, &cover);
+
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    }
+    render_airplay_portrait(&prepared.screen, &out_dir, &cover);
+}
+
+fn render_airplay_landscape_and_mirror(w: &impl Screen, out_dir: &Path, cover: &Image) {
+    w.set_still(true);
+    Screen::set_night(w, false, "", false);
+    w.set_character_visible(false);
+    Screen::set_state(w, "home");
+
+    // 1. AirPlay Apple Music fullscreen in Landscape (1280x800): lyrics closed, lyrics open, and remote-controls=false.
+    w.set_airplay_meta("Quack Display", true);
+    w.set_music_control_target("airplay");
+    w.set_music(Some(&MusicView {
+        title: "Wings for Marie, Pt. 1".into(),
+        artist: "TOOL".into(),
+        album: "10,000 Days".into(),
+        source: "AirPlay · Living Room iPhone".into(),
+    }));
+    w.set_music_cover(Some(cover.clone()), false);
+    w.set_music_lyrics(
+        "You believed in movements none could see",
+        "What have I done to be a son to an angel",
+        "What have I done to be worthy",
+        "Daylight dims leaving cold fluorescence",
+    );
+    w.set_music_lyrics_open(false);
+    w.set_page("airplay");
+
+    let land_closed = render_and_save(w, out_dir, "lane-a-airplay-landscape.png");
+    assert_eq!(pixel_at(&land_closed, 16, 200), Rgba8Pixel::new(0, 0, 0, 255));
+    // Centered Play/Pause button must sit dead-center at x=640, y=710 (Warm Ivory fill).
+    let center_play = pixel_at(&land_closed, 640, 710);
+    assert!(
+        center_play.r > 180 && center_play.g > 170 && center_play.b > 160,
+        "Play/Pause must be centered Warm Ivory at (640, 710), got {center_play:?}"
+    );
+    // No extra 4th stop button crammed to the right of Next (x=780..850, y=672..748 must be pure obsidian).
+    assert_eq!(
+        count_bright_pixels(&land_closed, 780, 672, 850, 748, 30),
+        0,
+        "No stray 4th Stop button beside Next in AirPlay transport"
+    );
+    // Top-right Lyrics (x=1122..1186) and Stop (x=1194..1258) corner buttons must both render.
+    assert!(
+        count_bright_pixels(&land_closed, 1122, 18, 1186, 82, 30) > 100,
+        "Top-right Lyrics button must render"
+    );
+    assert!(
+        count_bright_pixels(&land_closed, 1194, 18, 1258, 82, 30) > 100,
+        "Top-right calm Stop button must render"
+    );
+
+    w.set_music_lyrics_open(true);
+    let land_lyrics = render_and_save(w, out_dir, "lane-a-airplay-landscape-lyrics.png");
+    assert!(
+        count_bright_pixels(&land_lyrics, 464, 140, 1180, 560, 140) > 1500,
+        "Landscape lyrics stage must render crisply"
+    );
+
+    // Even when remote-controls == false, top-right Stop remains visible and accessible.
+    w.set_music_lyrics_open(false);
+    w.set_music_control_target("");
+    let land_no_remote = render_and_save(w, out_dir, "lane-a-airplay-landscape-noremote.png");
+    assert!(
+        count_bright_pixels(&land_no_remote, 1194, 18, 1258, 82, 30) > 100,
+        "Top-right Stop must remain visible when remote-controls is false"
+    );
+    assert_eq!(
+        count_bright_pixels(&land_no_remote, 500, 672, 780, 748, 40),
+        0,
+        "Bottom transport row hides when remote-controls is false"
+    );
+
+    // 2. MirrorTransport HLS controls with redesigned -10 / +10 icons in Landscape (1280x800).
+    w.set_music(None);
+    w.set_music_cover(None, false);
+    w.set_mirror(true, "Living Room iPhone", 1280, 720);
+    w.set_mirror_frame(cover.clone());
+    w.set_mirror_chrome(true);
+    w.set_mirror_transport(Some(quack::airplay::VideoTransport {
+        session: 1,
+        position: 42.0,
+        duration: 180.0,
+        seekable: true,
+        playing: true,
+    }));
+    w.set_page("mirror");
+    let mirror = render_and_save(w, out_dir, "lane-a-mirror-transport.png");
+    assert!(
+        count_bright_pixels(&mirror, 480, 640, 800, 760, 110) > 500,
+        "MirrorTransport -10 / Play-Pause / +10 controls must render crisply"
+    );
+    w.set_mirror_transport(None);
+    w.set_mirror_chrome(false);
+    w.set_mirror(false, "", 0, 0);
+}
+
+fn render_airplay_portrait(w: &impl Screen, out_dir: &Path, cover: &Image) {
+    // 3. AirPlay Apple Music fullscreen in Portrait (800x1280): lyrics closed and lyrics open.
+    w.set_music_control_target("airplay");
+    w.set_music(Some(&MusicView {
+        title: "Wings for Marie, Pt. 1".into(),
+        artist: "TOOL".into(),
+        album: "10,000 Days".into(),
+        source: "AirPlay · Living Room iPhone".into(),
+    }));
+    w.set_music_cover(Some(cover.clone()), false);
+    w.set_music_lyrics_open(false);
+    w.set_page("airplay");
+
+    let port_closed =
+        render_and_save_at_size(w, out_dir, "lane-a-airplay-portrait.png", (800, 1280));
+    assert_eq!(pixel_at(&port_closed, 16, 200), Rgba8Pixel::new(0, 0, 0, 255));
+    // Centered Play/Pause at x=400, y=1158 (1280 - 160 + 38 = 1158).
+    let port_play = pixel_at(&port_closed, 400, 1158);
+    assert!(
+        port_play.r > 180 && port_play.g > 170 && port_play.b > 160,
+        "Portrait Play/Pause must be centered Warm Ivory at (400, 1158), got {port_play:?}"
+    );
+    assert!(
+        count_bright_pixels(&port_closed, 714, 18, 778, 82, 30) > 100,
+        "Portrait top-right Stop button must render"
+    );
+
+    w.set_music_lyrics_open(true);
+    let port_lyrics = render_and_save_at_size(
+        w,
+        out_dir,
+        "lane-a-airplay-portrait-lyrics.png",
+        (800, 1280),
+    );
+    assert!(
+        count_bright_pixels(&port_lyrics, 56, 460, 744, 1060, 140) > 1500,
+        "Portrait synced lyrics stage must render crisply"
+    );
+}
