@@ -2358,7 +2358,6 @@ impl SoundsCatalog {
         ram.visual_bytes = visual_bytes;
         ram.audio_bytes = audio_bytes;
         let active_decoded_bytes = ram.total_bytes();
-        drop(ram);
 
         let take_id = pack
             .takes
@@ -2399,6 +2398,7 @@ impl SoundsCatalog {
             preloaded_packs_count: 0,
         };
         *self.active.lock().unwrap() = Some(pres.clone());
+        drop(ram);
         Ok(pres)
     }
 
@@ -2505,14 +2505,28 @@ impl SoundsCatalog {
 
     /// Stop playback and immediately drop active decoded visual/PCM buffers from RAM.
     pub fn stop(&self) -> bool {
-        let dropped = self.decoded_ram.lock().unwrap().clear();
+        self.stop_matching_presentation(None)
+    }
+
+    /// Cancel only the named playback, leaving a newer selection untouched.
+    pub fn stop_presentation(&self, presentation_id: u64) -> bool {
+        self.stop_matching_presentation(Some(presentation_id))
+    }
+
+    fn stop_matching_presentation(&self, presentation_id: Option<u64>) -> bool {
+        let mut decoded_ram = self.decoded_ram.lock().unwrap();
         let mut active = self.active.lock().unwrap();
-        if let Some(pres) = active.as_mut() {
+        if let Some(pres) = active.as_mut()
+            && presentation_id.is_none_or(|id| pres.presentation_id == id)
+        {
             let was_playing = pres.playing;
             pres.playing = false;
             pres.active_decoded_bytes = 0;
-            pres.previous_dropped = dropped;
+            pres.previous_dropped = decoded_ram.clear();
             return was_playing;
+        }
+        if presentation_id.is_none() {
+            decoded_ram.clear();
         }
         false
     }

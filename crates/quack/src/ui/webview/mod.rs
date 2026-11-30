@@ -2073,7 +2073,7 @@ impl<S: Screen> Casa<S> {
         }
         let phase = self.ui.phase();
         if !visible {
-            // Back home after a long answer or a ringing timer: the view comes back.
+            // Back home after a ringing timer or reminder: the view comes back.
             let reopen = self.inner.borrow().reopen;
             if reopen && matches!(phase, Phase::Home | Phase::Offline) && !self.ui.noticing() {
                 self.inner.borrow_mut().reopen = false;
@@ -2096,13 +2096,11 @@ impl<S: Screen> Casa<S> {
             if due && let Some(f) = self.inner.borrow_mut().pending.take() {
                 self.set_frame(f);
             }
-            // "Okay Alfred" over the view: the bar (companion.slint); a long answer or a ringing
-            // timer takes Alfred's layout, and the view comes back afterwards.
+            // Voice stays over the view. A ringing timer or reminder takes priority.
             let takeover = !youtube && (phase == Phase::Ringing
-                || (phase == Phase::Speaking && self.ui.long_answer())
                 || (matches!(phase, Phase::Home | Phase::Offline) && self.ui.noticing()));
             if takeover {
-                self.close("a long answer, a timer or a reminder");
+                self.close("a timer or a reminder");
                 self.inner.borrow_mut().reopen = true;
             } else if phase.in_conversation() || phase == Phase::Error {
                 // Nobody touches the page while talking: not "left alone".

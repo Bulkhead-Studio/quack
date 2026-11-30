@@ -59,25 +59,30 @@ fn test_voice_no_text_delta_leak_and_no_stop_error_flash() {
     let mut app = Appliance::new(false);
     let voice = app.start_voice();
     assert!(app.wait(WAIT, |h| h.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "What time is it?".into(),
+    )));
     voice.push(VoiceEvent::TextDelta("Thinking: call tool...".into()));
     let delta_visible = app.wait(Duration::from_millis(150), |h| {
-        h.snap()["voice_answer"]
-            .as_str()
-            .unwrap()
-            .contains("Thinking")
+        h.ui.screen.get_answer().contains("Thinking")
     });
     voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
     voice.push(VoiceEvent::AudioPcm24k(vec![0; 4800]));
     assert!(app.wait(WAIT, |h| {
         h.snap()["state"] == "speaking"
-            && h.snap()["voice_answer"]
-                .as_str()
-                .unwrap()
-                .contains("2:30 PM")
+            && h.ui.screen.get_answer().contains("2:30 PM")
     }));
-    let answer = app.snap()["voice_answer"].clone();
+    let answer = app.ui.screen.get_answer();
     app.settle(Duration::from_millis(300));
-    app.gesture(&[[640.0, 675.0]]);
+    let tree = app.ui.screen.qa_ui_tree().0;
+    let stop = tree["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["role"] == "Button" && e["label"] == "Stop")
+        .expect("compact Stop button");
+    let center: [f32; 2] = serde_json::from_value(stop["center"].clone()).unwrap();
+    app.gesture(&[center]);
     let mut errors = Vec::new();
     app.wait(Duration::from_millis(520), |a| {
         let snapshot = a.snap();
@@ -90,6 +95,10 @@ fn test_voice_no_text_delta_leak_and_no_stop_error_flash() {
         voice.closed(),
         "Stop did not close the scripted voice transport"
     );
+    let stopped = app.snap();
+    assert_eq!(stopped["state"], "home");
+    assert!(app.ui.screen.get_heard().is_empty());
+    assert!(app.ui.screen.get_answer().is_empty());
     assert!(
         !delta_visible && answer == "It is 2:30 PM." && errors.is_empty(),
         "delta visibly flashed={delta_visible}, visible answer={answer}, Stop fade errors={errors:?}"
@@ -147,7 +156,7 @@ fn test_voice_multiturn_stays_open_across_sound_until_end_tool() {
     )));
     voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
     let second_answer = app.wait(Duration::from_millis(650), |a| {
-        a.snap()["voice_answer"] == "It is 2:30 PM."
+        a.ui.screen.get_answer().as_str() == "It is 2:30 PM."
     });
     voice.push(VoiceEvent::TurnComplete);
     voice.push(VoiceEvent::InputTranscriptComplete(Some("Goodbye".into())));
@@ -261,4 +270,326 @@ fn test_sounds_different_plays_distinct_take() {
         "distinct take IDs {} → {}, different PCM",
         first["presentation"]["take_id"], next["presentation"]["take_id"]
     );
+}
+
+fn tone(period: f32, millis: usize) -> VoiceEvent {
+    VoiceEvent::AudioPcm24k(
+        (0..24 * millis)
+            .flat_map(|i| {
+                let sample = (9000.0 * (i as f32 * std::f32::consts::TAU / period).sin()) as i16;
+                sample.to_le_bytes()
+            })
+            .collect(),
+    )
+}
+
+fn tone_level(pcm: &[i16], period: f32) -> f32 {
+    pcm.chunks_exact(480)
+        .map(|chunk| {
+            let (sine, cosine) = chunk.iter().enumerate().fold((0.0, 0.0), |(s, c), (i, x)| {
+                let (sin, cos) = (i as f32 * std::f32::consts::TAU / period).sin_cos();
+                (s + f32::from(*x) * sin, c + f32::from(*x) * cos)
+            });
+            sine.hypot(cosine) / 240.0
+        })
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn interrupted_drain_cancels_voice_and_pending_effect() {
+    let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
+    app.sound_fixture("duck");
+    let voice = app.start_voice();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(400));
+    app.player.clear_tap();
+
+    voice.push(tool("duck", "sounds_play", json!({"subject":"duck"})));
+    assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
+    voice.push(tone(120.0, 1600));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(
+        app.wait(WAIT, |a| tone_level(&a.player.tap_samples(480), 240.0)
+            > 2200.0)
+    );
+    // Let the drain take ownership while speech remains queued, then barge in.
+    app.settle(Duration::from_millis(120));
+    voice.push(VoiceEvent::Interrupted);
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.player.clear_tap();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "What time is it?".into(),
+    )));
+    voice.push(tone(48.0, 180));
+    voice.push(VoiceEvent::TurnComplete);
+    app.settle(Duration::from_millis(400));
+    let pcm = app.player.tap_samples(48_000 * 8);
+    let old_speech = tone_level(&pcm, 240.0);
+    let followup = tone_level(&pcm, 96.0);
+    eprintln!("barge-in after TurnComplete: old speech={old_speech:.0}, follow-up={followup:.0}");
+    assert!(!voice.closed());
+    assert!(
+        old_speech < 2200.0 && followup > 2200.0,
+        "old speech level {old_speech:.0}, follow-up speech level {followup:.0}",
+    );
+    assert!(
+        !app.controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .is_some_and(|s| s.playing),
+        "interruption left a pending sound that could escape when the voice session closed",
+    );
+}
+
+fn active_ranges(pcm: &[i16], period: f32, threshold: f32) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (frame, chunk) in pcm.chunks_exact(480).enumerate() {
+        if tone_level(chunk, period) > threshold {
+            if let Some(last) = ranges.last_mut()
+                && last.end == frame
+            {
+                last.end += 1;
+            } else {
+                ranges.push(frame..frame + 1);
+            }
+        }
+    }
+    ranges
+}
+
+#[test]
+fn cached_whale_has_one_intro_and_one_effect_on_tool_replay() {
+    let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
+    let created = app.call(
+        "sounds.create",
+        json!({"subject":"whale","wait":true,"ready_preference":"quiet"}),
+    );
+    assert_eq!(created["job"]["state"], "installed");
+    let voice = app.start_voice();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(400));
+    let initial_prompts = voice.prompt_count();
+    app.player.clear_tap();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "Play a whale sound.".into(),
+    )));
+    voice.push(tool("whale", "sounds", json!({"action":"play","subject":"whale"})));
+    assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
+    let presentation = voice.responses()[0].1["presentation"]["presentation_id"].clone();
+    assert_eq!(voice.responses()[0].1["status"], "playing");
+    const CAPTION: &str = "Here’s a whale.";
+    voice.push(VoiceEvent::OutputTranscript(CAPTION.into()));
+    voice.push(tone(120.0, 180));
+    assert!(app.wait(WAIT, |a| {
+        a.ui.screen.get_answer().as_str() == CAPTION
+            && tone_level(&a.player.tap_samples(480), 240.0) > 4000.0
+    }));
+
+    voice.push(tool("whale", "sounds", json!({"action":"play","subject":"whale"})));
+    // Feed a second, separated synthetic intro only when the provider would
+    // receive another generation trigger from a duplicate tool response.
+    let repeated = app.wait(Duration::from_millis(280), |_| voice.responses().len() > 1);
+    if repeated {
+        app.settle(Duration::from_millis(280));
+        voice.push(tone(120.0, 180));
+    }
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == true));
+    app.settle(Duration::from_millis(700));
+    let pcm = app.player.tap_samples(48_000 * 8);
+    let intro = active_ranges(&pcm, 240.0, 4000.0);
+    let effect = active_ranges(&pcm, 48_000.0 / 440.0, 2200.0);
+    eprintln!("cached whale: intro={intro:?}, effect={effect:?}, duplicate response={repeated}");
+    assert_eq!(voice.prompt_count(), initial_prompts);
+    assert_eq!(
+        (intro.len(), effect.len()),
+        (1, 1),
+        "mixer starts from duplicate tool response={repeated}, intro={intro:?}, effect={effect:?}"
+    );
+    assert!(intro[0].end <= effect[0].start);
+    assert!(app.pcm.iter().all(|sample| *sample == 0));
+    assert_eq!(
+        json!(
+            app.controller
+                .runtime()
+                .ctx
+                .sounds
+                .active()
+                .unwrap()
+                .presentation_id
+        ),
+        presentation
+    );
+}
+
+#[test]
+fn missing_whale_plays_once_when_installed_without_a_second_provider_prompt() {
+    let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
+    let voice = app.start_voice();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(400));
+    let initial_prompts = voice.prompt_count();
+    app.player.clear_tap();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "Play a whale sound.".into(),
+    )));
+    voice.push(tool(
+        "miss",
+        "sounds",
+        json!({"action":"play","subject":"whale"}),
+    ));
+    assert!(app.wait(WAIT, |_| !voice.responses().is_empty()));
+    let (_, result) = &voice.responses()[0];
+    assert_eq!(result["status"], "cache_miss");
+    let job_value = result["create_job"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    const CAPTION: &str = "I’ll make a whale sound.";
+    voice.push(VoiceEvent::OutputTranscript(CAPTION.into()));
+    voice.push(tone(120.0, 180));
+    assert!(app.wait(WAIT, |a| {
+        a.ui.screen.get_answer().as_str() == CAPTION
+            && tone_level(&a.player.tap_samples(480), 240.0) > 4000.0
+    }));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait(WAIT, |a| {
+        a.controller
+            .runtime()
+            .ctx
+            .jobs
+            .get(&job_value)
+            .is_some_and(|job| job.status == quack_agent::jobs::JobStatus::Ready)
+    }));
+    let extra_prompt = app.wait(Duration::from_millis(650), |_| {
+        voice.prompt_count() > initial_prompts
+    });
+    if extra_prompt {
+        voice.push(tone(120.0, 180));
+        voice.push(VoiceEvent::TurnComplete);
+    }
+    app.settle(Duration::from_millis(750));
+    let pcm = app.player.tap_samples(48_000 * 8);
+    let intro = active_ranges(&pcm, 240.0, 4000.0);
+    let effect = active_ranges(&pcm, 48_000.0 / 440.0, 2200.0);
+    eprintln!("generated whale: intro={intro:?}, effect={effect:?}, extra prompt={extra_prompt}");
+    assert_eq!(
+        (intro.len(), effect.len()),
+        (1, 1),
+        "ready job triggered a second provider intro={extra_prompt}, intro={intro:?}, effect={effect:?}"
+    );
+    assert!(intro[0].end <= effect[0].start);
+    assert!(app.pcm.iter().all(|sample| *sample == 0));
+    assert!(!voice.closed());
+}
+
+struct GatedSoundAudio(tokio::sync::Notify);
+
+#[async_trait::async_trait]
+impl quack_agent::sounds_pipeline::AudioProvider for GatedSoundAudio {
+    async fn fetch_audio(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<quack_agent::sounds_pipeline::AudioAsset, String> {
+        use quack_agent::sounds_pipeline::FixtureAudioProvider;
+
+        self.0.notified().await;
+        FixtureAudioProvider::default()
+            .fetch_audio(subject, qualifier)
+            .await
+    }
+}
+
+#[test]
+fn sound_generated_during_followup_stays_in_background() {
+    let provider = std::sync::Arc::new(GatedSoundAudio(tokio::sync::Notify::new()));
+    let mut app = Appliance::new_with_sound_audio(provider.clone());
+    app.player.set_silent_tap(true, 48_000 * 8);
+    let voice = app.start_voice();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(400));
+    voice.push(tool(
+        "miss",
+        "sounds_play",
+        json!({"subject":"wooden whistle"}),
+    ));
+    assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
+    let job_id = voice.responses()[0].1["create_job"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.player.clear_tap();
+
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "What time is it?".into(),
+    )));
+    voice.push(tool("time", "clock_now", json!({})));
+    assert!(app.wait(WAIT, |_| voice.responses().len() == 2));
+    voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
+    voice.push(tone(30.0, 180));
+    voice.push(VoiceEvent::TurnComplete);
+    provider.0.notify_one();
+    assert!(app.wait(WAIT, |a| {
+        a.controller
+            .runtime()
+            .ctx
+            .jobs
+            .get(&job_id)
+            .is_some_and(|job| job.status == quack_agent::jobs::JobStatus::Ready)
+    }));
+    app.settle(Duration::from_millis(750));
+
+    let pcm = app.player.tap_samples(48_000 * 8);
+    assert_eq!(active_ranges(&pcm, 60.0, 2200.0).len(), 1);
+    assert!(active_ranges(&pcm, 48_000.0 / 440.0, 2200.0).is_empty());
+    assert!(app.controller.runtime().ctx.sounds.active().is_none());
+    assert!(app.pcm.iter().all(|sample| *sample == 0));
+    assert!(!voice.closed());
+}
+
+#[test]
+fn interrupting_an_active_effect_allows_followup_speech() {
+    let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
+    app.sound_fixture("duck");
+    let voice = app.start_voice();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(400));
+    app.player.clear_tap();
+    voice.push(tool("duck", "sounds_play", json!({"subject":"duck"})));
+    assert!(app.wait(WAIT, |_| !voice.responses().is_empty()));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(
+        app.wait(WAIT, |a| tone_level(&a.player.tap_samples(480), 71.0)
+            > 8000.0)
+    );
+    assert!(active_ranges(&app.player.tap_samples(48_000 * 8), 240.0, 4000.0).is_empty());
+
+    voice.push(VoiceEvent::Interrupted);
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.player.clear_tap();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "What time is it?".into(),
+    )));
+    voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
+    voice.push(tone(30.0, 180));
+    assert!(app.wait(WAIT, |a| {
+        a.snap()["state"] == "speaking" && tone_level(&a.player.tap_samples(480), 60.0) > 2200.0
+    }));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    let pcm = app.player.tap_samples(48_000 * 8);
+    assert!(active_ranges(&pcm, 71.0, 8000.0).is_empty());
+    assert_eq!(active_ranges(&pcm, 60.0, 2200.0).len(), 1);
+    assert!(app.pcm.iter().all(|sample| *sample == 0));
+    assert!(!voice.closed());
 }

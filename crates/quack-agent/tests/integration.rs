@@ -119,7 +119,7 @@ async fn end_to_end_sounds_timers_layout_and_undo() {
     assert_eq!(applied.output["settings"]["launcher"], "watch");
 
     let undone = rt
-        .invoke(CallerPrincipal::TouchUi, "settings.undo", json!({}))
+        .invoke(CallerPrincipal::MaintainerCli, "settings.undo", json!({}))
         .await;
     assert!(undone.ok);
     assert_eq!(undone.output["settings"]["character_visible"], false);
@@ -392,7 +392,7 @@ async fn dynamic_character_list_set_undo_and_mcp_exposure() {
 
     // 1. Default: characters OFF on pure #000000 black, 0 loaded RAM bytes.
     let list = rt
-        .invoke(CallerPrincipal::TouchUi, "character.list", json!({}))
+        .invoke(CallerPrincipal::MaintainerCli, "character.list", json!({}))
         .await;
     assert!(list.ok, "{:?}", list.output);
     assert_eq!(list.output["visible"], false);
@@ -403,7 +403,7 @@ async fn dynamic_character_list_set_undo_and_mcp_exposure() {
     // 2. Enable Alfred -> #03050d stage background.
     let s1 = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "character.set",
             json!({ "id": "alfred", "visible": true }),
         )
@@ -417,7 +417,7 @@ async fn dynamic_character_list_set_undo_and_mcp_exposure() {
     // 3. Switch dynamically to Maya -> #000000 background, Alfred evicted from RAM!
     let s2 = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "character.set",
             json!({ "id": "maya", "visible": true }),
         )
@@ -430,7 +430,7 @@ async fn dynamic_character_list_set_undo_and_mcp_exposure() {
 
     // 4. settings.undo rolls back to Alfred cleanly.
     let undo = rt
-        .invoke(CallerPrincipal::TouchUi, "settings.undo", json!({}))
+        .invoke(CallerPrincipal::MaintainerCli, "settings.undo", json!({}))
         .await;
     assert!(undo.ok);
     assert_eq!(undo.output["settings"]["active_character_id"], "alfred");
@@ -778,7 +778,7 @@ async fn discovers_five_character_kits_with_props() {
     config.characters_dir = Some(chars);
     let rt = QuackRuntime::new(config).unwrap();
     let list = rt
-        .invoke(CallerPrincipal::TouchUi, "character.list", json!({}))
+        .invoke(CallerPrincipal::MaintainerCli, "character.list", json!({}))
         .await;
     assert!(list.ok, "{:?}", list.output);
     let chars = list.output["characters"].as_array().unwrap();
@@ -802,7 +802,7 @@ async fn discovers_five_character_kits_with_props() {
 }
 
 #[tokio::test]
-async fn character_set_enabled_rotation_undo_voice_and_mcp() {
+async fn character_set_enabled_rotation_undo_cli_and_mcp() {
     let dir = tempdir().unwrap();
     let chars = dir.path().join("characters");
     let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters");
@@ -811,10 +811,10 @@ async fn character_set_enabled_rotation_undo_voice_and_mcp() {
     config.characters_dir = Some(chars);
     let rt = QuackRuntime::new(config).unwrap();
 
-    // 1. Disable an inactive character via voice wire alias `character_set_enabled`!
+    // 1. Disable an inactive character via the legacy wire alias `character_set_enabled`!
     let dis_kid = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "character_set_enabled",
             json!({ "id": "kid", "enabled": false }),
         )
@@ -834,7 +834,7 @@ async fn character_set_enabled_rotation_undo_voice_and_mcp() {
 
     // 2. settings.undo restores `kid` to enabled cleanly.
     let undo = rt
-        .invoke(CallerPrincipal::TouchUi, "settings.undo", json!({}))
+        .invoke(CallerPrincipal::MaintainerCli, "settings.undo", json!({}))
         .await;
     assert!(undo.ok);
     assert!(!rt.ctx.settings.get().disabled_characters.contains("kid"));
@@ -842,7 +842,7 @@ async fn character_set_enabled_rotation_undo_voice_and_mcp() {
     // 3. Activate `alex` visible, then disable `alex` -> automatically switches to next enabled character!
     let act_alex = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "character.set",
             json!({ "id": "alex", "visible": true }),
         )
@@ -850,7 +850,7 @@ async fn character_set_enabled_rotation_undo_voice_and_mcp() {
     assert!(act_alex.ok);
     let dis_alex = rt
         .invoke(
-            CallerPrincipal::TouchUi,
+            CallerPrincipal::MaintainerCli,
             "character.set_enabled",
             json!({ "id": "alex", "enabled": false }),
         )
@@ -863,7 +863,7 @@ async fn character_set_enabled_rotation_undo_voice_and_mcp() {
     for id in ["alfred", "kid", "pup", "sam"] {
         let r = rt
             .invoke(
-                CallerPrincipal::TouchUi,
+                CallerPrincipal::MaintainerCli,
                 "character.set_enabled",
                 json!({ "id": id, "enabled": false }),
             )
@@ -956,7 +956,7 @@ async fn character_create_hot_add_coalesce_malformed_rejection_and_turn_fencing(
     let rt_bad = QuackRuntime::new(cfg_bad).unwrap();
     let bad = rt_bad
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "character_create",
             json!({ "name": "BadBot", "wait": true }),
         )
@@ -986,14 +986,14 @@ async fn character_create_hot_add_coalesce_malformed_rejection_and_turn_fencing(
     // Enqueue twice -> second call coalesces to the exact same job_id!
     let j1 = rt_ok
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "character.create",
             json!({ "name": "Milo", "background": "#000000" }),
         )
         .await;
     let j2 = rt_ok
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "character.create",
             json!({ "name": "Milo", "id": "milo" }),
         )
@@ -1022,7 +1022,7 @@ async fn character_create_hot_add_coalesce_malformed_rejection_and_turn_fencing(
 
     // Immediately visible in `character.list` and selectable via `character.set` with ZERO restart!
     let list = rt_ok
-        .invoke(CallerPrincipal::TouchUi, "character.list", json!({}))
+        .invoke(CallerPrincipal::MaintainerCli, "character.list", json!({}))
         .await;
     let milo = list.output["characters"]
         .as_array()
@@ -1035,7 +1035,7 @@ async fn character_create_hot_add_coalesce_malformed_rejection_and_turn_fencing(
 
     let sel = rt_ok
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "character.set",
             json!({ "id": "milo", "visible": true }),
         )
@@ -1076,7 +1076,7 @@ async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
 
     let char_create = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "character.create",
             json!({ "name": "Grandma", "wait": true }),
         )
@@ -1094,7 +1094,7 @@ async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
     assert!(voice_list.ok, "{:?}", voice_list.output);
     assert_eq!(voice_list.tool, "jobs.list");
     assert_eq!(voice_list.output["active_count"], 0);
-    assert_eq!(voice_list.output["ready_count"], 2);
+    assert_eq!(voice_list.output["ready_count"], 1);
     let jobs = voice_list.output["jobs"].as_array().unwrap();
     let sj = jobs
         .iter()
@@ -1107,7 +1107,9 @@ async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
     assert_eq!(sj["progress"], 1.0);
     assert_eq!(sj["result_ref"], "duck-in-a-cave");
 
-    let cj = jobs
+    assert!(jobs.iter().all(|j| j["job_id"] != char_job_id.as_str()));
+    let backstage = rt.invoke(CallerPrincipal::MaintainerCli, "jobs.list", json!({})).await;
+    let cj = backstage.output["jobs"].as_array().unwrap()
         .iter()
         .find(|j| j["job_id"].as_str() == Some(char_job_id.as_str()))
         .expect("character.create job present in jobs.list");
@@ -1121,13 +1123,13 @@ async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
     // Verify prompt_preview, device.status, and device.snapshot include unified job summary.
     let prompt = rt.prompt_preview(None);
     assert!(prompt.contains("background_jobs:"), "{prompt}");
-    assert!(prompt.contains("Grandma"), "{prompt}");
+    assert!(!prompt.contains("Grandma"));
 
     let status = rt
         .invoke(CallerPrincipal::TouchUi, "device.status", json!({}))
         .await;
     assert_eq!(status.output["active_jobs_count"], 0);
-    assert_eq!(status.output["ready_jobs_count"], 2);
+    assert_eq!(status.output["ready_jobs_count"], 1);
 
     let snap = rt
         .invoke(CallerPrincipal::MaintainerCli, "device.snapshot", json!({}))
@@ -1138,7 +1140,7 @@ async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
     // 2. Refuses cancelling an already-terminal job cleanly.
     let bad_cancel = rt
         .invoke(
-            CallerPrincipal::TouchUi,
+            CallerPrincipal::MaintainerCli,
             "jobs.cancel",
             json!({ "job_id": char_job_id }),
         )
@@ -1149,7 +1151,7 @@ async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
     // 3. Enqueue a slow `character.create` job and cancel it while active via `jobs.cancel` (voice alias `jobs_cancel`).
     let pending = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "character.create",
             json!({ "name": "CancelMe", "wait": false }),
         )
@@ -1160,22 +1162,24 @@ async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
     // Confirm it appears first (active-first ordering) in `jobs.list`.
     let active_list = rt
         .invoke(
-            CallerPrincipal::TouchUi,
+            CallerPrincipal::MaintainerCli,
             "jobs.list",
             json!({ "status": "running", "kind": "character.create" }),
         )
         .await;
     assert!(active_list.ok, "{:?}", active_list.output);
     let all_list = rt
-        .invoke(CallerPrincipal::TouchUi, "jobs.list", json!({}))
+        .invoke(CallerPrincipal::MaintainerCli, "jobs.list", json!({}))
         .await;
     assert_eq!(all_list.output["active_count"], 1);
     assert_eq!(all_list.output["jobs"][0]["job_id"], cancel_id);
 
-    // Cancel via voice wire alias `jobs_cancel`.
+    // Cancel via the legacy wire alias `jobs_cancel`.
+    let denied = rt.invoke(CallerPrincipal::FamilyVoice, "jobs_cancel", json!({"job_id": cancel_id})).await;
+    assert!(!denied.ok);
     let cancelled = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "jobs_cancel",
             json!({ "job_id": cancel_id }),
         )
@@ -1648,7 +1652,7 @@ async fn youtube_invidious_device_flow_and_single_mixer_with_mock_server() {
     assert!(s1.ok);
     assert!(rt.ctx.sounds.active_decoded_bytes() > 0);
 
-    // Search via voice wire alias `youtube_search` -> selects 16:9 thumbnail.
+    // Search via the legacy wire alias `youtube_search` -> selects 16:9 thumbnail.
     let search = rt
         .invoke(
             CallerPrincipal::FamilyVoice,

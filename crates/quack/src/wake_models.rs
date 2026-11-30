@@ -547,13 +547,20 @@ pub fn discover_stop_models(
         );
     }
 
-    // 4. System-wide stopwords directory beside `characters/` or in `/opt/quack/stopwords`.
-    if let Some(opt_root) = character_dir.parent().and_then(|p| p.parent()) {
-        scan_dir(&opt_root.join("stopwords"), true, &mut seen, &mut out);
+    // 4. Standalone system stop words. The current install can omit every character kit.
+    for install_root in [
+        characters_dir.parent(),
+        character_dir.parent().and_then(Path::parent),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        scan_dir(&install_root.join("stopwords"), true, &mut seen, &mut out);
     }
     for system_dir in [
         Path::new("/opt/quack/stopwords"),
         Path::new("/opt/home-companion/stopwords"),
+        Path::new("/usr/share/quack/stopwords"),
     ] {
         if system_dir.is_dir() {
             scan_dir(system_dir, true, &mut seen, &mut out);
@@ -561,10 +568,9 @@ pub fn discover_stop_models(
     }
 
     // 5. Repo dev-tree fallback when running with a custom/temporary character dir.
-    let repo_stop = character::repo_characters().join("alfred").join("stopword");
-    if repo_stop.is_dir() {
-        scan_dir(&repo_stop, true, &mut seen, &mut out);
-    }
+    let repo_characters = character::repo_characters();
+    scan_dir(&repo_characters.join("../wakewords/en"), true, &mut seen, &mut out);
+    scan_dir(&repo_characters.join("alfred/stopword"), true, &mut seen, &mut out);
 
     let mut active_langs: HashSet<String> = spoken_languages
         .iter()

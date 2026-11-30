@@ -317,7 +317,11 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
     assert_eq!(mock_session.commit_count(), 1);
     assert_eq!(outcome.tool_calls.len(), 5, "all 5 scripted tool calls must run");
     for tc in &outcome.tool_calls {
-        assert!(tc.ok, "tool {} failed: {}", tc.tool, tc.output);
+        if tc.tool == "character.set" {
+            assert_eq!(tc.output["code"], "quack.policy.principal_denied");
+        } else {
+            assert!(tc.ok, "tool {} failed", tc.tool);
+        }
     }
     assert_eq!(
         mock_session.tool_responses().len(),
@@ -344,8 +348,7 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
     Screen::set_state(screen, "home");
     controller.sync_runtime_to_screen(screen, Some(&mut switcher));
 
-    assert_eq!(screen.get_character_id(), "alex");
-    assert!(screen.get_character_visible());
+    assert!(!screen.get_character_visible());
     assert_eq!(
         screen.get_clock_face(),
         "minimal",

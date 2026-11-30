@@ -32,6 +32,8 @@ export component QuackSettingsPage inherits Rectangle {
     in property <bool> orientation-sensor-available: true;
     callback orientation-mode-changed(string);
     callback open-wake-words();
+    in property <string> conversations-label: "Conversations";
+    callback open-conversations();
     in property <string> ha-status: "Connected";
     in property <string> youtube-status: "TV code";
     in property <string> calendar-status: "Linked";
@@ -72,7 +74,7 @@ export component QuackSettingsPage inherits Rectangle {
     property <length> col-w: root.portrait ? root.width - root.side-pad * 2
         : (root.width - root.side-pad * 2 - root.col-gap) / 2;
     property <length> left-panel-h: 344px;
-    property <length> right-panel-h: 320px + (root.camera-available ? 79px : 0px);
+    property <length> right-panel-h: 396px + (root.camera-available ? 79px : 0px);
     property <length> restart-row-y: 28px + (root.portrait
         ? root.left-panel-h + 24px + 28px + root.right-panel-h
         : max(root.left-panel-h, root.right-panel-h)) + 20px;
@@ -742,6 +744,48 @@ export component QuackSettingsPage inherits Rectangle {
                     still: root.still;
                     toggled(allow) => {
                         root.camera-allow-changed(allow);
+                    }
+                }
+            }
+            Rectangle {
+                x: 20px;
+                y: parent.height - 76px;
+                width: parent.width - 40px;
+                height: 1px;
+                background: Theme.line;
+            }
+
+            Rectangle {
+                y: parent.height - self.height;
+                width: parent.width;
+                height: 75px;
+                background: conversations-touch.pressed ? Theme.surface-2 : transparent;
+                Text {
+                    x: 20px;
+                    width: parent.width - 72px;
+                    height: parent.height;
+                    text: root.conversations-label;
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Icon {
+                    x: parent.width - 36px;
+                    y: (parent.height - 18px) / 2;
+                    width: 18px;
+                    height: 18px;
+                    source: Icons.chevron-right-28;
+                    color: Theme.text-3;
+                }
+                conversations-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: root.conversations-label;
+                    accessible-action-default => { root.open-conversations(); }
+                    clicked => {
+                        Feedback.tap();
+                        root.open-conversations();
                     }
                 }
             }

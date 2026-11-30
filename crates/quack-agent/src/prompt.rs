@@ -25,6 +25,29 @@ Keep spoken answers concise, warm, and natural. Never invent device states—use
 pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
 - If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`).\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
+- When asked what sound an animal, vehicle, or object makes, call `sounds` with `action: \"play\"` and the English `subject` (e.g. `subject: \"duck\"`).\n\
+- For sound playback, wait until the tool results are final. Say at most one brief 2–4 word lead-in, then let the device play the effect. NEVER imitate the sound yourself.\n\
+- On a Sounds `cache_miss`, use the existing `create_job` if present. If absent, call `sounds` with `action: \"create\"` before speaking. Acknowledge generation once and let the device play when ready.\n\
+- For \"again\" call `sounds(action=\"replay\")`; for \"a different one\" call `sounds(action=\"different\")`; to dismiss the sound screen call `sounds(action=\"close\")`.\n\
+- For interactive quizzes, kid mini-games, illustrated stories, or visual diagrams, call `canvas_show`. Once a canvas is open, steer it live in <50 ms with `canvas_interact` (`select_answer`, `next_round`, `show_hint`, `replay_sound`, `flip_card`, `choose_branch`, or custom commands listed in `# Live Device State`) and dismiss with `canvas_close` or `media_stop`.\n\
+- Call `conversation_end` ONLY when the user says goodbye, \"that's all\", or clearly finishes the conversation — otherwise stay ready for natural follow-up turns.\n\
+- When asked for a timer, call `timer` with `action: \"set\"` and `duration_secs`.\n\
+- For music requests, call `music` (`play`, `pause`, `resume`, `next`, `previous`, `stop`, `lyrics`). For YouTube call `youtube`. For cameras call `cameras`. For the photo screen saver call `photos`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if `home_control` is available), call `home_control` (`action: \"set\"` or `\"scene\"`) with the exact `entity_id` from the Home Integration list. Call `home_control(action=\"list\")` if unsure.\n\
+- For volume, brightness, Focus (`off`, `do_not_disturb`, `sleep`), or undo, call `device_control`.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep every reply, story, game, search, and generated image, canvas, or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
+- For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n";
+
+/// Earlier shipped defaults of `voice_rules.md`. A file still byte-identical to one of these was
+/// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
+const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+    "\
+- Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
+- If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
 - Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `character`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`).\n\
 - When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
 - When asked what sound an animal, vehicle, or object makes, call `sounds` with `action: \"play\"` and the English `subject` (e.g. `subject: \"duck\"`).\n\
@@ -40,11 +63,7 @@ pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
 - Keep every reply, story, game, search, and generated image, canvas, or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
 - For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n\
-- Keep replies brief (1-2 sentences) so audio feels snappy.\n";
-
-/// Earlier shipped defaults of `voice_rules.md`. A file still byte-identical to one of these was
-/// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
-const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n",
     "\
 - Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
 - Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `character`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`).\n\
@@ -295,14 +314,6 @@ pub struct PromptContextSnapshot {
     pub local_time: String,
     pub active_app: String,
     pub clock_face: String,
-    pub active_character: String,
-    /// Dedicated Assistant Lead character ID (voice & persona). Empty falls back to `active_character`.
-    #[serde(default)]
-    pub lead_character: String,
-    /// Active character's spoken persona brief (`characters/<lead>/persona.md`), if present.
-    #[serde(default)]
-    pub lead_character_persona: Option<String>,
-    pub character_visible: bool,
     pub focus_mode: FocusMode,
     pub muted: bool,
     pub active_sound: Option<String>,
@@ -373,27 +384,9 @@ impl PromptAssembler {
         let spoken_names = locale.spoken_language_display_names().join(", ");
         let spoken_codes = locale.spoken_languages.join(", ");
 
-        let lead_char = if snapshot.lead_character.trim().is_empty() {
-            snapshot.active_character.as_str()
-        } else {
-            snapshot.lead_character.as_str()
-        };
-
         let mut out = String::new();
         out.push_str("# Persona\n");
         out.push_str(persona.trim());
-        if let Some(char_persona) = snapshot
-            .lead_character_persona
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.push_str(&format!(
-                "\n\n## Lead Character ({})\n{}",
-                sanitize_text(lead_char, 64),
-                char_persona,
-            ));
-        }
         out.push_str("\n\n# Language & Locale\n");
         out.push_str(&format!(
             "- ui_language: {}\n- spoken_languages: {} ({})\n- follow_spoken_language: {}\n",
@@ -431,13 +424,10 @@ impl PromptAssembler {
         out.push_str("\n\n# Family Safety\n- This is a shared family countertop display used around children. Keep all spoken replies, stories, searches, and generated visuals/audio strictly family-safe (G/PG): never generate, describe, depict, or search for nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous/illegal instructions. If asked, decline calmly in one brief sentence.");
         out.push_str("\n\n# Live Device State\n");
         out.push_str(&format!(
-            "- session_started_at: {} (call `clock_now` for exact current local date/time)\n- active_app: {}\n- clock_face: {}\n- active_character: {} (visible={})\n- lead_character: {}\n- focus_mode: {}\n- muted: {}\n",
+            "- session_started_at: {} (call `clock_now` for exact current local date/time)\n- active_app: {}\n- clock_face: {}\n- focus_mode: {}\n- muted: {}\n",
             sanitize_text(&snapshot.local_time, 64),
             sanitize_text(&snapshot.active_app, 64),
             sanitize_text(&snapshot.clock_face, 64),
-            sanitize_text(&snapshot.active_character, 64),
-            snapshot.character_visible,
-            sanitize_text(lead_char, 64),
             snapshot.focus_mode.as_str(),
             snapshot.muted,
         ));
@@ -534,10 +524,6 @@ mod tests {
             local_time: "2026-11-24T21:00:00Z".into(),
             active_app: "clock".into(),
             clock_face: "mint_light".into(),
-            active_character: "alfred".into(),
-            lead_character: "alfred".into(),
-            lead_character_persona: None,
-            character_visible: false,
             focus_mode: FocusMode::Off,
             muted: false,
             active_sound: None,
@@ -571,16 +557,13 @@ mod tests {
             follow_spoken_language: true,
         };
         multi.wake_language_hint = Some("he".into());
-        multi.lead_character = "bramble".into();
-        multi.lead_character_persona =
-            Some("You are Bramble, a gentle woodland storyteller.".into());
         let multi_prompt = assembler.assemble(&multi, &mem, None);
         assert!(multi_prompt.contains("English, Hebrew (עברית), Russian (Русский)"));
         assert!(multi_prompt.contains("wake_language_hint: Hebrew (עברית) (he)"));
         assert!(multi_prompt.contains("[en, he, ru]"));
-        assert!(multi_prompt.contains("## Lead Character (bramble)"));
-        assert!(multi_prompt.contains("You are Bramble, a gentle woodland storyteller."));
-        assert!(multi_prompt.contains("- lead_character: bramble"));
+        assert!(!multi_prompt.contains("lead_character:"));
+        assert!(!multi_prompt.contains("active_character:"));
+        assert!(!multi_prompt.contains("## Lead Character"));
     }
 
     #[test]

@@ -169,7 +169,7 @@ pub fn spawn(
 /// Pluggable multi-slot wake thread: runs up to 4 concurrent `microWakeWord v2`
 /// and/or `Rustpotter` wake words via [`wakeword::WakeManager`], runs a multi-engine
 /// stop-word [`wakeword::WakeManager`] (`microWakeWord v2` + `Rustpotter`) only while
-/// ringing/speaking/thinking/noticing, supports zero-restart atomic slot swaps, and routes
+/// timer or alarm ringing, supports zero-restart atomic slot swaps, and routes
 /// `MicMode::Enroll` frames non-blockingly to the on-device enrollment worker.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_manager(
@@ -274,7 +274,7 @@ pub fn spawn_manager(
                     }
                 }
 
-                // Local stop words (microWakeWord v2 + Rustpotter) only while ringing/speaking/thinking/noticing.
+                // Local stop words (microWakeWord v2 + Rustpotter) only while ringing.
                 let stop_on = mic.stop_listening() && mic.mode() == MicMode::Wake;
                 let mut gone = false;
                 let mut stop_fired = false;

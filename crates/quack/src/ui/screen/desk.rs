@@ -641,10 +641,6 @@ impl<S: Screen> Ui<S> {
                     true,
                 )
             }),
-            answer: d
-                .last_answer
-                .as_ref()
-                .map(|(a, _)| (w("last_answer"), a.clone())),
         };
         let picked = cards::pick_n(&alive, &cw, self.max_cards());
         *self.card_kinds.borrow_mut() = picked.iter().map(|c| c.kind).collect();
@@ -865,17 +861,6 @@ impl<S: Screen> Ui<S> {
             Some(house::next_hour(now, local_offset(now), end) as u64)
         };
         self.send(UiEvent::DoNotDisturb(until));
-    }
-
-    /// The end of a conversation: a sentence heard without an answer is kept too.
-    pub(super) fn end_exchange(&self) {
-        let heard = std::mem::take(&mut self.desk.borrow_mut().heard);
-        if !heard.trim().is_empty() {
-            self.history
-                .borrow_mut()
-                .push(now_unix() as i64, BRAIN, &heard, "");
-            self.refresh_chat();
-        }
     }
 
     /// A timer cancelled or an alarm deleted by touch: hidden at once, really gone after

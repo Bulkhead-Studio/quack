@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 static MIRROR_FRAMES_DRAWN: AtomicU64 = AtomicU64::new(0);
@@ -982,6 +982,7 @@ pub struct ScriptedVoice {
     input: mpsc::UnboundedSender<VoiceEvent>,
     events: Mutex<mpsc::UnboundedReceiver<VoiceEvent>>,
     responses: std::sync::Mutex<Vec<(String, Value)>>,
+    prompt_count: AtomicUsize,
     closed: AtomicBool,
 }
 
@@ -992,6 +993,7 @@ impl Default for ScriptedVoice {
             input,
             events: Mutex::new(events),
             responses: std::sync::Mutex::default(),
+            prompt_count: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
         }
     }
@@ -1004,6 +1006,10 @@ impl ScriptedVoice {
 
     pub fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn prompt_count(&self) -> usize {
+        self.prompt_count.load(Ordering::Relaxed)
     }
 
     pub fn responses(&self) -> Vec<(String, Value)> {
@@ -1041,6 +1047,7 @@ impl VoiceSession for ScriptedVoice {
         Ok(())
     }
     async fn send_text(&self, _: &str) -> Result<(), String> {
+        self.prompt_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
     async fn interrupt(&self) -> Result<(), String> {

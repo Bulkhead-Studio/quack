@@ -89,6 +89,7 @@ export global CasaBridge {
 
 export component CasaScreen inherits Rectangle {
     in property <string> character-name;
+    in property <bool> show-avatar: true;
     // The character's layout for the notice and the first load: its poses, drawn like the stage.
     in property <image> stage-pose;
     in property <image> error-pose;
@@ -155,7 +156,7 @@ export component CasaScreen inherits Rectangle {
             height: parent.height;
             background: root.stage-background;
             TouchArea { }
-            Image {
+            if root.show-avatar: Image {
                 property <image> p: root.notice ? root.error-pose : root.stage-pose;
                 x: root.stage-cx - self.width / 2;
                 y: root.stage-top;
@@ -424,7 +425,7 @@ export component CasaScreen inherits Rectangle {
                         border-radius: 24px;
                         clip: true;
                         background: Theme.bg;
-                        Image {
+                        if root.show-avatar: Image {
                             width: parent.width;
                             height: parent.height;
                             source: CasaBridge.face;

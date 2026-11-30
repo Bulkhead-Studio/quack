@@ -441,3 +441,90 @@ fn immediate_brightness_writes_hardware_and_bypasses_night_clamp_and_night_toggl
     drop(ui);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn live_dialogue_only_records_settled_exchanges_and_rejects_stale_sessions() {
+    let mut dialogue = LiveDialogue::default();
+    assert_eq!(dialogue.update(1, DialogueUpdate::Start), None);
+    assert_eq!(dialogue.update(1, DialogueUpdate::Heard("First question".into())), None);
+    assert_eq!(dialogue.update(1, DialogueUpdate::Answer("Wrong answer".into())), None);
+    assert_eq!(dialogue.rows(), [
+        ("user".into(), "First question".into()),
+        ("character".into(), "Wrong answer".into()),
+    ]);
+    assert_eq!(dialogue.update(1, DialogueUpdate::Clear), None);
+    assert!(dialogue.rows().is_empty());
+
+    assert_eq!(dialogue.update(1, DialogueUpdate::Heard("New question".into())), None);
+    assert_eq!(dialogue.update(1, DialogueUpdate::Answer("Right".into())), None);
+    let finalized = ("New question".to_string(), "Right answer".to_string());
+    assert_eq!(dialogue.update(1, DialogueUpdate::Complete {
+        heard: finalized.0.clone(),
+        answer: finalized.1.clone(),
+        playback_pending: false,
+    }), Some(finalized));
+    assert!(dialogue.heard.is_empty() && dialogue.answer.is_empty());
+    assert_eq!(dialogue.rows(), [
+        ("user".into(), "New question".into()),
+        ("character".into(), "Right answer".into()),
+    ]);
+
+    dialogue.update(2, DialogueUpdate::Start);
+    assert_eq!(dialogue.update(1, DialogueUpdate::Complete {
+        heard: "Stale question".into(),
+        answer: "Stale answer".into(),
+        playback_pending: false,
+    }), None);
+    assert!(dialogue.rows().is_empty());
+}
+
+#[test]
+fn live_dialogue_keeps_the_most_recent_exchanges_in_role_order() {
+    let mut dialogue = LiveDialogue::default();
+    dialogue.update(1, DialogueUpdate::Start);
+    for i in 0..=LIVE_DIALOGUE_EXCHANGES {
+        dialogue.update(1, DialogueUpdate::Complete {
+            heard: format!("Question {i}"),
+            answer: format!("Answer {i}"),
+            playback_pending: false,
+        });
+    }
+    let rows = dialogue.rows();
+    assert_eq!(rows.len(), 2 * LIVE_DIALOGUE_EXCHANGES);
+    assert_eq!(rows[0], ("user".into(), "Question 1".into()));
+    assert_eq!(rows[1], ("character".into(), "Answer 1".into()));
+    assert_eq!(rows.last().unwrap(), &("character".into(), format!("Answer {LIVE_DIALOGUE_EXCHANGES}")));
+}
+
+
+#[test]
+fn live_dialogue_playback_settlement_and_hard_stop_respect_active_caption() {
+    let mut dialogue = LiveDialogue::default();
+    dialogue.update(1, DialogueUpdate::Start);
+    dialogue.update(1, DialogueUpdate::Complete {
+        heard: "First prompt".into(),
+        answer: "First reply".into(),
+        playback_pending: true,
+    });
+    assert_eq!(dialogue.caption(), ("First prompt", "First reply"));
+    assert_eq!(dialogue.rows().len(), 2, "playback preview must not duplicate thread rows");
+
+    dialogue.update(1, DialogueUpdate::Heard("Next prompt".into()));
+    assert_eq!(dialogue.caption(), ("Next prompt", ""));
+    dialogue.update(1, DialogueUpdate::PlaybackSettled);
+    assert_eq!(dialogue.caption(), ("Next prompt", ""));
+    assert_eq!(dialogue.rows(), [
+        ("user".into(), "First prompt".into()),
+        ("character".into(), "First reply".into()),
+        ("user".into(), "Next prompt".into()),
+    ]);
+
+    dialogue.end();
+    assert_eq!(dialogue.caption(), ("", ""));
+    assert_eq!(dialogue.update(1, DialogueUpdate::Complete {
+        heard: "Next prompt".into(),
+        answer: "Late reply".into(),
+        playback_pending: false,
+    }), None);
+    assert_eq!(dialogue.rows().len(), 2);
+}

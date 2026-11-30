@@ -174,13 +174,13 @@ impl Settings {
         self.save_logged("night", n.into());
     }
 
-    /// Settings → "Salva le conversazioni" (history.rs); on by default.
+    /// Saving verbatim exchanges requires an explicit choice on this device.
     pub fn keep_conversations(&self) -> bool {
-        self.flag("keep_conversations").unwrap_or(true)
+        self.flag("keep_conversations").unwrap_or(false)
     }
 
-    pub fn save_keep_conversations(&self, keep: bool) {
-        self.save_logged("keep_conversations", keep.into());
+    pub fn save_keep_conversations(&self, keep: bool) -> std::io::Result<()> {
+        self.save("keep_conversations", keep.into())
     }
 
     /// Settings → Screen → "Home compatta": the clock higher and four cards; off by default.
@@ -327,6 +327,9 @@ impl Settings {
     }
 
     fn save(&self, key: &str, value: toml::Value) -> std::io::Result<()> {
+        // UI, audio and history workers share this read-modify-write file.
+        static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _write = WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut table: toml::Table = std::fs::read_to_string(&self.path)
             .ok()
             .and_then(|t| toml::from_str(&t).ok())
@@ -453,8 +456,10 @@ mod tests {
         assert_eq!(s.night(), (true, 23, 7));
         s.save_night(false, 22, 6);
         assert_eq!(s.night(), (false, 22, 6));
-        assert!(s.keep_conversations());
-        s.save_keep_conversations(false);
+        assert!(!s.keep_conversations());
+        s.save_keep_conversations(true).unwrap();
+        assert!(Settings::in_dir(&dir).keep_conversations());
+        s.save_keep_conversations(false).unwrap();
         assert!(!s.keep_conversations());
         assert!(!s.setup_later());
         s.save_setup_later();

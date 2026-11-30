@@ -21,6 +21,7 @@ use quack::ui::screen::{ScreenOptions, Ui, UiOptions, save_png};
 use quack::ui::sw::CompanionWindow;
 use quack::volume::{Curve, Output, Volume};
 use quack_agent::policy::CallerPrincipal;
+use quack_agent::sounds_pipeline::AudioProvider;
 use quack_agent::state::{HomeAdapter, HomeEntity, SoundPackEntry};
 use quack_agent::tools::QuackRuntimeConfig;
 use serde_json::{Value, json};
@@ -183,6 +184,18 @@ impl Appliance {
     }
 
     pub fn new_with_home(home: Option<Arc<dyn HomeAdapter>>, focus_entity: &str) -> Self {
+        Self::with_fixtures(home, focus_entity, None)
+    }
+
+    pub fn new_with_sound_audio(audio: Arc<dyn AudioProvider>) -> Self {
+        Self::with_fixtures(None, "", Some(audio))
+    }
+
+    fn with_fixtures(
+        home: Option<Arc<dyn HomeAdapter>>,
+        focus_entity: &str,
+        audio: Option<Arc<dyn AudioProvider>>,
+    ) -> Self {
         let with_home = home.is_some();
         let scratch = Scratch::new();
         let chars = scratch.0.join("characters");
@@ -194,6 +207,7 @@ impl Appliance {
         let mut runtime = QuackRuntimeConfig::new(scratch.0.join("runtime"));
         runtime.characters_dir = Some(chars);
         runtime.home_adapter = home;
+        runtime.audio_provider = audio;
         cfg.quack.focus.ha_entity = focus_entity.into();
         let controller =
             QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
@@ -242,8 +256,6 @@ impl Appliance {
             core_tx.clone(),
         )
         .unwrap();
-        ui.apply(UiCommand::Heard(String::new()));
-        ui.apply(UiCommand::Answer(String::new()));
         ui.show(quack::core::Phase::Home);
         ui.tick_clock();
 

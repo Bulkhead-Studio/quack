@@ -75,6 +75,13 @@ for file in okay_nabu.json okay_nabu.tflite; do
     install -m 0644 "crates/wakeword/fixtures/okay_nabu/$file" "$STAGE/opt/wakewords/$file"
 done
 install -m 0644 crates/wakeword/fixtures/okay_nabu/LICENSE "$STAGE/opt/wakewords/LICENSE-okay-nabu"
+mkdir -p "$STAGE/opt/stopwords"
+for file in stop.json stop.tflite LICENSE-stop; do
+    install -m 0644 "wakewords/en/$file" "$STAGE/opt/stopwords/$file"
+    if [ -d "$STAGE/opt/characters/alfred/stopword" ]; then
+        ln -s "../../../stopwords/$file" "$STAGE/opt/characters/alfred/stopword/$file"
+    fi
+done
 cp packaging/quack.service packaging/quack-web.service \
     packaging/quack.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
     packaging/99-quack-backlight.rules packaging/quack-audio-reboot.sh \
@@ -93,10 +100,11 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/build-uxplay.s
     echo
     echo "quack itself is GPL-3.0-or-later (LICENSE); the built-in characters (alfred, bramble, truffle, tumble) are CC0-1.0 (opt/characters/*),"
     echo "except the wake and stop word models, whose licences are next to them (opt/characters/alfred/wakeword/LICENSE,"
-    echo "opt/characters/alfred/stopword/LICENSE-stop and README.md: \"basta\" and \"stop_alfred\" were trained with"
+    echo "opt/characters/alfred/stopword/README.md: \"basta\" and \"stop_alfred\" were trained with"
     echo "synthetic voices that include Piper voices under non-commercial licences)."
     echo
     echo "- opt/wakewords/okay_nabu.tflite: ESPHome micro-wake-word-models, Apache-2.0 (opt/wakewords/LICENSE-okay-nabu)."
+    echo "- opt/stopwords/stop.tflite: Kevin Ahrendt's Stop beta (https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop), Apache-2.0 (opt/stopwords/LICENSE-stop)."
     echo "- opt/airplay/uxplay: UxPlay 1.73.7 (https://github.com/FDH2/UxPlay, tag v1.73.7), GPL-3.0 (LICENSE), with"
     echo "  source/uxplay-1.73.7-home-companion.patch, built by source/build-uxplay.sh."
     echo "- TensorFlow Lite Micro, microfrontend, FlatBuffers (Apache-2.0) and KISS FFT (BSD-3-Clause) in

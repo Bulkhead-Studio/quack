@@ -73,8 +73,6 @@ pub enum UiEvent {
     AlarmToggle(u32, bool),
     /// Delete an alarm (after the 5 s chip).
     AlarmDelete(u32),
-    /// A due reminder is full screen (true) or not any more: the stop word acknowledges it.
-    Notice(bool),
     /// A tile of the control center: "airplay" or "mic" (the others are the screen's own).
     ControlTile(String),
     /// The control center's pause/play of AirPlay (a local mute: the sender keeps playing).
@@ -145,6 +143,8 @@ pub enum CoreEvent {
     /// Project Quack multi-turn voice: resume listening cleanly after a turn or Sound Pack
     /// completes, starting the follow-up idle timeout (~10 s).
     QuackVoiceResumeListening,
+    /// The provider interrupted playback. Retire any Sound Pack before listening again.
+    QuackVoiceInterrupted,
     /// Project Quack Sound Pack playback started on `SourceId`; when `AudioEvent::Finished`
     /// fires for this source during an active voice session, Core resumes follow-up listening.
     QuackSoundStarted(SourceId),
@@ -155,10 +155,7 @@ pub enum CoreEvent {
         title: String,
     },
     /// Project Quack direct-voice turn finished cleanly or with an error.
-    QuackVoiceDone {
-        ok: bool,
-        error: Option<String>,
-    },
+    QuackVoiceDone { ok: bool },
     /// SIGTERM/SIGINT, `--exit-after`, the window closed.
     Quit,
 }
@@ -210,12 +207,30 @@ impl Phase {
     }
 }
 
+/// Transcript updates scoped to a live voice session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DialogueUpdate {
+    Start,
+    Heard(String),
+    Answer(String),
+    /// The provider finished the exchange. Playback may still be draining.
+    Complete {
+        heard: String,
+        answer: String,
+        playback_pending: bool,
+    },
+    PlaybackSettled,
+    Clear,
+}
+
 /// What the core tells the screen (plain data: Slint objects stay on the UI thread).
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     View(Phase),
-    Heard(String),
-    Answer(String),
+    Dialogue {
+        session_id: u64,
+        update: DialogueUpdate,
+    },
     /// The timers, soonest first.
     Timers(Vec<TimerView>),
     /// The alarms, by time of day.
@@ -238,8 +253,6 @@ pub enum UiCommand {
     PackReady(String),
     /// Do-not-disturb expiration, or None when it is off.
     DoNotDisturb(Option<u64>),
-    /// "Stop" or "basta" over a due reminder: its OK.
-    NoticeStop,
     /// Whether local voice stop-word detection ("Stop" without wake word) is active.
     StopWordEnabled(bool),
     /// What AirPlay plays (None: nothing); `playing` false while paused or muted here.
@@ -475,8 +488,6 @@ pub struct Core {
     phase: Phase,
     bell: Option<SourceId>,
     ringing: Vec<String>,
-    /// A due reminder is full screen (UiEvent::Notice).
-    noticing: bool,
     error_until: Option<Instant>,
     listen_deadline: Option<Instant>,
     wave: VecDeque<f32>,
@@ -558,7 +569,6 @@ impl Core {
             phase: Phase::Home,
             bell: None,
             ringing: Vec::new(),
-            noticing: false,
             error_until: None,
             listen_deadline: None,
             wave: VecDeque::with_capacity(BARS),
@@ -766,6 +776,14 @@ impl Core {
                     self.resume_quack_listening();
                 }
             }
+            CoreEvent::QuackVoiceInterrupted => {
+                if self.quack_voice.is_some() {
+                    if let Some(source) = self.quack_active_sound.take() {
+                        self.d.player.stop(source);
+                    }
+                    self.resume_quack_listening();
+                }
+            }
             CoreEvent::QuackSoundStarted(source_id) => {
                 self.quack_active_sound = Some(source_id);
                 if self.quack_voice.is_some() {
@@ -788,7 +806,7 @@ impl Core {
                 }
                 self.quack_pending_ready.push_back((subject, title));
             }
-            CoreEvent::QuackVoiceDone { ok, error } => {
+            CoreEvent::QuackVoiceDone { ok } => {
                 self.quack_voice = None;
                 self.quack_mic_paused = false;
                 self.quack_followup = false;
@@ -796,10 +814,8 @@ impl Core {
                 self.d.mic.request_reset();
                 self.listen_deadline = None;
                 self.wave.clear();
-                if let Some(err) = error {
-                    log::warn!(event = "quack_voice_error", error = err.as_str(); "Project Quack direct voice error: {err}");
-                }
                 if !ok {
+                    log::warn!(event = "quack_voice_error"; "Direct voice session failed");
                     self.cue("error");
                     self.set_phase(Phase::Error);
                 } else {
@@ -887,8 +903,6 @@ impl Core {
             prev.cancel(&self.quack);
         }
         self.cue("wake");
-        self.ui(UiCommand::Heard(String::new()));
-        self.ui(UiCommand::Answer(String::new()));
         match self.quack.start_live_voice_turn(
             self.d.player.clone(),
             self.core_tx.clone(),
@@ -920,34 +934,22 @@ impl Core {
         }
     }
 
-    /// The stop word listens only while there is something to stop: an answer, a bell, a due
-    /// reminder on the screen.
+    /// The local detector only runs for a ringing timer or alarm.
     fn stop_wanted(&self, p: Phase) -> bool {
-        matches!(p, Phase::Thinking | Phase::Speaking | Phase::Ringing)
-            || (self.noticing && matches!(p, Phase::Home | Phase::Offline))
-    }
-
-    /// The stop word detector follows [`Self::stop_wanted`] now.
-    fn refresh_stop_listening(&self) {
-        self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
+        self.cfg.stop_word_enabled && p == Phase::Ringing
     }
 
     fn on_stop_word(&mut self, d: wakeword::Detection) {
-        log::info!(event = "stop_word", name = d.name.as_str(), probability = d.probability as f64, phase = self.phase.name(); "stop word {} ({:.3}) in {}", d.name, d.probability, self.phase.name());
-        match self.phase {
-            Phase::Ringing => {
-                log::info!(
-                    event = "bell_stopped",
-                    by = "stop_word",
-                    word = d.name.as_str();
-                    "bell stopped by voice stop word {}" , d.name
-                );
-                self.on_stop();
-            }
-            Phase::Thinking | Phase::Speaking => self.on_stop(),
-            Phase::Home | Phase::Offline if self.noticing => self.ui(UiCommand::NoticeStop),
-            _ => {}
+        if !self.stop_wanted(self.phase) || self.mic_muted || self.mic_switch_off {
+            return;
         }
+        log::info!(
+            event = "bell_stopped",
+            by = "stop_word",
+            word = d.name.as_str();
+            "bell stopped by voice stop word {}", d.name
+        );
+        self.stop_bell();
     }
 
     fn on_wake(&mut self, d: wakeword::Detection) {
@@ -1314,10 +1316,6 @@ impl Core {
                 self.d.alarms.set_on(id, on);
                 self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
             }
-            UiEvent::Notice(on) => {
-                self.noticing = on;
-                self.refresh_stop_listening();
-            }
             UiEvent::AlarmDelete(id) => {
                 self.d.alarms.remove(id);
                 self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
@@ -1413,8 +1411,6 @@ impl Core {
             self.d.mic.request_reset();
             self.listen_deadline = None;
             self.wave.clear();
-            self.ui(UiCommand::Heard(String::new()));
-            self.ui(UiCommand::Answer(String::new()));
             self.go_idle();
         }
     }
@@ -1428,8 +1424,6 @@ impl Core {
         if let Some(handle) = self.quack_voice.take() {
             handle.cancel(&self.quack);
             self.quack_mic_paused = false;
-            self.ui(UiCommand::Heard(String::new()));
-            self.ui(UiCommand::Answer(String::new()));
             self.go_idle();
             return;
         }
@@ -2054,6 +2048,14 @@ mod tests {
             core_tx,
         );
 
+        let idle_turn = quack.runtime().ctx.sessions.current_turn_id();
+        // Do not arm the local alarm detector for voice UI phases.
+        for phase in [Phase::Listening, Phase::Thinking, Phase::Speaking] {
+            core.set_phase(phase);
+            assert!(!mic.stop_listening(), "detector armed in {phase:?}");
+        }
+        core.set_phase(Phase::Home);
+
         // Schedule a voice/agent timer that is already due in `TimerStore`.
         let past_unix = now_unix() as i64 - 10;
         quack
@@ -2118,6 +2120,26 @@ mod tests {
         }));
         assert_eq!(core.phase, Phase::Home);
         assert!(!mic.stop_listening());
+
+        // With the microphone off, touch still stops a second bell.
+        core.on_mic_switch(false, false);
+        quack.runtime().ctx.timers
+            .set_at_unix(5, Some("Second timer".into()), past_unix)
+            .unwrap();
+        core.tick();
+        assert_eq!(core.phase, Phase::Ringing);
+        assert_eq!(mic.mode(), MicMode::Off);
+        core.handle(CoreEvent::StopWord(wakeword::Detection {
+            name: "stop".into(),
+            probability: 0.99,
+            at: Duration::from_secs(3),
+            at_samples: 48_000,
+        }));
+        assert_eq!(core.phase, Phase::Ringing, "ignore stale detections while muted");
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(core.quack_voice.is_none());
+        assert_eq!(quack.runtime().ctx.sessions.current_turn_id(), idle_turn);
     }
 
     #[cfg(feature = "qa")]
@@ -2136,7 +2158,10 @@ mod tests {
         let (ui, _commands) = std::sync::mpsc::channel();
         let mic = Arc::new(MicControl::default());
         let mut core = Core::new(
-            CoreConfig::default(),
+            CoreConfig {
+                stop_word_enabled: true,
+                ..Default::default()
+            },
             Deps {
                 player: audio::Player::headless(48_000),
                 ui,

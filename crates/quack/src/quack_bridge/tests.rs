@@ -1154,6 +1154,16 @@ mod voice_canvas_tests {
                 "confirmed": true
             }),
         });
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-canvas".into(),
+            name: "canvas_show".into(),
+            arguments: json!({ "pack_id": "builtin-guess-sound" }),
+        });
+        session.push(VoiceEvent::ToolCall {
+            call_id: String::new(),
+            name: "canvas_close".into(),
+            arguments: json!({}),
+        });
         session.push(VoiceEvent::GoAway { time_left_ms: Some(1500) });
         session.push(VoiceEvent::ToolCallCancelled(vec!["unused".into()]));
         session.push(VoiceEvent::OutputTranscript("Opening Guess the Sound!".into()));
@@ -1169,6 +1179,94 @@ mod voice_canvas_tests {
         assert_eq!(outcome.tool_calls[1].tool, "home.set");
         assert!(controller.runtime().ctx.canvas.snapshot().active);
         assert_eq!(session.tool_responses().len(), 2);
+    }
+
+    #[cfg(feature = "qa")]
+    struct GatedHomeAction {
+        home: quack_agent::state::MockHomeAdapter,
+        started: std::sync::mpsc::SyncSender<()>,
+        proceed: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    #[cfg(feature = "qa")]
+    impl HomeAdapter for GatedHomeAction {
+        fn list_entities(&self) -> Vec<HomeEntity> {
+            self.home.list_entities()
+        }
+
+        fn get_entity(&self, entity: &str) -> Option<HomeEntity> {
+            self.home.get_entity(entity)
+        }
+
+        fn set_entity(&self, entity: &str, action: &str, args: &Value) -> Result<HomeEntity, String> {
+            let _ = self.started.try_send(());
+            self.proceed.lock().unwrap().recv_timeout(Duration::from_secs(3))
+                .map_err(|e| e.to_string())?;
+            self.home.set_entity(entity, action, args)
+        }
+
+        fn activate_scene(&self, scene: &str) -> Result<HomeEntity, String> {
+            self.home.activate_scene(scene)
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn provider_caption_boundary_does_not_wait_for_an_old_tool() {
+        use crate::core::DialogueUpdate;
+
+        let dir = TestDir::new("live-caption-with-late-tool");
+        let cfg = test_config(&dir.0);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.0.clone());
+        rt_cfg.home_adapter = Some(Arc::new(GatedHomeAction {
+            home: quack_agent::state::MockHomeAdapter::sample_household(),
+            started: started_tx,
+            proceed: Mutex::new(proceed_rx),
+        }));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push(VoiceEvent::InputTranscriptComplete(Some("First question".into())));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "late-home".into(),
+            name: "home_control".into(),
+            arguments: json!({ "action": "set", "entity_id": "light.kitchen", "command": "off" }),
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        session.push(VoiceEvent::OutputTranscript("First reply".into()));
+        session.push(VoiceEvent::TurnComplete);
+        session.push(VoiceEvent::InputTranscriptComplete(Some("Second question".into())));
+
+        let mut first_complete = false;
+        loop {
+            match ui_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                UiCommand::Dialogue {
+                    update: DialogueUpdate::Complete { heard, answer, .. },
+                    ..
+                } => {
+                    assert_eq!((heard.as_str(), answer.as_str()), ("First question", "First reply"));
+                    first_complete = true;
+                }
+                UiCommand::Dialogue {
+                    update: DialogueUpdate::Heard(heard),
+                    ..
+                } if heard == "Second question" => break,
+                _ => {}
+            }
+        }
+        assert!(first_complete, "provider completion must precede the next transcript");
+        assert!(session.tool_responses().is_empty());
+        proceed_tx.send(()).unwrap();
+        handle.cancel(&controller);
     }
 
     #[cfg(feature = "qa")]
@@ -1465,6 +1563,118 @@ mod voice_canvas_tests {
 
     #[cfg(feature = "qa")]
     #[test]
+    fn live_voice_caption_clears_when_a_silent_turn_settles() {
+        let dir = TestDir::new("live-caption-settle");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        session.push(VoiceEvent::InputTranscript("Wrong input".into()));
+        session.push(VoiceEvent::InputTranscriptComplete(Some("Final input".into())));
+        session.push(VoiceEvent::TextDelta("Wrong caption".into()));
+        session.push(VoiceEvent::OutputTranscript("Final ".into()));
+        session.push(VoiceEvent::OutputTranscript("answer".into()));
+        session.push(VoiceEvent::TurnComplete);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, None)
+            .unwrap();
+
+        while !matches!(
+            core_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CoreEvent::QuackVoiceResumeListening
+        ) {}
+        use crate::core::DialogueUpdate;
+        let updates: Vec<_> = ui_rx
+            .try_iter()
+            .filter_map(|command| match command {
+                UiCommand::Dialogue { update, .. } => Some(update),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            [
+                DialogueUpdate::Start,
+                DialogueUpdate::Heard("Wrong input".into()),
+                DialogueUpdate::Heard("Final input".into()),
+                DialogueUpdate::Answer("Final ".into()),
+                DialogueUpdate::Answer("Final answer".into()),
+                DialogueUpdate::Complete {
+                    heard: "Final input".into(),
+                    answer: "Final answer".into(),
+                    playback_pending: false,
+                },
+            ]
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_caption_preserves_next_input_during_previous_audio_drain() {
+        use crate::core::DialogueUpdate;
+        let dir = TestDir::new("live-caption-overlap");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        session.push(VoiceEvent::InputTranscriptComplete(Some("First prompt".into())));
+        session.push(VoiceEvent::OutputTranscript("First reply".into()));
+        session.push(VoiceEvent::AudioPcm24k(vec![0; 4_800]));
+        session.push(VoiceEvent::TurnComplete);
+        session.push(VoiceEvent::InputTranscript("Next prompt".into()));
+        session.push(VoiceEvent::InputTranscriptComplete(None));
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        let next_update = || loop {
+            if let UiCommand::Dialogue { update, .. } =
+                ui_rx.recv_timeout(Duration::from_secs(1)).unwrap()
+            {
+                break update;
+            }
+        };
+        assert_eq!(next_update(), DialogueUpdate::Start);
+        assert_eq!(next_update(), DialogueUpdate::Heard("First prompt".into()));
+        assert_eq!(next_update(), DialogueUpdate::Answer("First reply".into()));
+        assert_eq!(next_update(), DialogueUpdate::Complete {
+            heard: "First prompt".into(),
+            answer: "First reply".into(),
+            playback_pending: true,
+        });
+        assert_eq!(next_update(), DialogueUpdate::Heard("Next prompt".into()));
+
+        // The headless clock holds the first reply open until we render it.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            player.render_frames(4_800, 2);
+            if let Ok(UiCommand::Dialogue { update: DialogueUpdate::PlaybackSettled, .. }) =
+                ui_rx.recv_timeout(Duration::from_millis(10))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "previous playback did not settle");
+        }
+        session.push(VoiceEvent::OutputTranscript("Next reply".into()));
+        session.push(VoiceEvent::TurnComplete);
+        assert_eq!(next_update(), DialogueUpdate::Answer("Next reply".into()));
+        assert_eq!(next_update(), DialogueUpdate::Complete {
+            heard: "Next prompt".into(),
+            answer: "Next reply".into(),
+            playback_pending: false,
+        });
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
     fn live_voice_turn_interrupted_flushes_audio_and_keeps_session_open_for_barge_in_reply() {
         let dir = TestDir::new("live-barge-in-duplex");
         let cfg = test_config(&dir.0);
@@ -1500,7 +1710,7 @@ mod voice_canvas_tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut saw_resume = false;
         while Instant::now() < deadline {
-            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceResumeListening)) {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceInterrupted)) {
                 saw_resume = true;
                 break;
             }

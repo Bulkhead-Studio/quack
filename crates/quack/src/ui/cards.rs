@@ -10,8 +10,7 @@
 //! reopens the mirrored screen), (3) timers, soonest first (at most two; more become one
 //! "+N timer" card that opens the timers page), (4) the next alarm within a day (it opens the
 //! timers and alarms page), (5) the next reminder of home-companion-brain (it opens
-//! Ricordi), (6) the shopping list, (7) what plays, (8) the last long answer for a few minutes
-//! (it opens Conversazioni). Nothing alive: no cards, the invitation shows.
+//! Ricordi), (6) the shopping list, (7) what plays. With no active cards, the invitation shows.
 
 use std::time::{Duration, Instant};
 
@@ -23,8 +22,6 @@ pub const MAX_CARDS: usize = 3;
 /// The compact home (Settings → Screen): the clock higher, one card more.
 pub const MAX_CARDS_COMPACT: usize = 4;
 pub const MAX_TIMER_CARDS: usize = 2;
-/// An answer longer than this does not fit Alfred's five lines: it gets a card.
-pub const LONG_ANSWER: usize = 160;
 
 /// What may become a card.
 #[derive(Debug, Default)]
@@ -54,8 +51,6 @@ pub struct Alive<'a> {
     pub shopping: Option<(String, String)>,
     /// (title, "artist · source", playing).
     pub music: Option<(String, String, bool)>,
-    /// (title, the answer) while it is recent.
-    pub answer: Option<(String, String)>,
 }
 
 /// The words the cards need: "{i} of {n}" for messages, "+{n} timers", "Paused".
@@ -149,9 +144,6 @@ pub fn pick_n(a: &Alive, w: &CardWords, max: usize) -> Vec<CardView> {
         let mut c = card("music", t, x);
         c.paused = !playing;
         out.push(c);
-    }
-    if let Some((t, x)) = &a.answer {
-        out.push(card("answer", t, x));
     }
     out.truncate(max);
     out
@@ -384,7 +376,6 @@ mod tests {
             upcoming: None,
             shopping: None,
             music: Some(("Clair de lune".into(), "Debussy · AirPlay".into(), true)),
-            answer: None,
         };
         let c = pick(&a, &w);
         assert_eq!(kinds(&c), ["status", "reminder", "timer"]);
@@ -454,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn music_and_answer_come_last() {
+    fn music_card_reports_pause() {
         let (of, more) = words();
         let w = CardWords {
             of: &of,
@@ -463,11 +454,10 @@ mod tests {
         };
         let a = Alive {
             music: Some(("t".into(), "d".into(), false)),
-            answer: Some(("Ultima risposta".into(), "…".into())),
             ..Default::default()
         };
         let c = pick(&a, &w);
-        assert_eq!(kinds(&c), ["music", "answer"]);
+        assert_eq!(kinds(&c), ["music"]);
         assert!(c[0].paused);
     }
 

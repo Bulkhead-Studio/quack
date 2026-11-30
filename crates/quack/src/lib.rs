@@ -209,8 +209,7 @@ pub const STOP_WORD_REFRACTORY: std::time::Duration = std::time::Duration::from_
 pub const MAX_ACTIVE_STOP_WORDS: usize = 8;
 
 /// Builds the local multi-engine stop-word [`wakeword::WakeManager`] (`microWakeWord v2` +
-/// optional `Rustpotter` `.rpw` drop-ins) active only while ringing, speaking, thinking, or
-/// showing a due reminder.
+/// optional `Rustpotter` `.rpw` drop-ins) used for ringing timers and alarms.
 pub fn build_quack_stop_manager(cfg: &config::Config) -> Option<wakeword::WakeManager> {
     let models = wake_models::discover_stop_models(
         &cfg.state_dir(),

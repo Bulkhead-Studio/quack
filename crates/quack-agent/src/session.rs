@@ -127,6 +127,16 @@ impl SessionManager {
         self.presentation_id.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// Reserve the next presentation only if no intervening selection has taken over.
+    pub fn begin_presentation_if_current(&self, expected: u64) -> Option<u64> {
+        let next = expected.checked_add(1)?;
+        self.presentation_id
+            .compare_exchange(expected, next, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        self.touch_activity();
+        Some(next)
+    }
+
     /// Current active `presentation_id`.
     pub fn current_presentation_id(&self) -> u64 {
         self.presentation_id.load(Ordering::SeqCst)

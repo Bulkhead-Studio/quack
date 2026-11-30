@@ -8,7 +8,7 @@
 //! physical speaker. All PCM16 audio is read from / written to WAV files on disk and inspected
 //! programmatically (sample count, duration, RMS energy).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -251,6 +251,27 @@ impl VoiceEvent {
     /// as spoken captions.
     pub fn is_internal_text(&self) -> bool {
         matches!(self, Self::TextDelta(_))
+    }
+}
+
+const MAX_VOICE_TOOL_CALL_IDS: usize = 512;
+const MAX_VOICE_TOOL_CALL_ID_BYTES: usize = 256;
+
+/// Dispatch each valid call ID once per transport. At capacity, the caller
+/// must close the transport so eviction cannot make an old call executable.
+#[derive(Default)]
+pub struct VoiceToolCallIds(HashSet<String>);
+
+impl VoiceToolCallIds {
+    pub fn accept(&mut self, id: &str) -> Result<bool, &'static str> {
+        if id.is_empty() || id.len() > MAX_VOICE_TOOL_CALL_ID_BYTES || self.0.contains(id) {
+            return Ok(false);
+        }
+        if self.0.len() == MAX_VOICE_TOOL_CALL_IDS {
+            return Err("Voice provider tool call limit exceeded");
+        }
+        self.0.insert(id.to_owned());
+        Ok(true)
     }
 }
 
@@ -1587,8 +1608,10 @@ async fn execute_four_checks_with_backend(
     session.commit_audio().await?;
     *total_in_bytes += pcm_fixture.len();
 
+    let mut seen_tool_calls = VoiceToolCallIds::default();
     let t_en = run_single_live_turn(
         session.as_ref(),
+        &mut seen_tool_calls,
         runtime,
         "en_duck_pcm_and_tool",
         "en",
@@ -1605,6 +1628,7 @@ async fn execute_four_checks_with_backend(
     // Check (c1): Hebrew turn -> expects `home.set` (`light.kitchen`, `off`)
     let t_he = run_single_live_turn(
         session.as_ref(),
+        &mut seen_tool_calls,
         runtime,
         "he_kitchen_light_off",
         "he",
@@ -1621,6 +1645,7 @@ async fn execute_four_checks_with_backend(
     // Check (c2): Russian turn -> expects `timer.set` (`duration_secs: 180`)
     let t_ru = run_single_live_turn(
         session.as_ref(),
+        &mut seen_tool_calls,
         runtime,
         "ru_timer_3min",
         "ru",
@@ -1692,6 +1717,7 @@ async fn execute_four_checks_with_backend(
 #[allow(clippy::too_many_arguments)]
 async fn run_single_live_turn(
     session: &dyn VoiceSession,
+    seen_tool_calls: &mut VoiceToolCallIds,
     runtime: &Arc<QuackRuntime>,
     name: &str,
     lang: &str,
@@ -1735,6 +1761,14 @@ async fn run_single_live_turn(
                 name: tool_name,
                 arguments,
             })) => {
+                match seen_tool_calls.accept(&call_id) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        let _ = session.close().await;
+                        return Err(error.to_owned());
+                    }
+                }
                 if tool_call_ms.is_none() {
                     tool_call_ms = Some(start.elapsed().as_millis() as u64);
                 }
@@ -1816,6 +1850,20 @@ async fn run_single_live_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_call_ids_are_deduplicated_and_bounded_without_eviction() {
+        let mut seen = VoiceToolCallIds::default();
+        assert_eq!(seen.accept(""), Ok(false));
+        assert_eq!(seen.accept(&"x".repeat(MAX_VOICE_TOOL_CALL_ID_BYTES + 1)), Ok(false));
+        for id in 0..MAX_VOICE_TOOL_CALL_IDS {
+            assert_eq!(seen.accept(&id.to_string()), Ok(true));
+        }
+        assert_eq!(seen.accept("0"), Ok(false));
+        assert!(seen.accept("too-many-tool-calls").is_err());
+        assert_eq!(seen.accept("0"), Ok(false));
+    }
+
     use crate::sounds_pipeline::encode_solid_png;
     use tempfile::tempdir;
 
@@ -2042,7 +2090,7 @@ mod tests {
         let rt_no_ha = QuackRuntime::new(cfg).unwrap();
         let facade_defs = voice_tool_definitions(&rt_no_ha);
         let facade_metrics = crate::voice_facade::measure_tool_definitions(&facade_defs);
-        assert_eq!(facade_metrics.tool_count, 19);
+        assert_eq!(facade_metrics.tool_count, 18);
         assert!(
             facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
             "facade schema too large: {} > {}",
@@ -2057,7 +2105,6 @@ mod tests {
             "cameras",
             "photos",
             "timer",
-            "character",
             "device_control",
             "app_open",
             "weather",
@@ -2075,6 +2122,7 @@ mod tests {
                 "voice_tool_definitions missing '{required}'; got: {facade_names:?}"
             );
         }
+        assert!(!facade_names.contains(&"character"));
         assert!(!facade_names.contains(&"home_control"));
         assert!(!facade_names.contains(&"agent_turn"));
         assert!(!facade_names.contains(&"device_diagnostics"));
@@ -2088,10 +2136,6 @@ mod tests {
         let defs = granular_voice_tool_definitions(&rt_no_ha);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         for required in [
-            "character_list",
-            "character_set",
-            "character_set_enabled",
-            "character_create",
             "jobs_list",
             "jobs_cancel",
             "youtube_open",
@@ -2131,7 +2175,7 @@ mod tests {
         let cl = rt_no_ha
             .invoke(CallerPrincipal::FamilyVoice, "character_list", json!({}))
             .await;
-        assert!(cl.ok, "{:?}", cl.output);
+        assert!(!cl.ok);
         assert_eq!(cl.tool, "character.list");
 
         let cs = rt_no_ha
@@ -2141,9 +2185,9 @@ mod tests {
                 json!({ "id": "alfred", "visible": true }),
             )
             .await;
-        assert!(cs.ok, "{:?}", cs.output);
+        assert!(!cs.ok);
         assert_eq!(cs.tool, "character.set");
-        assert_eq!(cs.output["id"], "alfred");
+        assert_eq!(cs.output["code"], "quack.policy.principal_denied");
 
         let ss = rt_no_ha
             .invoke(
@@ -2203,7 +2247,7 @@ mod tests {
         let rt_ha = QuackRuntime::new(cfg_ha).unwrap();
         let ha_facade_defs = voice_tool_definitions(&rt_ha);
         let ha_facade_metrics = crate::voice_facade::measure_tool_definitions(&ha_facade_defs);
-        assert_eq!(ha_facade_metrics.tool_count, 20);
+        assert_eq!(ha_facade_metrics.tool_count, 19);
         assert!(
             ha_facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
             "HA facade schema too large: {} > {}",

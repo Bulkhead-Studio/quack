@@ -968,7 +968,9 @@ impl QuackRuntime {
                     return false;
                 }
                 if principal == CallerPrincipal::FamilyVoice
-                    && (t.name().starts_with("screensaver.")
+                    && (t.name().starts_with("character.")
+                        || t.name() == "display.orientation_set"
+                        || t.name().starts_with("screensaver.")
                         || t.name().starts_with("family.")
                         || t.name().starts_with("link.")
                         || t.name().starts_with("events."))
@@ -987,6 +989,17 @@ impl QuackRuntime {
             self.tools.values().find(|t| t.name().replace('.', "_") == name)
         })?;
         (!tool.name().starts_with("home.") || self.home_configured()).then(|| Arc::clone(tool))
+    }
+
+    /// Only registered names enter diagnostics. Malformed provider tool names can contain speech.
+    pub fn voice_tool_trace(&self, result: &ToolInvocationResult, started_ms: u64) -> ToolTraceEntry {
+        ToolTraceEntry {
+            tool: self.tools.get(&result.tool).map_or("unknown", |tool| tool.name()).to_owned(),
+            principal: CallerPrincipal::FamilyVoice.as_str().to_owned(),
+            started_ms,
+            duration_ms: result.duration_ms,
+            ok: result.ok,
+        }
     }
 
     /// Invoke any tool through the single `adk-plugin` policy pipeline (`before_tool_call` ->
@@ -1194,16 +1207,10 @@ impl QuackRuntime {
                 None
             }
         };
-        let lead_character = settings.effective_lead_character_id().to_string();
-        let lead_character_persona = self.ctx.characters.load_persona(&lead_character);
         let snap = PromptContextSnapshot {
             local_time: Local::now().to_rfc3339(),
             active_app: settings.active_app,
             clock_face: settings.clock_face.as_str().to_string(),
-            active_character: settings.active_character_id,
-            lead_character,
-            lead_character_persona,
-            character_visible: settings.character_visible,
             focus_mode: settings.focus_mode,
             muted: settings.muted,
             active_sound,
@@ -1406,14 +1413,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "device.status",
             "Read current device status (active App, clock face, volume, brightness, mute, timers).",
-            move |_tctx, _args| {
+            move |tctx, _args| {
                 let c = c.clone();
                 async move {
                     let s = c.settings.get();
                     let bg = c
                         .characters
                         .effective_stage_background(&s.active_character_id, s.character_visible);
-                    let jobs = c.jobs.list(None, None);
+                    let jobs = c.jobs.list_visible(None, None, CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer());
                     let mut out = json!({
                         "active_app": s.active_app,
                         "clock_face": s.clock_face.as_str(),
@@ -2623,6 +2630,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         None
                     };
 
+                    let hint = if create_job.is_some() {
+                        "The generation job is already queued. Acknowledge it once."
+                    } else {
+                        "Call sounds.create with localized titles and aliases before acknowledging generation."
+                    };
                     Ok(json!({
                         "status": "cache_miss",
                         "cache_hit": false,
@@ -2632,7 +2644,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "qualifier": qualifier,
                         "presentation_id": presentation_id,
                         "create_job": create_job,
-                        "hint": "Call sounds.create with localized titles and aliases while chatting warmly with the user."
+                        "hint": hint
                     }))
                 }
             },
@@ -3374,7 +3386,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "jobs.list",
             "List active and recent background tasks (sounds.create, character.create, etc.) ordered newest-active first.",
-            move |_tctx, args| {
+            move |tctx, args| {
                 let c = c.clone();
                 async move {
                     let status = match args.get("status").and_then(Value::as_str) {
@@ -3389,7 +3401,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
-                    let resp = c.jobs.list(status, kind);
+                    let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
+                    let resp = c.jobs.list_visible(status, kind, maintainer);
                     Ok(serde_json::to_value(resp).unwrap())
                 }
             },
@@ -3418,7 +3431,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "jobs.cancel",
             "Cancel an active queued or running background job cleanly without harming existing installed Packs.",
-            move |_tctx, args| {
+            move |tctx, args| {
                 let c = c.clone();
                 async move {
                     let job_id = args
@@ -3427,7 +3440,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| tool_err("jobs.cancel requires job_id"))?;
-                    let cancelled = c.jobs.cancel(job_id).map_err(tool_err)?;
+                    let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
+                    let cancelled = c.jobs.cancel_visible(job_id, maintainer).map_err(tool_err)?;
                     Ok(json!({
                         "job": cancelled,
                         "cancelled": true,
@@ -6457,8 +6471,7 @@ impl Tool for AgentTurnTool {
         let turn_id = rt.ctx.sessions.begin_turn();
         let pres_id = rt.ctx.sessions.current_presentation_id();
         let mut timer = ActiveTurnTimer::start(turn_id, pres_id);
-        timer.trace.language_hint = Some(lang.clone());
-        timer.trace.utterance_summary = Some(text.clone());
+        timer.trace.language_hint = Some(detect_language(&text));
         timer.mark_ws_ready();
         timer.mark_end_of_speech();
 
@@ -6480,15 +6493,7 @@ impl Tool for AgentTurnTool {
             timer.mark_first_audio();
 
             reply = summarize_tool_reply(&tool_name, &res, &lang);
-            timer.trace.tools.push(ToolTraceEntry {
-                tool: res.tool.clone(),
-                principal: CallerPrincipal::FamilyVoice.as_str().to_string(),
-                started_ms,
-                duration_ms: res.duration_ms,
-                ok: res.ok,
-                input_summary: tool_args.clone(),
-                output_summary: res.output.clone(),
-            });
+            timer.trace.tools.push(rt.voice_tool_trace(&res, started_ms));
             executed_calls.push(json!({
                 "name": res.tool,
                 "arguments": tool_args,
@@ -6505,7 +6510,6 @@ impl Tool for AgentTurnTool {
             };
         }
 
-        timer.trace.reply_summary = Some(reply.clone());
         let trace = timer.finish("ok");
         rt.ctx.traces.push(trace.clone());
 
@@ -6956,6 +6960,30 @@ mod tests {
     use crate::state::MockHomeAdapter;
     use chrono::Datelike;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn diagnostics_keep_timing_and_exclude_household_content() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let request = "what sound does a duck make?";
+        let result = rt.invoke(CallerPrincipal::MaintainerCli, "agent.turn", json!({"text":request})).await;
+        assert!(result.ok);
+        let unknown = rt.invoke(CallerPrincipal::FamilyVoice, request, json!({})).await;
+        assert!(!unknown.ok);
+        assert_eq!(rt.voice_tool_trace(&unknown, 0).tool, "unknown");
+        let snapshot = rt.ctx.traces.snapshot(1);
+        let trace = serde_json::to_value(&snapshot.recent_turns[0]).unwrap();
+        assert_eq!(trace["tools"][0]["tool"], "sounds.play");
+        assert!(trace["total_ms"].is_number());
+        assert!(!trace.to_string().contains(request));
+        assert!(!trace.to_string().contains("duck"));
+        for key in ["utterance_summary", "reply_summary"] {
+            assert!(trace.get(key).is_none());
+        }
+        for key in ["input_summary", "output_summary"] {
+            assert!(trace["tools"][0].get(key).is_none());
+        }
+    }
 
     #[tokio::test]
     async fn sounds_delivery_can_stay_quiet_without_delaying_job_readiness() {

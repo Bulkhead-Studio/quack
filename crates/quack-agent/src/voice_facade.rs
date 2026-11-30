@@ -209,32 +209,15 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     );
 
     defs.push(
-        ToolDefinition::new("character")
-            .with_description("List, switch, or create on-stage characters.")
-            .with_parameters(json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["set", "list", "create"] },
-                    "id": { "type": "string", "description": "ID." },
-                    "name": { "type": "string", "description": "Name." },
-                    "visible": { "type": "boolean", "description": "Show/hide." },
-                    "prompt": { "type": "string", "description": "Style prompt." }
-                },
-                "required": ["action"]
-            })),
-    );
-
-    defs.push(
         ToolDefinition::new("device_control")
             .with_description("Device settings. For an explicit restart request, show a touch confirmation.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["volume", "brightness", "focus", "orientation", "status", "undo", "request_restart"] },
+                    "action": { "type": "string", "enum": ["volume", "brightness", "focus", "status", "undo", "request_restart"] },
                     "level": { "type": "integer", "description": "Volume 1..10 or explicit percent; brightness 0..100." },
                     "mode": { "type": "string", "description": "Focus: off/do_not_disturb/sleep. Volume: percent/min/max/up/down/mute/unmute/status." },
-                    "count": { "type": "integer" },
-                    "orientation": { "type": "string", "enum": ["auto", "landscape", "portrait"] }
+                    "count": { "type": "integer" }
                 },
                 "required": ["action"]
             })),
@@ -1049,12 +1032,13 @@ mod tests {
 
         let rt_no_ha = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("no_ha"))).unwrap();
         let defs_no_ha = voice_facade_tool_definitions(&rt_no_ha);
-        assert_eq!(defs_no_ha.len(), 19);
+        assert_eq!(defs_no_ha.len(), 18);
+        assert!(!defs_no_ha.iter().any(|d| d.name == "character"));
         assert!(!defs_no_ha.iter().any(|d| d.name == "home_control"));
         assert!(defs_no_ha.iter().any(|d| d.name == "family"));
         assert!(defs_no_ha.iter().any(|d| d.name == "weather"));
         let metrics_no_ha = measure_tool_definitions(&defs_no_ha);
-        assert_eq!(metrics_no_ha.tool_count, 19);
+        assert_eq!(metrics_no_ha.tool_count, 18);
         assert!(
             metrics_no_ha.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
             "no-HA schema_bytes {} > {}",
@@ -1064,13 +1048,13 @@ mod tests {
 
         let rt_ha = build_full_test_runtime(dir.path());
         let defs_ha = voice_facade_tool_definitions(&rt_ha);
-        assert_eq!(defs_ha.len(), 20);
+        assert_eq!(defs_ha.len(), 19);
         assert!(defs_ha.iter().any(|d| d.name == "home_control"));
         assert!(defs_ha.iter().any(|d| d.name == "family"));
         assert!(defs_ha.iter().any(|d| d.name == "weather"));
 
         let metrics_ha = measure_tool_definitions(&defs_ha);
-        assert_eq!(metrics_ha.tool_count, 20);
+        assert_eq!(metrics_ha.tool_count, 19);
         assert_eq!(metrics_ha.estimated_tokens, metrics_ha.schema_bytes.div_ceil(4));
         assert!(
             metrics_ha.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
@@ -1164,13 +1148,9 @@ mod tests {
             ("timer", json!({ "action": "set", "duration_secs": 90, "label": "tea" }), "timer.set"),
             ("timer", json!({ "action": "list" }), "timer.list"),
             ("timer", json!({ "action": "cancel", "id": "tea" }), "timer.cancel"),
-            ("character", json!({ "action": "list" }), "character.list"),
-            ("character", json!({ "action": "set", "id": "alfred", "visible": true }), "character.set"),
-            ("character", json!({ "action": "create", "name": "Pip", "prompt": "friendly bluebird" }), "character.create"),
             ("device_control", json!({ "action": "volume", "level": 45 }), "speaker.volume"),
             ("device_control", json!({ "action": "brightness", "level": 70 }), "settings.patch"),
             ("device_control", json!({ "action": "focus", "mode": "do_not_disturb" }), "focus.set"),
-            ("device_control", json!({ "action": "orientation", "orientation": "portrait" }), "display.orientation_set"),
             ("device_control", json!({ "action": "status" }), "device.status"),
             ("device_control", json!({ "action": "undo" }), "settings.undo"),
             ("app_open", json!({ "app": "clock" }), "app.open"),

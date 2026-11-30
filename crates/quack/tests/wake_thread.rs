@@ -144,7 +144,7 @@ fn the_stop_word_is_heard_only_when_asked() {
 #[test]
 fn manager_thread_runs_concurrent_slots_and_enroll_mode() {
     let alfred_manifest = character::repo_characters().join("alfred/wakeword/okay_alfred.json");
-    let stop_manifest = character::repo_characters().join("alfred/stopword/stop.json");
+    let stop_manifest = character::repo_characters().join("../wakewords/en/stop.json");
     let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/e2e-okay-alfred-what-time.wav");
     let mut r = hound::WavReader::open(&wav).unwrap();
@@ -238,13 +238,9 @@ fn manager_thread_runs_concurrent_slots_and_enroll_mode() {
     assert_eq!(core_rx2.try_iter().count(), 0);
 }
 
-/// Multi-engine `spawn_manager` stop-word gate:
-/// 1) Fires `CoreEvent::StopWord` ONLY while `mic.stop_listening()` is enabled (e.g. `Phase::Ringing`)
-///    and suppresses simultaneous `QuackWakeDetected` on the same frame.
-/// 2) `build_quack_stop_manager` loads built-in `stop` even for non-Alfred characters (`tumble`)
-///    and produces zero false stops when fed repeated real timer bell audio.
+/// Stop detection while ringing wins over a wake detector recognizing the same audio.
 #[test]
-fn manager_thread_stop_word_gate_and_non_alfred_bell_negative_control() {
+fn manager_thread_prioritizes_ringing_stop_over_a_simultaneous_wake_detection() {
     let alfred_manifest = character::repo_characters().join("alfred/wakeword/okay_alfred.json");
     let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/e2e-okay-alfred-what-time.wav");
@@ -329,75 +325,82 @@ fn manager_thread_stop_word_gate_and_non_alfred_bell_negative_control() {
         "stop detection must not trigger simultaneous wake word on the same utterance"
     );
 
-    // Non-Alfred character (`tumble`) still resolves built-in `stop` + `stop_alfred`, and
-    // repeated bell audio produces zero false stop detections even with the short 250 ms cool-off.
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = quack::config::Config::default();
-    cfg.paths.state_dir = dir.path().display().to_string();
-    cfg.character.dir = character::repo_characters()
-        .join("tumble")
-        .to_string_lossy()
-        .into_owned();
-    cfg.quack.characters_dir = character::repo_characters().to_string_lossy().into_owned();
-    let stop_mgr = quack::build_quack_stop_manager(&cfg)
-        .expect("non-Alfred character must still load built-in stop-word models");
-    let stop_ids: Vec<&str> = stop_mgr.active_metas().iter().map(|m| m.id.as_str()).collect();
-    assert!(
-        stop_ids.contains(&"stop"),
-        "expected built-in stop model for tumble, got {stop_ids:?}"
-    );
+}
 
-    // Feed 3 repeats of synthesized 1319 Hz timer bell (with 1 s gaps) while `stop_listening = true`.
-    let sr = 16_000usize;
+#[test]
+fn standalone_english_stop_detects_only_in_ringing_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let system_stop = dir.path().join("opt/stopwords");
+    std::fs::create_dir_all(&system_stop).unwrap();
+    let source = character::repo_characters().join("../wakewords/en");
+    for name in ["stop.json", "stop.tflite"] {
+        std::fs::copy(source.join(name), system_stop.join(name)).unwrap();
+    }
+    let mut cfg = quack::config::Config::default();
+    cfg.paths.state_dir = dir.path().join("state").display().to_string();
+    cfg.character.dir.clear();
+    cfg.quack.characters_dir = dir.path().join("opt/characters").display().to_string();
+
+    let run = |pcm: &[i16], mode: MicMode, ringing: bool| {
+        let mut stop_mgr = quack::build_quack_stop_manager(&cfg)
+            .expect("the standalone installation must load a local Stop model");
+        assert!(
+            stop_mgr.active_metas().iter().any(|m| {
+                m.id == "stop" && m.path == system_stop.join("stop.json")
+            }),
+            "must load the standalone asset even though no character kits are installed",
+        );
+        stop_mgr.reset();
+
+        let (tx, rx) = mpsc::sync_channel(pcm.len() / FRAME_SAMPLES + 1);
+        for (i, chunk) in pcm.chunks_exact(FRAME_SAMPLES).enumerate() {
+            tx.send(CaptureFrame {
+                samples: chunk.to_vec().into(),
+                index: i as u64,
+                level: Level::of(chunk),
+            }).unwrap();
+        }
+        drop(tx);
+        let mic = Arc::new(MicControl::default());
+        mic.set(mode);
+        mic.set_stop_listening(ringing);
+        let (core_tx, core_rx) = mpsc::channel();
+        quack::wake_thread::spawn_manager(
+            rx,
+            None,
+            Some(stop_mgr),
+            std::time::Duration::from_secs(2),
+            mic,
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+        ).unwrap().join().unwrap();
+        core_rx.try_iter().collect::<Vec<_>>()
+    };
+
+    // Local synthetic "Stop." from the Flite CMU US RMS voice, at capture rate.
+    let samples = hound::WavReader::new(std::io::Cursor::new(include_bytes!(
+        "../fixtures/e2e-stop-en.wav"
+    )))
+    .unwrap()
+    .into_samples::<i16>()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap();
+    assert!(run(&samples, MicMode::Wake, false).is_empty());
+    assert!(run(&samples, MicMode::Off, true).is_empty());
+    assert!(matches!(
+        run(&samples, MicMode::Wake, true).as_slice(),
+        [CoreEvent::StopWord(detection)] if detection.name == "stop"
+    ));
+
+    let bell = quack::cues::Cues::new().bell;
     let mut bell_pcm = Vec::new();
     for _ in 0..3 {
-        for &(ms, on) in &[(150, true), (80, false), (150, true), (80, false), (400, true), (1000, false)] {
-            let n = sr * ms / 1000;
-            for k in 0..n {
-                let s = if on {
-                    (0.5 * 32767.0 * (2.0 * std::f32::consts::PI * 1319.0 * k as f32 / sr as f32).sin()) as i16
-                } else {
-                    0
-                };
-                bell_pcm.push(s);
-            }
-        }
+        bell_pcm.extend(bell.samples.iter().step_by(3).copied());
+        bell_pcm.extend(std::iter::repeat_n(0, 16_000));
     }
-    let (btx, brx) = mpsc::sync_channel(bell_pcm.len() / FRAME_SAMPLES + 1);
-    for (i, c) in bell_pcm.chunks_exact(FRAME_SAMPLES).enumerate() {
-        btx.send(CaptureFrame {
-            samples: c.to_vec().into(),
-            index: i as u64,
-            level: Level::of(c),
-        })
-        .unwrap();
-    }
-    drop(btx);
-    let bmic = Arc::new(MicControl::default());
-    bmic.set(MicMode::Wake);
-    bmic.set_stop_listening(true);
-    let (bcore_tx, bcore_rx) = mpsc::channel::<CoreEvent>();
-    let bh = quack::wake_thread::spawn_manager(
-        brx,
-        None,
-        Some(stop_mgr),
-        std::time::Duration::from_secs(2),
-        bmic,
-        bcore_tx,
-        None,
-        Arc::new(Mutex::new(None)),
-    )
-    .unwrap();
-    bh.join().unwrap();
-    let bell_stops: Vec<wakeword::Detection> = bcore_rx
-        .try_iter()
-        .filter_map(|e| match e {
-            CoreEvent::StopWord(d) => Some(d),
-            _ => None,
-        })
-        .collect();
     assert!(
-        bell_stops.is_empty(),
-        "timer bell audio must never false-trigger stop words: {bell_stops:?}"
+        run(&bell_pcm, MicMode::Wake, true).is_empty(),
+        "the neutral timer bell must not trigger the Stop detector"
     );
 }
