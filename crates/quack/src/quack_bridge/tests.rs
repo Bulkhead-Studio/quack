@@ -2269,6 +2269,47 @@ mod startup_welcome_tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn touch_slider_patches_coalesce_and_fence_before_restore() {
+        let base = std::env::temp_dir().join(format!(
+            "quack-touch-slider-coalesce-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut config = Config::default();
+        config.paths.state_dir = base.display().to_string();
+        config.audio.backend = "null".into();
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+
+        let rev_before = controller.runtime.ctx.settings.get().revision;
+        for vol in 10u8..=70 {
+            controller.invoke_touch("settings.patch", json!({ "volume": vol }));
+        }
+        controller.invoke_touch("settings.patch", json!({ "brightness": 84 }));
+        controller.flush_touch_queue();
+
+        let after_drag = controller.runtime.ctx.settings.get();
+        assert_eq!(after_drag.volume, 70);
+        assert_eq!(after_drag.brightness, 84);
+        assert!(
+            after_drag.revision - rev_before < 61,
+            "expected consecutive volume drags to coalesce (rev delta = {})",
+            after_drag.revision - rev_before
+        );
+
+        // Restoring after flush_touch_queue must never be overwritten by stale drag entries.
+        let restore = controller.invoke_sync(
+            CallerPrincipal::ExternalMcp,
+            "settings.patch",
+            json!({ "volume": 55 }),
+        );
+        assert!(restore.ok, "{}", restore.output);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(controller.runtime.ctx.settings.get().volume, 55);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]

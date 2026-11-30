@@ -78,14 +78,20 @@ impl QuackApplianceController {
             *wake_models.lock().unwrap() = discovered;
             let max_cap = wake_cfg.max_active.clamp(1, wakeword::MAX_ACTIVE_WAKE_WORDS);
             if active.contains(&saved_id) {
-                let _ = touch_tx.send(("wake.set_active", json!({ "ids": active })));
+                let _ = touch_tx.send(TouchCommand::Invoke(
+                    "wake.set_active",
+                    json!({ "ids": active }),
+                ));
                 *wake_toast.lock().unwrap() = Some((
                     format!("Updated \"{saved_phrase}\""),
                     Instant::now() + Duration::from_secs(4),
                 ));
             } else if active.len() < max_cap {
                 active.push(saved_id);
-                let _ = touch_tx.send(("wake.set_active", json!({ "ids": active })));
+                let _ = touch_tx.send(TouchCommand::Invoke(
+                    "wake.set_active",
+                    json!({ "ids": active }),
+                ));
                 *wake_toast.lock().unwrap() = Some((
                     format!("Saved \"{saved_phrase}\" & turned on"),
                     Instant::now() + Duration::from_secs(4),

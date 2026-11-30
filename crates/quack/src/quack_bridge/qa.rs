@@ -157,6 +157,9 @@ impl QuackUiDriver {
         self.companion.lock().unwrap().clear_qr_pairing();
         self.prepare_sound();
         screen.clear_sounds_fullbleed();
+        // Drain any in-flight touch slider writes before restoring saved settings so
+        // queued drags cannot overwrite the restored volume or brightness afterwards.
+        self.controller.flush_touch_queue();
         let s = &lease.saved_settings;
         self.invoke_qa_restore(
             "settings.patch",

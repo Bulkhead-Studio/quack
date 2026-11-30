@@ -163,6 +163,29 @@ impl UiDirtyWake {
     }
 }
 
+enum TouchCommand {
+    Invoke(&'static str, Value),
+    #[cfg_attr(not(any(test, feature = "qa")), allow(dead_code))]
+    Fence(tokio::sync::oneshot::Sender<()>),
+}
+
+fn slider_patch_key(tool: &str, args: &Value) -> Option<&'static str> {
+    if tool != "settings.patch" {
+        return None;
+    }
+    let map = args.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    if map.contains_key("volume") {
+        Some("volume")
+    } else if map.contains_key("brightness") {
+        Some("brightness")
+    } else {
+        None
+    }
+}
+
 /// Top-level Project Quack controller owning the shared Tokio runtime, `QuackRuntime`,
 /// optional inbound MCP HTTP server handle, and UI projection state.
 pub struct QuackApplianceController {
@@ -217,7 +240,7 @@ pub struct QuackApplianceController {
     qa_next_voice: Mutex<Option<Arc<dyn VoiceSession>>>,
     #[cfg(feature = "qa")]
     qa_home_fixture: Option<Arc<crate::quack_qa::QaDemoHomeAdapter>>,
-    touch_tx: tokio::sync::mpsc::UnboundedSender<(&'static str, Value)>,
+    touch_tx: tokio::sync::mpsc::UnboundedSender<TouchCommand>,
 }
 
 
@@ -277,17 +300,48 @@ impl QuackApplianceController {
         };
 
         let (touch_tx, mut touch_rx) =
-            tokio::sync::mpsc::unbounded_channel::<(&'static str, Value)>();
+            tokio::sync::mpsc::unbounded_channel::<TouchCommand>();
         let touch_runtime = Arc::clone(&runtime);
         let ui_dirty = UiDirtyWake::new(true);
         let touch_dirty = ui_dirty.clone();
         let photos_setup_requested = Arc::new(AtomicBool::new(false));
         let touch_photos_setup = Arc::clone(&photos_setup_requested);
         tokio_rt.spawn(async move {
-            while let Some((tool, args)) = touch_rx.recv().await {
-                let volume_only = tool == "settings.patch"
-                    && args.as_object()
-                        .is_some_and(|args| args.len() == 1 && args.contains_key("volume"));
+            let mut pending: Option<TouchCommand> = None;
+            loop {
+                let first = match pending.take() {
+                    Some(cmd) => cmd,
+                    None => match touch_rx.recv().await {
+                        Some(cmd) => cmd,
+                        None => break,
+                    },
+                };
+                let (tool, mut args) = match first {
+                    TouchCommand::Fence(reply) => {
+                        let _ = reply.send(());
+                        continue;
+                    }
+                    TouchCommand::Invoke(tool, args) => (tool, args),
+                };
+                // Coalesce back-to-back single-slider `settings.patch` ticks (volume or
+                // brightness) so rapid drags do not queue hundreds of serialized flash writes
+                // that outlive the gesture and overwrite later state changes.
+                if let Some(slider_key) = slider_patch_key(tool, &args) {
+                    while let Ok(next) = touch_rx.try_recv() {
+                        match next {
+                            TouchCommand::Invoke(next_tool, next_args)
+                                if slider_patch_key(next_tool, &next_args) == Some(slider_key) =>
+                            {
+                                args = next_args;
+                            }
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let volume_only = slider_patch_key(tool, &args) == Some("volume");
                 let result = touch_runtime
                     .invoke(CallerPrincipal::TouchUi, tool, args)
                     .await;
@@ -795,8 +849,18 @@ impl QuackApplianceController {
     }
 
     fn invoke_touch(&self, tool: &'static str, args: Value) {
-        if let Err(err) = self.touch_tx.send((tool, args)) {
+        if let Err(err) = self.touch_tx.send(TouchCommand::Invoke(tool, args)) {
             eprintln!("quack: queue {tool}: {err}");
+        }
+    }
+
+    #[cfg(any(test, feature = "qa"))]
+    pub(super) fn flush_touch_queue(&self) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.touch_tx.send(TouchCommand::Fence(tx)).is_ok() {
+            let _ = self.tokio_rt.block_on(async move {
+                tokio::time::timeout(Duration::from_secs(2), rx).await
+            });
         }
     }
 
