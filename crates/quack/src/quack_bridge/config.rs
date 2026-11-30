@@ -167,7 +167,7 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "gemini-flash-lite-latest".to_string());
+            .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
         rt_cfg.system2_config.sources.push(
             quack_agent::system2::System2SourceConfig {
                 id: "gemini-env-default".into(),

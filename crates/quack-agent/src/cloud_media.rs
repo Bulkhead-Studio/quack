@@ -37,7 +37,7 @@ use crate::sounds_pipeline::{
 };
 use crate::voice::ensure_rustls_crypto_provider;
 
-pub const DEFAULT_CLOUD_MEDIA_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_CLOUD_MEDIA_TIMEOUT: Duration = Duration::from_secs(45);
 pub const MAX_VISUAL_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 pub const MAX_AUDIO_BODY_BYTES: usize = 6 * 1024 * 1024; // 6 MiB
 pub const DEFAULT_WIKIMEDIA_API_ENDPOINT: &str = "https://commons.wikimedia.org/w/api.php";
@@ -45,9 +45,9 @@ pub const DEFAULT_INATURALIST_TAXA_ENDPOINT: &str = "https://api.inaturalist.org
 pub const DEFAULT_OPENVERSE_AUDIO_ENDPOINT: &str = "https://api.openverse.org/v1/audio/";
 pub const DEFAULT_FREESOUND_SEARCH_ENDPOINT: &str = "https://freesound.org/apiv2/search/text/";
 pub const DEFAULT_ELEVENLABS_SFX_ENDPOINT: &str = "https://api.elevenlabs.io/v1/sound-generation";
-pub const DEFAULT_FAL_SFX_ENDPOINT: &str = "https://fal.run/fal-ai/stable-audio-25/text-to-audio";
+pub const DEFAULT_FAL_SFX_ENDPOINT: &str = "https://fal.run/fal-ai/elevenlabs/sound-effects/v3";
 pub const DEFAULT_GEMINI_IMAGEN_MODEL: &str = "imagen-3.0-generate-002";
-pub const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-2.5-flash-image";
+pub const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-nano-banana-2.1";
 const QUACK_MEDIA_USER_AGENT: &str = "ProjectQuack/1.0 (https://github.com/Guydada/quack)";
 
 const BAD_WIKIMEDIA_VISUAL_TERMS: &[&str] = &[
@@ -1101,20 +1101,7 @@ impl HttpAudioProvider {
                 api_key,
                 duration_seconds,
             } => {
-                let secs = duration_seconds.clamp(1.0, 10.0);
-                let secs_int = secs.round().clamp(1.0, 10.0) as u32;
-                let payload = if endpoint.contains("stable-audio") {
-                    json!({
-                        "prompt": prompt,
-                        "seconds_total": secs_int
-                    })
-                } else {
-                    json!({
-                        "prompt": prompt,
-                        "seconds_total": secs_int,
-                        "duration": secs
-                    })
-                };
+                let payload = build_fal_sfx_payload(endpoint, &prompt, *duration_seconds);
                 let resp = self
                     .client
                     .post(endpoint)
@@ -1191,7 +1178,7 @@ fn build_visual_prompt(subject: &str, qualifier: Option<&str>) -> String {
         None => subject.to_string(),
     };
     format!(
-        "Photorealistic National-Geographic-grade full-bleed widescreen 16:10 photograph of ONE whole intact {scene} in a rich real-world natural environment with warm natural lighting and shallow depth of field. Dual-orientation center-safe composition: place the entire subject cleanly inside the central 36% horizontal safe zone with generous continuous natural background extending across the left and right wings so both landscape and center-cropped portrait keep the whole subject intact. Kid-recognizable at a single glance, family-safe, NEVER a drawing, cartoon, black-and-white engraving, labeled diagram, disassembled parts, white studio cutout, text, or watermark"
+        "Single unbroken edge-to-edge photorealistic National-Geographic-grade widescreen 16:10 photograph of ONE whole intact {scene} in its natural upright orientation inside a rich real-world environment with warm natural lighting and shallow depth of field. Centered composition: place the entire subject cleanly in the center of the frame surrounded on both left and right sides by generous continuous seamless natural background so both landscape and center-cropped portrait keep the whole subject intact without cropping. Kid-recognizable at a single glance, family-safe, NO split panels, NO vertical seam lines, NO black letterbox bars, NEVER a drawing, cartoon, black-and-white engraving, labeled diagram, disassembled parts, upside-down instrument, white studio cutout, text, or watermark"
     )
 }
 
@@ -1241,6 +1228,30 @@ fn reject_line_art_or_white_cutout(bytes: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn build_fal_sfx_payload(endpoint: &str, prompt: &str, duration_seconds: f32) -> Value {
+    let secs = duration_seconds.clamp(1.0, 10.0);
+    if endpoint.contains("elevenlabs") {
+        json!({
+            "text": prompt,
+            "duration_seconds": secs,
+            "output_format": "pcm_24000"
+        })
+    } else if endpoint.contains("stable-audio") {
+        let secs_int = secs.round().clamp(1.0, 10.0) as u32;
+        json!({
+            "prompt": prompt,
+            "seconds_total": secs_int
+        })
+    } else {
+        let secs_int = secs.round().clamp(1.0, 10.0) as u32;
+        json!({
+            "prompt": prompt,
+            "seconds_total": secs_int,
+            "duration": secs
+        })
+    }
 }
 
 fn build_audio_prompt(subject: &str, qualifier: Option<&str>) -> String {
@@ -1506,11 +1517,16 @@ pub fn normalize_wav_to_pcm16_clickfree(raw: Vec<u8>) -> Result<Vec<u8>, String>
         }
     }
 
-    // Apply click-free 12 ms fade-in and 25 ms fade-out (ensures first 2 ms peak < 300 counts).
-    let fade_in = ((sample_rate as usize * 12) / 1000).min(mono.len());
+    // Apply click-free 20 ms cubic ease-in and 25 ms fade-out so even full-scale onset attacks
+    // mathematically stay well under 300 counts in the first 2 ms (0.1^3 * 32767 ~= 33).
+    let fade_in = ((sample_rate as usize * 20) / 1000).min(mono.len());
     for (i, s) in mono.iter_mut().take(fade_in).enumerate() {
-        let gain = if fade_in > 1 { i as f32 / fade_in as f32 } else { 0.0 };
-        *s *= gain;
+        let t = if fade_in > 1 {
+            i as f32 / fade_in as f32
+        } else {
+            0.0
+        };
+        *s *= t * t * t;
     }
     let fade_out = ((sample_rate as usize * 25) / 1000).min(mono.len());
     let start_out = mono.len().saturating_sub(fade_out);
@@ -1777,7 +1793,7 @@ impl ChainedVisualProvider {
         }
         if let Some(key) = env_non_empty("OPENAI_API_KEY") {
             let model = env_non_empty("QUACK_OPENAI_IMAGE_MODEL")
-                .unwrap_or_else(|| "gpt-image-1".to_string());
+                .unwrap_or_else(|| "gpt-image-2.6-flare".to_string());
             chain.push((
                 "openai-images".to_string(),
                 Arc::new(HttpVisualProvider::new(
@@ -2423,9 +2439,19 @@ mod tests {
         assert_eq!(info.format, "wav");
         assert_eq!(info.channels, 1);
         assert_eq!(info.sample_rate, sr);
-        // First sample must be 0 after 12 ms fade-in (eliminating start click).
-        let first_sample = i16::from_le_bytes([clean[44], clean[45]]);
-        assert_eq!(first_sample, 0);
+        // First 2 ms must stay strictly below 300 counts even for a full-scale onset signal.
+        let first_2ms_frames = (sr as usize * 2) / 1000;
+        let first_2ms_peak = clean[44..]
+            .chunks_exact(2)
+            .take(first_2ms_frames)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(i16::from_le_bytes([clean[44], clean[45]]), 0);
+        assert!(
+            first_2ms_peak < 300,
+            "expected click-free onset (<300 counts in first 2 ms), got {first_2ms_peak}"
+        );
     }
 
     #[test]
@@ -2437,5 +2463,37 @@ mod tests {
 
         let rich_scene = encode_solid_jpeg(1280, 800, [48, 96, 62], 82).unwrap();
         assert!(reject_line_art_or_white_cutout(&rich_scene).is_ok());
+    }
+
+    #[test]
+    fn build_fal_sfx_payload_uses_elevenlabs_v3_pcm24k_and_stable_audio_int_seconds() {
+        let el = build_fal_sfx_payload(DEFAULT_FAL_SFX_ENDPOINT, "duck quack", 4.0);
+        assert_eq!(el["text"], "duck quack");
+        assert_eq!(el["output_format"], "pcm_24000");
+        assert_eq!(el["duration_seconds"], 4.0);
+
+        let sa = build_fal_sfx_payload(
+            "https://fal.run/fal-ai/stable-audio-25/text-to-audio",
+            "duck quack",
+            3.5,
+        );
+        assert_eq!(sa["prompt"], "duck quack");
+        assert_eq!(sa["seconds_total"], 4);
+    }
+
+    #[test]
+    fn default_visual_model_and_seamless_prompt_invariants() {
+        assert_eq!(DEFAULT_GEMINI_IMAGE_MODEL, "gemini-nano-banana-2.1");
+        assert_eq!(
+            DEFAULT_FAL_SFX_ENDPOINT,
+            "https://fal.run/fal-ai/elevenlabs/sound-effects/v3"
+        );
+        let prompt = build_visual_prompt("tuba", None);
+        assert!(prompt.contains("NO vertical seam lines"));
+        assert!(prompt.contains("natural upright orientation"));
+        assert!(
+            !prompt.contains('%'),
+            "literal percentage crop zones induce vertical outpaint seams: {prompt}"
+        );
     }
 }

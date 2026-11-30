@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-DEFAULT_MODEL = os.environ.get("QUACK_SOUNDS_EVAL_MODEL", "gemini-flash-latest")
+DEFAULT_MODEL = os.environ.get("QUACK_SOUNDS_EVAL_MODEL", "gemini-3.8-flash")
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
 # Real production cache_miss hint from crates/quack-agent/src/tools.rs

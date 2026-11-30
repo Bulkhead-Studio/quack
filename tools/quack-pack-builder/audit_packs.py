@@ -41,7 +41,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageOps
 
-DEFAULT_GEMINI_MODEL = os.environ.get("QUACK_MEDIA_QA_MODEL", "gemini-flash-latest")
+DEFAULT_GEMINI_MODEL = os.environ.get("QUACK_MEDIA_QA_MODEL", "gemini-3.8-flash")
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
 VISION_RESPONSE_SCHEMA: dict[str, Any] = {

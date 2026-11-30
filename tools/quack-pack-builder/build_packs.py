@@ -1443,28 +1443,31 @@ GEN_SCENE_VARIATIONS = (
 )
 
 
+DEFAULT_GEN_IMAGE_MODEL = os.environ.get("QUACK_GEMINI_IMAGE_MODEL", "gemini-nano-banana-2.1")
+
+
 def _generate_gemini_dual_orientation_photo(
     subject_en: str,
     category: str,
     slot_idx: int,
     api_key: str,
     cache_dir: Path | None = None,
-    model: str = "gemini-2.5-flash-image",
+    model: str = DEFAULT_GEN_IMAGE_MODEL,
 ) -> bytes:
     import base64
 
     choices = GEN_SCENE_VARIATIONS_BY_CAT.get(category, GEN_SCENE_VARIATIONS)
     variation = choices[slot_idx % len(choices)]
     prompt = (
-        f"Edge-to-edge full-bleed photorealistic National-Geographic-grade widescreen 16:10 photograph "
-        f"with NO black letterbox bars or borders of ONE whole intact {subject_en} ({category}) {variation}. "
-        f"Dual-orientation center-safe composition: frame the entire intact {subject_en} filling ~65% "
-        f"of frame height cleanly inside the central 36% horizontal safe zone (32%-68% of image width) "
-        f"with generous continuous natural background extending across the left and right wings so both "
-        f"16:10 landscape and 10:16 center-cropped portrait keep the whole subject completely intact "
+        f"Single unbroken edge-to-edge full-bleed photorealistic National-Geographic-grade widescreen 16:10 "
+        f"photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines of ONE whole "
+        f"intact {subject_en} ({category}) in its natural upright orientation {variation}. "
+        f"Centered dual-orientation composition: frame the entire intact {subject_en} cleanly in the middle "
+        f"of the frame surrounded on both left and right sides by generous continuous seamless natural "
+        f"background so both landscape and center-cropped portrait keep the whole subject completely intact "
         f"without cropping. Kid-recognizable at a single glance, family-safe, NO people/players, "
-        f"NO disassembled parts, NEVER a drawing, cartoon, black-and-white engraving, labeled "
-        f"diagram, sterile white studio cutout, text, or watermark."
+        f"NO disassembled parts, NO upside-down instruments, NEVER a drawing, cartoon, black-and-white "
+        f"engraving, labeled diagram, sterile white studio cutout, text, or watermark."
     )
     cache_path = None
     if cache_dir is not None:
@@ -1519,7 +1522,7 @@ def build_single_pack(
     force: bool = False,
     ai_qa: bool = False,
     qa_api_key: str | None = None,
-    qa_model: str = "gemini-flash-latest",
+    qa_model: str = "gemini-3.8-flash",
     repair_entry: dict[str, Any] | None = None,
     source_packs_dir: Path | None = None,
     gen_fallback: bool = False,
@@ -1805,8 +1808,8 @@ def build_single_pack(
                                 "bytes": len(file_bytes),
                                 "sha256": hashlib.sha256(file_bytes).hexdigest(),
                                 "dhash": f"{dh:016x}",
-                                "source": "gemini-2.5-flash-image",
-                                "source_url": "generated:gemini-2.5-flash-image",
+                                "source": DEFAULT_GEN_IMAGE_MODEL,
+                                "source_url": f"generated:{DEFAULT_GEN_IMAGE_MODEL}",
                                 "author": "Project Quack AI Pack Builder",
                                 "license": "CC0-1.0",
                                 "title": f"{pack['titles']['en']} photorealistic dual-orientation",
@@ -2318,7 +2321,7 @@ def main() -> int:
     parser.add_argument(
         "--qa-model",
         type=str,
-        default=os.environ.get("QUACK_MEDIA_QA_MODEL", "gemini-flash-latest"),
+        default=os.environ.get("QUACK_MEDIA_QA_MODEL", "gemini-3.8-flash"),
         help="Gemini model for --ai-qa",
     )
     parser.add_argument(
@@ -2336,7 +2339,7 @@ def main() -> int:
     parser.add_argument(
         "--gen-fallback",
         action="store_true",
-        help="Generate photorealistic dual-orientation fallback photos via gemini-2.5-flash-image when stock photos fail --ai-qa",
+        help="Generate photorealistic dual-orientation fallback photos via gemini-nano-banana-2.1 (or QUACK_GEMINI_IMAGE_MODEL) when stock photos fail --ai-qa",
     )
     parser.add_argument("--contact-sheet", action="store_true", help="Generate packs-contact-sheet.png")
     parser.add_argument("--qa-report", action="store_true", help="Run full decoded PCM & WebP QA audit")
