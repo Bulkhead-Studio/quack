@@ -9,6 +9,7 @@
     paired: false,
     snapshot: null,
     backupStatus: null,
+    voiceMemoryBusy: false,
     pollTimer: null,
     activeTab: "home",
     pendingLinkCode: null,
@@ -230,6 +231,7 @@
     renderAuthProviders((data.auth && data.auth.providers) || []);
     renderMusicWake(data.music || {}, data.wake || {});
     renderPairedDevices(data.paired_devices || []);
+    renderVoiceMemory(data.voice_memory);
   }
 
   function renderTimers(timers) {
@@ -1090,6 +1092,47 @@
     ].join("\n");
   }
 
+  function renderVoiceMemory(memory) {
+    const toggle = $("btn-voice-memory-toggle");
+    const available = memory?.available === true;
+    const enabled = memory?.enabled === true;
+    $("voice-memory-status").textContent = available ? (enabled ? "On" : "Off") : "Unavailable";
+    toggle.disabled = state.voiceMemoryBusy || (!enabled && !available);
+    toggle.textContent = enabled ? "Pause" : "Turn on";
+    $("btn-voice-memory-erase").disabled = state.voiceMemoryBusy || !memory;
+    $("btn-voice-memory-confirm").disabled = state.voiceMemoryBusy;
+  }
+
+  function showVoiceMemoryConfirmation(show) {
+    const erase = $("btn-voice-memory-erase");
+    erase.setAttribute("aria-expanded", show ? "true" : "false");
+    $("voice-memory-actions").classList.toggle("hidden", show);
+    $("voice-memory-confirm").classList.toggle("hidden", !show);
+    (show ? $("btn-voice-memory-cancel") : erase).focus();
+  }
+
+  async function changeVoiceMemory(action) {
+    if (state.voiceMemoryBusy) return;
+    state.voiceMemoryBusy = true;
+    renderVoiceMemory(state.snapshot?.voice_memory);
+    try {
+      const memory = await apiFetch("/api/voice-memory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      state.snapshot.voice_memory = memory;
+      if (action === "erase") showToast("Voice memory erased");
+    } catch (err) {
+      showToast(err.message);
+      await loadAppState();
+    } finally {
+      state.voiceMemoryBusy = false;
+      renderVoiceMemory(state.snapshot?.voice_memory);
+      if (action === "erase") showVoiceMemoryConfirmation(false);
+    }
+  }
+
   function renderBackupStatus(status) {
     state.backupStatus = status;
     const badge = $("backup-ha-badge");
@@ -1590,6 +1633,13 @@
     $("btn-sounds-close").addEventListener("click", async () => {
       await invokeTool("sounds.close", {});
     });
+
+    $("btn-voice-memory-toggle").addEventListener("click", () => {
+      changeVoiceMemory(state.snapshot?.voice_memory?.enabled ? "pause" : "enable");
+    });
+    $("btn-voice-memory-erase").addEventListener("click", () => showVoiceMemoryConfirmation(true));
+    $("btn-voice-memory-cancel").addEventListener("click", () => showVoiceMemoryConfirmation(false));
+    $("btn-voice-memory-confirm").addEventListener("click", () => changeVoiceMemory("erase"));
 
     $("btn-backup-download").addEventListener("click", downloadBackupNow);
     $("btn-backup-recovery-key").addEventListener("click", revealRecoveryKey);

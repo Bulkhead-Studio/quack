@@ -409,6 +409,29 @@
           <div id="paired-devices-list" class="stack-sm"></div>
         </div>
 
+        <section class="card" id="voice-memory-card" aria-labelledby="voice-memory-heading">
+          <div class="card-head">
+            <h2 id="voice-memory-heading">Voice Memory</h2>
+            <span id="voice-memory-status" class="muted small" role="status">Checking…</span>
+          </div>
+          <div class="stack-sm">
+            <p class="muted small m-0">Turn this on only if everyone who regularly uses this display agrees to have their voice learned during use.</p>
+            <p class="muted small m-0">This display stores voiceprints, matched request text, short summaries, and shared room music history. The assistant may use a voice match to recall that person's requests. Encrypted backups include this data.</p>
+            <p class="muted small m-0">Pausing stops voice memory and keeps what's saved.</p>
+            <div id="voice-memory-actions" class="row wrap gap-sm">
+              <button id="btn-voice-memory-toggle" class="btn btn-secondary btn-sm" type="button" disabled>Turn on</button>
+              <button id="btn-voice-memory-erase" class="btn btn-ghost btn-sm" type="button" aria-controls="voice-memory-confirm" aria-expanded="false" disabled>Erase memory…</button>
+            </div>
+            <div id="voice-memory-confirm" class="backup-section stack-sm hidden">
+              <p class="small m-0">Erase all voice memory from this display and turn it off? Previously exported backups can still contain this data.</p>
+              <div class="row wrap gap-sm">
+                <button id="btn-voice-memory-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+                <button id="btn-voice-memory-confirm" class="btn btn-danger btn-sm" type="button">Erase and turn off</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <div class="card" id="backup-card">
           <div class="card-head">
             <h2>Backup &amp; Restore</h2>

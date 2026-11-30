@@ -1389,6 +1389,7 @@ async fn dispatch_request(
         ("POST", "/api/backup/recovery-key") => handle_backup_recovery_key(state).await,
         ("POST", "/api/backup/pull-token") => handle_backup_pull_token(state, req, peer).await,
         ("POST", "/api/backup/restore") => handle_backup_restore(state, req).await,
+        ("POST", "/api/voice-memory") => handle_voice_memory(state, req).await,
         ("GET", "/api/pair/devices") => {
             let devices = state.paired_device_summaries();
             HttpResponse::json("200 OK", json!({ "devices": devices }))
@@ -1744,6 +1745,7 @@ async fn handle_pair_status(
 
 async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
     let rt = &state.runtime;
+    let memory_rt = rt.clone();
     let (
         device_status,
         settings,
@@ -1753,6 +1755,7 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
         timers,
         music,
         wake,
+        voice_memory,
     ) = tokio::join!(
         rt.invoke(CallerPrincipal::TouchUi, "device.status", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "settings.get", json!({})),
@@ -1762,6 +1765,7 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
         rt.invoke(CallerPrincipal::TouchUi, "timer.list", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "music.status", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "wake.list", json!({})),
+        tokio::task::spawn_blocking(move || voice_memory_status(&memory_rt)),
     );
     let auth = build_auth_status(&state.ai_auth_path);
     let paired_devices = state.paired_device_summaries();
@@ -1787,6 +1791,7 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
             "wake": wake.output,
             "auth": auth,
             "paired_devices": paired_devices,
+            "voice_memory": voice_memory.unwrap_or_else(|_| json!({ "enabled": false, "available": false })),
             "family": {
                 "unit_id": fl.unit_id(),
                 "unit_name": fl.unit_name(),
@@ -1798,6 +1803,77 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
             },
         }),
     )
+}
+
+fn voice_memory_status(runtime: &QuackRuntime) -> Value {
+    let memory = &runtime.ctx.voice_memory;
+    json!({ "enabled": memory.enabled(), "available": memory.available() })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum VoiceMemoryAction {
+    Enable,
+    Pause,
+    Erase,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceMemoryRequest {
+    action: VoiceMemoryAction,
+}
+
+async fn handle_voice_memory(state: &CompanionState, req: &ParsedRequest) -> HttpResponse {
+    let mut content_types = req
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "content-type");
+    let json_content = content_types.next().is_some_and(|(_, value)| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if !json_content || content_types.next().is_some() {
+        return HttpResponse::json(
+            "415 Unsupported Media Type",
+            json!({ "error": "Send voice memory changes as JSON." }),
+        );
+    }
+    let Ok(change) = serde_json::from_slice::<VoiceMemoryRequest>(&req.body) else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "Invalid voice memory action." }),
+        );
+    };
+    let action = match change.action {
+        VoiceMemoryAction::Enable => "enable",
+        VoiceMemoryAction::Pause => "pause",
+        VoiceMemoryAction::Erase => "erase",
+    };
+    let runtime = state.runtime.clone();
+    match tokio::task::spawn_blocking(move || {
+        let memory = &runtime.ctx.voice_memory;
+        if action == "enable" && !memory.available() {
+            return Err("Voice learning is unavailable on this display.");
+        }
+        memory.configure(action).map_err(
+            |_| "Voice memory settings could not be saved. Check its status before trying again.",
+        )?;
+        Ok(voice_memory_status(&runtime))
+    })
+    .await
+    {
+        Ok(Ok(status)) => HttpResponse::json("200 OK", status),
+        Ok(Err(message)) => {
+            HttpResponse::json("503 Service Unavailable", json!({ "error": message }))
+        }
+        Err(_) => HttpResponse::json(
+            "503 Service Unavailable",
+            json!({ "error": "Voice memory settings are unavailable." }),
+        ),
+    }
 }
 
 async fn handle_post_tool(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
@@ -3458,8 +3534,11 @@ async fn handle_backup_restore(state: &Arc<CompanionState>, req: &ParsedRequest)
 
     let state_dir = state.config.state_dir.clone();
     let archive = req.body.clone();
+    let memory = state.runtime.ctx.voice_memory.clone();
     match tokio::task::spawn_blocking(move || {
-        backup::restore_encrypted_backup(&state_dir, &archive, &recovery_key, None)
+        memory.during_restore(|| {
+            backup::restore_encrypted_backup(&state_dir, &archive, &recovery_key, None)
+        })
     })
     .await
     {
@@ -4764,6 +4843,133 @@ mod tests {
         assert_eq!(&slim_bytes[..4], b"QBK1");
 
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn voice_memory_requires_paired_session_and_strict_json_actions() {
+        use crate::notebook::{Notebook, NotebookScope, NotebookTurn};
+
+        let dir = tempdir().unwrap();
+        let (runtime, handle, _) = spawn_test_server(dir.path()).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{}", handle.local_addr());
+        let endpoint = format!("{base}/api/voice-memory");
+
+        let response = client
+            .post(&endpoint)
+            .json(&json!({ "action": "erase" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 401);
+        let response = client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 401);
+
+        let token = pair_via_qr(&handle, &client).await;
+        let post = || client.post(&endpoint).bearer_auth(&token);
+
+        let response = post()
+            .header("Origin", "http://other.example")
+            .json(&json!({ "action": "erase" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 403);
+
+        let response = post()
+            .header("Content-Type", "text/plain")
+            .body(r#"{"action":"erase"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 415);
+        for invalid in [
+            json!({ "action": "download" }),
+            json!({ "action": "enable", "person": "untrusted" }),
+            json!({}),
+        ] {
+            let response = post().json(&invalid).send().await.unwrap();
+            assert_eq!(response.status().as_u16(), 400);
+        }
+
+        let response = client
+            .get(&endpoint)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 404);
+        let response = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let snapshot: Value = response.json().await.unwrap();
+        assert_eq!(
+            snapshot["voice_memory"],
+            json!({
+                "enabled": false,
+                "available": runtime.ctx.voice_memory.available(),
+            })
+        );
+
+        let notebook_path = dir
+            .path()
+            .join("runtime")
+            .join(crate::voice_memory::NOTEBOOK_FILE);
+        Notebook::open(&notebook_path)
+            .unwrap()
+            .record_turn(
+                NotebookScope::Personal("fixture-profile"),
+                NotebookTurn {
+                    text: "Original request".into(),
+                    source: "fixture-turn".into(),
+                    unix_time: 1,
+                },
+            )
+            .unwrap();
+
+        let response = post()
+            .json(&json!({ "action": "enable" }))
+            .send()
+            .await
+            .unwrap();
+        if runtime.ctx.voice_memory.available() {
+            assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(response.json::<Value>().await.unwrap()["enabled"], true);
+        } else {
+            assert_eq!(response.status().as_u16(), 503);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["error"],
+                "Voice learning is unavailable on this display.",
+            );
+            assert!(!runtime.ctx.voice_memory.enabled());
+        }
+
+        for action in ["pause", "erase"] {
+            let response = post()
+                .json(&json!({ "action": action }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{action}");
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                voice_memory_status(&runtime)
+            );
+            assert_eq!(notebook_path.exists(), action == "pause");
+        }
+        assert!(!runtime.ctx.voice_memory.enabled());
+        handle.shutdown();
+        let restored =
+            QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("runtime"))).unwrap();
+        assert!(!restored.ctx.voice_memory.enabled());
     }
 
     #[tokio::test]
