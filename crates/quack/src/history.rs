@@ -115,6 +115,40 @@ fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Remove interrupted transcript writes left by a process exit or power loss.
+fn remove_history_scratch(path: &Path) -> io::Result<()> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let marker = format!("{name}.tmp");
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let entries = match std::fs::read_dir(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(suffix) = filename
+            .to_str()
+            .and_then(|name| name.strip_prefix(&marker))
+        else {
+            continue;
+        };
+        // Earlier versions used a fixed .tmp path. Durable writes append .<pid>.<sequence>.
+        let numbered = suffix
+            .strip_prefix('.')
+            .and_then(|pair| pair.split_once('.'))
+            .is_some_and(|(pid, sequence)| {
+                pid.parse::<u32>().is_ok() && sequence.parse::<u64>().is_ok()
+            });
+        if suffix.is_empty() || numbered {
+            remove_file(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 impl History {
     pub fn in_memory() -> History {
         History {
@@ -131,22 +165,26 @@ impl History {
             keep,
             fresh: false,
         };
+        if let Err(err) = remove_history_scratch(path) {
+            log::warn!(
+                "Could not remove interrupted history writes ({:?})",
+                err.kind()
+            );
+        }
         if keep {
             if let Ok(s) = std::fs::read_to_string(path) {
                 h.list = serde_json::from_str(&s).unwrap_or_else(|e| {
                     log::warn!("Invalid conversation history at line {}", e.line());
                     Vec::new()
                 });
+                // Migrate older file permissions and remove expired exchanges from disk too.
+                h.prune(now);
+                h.save();
             }
-            h.prune(now);
         } else {
             if let Err(err) = remove_file(path) {
                 log::warn!("Could not delete disabled history ({:?})", err.kind());
             }
-        }
-        // Earlier versions used this fixed temporary path when writing a transcript.
-        if let Err(err) = remove_file(&path.with_extension("json.tmp")) {
-            log::warn!("Could not remove old history scratch ({:?})", err.kind());
         }
         h
     }
@@ -292,6 +330,32 @@ mod tests {
         drop(h);
         assert!(!settings.keep_conversations());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn restart_erases_interrupted_history_and_leaves_unrelated_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.json");
+        for name in [
+            "conversations.json.tmp",
+            "conversations.json.tmp.42.1",
+            "other.tmp.42.1",
+        ] {
+            std::fs::write(dir.path().join(name), "fixture").unwrap();
+        }
+        let old = Exchange {
+            at: 0,
+            brain: "Quack".into(),
+            said: "expired".into(),
+            answer: "".into(),
+            new_session: false,
+        };
+        std::fs::write(&path, serde_json::to_vec(&[old]).unwrap()).unwrap();
+        drop(History::load(&path, true, KEEP_SECONDS + 1));
+        assert!(!path.exists());
+        assert!(!dir.path().join("conversations.json.tmp").exists());
+        assert!(!dir.path().join("conversations.json.tmp.42.1").exists());
+        assert!(dir.path().join("other.tmp.42.1").exists());
     }
 
     #[test]
