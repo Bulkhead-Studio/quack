@@ -98,7 +98,7 @@ fn hidden_page_contents_unmount_and_return_with_their_state() {
         };
         touch(&screen, &[(50.0, 50.0)]);
         assert_eq!(screen.get_page(), "home", "{page} Back button");
-        assert_eq!(items(&screen, item).len(), 1, "{page} vanished before exit fade");
+        assert!(items(&screen, item).is_empty(), "{page} did not unmount on Back");
         tick(600);
         assert!(items(&screen, item).is_empty(), "{page} retained its contents after exit");
 
@@ -230,7 +230,7 @@ fn home_and_character_rows_leave_clock_and_return_at_the_same_scroll() {
 
             touch(&screen, &[(50.0, 50.0)]);
             assert_eq!(screen.get_page(), "home");
-            assert_eq!(items(&screen, row).len(), expected, "{page} lost its rows before the exit fade");
+            assert!(items(&screen, row).is_empty(), "{page} retained its rows on Back");
             settle(&screen, shell);
             let count = items(&screen, row).len();
             eprintln!("{width}x{height} {page} rows after return to Clock: {count}");
