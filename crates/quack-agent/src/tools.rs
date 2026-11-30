@@ -7585,7 +7585,9 @@ mod tests {
                 ("display_orientation_set", json!({"mode": "portrait"})),
                 ("settings.patch", json!({"orientation_mode": "landscape"})),
             ] {
-                assert!(!rt.invoke(principal, tool, args).await.ok, "{tool}");
+                let denied = rt.invoke(principal, tool, args).await;
+                assert!(!denied.ok, "{tool}: {:?}", denied.output);
+                assert_eq!(denied.output["code"], "quack.policy.principal_denied");
             }
             assert!(!rt.list_tools(principal).iter().any(|t| t.name() == "display.orientation_set"));
         }
