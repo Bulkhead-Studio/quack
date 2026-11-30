@@ -927,13 +927,26 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             "Set volume to 60",
             "device_control",
             json!({ "action": "volume", "level": 60 }),
-            json!({ "volume": 60 }),
-            "settings.patch",
+            json!({ "action":"set", "value":60 }),
+            "speaker.volume",
             true,
             None,
             None,
             true,
         ),
+        // Transcripts label fixed tool calls; these cases exercise dispatch, not speech recognition.
+        ab_case("ab_volume_seven", "en", "Bring the volume to seven", "device_control",
+            json!({"action":"volume","level":7}), json!({"action":"set","value":70}),
+            "speaker.volume", true, None, None, true),
+        ab_case("ab_volume_lower", "he", "תנמיך בשתי דרגות", "device_control",
+            json!({"action":"volume","mode":"down","count":2}), json!({"action":"adjust","value":-2}),
+            "speaker.volume", true, None, None, true),
+        ab_case("ab_volume_percent", "ru", "Поставь громкость на семь процентов", "device_control",
+            json!({"action":"volume","mode":"percent","level":7}), json!({"action":"set","value":7}),
+            "speaker.volume", true, None, None, true),
+        ab_case("ab_volume_mixed", "he", "תעלה את ה-volume בדרגה", "device_control",
+            json!({"action":"volume","mode":"up"}), json!({"action":"adjust","value":1}),
+            "speaker.volume", true, None, None, true),
         ab_case(
             "ab_device_brightness_80",
             "en",
@@ -1447,7 +1460,27 @@ async fn build_ab_eval_runtime(
         source_badge: None,
         fallback_sources: Vec::new(),
     }];
-    QuackRuntime::new(cfg)
+    let runtime = QuackRuntime::new(cfg)?;
+    install_fixture_speaker(&runtime);
+    Ok(runtime)
+}
+
+pub(crate) fn install_fixture_speaker(runtime: &QuackRuntime) {
+    use crate::tools::{SpeakerVolumeAction, SpeakerVolumeState};
+    let state = std::sync::Mutex::new(SpeakerVolumeState { percent: 50, muted: false });
+    runtime.ctx.set_speaker_volume_handler(move |action, reply| {
+        let mut s = state.lock().unwrap();
+        match action {
+            SpeakerVolumeAction::SetPercent(value) => s.percent = value,
+            SpeakerVolumeAction::AdjustLevels(steps) => {
+                s.percent = (i16::from(s.percent) + 10 * i16::from(steps)).clamp(0, 100) as u8;
+            }
+            SpeakerVolumeAction::Mute => s.muted = true,
+            SpeakerVolumeAction::Unmute => s.muted = false,
+            SpeakerVolumeAction::Status => {}
+        }
+        reply.send(Ok(*s)).map_err(|_| "request closed".into())
+    });
 }
 
 /// Run the A/B Voice Facade benchmark comparing the ~18 consolidated facade tools
@@ -1526,6 +1559,9 @@ pub async fn run_facade_ab_eval() -> Result<FacadeAbReport, String> {
                 "resolved tool mismatch: expected '{}', got '{}'",
                 case.expected_canonical_tool, canon_tool
             ));
+        }
+        if case.expected_canonical_tool == "speaker.volume" && canon_args != case.granular_args {
+            reasons.push(format!("expected speaker command {}, got {canon_args}", case.granular_args));
         }
         if canon_args.get("confirmed").is_some() {
             reasons.push("resolve_voice_facade_call failed to strip 'confirmed'".into());

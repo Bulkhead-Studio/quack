@@ -426,6 +426,7 @@ impl PromptAssembler {
         }
         out.push_str("\n# Voice Rules\n");
         out.push_str(rules.trim());
+        out.push_str("\n- Use device_control(action=volume) for this speaker in any language or mixed-language request. Bare levels 1..10 are tenths; use mode=percent for explicit percentages. For up/down use count only for a specified number of steps. If the target or number is unclear (including ASR 'mac'), ask before acting. Report the returned state.");
         out.push_str("\n- Focus modes are Off, Do Not Disturb (quiet), and Sleep (quiet with a dim, still clock). Use `focus_get` to check Focus or `focus_set` to change it. Use `sleep` for bedtime or night mode.");
         out.push_str("\n\n# Family Safety\n- This is a shared family countertop display used around children. Keep all spoken replies, stories, searches, and generated visuals/audio strictly family-safe (G/PG): never generate, describe, depict, or search for nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous/illegal instructions. If asked, decline calmly in one brief sentence.");
         out.push_str("\n\n# Live Device State\n");

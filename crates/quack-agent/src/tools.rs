@@ -68,6 +68,25 @@ pub const HOME_PROMPT_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Cap on Home entities injected into the voice system prompt (keeps setup small and fast).
 pub const MAX_PROMPT_HOME_ENTITIES: usize = 60;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeakerVolumeAction {
+    SetPercent(u8),
+    AdjustLevels(i8),
+    Mute,
+    Unmute,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeakerVolumeState {
+    pub percent: u8,
+    pub muted: bool,
+}
+
+pub type SpeakerVolumeReply = tokio::sync::oneshot::Sender<Result<SpeakerVolumeState, String>>;
+type SpeakerVolumeHandler = dyn Fn(SpeakerVolumeAction, SpeakerVolumeReply) -> Result<(), String>
+    + Send + Sync;
+
 /// Shared runtime services backing every Quack tool.
 pub struct RuntimeContext {
     pub data_dir: PathBuf,
@@ -91,6 +110,7 @@ pub struct RuntimeContext {
     pub weather: Arc<WeatherService>,
     pub cameras: Arc<Mutex<crate::cameras::CamerasState>>,
     pub camera_aggregator: Arc<std::sync::RwLock<Option<Arc<crate::cameras::CameraAggregator>>>>,
+    speaker_volume: std::sync::RwLock<Option<Arc<SpeakerVolumeHandler>>>,
     wake_backend: std::sync::RwLock<Option<Arc<dyn WakeToolBackend>>>,
     home: std::sync::RwLock<Option<Arc<dyn HomeAdapter>>>,
     pub home_refresh: tokio::sync::Notify,
@@ -115,6 +135,16 @@ pub struct RuntimeContext {
 }
 
 impl RuntimeContext {
+    /// Register the appliance queue sender. The handler enqueues synchronously and the core
+    /// replies after reading the applied state. Closed reply channels indicate cancellation.
+    pub fn set_speaker_volume_handler(
+        &self,
+        handler: impl Fn(SpeakerVolumeAction, SpeakerVolumeReply) -> Result<(), String>
+            + Send + Sync + 'static,
+    ) {
+        *self.speaker_volume.write().unwrap() = Some(Arc::new(handler));
+    }
+
     pub fn orientation_snapshot(&self) -> DisplayOrientationSnapshot {
         self.orientation_status.read().unwrap().clone()
     }
@@ -819,6 +849,7 @@ impl QuackRuntime {
         }
 
         let runtime_ctx = Arc::new(RuntimeContext {
+            speaker_volume: Default::default(),
             data_dir: cfg.data_dir,
             settings,
             timers,
@@ -1287,6 +1318,50 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
     let mut add = |tool: SchemaFunctionTool| {
         tools.insert(tool.name().to_string(), Arc::new(tool));
     };
+
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "speaker.volume",
+            "Set speaker percent, adjust by ten-point steps, mute, unmute or read volume.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let value = args.get("value");
+                    let action = match (args["action"].as_str(), value) {
+                        (Some("set"), Some(v)) => match v.as_u64() {
+                            Some(p @ 0..=100) => SpeakerVolumeAction::SetPercent(p as u8),
+                            _ => return Err(tool_err("set requires percent 0..100")),
+                        },
+                        (Some("adjust"), Some(v)) => match v.as_i64() {
+                            Some(n @ (-10..=-1 | 1..=10)) => SpeakerVolumeAction::AdjustLevels(n as i8),
+                            _ => return Err(tool_err("adjust requires 1..10 signed steps")),
+                        },
+                        (Some("mute"), None) => SpeakerVolumeAction::Mute,
+                        (Some("unmute"), None) => SpeakerVolumeAction::Unmute,
+                        (Some("status"), None) => SpeakerVolumeAction::Status,
+                        _ => return Err(tool_err("invalid speaker.volume action or value")),
+                    };
+                    let handler = c.speaker_volume.read().unwrap().clone()
+                        .ok_or_else(|| tool_err("speaker volume unavailable"))?;
+                    let (reply, receiver) = tokio::sync::oneshot::channel();
+                    handler(action, reply).map_err(tool_err)?;
+                    let state = tokio::time::timeout(Duration::from_secs(2), receiver).await
+                        .map_err(|_| tool_err("speaker volume timed out"))?
+                        .map_err(|_| tool_err("speaker volume request closed"))?
+                        .map_err(tool_err)?;
+                    Ok(json!({
+                        "percent":state.percent, "level":state.percent.div_ceil(10), "muted":state.muted
+                    }))
+                }
+            },
+        ).with_parameters_schema_value(json!({
+            "type":"object", "properties":{
+                "action":{"type":"string","enum":["set","adjust","mute","unmute","status"]},
+                "value":{"type":"integer","description":"Percent for set, signed steps for adjust."}
+            }, "required":["action"]
+        })));
+    }
 
     // 1. device.status
     {
@@ -6663,12 +6738,6 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
         let on = !lower.contains("off") && !lower.contains("כבה") && !lower.contains("выключ");
         return Some(("settings.patch".into(), json!({ "night_mode": on })));
     }
-    if lower.contains("volume") {
-        if let Some(num) = extract_first_u64(&lower) {
-            return Some(("settings.patch".into(), json!({ "volume": num.min(100) })));
-        }
-    }
-
     // Home Assistant (never-domains, confirm-domains, and allowlisted lights)
     if lower.contains("unlock") || lower.contains("lock") || lower.contains("מנעול") || lower.contains("замок") {
         return Some((
@@ -7328,6 +7397,11 @@ mod tests {
         assert_eq!(diff.output["needs_create"], true);
         assert_eq!(diff.output["creating_new_take"], true);
         assert!(diff.output["create_job"]["job"]["job_id"].is_string());
+    }
+
+    #[test]
+    fn offline_volume_mention_does_not_mutate_settings() {
+        assert!(route_utterance_to_tool("I was reading volume 7", false).is_none());
     }
 
     #[tokio::test]
