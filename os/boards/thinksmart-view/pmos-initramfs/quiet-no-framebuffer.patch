@@ -1,9 +1,23 @@
 --- a/init_functions.sh
 +++ b/init_functions.sh
-@@ -65 +65,5 @@ setup_log()
--	exec > >(tee /pmOS_init.log "$pmsg" "$console" | logger -t "$LOG_PREFIX" -p user.info) 2>&1
+@@ -64,0 +65,4 @@
 +	if [ "$deviceinfo_no_framebuffer" = "true" ]; then
 +		# Preserve the inherited splash even if deviceinfo selects a fallback TTY.
 +		console="/dev/null"
 +	fi
-+	exec > >(tee /pmOS_init.log "$pmsg" "$console" | logger -t "$LOG_PREFIX" -p user.info) 2>&1
+@@ -1057 +1061,6 @@
+-		echo "NOTE: Skipping framebuffer splashscreen (deviceinfo_no_framebuffer)"
++		if [ -t 1 ]; then
++			printf 'NOTE: Skipping framebuffer splashscreen (deviceinfo_no_framebuffer)\n' >> /pmOS_init.log 2>/dev/null || true
++			printf '<6>[pmOS-rd]: NOTE: Skipping framebuffer splashscreen (deviceinfo_no_framebuffer)\n' > /dev/kmsg 2>/dev/null || true
++		else
++			echo "NOTE: Skipping framebuffer splashscreen (deviceinfo_no_framebuffer)"
++		fi
+@@ -1095 +1104,6 @@
+-		echo "NOTE: Skipping framebuffer setup (deviceinfo_no_framebuffer)"
++		if [ -t 1 ]; then
++			printf 'NOTE: Skipping framebuffer setup (deviceinfo_no_framebuffer)\n' >> /pmOS_init.log 2>/dev/null || true
++			printf '<6>[pmOS-rd]: NOTE: Skipping framebuffer setup (deviceinfo_no_framebuffer)\n' > /dev/kmsg 2>/dev/null || true
++		else
++			echo "NOTE: Skipping framebuffer setup (deviceinfo_no_framebuffer)"
++		fi
