@@ -3709,6 +3709,8 @@ def run_workflows(
         with collect_workflow("auto-presence"):
             test_presence_active = True
             client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+            # Exercise Near on the Clock independently of time-of-day Weather.
+            client.call("settings.patch", morning_weather_enabled=False)
             client.call("display.orientation_set", mode="landscape")
             client.call("focus.set", mode="off")
             client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
@@ -4585,7 +4587,7 @@ def run_workflows(
                         "screensaver_show_caption", "screensaver_on_this_day",
                         "presence_auto_wake", "presence_dark_sleep", "presence_wave_gestures",
                         "presence_ultrasonic", "presence_ultrasonic_pet_pause",
-                        "presence_empty_sleep_secs",
+                        "presence_empty_sleep_secs", "morning_weather_enabled",
                     )
                     if key in settings_before
                 }
@@ -4626,7 +4628,7 @@ def run_workflows(
                             "screensaver_show_caption", "screensaver_on_this_day",
                             "presence_auto_wake", "presence_dark_sleep", "presence_wave_gestures",
                             "presence_ultrasonic", "presence_ultrasonic_pet_pause",
-                            "presence_empty_sleep_secs",
+                            "presence_empty_sleep_secs", "morning_weather_enabled",
                         )
                         if key in settings_before
                     )
