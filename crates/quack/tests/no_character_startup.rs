@@ -54,8 +54,8 @@ characters_dir = "empty-catalog"
 
         let run = |args: &[&str]| {
             let output = Command::new(env!("CARGO_BIN_EXE_quack"))
-                .args(["--config", config.to_str().unwrap()])
                 .args(args)
+                .args(["--config", config.to_str().unwrap()])
                 .output()
                 .unwrap();
             assert!(
