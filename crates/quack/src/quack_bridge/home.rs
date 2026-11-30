@@ -9,7 +9,6 @@ use super::*;
 /// Keep the default Home grid to two 16-device pages. Room and activity filters see all devices.
 pub(super) const HOME_FAVORITES_LIMIT: usize = 32;
 
-
 impl QuackApplianceController {
     pub(super) fn project_home(&self, screen: &impl Screen) {
         let ctx = &self.runtime.ctx;
@@ -149,7 +148,7 @@ impl QuackApplianceController {
                         id: ent.entity_id,
                         name: ent.friendly_name,
                         room,
-                        available: !matches!(ent.state.as_str(), "unavailable" | "unknown"),
+                        available: !matches!(state_lower.as_str(), "unavailable" | "unknown"),
                         level: level.map(|level| level.min(100) as i32).unwrap_or(-1),
                         kind: ent.domain,
                         tone: tone.to_string(),
@@ -168,8 +167,7 @@ impl QuackApplianceController {
                 // Keep a deterministic stable order across Favorites, Active, and every Room tab
                 // so tapping switches never reshuffles tiles under the user's finger.
                 tiles.sort_by(|a, b| {
-                    (!a.available, a.name.to_lowercase(), &a.id)
-                        .cmp(&(!b.available, b.name.to_lowercase(), &b.id))
+                    (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id))
                 });
                 if selected_room.is_empty() {
                     tiles.truncate(HOME_FAVORITES_LIMIT);

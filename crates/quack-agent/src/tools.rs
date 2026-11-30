@@ -361,7 +361,7 @@ impl RuntimeContext {
     /// Record a fresh Home entity listing: refreshes the prompt cache and fills
     /// `SafetyConfig::ha_entity_metadata` (device class + name) used by the never/confirm gates.
     /// Operator-provided metadata is never overwritten. Failed requests never update the cache.
-    pub fn record_home_entities(&self, entities: &[HomeEntity]) {
+    fn record_home_entities(&self, entities: &[HomeEntity], action_version: u64) -> Vec<HomeEntity> {
         self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
         {
             let mut safety = self.safety.lock().unwrap();
@@ -372,21 +372,46 @@ impl RuntimeContext {
                     .or_insert_with(|| (ent.device_class.clone(), ent.friendly_name.clone()));
             }
         }
-        *self.home_cache.lock().unwrap() = Some((Instant::now(), entities.to_vec()));
+        let mut cache = self.home_cache.lock().unwrap();
+        // A listing that started before a completed command cannot roll its readback back.
+        if let Some((_, current)) = cache.as_ref()
+            && self.home_action_version.load(Ordering::Acquire) != action_version
+        {
+            return current.clone();
+        }
+        *cache = Some((Instant::now(), entities.to_vec()));
+        entities.to_vec()
     }
 
     /// Replace one entity in the cached listing with its observed state (after `home.set`).
     fn update_cached_home_entity(&self, observed: &HomeEntity) {
-        if let Some((_, ents)) = self.home_cache.lock().unwrap().as_mut()
+        let mut cache = self.home_cache.lock().unwrap();
+        if let Some((_, ents)) = cache.as_mut()
             && let Some(slot) = ents.iter_mut().find(|e| e.entity_id == observed.entity_id)
         {
-            *slot = observed.clone();
+            let mut next = observed.clone();
+            // Single-entity readbacks omit room metadata supplied by the listing.
+            if let Some(attrs) = next.attributes.as_object_mut() {
+                for key in ["area_id", "area_name", "room"] {
+                    if let Some(value) = slot.attributes.get(key) {
+                        attrs.entry(key).or_insert_with(|| value.clone());
+                    }
+                }
+            }
+            *slot = next;
         }
         let mut recent = self.home_recent.lock().unwrap();
         recent.retain(|id| id != &observed.entity_id);
         recent.push_front(observed.entity_id.clone());
         recent.truncate(12);
         self.home_action_version.fetch_add(1, Ordering::Release);
+    }
+
+    fn refresh_home_entities(&self, home: &dyn HomeAdapter) -> Result<Vec<HomeEntity>, String> {
+        let action_version = self.home_action_version.load(Ordering::Acquire);
+        let mut entities = home.try_list_entities()?;
+        home.enrich_areas_in_place(&mut entities);
+        Ok(self.record_home_entities(&entities, action_version))
     }
 
     /// Home entities, reusing the cached listing when younger than `max_age`; otherwise a
@@ -401,12 +426,8 @@ impl RuntimeContext {
         {
             return ents.clone();
         }
-        match home.try_list_entities() {
-            Ok(mut fresh) => {
-                home.enrich_areas_in_place(&mut fresh);
-                self.record_home_entities(&fresh);
-                fresh
-            }
+        match self.refresh_home_entities(home.as_ref()) {
+            Ok(fresh) => fresh,
             Err(error) => {
                 self.home_refresh_failed.store(true, std::sync::atomic::Ordering::Release);
                 tracing::warn!(%error, "Home Assistant entity refresh failed");
@@ -6131,8 +6152,7 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .ok_or_else(|| tool_err("Home Integration not configured"))?;
                     let ctx = c.clone();
                     let entities = tokio::task::spawn_blocking(move || {
-                        let all = home.try_list_entities()?;
-                        ctx.record_home_entities(&all);
+                        let all = ctx.refresh_home_entities(home.as_ref())?;
                         Ok::<_, String>(ctx.voice_visible_home_entities(all))
                     })
                     .await
@@ -7718,6 +7738,38 @@ mod tests {
         assert_eq!(rt.ctx.language_for_transcript_with_hint("שלום", Some("en")), "he");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_readback_keeps_room_and_discards_old_state_attributes() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let mut entity = HomeEntity {
+            entity_id: "light.kitchen".into(),
+            domain: "light".into(),
+            friendly_name: "Kitchen Light".into(),
+            device_class: String::new(),
+            state: "on".into(),
+            attributes: json!({"area_name": "Kitchen", "brightness": 180}),
+        };
+        let version = rt.ctx.home_projection_version().1;
+        rt.ctx.record_home_entities(std::slice::from_ref(&entity), version);
+        entity.state = "off".into();
+        entity.attributes = json!({});
+        rt.ctx.update_cached_home_entity(&entity);
+        let cached = rt.ctx.cached_home_entities();
+        assert_eq!(cached[0].state, "off");
+        assert_eq!(cached[0].attributes, json!({"area_name": "Kitchen"}));
+        let stale_list = rt.ctx.record_home_entities(
+            &[HomeEntity {
+                state: "on".into(),
+                attributes: json!({"area_name": "Kitchen", "brightness": 180}),
+                ..entity
+            }],
+            version,
+        );
+        assert_eq!(stale_list[0].state, "off");
+        assert_eq!(rt.ctx.cached_home_entities()[0].state, "off");
     }
 
     #[tokio::test]

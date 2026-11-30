@@ -1968,6 +1968,46 @@ def run_workflows(
                         portrait = orientation == "portrait"
                         client.call("display.orientation_set", mode=orientation)
                         client.call("qa.wait_for", portrait=portrait, settled=True, timeout_ms=4000)
+                        client.call("qa.act", action="tap", dispatch=dispatch, label="Kitchen", settle_ms=260)
+                        kitchen_ids = [tile["id"] for tile in client.call("qa.snapshot")["home_tiles"]]
+                        island_id = "light.kitchen_island"
+                        neighbors = {
+                            eid: client.call("home.get", entity_id=eid)["entity"]
+                            for eid in kitchen_ids if eid != island_id
+                        }
+                        island = next(el for el in client.call("qa.ui_tree")["elements"]
+                                      if el.get("role") == "Button" and el.get("label") == "Kitchen Island")
+                        x, y, w, h = island["bounds"]
+                        target = 41 if not portrait else 63
+                        track_y = round(y + h - 22)
+                        client.call(
+                            "qa.act", action="drag", dispatch=dispatch, duration_ms=180, settle_ms=260,
+                            points=[[round(x + w / 2), track_y],
+                                    [round(x + 20 + (w - 40) * target / 100), track_y]],
+                        )
+                        level = client.call("home.get", entity_id=island_id)["entity"]["attributes"].get("brightness_pct")
+                        room_ids = [tile["id"] for tile in client.call("qa.snapshot")["home_tiles"]]
+                        client.call("qa.act", action="tap", dispatch=dispatch, settle_ms=260,
+                                    x=round(x + w * 0.75), y=round(y + h * 0.55))
+                        sheet = client.call("qa.snapshot")
+                        visible_level = any(el.get("label") == f"{level}%"
+                                            for el in client.call("qa.ui_tree")["elements"])
+                        check(
+                            f"04-gate3-room-dimmer-{orientation}",
+                            isinstance(level, int) and abs(level - target) <= 1
+                            and room_ids == kitchen_ids and visible_level
+                            and sheet.get("home_sheet_entity_id") == island_id
+                            and all(client.call("home.get", entity_id=eid)["entity"] == entity
+                                    for eid, entity in neighbors.items()),
+                            f"level={level} target={target} room_order={room_ids == kitchen_ids} "
+                            f"sheet={sheet.get('home_sheet_entity_id')} visible_level={visible_level}",
+                        )
+                        if sheet.get("home_sheet_open"):
+                            grab(f"09-dimmer-{orientation}", annotate=False,
+                                 expected_size=(800, 1280) if portrait else (1280, 800))
+                            client.call("qa.act", action="swipe", dispatch=dispatch,
+                                        points=[[25, 400], [230, 400]], duration_ms=200, settle_ms=260)
+                            client.call("qa.wait_for", home_sheet_open=False, timeout_ms=3000)
                         client.call("qa.act", action="tap", dispatch=dispatch, label="Living Room", settle_ms=320)
                         tree = client.call("qa.ui_tree")
                         thermostat = next((el for el in tree.get("elements", [])

@@ -348,36 +348,45 @@ component MintDeviceTile inherits Rectangle {
     property <bool> tappable: root.tile.available && !root.tile.pending
         && (root.controllable || (root.is-lock && root.locks-controllable));
     property <int> drag-level: root.tile.level;
-    property <bool> optimistic-level-active: false;
-    property <int> optimistic-level: 0;
+    property <int> optimistic-level: -1;
+    property <bool> optimistic-level-active: root.optimistic-active && root.optimistic-level >= 0;
     property <int> shown-level: track-touch.pressed ? root.drag-level
         : (root.optimistic-level-active ? root.optimistic-level : root.tile.level);
     property <length> track-x: 20px;
     property <length> track-w: root.width - 40px;
 
-    // Optimistic local toggle & dimmer level prevent snap-back while HA confirms.
     property <bool> optimistic-active: false;
     property <bool> optimistic-on: false;
     property <string> watched-id: root.tile.id;
+    property <bool> watched-available: root.tile.available;
     property <bool> watched-on: root.tile.on;
     property <int> watched-level: root.tile.level;
     changed watched-id => {
         root.optimistic-active = false;
-        root.optimistic-level-active = false;
     }
-    changed watched-on => {
-        root.optimistic-active = false;
+    changed watched-available => {
+        if !root.watched-available { root.optimistic-active = false; }
     }
-    changed watched-level => {
-        root.optimistic-level-active = false;
-    }
-    Timer {
+    // Older readbacks may arrive while a later tap or drag is already visible.
+    changed watched-on => { root.acknowledge-observation(); }
+    changed watched-level => { root.acknowledge-observation(); }
+    rollback := Timer {
         interval: 2500ms;
-        running: root.optimistic-active || root.optimistic-level-active;
-        triggered => {
+        running: root.optimistic-active;
+        triggered => { root.optimistic-active = false; }
+    }
+    function acknowledge-observation() {
+        if root.watched-on == root.optimistic-on
+            && (!root.optimistic-level-active || root.watched-level == root.optimistic-level) {
             root.optimistic-active = false;
-            root.optimistic-level-active = false;
         }
+    }
+    function toggle-power() {
+        root.optimistic-on = !root.effective-on;
+        root.optimistic-level = -1;
+        root.optimistic-active = true;
+        rollback.restart();
+        root.toggled(root.tile.id);
     }
 
     property <bool> effective-on: root.optimistic-active ? root.optimistic-on : root.tile.on;
@@ -431,9 +440,7 @@ component MintDeviceTile inherits Rectangle {
             } else if root.tile.has-controls {
                 root.controls-opened(root.tile.id);
             } else {
-                root.optimistic-on = !root.effective-on;
-                root.optimistic-active = true;
-                root.toggled(root.tile.id);
+                root.toggle-power();
             }
         }
     }
@@ -459,9 +466,7 @@ component MintDeviceTile inherits Rectangle {
             if root.is-lock {
                 root.lock-requested(root.tile.id);
             } else {
-                root.optimistic-on = !root.effective-on;
-                root.optimistic-active = true;
-                root.toggled(root.tile.id);
+                root.toggle-power();
             }
         }
     }
@@ -510,6 +515,7 @@ component MintDeviceTile inherits Rectangle {
             : root.tile.pending ? "…"
             : root.dimmable && (track-touch.pressed || root.optimistic-level-active) ? (root.shown-level > 0 ? root.shown-level + "%" : "Off")
             : root.optimistic-active ? (root.effective-on ? "On" : "Off")
+            : (root.tile.kind == "light" || root.tile.kind == "fan") && !root.effective-on ? "Off"
             : root.tile.detail != "" ? root.tile.detail
             : root.is-lock ? (root.effective-on ? "Locked" : "Unlocked")
             : root.dimmable && root.effective-on ? root.shown-level + "%"
@@ -592,9 +598,9 @@ component MintDeviceTile inherits Rectangle {
             if ev.kind == PointerEventKind.up {
                 Feedback.tap();
                 root.optimistic-level = root.drag-level;
-                root.optimistic-level-active = true;
                 root.optimistic-on = root.drag-level > 0;
                 root.optimistic-active = true;
+                rollback.restart();
                 root.level-changed(root.tile.id, root.drag-level);
             }
         }
@@ -883,6 +889,7 @@ component MintDeviceSheet inherits Rectangle {
     property <bool> sheet-handle-pressed: false;
 
     property <string> watched-id: root.sheet.id;
+    property <bool> watched-available: root.sheet.available;
     property <bool> watched-on: root.sheet.on;
     property <float> watched-temp: root.sheet.target-temp;
     property <string> watched-hvac: root.sheet.hvac-mode;
@@ -892,6 +899,31 @@ component MintDeviceSheet inherits Rectangle {
     property <int> watched-kelvin: root.sheet.color-temp-kelvin;
 
     changed watched-id => {
+        root.clear-optimism();
+        root.opt-rgb-idx = -1;
+        root.card-drag-y = 0px;
+        root.card-dragging = false;
+        root.dismissing = false;
+        root.sheet-handle-pressed = false;
+    }
+    changed watched-available => {
+        if !root.watched-available { root.clear-optimism(); }
+    }
+    changed watched-on => { if root.watched-on == root.opt-on { root.on-dirty = false; } }
+    changed watched-temp => { if abs(root.watched-temp - root.opt-temp) < 0.01 { root.temp-dirty = false; } }
+    changed watched-hvac => { if root.watched-hvac == root.opt-hvac { root.hvac-dirty = false; } }
+    changed watched-fan => { if root.watched-fan == root.opt-fan { root.fan-dirty = false; } }
+    changed watched-swing => { if root.watched-swing == root.opt-swing { root.swing-dirty = false; } }
+    changed watched-level => { if root.watched-level == root.opt-level { root.level-dirty = false; } }
+    changed watched-kelvin => { if root.watched-kelvin == root.opt-kelvin { root.kelvin-dirty = false; } }
+
+    rollback := Timer {
+        interval: 2500ms;
+        running: root.on-dirty || root.temp-dirty || root.hvac-dirty || root.fan-dirty
+            || root.swing-dirty || root.level-dirty || root.kelvin-dirty;
+        triggered => { root.clear-optimism(); }
+    }
+    function clear-optimism() {
         root.on-dirty = false;
         root.temp-dirty = false;
         root.hvac-dirty = false;
@@ -899,33 +931,14 @@ component MintDeviceSheet inherits Rectangle {
         root.swing-dirty = false;
         root.level-dirty = false;
         root.kelvin-dirty = false;
-        root.opt-rgb-idx = -1;
-        root.card-drag-y = 0px;
-        root.card-dragging = false;
-        root.dismissing = false;
-        root.sheet-handle-pressed = false;
     }
-    changed watched-on => { root.on-dirty = false; }
-    changed watched-temp => { root.temp-dirty = false; }
-    changed watched-hvac => { root.hvac-dirty = false; }
-    changed watched-fan => { root.fan-dirty = false; }
-    changed watched-swing => { root.swing-dirty = false; }
-    changed watched-level => { root.level-dirty = false; }
-    changed watched-kelvin => { root.kelvin-dirty = false; }
-
-    Timer {
-        interval: 2500ms;
-        running: root.on-dirty || root.temp-dirty || root.hvac-dirty || root.fan-dirty
-            || root.swing-dirty || root.level-dirty || root.kelvin-dirty;
-        triggered => {
-            root.on-dirty = false;
-            root.temp-dirty = false;
-            root.hvac-dirty = false;
-            root.fan-dirty = false;
-            root.swing-dirty = false;
-            root.level-dirty = false;
-            root.kelvin-dirty = false;
+    function send-command(action: string, arg: string) {
+        if !root.sheet.available {
+            root.clear-optimism();
+            return;
         }
+        rollback.restart();
+        root.command(root.sheet.id, action, arg);
     }
 
     property <float> shown-temp: root.temp-dirty ? root.opt-temp : root.sheet.target-temp;
@@ -1246,7 +1259,7 @@ component MintDeviceSheet inherits Rectangle {
                                 root.effective-max,
                             );
                             root.temp-dirty = true;
-                            root.command(root.sheet.id, "set_temperature", "" + root.opt-temp);
+                            root.send-command("set_temperature", "" + root.opt-temp);
                         }
                     }
                 }
@@ -1280,7 +1293,7 @@ component MintDeviceSheet inherits Rectangle {
                                 root.effective-max,
                             );
                             root.temp-dirty = true;
-                            root.command(root.sheet.id, "set_temperature", "" + root.opt-temp);
+                            root.send-command("set_temperature", "" + root.opt-temp);
                         }
                     }
                 }
@@ -1333,7 +1346,7 @@ component MintDeviceSheet inherits Rectangle {
                                 Feedback.tap();
                                 root.opt-on = root.opt-level > 0;
                                 root.on-dirty = true;
-                                root.command(root.sheet.id, "on_brightness", "" + root.opt-level);
+                                root.send-command("on_brightness", "" + root.opt-level);
                             }
                         }
                         moved => {
@@ -1374,7 +1387,7 @@ component MintDeviceSheet inherits Rectangle {
                             Feedback.tap();
                             root.opt-on = !root.sheet-lit;
                             root.on-dirty = true;
-                            root.command(root.sheet.id, root.opt-on ? "on" : "off", "");
+                            root.send-command(root.opt-on ? "on" : "off", "");
                         }
                     }
                 }
@@ -1433,7 +1446,7 @@ component MintDeviceSheet inherits Rectangle {
                             Feedback.tap();
                             root.opt-on = !root.sheet-lit;
                             root.on-dirty = true;
-                            root.command(root.sheet.id, root.opt-on ? "on" : "off", "");
+                            root.send-command(root.opt-on ? "on" : "off", "");
                         }
                     }
                 }
@@ -1492,7 +1505,7 @@ component MintDeviceSheet inherits Rectangle {
                             }
                             if ev.kind == PointerEventKind.up {
                                 Feedback.tap();
-                                root.command(root.sheet.id, "set_position", "" + root.opt-level);
+                                root.send-command("set_position", "" + root.opt-level);
                             }
                         }
                         moved => {
@@ -1560,7 +1573,7 @@ component MintDeviceSheet inherits Rectangle {
                         clicked => {
                             root.opt-hvac = mode;
                             root.hvac-dirty = true;
-                            root.command(root.sheet.id, "set_hvac_mode", mode);
+                            root.send-command("set_hvac_mode", mode);
                         }
                     }
                 }
@@ -1597,7 +1610,7 @@ component MintDeviceSheet inherits Rectangle {
                         clicked => {
                             root.opt-fan = mode;
                             root.fan-dirty = true;
-                            root.command(root.sheet.id, "set_fan_mode", mode);
+                            root.send-command("set_fan_mode", mode);
                         }
                     }
                 }
@@ -1634,7 +1647,7 @@ component MintDeviceSheet inherits Rectangle {
                         clicked => {
                             root.opt-swing = mode;
                             root.swing-dirty = true;
-                            root.command(root.sheet.id, "set_swing_mode", mode);
+                            root.send-command("set_swing_mode", mode);
                         }
                     }
                 }
@@ -1685,7 +1698,7 @@ component MintDeviceSheet inherits Rectangle {
                                 root.kelvin-dirty = true;
                                 root.opt-on = true;
                                 root.on-dirty = true;
-                                root.command(root.sheet.id, "on_kelvin", "" + k-swatch.target-k);
+                                root.send-command("on_kelvin", "" + k-swatch.target-k);
                             }
                         }
                     }
@@ -1726,7 +1739,7 @@ component MintDeviceSheet inherits Rectangle {
                                 root.opt-rgb-idx = i;
                                 root.opt-on = true;
                                 root.on-dirty = true;
-                                root.command(root.sheet.id, "on_rgb", root.rgb-args[i]);
+                                root.send-command("on_rgb", root.rgb-args[i]);
                             }
                         }
                     }
@@ -1767,9 +1780,9 @@ component MintDeviceSheet inherits Rectangle {
                         root.opt-on = pct > 0;
                         root.on-dirty = true;
                         if pct == 0 {
-                            root.command(root.sheet.id, "off", "");
+                            root.send-command("off", "");
                         } else {
-                            root.command(root.sheet.id, "set_percentage", "" + pct);
+                            root.send-command("set_percentage", "" + pct);
                         }
                     }
                 }
@@ -1806,7 +1819,7 @@ component MintDeviceSheet inherits Rectangle {
                         clicked => {
                             root.opt-fan = mode;
                             root.fan-dirty = true;
-                            root.command(root.sheet.id, "set_fan_mode", mode);
+                            root.send-command("set_fan_mode", mode);
                         }
                     }
                 }
@@ -1858,7 +1871,7 @@ component MintDeviceSheet inherits Rectangle {
                             enabled: root.sheet.available;
                             clicked => {
                                 Feedback.tap();
-                                root.command(root.sheet.id, action, "");
+                                root.send-command(action, "");
                             }
                         }
                     }
