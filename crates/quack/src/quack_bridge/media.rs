@@ -27,6 +27,7 @@ struct MusicSnapshot {
     artwork: Option<MusicArtwork>,
     lyrics_track: Option<LyricsTrack>,
     position: Option<u64>,
+    duration_secs: Option<u64>,
 }
 
 impl QuackApplianceController {
@@ -162,20 +163,23 @@ impl QuackUiDriver {
             airplay.filter(|session| session.is_audio_session() && !screen.get_mirror_active())
         {
             let position = airplay.position_ms();
+            let duration_secs = airplay
+                .duration_ms()
+                .filter(|&ms| ms > 0)
+                .map(|ms| (ms + 500) / 1000);
             let artwork = airplay
                 .cover
                 .map(|path| MusicArtwork::AirPlay(path, airplay.cover_at));
-            let lyrics_track =
-                if position.is_some() && !airplay.title.is_empty() && !airplay.artist.is_empty() {
-                    Some(LyricsTrack {
-                        owner: format!("airplay:{}", airplay.source),
-                        title: airplay.title.clone(),
-                        artist: airplay.artist.clone(),
-                        album: airplay.album.clone(),
-                    })
-                } else {
-                    None
-                };
+            let lyrics_track = if !airplay.title.is_empty() && !airplay.artist.is_empty() {
+                Some(LyricsTrack {
+                    owner: format!("airplay:{}", airplay.source),
+                    title: airplay.title.clone(),
+                    artist: airplay.artist.clone(),
+                    album: airplay.album.clone(),
+                })
+            } else {
+                None
+            };
             Some(MusicSnapshot {
                 view: MusicView {
                     title: if airplay.title.is_empty() {
@@ -196,6 +200,7 @@ impl QuackUiDriver {
                 artwork,
                 lyrics_track,
                 position,
+                duration_secs,
             })
         } else if (provider.playing || provider.paused)
             && !provider.title.is_empty()
@@ -219,6 +224,10 @@ impl QuackUiDriver {
             } else {
                 String::new()
             };
+            let duration_secs = provider
+                .duration_ms
+                .filter(|&ms| ms > 0)
+                .map(|ms| (ms + 500) / 1000);
             let lyrics_track = Some(LyricsTrack {
                 owner: format!("provider:{provider_id}"),
                 title: provider.title.clone(),
@@ -240,6 +249,7 @@ impl QuackUiDriver {
                 }),
                 lyrics_track,
                 position: Some(provider.position_ms),
+                duration_secs,
             })
         } else {
             None
@@ -251,6 +261,7 @@ impl QuackUiDriver {
             artwork,
             lyrics_track,
             position,
+            duration_secs,
         }) = state
         else {
             if self.quack_music_active {
@@ -276,12 +287,24 @@ impl QuackUiDriver {
             self.music_lyrics_rx = None;
             *self.controller.active_lyrics.lock().unwrap() = None;
             self.last_lyrics_track = lyrics_track;
-            if let Some(LyricsTrack { title, artist, .. }) = self.last_lyrics_track.clone() {
+            if let Some(LyricsTrack {
+                title,
+                artist,
+                album,
+                ..
+            }) = self.last_lyrics_track.clone()
+            {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.music_lyrics_rx = Some(rx);
                 let dirty = self.controller.ui_dirty.clone();
                 self.controller.tokio_rt.spawn(async move {
-                    let lyrics = quack_agent::lyrics::fetch_synced_lyrics(None, &artist, &title)
+                    let query = quack_agent::lyrics::LyricsQuery {
+                        artist: &artist,
+                        title: &title,
+                        album: (!album.is_empty()).then_some(album.as_str()),
+                        duration_secs,
+                    };
+                    let lyrics = quack_agent::lyrics::fetch_synced_lyrics_for(None, &query)
                         .await
                         .ok()
                         .flatten();
@@ -291,7 +314,7 @@ impl QuackUiDriver {
                 });
             }
         }
-        if let Some(position_ms) = position {
+        {
             let mut current = self.controller.active_lyrics.lock().unwrap();
             if let Some(rx) = &mut self.music_lyrics_rx
                 && let Ok(lyrics) = rx.try_recv()
@@ -299,10 +322,10 @@ impl QuackUiDriver {
                 self.music_lyrics_rx = None;
                 *current = lyrics.map(|lyrics| ActiveLyricsState {
                     lyrics,
-                    position_ms,
+                    position_ms: position.unwrap_or(0),
                 });
             }
-            if let Some(lyrics) = current.as_mut() {
+            if let (Some(lyrics), Some(position_ms)) = (current.as_mut(), position) {
                 lyrics.position_ms = position_ms;
             }
         }

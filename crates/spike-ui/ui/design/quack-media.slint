@@ -379,7 +379,7 @@ export component QuackYouTubeApp inherits Rectangle {
             background: @linear-gradient(180deg, #00000000 0%, #00000099 42%, #000000eb 100%);
         }
 
-        // Top-left Back-to-browse button + title/channel (standard 52px glass button).
+        // Top-left Back-to-browse button + title/channel + calm top-right Stop button.
         QuackCornerButton {
             x: 22px;
             y: 18px;
@@ -387,16 +387,33 @@ export component QuackYouTubeApp inherits Rectangle {
             icon-size: 24px;
             icon: QuackIcons.arrow-left;
             glass: true;
+            accessible-role: button;
+            accessible-label: "Back";
             clicked => {
                 Feedback.back();
                 root.back();
             }
         }
 
+        QuackCornerButton {
+            x: parent.width - 86px;
+            y: 18px;
+            circle-size: 52px;
+            icon-size: 22px;
+            icon: QuackIcons.stop-square;
+            glass: true;
+            still: root.still;
+            accessible-role: button;
+            accessible-label: "Stop YouTube";
+            clicked => {
+                root.stop();
+            }
+        }
+
         Text {
             x: 102px;
             y: 22px;
-            width: parent.width - 140px;
+            width: parent.width - 208px;
             text: root.current-title;
             font-size: 26px;
             font-weight: 500;
@@ -406,7 +423,7 @@ export component QuackYouTubeApp inherits Rectangle {
         Text {
             x: 102px;
             y: 56px;
-            width: parent.width - 140px;
+            width: parent.width - 208px;
             text: root.current-channel;
             font-size: 18px;
             color: #efe9dfcc;
@@ -458,23 +475,26 @@ export component QuackYouTubeApp inherits Rectangle {
             color: #efe9dfcc;
         }
 
-        // Clean centered circular glass transport controls (-10s, Play/Pause, +10s, Stop).
+        // Clean centered 3-button circular glass transport controls (-10s, Play/Pause, +10s).
         Rectangle {
-            x: (parent.width - 332px) / 2;
+            x: (parent.width - 260px) / 2;
             y: parent.height - 124px;
-            width: 332px;
+            width: 260px;
             height: 76px;
 
             GlassActionButton {
                 x: 0;
                 y: 6px;
                 diameter: 64px;
-                icon-size: 28px;
+                icon-size: 32px;
                 icon: QuackIcons.seek-back-10;
+                still: root.still;
+                accessible-role: button;
+                accessible-label: "Back 10 seconds";
                 clicked => { root.seek(-10); }
             }
             GlassActionButton {
-                x: 84px;
+                x: 92px;
                 y: 0;
                 diameter: 76px;
                 icon-size: 34px;
@@ -483,25 +503,21 @@ export component QuackYouTubeApp inherits Rectangle {
                 ring-color: Theme.accent;
                 ring-width: 0px;
                 icon-color: Theme.on-accent;
+                still: root.still;
+                accessible-role: button;
+                accessible-label: root.paused ? "Play" : "Pause";
                 clicked => { root.toggle-play(); }
             }
             GlassActionButton {
-                x: 180px;
+                x: 196px;
                 y: 6px;
                 diameter: 64px;
-                icon-size: 28px;
+                icon-size: 32px;
                 icon: QuackIcons.seek-fwd-10;
+                still: root.still;
+                accessible-role: button;
+                accessible-label: "Forward 10 seconds";
                 clicked => { root.seek(10); }
-            }
-            GlassActionButton {
-                x: 268px;
-                y: 6px;
-                diameter: 64px;
-                icon-size: 24px;
-                icon: QuackIcons.stop-square;
-                ring-color: Theme.danger.with-alpha(0.6);
-                icon-color: Theme.danger;
-                clicked => { root.stop(); }
             }
         }
     }
@@ -557,21 +573,39 @@ export component QuackAirPlayApp inherits Rectangle {
         y: 18px;
         icon: QuackIcons.arrow-left;
         still: root.still;
+        accessible-role: button;
+        accessible-label: "Back";
         clicked => {
             Feedback.back();
             root.back();
         }
     }
 
-    // Top-right quiet lyrics toggle button (only when playing; solid accent when lyrics active).
+    // Top-right calm controls: synced lyrics toggle + understated Stop/Disconnect
+    // (always accessible even when remote-controls == false; zero runaway gold/red chrome).
     if root.playing: QuackCornerButton {
-        x: parent.width - 86px;
+        x: parent.width - 158px;
         y: 18px;
         icon: QuackIcons.lyrics;
         active: root.lyrics-open;
         still: root.still;
+        accessible-role: button;
+        accessible-label: root.lyrics-open ? "Hide lyrics" : "Show lyrics";
         clicked => {
             root.lyrics-open = !root.lyrics-open;
+        }
+    }
+
+    if root.playing: QuackCornerButton {
+        x: parent.width - 86px;
+        y: 18px;
+        icon: QuackIcons.stop-square;
+        icon-size: 22px;
+        still: root.still;
+        accessible-role: button;
+        accessible-label: "Stop playback";
+        clicked => {
+            root.stop();
         }
     }
 
@@ -584,7 +618,7 @@ export component QuackAirPlayApp inherits Rectangle {
         cover-box := Rectangle {
             x: root.portrait ? (parent.width - root.cover-size) / 2
                 : (root.lyrics-open ? 108px : (parent.width - 360px) / 2);
-            y: root.portrait ? (root.lyrics-open ? 88px : 180px)
+            y: root.portrait ? (root.lyrics-open ? 96px : 180px)
                 : (root.lyrics-open ? 124px : 88px);
             width: root.cover-size;
             height: root.cover-size;
@@ -654,7 +688,7 @@ export component QuackAirPlayApp inherits Rectangle {
         // Track title + artist + source (centered below cover; zero overlap with portrait lyrics).
         Rectangle {
             x: root.portrait ? 48px : 140px;
-            y: root.portrait ? (root.lyrics-open ? 320px : 576px) : 472px;
+            y: root.portrait ? (root.lyrics-open ? 328px : 576px) : 472px;
             width: root.portrait ? parent.width - 96px : 1000px;
             height: 118px;
             opacity: root.portrait || !root.lyrics-open ? 1.0 : 0.0;
@@ -727,9 +761,9 @@ export component QuackAirPlayApp inherits Rectangle {
         // Apple Music-inspired synced lyrics stage (right half in landscape, centered vertical stack in portrait).
         Rectangle {
             x: root.portrait ? 56px : (root.lyrics-open ? 464px : 504px);
-            y: root.portrait ? 472px : 112px;
+            y: root.portrait ? 448px : 112px;
             width: root.portrait ? parent.width - 112px : 720px;
-            height: root.portrait ? parent.height - 612px : 472px;
+            height: root.portrait ? parent.height - 640px : 472px;
             clip: true;
             visible: root.lyrics-open;
             animate x {
@@ -804,11 +838,12 @@ export component QuackAirPlayApp inherits Rectangle {
             }
         }
 
-        // Transport commands target the session shown above.
+        // Apple Music-style centered 3-button transport row (Prev · Play/Pause · Next).
+        // Stop/Disconnect sits calmly in the top-right header so Play/Pause stays optically centered.
         if root.remote-controls: Rectangle {
-            x: (parent.width - 332px) / 2;
-            y: parent.height - 128px;
-            width: 332px;
+            x: (parent.width - 260px) / 2;
+            y: root.portrait ? parent.height - 160px : parent.height - 128px;
+            width: 260px;
             height: 76px;
 
             GlassActionButton {
@@ -819,11 +854,14 @@ export component QuackAirPlayApp inherits Rectangle {
                 icon: Icons.skip-previous-36;
                 fill-color: Theme.surface;
                 ring-color: Theme.line;
+                icon-color: Theme.text;
                 still: root.still;
+                accessible-role: button;
+                accessible-label: "Previous track";
                 clicked => { root.previous(); }
             }
             GlassActionButton {
-                x: 84px;
+                x: 92px;
                 y: 0;
                 diameter: 76px;
                 icon-size: 34px;
@@ -833,30 +871,23 @@ export component QuackAirPlayApp inherits Rectangle {
                 ring-width: 0px;
                 icon-color: Theme.on-accent;
                 still: root.still;
+                accessible-role: button;
+                accessible-label: root.paused ? "Play" : "Pause";
                 clicked => { root.toggle(); }
             }
             GlassActionButton {
-                x: 180px;
+                x: 196px;
                 y: 6px;
                 diameter: 64px;
                 icon-size: 28px;
                 icon: Icons.skip-next-36;
                 fill-color: Theme.surface;
                 ring-color: Theme.line;
+                icon-color: Theme.text;
                 still: root.still;
+                accessible-role: button;
+                accessible-label: "Next track";
                 clicked => { root.next(); }
-            }
-            GlassActionButton {
-                x: 268px;
-                y: 6px;
-                diameter: 64px;
-                icon-size: 24px;
-                icon: QuackIcons.stop-square;
-                fill-color: Theme.surface;
-                ring-color: Theme.danger.with-alpha(0.6);
-                still: root.still;
-                icon-color: Theme.danger;
-                clicked => { root.stop(); }
             }
         }
     }

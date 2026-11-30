@@ -120,7 +120,6 @@ pub struct Place {
     pub offset: f32,
 }
 
-const MAX_X: f32 = VIEW_W - MARGIN - SIZE;
 const MAX_Y: f32 = VIEW_H - BOTTOM_MARGIN - SIZE;
 
 impl Default for Place {
@@ -134,38 +133,62 @@ impl Default for Place {
 }
 
 impl Place {
-    /// The same place, kept inside the view (a saved one may come from another layout).
+    fn max_xy(view_w: f32, view_h: f32) -> (f32, f32) {
+        (
+            (view_w - MARGIN - SIZE).max(MARGIN),
+            (view_h - BOTTOM_MARGIN - SIZE).max(MARGIN),
+        )
+    }
+
+    /// The same place, kept inside the default 1280×800 view.
     pub fn clamped(self) -> Place {
+        self.clamped_in(VIEW_W, VIEW_H)
+    }
+
+    /// The same place, kept inside an active `(view_w, view_h)` viewport.
+    pub fn clamped_in(self, view_w: f32, view_h: f32) -> Place {
+        let (max_x, max_y) = Self::max_xy(view_w, view_h);
         let offset = if !self.offset.is_finite() {
             MARGIN
         } else {
             match self.edge {
-                Edge::Left | Edge::Right => self.offset.clamp(MARGIN, MAX_Y),
-                Edge::Top | Edge::Bottom => self.offset.clamp(MARGIN, MAX_X),
+                Edge::Left | Edge::Right => self.offset.clamp(MARGIN, max_y),
+                Edge::Top | Edge::Bottom => self.offset.clamp(MARGIN, max_x),
             }
         };
         Place { offset, ..self }
     }
 
-    /// The button's top left.
+    /// The button's top left in the default 1280×800 view.
     pub fn xy(self) -> (f32, f32) {
-        let p = self.clamped();
+        self.xy_in(VIEW_W, VIEW_H)
+    }
+
+    /// The button's top left inside an active `(view_w, view_h)` viewport.
+    pub fn xy_in(self, view_w: f32, view_h: f32) -> (f32, f32) {
+        let (max_x, max_y) = Self::max_xy(view_w, view_h);
+        let p = self.clamped_in(view_w, view_h);
         match p.edge {
             Edge::Left => (MARGIN, p.offset),
-            Edge::Right => (MAX_X, p.offset),
+            Edge::Right => (max_x, p.offset),
             Edge::Top => (p.offset, MARGIN),
-            Edge::Bottom => (p.offset, MAX_Y),
+            Edge::Bottom => (p.offset, max_y),
         }
     }
 
-    /// The nearest edge to a button whose top left is at (x, y), and the place on it.
+    /// The nearest edge to a button whose top left is at (x, y) in the default 1280×800 view.
     pub fn snap(x: f32, y: f32) -> Place {
+        Self::snap_in(x, y, VIEW_W, VIEW_H)
+    }
+
+    /// The nearest edge to a button whose top left is at (x, y) inside `(view_w, view_h)`.
+    pub fn snap_in(x: f32, y: f32, view_w: f32, view_h: f32) -> Place {
         let (cx, cy) = (x + SIZE / 2.0, y + SIZE / 2.0);
         let d = [
             (cx, Edge::Left),
-            (VIEW_W - cx, Edge::Right),
+            (view_w - cx, Edge::Right),
             (cy, Edge::Top),
-            (VIEW_H - cy, Edge::Bottom),
+            (view_h - cy, Edge::Bottom),
         ];
         let edge = d
             .iter()
@@ -175,12 +198,17 @@ impl Place {
             Edge::Left | Edge::Right => y,
             Edge::Top | Edge::Bottom => x,
         };
-        Place { edge, offset }.clamped()
+        Place { edge, offset }.clamped_in(view_w, view_h)
     }
 
-    /// The touch at (x, y) is on the button.
+    /// The touch at (x, y) is on the button in the default 1280×800 view.
     pub fn hit(self, x: f32, y: f32) -> bool {
-        let (bx, by) = self.xy();
+        self.hit_in(x, y, VIEW_W, VIEW_H)
+    }
+
+    /// The touch at (x, y) is on the button inside an active `(view_w, view_h)` viewport.
+    pub fn hit_in(self, x: f32, y: f32, view_w: f32, view_h: f32) -> bool {
+        let (bx, by) = self.xy_in(view_w, view_h);
         let (cx, cy, r) = (bx + SIZE / 2.0, by + SIZE / 2.0, SIZE / 2.0 + HIT_SLACK);
         (x - cx).powi(2) + (y - cy).powi(2) <= r * r
     }
@@ -191,6 +219,8 @@ impl Place {
 pub struct Drag {
     finger: (f32, f32),
     from: (f32, f32),
+    view_w: f32,
+    view_h: f32,
     moving: bool,
 }
 
@@ -204,11 +234,18 @@ pub enum DragEnd {
 }
 
 impl Drag {
-    /// A touch down at `finger` on the button resting at `place`.
+    /// A touch down at `finger` on the button resting at `place` (default 1280×800 viewport).
     pub fn start(place: Place, finger: (f32, f32)) -> Drag {
+        Self::start_in(place, finger, VIEW_W, VIEW_H)
+    }
+
+    /// A touch down at `finger` on the button resting at `place` inside `(view_w, view_h)`.
+    pub fn start_in(place: Place, finger: (f32, f32), view_w: f32, view_h: f32) -> Drag {
         Drag {
             finger,
-            from: place.xy(),
+            from: place.xy_in(view_w, view_h),
+            view_w,
+            view_h,
             moving: false,
         }
     }
@@ -222,8 +259,8 @@ impl Drag {
         let bx = self.from.0 + x - self.finger.0;
         let by = self.from.1 + y - self.finger.1;
         (
-            bx.clamp(0.0, VIEW_W - SIZE),
-            by.clamp(0.0, VIEW_H - STRIP - SIZE),
+            bx.clamp(0.0, (self.view_w - SIZE).max(0.0)),
+            by.clamp(0.0, (self.view_h - STRIP - SIZE).max(0.0)),
         )
     }
 
@@ -243,7 +280,7 @@ impl Drag {
     pub fn end(mut self, x: f32, y: f32) -> DragEnd {
         match self.motion(x, y) {
             None => DragEnd::Tap,
-            Some((bx, by)) => DragEnd::Moved(Place::snap(bx, by)),
+            Some((bx, by)) => DragEnd::Moved(Place::snap_in(bx, by, self.view_w, self.view_h)),
         }
     }
 }
@@ -378,5 +415,28 @@ mod tests {
         let later = t0 + Duration::from_secs(10);
         c.poke(later);
         assert!(!c.armed(later));
+    }
+
+    #[test]
+    fn portrait_viewport_keeps_button_inside_800x1280() {
+        let p = Place::default();
+        let (x, y) = p.xy_in(800.0, 1280.0);
+        assert_eq!(x, 800.0 - MARGIN - SIZE);
+        assert!(y <= 1280.0 - BOTTOM_MARGIN - SIZE);
+        assert!(p.hit_in(x + SIZE / 2.0, y + SIZE / 2.0, 800.0, 1280.0));
+        assert!(!p.hit_in(1200.0, y + SIZE / 2.0, 800.0, 1280.0));
+
+        // Dragging down near the portrait bottom edge stays inside 800x1280 and snaps to bottom.
+        let mut d = Drag::start_in(p, (x + 10.0, y + 10.0), 800.0, 1280.0);
+        assert_eq!(
+            d.motion(400.0, 1270.0),
+            Some((
+                (x + 400.0 - (x + 10.0)).clamp(0.0, 800.0 - SIZE),
+                1280.0 - STRIP - SIZE
+            ))
+        );
+        let snapped = Place::snap_in(350.0, 1280.0 - STRIP - SIZE, 800.0, 1280.0);
+        assert_eq!(snapped.edge, Edge::Bottom);
+        assert_eq!(snapped.xy_in(800.0, 1280.0), (350.0, 1280.0 - BOTTOM_MARGIN - SIZE));
     }
 }

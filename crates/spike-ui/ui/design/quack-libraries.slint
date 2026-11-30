@@ -358,12 +358,11 @@ export component QuackAppsLauncher inherits Rectangle {
     property <length> tile-h: 184px;
     property <length> tile-gap: 18px;
     property <int> columns: root.portrait ? 2 : 3;
-    property <int> tile-count: 5 + (root.ha-configured ? 1 : 0) + (root.cameras-available ? 1 : 0);
+    property <int> tile-count: 4 + (root.ha-configured ? 1 : 0) + (root.cameras-available ? 1 : 0);
     property <int> rows: ceil(root.tile-count / root.columns);
     property <[LauncherApp]> apps: [
         { id: "sounds", label: "Sounds", icon: QuackIcons.sounds-note, available: true },
         { id: "weather", label: "Weather", icon: QuackIcons.weather, available: true },
-        { id: "youtube", label: "YouTube", icon: QuackIcons.youtube-play, available: true },
         { id: "photos", label: "Photos", icon: QuackIcons.photos-frame, available: true },
         { id: "settings", label: "Settings", icon: QuackIcons.settings-cog, available: true },
         { id: "home", label: "Home", icon: QuackIcons.home-house, available: root.ha-configured },

@@ -203,6 +203,14 @@ impl NowPlaying {
         self.position_at(Instant::now())
     }
 
+    pub fn duration_ms(&self) -> Option<u64> {
+        let timeline = self.timeline.as_ref()?;
+        if self.metadata_progress_track != self.progress_track {
+            return None;
+        }
+        Some(timeline.duration_ms)
+    }
+
     fn position_at(&self, now: Instant) -> Option<u64> {
         let timeline = self.timeline.as_ref()?;
         if self.metadata_progress_track != self.progress_track {
@@ -311,6 +319,47 @@ impl VideoTransport {
         };
         Some(format!("{session} {action} {fraction}\n"))
     }
+
+    /// Compute the optimistic timeline target after a local seek action, accumulating against an
+    /// active pending target so rapid +/-10s taps move smoothly without snapping backwards.
+    fn optimistic_seek_target(
+        self,
+        action: VideoAction,
+        pending: Option<(u64, f32, Instant)>,
+        now: Instant,
+    ) -> Option<f32> {
+        if !self.seekable || self.duration <= 0.0 {
+            return None;
+        }
+        let base = pending
+            .filter(|(s, _, until)| *s == self.session && now < *until)
+            .map_or(self.position, |(_, target, _)| target);
+        let target = match action {
+            VideoAction::BackTen => base - 10.0,
+            VideoAction::ForwardTen => base + 10.0,
+            VideoAction::Seek(f) if f <= 10_000 => self.duration * (f as f32) / 10_000.0,
+            _ => return None,
+        };
+        Some(target.clamp(0.0, self.duration))
+    }
+
+    /// Reconcile a newly polled renderer timeline against an active optimistic local seek.
+    fn reconcile_poll(
+        mut self,
+        pending: &mut Option<(u64, f32, Instant)>,
+        now: Instant,
+    ) -> Self {
+        if let Some((session, target, until)) = *pending {
+            if session != self.session || now >= until {
+                *pending = None;
+            } else if (self.position - target).abs() <= 2.5 {
+                *pending = None;
+            } else {
+                self.position = target.clamp(0.0, self.duration);
+            }
+        }
+        self
+    }
 }
 
 /// What the screen's buttons and the Vol± keys ask the sender.
@@ -363,6 +412,7 @@ struct State {
     /// The sender mirrors its screen.
     mirroring: bool,
     video_transport: Option<VideoTransport>,
+    pending_video_seek: Option<(u64, f32, Instant)>,
     dacp: Option<Dacp>,
     /// The levels of the audio on its way to the mixer, for the music page.
     spectrum: crate::spectrum::Spectrum,
@@ -420,6 +470,7 @@ impl Music {
                 session: false,
                 mirroring: false,
                 video_transport: None,
+                pending_video_seek: None,
                 dacp: None,
                 spectrum: crate::spectrum::Spectrum::new(PCM.rate),
             }),
@@ -575,10 +626,30 @@ impl Music {
 
     /// Commands go only to the opted-in child that reported the current direct-video timeline.
     pub fn video_action(&self, session: u64, action: VideoAction) {
-        let st = lock(&self.0.state);
-        let Some(command) = st.video_transport.and_then(|v| v.command(session, action)) else {
-            return;
+        let now = Instant::now();
+        let (command, optimistic) = {
+            let mut st = lock(&self.0.state);
+            let Some(mut vt) = st.video_transport else {
+                return;
+            };
+            let Some(command) = vt.command(session, action) else {
+                return;
+            };
+            let optimistic = if let Some(target) =
+                vt.optimistic_seek_target(action, st.pending_video_seek, now)
+            {
+                st.pending_video_seek = Some((session, target, now + Duration::from_millis(1600)));
+                vt.position = target;
+                st.video_transport = Some(vt);
+                Some(vt)
+            } else {
+                None
+            };
+            (command, optimistic)
         };
+        if let Some(vt) = optimistic {
+            (self.0.events)(MusicEvent::MirrorTransport(Some(vt)));
+        }
         if let Some(stdin) = lock(&self.0.child).as_mut().and_then(|child| child.stdin.as_mut()) {
             // The pipe is nonblocking and the entire line is below PIPE_BUF.
             if let Err(error) = stdin.write_all(command.as_bytes()) {
@@ -752,7 +823,13 @@ impl Music {
         // unixfdsink binds the video socket when UxPlay starts and never removes it: one left
         // by the previous run makes the bind (and UxPlay) fail.
         let _ = std::fs::remove_file(video_socket(&self.0.dir));
-        let mut args = uxplay_args(&self.0.name, self.0.cfg.port, &self.0.dir, self.0.cfg.hls);
+        let mut args = uxplay_args_with_hw_h264(
+            &self.0.name,
+            self.0.cfg.port,
+            &self.0.dir,
+            self.0.cfg.hls,
+            has_hw_h264_decoder(),
+        );
         if std::env::var_os("QUACK_UXPLAY_DEBUG").is_some_and(|v| v == "1") {
             args.push("-d".into());
             args.push("1".into());
@@ -762,9 +839,9 @@ impl Music {
             // GStreamer's warnings and errors on stderr (the RAM debug log), without colours.
             .env("GST_DEBUG", "2")
             .env("GST_DEBUG_NO_COLOR", "1")
-            // Keep playbin (AirPlay HLS) off flaky V4L2 M2M decoders (e.g. qcom-venus v4l2vp9dec
-            // wedges the Venus DSP with -110 ETIMEDOUT on VP9 HLS streams); software decoders feed
-            // NV12 shm frames into mirror_video.rs's GPU YUV->RGBA shader reliably across boards.
+            // Prefer hardware H.264 decode (`v4l2h264dec`, e.g. Qualcomm Venus `/dev/video6`)
+            // while keeping flaky V4L2 codecs (such as `v4l2vp9dec`, which wedges Venus with -110)
+            // disabled. Cleanly falls back to `avdec_h264` when no V4L2 H.264 decoder is present.
             .env("GST_PLUGIN_FEATURE_RANK", UXPLAY_GST_PLUGIN_FEATURE_RANK)
             .env("QUACK_UXPLAY_HLS_KEY", &transport_key)
             .stdin(Stdio::piped())
@@ -891,6 +968,9 @@ impl Music {
             return;
         }
         st.mirroring = on;
+        if !on {
+            st.pending_video_seek = None;
+        }
         if !on && st.video_transport.take().is_some() {
             (self.0.events)(MusicEvent::MirrorTransport(None));
         }
@@ -978,6 +1058,14 @@ impl Music {
             Event::Mirror(on) => self.set_mirroring(on),
             Event::MirrorTransport(v) => {
                 let mut st = lock(&self.0.state);
+                let now = Instant::now();
+                let v = match v {
+                    Some(vt) => Some(vt.reconcile_poll(&mut st.pending_video_seek, now)),
+                    None => {
+                        st.pending_video_seek = None;
+                        None
+                    }
+                };
                 if st.mirroring && st.video_transport != v {
                     st.video_transport = v;
                     (self.0.events)(MusicEvent::MirrorTransport(v));
@@ -1074,11 +1162,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// GStreamer feature rank overrides for UxPlay's subprocess: keep `playbin` (AirPlay 2 HLS)
-/// from autoplugging V4L2 M2M decoders (such as `v4l2vp9dec` on Qualcomm Venus, which wedges the
-/// hardware video core with `-110` timeout). Software decoders (`avdec_h264`, `vp9dec`,
-/// `avdec_h265`) feed NV12 shared-memory frames straight into `mirror_video.rs`'s GPU converter.
-pub const UXPLAY_GST_PLUGIN_FEATURE_RANK: &str = "v4l2h264dec:NONE,v4l2vp9dec:NONE,v4l2h265dec:NONE,v4l2vp8dec:NONE,v4l2mpeg4dec:NONE,v4l2mpeg2dec:NONE,v4l2h263dec:NONE,v4l2vc1dec:NONE";
+/// GStreamer feature rank overrides for UxPlay's subprocess: prefer hardware H.264 decode
+/// (`v4l2h264dec`, e.g. Qualcomm Venus `/dev/video6`) while blocking flaky V4L2 M2M decoders
+/// (such as `v4l2vp9dec`, which wedges Venus with `-110` timeout). When no V4L2 H.264 device
+/// exists (desktop/simulator), GStreamer cleanly autoplugs `avdec_h264`.
+pub const UXPLAY_GST_PLUGIN_FEATURE_RANK: &str = "v4l2h264dec:MAX,v4l2vp9dec:NONE,v4l2h265dec:NONE,v4l2vp8dec:NONE,v4l2mpeg4dec:NONE,v4l2mpeg2dec:NONE,v4l2h263dec:NONE,v4l2vc1dec:NONE";
 
 /// UxPlay's GStreamer audio sink: raw PCM on fd 3 (UxPlay adds `sync=…` after it).
 pub const AUDIO_SINK: &str = "audio/x-raw,format=S16LE,rate=44100,channels=2 ! fdsink fd=3";
@@ -1088,14 +1176,58 @@ pub fn video_socket(dir: &Path) -> PathBuf {
     dir.join("video.sock")
 }
 
+/// Detect whether a known hardware V4L2 M2M H.264 decoder (e.g. Qualcomm Venus `/dev/video6`)
+/// is exposed under `sysfs_v4l2_dir` (normally `/sys/class/video4linux`).
+pub fn detect_hw_h264_decoder_in(sysfs_v4l2_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(sysfs_v4l2_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name_path = entry.path().join("name");
+        let Ok(name) = std::fs::read_to_string(name_path) else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        let is_hw_dec = (lower.contains("venus") && lower.contains("dec"))
+            || lower.contains("qcom-venus-decoder")
+            || lower.contains("bcm2835-codec-decode")
+            || lower.contains("rkvdec")
+            || lower.contains("hantro-dec");
+        if is_hw_dec {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runtime check for hardware V4L2 H.264 decoder availability on this Linux host.
+pub fn has_hw_h264_decoder() -> bool {
+    detect_hw_h264_decoder_in(Path::new("/sys/class/video4linux"))
+}
+
+/// UxPlay's command line (software fallback default for deterministic callers).
+pub fn uxplay_args(name: &str, port: u16, dir: &Path, hls: HlsMode) -> Vec<String> {
+    uxplay_args_with_hw_h264(name, port, dir, hls, false)
+}
+
 /// UxPlay's command line: music and screen mirroring, a new sender takes over from the
 /// current one, a stable pairing key, our events.
 ///
-/// The video pipeline decodes H.264 with `avdec_h264` into NV12 frames passed over `unixfdsink`
-/// and converted on the GPU (`mirror_video.rs`'s `SHM_FS`). This avoids board-specific V4L2
-/// DMABuf / `qcom-venus` stalls while staying >50 fps on 720p/1280×800 streams across Linux boards.
-pub fn uxplay_args(name: &str, port: u16, dir: &Path, hls: HlsMode) -> Vec<String> {
+/// Uses `v4l2h264dec` when hardware H.264 decode is available (e.g. Qualcomm Venus on ThinkSmart
+/// View) and falls back cleanly to `avdec_h264 max-threads=4` in software/simulator environments.
+pub fn uxplay_args_with_hw_h264(
+    name: &str,
+    port: u16,
+    dir: &Path,
+    hls: HlsMode,
+    hw_h264: bool,
+) -> Vec<String> {
     let d = dir.to_string_lossy().into_owned();
+    let decoder = if hw_h264 {
+        "v4l2h264dec"
+    } else {
+        "avdec_h264 max-threads=4"
+    };
     let mut args = vec![
         "-n".into(),
         name.into(),
@@ -1111,7 +1243,7 @@ pub fn uxplay_args(name: &str, port: u16, dir: &Path, hls: HlsMode) -> Vec<Strin
         "-vp".into(),
         "h264parse".into(),
         "-vd".into(),
-        "avdec_h264 max-threads=4".into(),
+        decoder.into(),
         "-vc".into(),
         "videoconvert ! video/x-raw,format=NV12".into(),
         "-vs".into(),
@@ -1606,7 +1738,18 @@ mod tests {
         assert_eq!(a[pos("-vd") + 1], "avdec_h264 max-threads=4");
         assert_eq!(a[pos("-vc") + 1], "videoconvert ! video/x-raw,format=NV12");
         assert!(UXPLAY_GST_PLUGIN_FEATURE_RANK.contains("v4l2vp9dec:NONE"));
-        assert!(UXPLAY_GST_PLUGIN_FEATURE_RANK.contains("v4l2h264dec:NONE"));
+        assert!(UXPLAY_GST_PLUGIN_FEATURE_RANK.contains("v4l2h264dec:MAX"));
+        assert!(!UXPLAY_GST_PLUGIN_FEATURE_RANK.contains("v4l2h264dec:NONE"));
+
+        let hw = uxplay_args_with_hw_h264(
+            "Alfred",
+            cfg.port,
+            Path::new("/var/lib/home-companion/airplay"),
+            cfg.hls,
+            true,
+        );
+        let hw_pos = hw.iter().position(|x| x == "-vd").unwrap();
+        assert_eq!(hw[hw_pos + 1], "v4l2h264dec");
         assert_eq!(a[pos("-as") + 1], AUDIO_SINK);
         assert_eq!(a[pos("-hc") + 1], "/var/lib/home-companion/airplay");
         assert_eq!(
@@ -1687,5 +1830,62 @@ mod tests {
         );
         assert_eq!(http_status(b"garbage"), None);
         assert_eq!(Remote::VolumeDown.command(), "volumedown");
+    }
+
+    #[test]
+    fn detects_v4l2_h264_decoder_and_rejects_webcam_only_sysfs() {
+        let dir = std::env::temp_dir().join(format!("quack-v4l2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("video0")).unwrap();
+        std::fs::write(dir.join("video0/name"), "UVC Camera\n").unwrap();
+        assert!(!detect_hw_h264_decoder_in(&dir));
+
+        std::fs::create_dir_all(dir.join("video6")).unwrap();
+        std::fs::write(dir.join("video6/name"), "qcom-venus-decoder\n").unwrap();
+        assert!(detect_hw_h264_decoder_in(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn optimistic_seek_accumulates_rapid_taps_and_suppresses_stale_polls() {
+        let base_vt = VideoTransport {
+            session: 42,
+            position: 30.0,
+            duration: 180.0,
+            seekable: true,
+            playing: true,
+        };
+        let t0 = Instant::now();
+        // Rapid double +10s tap accumulates to +20s (50.0s) instead of re-seeking to 40.0s.
+        let target1 = base_vt
+            .optimistic_seek_target(VideoAction::ForwardTen, None, t0)
+            .unwrap();
+        assert_eq!(target1, 40.0);
+        let mut pending = Some((42, target1, t0 + Duration::from_millis(1600)));
+        let target2 = base_vt
+            .optimistic_seek_target(VideoAction::ForwardTen, pending, t0 + Duration::from_millis(200))
+            .unwrap();
+        assert_eq!(target2, 50.0);
+        pending = Some((42, target2, t0 + Duration::from_millis(1800)));
+
+        // Stale poll reporting pre-seek 30.2s does not snap UI backwards while settling.
+        let stale = VideoTransport { position: 30.2, ..base_vt };
+        let reconciled = stale.reconcile_poll(&mut pending, t0 + Duration::from_millis(400));
+        assert_eq!(reconciled.position, 50.0);
+        assert!(pending.is_some());
+
+        // Once pipeline reaches target keyframe (~50.8s), pending clears and live position wins.
+        let settled = VideoTransport { position: 50.8, ..base_vt };
+        let reconciled = settled.reconcile_poll(&mut pending, t0 + Duration::from_millis(700));
+        assert_eq!(reconciled.position, 50.8);
+        assert!(pending.is_none());
+
+        // -10s near start clamps cleanly to 0.0.
+        let near_start = VideoTransport { position: 4.0, ..base_vt };
+        assert_eq!(
+            near_start.optimistic_seek_target(VideoAction::BackTen, None, t0),
+            Some(0.0)
+        );
     }
 }

@@ -651,6 +651,10 @@ struct Inner {
     heavy_opened: std::collections::HashSet<String>,
     /// The note under the toolbar goes away then.
     note_until: Option<Instant>,
+    /// Active display viewport in logical/window pixels (e.g. `1280×800` or `800×1280`).
+    viewport: (u32, u32),
+    /// Last frame / helper size reported by `quack-web` (for accurate touch mapping under `contain`).
+    frame_size: Option<(u32, u32)>,
     /// Hidden by a long answer or a ringing timer: shown again once back home.
     reopen: bool,
     youtube: bool,
@@ -659,8 +663,50 @@ struct Inner {
 /// During "Okay Alfred" over the view, frames are imported at most this often (the CPU is for
 /// the speech; the dashboard only needs to show the switch flip).
 pub const CONVERSATION_FRAME: Duration = Duration::from_millis(100);
-/// The conversation bar's area (logical pixels): touches there are Slint's.
+/// The conversation bar's area (logical pixels) in default 1280×800 landscape: touches there are Slint's.
 pub const BAR: (f32, f32, f32, f32) = (280.0, 0.0, 1000.0, 160.0);
+
+fn normalize_viewport(width: u32, height: u32) -> (u32, u32) {
+    if (64..=4096).contains(&width) && (64..=4096).contains(&height) {
+        (width, height)
+    } else {
+        (controls::VIEW_W as u32, controls::VIEW_H as u32)
+    }
+}
+
+fn conversation_bar_rect(view_w: f32) -> (f32, f32, f32, f32) {
+    let bar_w = (BAR.2 - BAR.0).min(view_w);
+    let left = ((view_w - bar_w) * 0.5).max(0.0);
+    (left, BAR.1, left + bar_w, BAR.3)
+}
+
+/// Map touch coordinates in the active display `viewport` into the helper's `frame_size`
+/// when `casa.slint` displays the frame with `image-fit: contain`.
+fn map_touch_to_frame(
+    x: f32,
+    y: f32,
+    viewport: (u32, u32),
+    frame_size: Option<(u32, u32)>,
+) -> (f32, f32) {
+    let (vw, vh) = (viewport.0 as f32, viewport.1 as f32);
+    let Some((fw, fh)) = frame_size.filter(|&(w, h)| w > 0 && h > 0) else {
+        return (x.clamp(0.0, vw), y.clamp(0.0, vh));
+    };
+    let (fw, fh) = (fw as f32, fh as f32);
+    if (vw - fw).abs() < 0.5 && (vh - fh).abs() < 0.5 {
+        return (x.clamp(0.0, fw), y.clamp(0.0, fh));
+    }
+    let scale = (vw / fw).min(vh / fh);
+    if scale <= 0.0 || !scale.is_finite() {
+        return (x.clamp(0.0, fw), y.clamp(0.0, fh));
+    }
+    let ox = (vw - fw * scale) * 0.5;
+    let oy = (vh - fh * scale) * 0.5;
+    (
+        ((x - ox) / scale).clamp(0.0, fw),
+        ((y - oy) / scale).clamp(0.0, fh),
+    )
+}
 
 pub struct Casa<S: Screen> {
     ui: Rc<Ui<S>>,
@@ -696,6 +742,9 @@ impl<S: Screen> Casa<S> {
             .map(|t| Labels::of(t, &name))
             .unwrap_or_default();
         let now = Instant::now();
+        let sz = ui.screen.window().size();
+        let viewport = normalize_viewport(sz.width, sz.height);
+        let (vw, vh) = (viewport.0 as f32, viewport.1 as f32);
         let queue: link::Queue = Default::default();
         let drain_queued = Arc::new(AtomicBool::new(false));
         let link = if opts.gpu {
@@ -703,8 +752,8 @@ impl<S: Screen> Casa<S> {
             let flag = drain_queued.clone();
             let hello = proto::Hello {
                 version: proto::VERSION,
-                width: 1280,
-                height: 800,
+                width: viewport.0,
+                height: viewport.1,
                 scale_milli: (opts.cfg.scale * 1000.0).round() as u32,
             };
             match link::spawn(opts.cfg.socket.clone().into(), hello, q, move || {
@@ -729,6 +778,15 @@ impl<S: Screen> Casa<S> {
         } else {
             None
         };
+        let mut swipe = if opts.cfg.edge_swipe {
+            gesture::EdgeSwipe::default()
+        } else {
+            gesture::EdgeSwipe::new(vh, -1.0, 120.0, 16.0)
+        };
+        swipe.set_viewport(vw, vh);
+        let mut top = gesture::EdgeSwipe::new(vh, 20.0, 64.0, 16.0);
+        top.set_viewport(vw, vh);
+        top.set_side(controls::Edge::Top);
         let casa = Rc::new(Casa {
             ui,
             inner: RefCell::new(Inner {
@@ -753,16 +811,8 @@ impl<S: Screen> Casa<S> {
                 tick_queued: false,
                 menu: None,
                 confirm: None,
-                swipe: if opts.cfg.edge_swipe {
-                    gesture::EdgeSwipe::default()
-                } else {
-                    gesture::EdgeSwipe::new(800.0, -1.0, 120.0, 16.0)
-                },
-                top: {
-                    let mut g = gesture::EdgeSwipe::new(800.0, 20.0, 64.0, 16.0);
-                    g.set_side(controls::Edge::Top);
-                    g
-                },
+                swipe,
+                top,
                 top_touch: false,
                 controls: controls::Controls::new(opts.cfg.home_button_seconds),
                 controls_shown: false,
@@ -785,6 +835,8 @@ impl<S: Screen> Casa<S> {
                 confirm_path: None,
                 heavy_opened: Default::default(),
                 note_until: None,
+                viewport,
+                frame_size: None,
                 reopen: false,
                 youtube: false,
             }),
@@ -936,6 +988,7 @@ impl<S: Screen> Casa<S> {
 
     /// The "Home Assistant" button.
     pub fn open(&self) {
+        self.sync_viewport(false);
         if self.inner.borrow().visible {
             return;
         }
@@ -1113,11 +1166,49 @@ impl<S: Screen> Casa<S> {
         self.clear_frame();
     }
 
+    fn active_viewport(&self) -> (u32, u32) {
+        let sz = self.ui.screen.window().size();
+        normalize_viewport(sz.width, sz.height)
+    }
+
+    fn scale_milli(&self) -> u32 {
+        (self.cfg.scale * 1000.0).round() as u32
+    }
+
+    /// Propagate the active display viewport `(width, height)` into controls, gestures, and
+    /// `quack-web` via `Message::Resize` on connect and whenever orientation changes.
+    fn sync_viewport(&self, force_resize: bool) {
+        let next = self.active_viewport();
+        let changed = {
+            let mut i = self.inner.borrow_mut();
+            let changed = i.viewport != next;
+            if changed {
+                i.viewport = next;
+                let (vw, vh) = (next.0 as f32, next.1 as f32);
+                i.swipe.set_viewport(vw, vh);
+                i.top.set_viewport(vw, vh);
+                i.drag = None;
+            }
+            changed
+        };
+        if changed {
+            self.show_button(None);
+        }
+        if changed || force_resize {
+            self.send(Message::Resize(proto::Resize {
+                width: next.0,
+                height: next.1,
+                scale_milli: self.scale_milli(),
+            }));
+        }
+    }
+
     /// How far the page goes to be out of the screen: across, for the side edges.
     fn slide_length(&self) -> f32 {
-        match self.inner.borrow().place.edge {
-            controls::Edge::Left | controls::Edge::Right => controls::VIEW_W,
-            controls::Edge::Top | controls::Edge::Bottom => controls::VIEW_H,
+        let i = self.inner.borrow();
+        match i.place.edge {
+            controls::Edge::Left | controls::Edge::Right => i.viewport.0 as f32,
+            controls::Edge::Top | controls::Edge::Bottom => i.viewport.1 as f32,
         }
     }
 
@@ -1228,12 +1319,15 @@ impl<S: Screen> Casa<S> {
             // A new helper has been hidden for no time: the old one's hidden time would freeze it
             // before it loads anything.
             i.hidden_since = Instant::now();
+            i.frame_size = Some(normalize_viewport(hello.width, hello.height));
             i.status = Status::Ok;
             i.message.clear();
             i.visible
         };
         YOUTUBE_AVAILABLE.send_replace(self.audio.is_some());
         self.show_status();
+        // Always sync active display viewport on connect so portrait/landscape matches immediately.
+        self.sync_viewport(true);
         self.send(Message::Guard {
             paths: self.cfg.heavy_views.clone(),
         });
@@ -1283,6 +1377,7 @@ impl<S: Screen> Casa<S> {
             i.in_flight = None;
             i.on_screen = None;
             i.last_shown = None;
+            i.frame_size = None;
             i.status = Status::Offline;
             i.menu = None;
             i.confirm = None;
@@ -1528,6 +1623,9 @@ impl<S: Screen> Casa<S> {
 
     fn on_frame(&self, f: proto::Frame, fds: Vec<OwnedFd>) {
         let now = Instant::now();
+        if f.width > 0 && f.height > 0 {
+            self.inner.borrow_mut().frame_size = Some((f.width, f.height));
+        }
         if f.has_fds {
             let res = {
                 let mut i = self.inner.borrow_mut();
@@ -1818,23 +1916,30 @@ impl<S: Screen> Casa<S> {
     // ------------------------------------------------------------------ touch
 
     fn send_touch(&self, kind: WebTouch, x: f32, y: f32) {
+        let (viewport, frame_size) = {
+            let i = self.inner.borrow();
+            (i.viewport, i.frame_size)
+        };
+        let (tx, ty) = map_touch_to_frame(x, y, viewport, frame_size);
         self.send(Message::Touch(proto::Touch {
             kind,
             id: 0,
-            x,
-            y,
+            x: tx,
+            y: ty,
             time_ns: proto::monotonic_ns(),
         }));
     }
 
     /// A touch of the screen while "Casa" may be visible: true = taken (not for Slint).
     pub fn touch(&self, ev: &TouchEvent) -> bool {
+        self.sync_viewport(false);
         let (x, y) = (ev.x, ev.y);
         let target = {
             let mut i = self.inner.borrow_mut();
             if !i.visible {
                 return false;
             }
+            let (vw, vh) = (i.viewport.0 as f32, i.viewport.1 as f32);
             let now = Instant::now();
             if ev.kind == TouchKind::Down {
                 // The button takes the touch only if it was shown already (and not under a
@@ -1843,12 +1948,13 @@ impl<S: Screen> Casa<S> {
                 let on_home = (i.controls.armed(now) || i.sync_shown.0 != sync::Sign::None)
                     && i.menu.is_none()
                     && i.confirm.is_none()
-                    && i.place.hit(x, y);
+                    && i.place.hit_in(x, y, vw, vh);
                 let talking = matches!(
                     self.ui.phase(),
                     Phase::Listening | Phase::Thinking | Phase::Speaking | Phase::Error
                 );
-                let on_bar = talking && x >= BAR.0 && x < BAR.2 && y >= BAR.1 && y < BAR.3;
+                let bar = conversation_bar_rect(vw);
+                let on_bar = talking && x >= bar.0 && x < bar.2 && y >= bar.1 && y < bar.3;
                 let overlay = i.menu.is_some()
                     || self.ui.screen.get_control_open()
                     || self.ui.house_overlay(x, y)
@@ -1857,7 +1963,7 @@ impl<S: Screen> Casa<S> {
                     || matches!(i.status, Status::Error | Status::Offline)
                     || i.image_buffer.is_none();
                 i.target = if on_home {
-                    i.drag = Some(controls::Drag::start(i.place, (x, y)));
+                    i.drag = Some(controls::Drag::start_in(i.place, (x, y), vw, vh));
                     Target::Button
                 } else if overlay {
                     Target::Slint
@@ -1992,14 +2098,14 @@ impl<S: Screen> Casa<S> {
 
     /// The home button where it rests, or at `dragged` (top left) under the finger.
     fn show_button(&self, dragged: Option<(f32, f32)>) {
-        let (place, drag) = {
+        let (place, drag, viewport) = {
             let mut i = self.inner.borrow_mut();
             // The indicator bar and the swipe follow the button to its edge.
             if i.drag.is_none() {
                 let edge = i.place.edge;
                 i.swipe.set_side(edge);
             }
-            (i.place, i.drag)
+            (i.place, i.drag, i.viewport)
         };
         if drag.is_none() {
             self.ui.screen.casa_set_edge(place.edge.name());
@@ -2009,7 +2115,7 @@ impl<S: Screen> Casa<S> {
         let (x, y) = match dragged {
             Some(xy) if moving => xy,
             _ if moving => return,
-            _ => place.xy(),
+            _ => place.xy_in(viewport.0 as f32, viewport.1 as f32),
         };
         self.ui.screen.casa_set_home_button(x, y, pressed, moving);
     }
@@ -2104,6 +2210,7 @@ impl<S: Screen> Casa<S> {
     // ------------------------------------------------------------------ every 100 ms
 
     fn housekeeping(&self) {
+        self.sync_viewport(false);
         if HOME_REQUESTED.swap(false, Ordering::Relaxed) {
             self.ui.home_sound();
             self.close("volume keys together");
@@ -2437,5 +2544,30 @@ mod tests {
         queue(&mut q, t(WebTouch::Up, 3.0));
         assert_eq!(q.len(), 3);
         assert_eq!(q[1], t(WebTouch::Motion, 3.0));
+    }
+
+    #[test]
+    fn portrait_viewport_touch_and_bar_mapping() {
+        assert_eq!(normalize_viewport(800, 1280), (800, 1280));
+        assert_eq!(normalize_viewport(1280, 800), (1280, 800));
+        assert_eq!(normalize_viewport(0, 0), (1280, 800));
+
+        // 1:1 mapping in both landscape and portrait when frame matches viewport.
+        assert_eq!(
+            map_touch_to_frame(400.0, 900.0, (800, 1280), Some((800, 1280))),
+            (400.0, 900.0)
+        );
+        assert_eq!(
+            map_touch_to_frame(1100.0, 700.0, (1280, 800), Some((1280, 800))),
+            (1100.0, 700.0)
+        );
+        // Transitional landscape frame displayed under `contain` in portrait viewport:
+        // center of portrait (400, 640) maps to center of 1280×800 frame (640, 400).
+        let (fx, fy) = map_touch_to_frame(400.0, 640.0, (800, 1280), Some((1280, 800)));
+        assert!((fx - 640.0).abs() < 0.5 && (fy - 400.0).abs() < 0.5, "got ({fx}, {fy})");
+
+        // Conversation bar stays centered inside both landscape and portrait widths.
+        assert_eq!(conversation_bar_rect(1280.0), (280.0, 0.0, 1000.0, 160.0));
+        assert_eq!(conversation_bar_rect(800.0), (40.0, 0.0, 760.0, 160.0));
     }
 }

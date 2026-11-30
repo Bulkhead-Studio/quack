@@ -154,6 +154,7 @@ component MirrorTransport inherits Rectangle {
             back-touch := TouchArea {
                 clicked => {
                     Feedback.tap();
+                    root.poked();
                     root.action(root.session, -10, 0);
                 }
             }
@@ -179,6 +180,7 @@ component MirrorTransport inherits Rectangle {
             play-touch := TouchArea {
                 clicked => {
                     Feedback.tap();
+                    root.poked();
                     root.action(root.session, 0, 0);
                 }
             }
@@ -205,6 +207,7 @@ component MirrorTransport inherits Rectangle {
             fwd-touch := TouchArea {
                 clicked => {
                     Feedback.tap();
+                    root.poked();
                     root.action(root.session, 10, 0);
                 }
             }
