@@ -187,10 +187,10 @@ fn evaluate(
                 let embedding = decode(&reader.clips[clip].embedding)?;
                 // Each reader consents on their first request. A rejected seed
                 // is an enrollment miss, so later requests cannot recreate it.
-                let consented_seed = clip == 0;
+                let seed_owner = (clip == 0).then(|| format!("{id:064x}"));
                 phase.eligible_seed_embeddings +=
-                    usize::from(consented_seed && embedding.is_some());
-                store.observe(id, embedding.as_ref(), now, consented_seed)?;
+                    usize::from(seed_owner.is_some() && embedding.is_some());
+                store.observe(id, embedding.as_ref(), now, seed_owner.as_deref())?;
             }
         }
         let owners = enrolled_owners(&path, group)?;

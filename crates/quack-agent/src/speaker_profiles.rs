@@ -15,7 +15,7 @@ use uuid::{Uuid, Variant};
 pub const EMBEDDING_DIMENSIONS: usize = 192;
 pub const SPEAKER_PROFILES_FILE: &str = "speaker-profiles.json";
 pub const SPEAKER_EMBEDDING_MODEL: &str = "3dspeaker-campplus-zh-en-v1";
-const DISK_VERSION: u32 = 1;
+const DISK_VERSION: u32 = 2;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_PROFILES: usize = 8;
 const MAX_PENDING: usize = 8;
@@ -99,6 +99,7 @@ fn norm_squared(values: &[f32]) -> Option<f64> {
 #[serde(deny_unknown_fields)]
 struct Profile {
     id: String,
+    owner: String,
     samples: [SpeakerEmbedding; SAMPLE_COUNT],
 }
 
@@ -112,6 +113,7 @@ struct ProfileFile<M, P> {
 
 struct Candidate {
     started: Instant,
+    owner: String,
     samples: Vec<SpeakerEmbedding>,
 }
 
@@ -128,6 +130,8 @@ pub enum SpeakerProfileError {
     Io(#[from] io::Error),
     #[error("invalid or incompatible speaker profile storage")]
     InvalidState,
+    #[error("invalid speaker profile seed owner")]
+    InvalidSeedOwner,
 }
 
 /// A single runtime owns the profile file. Quarantine lives only in memory.
@@ -191,8 +195,19 @@ impl SpeakerProfiles {
         self.established_match(best?, runner)
     }
 
-    /// Call once per request with a fresh monotonic ID. Only the request carrying
-    /// explicit speaker consent may seed a candidate. Later ordinary requests
+    /// Return the paired principal that consented to seed this established profile.
+    pub fn owner_for(&self, id: &SpeakerProfileId) -> Option<&str> {
+        if self.write_failed {
+            return None;
+        }
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == id.as_str())
+            .map(|profile| profile.owner.as_str())
+    }
+
+    /// Call once per request with a fresh monotonic ID. A verified paired principal
+    /// may seed a candidate with explicit speaker consent. Later ordinary requests
     /// may confirm an existing candidate. Absence, ambiguity, stale request IDs
     /// and the request that completes a promotion all resolve to None.
     pub fn observe(
@@ -200,8 +215,11 @@ impl SpeakerProfiles {
         request_id: u64,
         embedding: Option<&SpeakerEmbedding>,
         now: Instant,
-        allow_seed: bool,
+        seed_owner: Option<&str>,
     ) -> Result<Option<SpeakerProfileId>, SpeakerProfileError> {
+        if seed_owner.is_some_and(|owner| !valid_owner(owner)) {
+            return Err(SpeakerProfileError::InvalidSeedOwner);
+        }
         if self.write_failed {
             return Err(SpeakerProfileError::InvalidState);
         }
@@ -234,9 +252,13 @@ impl SpeakerProfiles {
                 return Ok(None);
             }
         }
-        if allow_seed && self.profiles.len() < MAX_PROFILES && self.pending.len() < MAX_PENDING {
+        if let Some(owner) = seed_owner
+            && self.profiles.len() < MAX_PROFILES
+            && self.pending.len() < MAX_PENDING
+        {
             self.pending.push(Candidate {
                 started: now,
+                owner: owner.to_owned(),
                 samples: vec![embedding.clone()],
             });
         }
@@ -295,6 +317,7 @@ impl SpeakerProfiles {
         let candidate = self.pending.swap_remove(index);
         self.profiles.push(Profile {
             id: Uuid::new_v4().hyphenated().to_string(),
+            owner: candidate.owner,
             samples: candidate
                 .samples
                 .try_into()
@@ -326,9 +349,17 @@ impl SpeakerProfiles {
     }
 }
 
+fn valid_owner(owner: &str) -> bool {
+    owner.len() == 64
+        && owner
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn valid_profiles(profiles: &[Profile]) -> bool {
     profiles.iter().enumerate().all(|(index, profile)| {
         SpeakerProfileId::parse(&profile.id).is_some()
+            && valid_owner(&profile.owner)
             && profile
                 .samples
                 .iter()
@@ -382,6 +413,9 @@ fn rank(scores: impl Iterator<Item = RankedScore>) -> (Option<RankedScore>, f32)
 mod tests {
     use super::*;
 
+    const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER_OWNER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
     fn voice(x: f32, y: f32, variation: f32) -> SpeakerEmbedding {
         let mut values = vec![0.0; EMBEDDING_DIMENSIONS];
         values[..3].copy_from_slice(&[x, y, variation]);
@@ -394,7 +428,7 @@ mod tests {
         sample: Option<&SpeakerEmbedding>,
         now: Instant,
     ) -> Option<SpeakerProfileId> {
-        store.observe(id, sample, now, false).unwrap()
+        store.observe(id, sample, now, None).unwrap()
     }
 
     fn seed(
@@ -403,7 +437,7 @@ mod tests {
         sample: &SpeakerEmbedding,
         now: Instant,
     ) -> Option<SpeakerProfileId> {
-        store.observe(id, Some(sample), now, true).unwrap()
+        store.observe(id, Some(sample), now, Some(OWNER)).unwrap()
     }
 
     fn promote(
@@ -436,6 +470,7 @@ mod tests {
         let now = Instant::now();
         let id = promote(&mut store, 1, 1.0, 0.0, now);
         assert_eq!(SpeakerProfileId::parse(id.as_str()), Some(id.clone()));
+        assert_eq!(store.owner_for(&id), Some(OWNER));
         assert_eq!(observe(&mut store, 5, None, now), None);
 
         #[cfg(unix)]
@@ -445,6 +480,7 @@ mod tests {
         }
 
         let mut reopened = SpeakerProfiles::open(&path).unwrap();
+        assert_eq!(reopened.owner_for(&id), Some(OWNER));
         assert_eq!(
             observe(&mut reopened, 1, Some(&voice(1.0, 0.0, 0.05)), now),
             Some(id)
@@ -512,6 +548,45 @@ mod tests {
         assert_eq!(seed(&mut store, 6, &sample, now + QUARANTINE_TTL), None);
         assert_eq!(store.pending.len(), 1);
         assert_eq!(store.pending[0].samples.len(), 1);
+    }
+
+    #[test]
+    fn owner_validation_and_corroboration_preserve_the_original_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = SpeakerProfiles::open(&path).unwrap();
+        let now = Instant::now();
+        let sample = voice(1.0, 0.0, 0.0);
+        for owner in ["invalid", &OWNER.to_uppercase()] {
+            assert!(matches!(
+                store.observe(1, Some(&sample), now, Some(owner)),
+                Err(SpeakerProfileError::InvalidSeedOwner)
+            ));
+        }
+        assert_eq!(seed(&mut store, 1, &sample, now), None);
+        assert_eq!(
+            store
+                .observe(2, Some(&voice(1.0, 0.0, 0.02)), now, Some(OTHER_OWNER))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            observe(&mut store, 3, Some(&voice(1.0, 0.0, -0.02)), now),
+            None
+        );
+        let id = store.identify(&sample).unwrap();
+        assert_eq!(store.owner_for(&id), Some(OWNER));
+
+        let mut disk: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        disk["version"] = serde_json::json!(1);
+        disk["profiles"][0].as_object_mut().unwrap().remove("owner");
+        crate::backup::write_file_atomic_durable(&path, &serde_json::to_vec(&disk).unwrap(), 0o600)
+            .unwrap();
+        assert!(matches!(
+            SpeakerProfiles::open(&path),
+            Err(SpeakerProfileError::InvalidState)
+        ));
     }
 
     #[test]
@@ -614,12 +689,12 @@ mod tests {
         );
         assert!(
             store
-                .observe(7, Some(&voice(0.0, 1.0, -0.02)), now, false)
+                .observe(7, Some(&voice(0.0, 1.0, -0.02)), now, None)
                 .is_err()
         );
         assert!(
             store
-                .observe(8, Some(&voice(1.0, 0.0, 0.0)), now, false)
+                .observe(8, Some(&voice(1.0, 0.0, 0.0)), now, None)
                 .is_err()
         );
     }
@@ -657,7 +732,7 @@ mod tests {
         assert!(SpeakerEmbedding::new(&[f32::NAN; EMBEDDING_DIMENSIONS]).is_none());
         for bytes in [
             b"bad json".as_slice(),
-            br#"{"version":1,"model":"wrong","profiles":[]}"#,
+            br#"{"version":2,"model":"wrong","profiles":[]}"#,
         ] {
             crate::backup::write_file_atomic_durable(&path, bytes, 0o600).unwrap();
             assert!(SpeakerProfiles::open(&path).is_err());
