@@ -463,55 +463,14 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
-            screen.on_youtube_link_clicked(move || {
-                c.cancel_youtube_pairing();
-                let yt = Arc::clone(&c.runtime.ctx.youtube);
-                let dirty = c.ui_dirty.clone();
-                let task = c.tokio_rt.spawn(async move {
-                    let mut state = yt.start_pairing().await;
-                    loop {
-                        dirty.mark();
-                        match state {
-                            Ok(YouTubeLinkState::PendingCode { .. }) => {
-                                tokio::time::sleep(Duration::from_secs(5)).await;
-                                if !matches!(yt.link_state(), YouTubeLinkState::PendingCode { .. })
-                                {
-                                    break;
-                                }
-                                state = yt.poll_device_link().await;
-                            }
-                            Ok(_) => break,
-                            Err(err) => {
-                                eprintln!("quack: YouTube pairing: {err}");
-                                break;
-                            }
-                        }
-                    }
-                });
-                *c.youtube_pairing.lock().unwrap() = Some(task);
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
             screen.on_youtube_viewer_clicked(move || {
-                // Slow WPE YouTube web viewer removed: keep focus on native playback & Cast/TV linking.
-                c.cancel_youtube_pairing();
-                c.mark_ui_dirty();
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_youtube_link_cancelled(move || {
-                c.cancel_youtube_pairing();
-                c.mark_ui_dirty();
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_youtube_back(move || {
-                c.cancel_youtube_pairing();
-                c.invoke_touch("youtube.control", json!({ "action": "stop" }));
-                c.invoke_touch("app.open", json!({ "app": "clock" }));
+                if c.runtime.ctx.youtube.viewer_backend() == YouTubeViewerBackend::WpeTv
+                    && crate::ui::webview::youtube_available()
+                {
+                    crate::ui::webview::request_open_youtube();
+                } else {
+                    c.set_wake_toast("YouTube TV unavailable. Check quack-web.", 4);
+                }
             });
         }
         {

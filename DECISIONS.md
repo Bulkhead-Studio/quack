@@ -63,3 +63,9 @@
 - **Pure-Rust trajectory scorer (`eval.rs`) & retired upstream updater/HA Assist provisioning over `adk-eval` / stock self-updater:** Rejected bundling `adk-eval` (pulled 11 extra crates including `adk-model`/`adk-runner`/`adk-session` into the 2 GB appliance build for 3 simple scorer types), rejected keeping `update.rs`/`home-companion-update.*` (defaulted to `m0s4ik/home-companion` and risked self-overwriting Quack units), and rejected post-boot HA Assist prompt/TTS writes in `ha/setup.rs`. *(2026-11-30)*
 - Routine updates hand staged Linux framebuffer branding to the target for installation. Raw aboot splash writes require a deliberate bench operation. *(2026-11-30)*
 - Stage and verify the complete release before activation. The target owns activation, local health checks, and recovery after controller disconnects. *(2026-11-30)*
+
+## Media sessions and transport controls
+
+- The playing session owns the full player and remains reachable from Now Playing while another screen is open. Each transport supplies its own controls. We rejected deriving seek from incoming mirror frames because a mirrored display has no media timeline.
+- The YouTube TV app owns phone pairing and playback. A generic pairing link gave the phone no receiver identity. Quack keeps the TV session alive until Stop and routes its audio through the household mixer so mute and quiet QA apply to video too. *(2026-11-30)*
+- Keep UxPlay with synchronized audio-video delivery and remove avoidable startup, buffering, socket-polling, and session-teardown latency surgically. We rejected rewriting an AirPlay 2 receiver in Rust (high protocol/crypto maintenance surface with no need once UxPlay stalls are fixed) and rejected disabling sync (drifts multiroom and A/V playback). *(2026-11-30)*

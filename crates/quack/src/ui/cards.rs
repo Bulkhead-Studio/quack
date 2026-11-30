@@ -40,6 +40,8 @@ pub struct Alive<'a> {
     /// ("Duplicazione schermo", "iPhone · Tocca per tornare") while a phone mirrors its screen
     /// and the page is not on screen.
     pub mirror: Option<(String, String)>,
+    /// ("YouTube on TV", "<device>") while the TV receiver stays active in the background.
+    pub youtube: Option<(String, String)>,
     /// ("Configurazione completata", "Tocca per aprire Home Assistant") after the first setup,
     /// until the user opens it or closes it.
     pub ready: Option<(String, String)>,
@@ -107,6 +109,9 @@ pub fn pick_n(a: &Alive, w: &CardWords, max: usize) -> Vec<CardView> {
     }
     if let Some((t, x)) = &a.mirror {
         out.push(card("mirror", t, x));
+    }
+    if let Some((t, x)) = &a.youtube {
+        out.push(card("youtube", t, x));
     }
     let shown = if a.timers.len() > MAX_TIMER_CARDS {
         MAX_TIMER_CARDS - 1
@@ -377,6 +382,7 @@ mod tests {
             setup: None,
             messages: &msgs,
             mirror: None,
+            youtube: None,
             ready: None,
             timers: &timers,
             ha: &[],
@@ -451,6 +457,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(kinds(&pick(&a, &w)), ["reminder", "mirror", "timer"]);
+        let yt = Alive {
+            youtube: Some(("YouTube on TV".into(), "Quack".into())),
+            timers: &timers,
+            ..Default::default()
+        };
+        assert_eq!(kinds(&pick(&yt, &w)), ["youtube", "timer"]);
     }
 
     #[test]

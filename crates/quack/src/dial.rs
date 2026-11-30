@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
@@ -57,10 +57,19 @@ pub fn device_config(friendly_name: String, port: u16, state_dir: &std::path::Pa
     Ok(DialConfig { friendly_name, uuid: uuid.trim().into(), lan_ip: *addr.ip(), port })
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// A TV app URL constructed from bounded DIAL launch parameters and our loopback callback.
+#[derive(Clone, Eq, PartialEq)]
+pub struct YouTubeLaunchUrl(String);
+
+impl YouTubeLaunchUrl {
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
 pub enum DialEvent {
-    LaunchYouTube { url: String },
-    LaunchYouTubeMusic { url: String },
+    LaunchYouTube(YouTubeLaunchUrl),
     StopYouTube,
 }
 
@@ -74,7 +83,7 @@ pub struct DialServer {
 
 #[derive(Default)]
 struct AppState {
-    running: bool,
+    launch: Option<YouTubeLaunchUrl>,
     additional_data: BTreeMap<String, String>,
 }
 
@@ -85,10 +94,14 @@ struct HttpApp {
     callback: String,
     events: mpsc::Sender<DialEvent>,
     state: Arc<Mutex<AppState>>,
+    available: watch::Receiver<bool>,
 }
 
 impl DialServer {
-    pub async fn start(config: DialConfig) -> io::Result<(Self, mpsc::Receiver<DialEvent>)> {
+    pub async fn start(
+        config: DialConfig,
+        available: watch::Receiver<bool>,
+    ) -> io::Result<(Self, mpsc::Receiver<DialEvent>)> {
         if !valid_uuid(&config.uuid)
             || config.lan_ip.is_unspecified()
             || config.lan_ip.is_multicast()
@@ -116,6 +129,7 @@ impl DialServer {
             callback: format!("http://{callback_addr}{DATA}"),
             events,
             state: state.clone(),
+            available: available.clone(),
         });
 
         let ssdp = if config.lan_ip.is_loopback() {
@@ -135,7 +149,7 @@ impl DialServer {
                 },
             )?;
             let url = format!("{}/dd.xml", app.base);
-            Some(tokio::spawn(discover(multicast, sender, url, config.uuid)))
+            Some(tokio::spawn(discover(multicast, sender, url, config.uuid, available)))
         };
         let mut http = vec![tokio::spawn(serve(listener, app.clone()))];
         if let Some(listener) = loopback {
@@ -156,11 +170,18 @@ impl DialServer {
         self.addr
     }
 
+    pub fn event_is_current(&self, event: &DialEvent) -> bool {
+        let state = self.state.lock().unwrap();
+        match event {
+            DialEvent::LaunchYouTube(url) => state.launch.as_ref() == Some(url),
+            DialEvent::StopYouTube => state.launch.is_none(),
+        }
+    }
+
     /// Call when the bridge closes YouTube itself or cannot complete a DIAL launch.
     pub fn mark_youtube_stopped(&self) {
         let mut state = self.state.lock().unwrap();
-        state.running = false;
-        state.additional_data.clear();
+        *state = AppState::default();
     }
 }
 
@@ -269,18 +290,31 @@ fn search_target(message: &str) -> Option<&str> {
     target.filter(|t| discovery && matches!(*t, TARGET | "ssdp:all"))
 }
 
-async fn discover(receiver: UdpSocket, sender: UdpSocket, location: String, uuid: String) {
+async fn discover(
+    receiver: UdpSocket,
+    sender: UdpSocket,
+    location: String,
+    uuid: String,
+    mut available: watch::Receiver<bool>,
+) {
     let response = format!(
         "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nEXT:\r\nLOCATION: {location}\r\nSERVER: {SERVER}\r\nST: {TARGET}\r\nUSN: uuid:{uuid}::{TARGET}\r\n\r\n"
     );
     let alive = format!(
         "NOTIFY * HTTP/1.1\r\nHOST: {SSDP}\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: {location}\r\nNT: {TARGET}\r\nNTS: ssdp:alive\r\nSERVER: {SERVER}\r\nUSN: uuid:{uuid}::{TARGET}\r\n\r\n"
     );
-    let mut announce = tokio::time::interval(Duration::from_secs(600));
+    let mut advertise = tokio::time::interval(Duration::from_secs(600));
     let mut packet = [0; 2048];
     loop {
         let outgoing = tokio::select! {
-            _ = announce.tick() => (alive.as_bytes(), SSDP.into()),
+            _ = advertise.tick() => (alive.as_bytes(), SSDP.into()),
+            result = available.changed() => {
+                if result.is_err() {
+                    return;
+                }
+                advertise.reset_after(Duration::from_secs(600));
+                (alive.as_bytes(), SSDP.into())
+            }
             result = receiver.recv_from(&mut packet) => {
                 match result {
                     Ok((n, from)) if std::str::from_utf8(&packet[..n]).ok().and_then(search_target).is_some() => {
@@ -295,6 +329,9 @@ async fn discover(receiver: UdpSocket, sender: UdpSocket, location: String, uuid
                 }
             }
         };
+        if !*available.borrow() {
+            continue;
+        }
         if let Err(error) = sender.send_to(outgoing.0, outgoing.1).await {
             log::debug!("DIAL discovery send failed: {error}");
         }
@@ -364,6 +401,11 @@ async fn handle(stream: &mut TcpStream, app: &HttpApp) -> io::Result<()> {
     {
         return reply(stream, "403 Forbidden", &[], "").await;
     }
+    if request.path == DATA
+        && (!stream.local_addr()?.ip().is_loopback() || request.origin.is_none())
+    {
+        return reply(stream, "403 Forbidden", &[], "").await;
+    }
     if request.expect_continue && request.len > bytes.len() - end {
         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
     }
@@ -429,6 +471,10 @@ impl HttpApp {
     fn dispatch(&self, request: &Request, body: &str) -> Response {
         let empty = |status| (status, Vec::new(), String::new());
         let xml = || ("Content-Type", "text/xml; charset=utf-8".into());
+        if !*self.available.borrow() {
+            *self.state.lock().unwrap() = AppState::default();
+            return empty("503 Service Unavailable");
+        }
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/dd.xml") => (
                 "200 OK",
@@ -443,23 +489,20 @@ impl HttpApp {
                 let Some(url) = launch_url(body, &self.callback) else {
                     return empty("400 Bad Request");
                 };
-                // Both official YouTube (theme=cl) and YouTube Music (theme=m) mobile apps
-                // launch via DIAL POST /apps/YouTube; inspect theme to route cleanly.
-                let event = if is_youtube_music_launch(body) {
-                    DialEvent::LaunchYouTubeMusic { url }
-                } else {
-                    DialEvent::LaunchYouTube { url }
-                };
                 let mut state = self.state.lock().unwrap();
-                if self.events.try_send(event).is_err() {
-                    return empty("503 Service Unavailable");
+                let status = if state.launch.is_some() {
+                    "200 OK"
+                } else {
+                    "201 Created"
+                };
+                if state.launch.is_none() || (!body.is_empty() && state.launch.as_ref() != Some(&url)) {
+                    if self.events.try_send(DialEvent::LaunchYouTube(url.clone())).is_err() {
+                        return empty("503 Service Unavailable");
+                    }
+                    state.launch = Some(url);
+                    state.additional_data.clear();
                 }
-                state.running = true;
-                (
-                    "201 Created",
-                    vec![("Location", format!("{}{RUN}", self.base))],
-                    String::new(),
-                )
+                (status, vec![("Location", format!("{}{RUN}", self.base))], String::new())
             }
             ("OPTIONS", DATA) if request.origin.is_some() => (
                 "204 No Content",
@@ -475,7 +518,7 @@ impl HttpApp {
                     return empty("400 Bad Request");
                 };
                 let mut state = self.state.lock().unwrap();
-                if !state.running {
+                if state.launch.is_none() {
                     return empty("404 Not Found");
                 }
                 state.additional_data = data;
@@ -483,14 +526,13 @@ impl HttpApp {
             }
             ("DELETE", RUN) => {
                 let mut state = self.state.lock().unwrap();
-                if !state.running {
+                if state.launch.is_none() {
                     return empty("404 Not Found");
                 }
                 if self.events.try_send(DialEvent::StopYouTube).is_err() {
                     return empty("503 Service Unavailable");
                 }
-                state.running = false;
-                state.additional_data.clear();
+                *state = AppState::default();
                 empty("200 OK")
             }
             _ => empty("404 Not Found"),
@@ -531,11 +573,11 @@ fn description(config: &DialConfig) -> String {
 
 fn application(app: &AppState) -> String {
     use std::fmt::Write as _;
-    let state = if app.running { "running" } else { "stopped" };
+    let state = if app.launch.is_some() { "running" } else { "stopped" };
     let mut xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><service xmlns="urn:dial-multiscreen-org:schemas:dial" dialVer="2.1"><name>YouTube</name><options allowStop="true"/><state>{state}</state>"#
     );
-    if app.running {
+    if app.launch.is_some() {
         xml.push_str(r#"<link rel="run" href="run"/>"#);
     }
     if !app.additional_data.is_empty() {
@@ -570,22 +612,17 @@ fn xml_escape(s: &str) -> String {
     escaped
 }
 
-fn is_youtube_music_launch(body: &str) -> bool {
-    body.split('&').any(|item| {
-        let Some((k, v)) = item.split_once('=') else {
-            return false;
-        };
-        decode_form(k).as_deref() == Some("theme") && decode_form(v).as_deref() == Some("m")
-    })
-}
-
-fn launch_url(body: &str, callback: &str) -> Option<String> {
+fn launch_url(body: &str, callback: &str) -> Option<YouTubeLaunchUrl> {
     use std::fmt::Write as _;
-    // Keep the sender's query as sent, including percent-encoded pairing values.
+    // Preserve the sender’s encoding and order. Reject ambiguous callback overrides,
+    // fragments, and malformed form data before assembling the fixed-origin URL.
     if body.bytes().any(|b| !b.is_ascii_graphic() || b == b'#')
-        || body.split('&').any(|item| {
-            let key = item.split('=').next().unwrap_or_default();
-            decode_form(key).is_none_or(|key| key == "additionalDataUrl")
+        || body.split('&').filter(|field| !field.is_empty()).any(|field| {
+            let Some((key, value)) = field.split_once('=') else { return true };
+            decode_form(key).is_none_or(|key| {
+                key.is_empty() || key.eq_ignore_ascii_case("additionalDataUrl")
+                    || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            }) || decode_form(value).is_none_or(|value| value.chars().any(char::is_control))
         })
     {
         return None;
@@ -603,7 +640,7 @@ fn launch_url(body: &str, callback: &str) -> Option<String> {
             write!(url, "%{b:02X}").unwrap();
         }
     }
-    Some(url)
+    Some(YouTubeLaunchUrl(url))
 }
 
 fn form_data(body: &str) -> Option<BTreeMap<String, String>> {
@@ -693,7 +730,7 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_youtube_lifecycle() {
-        let (server, mut events) = DialServer::start(config()).await.unwrap();
+        let (server, mut events) = DialServer::start(config(), watch::channel(true).1).await.unwrap();
         let addr = server.local_addr();
         let dd = request(&server, "GET", "/dd.xml", "", "").await;
         assert!(dd.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -713,14 +750,12 @@ mod tests {
         let launched = request(&server, "POST", APP, "Content-Type: text/plain\r\n", body).await;
         assert!(launched.starts_with("HTTP/1.1 201 Created\r\n"));
         assert!(launched.contains(&format!("\r\nLocation: http://{addr}{RUN}\r\n")));
+        let DialEvent::LaunchYouTube(url) = events.try_recv().unwrap() else {
+            panic!("expected the YouTube TV launch");
+        };
         assert_eq!(
-            events.try_recv().unwrap(),
-            DialEvent::LaunchYouTube {
-                url: format!(
-                    "https://www.youtube.com/tv?{body}&additionalDataUrl=http%3A%2F%2F127.0.0.1%3A{}%2Fapps%2FYouTube%2Fdial_data",
-                    addr.port()
-                ),
-            }
+            url.into_string(),
+            format!("https://www.youtube.com/tv?{body}&additionalDataUrl=http%3A%2F%2F127.0.0.1%3A{}%2Fapps%2FYouTube%2Fdial_data", addr.port())
         );
         let running = request(&server, "GET", APP, "", "").await;
         assert!(running.contains("<state>running</state>"));
@@ -745,9 +780,12 @@ mod tests {
         let running = request(&server, "GET", APP, "", "").await;
         assert!(running.contains("<additionalData><protocol>1</protocol><screenId>synthetic id&amp;&lt;test&gt;</screenId></additionalData>"));
 
+        let spoofed = request(&server, "POST", DATA, "", "screenId=spoof").await;
+        assert!(spoofed.starts_with("HTTP/1.1 403 Forbidden"));
+
         let deleted = request(&server, "DELETE", RUN, "", "").await;
         assert!(deleted.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert_eq!(events.try_recv().unwrap(), DialEvent::StopYouTube);
+        assert!(matches!(events.try_recv().unwrap(), DialEvent::StopYouTube));
         let stopped = request(&server, "GET", APP, "", "").await;
         assert!(stopped.contains("<state>stopped</state>"));
         assert!(!stopped.contains("screenId"));
@@ -755,7 +793,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_invalid_requests_and_resets_when_bridge_closes() {
-        let (server, mut events) = DialServer::start(config()).await.unwrap();
+        let (server, mut events) = DialServer::start(config(), watch::channel(true).1).await.unwrap();
         let bad_origin = request(&server, "POST", APP, "Origin: https://example.com\r\n", "").await;
         assert!(bad_origin.starts_with("HTTP/1.1 403 Forbidden"));
         let oversized = request(&server, "POST", APP, "", &"a".repeat(MAX_BODY + 1)).await;
@@ -771,10 +809,10 @@ mod tests {
         );
         assert!(matches!(
             events.try_recv().unwrap(),
-            DialEvent::LaunchYouTube { .. }
+            DialEvent::LaunchYouTube(_)
         ));
         assert!(
-            request(&server, "POST", DATA, "", "bad%3Ckey=value")
+            request(&server, "POST", DATA, "Origin: https://www.youtube.com\r\n", "bad%3Ckey=value")
                 .await
                 .starts_with("HTTP/1.1 400")
         );
@@ -808,20 +846,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dial_distinguishes_youtube_music_theme_m_from_youtube_theme_cl() {
-        let (server, mut events) = DialServer::start(config()).await.unwrap();
-        let resp_ytm = request(&server, "POST", APP, "", "pairingCode=abc&theme=m").await;
-        assert!(resp_ytm.starts_with("HTTP/1.1 201 Created"));
-        match events.recv().await.unwrap() {
-            DialEvent::LaunchYouTubeMusic { url } => assert!(url.contains("theme=m")),
-            other => panic!("expected LaunchYouTubeMusic, got {other:?}"),
+    async fn dial_keeps_sender_theme_and_reuses_the_running_instance() {
+        let (server, mut events) = DialServer::start(config(), watch::channel(true).1).await.unwrap();
+        for (body, status) in [
+            ("pairingCode=abc&theme=m", "201 Created"),
+            ("pairingCode=def&theme=cl", "200 OK"),
+        ] {
+            let response = request(&server, "POST", APP, "", body).await;
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+            let DialEvent::LaunchYouTube(url) = events.try_recv().unwrap() else {
+                panic!("expected the YouTube TV launch");
+            };
+            assert!(url.into_string().contains(body));
         }
+        assert!(request(&server, "POST", APP, "", "pairingCode=def&theme=cl")
+            .await.starts_with("HTTP/1.1 200 OK"));
+        assert!(request(&server, "POST", APP, "", "")
+            .await.starts_with("HTTP/1.1 200 OK"));
+        assert!(events.try_recv().is_err());
+    }
 
-        let resp_yt = request(&server, "POST", APP, "", "pairingCode=def&theme=cl").await;
-        assert!(resp_yt.starts_with("HTTP/1.1 201 Created"));
-        match events.recv().await.unwrap() {
-            DialEvent::LaunchYouTube { url } => assert!(url.contains("theme=cl")),
-            other => panic!("expected LaunchYouTube, got {other:?}"),
-        }
+    #[tokio::test]
+    async fn dial_rejects_launch_without_a_viewer() {
+        let (server, mut events) = DialServer::start(config(), watch::channel(false).1).await.unwrap();
+        assert!(request(&server, "POST", APP, "", "pairingCode=abc")
+            .await.starts_with("HTTP/1.1 503 Service Unavailable"));
+        assert!(events.try_recv().is_err());
     }
 }

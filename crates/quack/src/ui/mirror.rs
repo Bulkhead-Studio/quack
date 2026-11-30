@@ -12,6 +12,18 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 /// The page's name in companion.slint.
 pub const PAGE: &str = "mirror";
 
+pub fn format_time(seconds: f32) -> String {
+    let seconds = seconds as u64;
+    let hours = seconds / 3600;
+    let minutes = seconds / 60 % 60;
+    let seconds = seconds % 60;
+    if hours == 0 {
+        format!("{minutes}:{seconds:02}")
+    } else {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    }
+}
+
 /// The page to show after the session changed from `was` (a session was on) to `now`, with
 /// `page` on screen and `back` the page the mirroring opened over; None leaves the page as it
 /// is. A new session opens the page; a new size of the same session (the sender rotated) does

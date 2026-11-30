@@ -55,12 +55,6 @@ impl QuackApplianceController {
         }
         screen.set_volume_level(settings.volume);
 
-        let yt_link_state = ctx.youtube.link_state();
-        let yt_status = match &yt_link_state {
-            YouTubeLinkState::Unlinked => "Link TV".to_string(),
-            YouTubeLinkState::PendingCode { user_code, .. } => format!("Code {user_code}"),
-            YouTubeLinkState::Linked { account_label } => format!("Linked · {account_label}"),
-        };
         let cal_status = if ctx.calendar.is_linked() {
             "Linked"
         } else {
@@ -165,7 +159,6 @@ impl QuackApplianceController {
             orientation_mode: settings.orientation_mode,
             orientation_sensor_available: orientation_snap.sensor_available,
             ha_status: ha_status.to_string(),
-            youtube_status: yt_status.clone(),
             calendar_status: cal_status.to_string(),
             airplay_status: airplay_status.to_string(),
             revision: settings.revision as i32,
@@ -315,10 +308,40 @@ impl QuackApplianceController {
             .collect();
         screen.set_jobs(&job_views);
 
-        // 4. Active Timers -> Clock CardView rows + Timers page rows.
+        // 4. Active Media + Timers -> Clock CardView rows + Timers page rows.
         let timers = ctx.timers.list();
-        let mut cards = Vec::with_capacity(timers.len());
+        let mut cards = Vec::with_capacity(timers.len() + 3);
         let mut timer_rows = Vec::with_capacity(timers.len());
+        if screen.get_mirror_active() && screen.get_page() != crate::ui::mirror::PAGE {
+            let source = screen.get_mirror_source();
+            cards.push(CardView {
+                kind: "mirror",
+                title: "AirPlay video".to_string(),
+                text: if source.is_empty() {
+                    "Tap to return".to_string()
+                } else {
+                    format!("{source} · Tap to return")
+                },
+                left: String::new(),
+                remaining: 0.0,
+                paused: false,
+            });
+        }
+        if screen.get_youtube_receiver_active() {
+            let dial_name = screen.get_youtube_dial_name();
+            cards.push(CardView {
+                kind: "youtube",
+                title: "YouTube on TV".to_string(),
+                text: if dial_name.is_empty() {
+                    "Tap to return".to_string()
+                } else {
+                    format!("{dial_name} · Tap to return")
+                },
+                left: String::new(),
+                remaining: 0.0,
+                paused: false,
+            });
+        }
         for t in timers {
             let rem_secs = t.remaining_secs();
             let fraction = if t.duration_secs > 0 {
@@ -344,6 +367,27 @@ impl QuackApplianceController {
                 paused: false,
             });
         }
+        if screen.get_music_active() && !screen.get_mirror_active() {
+            let title = screen.get_music_title();
+            let artist = screen.get_music_artist();
+            let source = screen.get_music_source();
+            let detail = if artist.is_empty() {
+                source
+            } else if source.is_empty() {
+                artist
+            } else {
+                format!("{artist} · {source}")
+            };
+            cards.push(CardView {
+                kind: "music",
+                title,
+                text: detail,
+                left: String::new(),
+                remaining: 0.0,
+                paused: screen.get_music_paused(),
+            });
+        }
+        cards.truncate(crate::ui::cards::MAX_CARDS);
         screen.set_cards(&cards);
         screen.set_quack_timer_rows(&timer_rows);
 
@@ -378,8 +422,6 @@ impl QuackApplianceController {
         } else {
             0.0
         };
-        let linked = matches!(yt_link_state, YouTubeLinkState::Linked { .. });
-        screen.set_youtube_link_status(&yt_status, linked);
         screen.set_youtube_playback(
             yt_playing,
             Image::default(),

@@ -2077,10 +2077,10 @@ impl MusicService {
             } else {
                 ClockConfidence::Estimated
             };
+            *self.clock.lock().unwrap() =
+                PlaybackClock::anchored(0, dispatch.started, 100, state.clock_confidence);
             state.clone()
         };
-        *self.clock.lock().unwrap() =
-            PlaybackClock::anchored(0, dispatch.started, 100, np.clock_confidence);
         Ok((track, dispatch, np))
     }
 
@@ -2099,6 +2099,41 @@ impl MusicService {
             let _ = provider.control(action, account.as_ref()).await;
         }
         let mut state = self.now_playing.lock().unwrap();
+        self.apply_transport(&mut state, action);
+        Ok(state.clone())
+    }
+
+    /// Control the matching Quack plugin session using its configured endpoint.
+    /// A native Spotify Connect sender has no local command API. Spotify's Web API
+    /// can target a different active device on the account.
+    pub async fn control_now_playing(
+        &self,
+        expected_provider: &str,
+        action: MusicTransportAction,
+    ) -> Result<(), MusicError> {
+        let state_before = self.now_playing.lock().unwrap().clone();
+        if state_before.provider_kind != Some(MusicProviderKind::HttpPlugin)
+            || state_before.active_provider_id.as_deref() != Some(expected_provider)
+            || !(state_before.playing || state_before.paused)
+        {
+            return Ok(());
+        }
+        let provider = self.find_provider(expected_provider)?;
+        let account = self.accounts.active_for(provider.id());
+        let action = match action {
+            MusicTransportAction::Toggle if state_before.playing => MusicTransportAction::Pause,
+            MusicTransportAction::Toggle => MusicTransportAction::Play,
+            action => action,
+        };
+        provider.control(action, account.as_ref()).await?;
+        let mut state = self.now_playing.lock().unwrap();
+        if *state == state_before {
+            self.apply_transport(&mut state, action);
+        }
+        Ok(())
+    }
+
+    fn apply_transport(&self, state: &mut NowPlayingState, action: MusicTransportAction) {
         let mut clock = self.clock.lock().unwrap();
         let now = Instant::now();
         match action {
@@ -2164,11 +2199,21 @@ impl MusicService {
                 );
             }
         }
-        Ok(state.clone())
     }
 
     pub fn stop_local(&self) -> bool {
+        self.stop_local_for(None)
+    }
+
+    pub fn stop_receiver(&self, provider: &str) -> bool {
+        self.stop_local_for(Some(provider))
+    }
+
+    fn stop_local_for(&self, provider: Option<&str>) -> bool {
         let mut state = self.now_playing.lock().unwrap();
+        if provider.is_some() && state.active_provider_id.as_deref() != provider {
+            return false;
+        }
         let was_playing = state.playing || state.paused;
         state.playing = false;
         state.paused = false;
@@ -2190,14 +2235,15 @@ impl MusicService {
     }
 
     pub fn now_playing(&self) -> NowPlayingState {
-        let mut state = self.now_playing.lock().unwrap().clone();
-        if state.playing {
-            state.position_ms = self.clock.lock().unwrap().current_pos_ms(Instant::now());
+        let state = self.now_playing.lock().unwrap();
+        let mut snapshot = state.clone();
+        if snapshot.playing {
+            snapshot.position_ms = self.clock.lock().unwrap().current_pos_ms(Instant::now());
         }
-        state
+        snapshot
     }
 
-    /// Ingest live track/timeline updates from native LAN receivers (`UxPlay`, `librespot`, `DIAL`).
+    /// Ingest live track and timeline updates from a music receiver.
     pub fn ingest_receiver_state(
         &self,
         provider_id: &str,
@@ -2219,12 +2265,16 @@ impl MusicService {
             .map(|a| a.display_name)
             .or_else(|| zeroconf_username.map(String::from));
         let mut state = self.now_playing.lock().unwrap();
+        let owner_changed = state.active_provider_id.as_deref() != Some(provider_id);
+        if owner_changed || matched_account.is_some() {
+            state.active_account_name = matched_account;
+        }
+        if owner_changed || state.title != title || state.artist != artist {
+            state.track_id = None;
+        }
         state.active_provider_id = Some(provider_id.to_string());
         state.provider_kind = Some(kind);
         state.source_label = source_label.to_string();
-        if matched_account.is_some() {
-            state.active_account_name = matched_account;
-        }
         state.title = sanitize_text(title, 160);
         state.artist = sanitize_text(artist, 120);
         state.album = album.map(|s| sanitize_text(&s, 120));
@@ -2714,7 +2764,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(challenge.user_code.as_deref(), Some("1234-5678"));
-        let _ = svc.control(MusicTransportAction::Pause, Some("live_plugin")).await;
+        svc.ingest_receiver_state(
+            "live_plugin", MusicProviderKind::HttpPlugin, "Music Assistant", "Plugin Track",
+            "Bridge Artist", None, None, true, 0, None, 0, ClockConfidence::Exact, None,
+        );
+        svc.control_now_playing("dead_plugin", MusicTransportAction::Stop).await.unwrap();
+        assert!(svc.now_playing().playing);
+        svc.control_now_playing("live_plugin", MusicTransportAction::Toggle).await.unwrap();
+        assert!(svc.now_playing().paused);
         server.await.unwrap();
+
+        svc.ingest_receiver_state(
+            "dead_plugin", MusicProviderKind::HttpPlugin, "Offline Bridge", "Plugin Track",
+            "Bridge Artist", None, None, true, 0, None, 0, ClockConfidence::Exact, None,
+        );
+        assert!(svc.control_now_playing("dead_plugin", MusicTransportAction::Stop).await.is_err());
+        assert!(svc.now_playing().playing);
     }
 }

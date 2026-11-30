@@ -6,7 +6,7 @@
 [Unit]
 Description=Project Quack web helper (Home Assistant's frontend for "Casa")
 Wants=network-online.target
-After=network-online.target
+After=network-online.target quack.service
 # stopped and restarted with the body
 PartOf=quack.service
 
@@ -16,7 +16,7 @@ User=quack-web
 Group=quack-web
 # the GPU's render node (never card0: the body is DRM master)
 SupplementaryGroups=render video
-# Nothing to do while "Casa" is off: `quack web-url` fails then (exit status 65 skips the unit, it does not fail it)
+# Nothing to do while `[web] enabled` is false: `quack web-url` fails then (exit status 4 skips the unit, it does not fail it)
 ExecCondition=+/opt/quack/quack web-url --config /etc/quack/quack.toml
 # The login (as root: the configuration and the token are readable by group quack only): `quack web-login` prints the
 # hassTokens line, read once from standard input below; the file lives on tmpfs, mode 600, and is removed as soon as
@@ -28,6 +28,9 @@ ExecStart=/bin/sh -c 'd=/run/quack-web; exec 3< $d/login; rm -f $d/login; mkdir 
 # The freezer: the body (user quack) freezes this unit's cgroup after [web] freeze_after_seconds hidden
 ExecStartPost=+/bin/chown quack /sys/fs/cgroup/system.slice/quack-web.service/cgroup.freeze /sys/fs/cgroup/system.slice/quack-web.service/cgroup.kill
 Environment=HOME=/var/lib/quack-web XDG_RUNTIME_DIR=/tmp/xdg
+Environment=QUACK_WEB_AUDIO_SOCKET=/run/quack/web-audio/pcm.sock
+Environment=GST_PLUGIN_PATH_1_0=/opt/quack/web-gstreamer GST_PLUGIN_FEATURE_RANK=quackaudiosink:512
+InaccessiblePaths=-/dev/snd
 # freedreno's tiled (gmem) path loops forever on MSAA targets with depth up to mesa-freedreno 26.3.0-1: direct rendering
 # to system memory for this process only (thinksmart-view-debian docs/known-issues.md, "GPU and web layer"). install.sh
 # empties it with a drop-in (mesa-gmem.conf) when mesa-freedreno 26.3.0-2 or later, which has the fix, is installed.

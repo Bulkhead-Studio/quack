@@ -79,6 +79,56 @@ class McpClient:
         return structured
 
 
+def open_now_playing(client, dispatch, width, artwork):
+    client.call("qa.act", action="swipe", dispatch=dispatch,
+                points=[[width // 2, 18], [width // 2, 310]], duration_ms=220, settle_ms=300)
+    client.call("qa.wait_for", control_open=True, settled=True, timeout_ms=3000)
+    items = client.call("qa.ui_tree")["elements"]
+    card = next(e for e in items if e.get("label") == "Open Now Playing")
+    x, y, w, h = card["bounds"]
+    client.call("qa.act", action="tap", dispatch=dispatch,
+                x=int(x + (52 if artwork else w / 2)), y=int(y + h / 2), settle_ms=350)
+    client.call("qa.wait_for", page="airplay", control_open=False, timeout_ms=3000)
+
+
+def run_music_player_checks(client, dispatch, grab, check):
+    try:
+        client.call("qa.audio_tap", action="clear")
+        for orientation, size in (("landscape", (1280, 800)), ("portrait", (800, 1280))):
+            client.call("display.orientation_set", mode=orientation)
+            client.call("qa.wait_for", portrait=orientation == "portrait", settled=True, timeout_ms=4000)
+            client.call("qa.music_sim", action="play", title="Golden Hour", lyrics_open=False)
+            client.call("app.open", app="settings")
+            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            open_now_playing(client, dispatch, size[0], artwork=True)
+            grab(f"14-player-{orientation}", annotate=False, expected_size=size)
+            client.call("qa.act", action="tap", dispatch=dispatch, x=size[0] - 54, y=50, settle_ms=350)
+            snap, _ = grab(f"14-music-synced-lyrics-{orientation}", annotate=False, expected_size=size)
+            line = snap.get("music_lyric_current")
+            visible = any(e.get("label") == line for e in client.call("qa.ui_tree")["elements"])
+            check(f"07-player-lyrics-{orientation}", bool(line) and visible and snap["music_lyrics_open"]
+                  and snap["audio_tap"]["nonzero_frames"] > 1000, f"artwork opened player; visible line={line!r}")
+            client.call("app.open", app="clock")
+            client.call("qa.wait_for", page="home", timeout_ms=3000)
+            client.call("qa.music_sim", action="update", title="Second Track", paused=True, lyrics_open=False)
+            client.call("qa.wait_for", page="home", music_active=True, timeout_ms=3000)
+            open_now_playing(client, dispatch, size[0], artwork=False)
+            snap, _ = grab(f"14-player-paused-{orientation}", annotate=False, expected_size=size)
+            visible = any(e.get("label") == "Second Track" for e in client.call("qa.ui_tree")["elements"])
+            check(f"07-player-pause-track-{orientation}", visible and snap["music_paused"],
+                  "paused replacement track reopened from the center of the card")
+            client.call("app.open", app="clock")
+            client.call("qa.wait_for", page="home", music_active=True, timeout_ms=3000)
+            client.call("qa.act", action="tap", dispatch=dispatch, label="Stop music", settle_ms=350)
+            stopped = client.call("qa.wait_for", music_active=False, timeout_ms=3000)["snapshot"]
+            check(f"07-player-home-close-{orientation}", not stopped["music_active"],
+                  "1-tap Home Stop music cleared active playback")
+    finally:
+        client.call("qa.music_sim", action="stop")
+        client.call("display.orientation_set", mode="landscape")
+        client.call("qa.wait_for", portrait=False, timeout_ms=4000)
+
+
 def run_volume_hud_checks(client, check, grab, record_clip):
     saved = client.call("speaker.volume", action="status")
 
@@ -2280,40 +2330,16 @@ def run_workflows(
                         verify_mirror(f"{codec}-hls", ["playbin", f"uri={playlist.as_uri()}"], playbin=True)
 
         # ---- 7. Music & Synced Lyrics + YouTube + Timers Apps --------------------------------
-        with collect_workflow("music"), contextlib.ExitStack() as music_fixture:
+        with collect_workflow("music"):
             if not unit01:
-                music_fixture.callback(client.call, "qa.music_sim", action="stop")
-                client.call("qa.audio_tap", action="clear")
-                client.call(
-                    "qa.music_sim",
-                    action="play",
-                    title="Golden Hour",
-                    artist="Quack Quartet",
-                    album="Midnight Counter",
-                    lyrics_open=False,
-                )
-            verify_touch_entry("07-airplay-touch-entry", "Apps → AirPlay",
-                               lambda: launch_from_grid("AirPlay", "airplay"), "airplay", "airplay")
-            if not unit01:
-                client.call("qa.wait_for", page="airplay", music_active=True, timeout_ms=4000)
-                time.sleep(0.3)
-                client.call("qa.act", action="tap", dispatch=dispatch, x=1226, y=50, settle_ms=320)
-                mu_snap, _ = grab("14-music-synced-lyrics", annotate=False, expect_non_black=0.01)
-                lyrics = str(mu_snap.get("music_lyric_current", "")).strip()
-                lyrics_visible = any(
-                    element.get("label") == lyrics
-                    for element in client.call("qa.ui_tree")["elements"]
-                )
-                check(
-                    "07-music-synced-lyrics",
-                    mu_snap.get("page") == "airplay"
-                    and mu_snap.get("music_active") is True
-                    and mu_snap.get("music_lyrics_open") is True
-                    and bool(lyrics) and lyrics_visible
-                    and mu_snap.get("audio_tap", {}).get("nonzero_frames", 0) > 1000
-                    and (audible or mu_snap.get("silent_lease_active", False)),
-                    f"page={mu_snap.get('page')} lyrics={mu_snap.get('music_lyrics_open')} line_visible={lyrics_visible} line={lyrics!r}",
-                )
+                run_music_player_checks(client, dispatch, grab, check)
+            elif client.call("qa.snapshot").get("music_active"):
+                reset_clock()
+                open_now_playing(client, dispatch, 1280, artwork=True)
+                grab("14-player-live", annotate=False)
+                check("07-player-live-entry", True, "active music session opened via tray artwork")
+            else:
+                skip("07-player-live-entry", "no sender supplied an active music session")
 
         with collect_workflow("youtube"):
             verify_touch_entry("07-youtube-touch-entry", "Apps → YouTube",

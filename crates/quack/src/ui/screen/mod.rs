@@ -371,6 +371,8 @@ pub struct Ui<S: Screen> {
     ask_left: Cell<f32>,
     /// Do not disturb (UiCommand::DoNotDisturb).
     dnd: Cell<Dnd>,
+    /// Last active media state projected into Home cards (music + YouTube on TV).
+    home_media_key: RefCell<(bool, bool, String, String, String, bool, String)>,
     this: RefCell<Weak<Self>>,
 }
 
@@ -570,6 +572,7 @@ impl<S: Screen> Ui<S> {
             house: RefCell::new(HouseCards::default()),
             ask_left: Cell::new(0.0),
             dnd: Cell::new(Dnd::default()),
+            home_media_key: RefCell::new(Default::default()),
             this: RefCell::new(Weak::new()),
         });
         *ui.this.borrow_mut() = Rc::downgrade(&ui);
@@ -856,6 +859,19 @@ impl<S: Screen> Ui<S> {
         self.poll_link();
         self.poll_ha();
         self.poll_house();
+        let media_key = (
+            self.screen.get_music_active(),
+            self.screen.get_music_paused(),
+            self.screen.get_music_title(),
+            self.screen.get_music_artist(),
+            self.screen.get_music_source(),
+            self.screen.get_youtube_receiver_active(),
+            self.screen.get_youtube_dial_name(),
+        );
+        if *self.home_media_key.borrow() != media_key {
+            *self.home_media_key.borrow_mut() = media_key;
+            self.refresh_home();
+        }
         let mut added = false;
         {
             let mut m = self.motion.borrow_mut();
@@ -1324,6 +1340,7 @@ impl<S: Screen> Ui<S> {
             UiCommand::StopWordEnabled(on) => {
                 self.screen.set_stop_word_enabled(on);
             }
+            UiCommand::MirrorTransport(transport) => self.screen.set_mirror_transport(transport),
             UiCommand::MirrorAspect(a) => {
                 self.mirror_aspect.set(Some(a));
                 if let Some(m) = self.mirror.borrow_mut().as_mut() {
@@ -1357,14 +1374,20 @@ impl<S: Screen> Ui<S> {
             }
             UiCommand::Music(n) => {
                 let path = n.as_ref().and_then(|n| n.cover.as_deref());
-                let cover = path.and_then(load_cover);
-                self.screen.set_music_layout(2);
+                let cover = if self.opts.quack_managed_character {
+                    None
+                } else {
+                    path.and_then(load_cover)
+                };
                 // A sender with no track information (a Mac's system sound): a title anyway.
                 let untitled = self.locale.borrow().text("music_untitled").to_string();
                 {
                     let mut d = self.desk.borrow_mut();
                     d.music_paused = n.as_ref().is_some_and(|n| !n.playing);
-                    d.music = n.as_ref().map(|n| MusicView {
+                    d.music = n
+                        .as_ref()
+                        .filter(|n| n.is_audio_session())
+                        .map(|n| MusicView {
                         title: if n.title.is_empty() {
                             untitled.clone()
                         } else {
@@ -1379,9 +1402,12 @@ impl<S: Screen> Ui<S> {
                         },
                     });
                 }
-                let paused = self.desk.borrow().music_paused;
-                self.show_music();
-                self.screen.set_music_cover(cover, paused);
+                if !self.opts.quack_managed_character {
+                    let paused = self.desk.borrow().music_paused;
+                    self.show_music();
+                    self.screen.set_music_layout(2);
+                    self.screen.set_music_cover(cover, paused);
+                }
                 self.refresh_home();
             }
             UiCommand::MusicSpectrum(b, p) => self.screen.set_music_spectrum(&b, &p),
@@ -1438,13 +1464,16 @@ impl<S: Screen> Ui<S> {
                 if was {
                     log::info!(event = "mirror"; "mirroring over");
                 }
+                self.screen.set_mirror_transport(None);
                 self.screen.set_mirror(false, "", 0, 0);
                 // The last picture goes: the next session starts on its own "waiting" line.
                 self.screen.set_mirror_frame(Image::default());
             }
         }
         self.desk.borrow_mut().mirror = m;
-        self.show_music();
+        if !self.opts.quack_managed_character {
+            self.show_music();
+        }
         if let Some(p) = next {
             self.screen.set_page(&p);
         }
@@ -1527,10 +1556,10 @@ impl<S: Screen> Ui<S> {
         // music page while there is music: it is what the screen is for then).
         let page = self.screen.get_page();
         let touched = self.desk.borrow().touched;
-        let music_on = self.desk.borrow().music.is_some();
+        let music_on = self.screen.get_music_active();
         if page != "home"
             && !self.video_keeps_awake()
-            && !(page == "music" && music_on)
+            && !(matches!(page.as_str(), "music" | "airplay") && music_on)
             && page != "setup"
             && page != super::mirror::PAGE
             && !self.screen.get_quack_screensaver_setup_open()

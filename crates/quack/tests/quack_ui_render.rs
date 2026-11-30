@@ -1590,7 +1590,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     );
     w.set_home_control_sheet(&HomeControlSheetView::default());
 
-    // 23. 23-youtube-browse.png (3x2 16:9 YouTube browse grid + TV-code link pill + category chips)
+    // 23. 23-youtube-browse.png (3x2 16:9 YouTube browse grid + category chips)
     let yt_videos = vec![
         YouTubeVideoView {
             id: "pond-morning".into(),
@@ -1635,7 +1635,8 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             thumb: load_rgba_png(&yt_dir.join("woodshop-craft.png")),
         },
     ];
-    w.set_youtube_browse(&yt_videos, "All", "TV code: 482-910", false);
+    w.set_youtube_receiver_available(true, true);
+    w.set_youtube_browse(&yt_videos, "All");
     w.set_youtube_playback(false, Image::default(), "", "", "00:00", "00:00", 0.0, false);
     w.set_page("youtube");
     let s23 = render_and_save(w, &out_dir, "23-youtube-browse.png");
@@ -1742,7 +1743,6 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         orientation_mode: quack_agent::OrientationMode::Auto,
         orientation_sensor_available: true,
         ha_status: "Connected".into(),
-        youtube_status: "TV code".into(),
         calendar_status: "Linked".into(),
         airplay_status: "HLS ready".into(),
         revision: 4,

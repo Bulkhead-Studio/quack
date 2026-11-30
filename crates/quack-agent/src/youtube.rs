@@ -13,6 +13,7 @@
 //!   and `media.stop` stops both Sounds and YouTube.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,9 +28,6 @@ pub const DEFAULT_GOOGLE_DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/
 pub const DEFAULT_GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const YOUTUBE_DEVICE_SCOPES: &str = "https://www.googleapis.com/auth/youtube.readonly";
 pub const YOUTUBE_TV_URL: &str = "https://www.youtube.com/tv";
-/// Official YouTube mobile-app Universal Link for TV linking (`youtube.com/pair`), avoiding
-/// `youtube.com/tv` which mobile YouTube apps reject as unsupported.
-pub const YOUTUBE_PAIR_URL: &str = "https://www.youtube.com/pair";
 pub const DEFAULT_YOUTUBE_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Off-the-shelf Linux TV viewer backend reused by Quack (no custom video player).
@@ -436,6 +434,7 @@ pub struct YouTubeService {
     provider: Arc<dyn YouTubeCatalogProvider>,
     viewer_backend: YouTubeViewerBackend,
     playback: Mutex<YouTubePlaybackState>,
+    stop_revision: AtomicU64,
     last_results: Mutex<Vec<YouTubeVideo>>,
     device_link: Mutex<DeviceLink>,
     device_flow_cfg: Option<YouTubeDeviceFlowConfig>,
@@ -473,6 +472,7 @@ impl YouTubeService {
             provider,
             viewer_backend,
             playback: Mutex::new(initial_pb),
+            stop_revision: AtomicU64::new(0),
             last_results: Mutex::new(Vec::new()),
             device_link: Mutex::new(DeviceLink {
                 state: YouTubeLinkState::Unlinked,
@@ -508,17 +508,8 @@ impl YouTubeService {
         pb.clone()
     }
 
-    /// Start the local WPE viewer from a validated YouTube DIAL receiver URL.
-    pub fn open_dial(&self, url: String) {
-        if self.viewer_backend == YouTubeViewerBackend::WpeTv
-            && (url == YOUTUBE_TV_URL || url.starts_with("https://www.youtube.com/tv#/"))
-        {
-            *self.playback.lock().unwrap() = YouTubePlaybackState {
-                status: YouTubeStatus::Browsing,
-                viewer_url: Some(url),
-                ..Default::default()
-            };
-        }
+    pub fn stop_revision(&self) -> u64 {
+        self.stop_revision.load(Ordering::Relaxed)
     }
 
     pub fn playback_state(&self) -> YouTubePlaybackState {
@@ -529,18 +520,6 @@ impl YouTubeService {
         let mut link = self.device_link.lock().unwrap();
         link.expire(now_unix());
         link.state.clone()
-    }
-
-    /// QR target for active device authorization, or YouTube's mobile TV-link Universal Link while unlinked.
-    /// Display the pending user code separately so the user can enter it on the verification page.
-    pub fn pairing_qr_url(&self) -> Option<String> {
-        match self.link_state() {
-            YouTubeLinkState::PendingCode {
-                verification_url, ..
-            } => Some(verification_url),
-            YouTubeLinkState::Unlinked => Some(YOUTUBE_PAIR_URL.into()),
-            YouTubeLinkState::Linked { .. } => None,
-        }
     }
 
     /// Start OAuth when configured. Otherwise the viewer can use YouTube TV's native pairing.
@@ -836,6 +815,7 @@ impl YouTubeService {
             }
             "stop" => {
                 *pb = YouTubePlaybackState::default();
+                self.stop_revision.fetch_add(1, Ordering::Relaxed);
             }
             other => {
                 return Err(format!(
@@ -850,6 +830,7 @@ impl YouTubeService {
     /// Returns `true` if a video was playing or paused.
     pub fn stop(&self) -> bool {
         let mut pb = self.playback.lock().unwrap();
+        self.stop_revision.fetch_add(1, Ordering::Relaxed);
         let was_active = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
         if pb.status != YouTubeStatus::Idle {
             *pb = YouTubePlaybackState::default();
@@ -917,9 +898,9 @@ mod tests {
     }
 
     #[test]
-    fn pairing_qr_tracks_pending_expired_and_linked_state() {
+    fn pairing_tracks_pending_expired_and_linked_state() {
         let yt = YouTubeService::with_fixture();
-        assert_eq!(yt.pairing_qr_url().as_deref(), Some(YOUTUBE_PAIR_URL));
+        assert_eq!(yt.link_state(), YouTubeLinkState::Unlinked);
 
         let pending = YouTubeLinkState::PendingCode {
             user_code: "TEST-PAIR".into(),
@@ -927,12 +908,9 @@ mod tests {
             expires_at_unix: now_unix() + 60,
         };
         yt.device_link.lock().unwrap().state = pending.clone();
-        assert_eq!(
-            yt.pairing_qr_url().as_deref(),
-            Some("https://www.google.com/device")
-        );
+        assert_eq!(yt.link_state(), pending);
         assert_eq!(yt.cancel_pairing(), YouTubeLinkState::Unlinked);
-        assert_eq!(yt.pairing_qr_url().as_deref(), Some(YOUTUBE_PAIR_URL));
+        assert_eq!(yt.link_state(), YouTubeLinkState::Unlinked);
 
         yt.device_link.lock().unwrap().state = pending;
         if let YouTubeLinkState::PendingCode {
@@ -941,7 +919,6 @@ mod tests {
         {
             *expires_at_unix = now_unix();
         }
-        assert_eq!(yt.pairing_qr_url().as_deref(), Some(YOUTUBE_PAIR_URL));
         assert_eq!(yt.link_state(), YouTubeLinkState::Unlinked);
 
         let linked = YouTubeLinkState::Linked {
@@ -949,12 +926,11 @@ mod tests {
         };
         yt.device_link.lock().unwrap().state = linked.clone();
         assert_eq!(yt.cancel_pairing(), linked);
-        assert_eq!(yt.pairing_qr_url(), None);
         assert_eq!(yt.unlink(), YouTubeLinkState::Unlinked);
     }
 
     #[test]
-    fn pairing_qr_falls_back_to_an_encoded_google_device_url() {
+    fn device_verification_falls_back_to_an_encoded_google_device_url() {
         assert_eq!(
             device_verification_url(&serde_json::json!({}), "aB+Z &"),
             "https://www.google.com/device?user_code=aB%2BZ+%26"
@@ -969,13 +945,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_pairing_without_oauth_uses_youtube_pair_link() {
+    async fn start_pairing_without_oauth_keeps_service_unlinked() {
         let yt = YouTubeService::with_fixture();
         assert_eq!(
             yt.start_pairing().await.unwrap(),
             YouTubeLinkState::Unlinked
         );
-        assert_eq!(yt.pairing_qr_url().as_deref(), Some(YOUTUBE_PAIR_URL));
+        assert_eq!(yt.link_state(), YouTubeLinkState::Unlinked);
     }
 
     #[tokio::test]
@@ -1002,7 +978,19 @@ mod tests {
             socket.write_all(reply.as_bytes()).await.unwrap();
         });
         assert_eq!(result.unwrap(), YouTubeLinkState::Unlinked);
-        assert_eq!(yt.pairing_qr_url().as_deref(), Some(YOUTUBE_PAIR_URL));
+        assert_eq!(yt.link_state(), YouTubeLinkState::Unlinked);
+    }
+
+    #[test]
+    fn stop_intents_reach_the_receiver_even_without_local_playback() {
+        let yt = YouTubeService::with_fixture();
+        assert_eq!(yt.stop_revision(), 0);
+        assert!(!yt.stop());
+        assert_eq!(yt.stop_revision(), 1);
+        assert!(yt.control("pause", None).is_err());
+        assert_eq!(yt.stop_revision(), 1);
+        assert_eq!(yt.control("stop", None).unwrap().status, YouTubeStatus::Idle);
+        assert_eq!(yt.stop_revision(), 2);
     }
 
     #[tokio::test]

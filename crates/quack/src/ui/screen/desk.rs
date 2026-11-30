@@ -604,6 +604,17 @@ impl<S: Screen> Ui<S> {
             .as_ref()
             .filter(|_| self.screen.get_page() != crate::ui::mirror::PAGE)
             .map(|i| crate::ui::mirror::card(l.text("mirror"), l.text("mirror_back"), i));
+        let youtube = self.screen.get_youtube_receiver_active().then(|| {
+            let name = self.screen.get_youtube_dial_name();
+            (
+                "YouTube on TV".to_string(),
+                if name.is_empty() {
+                    l.text("mirror_back").to_string()
+                } else {
+                    format!("{name} · {}", l.text("mirror_back"))
+                },
+            )
+        });
         let ready = d.setup_ready.then(|| (w("ready_title"), w("ready_text")));
         // A house command that went through, after its pop-up: the first card.
         let done = {
@@ -614,20 +625,23 @@ impl<S: Screen> Ui<S> {
                 (name.to_string(), state.to_string(), c.undo)
             })
         };
-        let alive = Alive {
-            done,
-            status: offline.then(|| (w("offline_title"), w("offline_text"))),
-            setup,
-            ready,
-            mirror,
-            alarm,
-            upcoming: None,
-            shopping: None,
-            messages: &reminders,
-            ha: &ha_cards,
-            timers: &timers,
+        let music = if self.opts.quack_managed_character && self.screen.get_music_active() {
+            d.mirror.is_none().then(|| {
+                let title = self.screen.get_music_title();
+                let artist = self.screen.get_music_artist();
+                let source = self.screen.get_music_source();
+                let detail = if artist.is_empty() {
+                    source
+                } else if source.is_empty() {
+                    artist
+                } else {
+                    format!("{artist} · {source}")
+                };
+                (title, detail, !self.screen.get_music_paused())
+            })
+        } else {
             // The sound of a mirrored screen is not music: no card for it.
-            music: d.music.as_ref().filter(|_| d.mirror.is_none()).map(|m| {
+            d.music.as_ref().filter(|_| d.mirror.is_none()).map(|m| {
                 (
                     m.title.clone(),
                     if m.artist.is_empty() {
@@ -635,9 +649,24 @@ impl<S: Screen> Ui<S> {
                     } else {
                         format!("{} · {}", m.artist, m.source)
                     },
-                    true,
+                    !d.music_paused,
                 )
-            }),
+            })
+        };
+        let alive = Alive {
+            done,
+            status: offline.then(|| (w("offline_title"), w("offline_text"))),
+            setup,
+            ready,
+            mirror,
+            youtube,
+            alarm,
+            upcoming: None,
+            shopping: None,
+            messages: &reminders,
+            ha: &ha_cards,
+            timers: &timers,
+            music,
             answer: d
                 .last_answer
                 .as_ref()

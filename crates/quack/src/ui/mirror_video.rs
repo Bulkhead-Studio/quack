@@ -352,14 +352,14 @@ impl Mirror {
         self.frames == 0 && self.started.is_some_and(|t| t.elapsed() > after)
     }
 
-    /// Mirroring is on: connect (again every 200 ms until UxPlay's sink listens), take the
+    /// Mirroring is on: connect (again every 20 ms until UxPlay's sink listens), take the
     /// waiting frames; the newest one converted (its image, width and height), if any. Call it
     /// often (every UI tick).
     pub fn poll(&mut self) -> Option<(slint::Image, u32, u32)> {
         if self.sock.is_none() {
             if self
                 .last_try
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(200))
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(20))
             {
                 return None;
             }

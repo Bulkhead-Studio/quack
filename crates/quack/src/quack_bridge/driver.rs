@@ -35,15 +35,15 @@ pub struct QuackUiDriver {
     pub(super) camera_wall_open: bool,
     #[cfg(target_os = "linux")]
     pub(super) camera_wall: Option<crate::cameras::CameraWallFeed>,
-    pub(super) youtube_qr: Option<(String, Image)>,
-    pub(super) last_youtube_viewer_url: Option<String>,
+    pub(super) last_youtube_stop_revision: u64,
     pub(super) quack_music_active: bool,
-    pub(super) last_music_key: Option<(String, String, String, String, bool)>,
-    pub(super) last_music_cover_url: Option<String>,
+    pub(super) last_music_key: Option<(MusicView, bool, String)>,
+    pub(super) last_music_artwork: Option<super::media::MusicArtwork>,
     pub(super) music_cover: Option<Image>,
     pub(super) music_cover_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
     pub(super) music_cover_dirty: bool,
-    pub(super) last_lyrics_track: Option<(String, String)>,
+    pub(super) last_lyrics_track: Option<super::media::LyricsTrack>,
+    pub(super) music_lyrics_rx: Option<tokio::sync::oneshot::Receiver<Option<SyncedLyrics>>>,
     pub(super) gathering_loader: Option<GatheringSpriteLoader>,
     pub(super) family_sprites: Vec<crate::ui::FamilySpriteView>,
     pub(super) gathering_exit: Option<Instant>,
@@ -175,15 +175,15 @@ impl QuackUiDriver {
             camera_wall_open: false,
             #[cfg(target_os = "linux")]
             camera_wall: None,
-            youtube_qr: None,
-            last_youtube_viewer_url: None,
+            last_youtube_stop_revision: 0,
             quack_music_active: false,
             last_music_key: None,
-            last_music_cover_url: None,
+            last_music_artwork: None,
             music_cover: None,
             music_cover_rx: None,
             music_cover_dirty: false,
             last_lyrics_track: None,
+            music_lyrics_rx: None,
             gathering_loader: GatheringSpriteLoader::new(presence::SPRITE_CACHE_BUDGET_BYTES)
                 .map_err(|err| log::warn!("gathering sprites: {err}"))
                 .ok(),
@@ -534,6 +534,7 @@ impl QuackUiDriver {
         self.projected_settings = Some(self.controller.runtime.ctx.settings.get());
         self.prepare_sound();
         self.project_music(screen);
+        self.project_youtube(screen);
         self.controller.sync_runtime_to_screen_with_thumbs(
             screen,
             self.switcher.as_mut(),
@@ -544,7 +545,6 @@ impl QuackUiDriver {
             true,
         );
         self.project_gathering(screen);
-        self.project_youtube(screen);
         self.project_home_if_changed(screen);
         if let Some(camera) = &self.controller.camera {
             screen.set_camera_privacy(&camera.snapshot());

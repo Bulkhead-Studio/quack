@@ -223,6 +223,8 @@ fi
 WEB_AVAILABLE=no WEB_WHY=
 if [ ! -x "$HERE/opt/quack-web" ]; then
     WEB_WHY="the bundle has no web helper"
+elif [ ! -f "$HERE/opt/web-gstreamer/libgstquackaudio.so" ]; then
+    WEB_WHY="the bundle has no web audio plugin"
 elif ! installed libwpewebkit-2.0-1; then
     WEB_WHY="WPE WebKit is not installed (thinksmart-view-debian built with WEB=1)"
 elif ! dpkg --compare-versions "$(pkg_version libwpewebkit-2.0-1)" ge "$WPE_MIN"; then
@@ -320,6 +322,11 @@ if [ "$AIRPLAY" = yes ]; then
             warn "AirPlay: $p missing, gstreamer1.0-plugins-bad (~210 MB) will be installed; thinksmart-view-debian's gstreamer1.0-plugins-bad-airplay .deb is the small way"
             break
         fi
+    done
+fi
+if [ "$WEB_AVAILABLE" = yes ]; then
+    for p in gstreamer1.0-plugins-base gstreamer1.0-plugins-good; do
+        installed "$p" || MISSING="$MISSING $p"
     done
 fi
 if [ -n "$MISSING" ]; then
@@ -421,6 +428,8 @@ fi
 put "$HERE/opt/airplay/uxplay" "$PREFIX/airplay/uxplay" 0755
 if [ "$WEB_AVAILABLE" = yes ]; then
     put "$HERE/opt/quack-web" "$PREFIX/quack-web" 0755
+    run install -d -m 0755 "$PREFIX/web-gstreamer"
+    put "$HERE/opt/web-gstreamer/libgstquackaudio.so" "$PREFIX/web-gstreamer/libgstquackaudio.so" 0644
 fi
 tree "$HERE/opt/characters" "$PREFIX/characters"
 for kit in "$HERE"/opt/characters/*; do

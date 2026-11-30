@@ -73,14 +73,25 @@ pub fn apply_librespot_event(
         }
         "session_disconnected" => {
             *last_user.lock().unwrap() = None;
-            let _ = music.stop_local();
+            let _ = music.stop_receiver(provider_id);
         }
         "track_changed" | "playing" | "paused" | "seeked" | "position_correction" => {
-            let playing = matches!(
-                ev.event.as_str(),
-                "playing" | "track_changed" | "seeked" | "position_correction"
-            );
             let cur = music.now_playing();
+            let same_provider = cur.active_provider_id.as_deref() == Some(provider_id);
+            if !same_provider && !matches!(ev.event.as_str(), "playing" | "track_changed") {
+                return;
+            }
+            let playing = match ev.event.as_str() {
+                "playing" => true,
+                "paused" => false,
+                "track_changed" => !same_provider || !cur.paused,
+                _ => cur.playing,
+            };
+            let cur = if same_provider && ev.event != "track_changed" {
+                cur
+            } else {
+                Default::default()
+            };
             let title = ev.name.as_deref().unwrap_or(&cur.title);
             let joined_artists = ev.artists.as_deref().map(|raw| {
                 raw.lines()
@@ -117,7 +128,7 @@ pub fn apply_librespot_event(
             );
         }
         "stopped" => {
-            let _ = music.stop_local();
+            let _ = music.stop_receiver(provider_id);
         }
         _ => {}
     }
@@ -625,6 +636,67 @@ mod tests {
         assert_eq!(np.artist, "Muse");
         assert_eq!(np.active_account_name.as_deref(), Some("Alice"));
         assert_eq!(np.clock_confidence, ClockConfidence::Exact);
+    }
+
+    #[test]
+    fn paused_receiver_keeps_paused_on_track_change_and_cannot_stop_another_provider() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let service = MusicService::from_config(&MusicConfig::default(), state_dir.path()).unwrap();
+        let user = Mutex::new(None);
+        let update = |event: &str, name: Option<&str>, covers: Option<&str>| LibrespotEvent {
+            event: event.into(),
+            user_name: None,
+            name: name.map(String::from),
+            artists: None,
+            album: None,
+            covers: covers.map(String::from),
+            position_ms: None,
+            duration_ms: None,
+        };
+        apply_librespot_event(
+            &service,
+            "spotify",
+            &update("playing", Some("First"), Some("https://example.com/a.png")),
+            &user,
+        );
+        apply_librespot_event(&service, "spotify", &update("paused", None, None), &user);
+        apply_librespot_event(
+            &service,
+            "spotify",
+            &update("track_changed", Some("Second"), None),
+            &user,
+        );
+        let now = service.now_playing();
+        assert!(now.paused);
+        assert_eq!(now.title, "Second");
+        assert!(now.cover_url.is_none());
+
+        service.ingest_receiver_state(
+            "radio",
+            MusicProviderKind::HttpPlugin,
+            "Radio",
+            "Hour",
+            "",
+            None,
+            None,
+            true,
+            0,
+            None,
+            0,
+            ClockConfidence::Unsynced,
+            None,
+        );
+        apply_librespot_event(
+            &service,
+            "spotify",
+            &update("session_disconnected", None, None),
+            &user,
+        );
+        assert!(service.now_playing().playing);
+        assert_eq!(
+            service.now_playing().active_provider_id.as_deref(),
+            Some("radio")
+        );
     }
 
     #[test]

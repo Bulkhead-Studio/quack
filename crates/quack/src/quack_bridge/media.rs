@@ -6,7 +6,62 @@
 
 use super::*;
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum MusicArtwork {
+    AirPlay(PathBuf, Option<Instant>),
+    Url { provider: String, url: String },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct LyricsTrack {
+    pub(super) owner: String,
+    pub(super) title: String,
+    pub(super) artist: String,
+    pub(super) album: String,
+}
+
+struct MusicSnapshot {
+    view: MusicView,
+    paused: bool,
+    target: String,
+    artwork: Option<MusicArtwork>,
+    lyrics_track: Option<LyricsTrack>,
+    position: Option<u64>,
+}
+
 impl QuackApplianceController {
+    pub(crate) fn set_airplay_music(&self, music: Option<crate::airplay::NowPlaying>) {
+        *self.airplay_music.lock().unwrap() = music;
+        self.mark_ui_dirty();
+    }
+
+    pub(crate) fn stop_local_music(&self) {
+        self.runtime.ctx.music.stop_local();
+        *self.active_lyrics.lock().unwrap() = None;
+        self.mark_ui_dirty();
+    }
+
+    pub(crate) fn touch_music_provider(
+        &self,
+        provider_id: String,
+        action: quack_agent::music::MusicTransportAction,
+    ) {
+        let music = Arc::clone(&self.runtime.ctx.music);
+        let dirty = self.ui_dirty.clone();
+        if action == quack_agent::music::MusicTransportAction::Stop {
+            *self.active_lyrics.lock().unwrap() = None;
+        }
+        self.tokio_rt.spawn(async move {
+            if let Err(err) = music.control_now_playing(&provider_id, action).await {
+                log::debug!("music transport: {err}");
+            }
+            if action == quack_agent::music::MusicTransportAction::Stop {
+                music.stop_local();
+            }
+            dirty.mark();
+        });
+    }
+
     pub(super) fn project_sound_library(
         screen: &impl Screen,
         packs: Vec<SoundPackEntry>,
@@ -156,110 +211,195 @@ impl QuackUiDriver {
 
     pub(super) fn project_music(&mut self, screen: &impl Screen) {
         use quack_agent::music::MusicProviderKind;
-        let np = self.controller.runtime.ctx.music.now_playing();
-        let active = (np.playing || np.paused)
-            && !np.title.is_empty()
+        let airplay = self.controller.airplay_music.lock().unwrap().clone();
+        let provider = self.controller.runtime.ctx.music.now_playing();
+        let state = if let Some(airplay) =
+            airplay.filter(|session| session.is_audio_session() && !screen.get_mirror_active())
+        {
+            let position = airplay.position_ms();
+            let artwork = airplay
+                .cover
+                .map(|path| MusicArtwork::AirPlay(path, airplay.cover_at));
+            let lyrics_track =
+                if position.is_some() && !airplay.title.is_empty() && !airplay.artist.is_empty() {
+                    Some(LyricsTrack {
+                        owner: format!("airplay:{}", airplay.source),
+                        title: airplay.title.clone(),
+                        artist: airplay.artist.clone(),
+                        album: airplay.album.clone(),
+                    })
+                } else {
+                    None
+                };
+            Some(MusicSnapshot {
+                view: MusicView {
+                    title: if airplay.title.is_empty() {
+                        "Now Playing".into()
+                    } else {
+                        airplay.title
+                    },
+                    artist: airplay.artist,
+                    album: airplay.album,
+                    source: if airplay.source.is_empty() {
+                        "AirPlay".into()
+                    } else {
+                        format!("AirPlay · {}", airplay.source)
+                    },
+                },
+                paused: !airplay.playing,
+                target: "airplay".into(),
+                artwork,
+                lyrics_track,
+                position,
+            })
+        } else if (provider.playing || provider.paused)
+            && !provider.title.is_empty()
             && matches!(
-                np.provider_kind,
+                provider.provider_kind,
                 Some(MusicProviderKind::Spotify | MusicProviderKind::HttpPlugin)
-            );
-        if !active {
+            )
+        {
+            let source = match provider
+                .active_account_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+            {
+                Some(account) => format!("{} · {account}", provider.source_label),
+                None => provider.source_label,
+            };
+            let album = provider.album.unwrap_or_default();
+            let provider_id = provider.active_provider_id.unwrap_or_default();
+            let target = if provider.provider_kind == Some(MusicProviderKind::HttpPlugin) {
+                format!("provider:{provider_id}")
+            } else {
+                String::new()
+            };
+            let lyrics_track = Some(LyricsTrack {
+                owner: format!("provider:{provider_id}"),
+                title: provider.title.clone(),
+                artist: provider.artist.clone(),
+                album: album.clone(),
+            });
+            Some(MusicSnapshot {
+                view: MusicView {
+                    title: provider.title,
+                    artist: provider.artist,
+                    album,
+                    source,
+                },
+                paused: provider.paused,
+                target,
+                artwork: provider.cover_url.map(|url| MusicArtwork::Url {
+                    provider: provider_id,
+                    url,
+                }),
+                lyrics_track,
+                position: Some(provider.position_ms),
+            })
+        } else {
+            None
+        };
+        let Some(MusicSnapshot {
+            view,
+            paused,
+            target,
+            artwork,
+            lyrics_track,
+            position,
+        }) = state
+        else {
             if self.quack_music_active {
                 self.quack_music_active = false;
                 self.last_music_key = None;
-                self.last_music_cover_url = None;
+                self.last_music_artwork = None;
                 self.music_cover = None;
                 self.music_cover_rx = None;
                 self.music_cover_dirty = false;
                 self.last_lyrics_track = None;
+                self.music_lyrics_rx = None;
                 *self.controller.active_lyrics.lock().unwrap() = None;
                 screen.set_music(None);
                 screen.set_music_cover(None, false);
+                screen.set_music_control_target("");
+                screen.set_music_lyrics_open(false);
+                screen.set_music_lyrics("", "", "", "");
             }
             return;
-        }
-
-        self.quack_music_active = true;
-        if let Some(ref mut lyr) = *self.controller.active_lyrics.lock().unwrap() {
-            lyr.position_ms = np.position_ms;
-        }
-
-        let source = match np
-            .active_account_name
-            .as_deref()
-            .filter(|name| !name.is_empty())
-        {
-            Some(account) => format!("{} · {account}", np.source_label),
-            None => np.source_label.clone(),
         };
-        let album = np.album.clone().unwrap_or_default();
-        let key = (
-            np.title.clone(),
-            np.artist.clone(),
-            album.clone(),
-            source.clone(),
-            np.paused,
-        );
-
-        let track_key = (np.title.clone(), np.artist.clone());
-        if self.last_lyrics_track.as_ref() != Some(&track_key) {
-            self.last_lyrics_track = Some(track_key);
+        self.quack_music_active = true;
+        if self.last_lyrics_track != lyrics_track {
+            self.music_lyrics_rx = None;
             *self.controller.active_lyrics.lock().unwrap() = None;
-            let artist = np.artist.clone();
-            let title = np.title.clone();
-            let initial_pos = np.position_ms;
-            let controller = Arc::clone(&self.controller);
-            self.controller.tokio_rt.spawn(async move {
-                if let Ok(Some(lyrics)) =
-                    quack_agent::lyrics::fetch_synced_lyrics(None, &artist, &title).await
-                {
-                    let cur = controller.runtime.ctx.music.now_playing();
-                    if cur.title == title && cur.artist == artist {
-                        *controller.active_lyrics.lock().unwrap() = Some(ActiveLyricsState {
-                            lyrics,
-                            position_ms: cur.position_ms.max(initial_pos),
-                        });
-                        controller.mark_ui_dirty();
+            self.last_lyrics_track = lyrics_track;
+            if let Some(LyricsTrack { title, artist, .. }) = self.last_lyrics_track.clone() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.music_lyrics_rx = Some(rx);
+                let dirty = self.controller.ui_dirty.clone();
+                self.controller.tokio_rt.spawn(async move {
+                    let lyrics = quack_agent::lyrics::fetch_synced_lyrics(None, &artist, &title)
+                        .await
+                        .ok()
+                        .flatten();
+                    if tx.send(lyrics).is_ok() {
+                        dirty.mark();
                     }
-                }
-            });
+                });
+            }
+        }
+        if let Some(position_ms) = position {
+            let mut current = self.controller.active_lyrics.lock().unwrap();
+            if let Some(rx) = &mut self.music_lyrics_rx
+                && let Ok(lyrics) = rx.try_recv()
+            {
+                self.music_lyrics_rx = None;
+                *current = lyrics.map(|lyrics| ActiveLyricsState {
+                    lyrics,
+                    position_ms,
+                });
+            }
+            if let Some(lyrics) = current.as_mut() {
+                lyrics.position_ms = position_ms;
+            }
         }
 
-        if self.last_music_cover_url != np.cover_url {
-            self.last_music_cover_url = np.cover_url.clone();
+        if self.last_music_artwork != artwork {
+            self.last_music_artwork = artwork.clone();
             self.music_cover = None;
             self.music_cover_rx = None;
             self.music_cover_dirty = true;
-            if let Some(url) = np.cover_url.clone() {
+            if let Some(artwork) = artwork {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.music_cover_rx = Some(rx);
+                let dirty = self.controller.ui_dirty.clone();
                 self.controller.tokio_rt.spawn(async move {
-                    let bytes = quack_agent::music::fetch_cover_art_bytes(&url).await;
-                    let decoded = match bytes {
-                        Some(raw) => tokio::task::spawn_blocking(move || {
-                            decode_image_bytes(&raw, Some((320, 320)))
-                        })
-                        .await
-                        .ok()
-                        .flatten(),
-                        None => None,
+                    let decoded = match artwork {
+                        MusicArtwork::AirPlay(path, _) => tokio::task::spawn_blocking(move || {
+                            decode_pack_image(&path, (320, 320))
+                        }).await.ok().flatten(),
+                        MusicArtwork::Url { url, .. } => {
+                            match quack_agent::music::fetch_cover_art_bytes(&url).await {
+                                Some(raw) => tokio::task::spawn_blocking(move || {
+                                    decode_image_bytes(&raw, Some((320, 320)))
+                                }).await.ok().flatten(),
+                                None => None,
+                            }
+                        }
                     };
-                    let _ = tx.send(decoded);
+                    if tx.send(decoded).is_ok() {
+                        dirty.mark();
+                    }
                 });
             }
         }
 
+        let key = (view, paused, target);
         if self.last_music_key.as_ref() != Some(&key) || self.music_cover_dirty {
-            self.last_music_key = Some(key);
             self.music_cover_dirty = false;
             screen.set_music_layout(2);
-            screen.set_music(Some(&MusicView {
-                title: np.title,
-                artist: np.artist,
-                album,
-                source,
-            }));
-            screen.set_music_cover(self.music_cover.clone(), np.paused);
+            screen.set_music(Some(&key.0));
+            screen.set_music_cover(self.music_cover.clone(), paused);
+            screen.set_music_control_target(&key.2);
+            self.last_music_key = Some(key);
         }
     }
 
@@ -320,33 +460,20 @@ impl QuackUiDriver {
     }
 
     pub(super) fn project_youtube(&mut self, screen: &impl Screen) {
-        let yt = &self.controller.runtime.ctx.youtube;
-        let qr_url = screen
-            .youtube_link_open()
-            .then(|| yt.pairing_qr_url())
-            .flatten();
-        if self.youtube_qr.as_ref().map(|(url, _)| url) != qr_url.as_ref() {
-            self.youtube_qr = qr_url.map(|url| {
-                let image = crate::ui::screen::qr_image(&url).unwrap_or_default();
-                (url, image)
-            });
-            match &self.youtube_qr {
-                Some((url, image)) => screen.set_youtube_link(url, image.clone()),
-                None => screen.set_youtube_link("", Image::default()),
-            }
+        let youtube = &self.controller.runtime.ctx.youtube;
+        let revision = youtube.stop_revision();
+        if revision != self.last_youtube_stop_revision {
+            self.last_youtube_stop_revision = revision;
+            self.controller.stop_youtube_receiver();
         }
-        let playback = yt.playback_state();
-        if playback.viewer_url != self.last_youtube_viewer_url {
-            self.last_youtube_viewer_url = playback.viewer_url.clone();
-            if playback.viewer_url.is_none()
-                && let Some(server) = self.controller.dial.lock().unwrap().as_ref()
-            {
-                server.mark_youtube_stopped();
-            }
-            // WPE YouTube TV web viewer is retired in favor of native playback; ensure any stale
-            // webview instance stays closed.
-            crate::ui::webview::request_close_youtube();
+        let helper_online = youtube.viewer_backend() == YouTubeViewerBackend::WpeTv
+            && crate::ui::webview::youtube_available();
+        let dial = self.controller.dial.lock().unwrap();
+        if let Some(server) = dial.as_ref().filter(|_| !helper_online) {
+            server.mark_youtube_stopped();
         }
+        screen.set_youtube_receiver_available(helper_online, dial.is_some() && helper_online);
+        screen.set_youtube_receiver_active(crate::ui::webview::youtube_active());
     }
 
     pub(super) fn prepare_sound(&mut self) {
