@@ -515,6 +515,7 @@ pub struct QuackRuntimeConfig {
     pub system2_config: System2Config,
     pub canvas_dir: Option<PathBuf>,
     pub weather: WeatherConfig,
+    pub(crate) voice_memory_helper: Option<PathBuf>,
 }
 
 impl QuackRuntimeConfig {
@@ -546,6 +547,7 @@ impl QuackRuntimeConfig {
             system2_config: System2Config::default(),
             canvas_dir: None,
             weather: WeatherConfig::default(),
+            voice_memory_helper: None,
         }
     }
 }
@@ -851,7 +853,14 @@ impl QuackRuntime {
 
         let runtime_ctx = Arc::new(RuntimeContext {
             speaker_volume: Default::default(),
-            voice_memory: crate::voice_memory::VoiceMemory::for_runtime(&cfg.data_dir, Arc::clone(&system2)),
+            voice_memory: match cfg.voice_memory_helper {
+                Some(ref helper) => {
+                    crate::voice_memory::VoiceMemory::new(&cfg.data_dir, helper, None)
+                }
+                None => {
+                    crate::voice_memory::VoiceMemory::for_runtime(&cfg.data_dir, Arc::clone(&system2))
+                }
+            },
             data_dir: cfg.data_dir,
             settings,
             timers,
@@ -1197,6 +1206,13 @@ impl QuackRuntime {
         };
         let lead_character = settings.effective_lead_character_id().to_string();
         let lead_character_persona = self.ctx.characters.load_persona(&lead_character);
+        let voice_memory_mode = if self.ctx.voice_memory.enabled() {
+            Some("personal".to_string())
+        } else if self.ctx.voice_memory.room_listening() {
+            Some("room".to_string())
+        } else {
+            None
+        };
         let snap = PromptContextSnapshot {
             local_time: Local::now().to_rfc3339(),
             active_app: settings.active_app,
@@ -1218,6 +1234,7 @@ impl QuackRuntime {
             active_canvas,
             locale: self.ctx.locale(),
             wake_language_hint: wake_language_hint.map(String::from),
+            voice_memory_mode,
         };
         self.ctx
             .prompts

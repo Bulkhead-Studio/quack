@@ -142,7 +142,7 @@ impl VoiceMemory {
         Self::new(dir, Path::new(HELPER), Some(router))
     }
 
-    fn new(dir: &Path, helper: &Path, _reasoning: Option<Arc<System2Router>>) -> Arc<Self> {
+    pub(crate) fn new(dir: &Path, helper: &Path, _reasoning: Option<Arc<System2Router>>) -> Arc<Self> {
         let service = Arc::new(Self {
             dir: dir.to_owned(),
             helper: helper.to_owned(),
@@ -880,7 +880,7 @@ impl VoiceMemoryRequest {
         }
     }
 
-    async fn embedding(&self) -> Option<SpeakerEmbedding> {
+    pub(crate) async fn embedding(&self) -> Option<SpeakerEmbedding> {
         if !self.active() {
             return None;
         }
@@ -963,7 +963,7 @@ impl VoiceMemoryRequest {
         self.finalize(heard);
     }
 
-    fn finalize(self: &Arc<Self>, heard: &str) -> Option<tokio::task::JoinHandle<()>> {
+    pub(crate) fn finalize(self: &Arc<Self>, heard: &str) -> Option<tokio::task::JoinHandle<()>> {
         if !self.enabled()
             || !self.active()
             || self.finished.swap(true, Ordering::AcqRel)
@@ -1347,11 +1347,21 @@ tokio::task_local! {
 
 pub(crate) fn definition() -> ToolDefinition {
     ToolDefinition::new("memory")
-        .with_description("Use plays for requested songs, variety to avoid repeats. Personal notes require phone approval. Save Hebrew summaries with exact user evidence. Only explicit favorites.")
+        .with_description("Quiet opt-in memory: only call when asked. plays/variety for room history; personal notes need phone approval. Pass subject keywords in terms; Hebrew summary_he + exact user evidence on writes; remove_play uses source from plays.")
         .with_parameters(json!({"type":"object","required":["action"],"properties":{
             "action":{"type":"string","enum":["plays","remove_play","variety","recent","search","favorites","save","correct","forget"]},
             "shared":{"type":"boolean"},"terms":{"type":"array","items":{"type":"string"}},
             "day":{"type":"string","description":"YYYY-MM-DD for plays"},"summary_he":{"type":"string"},"evidence":{"type":"string"},"favorite":{"type":"boolean"}
+        }}))
+}
+
+pub(crate) fn room_definition() -> ToolDefinition {
+    ToolDefinition::new("memory")
+        .with_description("Shared room listening history only (personal notes are off): plays for songs played, variety to avoid repeats.")
+        .with_parameters(json!({"type":"object","required":["action"],"properties":{
+            "action":{"type":"string","enum":["plays","variety"]},
+            "terms":{"type":"array","items":{"type":"string"}},
+            "day":{"type":"string","description":"YYYY-MM-DD"}
         }}))
 }
 
@@ -1641,8 +1651,36 @@ impl VoiceMemoryRequest {
                     return Err("Quote the current correction.".into());
                 }
                 let source = q.terms.first().ok_or("Supply the exact play reference.")?;
+                let (target_scope, resolved_source) = if source
+                    .strip_prefix("play-")
+                    .is_some_and(|s| Uuid::parse_str(s).is_ok())
+                {
+                    (scope, source.clone())
+                } else {
+                    let mut target_scope = scope;
+                    let mut matches = notes.plays(scope, &q.terms, q.day).map_err(unavailable)?;
+                    if matches.is_empty() && !matches!(scope, NotebookScope::Household) {
+                        let room_matches = notes
+                            .plays(NotebookScope::Household, &q.terms, q.day)
+                            .map_err(unavailable)?;
+                        if !room_matches.is_empty() {
+                            target_scope = NotebookScope::Household;
+                            matches = room_matches;
+                        }
+                    }
+                    match matches.as_slice() {
+                        [] => return Ok(json!({"removed": false})),
+                        [only] => (target_scope, only.source.clone()),
+                        _ => {
+                            return Err(
+                                "Multiple matching plays; call plays first and supply the exact play reference."
+                                    .into(),
+                            );
+                        }
+                    }
+                };
                 let removed = notes
-                    .remove_play_with_gate(scope, source, commit_gate)
+                    .remove_play_with_gate(target_scope, &resolved_source, commit_gate)
                     .map_err(unavailable)?;
                 Ok(json!({"removed":removed}))
             }
@@ -2916,5 +2954,117 @@ mod tests {
         assert!(!reopened.enabled());
         assert!(!reopened.room_listening());
         std::fs::remove_file(&hard).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_play_resolves_single_unambiguous_play_and_rejects_ambiguous_or_non_play() {
+        let (_dir, service) = with_memory();
+        let router = System2Router::with_providers(vec![], 1, 1);
+        enroll_owner(&service, 1);
+
+        // Seed 1 unique room play, 2 ambiguous jazz room plays, and 1 personal favorite.
+        for (id, title, artist) in [
+            ("t1", "Yellow Submarine", "The Beatles"),
+            ("t2", "Evening Jazz One", "Quartet"),
+            ("t3", "Morning Jazz Two", "Quartet"),
+        ] {
+            let r = scoped_request(&service, 1);
+            r.played(&json!({
+                "track": {"track_id": id, "title": title, "artist": artist},
+                "dispatch": {"started": true}
+            }))
+            .await;
+        }
+        let save_req = scoped_request(&service, 1);
+        save_req.set_final_input("My favorite song is Blue Wave");
+        let approve_save = async {
+            loop {
+                if let Some(nonce) = service.private_request(TEST_OWNER) {
+                    service.private_decision(TEST_OWNER, &nonce, true).unwrap();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let (saved, ()) = tokio::join!(
+            save_req.call(
+                json!({
+                    "action": "save",
+                    "terms": ["Blue Wave"],
+                    "summary_he": "שיר אהוב: גל כחול",
+                    "evidence": "My favorite song is Blue Wave",
+                    "favorite": true
+                }),
+                &router
+            ),
+            approve_save
+        );
+        assert!(saved.unwrap()["saved"] == json!(true));
+
+        let req = scoped_request(&service, 1);
+        req.set_final_input("Remove Yellow Submarine or Jazz or Blue Wave from recent plays");
+        let approve = async {
+            loop {
+                if let Some(nonce) = service.private_request(TEST_OWNER) {
+                    service.private_decision(TEST_OWNER, &nonce, true).unwrap();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let (removed_unique, ()) = tokio::join!(
+            req.call(
+                json!({
+                    "action": "remove_play",
+                    "terms": ["Yellow Submarine"],
+                    "evidence": "Remove Yellow Submarine"
+                }),
+                &router
+            ),
+            approve
+        );
+        assert_eq!(removed_unique.unwrap()["removed"], json!(true));
+
+        // Ambiguous title matching 2 plays MUST error without deleting either.
+        let ambiguous = req
+            .call(
+                json!({
+                    "action": "remove_play",
+                    "terms": ["Jazz"],
+                    "evidence": "Remove Yellow Submarine or Jazz"
+                }),
+                &router
+            )
+            .await;
+        assert!(ambiguous.is_err());
+
+        // Non-play personal favorite MUST NOT be touched by remove_play.
+        let non_play = req
+            .call(
+                json!({
+                    "action": "remove_play",
+                    "terms": ["Blue Wave"],
+                    "evidence": "Blue Wave"
+                }),
+                &router
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_play["removed"], json!(false));
+
+        let favs = req
+            .call(json!({"action": "favorites"}), &router)
+            .await
+            .unwrap();
+        assert!(favs.to_string().contains("Blue Wave"));
+
+        let room_plays = scoped_request(&service, 1)
+            .call(json!({"action": "plays", "shared": true}), &router)
+            .await
+            .unwrap();
+        let text = room_plays.to_string();
+        assert!(!text.contains("Yellow Submarine"));
+        assert!(text.contains("Evening Jazz One"));
+        assert!(text.contains("Morning Jazz Two"));
     }
 }

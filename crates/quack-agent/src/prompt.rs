@@ -322,6 +322,9 @@ pub struct PromptContextSnapshot {
     /// Optional ISO-639-1 spoken language hint from the triggering wake word.
     #[serde(default)]
     pub wake_language_hint: Option<String>,
+    /// Active opt-in voice memory mode (`"room"` or `"personal"`), or `None` when off.
+    #[serde(default)]
+    pub voice_memory_mode: Option<String>,
 }
 
 /// Loads editable prompt files from disk and assembles the runtime system prompt.
@@ -428,6 +431,17 @@ impl PromptAssembler {
         out.push_str(rules.trim());
         out.push_str("\n- Use device_control(action=volume) for this speaker in any language or mixed-language request. Bare levels 1..10 are tenths; use mode=percent for explicit percentages. For up/down use count only for a specified number of steps. If the target or change is unclear, ask before acting. Report the returned state.");
         out.push_str("\n- Focus modes are Off, Do Not Disturb (quiet), and Sleep (quiet with a dim, still clock). Use `focus_get` to check Focus or `focus_set` to change it. Use `sleep` for bedtime or night mode.");
+        match snapshot.voice_memory_mode.as_deref() {
+            Some("room") => {
+                out.push_str("\n- Voice memory is in Room-only mode: shared room playback history IS ON (call `memory(action=\"plays\")` when asked what songs were played, and `memory(action=\"variety\")` to avoid repeats), while personal notes and favorites are OFF. Ignore `memory` on ordinary requests. Wait for tool results before confirming. Only if asked to save, remember, or read personal notes/preferences, never claim you saved them—reply in one short sentence that personal memory is turned off.");
+            }
+            Some("personal") => {
+                out.push_str("\n- Voice memory is quiet and effortless: ignore `memory` on ordinary home, timer, sound, direct-music, or casual chat turns; never volunteer stored notes unprompted or offer to save casual remarks.");
+                out.push_str("\n- Call `memory` when asked to remember, recall, list favorites, forget, remove a play, or check recent plays. When asked a personal question about a schedule, plan, or fact (e.g., \"when is my...\" / \"מתי יש לי...\") and `calendar_next` has no matching event or is unlinked, ALWAYS call `memory(action=\"search\")` with original + Hebrew keywords before saying you found nothing. Never say you saved, found, forgot, or removed anything until `memory` returns ok.");
+                out.push_str("\n- For `memory` calls: always include non-empty subject keywords in `terms` (original + Hebrew when helpful). On `save`/`correct`, pass Hebrew `summary_he`, exact user quote in `evidence`, and `favorite=true` only for explicit favorites. On `forget`, pass the subject in `terms` and exact user quote in `evidence`. On `remove_play`, pass the track title or returned `play-...` source in `terms[0]` and exact user quote in `evidence` (add `shared=true` for room plays). If `memory` returns a denial or error (such as speaker unknown or phone not approved), stop calling `memory` for this turn and reply in one brief sentence.");
+            }
+            _ => {}
+        }
         out.push_str("\n\n# Family Safety\n- This is a shared family countertop display used around children. Keep all spoken replies, stories, searches, and generated visuals/audio strictly family-safe (G/PG): never generate, describe, depict, or search for nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous/illegal instructions. If asked, decline calmly in one brief sentence.");
         out.push_str("\n\n# Live Device State\n");
         out.push_str(&format!(
@@ -551,6 +565,7 @@ mod tests {
             active_canvas: None,
             locale: LocaleConfig::default(),
             wake_language_hint: None,
+            voice_memory_mode: None,
         };
         assert!(!assembler.assemble(&snap, &mem, None).contains("# Household Memory"));
         let prompt = assembler.assemble(&snap, &mem, Some("duck"));
@@ -563,6 +578,19 @@ mod tests {
         assert!(prompt.contains("spoken_languages: English (en)"));
         assert!(!prompt.contains("Hebrew"), "OSS default locale must not hardcode Hebrew");
         assert!(!prompt.contains("Russian"), "OSS default locale must not hardcode Russian");
+        assert!(!prompt.contains("Voice memory is"), "default off mode must not inject memory rules");
+
+        let mut room_snap = snap.clone();
+        room_snap.voice_memory_mode = Some("room".into());
+        let room_prompt = assembler.assemble(&room_snap, &mem, None);
+        assert!(room_prompt.contains("Room-only mode"));
+        assert!(!room_prompt.contains("Hebrew"), "room-only mode must not hardcode Hebrew");
+
+        let mut personal_snap = snap.clone();
+        personal_snap.voice_memory_mode = Some("personal".into());
+        let personal_prompt = assembler.assemble(&personal_snap, &mem, None);
+        assert!(personal_prompt.contains("Voice memory is quiet and effortless"));
+        assert!(personal_prompt.contains("remove_play"));
 
         // Configured multilingual household locale + wake language hint renders dynamically.
         let mut multi = snap.clone();

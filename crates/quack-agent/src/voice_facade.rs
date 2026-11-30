@@ -370,8 +370,10 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
-    if runtime.ctx.voice_memory.room_listening() {
+    if runtime.ctx.voice_memory.enabled() {
         defs.push(crate::voice_memory::definition());
+    } else if runtime.ctx.voice_memory.room_listening() {
+        defs.push(crate::voice_memory::room_definition());
     }
     defs
 }
@@ -849,6 +851,7 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
         "canvas_interact" => Ok(("canvas.interact".into(), strip_confirmed(args))),
         "canvas_close" => Ok(("canvas.close".into(), json!({}))),
         "family" => Ok(("family".into(), strip_confirmed(args))),
+        "memory" => Ok(("memory".into(), strip_confirmed(args))),
         "conversation_end" => Ok(("conversation.end".into(), strip_confirmed(args))),
         other => Ok((other.to_string(), args)),
     }

@@ -26,6 +26,7 @@ pub mod home_ha;
 pub mod jobs;
 pub mod lyrics;
 pub mod mcp_server;
+pub mod memory_eval;
 pub mod music;
 pub mod notebook;
 pub mod pack_index;
