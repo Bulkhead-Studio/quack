@@ -134,33 +134,69 @@ def check_weather_details(client, dispatch, grab, portrait):
         target = next(e for e in elements() if e.get("role") == "Button"
                       and e.get("label", "").startswith(prefix))
         client.call("qa.act", action="tap", dispatch=dispatch, ref=target["ref"], settle_ms=160)
-        return target["label"]
 
     def visible(text):
         return any(e.get("role") == "Text" and text in e.get("label", "") for e in elements())
 
     size = (800, 1280) if portrait else (1280, 800)
     orientation = "portrait" if portrait else "landscape"
-    for prefix in ("Hourly forecast, ", "Daily forecast, "):
-        rows = [e["label"][len(prefix):] for e in elements()
+    def forecast_rows(prefix):
+        return [e["label"][len(prefix):] for e in elements()
                 if e.get("role") == "Button" and e.get("label", "").startswith(prefix)]
-        if len(rows) < 2:
-            raise RuntimeError(f"Need two {prefix}entries for touch replay")
-        tap(prefix + rows[0])
-        assert visible(rows[0] + "   "), "First forecast detail did not open"
-        tap("Next")
-        assert visible(rows[1] + "   "), "Next forecast detail did not open"
-        grab(f"weather-{orientation}-{prefix.split()[0].lower()}", annotate=False, expected_size=size)
-        tap("Previous")
-        assert visible(rows[0] + "   "), "Previous forecast detail did not return"
-        if prefix.startswith("Daily"):
-            y = size[1] // 2
-            client.call("qa.act", action="swipe", dispatch=dispatch,
-                        points=[[16, y], [224, y]], duration_ms=240, settle_ms=300)
-            assert client.call("qa.snapshot")["page"] == "weather"
-            assert not visible(rows[0] + "   "), "Back left forecast detail open"
-        else:
-            tap("Done")
+
+    day_prefix = "Daily forecast, "
+    days = forecast_rows(day_prefix)
+    assert len(days) >= 2, "Need two daily forecast entries for touch replay"
+
+    def daily_page(day):
+        tree = elements()
+        marker = next((e for e in tree if e.get("label") == "Daily forecast details"), None)
+        assert marker, f"Expected a full-screen daily forecast for {day}"
+        x, y, w, h = marker["bounds"]
+        assert abs(x) <= 1 and abs(y) <= 1 and abs(w - size[0]) <= 1 and abs(h - size[1]) <= 1, (
+            f"Daily forecast panel bounds {marker['bounds']} do not fill {size}"
+        )
+        assert any(e.get("role") == "Text" and e.get("label") == day and e["bounds"][3] >= 48
+                   for e in tree), f"Daily forecast heading did not select {day}"
+        assert not forecast_rows(day_prefix), "Daily overview stayed mounted behind its details"
+
+    def daily_overview():
+        assert client.call("qa.snapshot")["page"] == "weather", "Back left Weather"
+        assert not any(e.get("label") == "Daily forecast details" for e in elements()), (
+            "Back left daily forecast details open"
+        )
+        assert forecast_rows(day_prefix) == days, "Back did not restore the same Weather overview"
+
+    tap(day_prefix + days[0])
+    grab(f"weather-{orientation}-daily-first", annotate=False, expected_size=size)
+    daily_page(days[0])
+    tap("View " + days[1])
+    daily_page(days[1])
+    grab(f"weather-{orientation}-daily", annotate=False, expected_size=size)
+    tap("View " + days[0])
+    daily_page(days[0])
+    tap("Back to Weather")
+    daily_overview()
+    tap(day_prefix + days[1])
+    daily_page(days[1])
+    y = size[1] // 2
+    client.call("qa.act", action="swipe", dispatch=dispatch,
+                points=[[16, y], [224, y]], duration_ms=240, settle_ms=300)
+    daily_overview()
+    grab(f"weather-{orientation}-daily-back", annotate=False, expected_size=size)
+
+    hour_prefix = "Hourly forecast, "
+    hours = forecast_rows(hour_prefix)
+    assert len(hours) >= 2, "Need two hourly forecast entries for touch replay"
+    tap(hour_prefix + hours[0])
+    assert visible(hours[0] + "   "), "First hourly detail did not open"
+    tap("Next")
+    assert visible(hours[1] + "   "), "Next hourly detail did not open"
+    grab(f"weather-{orientation}-hourly", annotate=False, expected_size=size)
+    tap("Previous")
+    assert visible(hours[0] + "   "), "Previous hourly detail did not return"
+    tap("Done")
+
     tap("Forecast location, ")
     assert visible("set your home city on your phone.")
     tap("Set home city")
@@ -2763,7 +2799,7 @@ def run_workflows(
                 launch_from_grid("Weather", "weather")
                 check_weather_details(client, dispatch, grab, portrait)
                 check("weather-forecast-details", True,
-                      f"hour, day and location controls responded in portrait={portrait}")
+                      f"hourly detail, daily page and both return gestures passed in portrait={portrait}")
 
         # ---- 10. Photo Screen Saver & Zero-Typing QR Setup -----------------------------
         with collect_workflow("screensaver-and-setup"):
