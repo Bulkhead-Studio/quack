@@ -119,6 +119,7 @@ pub struct RuntimeContext {
     pub sessions: Arc<SessionManager>,
     pub traces: Arc<TraceStore>,
     pub memory: Arc<HouseholdMemory>,
+    pub voice_memory: Arc<crate::voice_memory::VoiceMemory>,
     pub prompts: Arc<PromptAssembler>,
     /// Runtime locale configuration (`[quack.locale]`).
     locale: std::sync::RwLock<LocaleConfig>,
@@ -850,6 +851,7 @@ impl QuackRuntime {
 
         let runtime_ctx = Arc::new(RuntimeContext {
             speaker_volume: Default::default(),
+            voice_memory: crate::voice_memory::VoiceMemory::open(&cfg.data_dir),
             data_dir: cfg.data_dir,
             settings,
             timers,
@@ -935,6 +937,9 @@ impl QuackRuntime {
         self.tools
             .values()
             .filter(|t| {
+                if t.name() == "memory" && (principal != CallerPrincipal::FamilyVoice || !self.ctx.voice_memory.enabled()) {
+                    return false;
+                }
                 if t.name() == REQUEST_RESTART_TOOL && principal != CallerPrincipal::FamilyVoice {
                     return false;
                 }
@@ -966,6 +971,23 @@ impl QuackRuntime {
             self.tools.values().find(|t| t.name().replace('.', "_") == name)
         })?;
         (!tool.name().starts_with("home.") || self.home_configured()).then(|| Arc::clone(tool))
+    }
+
+    /// The live bridge supplies a fresh request capability outside model-controlled arguments.
+    pub async fn invoke_for_voice(
+        &self,
+        request: &Arc<crate::voice_memory::VoiceMemoryRequest>,
+        name: &str,
+        args: Value,
+    ) -> ToolInvocationResult {
+        let result = crate::voice_memory::CURRENT_REQUEST.scope(
+            Arc::clone(request),
+            self.invoke(CallerPrincipal::FamilyVoice, name, args),
+        ).await;
+        if result.ok && result.tool == "music.play" {
+            request.played(&result.output).await;
+        }
+        result
     }
 
     /// Invoke any tool through the single `adk-plugin` policy pipeline (`before_tool_call` ->
@@ -1321,6 +1343,21 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
     let mut add = |tool: SchemaFunctionTool| {
         tools.insert(tool.name().to_string(), Arc::new(tool));
     };
+
+    let router = Arc::clone(&ctx.system2);
+    let memory = crate::voice_memory::definition();
+    add(FunctionTool::new(
+        "memory",
+        memory.description.as_deref().unwrap_or_default(),
+        move |_ctx, args| {
+            let request = crate::voice_memory::CURRENT_REQUEST.try_with(Arc::clone);
+            let router = Arc::clone(&router);
+            async move {
+                request.map_err(|_| tool_err("An active voice request is required."))?
+                    .call(args, &router).await.map_err(tool_err)
+            }
+        },
+    ).with_parameters_schema_value(memory.parameters.unwrap()));
 
     add(FunctionTool::new(
         REQUEST_RESTART_TOOL,

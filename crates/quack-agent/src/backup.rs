@@ -51,6 +51,8 @@ const TRACKED_ROOT_FILES: &[&str] = &[
     "settings.json",
     "settings.toml",
     "timers.json",
+    crate::speaker_profiles::SPEAKER_PROFILES_FILE,
+    crate::voice_memory::NOTEBOOK_FILE,
     "alarms.json",
     "ha-setup.json",
     "ha-auth.json",
@@ -1138,6 +1140,9 @@ mod tests {
         fs::write(state.join("prompts/custom.md"), b"Be concise.").unwrap();
         fs::create_dir_all(state.join("packs/sounds/rain")).unwrap();
         fs::write(state.join("packs/sounds/rain/pack.toml"), b"id = \"rain\"\n").unwrap();
+        for file in ["speaker-profiles.json", "voice-notebook.json", "voice-learning-consent"] {
+            fs::write(state.join(file), b"sample").unwrap();
+        }
         // Disposable files that must NEVER be archived.
         fs::create_dir_all(state.join("update")).unwrap();
         fs::write(state.join("update/blob.tar"), b"disposable").unwrap();
@@ -1202,6 +1207,10 @@ mod tests {
         assert!(!dst_dir.path().join("settings.json.bak").exists());
         assert!(!dst_dir.path().join("settings.json.tmp").exists());
         assert!(!dst_dir.path().join("backup-recovery.key").exists());
+        for file in ["speaker-profiles.json", "voice-notebook.json"] {
+            assert_eq!(fs::read(dst_dir.path().join(file)).unwrap(), b"sample");
+        }
+        assert!(!dst_dir.path().join("voice-learning-consent").exists());
 
         let restored_conn = Connection::open(dst_dir.path().join("cameras.db")).unwrap();
         let name: String = restored_conn

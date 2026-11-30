@@ -366,7 +366,7 @@ impl PromptAssembler {
 
         let facts = match query_hint {
             Some(q) if !q.trim().is_empty() => memory.recall(q, 6).unwrap_or_default(),
-            _ => memory.top_facts(6).unwrap_or_default(),
+            _ => Vec::new(),
         };
 
         let locale = snapshot.locale.normalized();
@@ -552,6 +552,7 @@ mod tests {
             locale: LocaleConfig::default(),
             wake_language_hint: None,
         };
+        assert!(!assembler.assemble(&snap, &mem, None).contains("# Household Memory"));
         let prompt = assembler.assemble(&snap, &mem, Some("duck"));
         assert!(prompt.contains("Custom Quack Persona."));
         assert!(prompt.contains("light.kitchen"));
