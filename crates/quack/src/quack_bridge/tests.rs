@@ -1563,13 +1563,38 @@ mod voice_canvas_tests {
 
 
     #[cfg(feature = "qa")]
+    fn write_consent_0600(dir: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = dir.join("voice-learning-consent");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        f.write_all(bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(feature = "qa")]
+    fn capture_frame(index: u64, amplitude: i16) -> audio::CaptureFrame {
+        let samples = vec![amplitude; 320];
+        audio::CaptureFrame {
+            level: audio::Level::of(&samples),
+            samples: samples.into(),
+            index,
+        }
+    }
+
+    #[cfg(feature = "qa")]
     #[test]
     fn recognition_opt_in_blocks_ordinary_shared_voice_history() {
         use crate::core::DialogueUpdate;
         let dir = TestDir::new("recognized-voice-shared-history");
         let cfg = test_config(&dir.0);
-        let marker = dir.0.join("voice-learning-consent");
-        std::fs::write(&marker, b"enabled").unwrap();
+        write_consent_0600(&dir.0, b"enabled");
         let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
         assert!(controller.runtime().ctx.voice_memory.enabled());
         let sessions = &controller.runtime().ctx.sessions;
@@ -1605,7 +1630,7 @@ mod voice_canvas_tests {
     fn memory_receipt_isolates_socket_even_when_scope_is_rejected() {
         use crate::core::DialogueUpdate;
         let dir = TestDir::new("rejected-memory-receipt");
-        std::fs::write(dir.0.join("voice-learning-consent"), b"enabled").unwrap();
+        write_consent_0600(&dir.0, b"enabled");
         let cfg = test_config(&dir.0);
         let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
         let (core_tx, core_rx) = std::sync::mpsc::channel();
@@ -1656,6 +1681,188 @@ mod voice_canvas_tests {
             command,
             UiCommand::Dialogue { update: DialogueUpdate::ForgetThread, .. }
         )));
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn ordinary_tool_before_final_input_keeps_capture_armed_and_post_seal_speech_cancels() {
+        let dir = TestDir::new("ordinary-tool-seal-boundary");
+        write_consent_0600(&dir.0, b"enabled");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let req = handle.current_memory_request();
+
+        // Speaker A starts talking.
+        for idx in 1..=5 {
+            handle.push_capture_frame(&capture_frame(idx, 8_000), true);
+        }
+        assert_eq!(handle.last_captured_frame(), Some(5));
+
+        // Provider emits an ordinary non-memory ToolCall BEFORE InputTranscriptComplete.
+        session.push(VoiceEvent::ToolCall {
+            call_id: "clock-1".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_responses().is_empty() {
+            assert!(Instant::now() < deadline, "ordinary tool response not delivered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Additional speech before InputTranscriptComplete must remain inside the capture
+        // window (never silently excluded while uplink stays open).
+        for idx in 6..=10 {
+            handle.push_capture_frame(&capture_frame(idx, 8_000), true);
+        }
+        assert_eq!(
+            handle.last_captured_frame(),
+            Some(10),
+            "ordinary ToolCall prematurely sealed capture before InputTranscriptComplete"
+        );
+        assert!(req.is_current_consent());
+
+        // Finalize input at the deterministic InputTranscriptComplete boundary.
+        session.push(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(UiCommand::Dialogue {
+                update: crate::core::DialogueUpdate::Heard(h),
+                ..
+            }) = ui_rx.recv_timeout(Duration::from_millis(50))
+            {
+                if h == "What time is it?" {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "InputTranscriptComplete was not processed");
+        }
+
+        // Quiet room silence after InputTranscriptComplete must NOT cancel attribution.
+        handle.push_capture_frame(&capture_frame(11, 0), true);
+        assert!(
+            req.is_current_consent(),
+            "quiet silence after InputTranscriptComplete should preserve attribution"
+        );
+
+        // Eligible speech admitted to uplink AFTER InputTranscriptComplete MUST cancel
+        // private attribution so a later speaker cannot inherit the sealed embedding.
+        handle.push_capture_frame(&capture_frame(12, 8_000), true);
+        assert!(
+            !req.is_current_consent(),
+            "post-seal speech admitted to uplink must cancel private attribution"
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn second_input_transcript_complete_cancels_sealed_attribution() {
+        let dir = TestDir::new("second-final-input-cancels");
+        write_consent_0600(&dir.0, b"enabled");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let req = handle.current_memory_request();
+
+        for idx in 1..=5 {
+            handle.push_capture_frame(&capture_frame(idx, 8_000), true);
+        }
+        session.push(VoiceEvent::InputTranscriptComplete(Some("First speaker".into())));
+        session.push(VoiceEvent::InputTranscriptComplete(Some("Second speaker".into())));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(UiCommand::Dialogue {
+                update: crate::core::DialogueUpdate::Heard(h),
+                ..
+            }) = ui_rx.recv_timeout(Duration::from_millis(50))
+            {
+                if h == "Second speaker" {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "second InputTranscriptComplete not processed");
+        }
+        assert!(
+            !req.is_current_consent(),
+            "a second InputTranscriptComplete on the same turn must cancel sealed attribution"
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn room_only_mode_preserves_multiturn_socket_and_shared_plays() {
+        use crate::core::DialogueUpdate;
+        let dir = TestDir::new("room-only-memory-multiturn");
+        write_consent_0600(&dir.0, b"room");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        assert!(!controller.runtime().ctx.voice_memory.enabled());
+        assert!(controller.runtime().ctx.voice_memory.room_listening());
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push(VoiceEvent::InputTranscriptComplete(Some("What did we play?".into())));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "room-plays".into(),
+            name: "memory".into(),
+            arguments: json!({"action": "plays", "shared": true}),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some((id, _, result)) = session.tool_responses().first() {
+                assert_eq!(id, "room-plays");
+                assert!(result.get("error").is_none(), "room plays failed: {result:?}");
+                assert_eq!(result["scope"], "room");
+                break;
+            }
+            assert!(Instant::now() < deadline, "room plays response not delivered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.push(VoiceEvent::OutputTranscript("Nothing played yet.".into()));
+        session.push(VoiceEvent::TurnComplete);
+        while !matches!(
+            core_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CoreEvent::QuackVoiceResumeListening
+        ) {}
+        assert!(!session.is_closed(), "room-only shared lookup must not close the socket");
+        let mut saw_complete_saved = false;
+        let mut saw_forget = false;
+        for cmd in ui_rx.try_iter() {
+            match cmd {
+                UiCommand::Dialogue {
+                    update: DialogueUpdate::Complete { save_shared_history, .. },
+                    ..
+                } => saw_complete_saved |= save_shared_history,
+                UiCommand::Dialogue {
+                    update: DialogueUpdate::ForgetThread,
+                    ..
+                } => saw_forget = true,
+                _ => {}
+            }
+        }
+        assert!(saw_complete_saved, "room-only mode should keep allows_shared_history=true");
+        assert!(!saw_forget, "room-only mode must not emit ForgetThread");
         handle.cancel(&controller);
     }
 

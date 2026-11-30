@@ -125,23 +125,35 @@ pub const LIVE_VOICE_MAX_BURST_BYTES: usize = 16_000;
 // Trim silence before speech without dropping any admitted frames after onset.
 const SPEAKER_LEAD_IN_DBFS: f32 = -48.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CaptureWindow {
     Armed,
     WaitingForPlayback,
-    Sealed,
+    /// Sealed before `InputTranscriptComplete` while PCM uplink may still be open;
+    /// any further admitted PCM frame invalidates private attribution.
+    SealedBeforeInputFinal,
+    /// Sealed at the deterministic `InputTranscriptComplete` boundary; any later
+    /// eligible speech onset admitted to uplink invalidates private attribution.
+    SealedAtInputFinal,
+    Cancelled,
 }
 
 struct VoiceCapture {
     request: Arc<VoiceMemoryRequest>,
+    input_blocked: Arc<AtomicBool>,
     window: CaptureWindow,
     last_frame: Option<u64>,
 }
 
 impl VoiceCapture {
-    fn new(request: Arc<VoiceMemoryRequest>, window: CaptureWindow) -> Self {
+    fn new(
+        request: Arc<VoiceMemoryRequest>,
+        input_blocked: Arc<AtomicBool>,
+        window: CaptureWindow,
+    ) -> Self {
         Self {
             request,
+            input_blocked,
             window,
             last_frame: None,
         }
@@ -153,26 +165,67 @@ impl VoiceCapture {
         }
     }
 
-    fn push(&mut self, frame: &audio::CaptureFrame, eligible: bool, bytes: &[u8]) {
+    /// Inspect an admitted capture frame under the same lock that guards `input_blocked`.
+    /// Returns `false` if PCM uplink was atomically blocked by a sensitive memory boundary.
+    fn push(&mut self, frame: &audio::CaptureFrame, eligible: bool, bytes: &[u8]) -> bool {
+        if self.input_blocked.load(Ordering::Acquire) {
+            return false;
+        }
         if !self.request.enabled() {
-            return;
+            return true;
         }
         let onset = frame.level.rms_dbfs >= SPEAKER_LEAD_IN_DBFS;
-        if self.window == CaptureWindow::WaitingForPlayback && onset {
-            // The provider can transcribe this speech only after the previous drain.
-            // Reject the overlapped request before that transcript arrives.
+        match self.window {
+            CaptureWindow::WaitingForPlayback => {
+                if onset {
+                    // The provider can transcribe this speech only after the previous drain.
+                    // Reject the overlapped request before that transcript arrives.
+                    self.cancel();
+                }
+            }
+            CaptureWindow::Armed => {
+                if !eligible {
+                    if self.last_frame.is_some() {
+                        // Ineligible audio (e.g. speaker playback) overlapped an active capture.
+                        self.cancel();
+                    }
+                    return true;
+                }
+                if self.last_frame.is_none() && !onset {
+                    return true;
+                }
+                if self.last_frame.is_some_and(|last| last.wrapping_add(1) != frame.index) {
+                    self.cancel();
+                    return true;
+                }
+                self.last_frame = Some(frame.index);
+                self.request.push_pcm(bytes);
+            }
+            CaptureWindow::SealedBeforeInputFinal => {
+                // Capture sealed before InputTranscriptComplete, yet more PCM is being
+                // admitted to the provider socket. Fail closed on private attribution.
+                self.cancel();
+            }
+            CaptureWindow::SealedAtInputFinal => {
+                // New eligible speech admitted after InputTranscriptComplete could alter
+                // provider context without entering the sealed biometric sample.
+                if eligible && onset {
+                    self.cancel();
+                }
+            }
+            CaptureWindow::Cancelled => {}
+        }
+        true
+    }
+
+    fn push_unframed(&mut self) -> bool {
+        if self.input_blocked.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.request.enabled() {
             self.cancel();
-            return;
         }
-        if !eligible || self.window != CaptureWindow::Armed || (self.last_frame.is_none() && !onset) {
-            return;
-        }
-        if self.last_frame.is_some_and(|last| last.wrapping_add(1) != frame.index) {
-            self.cancel();
-            return;
-        }
-        self.last_frame = Some(frame.index);
-        self.request.push_pcm(bytes);
+        true
     }
 
     fn dropped(&mut self, frame: &audio::CaptureFrame, eligible: bool) {
@@ -181,24 +234,58 @@ impl VoiceCapture {
             && match self.window {
                 CaptureWindow::Armed => eligible && (self.last_frame.is_some() || onset),
                 CaptureWindow::WaitingForPlayback => onset,
-                CaptureWindow::Sealed => false,
+                CaptureWindow::SealedBeforeInputFinal => true,
+                CaptureWindow::SealedAtInputFinal => eligible && onset,
+                CaptureWindow::Cancelled => false,
             }
         {
             self.cancel();
         }
     }
 
-    fn seal(&mut self, overlaps_playback: bool) {
+    fn seal_before_input_final(&mut self, overlaps_playback: bool) {
         if overlaps_playback && self.request.enabled() {
             self.cancel();
             return;
         }
-        self.window = CaptureWindow::Sealed;
-        self.request.seal();
+        if matches!(
+            self.window,
+            CaptureWindow::Armed | CaptureWindow::WaitingForPlayback
+        ) {
+            self.window = CaptureWindow::SealedBeforeInputFinal;
+            self.request.seal();
+        }
+    }
+
+    fn seal_at_input_final(&mut self, overlaps_playback: bool) {
+        if overlaps_playback && self.request.enabled() {
+            self.cancel();
+            return;
+        }
+        if self.window != CaptureWindow::Cancelled {
+            self.window = CaptureWindow::SealedAtInputFinal;
+            self.request.seal();
+        }
+    }
+
+    fn seal_and_block_input(&mut self, overlaps_playback: bool, input_finalized: bool) {
+        self.input_blocked.store(true, Ordering::Release);
+        if overlaps_playback && self.request.enabled() {
+            self.cancel();
+            return;
+        }
+        if self.window != CaptureWindow::Cancelled {
+            self.window = if input_finalized {
+                CaptureWindow::SealedAtInputFinal
+            } else {
+                CaptureWindow::SealedBeforeInputFinal
+            };
+            self.request.seal();
+        }
     }
 
     fn cancel(&mut self) {
-        self.window = CaptureWindow::Sealed;
+        self.window = CaptureWindow::Cancelled;
         self.request.cancel();
     }
 }
@@ -238,11 +325,16 @@ impl LiveVoiceTurnHandle {
         }
         match self.pcm_tx.try_reserve() {
             Ok(admitted) => {
-                // Attach only admitted frames before queueing, independent of uplink backlog.
-                if let Some((frame, eligible)) = frame {
-                    self.memory_capture.lock().unwrap().push(frame, eligible, &bytes);
+                // Hold memory_capture lock across input_blocked check, push, and non-blocking
+                // channel send so seal_and_block_input strictly linearizes uplink cutoff.
+                let mut capture = self.memory_capture.lock().unwrap();
+                let allow_send = match frame {
+                    Some((frame, eligible)) => capture.push(frame, eligible, &bytes),
+                    None => capture.push_unframed(),
+                };
+                if allow_send {
+                    admitted.send(bytes);
                 }
-                admitted.send(bytes);
             }
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 self.dropped_pcm_frames.fetch_add(1, Ordering::Relaxed);
@@ -265,6 +357,16 @@ impl LiveVoiceTurnHandle {
                 update: DialogueUpdate::ForgetThread,
             });
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_memory_request(&self) -> Arc<VoiceMemoryRequest> {
+        self.memory_capture.lock().unwrap().request.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_captured_frame(&self) -> Option<u64> {
+        self.memory_capture.lock().unwrap().last_frame
     }
 
     /// Number of capture frames dropped due to uplink channel saturation.
@@ -359,10 +461,14 @@ impl QuackApplianceController {
 
         let runtime = Arc::clone(&self.runtime);
         let mut memory_request = runtime.ctx.voice_memory.begin_request();
-        let memory_capture = Arc::new(Mutex::new(VoiceCapture::new(memory_request.clone(), CaptureWindow::Armed)));
-        let capture_bg = memory_capture.clone();
         let memory_input_blocked = Arc::new(AtomicBool::new(false));
         let memory_input_blocked_bg = memory_input_blocked.clone();
+        let memory_capture = Arc::new(Mutex::new(VoiceCapture::new(
+            memory_request.clone(),
+            memory_input_blocked.clone(),
+            CaptureWindow::Armed,
+        )));
+        let capture_bg = memory_capture.clone();
         let initial_turn_id = runtime.ctx.sessions.begin_turn();
         let dialogue_tx = ui_tx.clone();
         let worker_dialogue = dialogue_tx.clone();
@@ -575,8 +681,8 @@ impl QuackApplianceController {
                     break;
                 }
                 if memory_request.used_memory() {
-                    // The first accepted PCM can claim an enrollment. Seal that original
-                    // request before blocking input, rather than truncating its utterance.
+                    // The first accepted PCM can claim an enrollment. Atomically seal and block
+                    // further uplink so no uncaptured frames reach the provider.
                     memory_socket_used = true;
                     if matches!(
                         &action,
@@ -587,7 +693,10 @@ impl QuackApplianceController {
                                 | VoiceEvent::ToolCall { .. }
                         )))
                     ) {
-                        memory_input_blocked_bg.store(true, Ordering::Release);
+                        capture_bg.lock().unwrap().seal_and_block_input(
+                            audio_drain_rx.is_some() || turn_complete_pending,
+                            finalized_input,
+                        );
                     }
                 }
                 match action {
@@ -790,8 +899,15 @@ impl QuackApplianceController {
                                 abort_playback = true;
                                 break;
                             }
-                            capture_bg.lock().unwrap()
-                                .seal(audio_drain_rx.is_some() || turn_complete_pending);
+                            if finalized_input && memory_request.enabled() {
+                                // A second finalized transcript on the same turn cannot inherit
+                                // the earlier speaker's sealed biometric embedding.
+                                capture_bg.lock().unwrap().cancel();
+                            } else {
+                                capture_bg.lock().unwrap().seal_at_input_final(
+                                    audio_drain_rx.is_some() || turn_complete_pending,
+                                );
+                            }
                             if (!thinking_notified && !speaking_notified)
                                 || audio_drain_rx.is_some() || turn_complete_pending
                             {
@@ -816,8 +932,11 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(event)) if event.spoken_caption_delta().is_some() => {
-                            capture_bg.lock().unwrap()
-                                .seal(audio_drain_rx.is_some() || turn_complete_pending);
+                            if !finalized_input {
+                                capture_bg.lock().unwrap().seal_before_input_final(
+                                    audio_drain_rx.is_some() || turn_complete_pending,
+                                );
+                            }
                             mark_setup_ready();
                             if !runtime.ctx.sessions.is_turn_current(turn_id) {
                                 continue;
@@ -834,8 +953,11 @@ impl QuackApplianceController {
                             dialogue(DialogueUpdate::Answer(answer.clone()));
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
-                            capture_bg.lock().unwrap()
-                                .seal(audio_drain_rx.is_some() || turn_complete_pending);
+                            if !finalized_input {
+                                capture_bg.lock().unwrap().seal_before_input_final(
+                                    audio_drain_rx.is_some() || turn_complete_pending,
+                                );
+                            }
                             mark_setup_ready();
                             if cancel_bg.load(Ordering::Acquire)
                                 || !runtime.ctx.sessions.is_turn_current(turn_id)
@@ -901,12 +1023,17 @@ impl QuackApplianceController {
                             {
                                 continue;
                             }
-                            if name == "memory" {
-                                // Receipt is already request-sensitive, including rejected calls
-                                // and work waiting for the owning phone's approval.
+                            if name == "memory"
+                                && (memory_request.enabled() || runtime.ctx.voice_memory.enabled())
+                            {
+                                // Personal/biometric receipt is already request-sensitive, including
+                                // rejected calls and work waiting for the owning phone's approval.
                                 memory_socket_used = true;
-                                memory_input_blocked_bg.store(true, Ordering::Release);
                                 runtime.ctx.clear_resume_token();
+                                capture_bg.lock().unwrap().seal_and_block_input(
+                                    audio_drain_rx.is_some() || turn_complete_pending,
+                                    finalized_input,
+                                );
                             }
                             // A repeated provider call ID cannot reopen the same effect,
                             // change listening state, or provoke another response generation.
@@ -953,8 +1080,8 @@ impl QuackApplianceController {
                                 });
                             }
                             remove_model_confirmation(&mut arguments);
-                            capture_bg.lock().unwrap()
-                                .seal(audio_drain_rx.is_some() || turn_complete_pending);
+                            // Only `memory` (handled above with atomic input cutoff) seals on
+                            // ToolCall; ordinary tools keep capture armed until InputTranscriptComplete.
                             let request_bg = memory_request.clone();
                             let rt_bg = Arc::clone(&runtime);
                             let tx_bg = tool_res_tx.clone();
@@ -1049,17 +1176,25 @@ impl QuackApplianceController {
                             if memory_request.enabled() {
                                 memory_request.cancel();
                             }
-                            *capture_bg.lock().unwrap() =
-                                VoiceCapture::new(memory_request.clone(), CaptureWindow::Sealed);
+                            *capture_bg.lock().unwrap() = VoiceCapture::new(
+                                memory_request.clone(),
+                                memory_input_blocked_bg.clone(),
+                                CaptureWindow::Cancelled,
+                            );
                             let _ = core_tx.send(CoreEvent::QuackVoiceInterrupted);
                         }
                         Ok(Some(VoiceEvent::TurnComplete)) => {
                             mark_setup_ready();
-                            capture_bg.lock().unwrap()
-                                .seal(audio_drain_rx.is_some() || turn_complete_pending);
                             memory_socket_used |= memory_request.used_memory();
                             if memory_socket_used {
-                                memory_input_blocked_bg.store(true, Ordering::Release);
+                                capture_bg.lock().unwrap().seal_and_block_input(
+                                    audio_drain_rx.is_some() || turn_complete_pending,
+                                    finalized_input,
+                                );
+                            } else {
+                                capture_bg.lock().unwrap().seal_at_input_final(
+                                    audio_drain_rx.is_some() || turn_complete_pending,
+                                );
                             }
                             if memory_socket_used && !in_flight_tools.is_empty() {
                                 // Do not rotate the capability before its original tool reply.
@@ -1088,6 +1223,7 @@ impl QuackApplianceController {
                             memory_request = runtime.ctx.voice_memory.begin_request();
                             *capture_bg.lock().unwrap() = VoiceCapture::new(
                                 memory_request.clone(),
+                                memory_input_blocked_bg.clone(),
                                 CaptureWindow::WaitingForPlayback,
                             );
                             if !heard.trim().is_empty() || !answer.trim().is_empty() {
@@ -1499,23 +1635,91 @@ pub(super) fn remove_model_confirmation(arguments: &mut Value) {
 mod capture_tests {
     use super::*;
 
+    fn write_consent_0600(dir: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = dir.join("voice-learning-consent");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        f.write_all(bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn make_frame(index: u64, amplitude: i16) -> audio::CaptureFrame {
+        let samples = vec![amplitude; 320];
+        audio::CaptureFrame {
+            level: audio::Level::of(&samples),
+            samples: samples.into(),
+            index,
+        }
+    }
+
     #[test]
     fn speech_during_previous_playback_cannot_attribute_the_quiet_suffix() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("voice-learning-consent"), b"enabled").unwrap();
+        write_consent_0600(dir.path(), b"enabled");
         let service = quack_agent::voice_memory::VoiceMemory::open(dir.path());
         assert!(service.enabled());
         let request = service.begin_request();
-        let mut capture = VoiceCapture::new(request.clone(), CaptureWindow::WaitingForPlayback);
-        let samples = vec![8_000; 320];
-        let frame = audio::CaptureFrame {
-            level: audio::Level::of(&samples),
-            samples: samples.into(),
-            index: 1,
-        };
-        capture.push(&frame, false, &[0; 640]);
+        let blocked = Arc::new(AtomicBool::new(false));
+        let mut capture =
+            VoiceCapture::new(request.clone(), blocked, CaptureWindow::WaitingForPlayback);
+        let frame = make_frame(1, 8_000);
+        assert!(capture.push(&frame, false, &[0; 640]));
         capture.arm_after_playback();
         assert!(!request.is_current_consent());
-        assert!(matches!(capture.window, CaptureWindow::Sealed));
+        assert_eq!(capture.window, CaptureWindow::Cancelled);
+    }
+
+    #[test]
+    fn pre_final_seal_cancels_on_any_later_admitted_pcm() {
+        let dir = tempfile::tempdir().unwrap();
+        write_consent_0600(dir.path(), b"enabled");
+        let service = quack_agent::voice_memory::VoiceMemory::open(dir.path());
+        let request = service.begin_request();
+        let blocked = Arc::new(AtomicBool::new(false));
+        let mut capture = VoiceCapture::new(request.clone(), blocked, CaptureWindow::Armed);
+        assert!(capture.push(&make_frame(1, 8_000), true, &[1; 640]));
+        capture.seal_before_input_final(false);
+        assert_eq!(capture.window, CaptureWindow::SealedBeforeInputFinal);
+        assert!(request.is_current_consent());
+        // Even a quiet frame admitted while uplink is still open before InputTranscriptComplete
+        // cancels private attribution.
+        assert!(capture.push(&make_frame(2, 0), true, &[0; 640]));
+        assert!(!request.is_current_consent());
+        assert_eq!(capture.window, CaptureWindow::Cancelled);
+    }
+
+    #[test]
+    fn seal_and_block_input_rejects_uplink_without_cancelling_sealed_request() {
+        let dir = tempfile::tempdir().unwrap();
+        write_consent_0600(dir.path(), b"enabled");
+        let service = quack_agent::voice_memory::VoiceMemory::open(dir.path());
+        let request = service.begin_request();
+        let blocked = Arc::new(AtomicBool::new(false));
+        let mut capture = VoiceCapture::new(request.clone(), blocked.clone(), CaptureWindow::Armed);
+        assert!(capture.push(&make_frame(1, 8_000), true, &[1; 640]));
+        capture.seal_and_block_input(false, false);
+        assert!(blocked.load(Ordering::Acquire));
+        assert!(!capture.push(&make_frame(2, 8_000), true, &[2; 640]));
+        assert!(request.is_current_consent());
+    }
+
+    #[test]
+    fn unframed_pcm_cancels_biometric_request() {
+        let dir = tempfile::tempdir().unwrap();
+        write_consent_0600(dir.path(), b"enabled");
+        let service = quack_agent::voice_memory::VoiceMemory::open(dir.path());
+        let request = service.begin_request();
+        let blocked = Arc::new(AtomicBool::new(false));
+        let mut capture = VoiceCapture::new(request.clone(), blocked, CaptureWindow::Armed);
+        assert!(capture.push_unframed());
+        assert!(!request.is_current_consent());
+        assert_eq!(capture.window, CaptureWindow::Cancelled);
     }
 }

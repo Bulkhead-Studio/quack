@@ -1027,7 +1027,9 @@ impl Core {
         if self.phase != Phase::Listening && !quack_bg_stream {
             return;
         }
-        handle.push_capture_frame(&f, !wake_preroll && self.phase == Phase::Listening);
+        // Exclude wake pre-roll and speaker playback, but keep Thinking frames eligible so
+        // an early ordinary tool call before InputTranscriptComplete stays inside capture.
+        handle.push_capture_frame(&f, !wake_preroll && self.phase != Phase::Speaking);
         if !quack_bg_stream {
             if self.wave.len() == BARS / 2 {
                 self.wave.pop_back();
