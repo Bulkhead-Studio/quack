@@ -1811,7 +1811,7 @@ def run_workflows(
                 "01 · Control Tray Pull-Down (0 dB)",
                 lambda: client.call(
                     "qa.act", action="swipe", dispatch=dispatch,
-                    points=[[640, 18], [640, 310]], duration_ms=260, settle_ms=260,
+                    points=[[640, 18], [640, 440]], duration_ms=340, settle_ms=260,
                 ),
                 fps=24,
                 max_frames=36,

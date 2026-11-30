@@ -165,6 +165,8 @@ impl QuackUiDriver {
                 "clock_face": s.clock_face,
                 "accent": s.accent.as_str(),
                 "launcher": s.launcher,
+                "volume": s.volume,
+                "muted": s.muted,
                 "brightness": s.brightness,
                 "screensaver_enabled": s.screensaver_enabled,
                 "screensaver_idle_seconds": s.screensaver_idle_seconds,
@@ -180,6 +182,7 @@ impl QuackUiDriver {
                 "presence_ultrasonic": s.presence_ultrasonic,
                 "presence_ultrasonic_pet_pause": s.presence_ultrasonic_pet_pause,
                 "presence_empty_sleep_secs": s.presence_empty_sleep_secs,
+                "morning_weather_enabled": s.morning_weather_enabled,
             }),
         );
         self.invoke_qa_restore(

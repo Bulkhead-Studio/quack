@@ -247,6 +247,60 @@ fn loopback_snapshot_and_touch_use_the_same_window() {
 }
 
 #[test]
+fn qa_lease_release_restores_volume_muted_and_morning_weather() {
+    let mut app = Appliance::new(false);
+    let addr = app.controller.start_mcp_http("127.0.0.1:0").unwrap();
+    let mcp = |app: &mut Appliance, name: &'static str, args: Value| -> Value {
+        let response = std::thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(addr).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            })
+            .to_string();
+            write!(
+                socket,
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        });
+        assert!(app.wait(Duration::from_secs(4), |_| response.is_finished()));
+        let res = response.join().unwrap()["result"].clone();
+        assert_eq!(res["isError"], false, "{name}: {res}");
+        res["structuredContent"].clone()
+    };
+
+    app.call(
+        "settings.patch",
+        json!({ "volume": 65, "muted": false, "morning_weather_enabled": false }),
+    );
+    mcp(&mut app, "qa.lease", json!({ "action": "acquire", "audible": false, "ttl_secs": 60 }));
+    app.call(
+        "settings.patch",
+        json!({ "volume": 40, "muted": true, "morning_weather_enabled": true }),
+    );
+    let during = app.call("settings.get", json!({}));
+    assert_eq!(during["settings"]["volume"], 40);
+    assert_eq!(during["settings"]["muted"], true);
+    assert_eq!(during["settings"]["morning_weather_enabled"], true);
+
+    mcp(&mut app, "qa.lease", json!({ "action": "release" }));
+    let restored = app.call("settings.get", json!({}));
+    assert_eq!(restored["settings"]["volume"], 65);
+    assert_eq!(restored["settings"]["muted"], false);
+    assert_eq!(restored["settings"]["morning_weather_enabled"], false);
+}
+
+#[test]
 fn render_portrait_800x1280_matrix() {
     let mut app = Appliance::new(true);
     app.sound_fixture("duck");
