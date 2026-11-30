@@ -1182,6 +1182,35 @@ mod voice_canvas_tests {
     }
 
     #[cfg(feature = "qa")]
+    struct GatedHomeAction {
+        home: quack_agent::state::MockHomeAdapter,
+        started: std::sync::mpsc::SyncSender<()>,
+        proceed: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    #[cfg(feature = "qa")]
+    impl HomeAdapter for GatedHomeAction {
+        fn list_entities(&self) -> Vec<HomeEntity> {
+            self.home.list_entities()
+        }
+
+        fn get_entity(&self, entity: &str) -> Option<HomeEntity> {
+            self.home.get_entity(entity)
+        }
+
+        fn set_entity(&self, entity: &str, action: &str, args: &Value) -> Result<HomeEntity, String> {
+            let _ = self.started.try_send(());
+            self.proceed.lock().unwrap().recv_timeout(Duration::from_secs(3))
+                .map_err(|e| e.to_string())?;
+            self.home.set_entity(entity, action, args)
+        }
+
+        fn activate_scene(&self, scene: &str) -> Result<HomeEntity, String> {
+            self.home.activate_scene(scene)
+        }
+    }
+
+    #[cfg(feature = "qa")]
     #[test]
     fn provider_caption_boundary_does_not_wait_for_an_old_tool() {
         use crate::core::DialogueUpdate;
@@ -1189,10 +1218,12 @@ mod voice_canvas_tests {
         let dir = TestDir::new("live-caption-with-late-tool");
         let cfg = test_config(&dir.0);
         let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
         let mut rt_cfg = QuackRuntimeConfig::new(dir.0.clone());
-        rt_cfg.home_adapter = Some(Arc::new(DelayedHomeAdapter {
-            started_tx,
-            delay: Duration::from_millis(350),
+        rt_cfg.home_adapter = Some(Arc::new(GatedHomeAction {
+            home: quack_agent::state::MockHomeAdapter::sample_household(),
+            started: started_tx,
+            proceed: Mutex::new(proceed_rx),
         }));
         let controller =
             QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
@@ -1208,7 +1239,7 @@ mod voice_canvas_tests {
         session.push(VoiceEvent::ToolCall {
             call_id: "late-home".into(),
             name: "home_control".into(),
-            arguments: json!({ "action": "list" }),
+            arguments: json!({ "action": "set", "entity_id": "light.kitchen", "command": "off" }),
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         session.push(VoiceEvent::OutputTranscript("First reply".into()));
@@ -1234,6 +1265,7 @@ mod voice_canvas_tests {
         }
         assert!(first_complete, "provider completion must precede the next transcript");
         assert!(session.tool_responses().is_empty());
+        proceed_tx.send(()).unwrap();
         handle.cancel(&controller);
     }
 
