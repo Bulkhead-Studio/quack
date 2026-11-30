@@ -28,8 +28,9 @@ pub const NOTEBOOK_FILE: &str = "voice-notebook.json";
 pub(crate) const CONSENT_FILE: &str = "voice-learning-consent";
 const HELPER: &str = "/opt/quack/speaker/quack-speaker";
 const PCM_BYTES: usize = 6 * 16_000 * 2;
-const MIN_BYTES: usize = 3 * 16_000 * 2;
+const MIN_BYTES: usize = 5 * 16_000;
 const TIME_LIMIT: Duration = Duration::from_secs(12);
+const PRELOAD_LIMIT: Duration = Duration::from_secs(30);
 
 // Two low bits hold the opt-in mode. Each switch advances the generation, even
 // when a household switches away and back before an old request completes.
@@ -92,6 +93,12 @@ enum PcmState {
     Sealed,
 }
 
+struct ActiveWorker {
+    request_id: u64,
+    seal_tx: Option<tokio::sync::oneshot::Sender<(Arc<VoiceMemoryRequest>, Vec<u8>)>>,
+    cancel_tx: watch::Sender<bool>,
+}
+
 struct Stores {
     profiles: Option<SpeakerProfiles>,
     notes: Notebook,
@@ -116,11 +123,13 @@ pub struct VoiceMemory {
     helper: PathBuf,
     reasoning: Option<Arc<System2Router>>,
     // Lock hierarchy: `stores` (outer, optional) -> `auth` (inner, brief) -> `grants`.
-    // Request-local locks (`pcm`, `final_input`, `budget`) are never nested with `stores`/`auth`.
+    // `worker` and request-local locks (`pcm`, `final_input`, `budget`) are leaf locks
+    // never nested with `auth`/`grants` (and `worker` never acquires another lock).
     auth: Mutex<AuthState>,
     grants: crate::private_voice_grant::Grants,
     stores: Mutex<Option<Stores>>,
     inference: Arc<Semaphore>,
+    worker: Mutex<Option<ActiveWorker>>,
     #[cfg(test)]
     before_commit_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -149,6 +158,7 @@ impl VoiceMemory {
             grants: Default::default(),
             stores: Mutex::new(None),
             inference: Arc::new(Semaphore::new(1)),
+            worker: Mutex::new(None),
             #[cfg(test)]
             before_commit_lock: Mutex::new(None),
         });
@@ -202,6 +212,34 @@ impl VoiceMemory {
         auth.consent = None;
     }
 
+    fn cancel_active_worker(&self) {
+        let prev = self.worker.lock().unwrap().take();
+        if let Some(worker) = prev {
+            worker.cancel_tx.send_replace(true);
+        }
+    }
+
+    fn cancel_worker_if(&self, request_id: u64) {
+        let prev = {
+            let mut slot = self.worker.lock().unwrap();
+            if slot.as_ref().is_some_and(|w| w.request_id == request_id) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(worker) = prev {
+            worker.cancel_tx.send_replace(true);
+        }
+    }
+
+    fn clear_worker_if(&self, request_id: u64) {
+        let mut slot = self.worker.lock().unwrap();
+        if slot.as_ref().is_some_and(|w| w.request_id == request_id) {
+            *slot = None;
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         self.mode() == PERSONAL
     }
@@ -233,8 +271,11 @@ impl VoiceMemory {
                     let opened = self.open_stores(mode)?;
                     write_file_atomic_durable(&consent, content, 0o600)
                         .map_err(|_| "Cannot save voice learning consent.")?;
-                    let mut auth = self.auth.lock().unwrap();
-                    self.switch_locked(&mut auth, mode);
+                    {
+                        let mut auth = self.auth.lock().unwrap();
+                        self.switch_locked(&mut auth, mode);
+                    }
+                    self.cancel_active_worker();
                     *stores = Some(opened);
                 }
             }
@@ -245,6 +286,7 @@ impl VoiceMemory {
                     let mut auth = self.auth.lock().unwrap();
                     self.switch_locked(&mut auth, OFF);
                 }
+                self.cancel_active_worker();
                 *stores = None;
                 if action == "erase" {
                     for file in [SPEAKER_PROFILES_FILE, NOTEBOOK_FILE] {
@@ -275,6 +317,7 @@ impl VoiceMemory {
             self.switch_locked(&mut auth, OFF);
             mode
         };
+        self.cancel_active_worker();
         *stores = None;
         let result = restore();
         if mode != OFF {
@@ -514,6 +557,7 @@ impl VoiceMemory {
             used: AtomicBool::new(false),
             claimed: AtomicBool::new(false),
             onset: AtomicBool::new(false),
+            preloaded: AtomicBool::new(false),
             skip_text: AtomicBool::new(false),
             final_input: Mutex::new(String::new()),
             budget: Mutex::new(4),
@@ -533,6 +577,7 @@ pub struct VoiceMemoryRequest {
     used: AtomicBool,
     claimed: AtomicBool,
     onset: AtomicBool,
+    preloaded: AtomicBool,
     skip_text: AtomicBool,
     final_input: Mutex<String>,
     budget: Mutex<u8>,
@@ -543,6 +588,7 @@ impl Drop for VoiceMemoryRequest {
         if let Ok(mut auth) = self.service.auth.lock() {
             auth.requests.remove(&self.id);
         }
+        self.service.cancel_worker_if(self.id);
     }
 }
 
@@ -625,7 +671,8 @@ impl VoiceMemoryRequest {
                 PcmState::Open(_) => {}
             }
         }
-        if !self.onset.swap(true, Ordering::AcqRel) {
+        let first_onset = !self.onset.swap(true, Ordering::AcqRel);
+        if first_onset {
             // Follow-up slots may be allocated before anyone speaks. Linearize onset,
             // prior grant revocation, and one-shot phone consent binding under `auth`.
             let stale_onset = {
@@ -664,22 +711,41 @@ impl VoiceMemoryRequest {
         } else if !self.active() {
             return;
         }
-        let mut pcm = self.pcm.lock().unwrap();
-        match &mut *pcm {
-            PcmState::Open(buffer) => {
-                if bytes.len() % 2 != 0 || bytes.len() > PCM_BYTES - buffer.len() {
-                    // Truncating could attribute the end of a multi-speaker request to its first voice.
-                    *pcm = PcmState::Disabled;
-                    self.result.send_replace(Some(None));
-                } else {
-                    buffer.extend_from_slice(bytes);
+        let mut accepted = false;
+        let mut overflowed = false;
+        let mut sealed_race = false;
+        {
+            let mut pcm = self.pcm.lock().unwrap();
+            match &mut *pcm {
+                PcmState::Open(buffer) => {
+                    if bytes.len() % 2 != 0 || bytes.len() > PCM_BYTES - buffer.len() {
+                        // Truncating could attribute the end of a multi-speaker request to its first voice.
+                        *pcm = PcmState::Disabled;
+                        self.result.send_replace(Some(None));
+                        overflowed = true;
+                    } else {
+                        buffer.extend_from_slice(bytes);
+                        accepted = true;
+                    }
                 }
+                PcmState::Sealed => sealed_race = true,
+                PcmState::Disabled => {}
             }
-            PcmState::Sealed => {
-                drop(pcm);
-                self.cancel();
+        }
+        if sealed_race {
+            self.cancel();
+            return;
+        }
+        if overflowed {
+            if first_onset {
+                self.service.cancel_active_worker();
+            } else {
+                self.service.cancel_worker_if(self.id);
             }
-            PcmState::Disabled => {}
+            return;
+        }
+        if first_onset && accepted && self.spawn_worker_and_deliver(None) {
+            self.preloaded.store(true, Ordering::Release);
         }
     }
 
@@ -700,9 +766,62 @@ impl VoiceMemoryRequest {
                 auth.consent = None;
             }
         }
+        self.service.cancel_worker_if(self.id);
         *self.pcm.lock().unwrap() = PcmState::Disabled;
         self.final_input.lock().unwrap().clear();
         self.result.send_replace(Some(None));
+    }
+
+    fn is_onset_current(&self) -> bool {
+        let auth = self.service.auth.lock().unwrap();
+        self.is_onset_current_locked(&auth)
+    }
+
+    fn spawn_worker_and_deliver(
+        &self,
+        immediate: Option<(Arc<VoiceMemoryRequest>, Vec<u8>)>,
+    ) -> bool {
+        if !self.enabled() || !self.is_onset_current() {
+            return false;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let (seal_tx, seal_rx) = tokio::sync::oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let seal_slot = match immediate {
+            Some(payload) => {
+                let _ = seal_tx.send(payload);
+                None
+            }
+            None => Some(seal_tx),
+        };
+        let prev = {
+            let mut slot = self.service.worker.lock().unwrap();
+            if slot.as_ref().is_some_and(|w| w.request_id > self.id) {
+                return false;
+            }
+            slot.replace(ActiveWorker {
+                request_id: self.id,
+                seal_tx: seal_slot,
+                cancel_tx,
+            })
+        };
+        if let Some(prev) = prev {
+            prev.cancel_tx.send_replace(true);
+        }
+        rt.spawn(run_worker_task(
+            Arc::clone(&self.service),
+            self.id,
+            seal_rx,
+            cancel_rx,
+        ));
+        // If `cancel()` or a mode switch raced with slot insertion, tear down now.
+        if !self.is_onset_current() {
+            self.service.cancel_worker_if(self.id);
+            return false;
+        }
+        true
     }
 
     /// Only finalized user input can support a durable personal note.
@@ -725,25 +844,28 @@ impl VoiceMemoryRequest {
             }
         };
         if !self.active() || bytes.len() < MIN_BYTES {
+            self.service.cancel_worker_if(self.id);
             self.result.send_replace(Some(None));
             return;
         }
-        let Ok(permit) = self.service.inference.clone().try_acquire_owned() else {
-            self.result.send_replace(Some(None));
-            return;
+        let delivered = if self.preloaded.load(Ordering::Acquire) {
+            let seal_tx = {
+                let mut slot = self.service.worker.lock().unwrap();
+                slot.as_mut()
+                    .filter(|w| w.request_id == self.id)
+                    .and_then(|w| w.seal_tx.take())
+            };
+            match seal_tx {
+                Some(tx) => tx.send((Arc::clone(self), bytes)).is_ok(),
+                None => false,
+            }
+        } else {
+            self.spawn_worker_and_deliver(Some((Arc::clone(self), bytes)))
         };
-        let request = self.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let embedding =
-                tokio::time::timeout(TIME_LIMIT, extract(&request.service.helper, bytes))
-                    .await
-                    .ok()
-                    .flatten();
-            request
-                .result
-                .send_replace(Some(embedding.filter(|_| request.active())));
-        });
+        if !delivered {
+            self.service.cancel_worker_if(self.id);
+            self.result.send_replace(Some(None));
+        }
     }
 
     async fn embedding(&self) -> Option<SpeakerEmbedding> {
@@ -1083,15 +1205,102 @@ struct Extracted {
     embedding: Vec<f32>,
 }
 
-async fn extract(helper: &Path, bytes: Vec<u8>) -> Option<SpeakerEmbedding> {
-    let mut child = tokio::process::Command::new(helper)
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|cancelled| *cancelled).await;
+}
+
+async fn reap_child(child: &mut tokio::process::Child) {
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill().await;
+    }
+}
+
+async fn run_worker_task(
+    service: Arc<VoiceMemory>,
+    request_id: u64,
+    mut seal_rx: tokio::sync::oneshot::Receiver<(Arc<VoiceMemoryRequest>, Vec<u8>)>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let permit = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            service.clear_worker_if(request_id);
+            if let Ok((request, _)) = seal_rx.try_recv() {
+                request.result.send_replace(Some(None));
+            }
+            return;
+        }
+        acquired = service.inference.clone().acquire_owned() => {
+            match acquired {
+                Ok(permit) => permit,
+                Err(_) => {
+                    service.clear_worker_if(request_id);
+                    if let Ok((request, _)) = seal_rx.try_recv() {
+                        request.result.send_replace(Some(None));
+                    }
+                    return;
+                }
+            }
+        }
+    };
+    let _permit = permit;
+    if *cancel_rx.borrow() {
+        service.clear_worker_if(request_id);
+        if let Ok((request, _)) = seal_rx.try_recv() {
+            request.result.send_replace(Some(None));
+        }
+        return;
+    }
+    let Ok(mut child) = tokio::process::Command::new(&service.helper)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .ok()?;
+    else {
+        // Leave `result` untouched unless `seal()` already delivered PCM, so
+        // test fixtures with a non-executable helper can inject vectors.
+        service.clear_worker_if(request_id);
+        if let Ok((request, _)) = seal_rx.try_recv() {
+            request.result.send_replace(Some(None));
+        }
+        return;
+    };
+
+    let sealed = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => None,
+        _ = tokio::time::sleep(PRELOAD_LIMIT) => None,
+        msg = &mut seal_rx => msg.ok(),
+    };
+    let Some((request, bytes)) = sealed else {
+        reap_child(&mut child).await;
+        service.clear_worker_if(request_id);
+        if let Ok((request, _)) = seal_rx.try_recv() {
+            request.result.send_replace(Some(None));
+        }
+        return;
+    };
+
+    let embedding = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => None,
+        res = tokio::time::timeout(TIME_LIMIT, finish_extract(&mut child, bytes)) => {
+            res.ok().flatten()
+        }
+    };
+    reap_child(&mut child).await;
+    service.clear_worker_if(request_id);
+    request
+        .result
+        .send_replace(Some(embedding.filter(|_| request.active())));
+}
+
+async fn finish_extract(
+    child: &mut tokio::process::Child,
+    bytes: Vec<u8>,
+) -> Option<SpeakerEmbedding> {
     let mut input = child.stdin.take()?;
     input.write_all(&bytes).await.ok()?;
     drop(input);
@@ -2295,5 +2504,189 @@ mod tests {
                     .ok
             );
         }
+    }
+
+    fn write_spy_helper(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = dir.join("spy-speaker-helper");
+        let spawn_log = dir.join("spawns.log");
+        let overlap_log = dir.join("overlap.log");
+        let lock_file = dir.join("active.lock");
+        let script = [
+            "#!/usr/bin/python3".to_string(),
+            "import fcntl, json, os, sys".to_string(),
+            format!("lock = open({:?}, 'w')", lock_file.to_str().unwrap()),
+            "try:".to_string(),
+            "    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)".to_string(),
+            "except BlockingIOError:".to_string(),
+            format!("    with open({:?}, 'a') as f:", overlap_log.to_str().unwrap()),
+            "        f.write(f'{os.getpid()}\\n')".to_string(),
+            "    sys.exit(1)".to_string(),
+            format!("with open({:?}, 'a') as f:", spawn_log.to_str().unwrap()),
+            "    f.write(f'{os.getpid()}\\n')".to_string(),
+            "    f.flush()".to_string(),
+            "data = sys.stdin.buffer.read()".to_string(),
+            format!("if len(data) < {MIN_BYTES}:"),
+            "    sys.exit(2)".to_string(),
+            format!(
+                "emb = [1.0] + [0.0] * ({} - 1)",
+                crate::speaker_profiles::EMBEDDING_DIMENSIONS
+            ),
+            format!(
+                "sys.stdout.write(json.dumps({{'model': {:?}, 'embedding': emb}}) + '\\n')",
+                SPEAKER_EMBEDDING_MODEL
+            ),
+            "sys.stdout.flush()".to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (helper, spawn_log, overlap_log)
+    }
+
+    async fn wait_for_spawn_count(spawn_log: &Path, expected: usize) -> Vec<u32> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(content) = std::fs::read_to_string(spawn_log) {
+                let pids: Vec<u32> = content
+                    .lines()
+                    .filter_map(|line| line.trim().parse::<u32>().ok())
+                    .collect();
+                if pids.len() >= expected {
+                    return pids;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} worker spawn(s)"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_pid_reaped(pid: u32) {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while proc_dir.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "worker pid {pid} was not killed and reaped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn preload_spawns_at_onset_and_reuses_child_on_seal() {
+        let dir = tempdir().unwrap();
+        let (helper, spawn_log, overlap_log) = write_spy_helper(dir.path());
+        let service = VoiceMemory::new(dir.path(), &helper, None);
+        service.configure("enable").unwrap();
+
+        let req = service.begin_request();
+        // First PCM chunk triggers per-request preload BEFORE seal() is called.
+        req.push_pcm(&[0, 0]);
+        let pids = wait_for_spawn_count(&spawn_log, 1).await;
+        assert_eq!(pids.len(), 1);
+        assert!(PathBuf::from(format!("/proc/{}", pids[0])).exists());
+
+        // Sealing reuses the already-preloaded child instead of spawning a second one.
+        req.push_pcm(&vec![0u8; MIN_BYTES - 2]);
+        req.seal();
+        assert!(req.embedding().await.is_some());
+        wait_pid_reaped(pids[0]).await;
+
+        let final_pids = wait_for_spawn_count(&spawn_log, 1).await;
+        assert_eq!(final_pids.len(), 1, "seal() must reuse the onset-preloaded child");
+        assert!(!overlap_log.exists(), "must never overlap two speaker workers");
+        assert!(service.worker.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn preload_cleans_up_child_on_cancel_drop_pause_and_onset_replacement() {
+        let dir = tempdir().unwrap();
+        let (helper, spawn_log, overlap_log) = write_spy_helper(dir.path());
+        let service = VoiceMemory::new(dir.path(), &helper, None);
+        service.configure("enable").unwrap();
+
+        // 1. cancel() kills and reaps the preloaded child immediately.
+        let r1 = service.begin_request();
+        r1.push_pcm(&[0, 0]);
+        let pids = wait_for_spawn_count(&spawn_log, 1).await;
+        let pid1 = pids[0];
+        r1.cancel();
+        wait_pid_reaped(pid1).await;
+        assert!(r1.embedding().await.is_none());
+
+        // 2. New onset kills and reaps prior child BEFORE spawning the replacement (<= 1 active).
+        let r2 = service.begin_request();
+        r2.push_pcm(&[0, 0]);
+        let pids = wait_for_spawn_count(&spawn_log, 2).await;
+        let pid2 = pids[1];
+
+        let r3 = service.begin_request();
+        r3.push_pcm(&[0, 0]);
+        let pids = wait_for_spawn_count(&spawn_log, 3).await;
+        let pid3 = pids[2];
+        wait_pid_reaped(pid2).await;
+        assert!(!overlap_log.exists(), "onset replacement must reap old child before spawning new");
+
+        // r3 completes cleanly when sealed.
+        r3.push_pcm(&vec![0u8; MIN_BYTES - 2]);
+        r3.seal();
+        assert!(r3.embedding().await.is_some());
+        wait_pid_reaped(pid3).await;
+
+        // 3. Dropping an unsealed request kills and reaps its preloaded child (0 MiB idle RAM).
+        let r4 = service.begin_request();
+        r4.push_pcm(&[0, 0]);
+        let pids = wait_for_spawn_count(&spawn_log, 4).await;
+        let pid4 = pids[3];
+        drop(r4);
+        wait_pid_reaped(pid4).await;
+
+        // 4. Switching to room-only or pause kills and reaps any active preloaded child.
+        let r5 = service.begin_request();
+        r5.push_pcm(&[0, 0]);
+        let pids = wait_for_spawn_count(&spawn_log, 5).await;
+        let pid5 = pids[4];
+        service.configure("room").unwrap();
+        wait_pid_reaped(pid5).await;
+
+        assert!(!overlap_log.exists(), "must never run >1 worker concurrently");
+        assert!(service.worker.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn room_only_mode_never_spawns_speaker_helper() {
+        let dir = tempdir().unwrap();
+        let (helper, spawn_log, _) = write_spy_helper(dir.path());
+        let service = VoiceMemory::new(dir.path(), &helper, None);
+        service.configure("room").unwrap();
+        assert!(service.room_listening());
+        assert!(!service.enabled());
+
+        let req = service.begin_request();
+        req.push_pcm(&vec![0u8; MIN_BYTES]);
+        req.seal();
+        req.played(&json!({
+            "track": {"track_id": "track-room-preload", "title": "Noon", "artist": "Trio"},
+            "dispatch": {"started": true}
+        }))
+        .await;
+        let router = System2Router::with_providers(vec![], 1, 1);
+        let plays = req.call(json!({"action": "plays"}), &router).await.unwrap();
+        assert_eq!(plays["scope"], "room");
+        assert!(plays.to_string().contains("Noon"));
+        req.finish("play something else");
+        drop(req);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !spawn_log.exists(),
+            "room-only mode must never spawn the speaker helper"
+        );
+        assert!(service.worker.lock().unwrap().is_none());
     }
 }
