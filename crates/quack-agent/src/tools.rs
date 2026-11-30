@@ -739,7 +739,10 @@ impl QuackRuntime {
             .unwrap_or_else(CharacterCatalog::default_dir);
         let characters = Arc::new(CharacterCatalog::scan(characters_dir));
         let sessions = Arc::new(SessionManager::default());
-        let traces = Arc::new(TraceStore::default());
+        let traces = Arc::new(TraceStore::open_jsonl(
+            cfg.data_dir.join(crate::trace::VOICE_TRACES_FILE),
+            crate::trace::DEFAULT_PERSISTED_TRACE_CAPACITY,
+        ));
         let memory = Arc::new(
             HouseholdMemory::open(&cfg.data_dir.join("memory.db"))
                 .map_err(|e| format!("open memory.db: {e}"))?,
@@ -1004,11 +1007,48 @@ impl QuackRuntime {
         (!tool.name().starts_with("home.") || self.home_configured()).then(|| Arc::clone(tool))
     }
 
-    /// Only registered names enter diagnostics. Malformed provider tool names can contain speech.
+    /// Only registered names and sanitized structural status keys enter diagnostics.
+    /// Malformed provider tool names, raw speech, and private memory/family payloads never enter traces.
     pub fn voice_tool_trace(&self, result: &ToolInvocationResult, started_ms: u64) -> ToolTraceEntry {
+        let registered = self
+            .tools
+            .get(&result.tool)
+            .map(|tool| tool.name());
+        let tool = registered.unwrap_or("unknown").to_owned();
+        let (action_summary, status) = match registered {
+            Some("sounds.play" | "sounds.replay" | "sounds.different" | "sounds.create" | "sounds.close") => {
+                let st = result
+                    .output
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(|s| crate::state::normalize_subject(s))
+                    .filter(|s| !s.is_empty());
+                // Structural action name only — never include subjects/payloads in diagnostic traces.
+                let summary = tool.strip_prefix("sounds.").map(str::to_owned);
+                (summary, st)
+            }
+            Some("jobs.list" | "jobs.cancel" | "jobs.dismiss" | "jobs.clear") => {
+                let act = tool.strip_prefix("jobs.").map(str::to_owned);
+                let st = if result.ok { Some("ok".into()) } else { Some("error".into()) };
+                (act, st)
+            }
+            Some("memory" | "family") | None => (None, None),
+            Some(_) => {
+                let st = result
+                    .output
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(crate::state::normalize_subject)
+                    .filter(|s| !s.is_empty() && s.len() <= 32)
+                    .or_else(|| Some(if result.ok { "ok".into() } else { "error".into() }));
+                (None, st)
+            }
+        };
         ToolTraceEntry {
-            tool: self.tools.get(&result.tool).map_or("unknown", |tool| tool.name()).to_owned(),
+            tool,
             principal: CallerPrincipal::FamilyVoice.as_str().to_owned(),
+            action_summary,
+            status,
             started_ms,
             duration_ms: result.duration_ms,
             ok: result.ok,
@@ -2495,12 +2535,48 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let presentation_id = c.sessions.begin_presentation();
                     let now_ts = Utc::now().timestamp().max(0) as u64;
 
-                    // 1. Strict exact lookup via PackIndex (NEVER matches broad tags like "big cat" -> "lion").
-                    if let Some(hit) = c
-                        .pack_index
-                        .resolve_for_play_for_lang(subject, qualifier, Some(&lang))
-                        .map_err(tool_err)?
-                    {
+                    // 1. Strict exact lookup via PackIndex with qualifier-to-canonical fallback:
+                    //    (a) exact (subject, qualifier), (b) qualifier alone (e.g. ("chicken","rooster") -> "rooster"),
+                    //    (c) combined "subject qualifier" / "qualifier subject", (d) exact subject match.
+                    let index_hit = {
+                        let mut found = c
+                            .pack_index
+                            .resolve_for_play_for_lang(subject, qualifier, Some(&lang))
+                            .map_err(tool_err)?;
+                        if found.is_none()
+                            && let Some(q) = qualifier.map(str::trim).filter(|q| !q.is_empty())
+                        {
+                            found = c
+                                .pack_index
+                                .resolve_for_play_for_lang(q, None, Some(&lang))
+                                .map_err(tool_err)?;
+                            if found.is_none() {
+                                let subj = subject.trim();
+                                if !subj.is_empty() {
+                                    let fwd = format!("{subj} {q}");
+                                    found = c
+                                        .pack_index
+                                        .resolve_for_play_for_lang(&fwd, None, Some(&lang))
+                                        .map_err(tool_err)?;
+                                    if found.is_none() {
+                                        let rev = format!("{q} {subj}");
+                                        found = c
+                                            .pack_index
+                                            .resolve_for_play_for_lang(&rev, None, Some(&lang))
+                                            .map_err(tool_err)?;
+                                    }
+                                }
+                            }
+                            if found.is_none() {
+                                found = c
+                                    .pack_index
+                                    .resolve_for_play_for_lang(subject, None, Some(&lang))
+                                    .map_err(tool_err)?;
+                            }
+                        }
+                        found
+                    };
+                    if let Some(hit) = index_hit {
                         if hit.local_cached {
                             // Prefer registered catalog entry, else load ONLY if real files exist on disk!
                             let entry = c.sounds.get_pack(&hit.canonical_id).or_else(|| {
@@ -3128,8 +3204,17 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     } else {
                         None
                     };
+                    let status = if needs_create {
+                        if create_job.is_some() {
+                            "creating_different"
+                        } else {
+                            "needs_create"
+                        }
+                    } else {
+                        "playing_alternate"
+                    };
                     Ok(json!({
-                        "status": if needs_create { "needs_create" } else { "playing_alternate" },
+                        "status": status,
                         "needs_create": needs_create,
                         "creating_new_take": create_job.is_some(),
                         "create_job": create_job,
@@ -3489,6 +3574,65 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "job_id": { "type": "string", "description": "Job ID to cancel." }
             },
             "required": ["job_id"]
+        })));
+    }
+
+    // 25b. jobs.dismiss (dismiss a ready/failed/cancelled background task card cleanly)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "jobs.dismiss",
+            "Dismiss a finished (ready, failed, or cancelled) background job from the task list.",
+            move |tctx, args| {
+                let c = c.clone();
+                async move {
+                    let job_id = args
+                        .get("job_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("jobs.dismiss requires job_id"))?;
+                    let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
+                    let dismissed = c.jobs.dismiss_visible(job_id, maintainer).map_err(tool_err)?;
+                    Ok(json!({
+                        "job": dismissed,
+                        "dismissed": true,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "job_id": { "type": "string", "description": "Job ID to dismiss." }
+            },
+            "required": ["job_id"]
+        })));
+    }
+
+    // 25c. jobs.clear (clear all finished ready/failed/cancelled background tasks in one call)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "jobs.clear",
+            "Clear all finished (ready, failed, or cancelled) background tasks.",
+            move |tctx, _args| {
+                let c = c.clone();
+                async move {
+                    let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
+                    let cleared = c.jobs.clear_finished_visible(maintainer);
+                    let remaining = c.jobs.list_visible(None, None, maintainer);
+                    Ok(json!({
+                        "cleared": cleared,
+                        "remaining_count": remaining.jobs.len(),
+                        "active_count": remaining.active_count,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
         })));
     }
 
@@ -8708,5 +8852,202 @@ mod tests {
         assert!(rt.ctx.weather.home_override().is_none());
         assert!(rt.ctx.settings.get().weather_latitude.is_none());
         assert_eq!(rt.ctx.weather.active_view_snapshot().unwrap().location, "Home");
+    }
+
+    #[tokio::test]
+    async fn sounds_play_resolves_rooster_qualifier_hebrew_and_different_on_single_take() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        // Populate catalog + pack_index with both chicken (תרנגולת) and rooster (תרנגול, 2 takes).
+        let chicken = SoundPackEntry {
+            id: "chicken".into(),
+            subject: "chicken".into(),
+            title: "Chicken".into(),
+            titles: BTreeMap::from([
+                ("en".into(), "Chicken".into()),
+                ("he".into(), "תרנגולת".into()),
+            ]),
+            qualifier: None,
+            visual_path: "packs/chicken/cover.jpg".into(),
+            images: vec![],
+            takes: vec![crate::state::SoundTake {
+                id: "chicken-take-1".into(),
+                path: "packs/chicken/take1.ogg".into(),
+                labels: BTreeMap::new(),
+                duration_ms: 1200,
+                generated: false,
+                provenance: None,
+                image_id: None,
+            }],
+            generated: false,
+            pinned: false,
+        };
+        let rooster = SoundPackEntry {
+            id: "rooster".into(),
+            subject: "rooster".into(),
+            title: "Rooster".into(),
+            titles: BTreeMap::from([
+                ("en".into(), "Rooster".into()),
+                ("he".into(), "תרנגול".into()),
+            ]),
+            qualifier: None,
+            visual_path: "packs/rooster/cover.jpg".into(),
+            images: vec![],
+            takes: vec![
+                crate::state::SoundTake {
+                    id: "rooster-take-1".into(),
+                    path: "packs/rooster/take1.ogg".into(),
+                    labels: BTreeMap::new(),
+                    duration_ms: 1200,
+                    generated: false,
+                    provenance: None,
+                    image_id: None,
+                },
+                crate::state::SoundTake {
+                    id: "rooster-take-2".into(),
+                    path: "packs/rooster/take2.ogg".into(),
+                    labels: BTreeMap::new(),
+                    duration_ms: 1400,
+                    generated: false,
+                    provenance: None,
+                    image_id: None,
+                },
+            ],
+            generated: false,
+            pinned: false,
+        };
+        rt.ctx.sounds.register_pack(chicken.clone());
+        rt.ctx.sounds.register_pack(rooster.clone());
+        rt.ctx.pack_index.upsert(&crate::pack_index::PackRecord {
+            canonical_id: "chicken".into(),
+            subject: "chicken".into(),
+            title: "Chicken".into(),
+            aliases_en: "chicken,hen".into(),
+            aliases_he: "תרנגולת".into(),
+            aliases_ru: "курица".into(),
+            qualifier: String::new(),
+            tags: String::new(),
+            generated: false,
+            pinned: false,
+            size_bytes: 1024,
+            last_played_at: 0,
+            local_path: Some("packs/chicken".into()),
+            thumb_path: None,
+            archive_uri: None,
+            visual_format: "jpeg".into(),
+            audio_format: "opus".into(),
+            sha256: "abc".into(),
+        }).unwrap();
+        rt.ctx.pack_index.upsert(&crate::pack_index::PackRecord {
+            canonical_id: "rooster".into(),
+            subject: "rooster".into(),
+            title: "Rooster".into(),
+            aliases_en: "rooster,cockerel".into(),
+            aliases_he: "תרנגול".into(),
+            aliases_ru: "петух".into(),
+            qualifier: String::new(),
+            tags: String::new(),
+            generated: false,
+            pinned: false,
+            size_bytes: 1024,
+            last_played_at: 0,
+            local_path: Some("packs/rooster".into()),
+            thumb_path: None,
+            archive_uri: None,
+            visual_format: "jpeg".into(),
+            audio_format: "opus".into(),
+            sha256: "def".into(),
+        }).unwrap();
+
+        // Exact forensic repro: sounds.play(subject="chicken", qualifier="rooster") hits rooster!
+        let r1 = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "chicken", "qualifier": "rooster", "lang": "he" }),
+            )
+            .await;
+        assert!(r1.ok, "{:?}", r1.output);
+        assert_eq!(r1.output["status"], "playing");
+        assert_eq!(r1.output["cache_hit"], true);
+        assert_eq!(r1.output["presentation"]["pack_id"], "rooster");
+        assert_eq!(rt.ctx.jobs.list(None, None).jobs.len(), 0, "must not auto-create chicken-rooster");
+
+        // Hebrew alias lookup hits rooster.
+        let r_he = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "תרנגול", "lang": "he" }),
+            )
+            .await;
+        assert!(r_he.ok, "{:?}", r_he.output);
+        assert_eq!(r_he.output["presentation"]["pack_id"], "rooster");
+
+        // Multi-take sounds.different never repeats the just-played take.
+        let first_take = r_he.output["presentation"]["take_id"].as_str().unwrap().to_string();
+        let diff_multi = rt
+            .invoke(CallerPrincipal::FamilyVoice, "sounds.different", json!({}))
+            .await;
+        assert!(diff_multi.ok, "{:?}", diff_multi.output);
+        assert_eq!(diff_multi.output["status"], "playing_alternate");
+        assert_ne!(diff_multi.output["presentation"]["take_id"], first_take);
+
+        // Single-take pack: sounds.different returns status="creating_different" without advancing presentation_id.
+        let play_jet = rt
+            .invoke(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "jet" }))
+            .await;
+        let jet_pid = play_jet.output["presentation"]["presentation_id"].as_u64().unwrap();
+        let diff_single = rt
+            .invoke(CallerPrincipal::TouchUi, "sounds.different", json!({}))
+            .await;
+        assert!(diff_single.ok, "{:?}", diff_single.output);
+        assert_eq!(diff_single.output["status"], "creating_different");
+        assert_eq!(diff_single.output["needs_create"], true);
+        assert_eq!(
+            diff_single.output["presentation"]["presentation_id"].as_u64().unwrap(),
+            jet_pid,
+            "1-take sounds.different must not bump presentation_id to replay the same clip"
+        );
+    }
+
+    #[tokio::test]
+    async fn jobs_dismiss_and_clear_work_via_runtime_and_voice_facade() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        rt.ctx.jobs.register("j1", "sounds.create", "Rooster", "Queued", 0.1, 1);
+        rt.ctx.jobs.mark_ready("j1", "rooster");
+        rt.ctx.jobs.register("j2", "sounds.create", "Cat", "Queued", 0.1, 2);
+        rt.ctx.jobs.mark_failed("j2", "net");
+        rt.ctx.jobs.register("j3", "sounds.create", "Owl", "Running", 0.4, 3);
+        rt.ctx.jobs.update_stage("j3", JobStatus::Running, "Generating", 0.4);
+
+        let (tool_dismiss, args_dismiss) = crate::voice_facade::resolve_voice_facade_call(
+            "jobs",
+            json!({ "action": "dismiss", "job_id": "j1" }),
+        )
+        .unwrap();
+        assert_eq!(tool_dismiss, "jobs.dismiss");
+        let res = rt
+            .invoke(CallerPrincipal::FamilyVoice, &tool_dismiss, args_dismiss)
+            .await;
+        assert!(res.ok, "{:?}", res.output);
+        assert_eq!(res.output["dismissed"], true);
+        assert!(rt.ctx.jobs.get("j1").is_none());
+
+        let (tool_clear, args_clear) = crate::voice_facade::resolve_voice_facade_call(
+            "jobs",
+            json!({ "action": "clear" }),
+        )
+        .unwrap();
+        assert_eq!(tool_clear, "jobs.clear");
+        let cleared = rt
+            .invoke(CallerPrincipal::FamilyVoice, &tool_clear, args_clear)
+            .await;
+        assert!(cleared.ok, "{:?}", cleared.output);
+        assert_eq!(cleared.output["cleared"], 1);
+        assert!(rt.ctx.jobs.get("j2").is_none());
+        assert!(rt.ctx.jobs.get("j3").is_some(), "active job stays after clear");
     }
 }

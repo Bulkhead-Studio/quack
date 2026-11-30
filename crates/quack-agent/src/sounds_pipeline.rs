@@ -613,6 +613,79 @@ impl SoundsPipeline {
         )
     }
 
+    fn canonicalize_create_subject(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        metadata: &CreatePackMetadata,
+    ) -> (String, Option<String>) {
+        // 1. Built-in multilingual alias map for common EN/HE/RU subjects so parallel
+        //    requests in Hebrew/Russian & English coalesce into ONE creation job even
+        //    before a pack is installed in packs.db.
+        fn builtin_alias(raw: &str) -> Option<&'static str> {
+            match raw.trim().to_lowercase().as_str() {
+                "תרנגול" | "петух" | "rooster" | "cockerel" => Some("rooster"),
+                "תרנגולת" | "תרנגול הודו" | "курица" | "hen" | "chicken" => Some("chicken"),
+                "ברווז" | "утка" | "duck" => Some("duck"),
+                "כלב" | "собака" | "dog" => Some("dog"),
+                "חתול" | "חתולה" | "кошка" | "кот" | "cat" => Some("cat"),
+                "פרה" | "корова" | "cow" => Some("cow"),
+                "אריה" | "лев" | "lion" => Some("lion"),
+                "פיל" | "слон" | "elephant" => Some("elephant"),
+                "סוס" | "лошадь" | "horse" => Some("horse"),
+                "כבשה" | "овца" | "sheep" => Some("sheep"),
+                "חזיר" | "свинья" | "pig" => Some("pig"),
+                "צפרדע" | "лягушка" | "frog" => Some("frog"),
+                "ינשוף" | "сова" | "owl" => Some("owl"),
+                "זאב" | "волк" | "wolf" => Some("wolf"),
+                "דוב" | "медведь" | "bear" => Some("bear"),
+                "קוף" | "обезьяна" | "monkey" => Some("monkey"),
+                _ => None,
+            }
+        }
+
+        let trimmed_sub = subject.trim();
+        let trimmed_qual = qualifier.map(str::trim).filter(|q| !q.is_empty());
+
+        // Check if an already-installed pack matches exact (subject, qualifier) or if the
+        // qualifier itself is a canonical pack/alias (e.g. ("chicken", Some("rooster")) -> "rooster").
+        // Never strip a real scene/variation qualifier (e.g. "in a cave") during sounds.create!
+        if let Ok(Some(hit)) = self.pack_index.resolve_for_play(trimmed_sub, trimmed_qual) {
+            let q = hit.qualifier.filter(|s| !s.trim().is_empty());
+            return (hit.subject, q);
+        }
+        if let Some(q) = trimmed_qual {
+            if let Ok(Some(hit)) = self.pack_index.resolve_for_play(q, None) {
+                let hq = hit.qualifier.filter(|s| !s.trim().is_empty());
+                return (hit.subject, hq);
+            }
+            if let Some(canon_q) = builtin_alias(q)
+                && self.catalog.find_pack(canon_q, None).is_some()
+            {
+                return (canon_q.to_string(), None);
+            }
+        }
+        if trimmed_qual.is_none()
+            && let Some(existing) = self.catalog.find_pack(trimmed_sub, None)
+        {
+            return (existing.subject, existing.qualifier);
+        }
+        if let Some(canon) = builtin_alias(trimmed_sub) {
+            return (canon.to_string(), trimmed_qual.map(String::from));
+        }
+        if let Some(en_title) = metadata
+            .titles
+            .get("en")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            && !trimmed_sub.is_ascii()
+        {
+            return (en_title.to_lowercase(), trimmed_qual.map(String::from));
+        }
+        (trimmed_sub.to_string(), trimmed_qual.map(String::from))
+    }
+
     /// Enqueue a `sounds.create` job with optional localized `titles`, `aliases`, and `add_take`.
     pub fn enqueue_create_with_metadata(
         self: &Arc<Self>,
@@ -621,11 +694,16 @@ impl SoundsPipeline {
         pinned: bool,
         metadata: CreatePackMetadata,
     ) -> Result<(CreateJobRecord, bool), String> {
-        let norm_subject = normalize_subject(subject);
+        let (canon_subject, canon_qualifier) =
+            self.canonicalize_create_subject(subject, qualifier, &metadata);
+        let norm_subject = normalize_subject(&canon_subject);
         if norm_subject.is_empty() {
             return Err("subject must not be empty".into());
         }
-        let norm_qual = qualifier.map(normalize_subject).filter(|q| !q.is_empty());
+        let norm_qual = canon_qualifier
+            .as_deref()
+            .map(normalize_subject)
+            .filter(|q| !q.is_empty());
         let base_key = match &norm_qual {
             Some(q) => format!("{norm_subject}::{q}"),
             None => norm_subject.clone(),
@@ -655,11 +733,8 @@ impl SoundsPipeline {
         let record = CreateJobRecord {
             job_id: job_id.clone(),
             dedupe_key: dedupe_key.clone(),
-            subject: subject.trim().to_string(),
-            qualifier: qualifier
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from),
+            subject: canon_subject,
+            qualifier: canon_qualifier,
             origin_turn_id,
             origin_presentation_id,
             state: CreateJobState::Pending,
@@ -1040,7 +1115,18 @@ impl SoundsPipeline {
     }
 
     fn queue_ready_event(&self, event: PackReadyEvent) {
+        let norm_id = normalize_subject(&event.pack_id);
+        let norm_subj = normalize_subject(&event.subject);
         let mut queue = self.pending_ready.lock().unwrap();
+        // Dedupe by canonical pack_id or normalized subject so the same pack never emits
+        // duplicate ready notifications or cards.
+        let duplicate = queue.iter().any(|existing| {
+            (!norm_id.is_empty() && normalize_subject(&existing.pack_id) == norm_id)
+                || (!norm_subj.is_empty() && normalize_subject(&existing.subject) == norm_subj)
+        });
+        if duplicate {
+            return;
+        }
         if queue.len() >= 16 {
             queue.pop_front();
         }
@@ -2434,6 +2520,53 @@ mod tests {
         assert!(
             err.contains("exceed safe bounds"),
             "expected pre-decode dimension rejection, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hebrew_and_english_aliases_coalesce_and_ready_events_dedupe() {
+        let dir = tempdir().unwrap();
+        let catalog = Arc::new(SoundsCatalog::empty());
+        let pack_index = Arc::new(PackIndex::open_in_memory().unwrap());
+        let sessions = Arc::new(SessionManager::default());
+        let jobs = Arc::new(JobRegistry::new());
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                dir.path().join("packs"),
+                None,
+                PackBudget::default(),
+                Arc::new(FixtureVisualProvider::default()),
+                Arc::new(FixtureAudioProvider::default()),
+                catalog,
+                pack_index,
+                sessions,
+                jobs,
+            )
+            .unwrap(),
+        );
+
+        let (j_he, coalesced1) = pipeline.enqueue_create("תרנגול", None, false).unwrap();
+        let (j_en, coalesced2) = pipeline.enqueue_create("rooster", None, false).unwrap();
+        assert!(!coalesced1);
+        assert!(coalesced2, "Hebrew and English aliases must coalesce into one job");
+        assert_eq!(j_he.job_id, j_en.job_id);
+        assert_eq!(j_he.subject, "rooster");
+
+        // Duplicate PackReadyEvent for the same canonical pack/subject emits only once.
+        let evt = PackReadyEvent {
+            pack_id: "rooster".into(),
+            subject: "rooster".into(),
+            title: "Rooster".into(),
+            titles: BTreeMap::from([("en".into(), "Rooster".into())]),
+            lang: "en".into(),
+            is_new_take: false,
+        };
+        pipeline.queue_ready_event(evt.clone());
+        pipeline.queue_ready_event(evt);
+        assert!(pipeline.pop_ready_event().is_some());
+        assert!(
+            pipeline.pop_ready_event().is_none(),
+            "duplicate PackReadyEvent must be deduped"
         );
     }
 }

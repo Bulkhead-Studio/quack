@@ -198,21 +198,36 @@ impl JobRegistry {
     }
 
     /// Transition an active job to `Ready` with its `result_ref`.
+    /// Also prunes any older `Ready` entry with the exact same `(kind, result_ref)` so
+    /// duplicate Ready cards for the same pack never accumulate.
     pub fn mark_ready(&self, job_id: &str, result_ref: impl Into<String>) {
+        let result_ref = result_ref.into();
         let emitted = {
             let mut map = self.entries.lock().unwrap();
-            map.get_mut(job_id).and_then(|entry| {
+            let target_kind = map.get(job_id).map(|e| e.record.kind.clone());
+            let record = map.get_mut(job_id).and_then(|entry| {
                 if entry.record.status.is_terminal() || entry.cancel_flag.load(Ordering::SeqCst) {
                     return None;
                 }
                 entry.record.status = JobStatus::Ready;
                 entry.record.stage = "Ready".to_string();
                 entry.record.progress = 1.0;
-                entry.record.result_ref = Some(result_ref.into());
+                entry.record.result_ref = Some(result_ref.clone());
                 entry.record.error = None;
                 entry.record.updated_at_ms = now_ms();
                 Some(entry.record.clone())
-            })
+            });
+            if let (Some(_), Some(kind)) = (&record, target_kind)
+                && !result_ref.trim().is_empty()
+            {
+                map.retain(|id, entry| {
+                    id == job_id
+                        || !(entry.record.status == JobStatus::Ready
+                            && entry.record.kind == kind
+                            && entry.record.result_ref.as_deref() == Some(result_ref.as_str()))
+                });
+            }
+            record
         };
         if let Some(record) = emitted {
             let _ = self.events.send(JobEvent::Ready(record));
@@ -265,6 +280,54 @@ impl JobRegistry {
         };
         let _ = self.events.send(JobEvent::Cancelled(record.clone()));
         Ok(record)
+    }
+
+    /// Dismiss (remove) a job from the registry. Works cleanly on terminal jobs
+    /// (`Ready`, `Failed`, `Cancelled`), and if called on an active job signals cancellation
+    /// before removing it so no task card can ever get stuck.
+    pub fn dismiss(&self, job_id: &str) -> Result<JobRecord, String> {
+        self.dismiss_visible(job_id, true)
+    }
+
+    pub fn dismiss_visible(&self, job_id: &str, include_creator: bool) -> Result<JobRecord, String> {
+        let (record, was_active) = {
+            let mut map = self.entries.lock().unwrap();
+            let visible = map
+                .get(job_id)
+                .is_some_and(|e| include_creator || household_job(&e.record.kind));
+            if !visible {
+                return Err(format!("job '{job_id}' not found"));
+            }
+            let mut entry = map.remove(job_id).unwrap();
+            let was_active = entry.record.status.is_active();
+            if was_active {
+                entry.cancel_flag.store(true, Ordering::SeqCst);
+                entry.record.status = JobStatus::Cancelled;
+                entry.record.stage = "Cancelled".to_string();
+                entry.record.error = Some("cancelled".to_string());
+                entry.record.updated_at_ms = now_ms();
+            }
+            (entry.record, was_active)
+        };
+        if was_active {
+            let _ = self.events.send(JobEvent::Cancelled(record.clone()));
+        }
+        Ok(record)
+    }
+
+    /// Remove all terminal (`Ready`, `Failed`, `Cancelled`) jobs from the registry and return how many were cleared.
+    pub fn clear_finished(&self) -> usize {
+        self.clear_finished_visible(true)
+    }
+
+    pub fn clear_finished_visible(&self, include_creator: bool) -> usize {
+        let mut map = self.entries.lock().unwrap();
+        let before = map.len();
+        map.retain(|_, entry| {
+            !(entry.record.status.is_terminal()
+                && (include_creator || household_job(&entry.record.kind)))
+        });
+        before - map.len()
     }
 
     pub fn is_cancelled(&self, job_id: &str) -> bool {
@@ -477,5 +540,36 @@ mod tests {
         ));
         assert_eq!(events[2].record().turn_id, 10);
         assert_eq!(events[4].record().turn_id, 11);
+    }
+
+    #[test]
+    fn dismiss_clear_finished_and_ready_dedupe_work_cleanly() {
+        let reg = JobRegistry::new();
+        reg.register("j-ready-1", "sounds.create", "Creating Rooster", "Queued", 0.1, 1);
+        reg.mark_ready("j-ready-1", "rooster");
+        // A second Ready job for the exact same (kind, result_ref) replaces the duplicate card.
+        reg.register("j-ready-2", "sounds.create", "Creating Rooster", "Queued", 0.1, 2);
+        reg.mark_ready("j-ready-2", "rooster");
+        assert!(reg.get("j-ready-1").is_none());
+        assert!(reg.get("j-ready-2").is_some());
+
+        reg.register("j-fail", "sounds.create", "Creating Dragon", "Queued", 0.1, 3);
+        reg.mark_failed("j-fail", "timeout");
+        reg.register("j-cancel", "sounds.create", "Creating Whale", "Queued", 0.1, 4);
+        reg.cancel("j-cancel").unwrap();
+        reg.register("j-active", "sounds.create", "Creating Owl", "Running", 0.5, 5);
+        reg.update_stage("j-active", JobStatus::Running, "Generating…", 0.5);
+
+        // Dismissing a Ready job removes it cleanly.
+        let d = reg.dismiss("j-ready-2").unwrap();
+        assert_eq!(d.status, JobStatus::Ready);
+        assert!(reg.get("j-ready-2").is_none());
+
+        // clear_finished removes Failed + Cancelled while keeping active Running job.
+        let cleared = reg.clear_finished();
+        assert_eq!(cleared, 2);
+        assert!(reg.get("j-fail").is_none());
+        assert!(reg.get("j-cancel").is_none());
+        assert!(reg.get("j-active").is_some());
     }
 }

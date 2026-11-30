@@ -523,6 +523,8 @@ impl QuackApplianceController {
 
             let mut turn_id = initial_turn_id;
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
+            timer.trace.trigger = Some("live".to_string());
+            timer.trace.language_hint = wake_language_hint.clone();
             let system_instruction =
                 runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint.as_deref());
             let tools = voice_tool_definitions(&runtime);
@@ -534,32 +536,39 @@ impl QuackApplianceController {
                 manual_vad: false,
             };
 
-            // Recognition opt-in must never inherit another request's provider context.
-            let recognition_transport = memory_request.enabled();
-            if recognition_transport {
-                runtime.ctx.clear_resume_token();
-            }
-            let opts = VoiceConnectOptions::default().with_resume_handle(
-                (!recognition_transport)
-                    .then(|| runtime.ctx.sessions.resume_token())
-                    .flatten(),
-            );
+            // Preserve ResumeToken cleanly across normal household follow-ups even when voice
+            // memory recognition is enabled. Only turns that actually access personal/private
+            // memory (or explicit Stop / conversation.end / errors) clear the ResumeToken.
+            let resume_handle = runtime.ctx.sessions.resume_token();
+            timer.trace.resumed = resume_handle.is_some();
+            let opts = VoiceConnectOptions::default().with_resume_handle(resume_handle);
             let connection = if let Some(session) = injected {
                 Ok(session)
             } else {
                 tokio::select! {
-                    result = connect_voice_session(&api_key, cfg, opts) => result.map(|c| c.session),
+                    result = connect_voice_session(&api_key, cfg, opts) => {
+                        if let Ok(ref conn) = result
+                            && timer.trace.resumed
+                            && !conn.resumed
+                        {
+                            timer.trace.resumed = false;
+                            timer.trace.resume_fallback_reason = Some("fresh_session_fallback".to_string());
+                        }
+                        result.map(|c| c.session)
+                    }
                     _ = wake_bg.notified() => return,
                 }
             };
             let session = match connection {
                 Ok(session) => session,
-                Err(_) => {
+                Err(err) => {
                     let mut capture = capture_bg.lock().unwrap();
                     if capture.request.used_memory() {
                         dialogue(DialogueUpdate::ForgetThread);
                     }
                     capture.cancel();
+                    timer.trace.ws_close_code = extract_ws_close_code(&err);
+                    timer.trace.error_kind = Some(classify_voice_error(&err));
                     runtime.ctx.traces.push(timer.finish("connection_error"));
                     drop(activity);
                     if runtime.ctx.sessions.is_turn_current(turn_id) {
@@ -639,6 +648,8 @@ impl QuackApplianceController {
             let mut draining_sound = None;
             let mut voice_sound = None;
             let mut sound_job: Option<PendingSoundJob> = None;
+            let mut tool_completed_in_turn = false;
+            let mut suppress_post_tool_sound_audio = false;
             let mut outcome_ok = true;
 
             let mark_setup_ready = || {
@@ -781,6 +792,8 @@ impl QuackApplianceController {
                                         "sounds.play" | "sounds.replay" | "sounds.different"
                                     )
                                     && completed.res.output["presentation"]["playing"] == true
+                                    && completed.res.output["status"] != "creating_different"
+                                    && completed.res.output["status"] != "needs_create"
                             });
                         if !tracked
                             || (late && (next_input_complete || !heard.is_empty()
@@ -810,11 +823,22 @@ impl QuackApplianceController {
                                 draining_sound = Some(id);
                             } else {
                                 pending_sound = Some(id);
+                                // If Gemini already streamed a pre-tool spoken lead-in ("Here's a dog!")
+                                // for this sound turn, suppress any duplicate post-tool lead-in after
+                                // toolResponse and pause mic uplink immediately so speaker echo never
+                                // re-triggers VAD before the Sound Pack plays.
+                                if timer.trace.audio_chunks_pre_tool > 0 {
+                                    suppress_post_tool_sound_audio = true;
+                                    let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                                }
                             }
                             voice_sound = Some(id);
                             if !late {
                                 timer.mark_first_frame();
                             }
+                        }
+                        if !late {
+                            tool_completed_in_turn = true;
                         }
                         if completed.res.ok && completed.res.tool == "sounds.close" {
                             sound_job = None;
@@ -867,10 +891,7 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::ResumeToken(tok))) => {
                             mark_setup_ready();
-                            if !recognition_transport
-                                && !runtime.ctx.voice_memory.enabled()
-                                && !memory_socket_used
-                            {
+                            if !memory_socket_used && !memory_request.used_memory() {
                                 runtime.ctx.sessions.set_resume_token(tok);
                             }
                         }
@@ -941,6 +962,10 @@ impl QuackApplianceController {
                             if !runtime.ctx.sessions.is_turn_current(turn_id) {
                                 continue;
                             }
+                            if suppress_post_tool_sound_audio {
+                                timer.trace.duplicate_leadin_suppressed = true;
+                                continue;
+                            }
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
                                 timer.mark_end_of_speech();
@@ -964,6 +989,19 @@ impl QuackApplianceController {
                             {
                                 runtime.ctx.traces.record_dropped_stale_audio(1);
                                 continue;
+                            }
+                            if suppress_post_tool_sound_audio {
+                                timer.trace.audio_chunks_post_tool =
+                                    timer.trace.audio_chunks_post_tool.saturating_add(1);
+                                timer.trace.duplicate_leadin_suppressed = true;
+                                continue;
+                            }
+                            if tool_completed_in_turn {
+                                timer.trace.audio_chunks_post_tool =
+                                    timer.trace.audio_chunks_post_tool.saturating_add(1);
+                            } else {
+                                timer.trace.audio_chunks_pre_tool =
+                                    timer.trace.audio_chunks_pre_tool.saturating_add(1);
                             }
                             // If a previous reply's audio drain was still finishing when new
                             // speech audio arrives, cancel the stale drain immediately.
@@ -1115,6 +1153,7 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::GoAway { time_left_ms })) => {
                             go_away_received = true;
+                            timer.trace.go_away = true;
                             log::warn!(
                                 event = "quack_voice_go_away",
                                 time_left_ms = time_left_ms;
@@ -1126,6 +1165,8 @@ impl QuackApplianceController {
                             // <1 ms, advance monotonic turn fencing, and keep the live WebSocket
                             // session open so Gemini answers the user's interruption seamlessly.
                             timer.mark_barge_in();
+                            timer.trace.dropped_pcm_frames = dropped_bg.load(Ordering::Relaxed);
+                            timer.trace.go_away = go_away_received;
                             turn_complete_pending = false;
                             provider_turn = provider_turn.wrapping_add(1);
                             for (_, handle) in in_flight_tools.drain() {
@@ -1149,6 +1190,9 @@ impl QuackApplianceController {
                                 turn_id,
                                 runtime.ctx.sessions.current_presentation_id(),
                             );
+                            timer.trace.trigger = Some("barge_in".to_string());
+                            timer.trace.language_hint = wake_language_hint.clone();
+                            timer.trace.resumed = true;
                             timer.mark_ws_ready();
                             heard.clear();
                             answer.clear();
@@ -1158,6 +1202,8 @@ impl QuackApplianceController {
                             pending_sound = None;
                             draining_sound = None;
                             sound_job = None;
+                            tool_completed_in_turn = false;
+                            suppress_post_tool_sound_audio = false;
                             sound_boundary.store(0, Ordering::Release);
                             if let Some(id) = voice_sound.take() {
                                 runtime.ctx.sounds.stop_presentation(id);
@@ -1205,12 +1251,30 @@ impl QuackApplianceController {
                             let playback_pending =
                                 audio_feeder.is_some() || stream_bg.lock().unwrap().is_some();
 
+                            timer.trace.dropped_pcm_frames = dropped_bg.load(Ordering::Relaxed);
+                            timer.trace.go_away = go_away_received;
+                            if quack_agent::trace::trace_transcripts_opt_in()
+                                && !memory_socket_used
+                                && !memory_request.used_memory()
+                            {
+                                let summary = format!(
+                                    "heard_len={} answer_len={}",
+                                    heard.trim().len(),
+                                    answer.trim().len()
+                                );
+                                timer.trace.scrubbed_summary = Some(summary);
+                            }
                             runtime.ctx.traces.push(timer.finish("ok"));
                             timer = ActiveTurnTimer::start(
                                 turn_id,
                                 runtime.ctx.sessions.current_presentation_id(),
                             );
+                            timer.trace.trigger = Some("followup".to_string());
+                            timer.trace.language_hint = wake_language_hint.clone();
+                            timer.trace.resumed = true;
                             timer.mark_ws_ready();
+                            tool_completed_in_turn = false;
+                            suppress_post_tool_sound_audio = false;
                             let (heard, answer) =
                                 (std::mem::take(&mut heard), std::mem::take(&mut answer));
                             let save_shared_history = memory_request.allows_shared_history();
@@ -1242,10 +1306,18 @@ impl QuackApplianceController {
                             }
                             if audio_drain_rx.is_some() {
                                 draining_sound = pending_sound.take().or(draining_sound);
+                                if draining_sound.is_some() {
+                                    let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                                }
                                 continue;
                             }
                             if playback_pending {
                                 draining_sound = pending_sound.take();
+                                // Pause mic uplink immediately while a sound playback turn's
+                                // spoken lead-in drains so speaker echo never re-triggers VAD.
+                                if draining_sound.is_some() {
+                                    let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                                }
                                 // Drain buffered playback asynchronously so `select!` stays 100%
                                 // responsive to barge-in (`Interrupted`) and `cancel` while the
                                 // tail of the spoken reply plays out.
@@ -1270,17 +1342,24 @@ impl QuackApplianceController {
                                 audio_drain_rx = Some(done_rx);
                             } else {
                                 draining_sound = pending_sound.take();
+                                if draining_sound.is_some() {
+                                    let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                                }
                                 turn_complete_pending = true;
                             }
                         }
                         Ok(None) => break,
-                        Ok(Some(VoiceEvent::Error(_))) => {
+                        Ok(Some(VoiceEvent::Error(err))) => {
+                            timer.trace.ws_close_code = extract_ws_close_code(&err);
+                            timer.trace.error_kind = Some(classify_voice_error(&err));
                             outcome_ok = false;
                             break;
                         }
                         Ok(Some(_)) => {}
-                        Err(_) => {
+                        Err(err) => {
                             if !cancel_bg.load(Ordering::Acquire) {
+                                timer.trace.ws_close_code = extract_ws_close_code(&err);
+                                timer.trace.error_kind = Some(classify_voice_error(&err));
                                 outcome_ok = false;
                             }
                             break;
@@ -1344,8 +1423,6 @@ impl QuackApplianceController {
             let preserve_idle = preserve_resume_bg.load(Ordering::Acquire);
             if runtime.ctx.sessions.is_turn_current(turn_id) {
                 if !outcome_ok
-                    || recognition_transport
-                    || runtime.ctx.voice_memory.enabled()
                     || memory_socket_used
                     || (cancel_bg.load(Ordering::Acquire) && !preserve_idle)
                     || runtime.ctx.is_conversation_ended(turn_id)
@@ -1399,6 +1476,8 @@ impl QuackApplianceController {
             } else {
                 "error"
             };
+            timer.trace.dropped_pcm_frames = dropped;
+            timer.trace.go_away = go_away_received;
             runtime.ctx.traces.push(timer.finish(status));
             ui_dirty.mark();
             drop(activity);
@@ -1627,6 +1706,36 @@ pub(super) fn remove_model_confirmation(arguments: &mut Value) {
     // A model-generated tool argument cannot attest to the user's confirmation.
     if let Some(params) = arguments.as_object_mut() {
         params.remove("confirmed");
+    }
+}
+
+fn extract_ws_close_code(msg: &str) -> Option<u16> {
+    for tok in msg.split(|c: char| !c.is_ascii_digit()) {
+        if tok.len() == 4
+            && let Ok(code) = tok.parse::<u16>()
+            && (1000..=4999).contains(&code)
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn classify_voice_error(msg: &str) -> String {
+    let lower = msg.to_ascii_lowercase();
+    if let Some(code) = extract_ws_close_code(msg) {
+        return format!("ws_{code}");
+    }
+    if lower.contains("timeout") || lower.contains("timed out") {
+        "timeout".to_string()
+    } else if lower.contains("tls") || lower.contains("handshake") {
+        "tls_handshake".to_string()
+    } else if lower.contains("connect") || lower.contains("dns") {
+        "connect_failed".to_string()
+    } else if lower.contains("closed") || lower.contains("eof") {
+        "ws_closed".to_string()
+    } else {
+        "provider_error".to_string()
     }
 }
 

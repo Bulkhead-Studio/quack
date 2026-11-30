@@ -1645,8 +1645,15 @@ mod voice_canvas_tests {
                 break;
             }
         }
-        assert!(sessions.resume_token().is_none());
+        // Ordinary non-memory turns preserve ResumeToken for cross-turn household memory,
+        // while explicit user Stop (`cancel`) clears it cleanly.
+        assert_eq!(sessions.resume_token().as_deref(), Some("new token"));
         handle.cancel(&controller);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sessions.resume_token().is_some() {
+            assert!(Instant::now() < deadline, "cancel must clear ResumeToken");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!dir.0.join(quack_agent::voice_memory::NOTEBOOK_FILE).exists());
     }
 
@@ -2142,6 +2149,245 @@ mod voice_canvas_tests {
             .unwrap();
         handle3.cancel(&controller);
         assert!(controller.runtime().ctx.sessions.resume_token().is_none());
+    }
+
+    fn install_fixture_duck_pack(controller: &QuackApplianceController, dir: &Path) {
+        let pack_dir = dir.join("packs").join("duck");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        let visual = pack_dir.join("cover.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([64, 128, 96, 255]))
+            .save(&visual)
+            .unwrap();
+        let audio = pack_dir.join("audio.wav");
+        std::fs::write(&audio, b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\xbb\x00\x00\x00\x77\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
+        controller.runtime().ctx.sounds.register_pack(
+            quack_agent::state::SoundPackEntry {
+                id: "duck".into(),
+                subject: "duck".into(),
+                title: "Duck".into(),
+                titles: [("en".into(), "Duck".into()), ("he".into(), "ברווז".into())].into(),
+                qualifier: None,
+                generated: false,
+                pinned: false,
+                visual_path: visual.display().to_string(),
+                images: Vec::new(),
+                takes: vec![quack_agent::state::SoundTake {
+                    id: "duck-take-1".into(),
+                    path: audio.display().to_string(),
+                    labels: Default::default(),
+                    duration_ms: 500,
+                    generated: false,
+                    provenance: None,
+                    image_id: None,
+                }],
+            },
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_suppresses_duplicate_post_tool_sound_leadin_and_pauses_mic() {
+        use crate::core::DialogueUpdate;
+        let dir = TestDir::new("double-leadin-suppress");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        install_fixture_duck_pack(&controller, &dir.0);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+
+        // Simulate Gemini emitting a pre-tool spoken lead-in ("Here's a duck!") alongside ToolCall(sounds.play),
+        // followed by a SECOND duplicate spoken lead-in after toolResponse.
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::InputTranscriptComplete(Some("What sound does a duck make?".into())));
+        session.push(VoiceEvent::OutputTranscript("Here's a duck!".into()));
+        session.push(VoiceEvent::AudioPcm24k(vec![0u8; 960]));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "snd-1".into(),
+            name: "sounds".into(),
+            arguments: json!({ "action": "play", "subject": "duck" }),
+        });
+
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        // Wait until the sounds tool response is sent back to the mock session.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.tool_responses().is_empty() {
+            assert!(Instant::now() < deadline, "sounds.play tool response was not sent");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.tool_responses()[0].0, "snd-1");
+        assert!(
+            controller.runtime().ctx.sounds.active().is_some_and(|s| s.playing),
+            "duck Sound Pack must be active"
+        );
+
+        // Now push the duplicate post-tool lead-in + TurnComplete.
+        session.push(VoiceEvent::OutputTranscript("Here's a duck!".into()));
+        session.push(VoiceEvent::AudioPcm24k(vec![1u8; 960]));
+        session.push(VoiceEvent::TurnComplete);
+
+        let mut completed_answer = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(UiCommand::Dialogue {
+                update: DialogueUpdate::Complete { answer, .. },
+                ..
+            }) = ui_rx.recv_timeout(Duration::from_millis(25))
+            {
+                completed_answer = Some(answer);
+                break;
+            }
+        }
+        let answer = completed_answer.expect("TurnComplete should emit DialogueUpdate::Complete");
+        assert_eq!(
+            answer, "Here's a duck!",
+            "duplicate post-tool spoken caption must be suppressed"
+        );
+
+        // Verify QuackVoicePauseMic was sent immediately for the sound turn.
+        let mut saw_pause_mic = false;
+        while let Ok(ev) = core_rx.try_recv() {
+            if matches!(ev, CoreEvent::QuackVoicePauseMic) {
+                saw_pause_mic = true;
+            }
+        }
+        assert!(saw_pause_mic, "sound playback turn must immediately pause mic uplink");
+
+        // Verify persisted voice-traces.jsonl captured duplicate_leadin_suppressed == true.
+        let traces = quack_agent::trace::TraceStore::load_jsonl(
+            &dir.0.join(quack_agent::trace::VOICE_TRACES_FILE),
+            10,
+        )
+        .unwrap();
+        let sound_trace = traces
+            .iter()
+            .find(|t| t.tools.iter().any(|tool| tool.tool == "sounds.play"))
+            .expect("sounds.play turn trace must be persisted to voice-traces.jsonl");
+        assert!(sound_trace.duplicate_leadin_suppressed);
+        assert!(sound_trace.audio_chunks_pre_tool >= 1);
+        assert!(sound_trace.audio_chunks_post_tool >= 1);
+
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn cross_turn_resume_token_retained_on_household_turn_and_cleared_on_private_memory() {
+        let dir = TestDir::new("cross-turn-resume-vs-memory");
+        write_consent_0600(&dir.0, b"enabled");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        assert!(controller.runtime().ctx.voice_memory.enabled());
+        let sessions = &controller.runtime().ctx.sessions;
+
+        // (a) Ordinary household turn retains ResumeToken across idle timeout even when voice_memory is enabled.
+        let (core_tx1, core_rx1) = std::sync::mpsc::channel();
+        let (ui_tx1, _ui_rx1) = std::sync::mpsc::channel();
+        let session1 = Arc::new(RecordingMockVoiceSession::new());
+        session1.push(VoiceEvent::SessionReady);
+        session1.push(VoiceEvent::ResumeToken("household-ctx-1".into()));
+        session1.push(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
+        session1.push(VoiceEvent::OutputTranscript("It is noon.".into()));
+        session1.push(VoiceEvent::TurnComplete);
+        controller.inject_qa_voice(session1.clone());
+        let handle1 = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx1, ui_tx1, None)
+            .unwrap();
+        while !matches!(
+            core_rx1.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CoreEvent::QuackVoiceResumeListening
+        ) {}
+        handle1.finish_idle(&controller);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session1.is_closed() {
+            assert!(Instant::now() < deadline, "session1 did not close on finish_idle");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            sessions.resume_token().as_deref(),
+            Some("household-ctx-1"),
+            "ordinary household turn must retain ResumeToken across idle timeout"
+        );
+
+        // (b) A turn that touches the private `memory` tool MUST clear ResumeToken immediately and on teardown.
+        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(RecordingMockVoiceSession::new());
+        session2.push(VoiceEvent::SessionReady);
+        session2.push(VoiceEvent::InputTranscriptComplete(Some("Read my private note".into())));
+        session2.push(VoiceEvent::ToolCall {
+            call_id: "mem-1".into(),
+            name: "memory".into(),
+            arguments: json!({ "action": "recent" }),
+        });
+        session2.push(VoiceEvent::ResumeToken("must-not-persist".into()));
+        controller.inject_qa_voice(session2.clone());
+        let _handle2 = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx2, ui_tx2, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session2.tool_responses().is_empty() {
+            assert!(Instant::now() < deadline, "memory tool response not delivered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session2.push(VoiceEvent::OutputTranscript("Done.".into()));
+        session2.push(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session2.is_closed() {
+            assert!(Instant::now() < deadline, "private memory socket did not tear down");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            sessions.resume_token().is_none(),
+            "turn accessing private memory must clear ResumeToken"
+        );
+    }
+
+    #[test]
+    fn job_callbacks_play_dismiss_and_clear_all_work() {
+        let dir = TestDir::new("job-callbacks");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        install_fixture_duck_pack(&controller, &dir.0);
+        let jobs = &controller.runtime().ctx.jobs;
+
+        jobs.register("j-duck", "sounds.create", "Creating \"Duck\"", "Queued", 0.1, 1);
+        jobs.mark_ready("j-duck", "duck");
+        jobs.register("j-fail", "sounds.create", "Creating \"Dragon\"", "Queued", 0.1, 2);
+        jobs.mark_failed("j-fail", "provider error");
+        jobs.register("j-cancel", "sounds.create", "Creating \"Whale\"", "Queued", 0.1, 3);
+        jobs.cancel("j-cancel").unwrap();
+
+        // Tapping Play on a ready sounds.create job plays the pack AND dismisses the ready card.
+        controller.handle_job_action("j-duck");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while jobs.get("j-duck").is_some()
+            || controller.runtime().ctx.sounds.active().is_none()
+        {
+            assert!(Instant::now() < deadline, "Play button must play sound and dismiss job card");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(controller.runtime().ctx.sounds.active().unwrap().pack_id, "duck");
+
+        // Tapping Dismiss on a Failed job removes it cleanly.
+        controller.handle_job_dismiss("j-fail");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while jobs.get("j-fail").is_some() {
+            assert!(Instant::now() < deadline, "Dismiss must remove failed job");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Clear all clears remaining Cancelled job.
+        controller.handle_job_dismiss("__clear_all__");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !jobs.list(None, None).jobs.is_empty() {
+            assert!(Instant::now() < deadline, "Clear all must remove cancelled job");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
