@@ -1268,6 +1268,9 @@ macro_rules! impl_screen {
                     obj.insert("screensaver_album_count".into(), serde_json::json!(self.get_quack_screensaver_albums().row_count()));
                     obj.insert("screensaver_hidden_count".into(), serde_json::json!(self.get_quack_screensaver_hidden_count()));
                     obj.insert("screensaver_qr_open".into(), serde_json::json!(self.get_quack_screensaver_qr_open()));
+                    obj.insert("screensaver_qr_ready".into(), serde_json::json!(
+                        self.get_quack_screensaver_qr_open() && self.get_quack_screensaver_qr_image().size().width > 0
+                    ));
                     obj.insert("screensaver_summary".into(), serde_json::json!(self.get_quack_screensaver_summary().as_str()));
                     obj.insert("screensaver_on_this_day".into(), serde_json::json!(self.get_quack_screensaver_on_this_day()));
                     obj.insert("screensaver_toast".into(), serde_json::json!(self.get_quack_screensaver_toast().as_str()));
@@ -3043,9 +3046,7 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_screensaver_toast_undoable(self, undoable);
             }
             fn set_screensaver_qr(&self, open: bool, image: Option<Image>, status: &str) {
-                if let Some(img) = image {
-                    $m::CompanionWindow::set_quack_screensaver_qr_image(self, img);
-                }
+                $m::CompanionWindow::set_quack_screensaver_qr_image(self, image.unwrap_or_default());
                 $m::CompanionWindow::set_quack_screensaver_qr_status(self, status.into());
                 $m::CompanionWindow::set_quack_screensaver_qr_open(self, open);
             }

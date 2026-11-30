@@ -366,8 +366,8 @@ export component CompanionWindow inherits Window {
     in property <string> quack-screensaver-toast: "";
     in property <bool> quack-screensaver-toast-undoable: false;
     in-out property <bool> quack-screensaver-qr-open: false;
-    in property <image> quack-screensaver-qr-image;
-    in property <string> quack-screensaver-qr-status: "Waiting for link from phone…";
+    in-out property <image> quack-screensaver-qr-image;
+    in-out property <string> quack-screensaver-qr-status: "Waiting for link from phone…";
     callback quack-screensaver-exit();
     callback quack-screensaver-next();
     callback quack-screensaver-prev();
@@ -1030,6 +1030,7 @@ export component CompanionWindow inherits Window {
             root.quack-presence-setup-closed();
         } else if (root.quack-screensaver-setup-open) {
             root.quack-screensaver-setup-open = false;
+            root.quack-screensaver-qr-open = false;
             root.quack-screensaver-setup-closed();
         } else if (root.jobs-sheet-open) {
             root.jobs-sheet-open = false;
@@ -5032,6 +5033,9 @@ export component CompanionWindow inherits Window {
             root.quack-screensaver-restore-hidden();
         }
         start-qr-link => {
+            root.quack-screensaver-qr-image = @image-url("");
+            root.quack-screensaver-qr-status = "Preparing the link…";
+            root.quack-screensaver-qr-open = true;
             root.quack-screensaver-start-qr-link();
         }
         stop-qr-link => {
@@ -5046,6 +5050,7 @@ export component CompanionWindow inherits Window {
         }
         close-clicked => {
             root.quack-screensaver-setup-open = false;
+            root.quack-screensaver-qr-open = false;
             root.quack-screensaver-setup-closed();
         }
     }

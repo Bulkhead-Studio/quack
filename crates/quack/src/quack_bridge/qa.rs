@@ -78,6 +78,11 @@ impl QuackUiDriver {
         value["sounds_take_id"] = json!(self.controller.runtime.ctx.sounds.active().map(|s| s.take_id));
         value["spoken_languages"] = json!(self.controller.runtime.ctx.locale().spoken_languages);
         value["companion_port"] = json!(self.controller.companion_port().unwrap_or(0));
+        if value["silent_lease_active"] == true && value["screensaver_qr_ready"] == true {
+            value["screensaver_qr_fixture_url"] = json!(
+                self.controller.runtime.ctx.screensaver.qr_fixture_url()
+            );
+        }
         value["canvas_round_id"] = json!(self.controller.runtime.ctx.canvas.snapshot().round_id);
         value["canvas_wpe_active"] = json!(self.canvas.wpe_active());
         value["voice_inbox_pending"] = json!(self.controller.runtime.ctx.voice_inbox.pending_count());

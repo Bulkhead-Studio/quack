@@ -31,6 +31,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2737,13 +2739,26 @@ def run_workflows(
                 raise RuntimeError("'+ Add Album' button not found in qa.ui_tree")
             client.call("qa.act", action="tap", dispatch=dispatch, ref=add_btn["ref"], settle_ms=300)
 
-            qr_snap = client.call("qa.wait_for", screensaver_qr_open=True, timeout_ms=3000)["snapshot"]
+            qr_snap = client.call("qa.wait_for", screensaver_qr_open=True, screensaver_qr_ready=True,
+                                  timeout_ms=3000)["snapshot"]
             grab("22-screensaver-qr-setup", annotate=True, expect_non_black=0.05)
             check(
                 "10-screensaver-qr-open",
                 qr_snap.get("screensaver_qr_open") is True,
                 f"qr_open={qr_snap.get('screensaver_qr_open')}",
             )
+
+            if not unit01:
+                qr_url = qr_snap.get("screensaver_qr_fixture_url")
+                qr_parts = urllib.parse.urlsplit(qr_url or "")
+                if qr_parts.port != qr_snap.get("companion_port"):
+                    raise AssertionError("Photo QR must use the reachable Companion listener")
+                with urllib.request.urlopen(qr_url, timeout=5) as browser:
+                    check(
+                        "10-screensaver-qr-browser",
+                        browser.status == 200 and b"Add Photo Album" in browser.read(),
+                        "Phone browser form opened on the Companion listener",
+                    )
 
             qr_tree = client.call("qa.ui_tree")
             done_btn = (
@@ -2767,6 +2782,14 @@ def run_workflows(
                 qr_closed.get("screensaver_qr_open") is False,
                 f"qr_open={qr_closed.get('screensaver_qr_open')}",
             )
+
+            if not unit01:
+                try:
+                    urllib.request.urlopen(qr_url, timeout=5).close()
+                except urllib.error.HTTPError as error:
+                    check("10-screensaver-qr-revoked", error.code == 403, "Dismissed QR rejected")
+                else:
+                    check("10-screensaver-qr-revoked", False, "Dismissed QR remained usable")
 
             if not unit01 or qr_closed.get("screensaver_album_count", 0) > 0:
                 setup_tree = client.call("qa.ui_tree")

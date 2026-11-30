@@ -45,7 +45,10 @@ use crate::family_link::{
     PeerCapabilitiesPatch, PeerSyncReport,
 };
 use crate::policy::{CallerPrincipal, sanitize_text};
-use crate::screensaver::{DEFAULT_MAX_LONG_EDGE, LocalPhotoMeta, process_and_strip_photo};
+use crate::screensaver::{
+    DEFAULT_MAX_LONG_EDGE, LocalPhotoMeta, QR_LINK_MAX_BODY_BYTES, QR_LINK_PATH,
+    handle_qr_link, process_and_strip_photo,
+};
 use crate::state::FocusMode;
 use crate::tools::QuackRuntime;
 use crate::voice::ensure_rustls_crypto_provider;
@@ -789,7 +792,7 @@ async fn handle_connection(
     }
 
     let is_api = parsed.path.starts_with("/api/");
-    if is_api {
+    if is_api || parsed.path == QR_LINK_PATH {
         let origins: Vec<&str> = parsed
             .headers
             .iter()
@@ -948,6 +951,8 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, Read
         MAX_BACKUP_RESTORE_BODY
     } else if is_photo_upload {
         MAX_UPLOAD_BODY
+    } else if path == QR_LINK_PATH {
+        QR_LINK_MAX_BODY_BYTES
     } else {
         MAX_JSON_BODY
     };
@@ -1193,6 +1198,26 @@ async fn dispatch_request(
     req: &ParsedRequest,
     peer: SocketAddr,
 ) -> HttpResponse {
+    if req.path == QR_LINK_PATH {
+        let (status, html) = handle_qr_link(
+            &state.runtime.ctx.screensaver,
+            &req.method,
+            &req.query,
+            req.headers.iter().find(|(key, _)| key == "content-type")
+                .map_or("", |(_, value)| value.as_str()),
+            &req.body,
+        ).await;
+        return HttpResponse {
+            status,
+            content_type: "text/html; charset=utf-8",
+            body: html.into_bytes(),
+            is_api: true, // The response contains a short-lived authorization secret.
+            is_html: true,
+            set_cookie: None,
+            extra_headers: Vec::new(),
+        };
+    }
+
     // 1. Static PWA assets (no auth required)
     if req.method == "GET" || req.method == "HEAD" {
         let mut static_resp = match req.path.as_str() {
@@ -3864,6 +3889,105 @@ mod tests {
         with_exif.extend_from_slice(app1_payload);
         with_exif.extend_from_slice(&jpeg[2..]);
         with_exif
+    }
+
+    #[tokio::test]
+    async fn photo_qr_link_retries_and_saves_first_photo_before_confirming() {
+        let dir = tempdir().unwrap();
+        let (rt, companion, _) = spawn_test_server(dir.path()).await;
+        let svc = &rt.ctx.screensaver;
+        let addr = companion.local_addr();
+        let session = svc.start_qr_link_session(addr.ip(), addr.port());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5)).build().unwrap();
+
+        let form = client.get(&session.url).send().await.unwrap();
+        assert_eq!(form.status(), 200);
+        assert_eq!(form.headers()["cache-control"], "no-store");
+        assert!(form.text().await.unwrap().contains("Add Photo Album"));
+        let unauthorized = client.get(format!("http://{addr}{QR_LINK_PATH}?s=invalid")).send().await.unwrap();
+        assert_eq!(unauthorized.status(), 403);
+        let wrong_origin = client.post(&session.url)
+            .header("Origin", "http://example.test")
+            .send().await.unwrap();
+        assert_eq!(wrong_origin.status(), 403);
+        let too_large = client.post(&session.url)
+            .body("x".repeat(QR_LINK_MAX_BODY_BYTES + 1))
+            .send().await.unwrap();
+        assert_eq!(too_large.status(), 413);
+
+        let fixture = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture_url = format!("http://{}", fixture.local_addr().unwrap());
+        let fixture_share_id = "SyntheticAlbum123";
+        svc.set_mock_base_url(fixture_share_id, fixture_url);
+        let jpeg = make_fake_exif_jpeg_bytes();
+        let server = tokio::spawn(async move {
+            let mut manifest_requests = 0;
+            while let Ok((mut stream, _)) = fixture.accept().await {
+                let mut request = [0; 4096];
+                let count = stream.read(&mut request).await.unwrap();
+                let target = String::from_utf8_lossy(&request[..count]);
+                let path = target.split_whitespace().nth(1).unwrap();
+                let body = if path.ends_with("/sharedstreams/webstream") {
+                    manifest_requests += 1;
+                    let photos = if manifest_requests == 1 { json!([]) } else {
+                        json!([{
+                            "photoGuid": "first-photo",
+                            "derivatives": {
+                                "32": { "checksum": "first-checksum", "width": 32, "height": 24, "fileSize": jpeg.len() }
+                            },
+                        }])
+                    };
+                    json!({ "streamName": "Synthetic Album", "photos": photos }).to_string().into_bytes()
+                } else if path.ends_with("/sharedstreams/webasseturls") {
+                    json!({
+                        "locations": { "cvws.icloud-content.com": { "hosts": ["cvws.icloud-content.com"] } },
+                        "items": { "first-checksum": { "url_location": "cvws.icloud-content.com", "url_path": "/first.jpg" } }
+                    }).to_string().into_bytes()
+                } else {
+                    assert_eq!(path, "/first.jpg");
+                    jpeg.clone()
+                };
+                let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        });
+
+        let submit = || client.post(&session.url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!("kind=icloud_shared_album&label=Synthetic+Album&url_or_token={fixture_share_id}"));
+        let failed = submit().send().await.unwrap();
+        assert_eq!(failed.status(), 422);
+        assert!(failed.text().await.unwrap().contains("No photo could be imported"));
+        assert!(svc.list_albums().unwrap().is_empty());
+
+        let imported = submit().send().await.unwrap();
+        assert_eq!(imported.status(), 200);
+        assert!(imported.text().await.unwrap().contains("first photo is saved"));
+        let albums = svc.list_albums().unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].cached_count, 1);
+        assert_eq!(svc.qr_link_result(&session.session_id), Some(true));
+        assert_eq!(submit().send().await.unwrap().status(), 403);
+
+        let restarted = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("runtime"))).unwrap();
+        assert_eq!(restarted.ctx.screensaver.list_albums().unwrap()[0].cached_count, 1);
+        let assets_dir = dir.path().join("runtime/screensaver_cache/assets");
+        let asset = std::fs::read_dir(assets_dir).unwrap().next().unwrap().unwrap();
+        let saved = std::fs::read(asset.path()).unwrap();
+        assert!(!saved.windows(4).any(|header| header == b"Exif"));
+        assert_eq!(image::load_from_memory(&saved).unwrap().width(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = std::fs::metadata(dir.path().join("runtime/screensaver-albums.json")).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        let next_session = svc.start_qr_link_session(addr.ip(), addr.port());
+        svc.stop_qr_link_session();
+        assert_eq!(client.get(&next_session.url).send().await.unwrap().status(), 403);
+        server.abort();
     }
 
     async fn raw_http_request(addr: SocketAddr, req: &str) -> (u16, String) {
