@@ -1480,8 +1480,9 @@ export component VolumeHud inherits Rectangle {
     in property <bool> muted;
     in property <bool> shown;
     in property <bool> still;
-    private property <int> stop: clamp(ceil(root.level / 10.0), 1, 10);
-    private property <float> target: root.muted ? 0 : clamp(root.level, 0, 100) / 10.0;
+    private property <bool> is-muted: root.muted || root.level <= 0;
+    private property <int> stop: root.is-muted ? 0 : clamp(ceil(root.level / 10.0), 1, 10);
+    private property <float> target: root.is-muted ? 0 : clamp(root.level, 0, 100) / 10.0;
     private property <float> fill: root.target;
     animate fill { duration: root.still || !root.shown ? 0ms : 130ms; easing: ease-out; }
 
@@ -1495,7 +1496,7 @@ export component VolumeHud inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: 28px;
         height: 28px;
-        source: root.muted ? Icons.volume-off-28
+        source: root.is-muted ? Icons.volume-off-28
             : root.stop >= 7 ? Icons.volume-high-28
             : root.stop >= 4 ? Icons.volume-medium-28 : Icons.volume-low-28;
     }
@@ -1515,14 +1516,14 @@ export component VolumeHud inherits Rectangle {
         }
     }
     readout := Text {
-        width: 70px;
+        width: root.is-muted ? 84px : 70px;
         x: parent.width - 28px - self.width;
         // A short directional nudge settles with the fill while the new value is readable immediately.
         y: clamp(root.target - root.fill, -1, 1) * 4px;
         height: parent.height;
-        text: root.muted ? "Muted" : root.stop;
+        text: root.is-muted ? "Muted" : root.stop;
         font-family: "Inter Tnum";
-        font-size: root.muted ? 22px : 39px;
+        font-size: root.is-muted ? 22px : 39px;
         font-weight: 600;
         color: Theme.text;
         horizontal-alignment: right;

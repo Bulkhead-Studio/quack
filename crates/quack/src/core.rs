@@ -1662,16 +1662,23 @@ impl Core {
             log::debug!("volume {r:?}: no volume control");
             return;
         };
+        let was_muted = self.d.player.is_speaker_muted();
         let changed = v.apply(r, Instant::now());
         let percent = v.percent();
         // A beep at the new level; also at a fresh press at the end of the range (nothing
         // changed, but the press is heard), never for Home Assistant's own changes.
         let fresh = matches!(r, VolumeRequest::Step { repeat: false, .. });
         let is_key = matches!(r, VolumeRequest::Step { .. });
-        // The physical Volume Up key can recover sound even when voice is unavailable.
-        if matches!(r, VolumeRequest::Step { dir, .. } if dir > 0) {
+        if percent == 0 {
+            // Stepping all the way down or dragging the slider to 0 engages Mute.
+            self.d.player.set_speaker_muted(true);
+        } else if matches!(r, VolumeRequest::Step { dir, .. } if dir > 0)
+            || matches!(r, VolumeRequest::Set(_) | VolumeRequest::Exact(_))
+        {
+            // The physical Volume Up key or a non-zero slider/exact level recovers sound cleanly.
             self.d.player.set_speaker_muted(false);
         }
+        let mute_changed = self.d.player.is_speaker_muted() != was_muted;
         self.publish_volume(is_key);
         // With AirPlay playing the keys also step the sender's slider, which sends its new
         // value back (`MusicEvent::Volume`): the phone and the device show the same volume.
@@ -1684,7 +1691,7 @@ impl Core {
                 });
             }
         }
-        if changed && !matches!(r, VolumeRequest::Set(_)) {
+        if (changed || mute_changed) && !matches!(r, VolumeRequest::Set(_)) {
             self.persist_volume(percent);
         }
         if is_key && (changed || fresh) && !self.speaker_busy() && !self.d.player.is_speaker_muted() {
@@ -1710,13 +1717,18 @@ impl Core {
             }
             SpeakerVolumeAction::Unmute => {
                 muted = false;
-                None
+                (percent == 0).then(|| volume.curve().step.clamp(1, 100))
             }
             SpeakerVolumeAction::SetPercent(percent) => {
                 muted = false;
                 Some(percent)
             }
-            SpeakerVolumeAction::AdjustLevels(steps) => Some(relative_volume(percent, steps)),
+            SpeakerVolumeAction::AdjustLevels(steps) => {
+                if steps > 0 {
+                    muted = false;
+                }
+                Some(relative_volume(percent, steps))
+            }
             SpeakerVolumeAction::Status => return Ok(SpeakerVolumeState { percent, muted }),
         };
         let changed = match target {
@@ -2438,5 +2450,92 @@ mod tests {
         assert_eq!(relative_volume(5, -1), 5);
         assert_eq!(relative_volume(5, 1), 10);
         assert_eq!(relative_volume(95, 10), 100);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn volume_down_and_slider_zero_mute_and_recover_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, commands) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let volume = Volume::with_output(
+            config.volume_config().curve,
+            crate::volume::Output::Memory(0),
+            Some(10),
+        );
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: player.clone(),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: Some(volume),
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            quack,
+            core_tx,
+        );
+
+        // Step down: 10% -> 5% -> Muted (0%).
+        core.handle(CoreEvent::Volume(VolumeRequest::Step { dir: -1, repeat: false }));
+        assert_eq!(
+            commands.try_iter().last(),
+            Some(UiCommand::Volume { percent: 5, muted: false, reveal: true })
+        );
+        assert!(!player.is_speaker_muted());
+
+        core.handle(CoreEvent::Volume(VolumeRequest::Step { dir: -1, repeat: false }));
+        assert!(player.is_speaker_muted());
+        assert_eq!(
+            commands.try_iter().last(),
+            Some(UiCommand::Volume { percent: 0, muted: true, reveal: true })
+        );
+
+        // Step up from Muted -> 5% (unmuted).
+        core.handle(CoreEvent::Volume(VolumeRequest::Step { dir: 1, repeat: false }));
+        assert!(!player.is_speaker_muted());
+        assert_eq!(
+            commands.try_iter().last(),
+            Some(UiCommand::Volume { percent: 5, muted: false, reveal: true })
+        );
+
+        // Drag slider to 0 -> Muted (0%).
+        core.handle(CoreEvent::Volume(VolumeRequest::Set(0)));
+        assert!(player.is_speaker_muted());
+        assert_eq!(
+            commands.try_iter().last(),
+            Some(UiCommand::Volume { percent: 0, muted: true, reveal: false })
+        );
+
+        // Drag slider from 0 -> 30 -> unmuted at 30%.
+        core.handle(CoreEvent::Volume(VolumeRequest::Set(30)));
+        assert!(!player.is_speaker_muted());
+        assert_eq!(
+            commands.try_iter().last(),
+            Some(UiCommand::Volume { percent: 30, muted: false, reveal: false })
+        );
+
+        // Voice Unmute when muted at 0% lifts to lowest audible step (5%) and unmutes.
+        core.handle(CoreEvent::Volume(VolumeRequest::Set(0)));
+        assert!(player.is_speaker_muted());
+        let state = core.on_speaker_volume(SpeakerVolumeAction::Unmute).unwrap();
+        assert_eq!(state.percent, 5);
+        assert!(!state.muted);
+        assert!(!player.is_speaker_muted());
     }
 }

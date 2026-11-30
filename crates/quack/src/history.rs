@@ -28,6 +28,24 @@ pub struct Exchange {
     pub new_session: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// 0-based chronological session index (0 = oldest, last = newest).
+    pub index: usize,
+    /// Epoch seconds of the first exchange in this session.
+    pub started_at: i64,
+    /// Epoch seconds of the last exchange in this session.
+    pub ended_at: i64,
+    /// Who answered in this session.
+    pub brain: String,
+    /// First user prompt (or fallback to first answer / brain).
+    pub title: String,
+    /// Latest answer (or fallback to latest user prompt).
+    pub preview: String,
+    /// Number of exchanges in this session.
+    pub exchange_count: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct History {
     list: Vec<Exchange>,
@@ -231,12 +249,132 @@ impl History {
         self.save();
     }
 
+    /// Chronological index ranges of distinct conversation sessions (split on `new_session`,
+    /// a pause longer than [`SESSION_GAP`], or a change in assistant brain).
+    pub fn session_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        for (i, e) in self.list.iter().enumerate() {
+            if i == 0 {
+                continue;
+            }
+            let prev = &self.list[i - 1];
+            if e.new_session || e.at - prev.at > SESSION_GAP || e.brain != prev.brain {
+                ranges.push(start..i);
+                start = i;
+            }
+        }
+        if !self.list.is_empty() {
+            ranges.push(start..self.list.len());
+        }
+        ranges
+    }
+
+    /// Chronological summaries of each distinct conversation session.
+    pub fn session_summaries(&self) -> Vec<SessionSummary> {
+        self.session_ranges()
+            .into_iter()
+            .enumerate()
+            .map(|(index, range)| {
+                let slice = &self.list[range];
+                let first = &slice[0];
+                let last = &slice[slice.len() - 1];
+                let title = slice
+                    .iter()
+                    .find_map(|e| (!e.said.is_empty()).then(|| e.said.clone()))
+                    .or_else(|| {
+                        slice
+                            .iter()
+                            .find_map(|e| (!e.answer.is_empty()).then(|| e.answer.clone()))
+                    })
+                    .unwrap_or_else(|| first.brain.clone());
+                let preview = slice
+                    .iter()
+                    .rev()
+                    .find_map(|e| (!e.answer.is_empty()).then(|| e.answer.clone()))
+                    .or_else(|| {
+                        slice
+                            .iter()
+                            .rev()
+                            .find_map(|e| (!e.said.is_empty()).then(|| e.said.clone()))
+                    })
+                    .unwrap_or_default();
+                SessionSummary {
+                    index,
+                    started_at: first.at,
+                    ended_at: last.at,
+                    brain: first.brain.clone(),
+                    title,
+                    preview,
+                    exchange_count: slice.len(),
+                }
+            })
+            .collect()
+    }
+
+    /// Deletes one conversation session by chronological index; preserves session boundary for
+    /// any following session and persists the updated snapshot.
+    pub fn delete_session(&mut self, session_index: usize) -> bool {
+        let ranges = self.session_ranges();
+        let Some(range) = ranges.get(session_index).cloned() else {
+            return false;
+        };
+        let had_next = range.end < self.list.len();
+        self.list.drain(range.clone());
+        if had_next && range.start < self.list.len() {
+            self.list[range.start].new_session = true;
+        }
+        self.save();
+        true
+    }
+
     fn prune(&mut self, now: i64) {
         self.list.retain(|e| now - e.at <= KEEP_SECONDS);
         if self.list.len() > KEEP_EXCHANGES {
             let extra = self.list.len() - KEEP_EXCHANGES;
             self.list.drain(..extra);
         }
+    }
+
+    /// Grouped UI rows for the Conversations page: newest-first session summary cards
+    /// (`card`, `card-meta`, `card-preview`, `card-id`) followed by per-session thread lines
+    /// (`hdr:<id>`, `usr:<id>`, `bot:<id>`).
+    pub fn grouped_rows(&self, when: impl Fn(i64) -> String) -> Vec<(String, String)> {
+        let ranges = self.session_ranges();
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        let summaries = self.session_summaries();
+        let mut out = Vec::new();
+        for summary in summaries.iter().rev() {
+            let turns = if summary.exchange_count == 1 {
+                "1 turn".to_string()
+            } else {
+                format!("{} turns", summary.exchange_count)
+            };
+            let meta = format!("{} · {}", when(summary.started_at), turns);
+            out.push(("card".into(), summary.title.clone()));
+            out.push(("card-meta".into(), meta));
+            out.push(("card-preview".into(), summary.preview.clone()));
+            out.push(("card-id".into(), summary.index.to_string()));
+        }
+        for (idx, range) in ranges.into_iter().enumerate() {
+            let slice = &self.list[range];
+            let first = &slice[0];
+            out.push((
+                format!("hdr:{idx}"),
+                format!("{} · {}", when(first.at), first.brain),
+            ));
+            for e in slice {
+                if !e.said.is_empty() {
+                    out.push((format!("usr:{idx}"), e.said.clone()));
+                }
+                if !e.answer.is_empty() {
+                    out.push((format!("bot:{idx}"), e.answer.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// The page's lines, oldest first: ("sep", "Oggi · 14:02 · Home Assistant"), ("user", …),
@@ -372,5 +510,43 @@ mod tests {
         assert!(h2.exchanges().is_empty());
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn grouped_sessions_summarize_and_delete_independently() {
+        let mut h = History::in_memory();
+        h.push(100, "Quack", "What's the weather?", "Sunny and 22 degrees.");
+        h.push(160, "Quack", "And tomorrow?", "Partly cloudy, high of 24.");
+        // Gap > 10 minutes starts a second session.
+        h.push(160 + SESSION_GAP + 5, "Quack", "Set a timer for pasta", "10 minute timer started.");
+        // Explicit start_over starts a third session even immediately after.
+        h.start_over();
+        h.push(160 + SESSION_GAP + 20, "Quack", "Why can we see the moon?", "The moon reflects sunlight.");
+
+        let summaries = h.session_summaries();
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].title, "What's the weather?");
+        assert_eq!(summaries[0].preview, "Partly cloudy, high of 24.");
+        assert_eq!(summaries[0].exchange_count, 2);
+        assert_eq!(summaries[1].title, "Set a timer for pasta");
+        assert_eq!(summaries[1].exchange_count, 1);
+        assert_eq!(summaries[2].title, "Why can we see the moon?");
+        assert_eq!(summaries[2].preview, "The moon reflects sunlight.");
+
+        // grouped_rows puts newest session card first and scopes thread rows by session id.
+        let rows = h.grouped_rows(|t| format!("t{t}"));
+        assert_eq!(rows[0], ("card".into(), "Why can we see the moon?".into()));
+        assert_eq!(rows[2], ("card-preview".into(), "The moon reflects sunlight.".into()));
+        assert_eq!(rows[3], ("card-id".into(), "2".into()));
+        assert!(rows.iter().any(|(k, v)| k == "usr:0" && v == "What's the weather?"));
+        assert!(rows.iter().any(|(k, v)| k == "bot:2" && v == "The moon reflects sunlight."));
+
+        // Deleting the middle session preserves the boundary between sessions 0 and 2.
+        assert!(h.delete_session(1));
+        let after = h.session_summaries();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].title, "What's the weather?");
+        assert_eq!(after[1].title, "Why can we see the moon?");
+        assert!(!h.delete_session(9));
     }
 }

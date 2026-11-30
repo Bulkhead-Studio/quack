@@ -48,15 +48,18 @@ impl Curve {
         self.step.clamp(1, 100)
     }
 
-    /// `p` snapped to the steps, within lowest..=100.
+    /// `p` snapped to the steps, within 0..=100 (0 = muted).
     pub fn snap(&self, p: u8) -> u8 {
         let s = self.lowest() as u32;
         let p = p.min(100) as u32;
-        (((p + s / 2) / s) * s).clamp(s, 100) as u8
+        (((p + s / 2) / s) * s).clamp(0, 100) as u8
     }
 
-    /// The control's value for `p` percent.
+    /// The control's value for `p` percent (0 = muted / zero amp).
     pub fn amp(&self, p: u8) -> i64 {
+        if p == 0 {
+            return 0;
+        }
         let lo = self.lowest() as f64;
         let p = (p.min(100) as f64).max(lo);
         if lo >= 100.0 {
@@ -69,6 +72,9 @@ impl Curve {
 
     /// The percentage (on the steps) closest to the control's value `amp`.
     pub fn percent(&self, amp: i64) -> u8 {
+        if amp <= 0 {
+            return 0;
+        }
         let lo = self.lowest() as f64;
         if self.max_amp <= self.min_amp {
             return 100;
@@ -78,7 +84,8 @@ impl Curve {
         self.snap(p.clamp(0.0, 100.0).round() as u8)
     }
 
-    /// One step up (`dir` > 0) or down from `p` (a value off the steps goes to the next one).
+    /// One step up (`dir` > 0) or down from `p` (a value off the steps goes to the next one),
+    /// stepping down to 0 (muted) from the lowest audible step and back up to `step` from 0.
     pub fn step_from(&self, p: u8, dir: i32) -> u8 {
         let s = self.lowest() as i32;
         let p = p.min(100) as i32;
@@ -89,7 +96,7 @@ impl Curve {
         } else {
             p
         };
-        n.clamp(s, 100) as u8
+        n.clamp(0, 100) as u8
     }
 }
 
@@ -234,7 +241,7 @@ impl Volume {
         let found = v.read();
         match (saved, found) {
             (Some(p), _) => {
-                v.percent = p.clamp(curve.lowest(), 100);
+                v.percent = p.min(100);
                 v.write();
                 v.log("restored");
             }
@@ -276,6 +283,17 @@ impl Volume {
             // only in-memory test state tracks the simulated step.
             if let Output::Memory(v) = &mut self.out {
                 *v = 0;
+            }
+            return Ok(());
+        }
+        if percent == 0 {
+            match &mut self.out {
+                #[cfg(target_os = "linux")]
+                Output::Amp(a) => a.set(a.range().0)?,
+                Output::Gain { player, .. } => {
+                    player.set_volume(0.0);
+                }
+                Output::Memory(v) => *v = 0,
             }
             return Ok(());
         }
@@ -379,7 +397,7 @@ impl Volume {
         let new = match req {
             VolumeRequest::Step { dir, .. } => self.curve.step_from(self.percent, dir),
             VolumeRequest::Set(p) => self.curve.snap(p),
-            VolumeRequest::Exact(p) => p.clamp(self.curve.step.clamp(1, 100), 100),
+            VolumeRequest::Exact(p) => p.min(100),
         };
         if new == self.percent {
             return Ok(false);
@@ -433,8 +451,8 @@ mod tests {
         for p in (5..100).step_by(5) {
             assert_eq!(C.amp(p + 5) - C.amp(p), 2, "{p}");
         }
-        // Never above the ceiling, never below the floor.
-        assert_eq!(C.amp(0), 47);
+        // Never above the ceiling; 0 maps to muted (0 amp).
+        assert_eq!(C.amp(0), 0);
         assert_eq!(C.amp(255), 85);
     }
 
@@ -443,7 +461,7 @@ mod tests {
         for p in (5..=100).step_by(5) {
             assert_eq!(C.percent(C.amp(p)), p);
         }
-        assert_eq!(C.percent(0), 5);
+        assert_eq!(C.percent(0), 0);
         assert_eq!(C.percent(61), 40);
         assert_eq!(C.percent(85), 100);
         assert_eq!(C.percent(120), 100);
@@ -456,8 +474,13 @@ mod tests {
         assert_eq!(C.step_from(42, 1), 45);
         assert_eq!(C.step_from(42, -1), 40);
         assert_eq!(C.step_from(100, 1), 100);
-        assert_eq!(C.step_from(5, -1), 5);
-        assert_eq!(C.snap(0), 5);
+        assert_eq!(C.step_from(10, -1), 5);
+        assert_eq!(C.step_from(5, -1), 0);
+        assert_eq!(C.step_from(0, -1), 0);
+        assert_eq!(C.step_from(0, 1), 5);
+        assert_eq!(C.snap(0), 0);
+        assert_eq!(C.snap(2), 0);
+        assert_eq!(C.snap(3), 5);
         assert_eq!(C.snap(42), 40);
         assert_eq!(C.snap(43), 45);
         assert_eq!(C.snap(200), 100);
@@ -533,8 +556,8 @@ mod tests {
         let mut v = Volume::with_output(C, Output::Memory(0), Some(40));
         assert!(v.apply(VolumeRequest::Exact(58), Instant::now()));
         assert_eq!(v.percent(), 58);
-        v.apply(VolumeRequest::Exact(0), Instant::now());
-        assert_eq!(v.percent(), C.step);
+        assert!(v.apply(VolumeRequest::Exact(0), Instant::now()));
+        assert_eq!((v.percent(), v.memory()), (0, Some(0)));
         v.apply(VolumeRequest::Exact(58), Instant::now());
         v.apply(
             VolumeRequest::Step {
@@ -544,6 +567,30 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(v.percent(), 60);
+    }
+
+    #[test]
+    fn step_down_and_slider_zero_reach_mute_and_recover() {
+        let t0 = Instant::now();
+        let mut v = Volume::with_output(C, Output::Memory(85), Some(10));
+        assert_eq!((v.percent(), v.memory()), (10, Some(49)));
+
+        // 10% -> 5% -> 0% (muted).
+        assert!(v.apply(VolumeRequest::Step { dir: -1, repeat: false }, t0));
+        assert_eq!((v.percent(), v.memory()), (5, Some(47)));
+        assert!(v.apply(VolumeRequest::Step { dir: -1, repeat: false }, t0));
+        assert_eq!((v.percent(), v.memory()), (0, Some(0)));
+        assert!(!v.apply(VolumeRequest::Step { dir: -1, repeat: false }, t0));
+
+        // 0% -> 5% on Volume Up.
+        assert!(v.apply(VolumeRequest::Step { dir: 1, repeat: false }, t0));
+        assert_eq!((v.percent(), v.memory()), (5, Some(47)));
+
+        // Dragging slider to 0 -> 0%, dragging back to 30 -> 30%.
+        assert!(v.apply(VolumeRequest::Set(0), t0));
+        assert_eq!((v.percent(), v.memory()), (0, Some(0)));
+        assert!(v.apply(VolumeRequest::Set(30), t0));
+        assert_eq!((v.percent(), v.memory()), (30, Some(57)));
     }
 
     #[test]
