@@ -558,13 +558,20 @@ fn scenario_3_live_inbound_mcp_http_to_slint_ui(screen: &CompanionWindow) {
 fn scenario_4_legacy_character_settings_leave_clock_plain(screen: CompanionWindow) {
     let state_dir = fresh_temp_dir("char-regression");
     let cfg = no_ha_quack_config(&state_dir);
-    std::fs::write(
-        state_dir.join("settings.json"),
-        br#"{"active_app":"characters","active_character_id":"alex","character_visible":true}"#,
-    ).unwrap();
+    let legacy = quack_agent::state::DeviceSettings {
+        active_app: "characters".into(),
+        active_character_id: "alex".into(),
+        character_visible: true,
+        volume: 43,
+        ..Default::default()
+    };
+    let persisted = json!({ "current": legacy, "undo_stack": [] });
+    std::fs::write(state_dir.join("settings.json"), persisted.to_string()).unwrap();
     let controller =
         QuackApplianceController::from_config(&cfg).expect("controller for upgrade regression");
-    assert_eq!(controller.runtime().ctx.settings.get().active_app, "clock");
+    let saved = controller.runtime().ctx.settings.get();
+    assert_eq!(saved.volume, 43, "test must load the persisted upgrade fixture");
+    assert_eq!(saved.active_app, "clock");
 
     // Initialize full `Ui` with Alfred as the base character and animations enabled (same as device).
     let alfred = Rc::new(character::load(&repo_root().join("characters/alfred")).expect("alfred"));
