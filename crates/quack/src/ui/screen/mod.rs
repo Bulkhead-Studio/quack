@@ -319,7 +319,6 @@ pub struct Ui<S: Screen> {
     auto: RefCell<Option<Auto>>,
     lux_seq: Cell<u32>,
     /// The percentage on the HUD.
-    volume: Cell<u8>,
     /// The weather from Home Assistant (None = no real data: the box is hidden).
     weather: RefCell<Option<Weather>>,
     desk: RefCell<Desk>,
@@ -539,7 +538,6 @@ impl<S: Screen> Ui<S> {
             fade_timer: Timer::default(),
             auto: RefCell::new(opts_auto),
             lux_seq: Cell::new(0),
-            volume: Cell::new(0),
             weather: RefCell::new(None),
             desk: RefCell::new(Desk {
                 night,
@@ -1270,7 +1268,6 @@ impl<S: Screen> Ui<S> {
                 muted,
                 reveal,
             } => {
-                self.volume.set(percent);
                 self.screen.set_volume_level(percent);
                 self.screen.set_volume_hud(percent, muted);
                 if reveal {

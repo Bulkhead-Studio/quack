@@ -1622,6 +1622,10 @@ impl Core {
         // changed, but the press is heard), never for Home Assistant's own changes.
         let fresh = matches!(r, VolumeRequest::Step { repeat: false, .. });
         let is_key = matches!(r, VolumeRequest::Step { .. });
+        // The physical Volume Up key can recover sound even when voice is unavailable.
+        if matches!(r, VolumeRequest::Step { dir, .. } if dir > 0) {
+            self.d.player.set_speaker_muted(false);
+        }
         self.publish_volume(is_key);
         // With AirPlay playing the keys also step the sender's slider, which sends its new
         // value back (`MusicEvent::Volume`): the phone and the device show the same volume.
@@ -1676,10 +1680,10 @@ impl Core {
         let percent = volume.percent();
         // Prepare the new gain before resuming audio.
         self.d.player.set_speaker_muted(muted);
+        self.publish_volume(true);
         if changed {
             self.persist_volume(percent);
         }
-        self.publish_volume(true);
         Ok(SpeakerVolumeState { percent, muted })
     }
 
@@ -2293,6 +2297,59 @@ mod tests {
         ] {
             assert!(!final_tick_allowed(p, false, false, false), "{p:?}");
         }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn cancelled_speaker_action_is_ignored_and_volume_up_recovers_from_mute() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, commands) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let volume = Volume::with_output(
+            config.volume_config().curve,
+            crate::volume::Output::Memory(0),
+            Some(70),
+        );
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: player.clone(),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: Some(volume),
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            quack,
+            core_tx,
+        );
+        let (reply, cancelled) = tokio::sync::oneshot::channel();
+        drop(cancelled);
+        core.handle(CoreEvent::SpeakerVolume(SpeakerVolumeAction::SetPercent(100), reply));
+        assert_eq!(core.on_speaker_volume(SpeakerVolumeAction::Status).unwrap().percent, 70);
+        assert!(core.on_speaker_volume(SpeakerVolumeAction::Mute).unwrap().muted);
+        core.handle(CoreEvent::Volume(VolumeRequest::Step { dir: -1, repeat: false }));
+        assert!(player.is_speaker_muted());
+        core.handle(CoreEvent::Volume(VolumeRequest::Step { dir: 1, repeat: false }));
+        assert!(!player.is_speaker_muted());
+        assert_eq!(
+            commands.try_iter().last(),
+            Some(UiCommand::Volume { percent: 70, muted: false, reveal: true })
+        );
     }
 
     #[test]
