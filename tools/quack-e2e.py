@@ -1540,7 +1540,12 @@ def run_workflows(
                         cap_box = measure_ivory_mark_box(capture, y_max=y_cut)
                         if stage == "handoff":
                             handoff_box = cap_box
-                        stationary = cap_box == handoff_box
+                        stationary = (
+                            cap_box is not None and handoff_box is not None
+                            and all(cap_box[key] == handoff_box[key] for key in ("x", "y", "w", "h"))
+                            and abs(cap_box["cx"] - handoff_box["cx"]) < 0.25
+                            and abs(cap_box["cy"] - handoff_box["cy"]) < 0.25
+                        )
                         dx = abs(cap_box["cx"] - ref_box["cx"]) if (cap_box and ref_box) else 999.0
                         dy = abs(cap_box["cy"] - ref_box["cy"]) if (cap_box and ref_box) else 999.0
                         dw = abs(cap_box["w"] - ref_box["w"]) if (cap_box and ref_box) else 999
