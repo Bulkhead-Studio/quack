@@ -148,6 +148,8 @@ fn first_row_y(screen: &CompanionWindow, name: &str) -> f32 {
 #[test]
 fn home_and_character_rows_leave_clock_and_return_at_the_same_scroll() {
     init_no_event_loop();
+    // Overflow the character grid in both the five-column and three-column layouts.
+    let character_count = 12;
     let mut retained = Vec::new();
     for (width, height) in [(1280, 800), (800, 1280)] {
         let screen = CompanionWindow::new().unwrap();
@@ -174,7 +176,7 @@ fn home_and_character_rows_leave_clock_and_return_at_the_same_scroll() {
             }).collect::<Vec<_>>(),
         ))));
         screen.set_character_library_tiles(ModelRc::from(Rc::new(VecModel::from(
-            (0..8).map(|i| CharacterTile {
+            (0..character_count).map(|i| CharacterTile {
                 id: format!("kit-{i}").into(),
                 name: format!("Kit {i}").into(),
                 enabled: true,
@@ -195,7 +197,7 @@ fn home_and_character_rows_leave_clock_and_return_at_the_same_scroll() {
             ("Home", "home-app", "QuackMintHomeApp", "MintDeviceTile",
                 if width > height { 16 } else { 8 }, 590.0, 520.0),
             ("Settings", "character-library", "QuackCharacterLibrary", "CharacterLibraryCard",
-                8, 280.0, 435.0),
+                character_count, 280.0, 435.0),
         ] {
             let open = || {
                 open_grid_app(&screen, launcher, width as f32, height as f32);
