@@ -1506,6 +1506,7 @@ async fn dispatch_request(
             }
         }
         ("GET", "/api/photos/synced") => handle_photos_synced(state, req).await,
+        ("GET", "/api/photos/thumb") => handle_photos_thumb(state, req).await,
         ("POST", "/api/photos/upload") => handle_photos_upload(state, req).await,
         ("DELETE", "/api/photos/upload") => handle_photos_delete(state, req).await,
         ("GET", "/api/auth/status") => {
@@ -2027,11 +2028,28 @@ async fn handle_post_tool(state: &Arc<CompanionState>, req: &ParsedRequest) -> H
         );
     };
     let args = payload.get("args").cloned().unwrap_or_else(|| json!({}));
+    let remove_companion_slug = if canonical_tool == "screensaver.remove_album" {
+        args.get("album_id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.strip_prefix("companion_"))
+            .and_then(|slug| validate_album_slug(slug).ok())
+    } else {
+        None
+    };
     let res = state
         .runtime
         .invoke(CallerPrincipal::TouchUi, canonical_tool, args)
         .await;
     if res.ok {
+        if let Some(slug) = remove_companion_slug {
+            let _guard = state.photos_lock.lock().await;
+            if let Ok(dir) = canonical_album_dir(&state.photos_root, &slug, false)
+                && dir.starts_with(&state.photos_root)
+                && dir.exists()
+            {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
         state.mark_ui_dirty();
         HttpResponse::json(
             "200 OK",
@@ -2141,6 +2159,52 @@ async fn handle_photos_synced(state: &Arc<CompanionState>, req: &ParsedRequest) 
     }
 }
 
+async fn handle_photos_thumb(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let params = parse_query(&req.query);
+    let raw_slug = params.get("album").map(String::as_str).unwrap_or("");
+    let slug = match validate_album_slug(raw_slug) {
+        Ok(s) => s,
+        Err(msg) => return HttpResponse::json("400 Bad Request", json!({ "error": msg })),
+    };
+    let raw_file = params.get("file").map(String::as_str).unwrap_or("");
+    let valid_file = raw_file.len() == 68
+        && raw_file.ends_with(".jpg")
+        && raw_file[..64]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    if !valid_file {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid photo filename" }));
+    }
+
+    let _guard = state.photos_lock.lock().await;
+    let album_dir = match canonical_album_dir(&state.photos_root, &slug, false) {
+        Ok(d) => d,
+        Err(e) => return HttpResponse::json("400 Bad Request", json!({ "error": e })),
+    };
+    let img_path = album_dir.join(raw_file);
+    if !img_path.starts_with(&album_dir) || !img_path.is_file() {
+        return HttpResponse::json("404 Not Found", json!({ "error": "photo not found" }));
+    }
+    match std::fs::read(&img_path) {
+        Ok(bytes) => HttpResponse {
+            status: "200 OK",
+            content_type: "image/jpeg",
+            body: bytes,
+            is_api: false,
+            is_html: false,
+            set_cookie: None,
+            extra_headers: vec![(
+                "Cache-Control".to_string(),
+                "private, max-age=3600".to_string(),
+            )],
+        },
+        Err(e) => HttpResponse::json(
+            "500 Internal Server Error",
+            json!({ "error": format!("read photo: {e}") }),
+        ),
+    }
+}
+
 async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
     if req.body.is_empty() {
         return HttpResponse::json("400 Bad Request", json!({ "error": "empty image body" }));
@@ -2149,14 +2213,25 @@ async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) 
         return HttpResponse::json("413 Payload Too Large", json!({ "error": "image exceeds 10 MiB limit" }));
     }
 
-    let raw_slug = read_header(&req.headers, "x-quack-album").unwrap_or("companion");
+    let query_params = parse_query(&req.query);
+    let raw_slug = read_header(&req.headers, "x-quack-album")
+        .or_else(|| query_params.get("album").map(String::as_str))
+        .unwrap_or("companion");
     let slug = match validate_album_slug(raw_slug) {
         Ok(s) => s,
         Err(msg) => return HttpResponse::json("400 Bad Request", json!({ "error": msg })),
     };
     let album_id = format!("companion_{slug}");
-    let raw_label = read_header(&req.headers, "x-quack-album-label")
-        .map(|s| sanitize_text(s, 64).trim().to_string())
+    let raw_label = read_header(&req.headers, "x-quack-album-label-utf8")
+        .map(percent_decode_component)
+        .or_else(|| {
+            query_params
+                .get("label")
+                .or_else(|| query_params.get("album_label"))
+                .cloned()
+        })
+        .or_else(|| read_header(&req.headers, "x-quack-album-label").map(str::to_string))
+        .map(|s| sanitize_text(&s, 64).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| slug.replace(['-', '_'], " "));
 
@@ -2287,7 +2362,9 @@ async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) 
         json!({
             "ok": true,
             "album_id": album_id,
+            "album_label": raw_label,
             "asset_id": asset_id,
+            "filename": filename,
             "sha256": processed.sha256,
         }),
     )
@@ -3889,12 +3966,20 @@ fn parse_query(query: &str) -> HashMap<String, String> {
 }
 
 fn percent_decode(input: &str) -> String {
+    percent_decode_inner(input, true)
+}
+
+fn percent_decode_component(input: &str) -> String {
+    percent_decode_inner(input, false)
+}
+
+fn percent_decode_inner(input: &str, plus_as_space: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
+            b'+' if plus_as_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -6318,6 +6403,233 @@ mod tests {
             .unwrap();
         assert_eq!(b_found.turns.len(), 1);
         assert_eq!(b_found.turns[0].text, "Device B secret note");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn host_header_accepts_lan_ipv4_ipv6_local_localhost_and_ts_net() {
+        let mdns = mdns_fqdn("quack");
+        assert!(is_allowed_host_header("192.0.2.42:8080", &mdns));
+        assert!(is_allowed_host_header("192.0.2.42", &mdns));
+        assert!(is_allowed_host_header("[::1]:8080", &mdns));
+        assert!(is_allowed_host_header("[fe80::1]:8080", &mdns));
+        assert!(is_allowed_host_header(&format!("{mdns}:8080"), &mdns));
+        assert!(is_allowed_host_header("localhost:8080", &mdns));
+        assert!(is_allowed_host_header("127.0.0.1:8080", &mdns));
+        assert!(is_allowed_host_header("quack.tail1234.ts.net", &mdns));
+        assert!(!is_allowed_host_header("evil.example:8080", &mdns));
+        assert!(!is_allowed_host_header("", &mdns));
+    }
+
+    #[tokio::test]
+    async fn companion_albums_full_lifecycle_utf8_uploads_errors_and_401() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+        let token = pair_via_qr(&handle, &client).await;
+
+        // 1. Add iCloud shared album by full URL (with optional empty label -> clean default).
+        let add_url = client
+            .post(format!("{base}/api/tool"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "tool": "screensaver.add_album",
+                "args": {
+                    "label": "",
+                    "url_or_token": "https://www.icloud.com/sharedalbum/#B0N59UlCqEPDuj"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_url.status().as_u16(), 200);
+        let add_url_body: Value = add_url.json().await.unwrap();
+        let url_album_id = add_url_body["result"]["album"]["id"]
+            .as_str()
+            .expect("url album id")
+            .to_string();
+        assert_eq!(
+            add_url_body["result"]["album"]["label"].as_str(),
+            Some("iCloud Shared Album")
+        );
+
+        // 2. Add iCloud shared album by bare token with explicit label.
+        let add_tok = client
+            .post(format!("{base}/api/tool"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "tool": "screensaver.add_album",
+                "args": {
+                    "label": "Summer Bare Token",
+                    "url_or_token": "B1N59UlCqEPXyz"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_tok.status().as_u16(), 200);
+        let add_tok_body: Value = add_tok.json().await.unwrap();
+        let tok_album_id = add_tok_body["result"]["album"]["id"]
+            .as_str()
+            .expect("token album id")
+            .to_string();
+        assert_eq!(
+            add_tok_body["result"]["album"]["label"].as_str(),
+            Some("Summer Bare Token")
+        );
+
+        // 3. Upload UTF-8 phone album (Hebrew + Russian + emoji) via X-Quack-Album-Label-Utf8.
+        let utf8_label = "חופשה משפחתית · Отпуск 🌴";
+        let encoded_label = "%D7%97%D7%95%D7%A4%D7%A9%D7%94%20%D7%9E%D7%A9%D7%A4%D7%97%D7%AA%D7%99%D7%AA%20%C2%B7%20%D0%9E%D1%82%D0%BF%D1%83%D1%81%D0%BA%20%F0%9F%8C%B4";
+        let png = make_png_bytes(64, 48);
+        let up = client
+            .post(format!("{base}/api/photos/upload"))
+            .bearer_auth(&token)
+            .header("Content-Type", "image/png")
+            .header("X-Quack-Album", "utf8-family")
+            .header("X-Quack-Album-Label-Utf8", encoded_label)
+            .header("X-Quack-Asset-Id", "utf8-asset-1")
+            .body(png.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up.status().as_u16(), 200);
+        let up_body: Value = up.json().await.unwrap();
+        assert_eq!(up_body["album_id"], "companion_utf8-family");
+        assert_eq!(up_body["album_label"], utf8_label);
+        let thumb_file = up_body["filename"].as_str().expect("uploaded filename");
+
+        // 4. Thumbnail endpoint serves the uploaded JPEG and blocks traversal.
+        let thumb = client
+            .get(format!(
+                "{base}/api/photos/thumb?album=utf8-family&file={thumb_file}"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(thumb.status().as_u16(), 200);
+        assert_eq!(
+            thumb.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        let thumb_bytes = thumb.bytes().await.unwrap();
+        assert!(thumb_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let bad_thumb = client
+            .get(format!(
+                "{base}/api/photos/thumb?album=utf8-family&file=../../etc/passwd"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_thumb.status().as_u16(), 400);
+
+        // 5. Sync companion album via screensaver.sync_now and toggle via screensaver.set_albums.
+        let sync_res = client
+            .post(format!("{base}/api/tool"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "tool": "screensaver.sync_now",
+                "args": { "album_id": "companion_utf8-family" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_res.status().as_u16(), 200);
+        let sync_body: Value = sync_res.json().await.unwrap();
+        assert_eq!(sync_body["result"]["synced"][0]["photo_count"], 1);
+
+        let set_albs = client
+            .post(format!("{base}/api/tool"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "tool": "screensaver.set_albums",
+                "args": { "album_ids": ["companion_utf8-family"] }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(set_albs.status().as_u16(), 200);
+        let set_body: Value = set_albs.json().await.unwrap();
+        assert_eq!(
+            set_body["result"]["selected_albums"],
+            json!(["companion_utf8-family"])
+        );
+
+        // 6. Remove albums (both shared link and companion phone album) and verify cleanup.
+        for album_id in [&url_album_id, &tok_album_id, &"companion_utf8-family".to_string()] {
+            let rm = client
+                .post(format!("{base}/api/tool"))
+                .bearer_auth(&token)
+                .json(&json!({
+                    "tool": "screensaver.remove_album",
+                    "args": { "album_id": album_id }
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rm.status().as_u16(), 200);
+            let rm_body: Value = rm.json().await.unwrap();
+            assert_eq!(rm_body["result"]["removed"], true);
+        }
+        let thumb_after_rm = client
+            .get(format!(
+                "{base}/api/photos/thumb?album=utf8-family&file={thumb_file}"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(thumb_after_rm.status().as_u16(), 404);
+
+        // 7. Invalid image and oversized (>10 MiB) uploads return structured JSON errors.
+        let invalid_img = client
+            .post(format!("{base}/api/photos/upload"))
+            .bearer_auth(&token)
+            .header("Content-Type", "image/jpeg")
+            .header("X-Quack-Album", "bad-test")
+            .body(b"not-a-real-image".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid_img.status().as_u16(), 400);
+        let invalid_json: Value = invalid_img.json().await.unwrap();
+        assert!(invalid_json["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let oversized = client
+            .post(format!("{base}/api/photos/upload"))
+            .bearer_auth(&token)
+            .header("Content-Type", "image/jpeg")
+            .header("X-Quack-Album", "oversize-test")
+            .body(vec![0u8; MAX_UPLOAD_BODY + 64])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized.status().as_u16(), 413);
+        let oversize_json: Value = oversized.json().await.unwrap();
+        assert!(oversize_json["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // 8. Expired/revoked session token returns 401 across endpoints.
+        handle.revoke_all_devices().unwrap();
+        let unauth_state = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_state.status().as_u16(), 401);
+        let unauth_tool = client
+            .post(format!("{base}/api/tool"))
+            .bearer_auth(&token)
+            .json(&json!({ "tool": "screensaver.status", "args": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_tool.status().as_u16(), 401);
 
         handle.shutdown();
     }

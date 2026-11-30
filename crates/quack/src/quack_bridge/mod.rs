@@ -163,6 +163,12 @@ impl UiDirtyWake {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HomeTileError {
+    pub(super) seq: u64,
+    pub(super) expires_at: Instant,
+}
+
 enum TouchCommand {
     Invoke(&'static str, Value),
     #[cfg_attr(not(any(test, feature = "qa")), allow(dead_code))]
@@ -210,6 +216,11 @@ pub struct QuackApplianceController {
     spotify: Mutex<Option<crate::music::SpotifyConnectSupervisor>>,
     camera_touch: Mutex<HashMap<String, bool>>,
     active_home_sheet: Mutex<Option<String>>,
+    home_tile_errors: Arc<Mutex<HashMap<String, HomeTileError>>>,
+    home_error_version: Arc<AtomicU64>,
+    home_recent_order: Mutex<Vec<String>>,
+    home_ws_stop: Arc<AtomicBool>,
+    home_ws_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     roster: Arc<Mutex<Option<PresenceRoster>>>,
     presence_config: PresenceConfig,
     focus_config: FocusCfg,
@@ -306,8 +317,18 @@ impl QuackApplianceController {
         let touch_dirty = ui_dirty.clone();
         let photos_setup_requested = Arc::new(AtomicBool::new(false));
         let touch_photos_setup = Arc::clone(&photos_setup_requested);
+        let home_tile_errors: Arc<Mutex<HashMap<String, HomeTileError>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let home_error_version = Arc::new(AtomicU64::new(0));
+        let touch_home_errors = Arc::clone(&home_tile_errors);
+        let touch_home_error_version = Arc::clone(&home_error_version);
+        let touch_home_error_seq = Arc::new(AtomicU64::new(0));
         tokio_rt.spawn(async move {
             let mut pending: Option<TouchCommand> = None;
+            let entity_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let in_flight_home = Arc::new(AtomicU64::new(0));
+            let in_flight_notify = Arc::new(tokio::sync::Notify::new());
             loop {
                 let first = match pending.take() {
                     Some(cmd) => cmd,
@@ -318,11 +339,83 @@ impl QuackApplianceController {
                 };
                 let (tool, mut args) = match first {
                     TouchCommand::Fence(reply) => {
+                        while in_flight_home.load(Ordering::Acquire) > 0 {
+                            in_flight_notify.notified().await;
+                        }
                         let _ = reply.send(());
                         continue;
                     }
                     TouchCommand::Invoke(tool, args) => (tool, args),
                 };
+                // Execute Home commands concurrently across distinct entities (while keeping
+                // same-entity taps strictly serialized) so a slow Zigbee/cloud entity never
+                // queues unrelated tile taps past their optimistic window.
+                if matches!(tool, "home.set" | "home.scene") {
+                    let entity_key = args
+                        .get("entity_id")
+                        .or_else(|| args.get("scene_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !entity_key.is_empty()
+                        && touch_home_errors.lock().unwrap().remove(&entity_key).is_some()
+                    {
+                        touch_home_error_version.fetch_add(1, Ordering::Release);
+                    }
+                    let entity_lock = {
+                        let mut locks = entity_locks.lock().unwrap();
+                        Arc::clone(
+                            locks
+                                .entry(entity_key.clone())
+                                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                        )
+                    };
+                    let rt = Arc::clone(&touch_runtime);
+                    let dirty = touch_dirty.clone();
+                    let errors = Arc::clone(&touch_home_errors);
+                    let err_ver = Arc::clone(&touch_home_error_version);
+                    let err_seq = Arc::clone(&touch_home_error_seq);
+                    let in_flight = Arc::clone(&in_flight_home);
+                    let notify = Arc::clone(&in_flight_notify);
+                    in_flight.fetch_add(1, Ordering::AcqRel);
+                    tokio::spawn(async move {
+                        let _guard = entity_lock.lock().await;
+                        let result = rt.invoke(CallerPrincipal::TouchUi, tool, args).await;
+                        if !result.ok {
+                            eprintln!("quack: {tool}: {}", result.output);
+                            if !entity_key.is_empty() {
+                                let seq = err_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                err_ver.fetch_add(1, Ordering::Release);
+                                errors.lock().unwrap().insert(
+                                    entity_key,
+                                    HomeTileError {
+                                        seq,
+                                        expires_at: Instant::now() + Duration::from_secs(4),
+                                    },
+                                );
+                            }
+                        } else if result
+                            .output
+                            .get("pending_confirmation")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                        {
+                            // Async device accepted command; schedule one bounded safety-net
+                            // refresh in case HA WebSocket is unavailable.
+                            let refresh_ctx = Arc::clone(&rt.ctx);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(2500)).await;
+                                refresh_ctx.home_refresh.notify_one();
+                            });
+                        }
+                        dirty.mark();
+                        if in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            notify.notify_waiters();
+                        }
+                    });
+                    continue;
+                }
                 // Coalesce back-to-back single-slider `settings.patch` ticks (volume or
                 // brightness) so rapid drags do not queue hundreds of serialized flash writes
                 // that outlive the gesture and overwrite later state changes.
@@ -426,6 +519,11 @@ impl QuackApplianceController {
             spotify: Mutex::new(None),
             camera_touch: Mutex::new(HashMap::new()),
             active_home_sheet: Mutex::new(None),
+            home_tile_errors,
+            home_error_version,
+            home_recent_order: Mutex::new(Vec::new()),
+            home_ws_stop: Arc::new(AtomicBool::new(false)),
+            home_ws_thread: Mutex::new(None),
             camera: if production {
                 CameraPrivacyMonitor::start()
                     .map_err(|err| log::warn!("camera monitor: {err}"))
@@ -656,7 +754,47 @@ impl QuackApplianceController {
         }
     }
 
-    fn start_home_refresh(&self, config: Option<Config>) {
+    /// Attach a live Home Assistant WebSocket `state_changed` listener for Home app entities.
+    /// Updates `home_cache` immediately on physical/remote changes while REST polling stays a
+    /// reconnect/resync safety net.
+    pub fn attach_home_state_ws(
+        &self,
+        url: String,
+        token_provider: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
+    ) -> std::io::Result<()> {
+        let mut slot = self.home_ws_thread.lock().unwrap();
+        if slot.is_some() {
+            return Ok(());
+        }
+        let allowlist = self
+            .runtime
+            .ctx
+            .safety
+            .lock()
+            .unwrap()
+            .allowed_ha_entities
+            .clone();
+        let ws_ctx = Arc::clone(&self.runtime.ctx);
+        let ws_dirty = self.ui_dirty.clone();
+        let handle = crate::ha::hub::spawn_home_state_listener(
+            crate::ha::hub::HomeStateStreamConfig {
+                url,
+                token_provider,
+                allowlist,
+            },
+            Arc::new(move |entity| {
+                if ws_ctx.apply_external_home_state(&entity) {
+                    ws_dirty.mark();
+                }
+            }),
+            Arc::clone(&self.home_ws_stop),
+        )?;
+        *slot = Some(handle);
+        Ok(())
+    }
+
+    fn start_home_refresh(self: &Arc<Self>, config: Option<Config>) {
+        let controller_weak = Arc::downgrade(self);
         let ctx = Arc::clone(&self.runtime.ctx);
         let dirty = self.ui_dirty.clone();
         let roster = Arc::clone(&self.roster);
@@ -672,6 +810,7 @@ impl QuackApplianceController {
             loop {
                 let worker_ctx = Arc::clone(&ctx);
                 let config = config.clone();
+                let controller_weak_step = controller_weak.clone();
                 let roster = Arc::clone(&roster);
                 let presence_config = Arc::clone(&presence_config);
                 let focus_config = Arc::clone(&focus_config);
@@ -682,13 +821,22 @@ impl QuackApplianceController {
                 let wake_cfg = wake_cfg.clone();
                 let wake_models = Arc::clone(&wake_models);
                 if let Err(err) = tokio::task::spawn_blocking(move || {
-                    if !worker_ctx.home_configured()
-                        && let Some(config) = config
-                    {
-                        match discover_home_adapter(&config) {
-                            Ok(Some(home)) => worker_ctx.attach_home(home),
-                            Ok(None) => {}
-                            Err(err) => log::warn!("quack: Home Assistant setup: {err}"),
+                    if let Some(config) = config {
+                        if !worker_ctx.home_configured() {
+                            match discover_home_adapter(&config) {
+                                Ok(Some(home)) => worker_ctx.attach_home(home),
+                                Ok(None) => {}
+                                Err(err) => log::warn!("quack: Home Assistant setup: {err}"),
+                            }
+                        }
+                        if worker_ctx.home_configured()
+                            && let Some(controller) = controller_weak_step.upgrade()
+                            && controller.home_ws_thread.lock().unwrap().is_none()
+                            && let Some((ws_url, token_provider)) = discover_ha_ws_credentials(&config)
+                        {
+                            if let Err(err) = controller.attach_home_state_ws(ws_url, token_provider) {
+                                log::warn!("quack: start HA home WS listener: {err}");
+                            }
                         }
                     }
                     let entities = if worker_ctx.home_configured() {
@@ -1078,10 +1226,41 @@ impl QuackApplianceController {
 
 impl Drop for QuackApplianceController {
     fn drop(&mut self) {
+        self.home_ws_stop.store(true, Ordering::Release);
         self.stop_mcp_http();
         if let Some(handle) = self.family_link_sync_task.lock().unwrap().take() {
             handle.abort();
         }
         self.spotify.lock().unwrap().take();
     }
+}
+
+fn discover_ha_ws_credentials(
+    cfg: &Config,
+) -> Option<(String, Arc<dyn Fn() -> Result<String, String> + Send + Sync>)> {
+    let auth = Arc::new(cfg.ha_auth());
+    let linked = crate::ha::auth::load(auth.auth_file()).ok().flatten();
+    let url = if cfg.home_assistant.url.trim().is_empty() {
+        linked
+            .as_ref()
+            .map(|tokens| tokens.hass_url.trim().to_string())
+            .filter(|u| !u.is_empty())
+    } else {
+        Some(cfg.home_assistant.url.trim().to_string())
+    }?;
+    let env_token = std::env::var("QUACK_HA_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty());
+    if !auth.has_token() && env_token.is_none() {
+        return None;
+    }
+    let provider: Arc<dyn Fn() -> Result<String, String> + Send + Sync> = Arc::new(move || {
+        if !auth.is_linked()
+            && let Some(token) = &env_token
+        {
+            return Ok(token.clone());
+        }
+        auth.access_token().map_err(|err| err.to_string())
+    });
+    Some((url, provider))
 }

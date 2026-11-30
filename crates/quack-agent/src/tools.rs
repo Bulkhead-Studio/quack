@@ -384,14 +384,18 @@ impl RuntimeContext {
         entities.to_vec()
     }
 
-    /// Replace one entity in the cached listing with its observed state (after `home.set`).
-    fn update_cached_home_entity(&self, observed: &HomeEntity) {
+    /// Replace one entity in the cached listing with an inbound external state update (e.g.
+    /// Home Assistant WebSocket `state_changed`) without altering the user's "Recent" list.
+    pub fn apply_external_home_state(&self, observed: &HomeEntity) -> bool {
         let mut cache = self.home_cache.lock().unwrap();
-        if let Some((_, ents)) = cache.as_mut()
-            && let Some(slot) = ents.iter_mut().find(|e| e.entity_id == observed.entity_id)
-        {
-            let mut next = observed.clone();
-            // Single-entity readbacks omit room metadata supplied by the listing.
+        let Some((_, ents)) = cache.as_mut() else {
+            return false;
+        };
+        let mut next = observed.clone();
+        if let Some(attrs) = next.attributes.as_object_mut() {
+            attrs.remove(crate::home_ha::PENDING_ASYNC_CONFIRM_ATTR);
+        }
+        if let Some(slot) = ents.iter_mut().find(|e| e.entity_id == observed.entity_id) {
             if let Some(attrs) = next.attributes.as_object_mut() {
                 for key in ["area_id", "area_name", "room"] {
                     if let Some(value) = slot.attributes.get(key) {
@@ -399,13 +403,57 @@ impl RuntimeContext {
                     }
                 }
             }
+            if slot.state == next.state
+                && slot.friendly_name == next.friendly_name
+                && slot.device_class == next.device_class
+                && slot.attributes == next.attributes
+            {
+                return false;
+            }
             *slot = next;
+        } else {
+            ents.push(next);
+        }
+        drop(cache);
+        self.home_action_version.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    /// Replace one entity in the cached listing with its observed state (after `home.set`).
+    /// When HA accepted a command asynchronously and the 0 ms readback returned stale pre-command
+    /// state (`_quack_pending_confirm == true`), preserve the cached state until WS `state_changed`
+    /// or a later poll confirms the real transition.
+    fn update_cached_home_entity(&self, observed: &HomeEntity) {
+        let pending_async = observed
+            .attributes
+            .get(crate::home_ha::PENDING_ASYNC_CONFIRM_ATTR)
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !pending_async {
+            let mut cache = self.home_cache.lock().unwrap();
+            if let Some((_, ents)) = cache.as_mut()
+                && let Some(slot) = ents.iter_mut().find(|e| e.entity_id == observed.entity_id)
+            {
+                let mut next = observed.clone();
+                if let Some(attrs) = next.attributes.as_object_mut() {
+                    attrs.remove(crate::home_ha::PENDING_ASYNC_CONFIRM_ATTR);
+                    // Single-entity readbacks omit room metadata supplied by the listing.
+                    for key in ["area_id", "area_name", "room"] {
+                        if let Some(value) = slot.attributes.get(key) {
+                            attrs.entry(key).or_insert_with(|| value.clone());
+                        }
+                    }
+                }
+                *slot = next;
+            }
         }
         let mut recent = self.home_recent.lock().unwrap();
         recent.retain(|id| id != &observed.entity_id);
         recent.push_front(observed.entity_id.clone());
         recent.truncate(12);
-        self.home_action_version.fetch_add(1, Ordering::Release);
+        if !pending_async {
+            self.home_action_version.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn refresh_home_entities(&self, home: &dyn HomeAdapter) -> Result<Vec<HomeEntity>, String> {
@@ -6288,16 +6336,25 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         return Ok(ask);
                     }
                     let params = args.clone();
-                    let observed = tokio::task::spawn_blocking(move || {
+                    let mut observed = tokio::task::spawn_blocking(move || {
                         home.set_entity(&entity_id, &action, &params)
                     })
                     .await
                     .map_err(|e| tool_err(format!("home.set join error: {e}")))?
                     .map_err(tool_err)?;
+                    let pending_confirmation = observed
+                        .attributes
+                        .get(crate::home_ha::PENDING_ASYNC_CONFIRM_ATTR)
+                        .and_then(Value::as_bool)
+                        == Some(true);
                     c.update_cached_home_entity(&observed);
+                    if let Some(attrs) = observed.attributes.as_object_mut() {
+                        attrs.remove(crate::home_ha::PENDING_ASYNC_CONFIRM_ATTR);
+                    }
                     Ok(json!({
                         "status": "applied",
                         "observed": observed,
+                        "pending_confirmation": pending_confirmation,
                     }))
                 }
             },

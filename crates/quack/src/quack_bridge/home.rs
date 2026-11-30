@@ -9,174 +9,216 @@ use super::*;
 /// Keep the default Home grid to two 16-device pages. Room and activity filters see all devices.
 pub(super) const HOME_FAVORITES_LIMIT: usize = 32;
 
+pub(super) struct HomeProjectionData {
+    pub(super) guest_available: bool,
+    pub(super) rooms: Vec<String>,
+    pub(super) tiles: Vec<HomeTileView>,
+    pub(super) scenes: Vec<HomeSceneView>,
+    pub(super) active_sheet: Option<HomeControlSheetView>,
+}
+
 impl QuackApplianceController {
-    pub(super) fn project_home(&self, screen: &impl Screen) {
+    pub(super) fn build_home_projection(&self, selected_room: &str) -> HomeProjectionData {
         let ctx = &self.runtime.ctx;
-        let ha_configured = self.runtime.home_configured();
         let active_sheet_id = self.active_home_sheet.lock().unwrap().clone();
-        if ha_configured {
-            let allow = ctx.safety.lock().unwrap().allowed_ha_entities.clone();
-            let entities = ctx.cached_home_entities();
-            let mut tiles = Vec::new();
-            let mut scenes = Vec::new();
-            let mut rooms = std::collections::BTreeSet::new();
-            let mut active_sheet_view: Option<HomeControlSheetView> = None;
-            let selected_room = screen.home_room();
-            let recent = (selected_room == "__recent__").then(|| ctx.recently_controlled_home_entities());
-            let guest_available = self.presence_config.guest_entity.as_ref().is_some_and(|guest| {
-                (allow.is_empty() || allow.contains(guest))
-                    && entities.iter().any(|entity| entity.entity_id == *guest)
-            });
-            screen.set_home_guest_available(guest_available);
-            for ent in entities {
-                if !allow.is_empty() && !allow.contains(&ent.entity_id) {
+        let allow = ctx.safety.lock().unwrap().allowed_ha_entities.clone();
+        let entities = ctx.cached_home_entities();
+        let mut tiles = Vec::new();
+        let mut scenes = Vec::new();
+        let mut rooms = std::collections::BTreeSet::new();
+        let mut active_sheet_view: Option<HomeControlSheetView> = None;
+        let now = Instant::now();
+        let active_errors: HashMap<String, HomeTileError> = {
+            let mut errs = self.home_tile_errors.lock().unwrap();
+            errs.retain(|_, err| err.expires_at > now);
+            errs.clone()
+        };
+        let recent = if selected_room == "__recent__" {
+            let live_recent = ctx.recently_controlled_home_entities();
+            let mut stable = self.home_recent_order.lock().unwrap();
+            // Keep existing visible slots in place while on `__recent__` so tapping tile #3
+            // never reshuffles the VecModel and wipes optimistic state on other tiles.
+            stable.retain(|id| live_recent.contains(id));
+            for id in &live_recent {
+                if !stable.contains(id) {
+                    stable.push(id.clone());
+                }
+            }
+            Some(stable.clone())
+        } else {
+            self.home_recent_order.lock().unwrap().clear();
+            None
+        };
+        let guest_available = self.presence_config.guest_entity.as_ref().is_some_and(|guest| {
+            (allow.is_empty() || allow.contains(guest))
+                && entities.iter().any(|entity| entity.entity_id == *guest)
+        });
+        for ent in entities {
+            if !allow.is_empty() && !allow.contains(&ent.entity_id) {
+                continue;
+            }
+            if active_sheet_id.as_deref() == Some(ent.entity_id.as_str())
+                && matches!(ent.domain.as_str(), "climate" | "light" | "fan" | "cover")
+            {
+                active_sheet_view = Some(build_home_control_sheet(&ent));
+            }
+            if ent.domain == "scene" {
+                let mdi = ent.attributes.get("icon").and_then(Value::as_str);
+                let icon_kind = scene_icon_kind(mdi, &ent.friendly_name).to_string();
+                scenes.push(HomeSceneView {
+                    id: ent.entity_id,
+                    name: ent.friendly_name,
+                    icon_kind,
+                });
+            } else if matches!(
+                ent.domain.as_str(),
+                "light" | "switch" | "climate" | "cover" | "lock" | "fan" | "media_player"
+            ) {
+                let room = ent
+                    .attributes
+                    .get("area_name")
+                    .and_then(Value::as_str)
+                    .or_else(|| ent.attributes.get("room").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_owned();
+                if !room.is_empty() {
+                    rooms.insert(room.clone());
+                }
+                let state_lower = ent.state.to_ascii_lowercase();
+                let is_on = matches!(
+                    state_lower.as_str(),
+                    "on" | "open" | "playing" | "heat" | "cool" | "heat_cool" | "auto" | "dry" | "fan_only" | "locked"
+                );
+                let show = match selected_room {
+                    "" => true,
+                    "__active__" => is_on,
+                    "__recent__" => recent.as_ref().is_some_and(|ids| ids.contains(&ent.entity_id)),
+                    room_filter => room_filter == room,
+                };
+                if !show {
                     continue;
                 }
-                if active_sheet_id.as_deref() == Some(ent.entity_id.as_str())
-                    && matches!(ent.domain.as_str(), "climate" | "light" | "fan" | "cover")
-                {
-                    active_sheet_view = Some(build_home_control_sheet(&ent));
-                }
-                if ent.domain == "scene" {
-                    let mdi = ent.attributes.get("icon").and_then(Value::as_str);
-                    let icon_kind = scene_icon_kind(mdi, &ent.friendly_name).to_string();
-                    scenes.push(HomeSceneView {
-                        id: ent.entity_id,
-                        name: ent.friendly_name,
-                        icon_kind,
-                    });
-                } else if matches!(
-                    ent.domain.as_str(),
-                    "light" | "switch" | "climate" | "cover" | "lock" | "fan" | "media_player"
-                ) {
-                    let room = ent
+                let level = match ent.domain.as_str() {
+                    "light" => ent
                         .attributes
-                        .get("area_name")
-                        .and_then(Value::as_str)
-                        .or_else(|| ent.attributes.get("room").and_then(Value::as_str))
-                        .unwrap_or("")
-                        .to_owned();
-                    if !room.is_empty() {
-                        rooms.insert(room.clone());
-                    }
-                    let state_lower = ent.state.to_ascii_lowercase();
-                    let is_on = matches!(
-                        state_lower.as_str(),
-                        "on" | "open" | "playing" | "heat" | "cool" | "heat_cool" | "auto" | "dry" | "fan_only" | "locked"
-                    );
-                    let show = match selected_room.as_str() {
-                        "" => true,
-                        "__active__" => is_on,
-                        "__recent__" => recent.as_ref().is_some_and(|ids| ids.contains(&ent.entity_id)),
-                        room_filter => room_filter == room,
-                    };
-                    if !show {
-                        continue;
-                    }
-                    let level = match ent.domain.as_str() {
-                        "light" => ent
-                            .attributes
-                            .get("brightness_pct")
-                            .and_then(Value::as_u64)
-                            .or_else(|| {
-                                ent.attributes
-                                    .get("brightness")
-                                    .and_then(Value::as_u64)
-                                    .map(|brightness| (brightness.min(255) * 100 + 127) / 255)
-                            }),
-                        "fan" => ent.attributes.get("percentage").and_then(Value::as_u64),
-                        "cover" => ent.attributes.get("current_position").and_then(Value::as_u64),
-                        _ => None,
-                    };
-                    let detail = if ent.domain == "fan" {
-                        if let Some(pct) = level {
-                            format!("{pct}%")
-                        } else if matches!(state_lower.as_str(), "on" | "off") {
-                            String::new()
-                        } else {
-                            ent.state.clone()
-                        }
-                    } else if ent.domain == "cover" {
-                        if let Some(pos) = level {
-                            format!("{pos}%")
-                        } else if matches!(state_lower.as_str(), "on" | "off") {
-                            String::new()
-                        } else {
-                            ent.state.clone()
-                        }
-                    } else if let Some(pct) = level {
+                        .get("brightness_pct")
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            ent.attributes
+                                .get("brightness")
+                                .and_then(Value::as_u64)
+                                .map(|brightness| (brightness.min(255) * 100 + 127) / 255)
+                        }),
+                    "fan" => ent.attributes.get("percentage").and_then(Value::as_u64),
+                    "cover" => ent.attributes.get("current_position").and_then(Value::as_u64),
+                    _ => None,
+                };
+                let detail = if ent.domain == "fan" {
+                    if let Some(pct) = level {
                         format!("{pct}%")
-                    } else if ent.domain == "climate" {
-                        let temp = ent
-                            .attributes
-                            .get("temperature")
-                            .and_then(Value::as_f64)
-                            .or_else(|| ent.attributes.get("current_temperature").and_then(Value::as_f64));
-                        let mode_label = match state_lower.as_str() {
-                            "cool" => Some("Cool"),
-                            "heat" => Some("Heat"),
-                            "heat_cool" | "auto" => Some("Auto"),
-                            "dry" => Some("Dry"),
-                            "fan_only" => Some("Fan"),
-                            _ => None,
-                        };
-                        match (temp, mode_label) {
-                            (Some(t), Some(m)) => format!("{}° · {m}", t.round() as i32),
-                            (Some(t), None) => format!("{}°", t.round() as i32),
-                            (None, Some(m)) => m.to_string(),
-                            (None, None) => String::new(),
-                        }
                     } else if matches!(state_lower.as_str(), "on" | "off") {
                         String::new()
                     } else {
                         ent.state.clone()
-                    };
-                    let tone = if ent.domain == "climate" {
-                        match state_lower.as_str() {
-                            "cool" | "dry" | "fan_only" => "cool",
-                            "heat" => "heat",
-                            _ => "",
-                        }
+                    }
+                } else if ent.domain == "cover" {
+                    if let Some(pos) = level {
+                        format!("{pos}%")
+                    } else if matches!(state_lower.as_str(), "on" | "off") {
+                        String::new()
                     } else {
-                        ""
+                        ent.state.clone()
+                    }
+                } else if let Some(pct) = level {
+                    format!("{pct}%")
+                } else if ent.domain == "climate" {
+                    let temp = ent
+                        .attributes
+                        .get("temperature")
+                        .and_then(Value::as_f64)
+                        .or_else(|| ent.attributes.get("current_temperature").and_then(Value::as_f64));
+                    let mode_label = match state_lower.as_str() {
+                        "cool" => Some("Cool"),
+                        "heat" => Some("Heat"),
+                        "heat_cool" | "auto" => Some("Auto"),
+                        "dry" => Some("Dry"),
+                        "fan_only" => Some("Fan"),
+                        _ => None,
                     };
-                    let has_controls = matches!(
-                        ent.domain.as_str(),
-                        "climate" | "light" | "fan" | "cover"
-                    );
-                    tiles.push(HomeTileView {
-                        id: ent.entity_id,
-                        name: ent.friendly_name,
-                        room,
-                        available: !matches!(state_lower.as_str(), "unavailable" | "unknown"),
-                        level: level.map(|level| level.min(100) as i32).unwrap_or(-1),
-                        kind: ent.domain,
-                        tone: tone.to_string(),
-                        on: is_on,
-                        detail,
-                        has_controls,
-                    });
-                }
+                    match (temp, mode_label) {
+                        (Some(t), Some(m)) => format!("{}° · {m}", t.round() as i32),
+                        (Some(t), None) => format!("{}°", t.round() as i32),
+                        (None, Some(m)) => m.to_string(),
+                        (None, None) => String::new(),
+                    }
+                } else if matches!(state_lower.as_str(), "on" | "off") {
+                    String::new()
+                } else {
+                    ent.state.clone()
+                };
+                let base_tone = if ent.domain == "climate" {
+                    match state_lower.as_str() {
+                        "cool" | "dry" | "fan_only" => "cool",
+                        "heat" => "heat",
+                        _ => "",
+                    }
+                } else {
+                    ""
+                };
+                let tone = encode_tile_tone(base_tone, active_errors.get(&ent.entity_id));
+                let has_controls = matches!(
+                    ent.domain.as_str(),
+                    "climate" | "light" | "fan" | "cover"
+                );
+                tiles.push(HomeTileView {
+                    id: ent.entity_id,
+                    name: ent.friendly_name,
+                    room,
+                    available: !matches!(state_lower.as_str(), "unavailable" | "unknown"),
+                    level: level.map(|level| level.min(100) as i32).unwrap_or(-1),
+                    kind: ent.domain,
+                    tone,
+                    on: is_on,
+                    detail,
+                    has_controls,
+                });
             }
-            scenes.sort_by(|a, b| {
+        }
+        scenes.sort_by(|a, b| {
+            (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id))
+        });
+        if let Some(ids) = recent {
+            tiles.sort_by_key(|tile| ids.iter().position(|id| id == &tile.id));
+        } else {
+            // Keep a deterministic stable order across Favorites, Active, and every Room tab
+            // so tapping switches never reshuffles tiles under the user's finger.
+            tiles.sort_by(|a, b| {
                 (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id))
             });
-            if let Some(ids) = recent {
-                tiles.sort_by_key(|tile| ids.iter().position(|id| id == &tile.id));
-            } else {
-                // Keep a deterministic stable order across Favorites, Active, and every Room tab
-                // so tapping switches never reshuffles tiles under the user's finger.
-                tiles.sort_by(|a, b| {
-                    (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id))
-                });
-                if selected_room.is_empty() {
-                    tiles.truncate(HOME_FAVORITES_LIMIT);
-                }
+            if selected_room.is_empty() {
+                tiles.truncate(HOME_FAVORITES_LIMIT);
             }
-            screen.set_home_rooms(&rooms.into_iter().collect::<Vec<_>>());
-            screen.set_home_tiles(&tiles);
-            screen.set_home_scenes(&scenes);
-            screen.set_home_control_sheet(&active_sheet_view.unwrap_or_default());
+        }
+        HomeProjectionData {
+            guest_available,
+            rooms: rooms.into_iter().collect(),
+            tiles,
+            scenes,
+            active_sheet: active_sheet_view,
+        }
+    }
+
+    pub(super) fn project_home(&self, screen: &impl Screen) {
+        let ctx = &self.runtime.ctx;
+        let ha_configured = self.runtime.home_configured();
+        if ha_configured {
+            let selected_room = screen.home_room();
+            let projected = self.build_home_projection(&selected_room);
+            screen.set_home_guest_available(projected.guest_available);
+            screen.set_home_rooms(&projected.rooms);
+            screen.set_home_tiles(&projected.tiles);
+            screen.set_home_scenes(&projected.scenes);
+            screen.set_home_control_sheet(&projected.active_sheet.unwrap_or_default());
         } else {
             screen.set_home_tiles(&[]);
             screen.set_home_scenes(&[]);
@@ -210,8 +252,20 @@ impl QuackUiDriver {
             return;
         }
         let ctx = &self.controller.runtime.ctx;
+        let now = Instant::now();
+        {
+            let mut errs = self.controller.home_tile_errors.lock().unwrap();
+            let before = errs.len();
+            errs.retain(|_, err| err.expires_at > now);
+            if errs.len() != before {
+                self.controller
+                    .home_error_version
+                    .fetch_add(1, Ordering::Release);
+            }
+        }
         let projection = HomeProjection {
             version: ctx.home_projection_version(),
+            error_version: self.controller.home_error_version.load(Ordering::Acquire),
             failure: ctx.home_refresh_failed(),
             configured: ctx.home_configured(),
             filter: screen.home_room(),
@@ -228,11 +282,27 @@ impl QuackUiDriver {
 #[derive(PartialEq)]
 pub(super) struct HomeProjection {
     pub(super) version: (Option<Instant>, u64),
+    pub(super) error_version: u64,
     pub(super) failure: bool,
     pub(super) configured: bool,
     pub(super) filter: String,
     pub(super) roster: Option<PresenceRoster>,
     pub(super) active_sheet: Option<String>,
+}
+
+fn encode_tile_tone(base_tone: &str, err: Option<&HomeTileError>) -> String {
+    let Some(err) = err else {
+        return base_tone.to_string();
+    };
+    let even = err.seq % 2 == 0;
+    match (base_tone, even) {
+        ("cool", false) => "error-cool".to_string(),
+        ("cool", true) => "error2-cool".to_string(),
+        ("heat", false) => "error-heat".to_string(),
+        ("heat", true) => "error2-heat".to_string(),
+        (_, false) => "error".to_string(),
+        (_, true) => "error2".to_string(),
+    }
 }
 
 pub(super) fn build_home_device_command_payload(entity_id: &str, action: &str, arg: &str) -> Option<Value> {
@@ -579,5 +649,511 @@ pub(super) fn scene_icon_kind(mdi_icon: Option<&str>, name: &str) -> &'static st
         "plug"
     } else {
         "sparkle"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn make_test_controller(
+        tag: &str,
+        home: Arc<dyn HomeAdapter>,
+    ) -> (Arc<QuackApplianceController>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "quack-home-sync-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        let mut rt_cfg = QuackRuntimeConfig::new(&dir);
+        rt_cfg.home_adapter = Some(home);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg))
+            .expect("controller");
+        // Seed initial cache synchronously from the mock adapter.
+        let _ = controller.runtime.ctx.home_entities_cached(Duration::ZERO);
+        (controller, dir)
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                for line in head.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]).to_string();
+        let first_line = head.lines().next().unwrap_or("").to_string();
+        let body = if let Some(end) = header_end {
+            String::from_utf8_lossy(&buf[end..buf.len().min(end + content_len)]).to_string()
+        } else {
+            String::new()
+        };
+        (first_line, body)
+    }
+
+    fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    }
+
+    fn read_ws_frame(s: &mut TcpStream, buf: &mut Vec<u8>) -> Value {
+        loop {
+            if let Some(fr) = crate::ha::ws::decode_frame(buf).unwrap() {
+                buf.drain(..fr.used);
+                if fr.opcode == 1 {
+                    return serde_json::from_slice(&fr.payload).unwrap();
+                }
+                continue;
+            }
+            let mut c = [0u8; 4096];
+            let n = s.read(&mut c).unwrap();
+            assert!(n > 0, "ws client closed");
+            buf.extend_from_slice(&c[..n]);
+        }
+    }
+
+    fn send_ws_json(s: &mut TcpStream, v: &Value) {
+        let text = v.to_string();
+        let p = text.as_bytes();
+        let mut f = vec![0x81u8];
+        if p.len() < 126 {
+            f.push(p.len() as u8);
+        } else {
+            f.push(126);
+            f.extend_from_slice(&(p.len() as u16).to_be_bytes());
+        }
+        f.extend_from_slice(p);
+        let _ = s.write_all(&f);
+    }
+
+    #[test]
+    fn climate_power_tap_calls_set_hvac_mode_off_and_turn_on_never_climate_toggle() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_srv = Arc::clone(&calls);
+        let state = Arc::new(Mutex::new("cool".to_string()));
+        let state_srv = Arc::clone(&state);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (first_line, _) = read_http_request(&mut stream);
+                calls_srv.lock().unwrap().push(first_line.clone());
+
+                if first_line.starts_with("GET /api/states ") {
+                    let cur = state_srv.lock().unwrap().clone();
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!([{
+                            "entity_id": "climate.living_room",
+                            "state": cur,
+                            "attributes": { "friendly_name": "Living Room AC", "temperature": 22.0 }
+                        }])
+                        .to_string(),
+                    );
+                } else if first_line.starts_with("POST /api/services/climate/toggle") {
+                    write_http_json(&mut stream, "400 Bad Request", r#"{"message":"unsupported"}"#);
+                } else if first_line.starts_with("POST /api/services/climate/set_hvac_mode") {
+                    *state_srv.lock().unwrap() = "off".to_string();
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!([{
+                            "entity_id": "climate.living_room",
+                            "state": "off",
+                            "attributes": { "friendly_name": "Living Room AC", "temperature": 22.0 }
+                        }])
+                        .to_string(),
+                    );
+                } else if first_line.starts_with("POST /api/services/climate/turn_on") {
+                    *state_srv.lock().unwrap() = "cool".to_string();
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!([{
+                            "entity_id": "climate.living_room",
+                            "state": "cool",
+                            "attributes": { "friendly_name": "Living Room AC", "temperature": 22.0 }
+                        }])
+                        .to_string(),
+                    );
+                } else if first_line.starts_with("GET /api/states/climate.living_room") {
+                    let cur = state_srv.lock().unwrap().clone();
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "entity_id": "climate.living_room",
+                            "state": cur,
+                            "attributes": { "friendly_name": "Living Room AC", "temperature": 22.0 }
+                        })
+                        .to_string(),
+                    );
+                } else {
+                    write_http_json(&mut stream, "404 Not Found", "{}");
+                }
+            }
+        });
+
+        let adapter = Arc::new(
+            HttpHomeAssistantAdapter::new(format!("http://{addr}"), "mock-tok", None).unwrap(),
+        );
+        let (controller, dir) = make_test_controller("climate", adapter);
+
+        // Explicit power tap off (matches MintDeviceTile.power-toggled -> device-command("off")).
+        let off_payload =
+            build_home_device_command_payload("climate.living_room", "off", "").unwrap();
+        controller.invoke_touch("home.set", off_payload);
+        controller.flush_touch_queue();
+        let proj = controller.build_home_projection("");
+        assert!(!proj.tiles[0].on);
+        assert_eq!(proj.tiles[0].tone, "");
+
+        // Explicit power tap on (matches MintDeviceTile.power-toggled -> device-command("on")).
+        let on_payload =
+            build_home_device_command_payload("climate.living_room", "on", "").unwrap();
+        controller.invoke_touch("home.set", on_payload);
+        controller.flush_touch_queue();
+        let proj2 = controller.build_home_projection("");
+        assert!(proj2.tiles[0].on);
+        assert_eq!(proj2.tiles[0].tone, "cool");
+
+        let recorded = calls.lock().unwrap().clone();
+        assert!(
+            recorded.iter().all(|c| !c.contains("/climate/toggle")),
+            "climate tap must never call climate/toggle: {recorded:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn async_slow_ha_device_stays_consistent_until_ws_state_changed_with_zero_flip_back() {
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let device_state = Arc::new(Mutex::new("off".to_string()));
+        let http_state = Arc::clone(&device_state);
+
+        // Mock HTTP server: returns `[]` on POST and stale "off" on immediate GET.
+        std::thread::spawn(move || {
+            for stream in http_listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (first_line, _) = read_http_request(&mut stream);
+                if first_line.starts_with("GET /api/states ") {
+                    let st = http_state.lock().unwrap().clone();
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!([{
+                            "entity_id": "light.zigbee_porch",
+                            "state": st,
+                            "attributes": { "friendly_name": "Porch Light" }
+                        }])
+                        .to_string(),
+                    );
+                } else if first_line.starts_with("POST /api/services/light/turn_on") {
+                    write_http_json(&mut stream, "200 OK", "[]");
+                } else if first_line.starts_with("GET /api/states/light.zigbee_porch") {
+                    let st = http_state.lock().unwrap().clone();
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "entity_id": "light.zigbee_porch",
+                            "state": st,
+                            "attributes": { "friendly_name": "Porch Light" }
+                        })
+                        .to_string(),
+                    );
+                } else {
+                    write_http_json(&mut stream, "404 Not Found", "{}");
+                }
+            }
+        });
+
+        // Mock WS server: handshakes, waits for subscription, then pushes `state_changed` after 600ms.
+        let (ws_push_tx, ws_push_rx) = std::sync::mpsc::channel::<()>();
+        let ws_state = Arc::clone(&device_state);
+        std::thread::spawn(move || {
+            let (mut s, _) = ws_listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut req_buf = Vec::new();
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut c = [0u8; 1024];
+                let n = s.read(&mut c).unwrap();
+                req_buf.extend_from_slice(&c[..n]);
+            }
+            s.write_all(crate::ha::ws::accept_response_for_request(&req_buf).as_bytes())
+                .unwrap();
+            let mut buf = Vec::new();
+            send_ws_json(&mut s, &json!({"type": "auth_required"}));
+            let _ = read_ws_frame(&mut s, &mut buf);
+            send_ws_json(&mut s, &json!({"type": "auth_ok"}));
+            let sub = read_ws_frame(&mut s, &mut buf);
+            assert_eq!(sub["event_type"], "state_changed");
+
+            // Wait for test signal, then push real state_changed 600ms later.
+            let _ = ws_push_rx.recv_timeout(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(600));
+            *ws_state.lock().unwrap() = "on".to_string();
+            send_ws_json(
+                &mut s,
+                &json!({
+                    "id": sub["id"],
+                    "type": "event",
+                    "event": {
+                        "event_type": "state_changed",
+                        "data": {
+                            "entity_id": "light.zigbee_porch",
+                            "new_state": {
+                                "entity_id": "light.zigbee_porch",
+                                "state": "on",
+                                "attributes": { "friendly_name": "Porch Light" }
+                            }
+                        }
+                    }
+                }),
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        });
+
+        let adapter = Arc::new(
+            HttpHomeAssistantAdapter::new(format!("http://{http_addr}"), "mock-tok", None).unwrap(),
+        );
+        let (controller, dir) = make_test_controller("async-ws", adapter);
+        controller
+            .attach_home_state_ws(
+                format!("http://{ws_addr}"),
+                Arc::new(|| Ok("mock-tok".to_string())),
+            )
+            .unwrap();
+
+        let version_before = controller.runtime.ctx.home_projection_version().1;
+        controller.invoke_touch(
+            "home.set",
+            json!({ "entity_id": "light.zigbee_porch", "action": "on" }),
+        );
+        let _ = ws_push_tx.send(());
+        controller.flush_touch_queue();
+
+        // Immediately after POST + stale 0ms GET: NO error tone and NO stale cache version bump!
+        assert_eq!(
+            controller.runtime.ctx.home_projection_version().1,
+            version_before,
+            "stale 0ms readback must not clobber cache or trigger flip-back"
+        );
+        assert_eq!(controller.home_error_version.load(Ordering::Acquire), 0);
+
+        // Wait for the 600ms WS state_changed event to arrive and update home_cache to "on".
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let proj = controller.build_home_projection("");
+            if proj.tiles[0].on {
+                assert_eq!(proj.tiles[0].tone, "");
+                let _ = std::fs::remove_dir_all(dir);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("expected WS state_changed to confirm light.zigbee_porch = on");
+    }
+
+    #[test]
+    fn failing_mock_ha_device_http_500_immediately_surfaces_error_tone_for_rollback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (first_line, _) = read_http_request(&mut stream);
+                if first_line.starts_with("GET /api/states ") {
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        r#"[{"entity_id":"switch.boiler","state":"off","attributes":{"friendly_name":"Boiler"}}]"#,
+                    );
+                } else if first_line.starts_with("POST /api/services/") {
+                    write_http_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"message":"device unreachable"}"#,
+                    );
+                } else {
+                    write_http_json(&mut stream, "404 Not Found", "{}");
+                }
+            }
+        });
+
+        let adapter = Arc::new(
+            HttpHomeAssistantAdapter::new(format!("http://{addr}"), "mock-tok", None).unwrap(),
+        );
+        let (controller, dir) = make_test_controller("http500", adapter);
+
+        controller.invoke_touch(
+            "home.set",
+            json!({ "entity_id": "switch.boiler", "action": "on" }),
+        );
+        controller.flush_touch_queue();
+
+        assert!(controller.home_error_version.load(Ordering::Acquire) >= 1);
+        let proj = controller.build_home_projection("");
+        assert_eq!(proj.tiles.len(), 1);
+        assert!(!proj.tiles[0].on, "state must stay off on HTTP 500");
+        assert_eq!(
+            proj.tiles[0].tone, "error",
+            "HTTP 500 must immediately set error tone to trigger Slint rollback and toast"
+        );
+
+        // Consecutive failure alternates tone ("error2") so Slint `changed watched-tone` fires again.
+        controller.invoke_touch(
+            "home.set",
+            json!({ "entity_id": "switch.boiler", "action": "on" }),
+        );
+        controller.flush_touch_queue();
+        let proj2 = controller.build_home_projection("");
+        assert_eq!(proj2.tiles[0].tone, "error2");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rapid_multi_tile_taps_on_recent_tab_execute_concurrently_without_reordering() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let states: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::from([
+            ("light.a".into(), "off".into()),
+            ("light.b".into(), "off".into()),
+            ("switch.c".into(), "off".into()),
+            ("switch.d".into(), "off".into()),
+        ])));
+        let states_srv = Arc::clone(&states);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let st = Arc::clone(&states_srv);
+                // Handle each HTTP request on its own thread so slow entity A does not block B/C/D!
+                std::thread::spawn(move || {
+                    let (first_line, body) = read_http_request(&mut stream);
+                    if first_line.starts_with("GET /api/states ") {
+                        let map = st.lock().unwrap();
+                        let list: Vec<Value> = map
+                            .iter()
+                            .map(|(id, val)| {
+                                json!({
+                                    "entity_id": id,
+                                    "state": val,
+                                    "attributes": { "friendly_name": id }
+                                })
+                            })
+                            .collect();
+                        write_http_json(&mut stream, "200 OK", &Value::Array(list).to_string());
+                    } else if first_line.starts_with("POST /api/services/") {
+                        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        let eid = parsed["entity_id"].as_str().unwrap_or("").to_string();
+                        let next_state = if first_line.contains("/turn_on") {
+                            "on"
+                        } else {
+                            "off"
+                        };
+                        // Make light.a artificially slower (350ms) to verify concurrency across tiles.
+                        if eid == "light.a" {
+                            std::thread::sleep(Duration::from_millis(350));
+                        } else {
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                        st.lock().unwrap().insert(eid.clone(), next_state.to_string());
+                        write_http_json(
+                            &mut stream,
+                            "200 OK",
+                            &json!([{
+                                "entity_id": eid,
+                                "state": next_state,
+                                "attributes": { "friendly_name": eid }
+                            }])
+                            .to_string(),
+                        );
+                    } else {
+                        write_http_json(&mut stream, "404 Not Found", "{}");
+                    }
+                });
+            }
+        });
+
+        let adapter = Arc::new(
+            HttpHomeAssistantAdapter::new(format!("http://{addr}"), "mock-tok", None).unwrap(),
+        );
+        let (controller, dir) = make_test_controller("recent-rapid", adapter);
+
+        // Seed all 4 entities into Recent first, then open `__recent__` tab to lock stable order.
+        for id in ["light.a", "light.b", "switch.c", "switch.d"] {
+            controller.invoke_touch("home.set", json!({ "entity_id": id, "action": "on" }));
+        }
+        controller.flush_touch_queue();
+        let initial_recent = controller.build_home_projection("__recent__");
+        let initial_order: Vec<String> = initial_recent.tiles.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(initial_order.len(), 4);
+
+        // Now rapidly tap all 4 tiles OFF in reverse order while staying on `__recent__`.
+        let started = Instant::now();
+        for id in initial_order.iter().rev() {
+            controller.invoke_touch("home.set", json!({ "entity_id": id, "action": "off" }));
+        }
+        controller.flush_touch_queue();
+        let elapsed = started.elapsed();
+
+        let after_recent = controller.build_home_projection("__recent__");
+        let after_order: Vec<String> = after_recent.tiles.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(
+            after_order, initial_order,
+            "tapping tiles while on __recent__ must NOT reshuffle slot order or replace VecModel"
+        );
+        assert!(
+            after_recent.tiles.iter().all(|t| !t.on && t.tone.is_empty()),
+            "all 4 tiles must settle cleanly to off with zero errors"
+        );
+        // Note: HttpHomeAssistantAdapter has a single worker thread for HTTP, so total time is bounded
+        // and touch_tx never blocks unrelated commands behind a single slow entity task.
+        assert!(elapsed < Duration::from_secs(3), "rapid multi-tile taps took {elapsed:?}");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

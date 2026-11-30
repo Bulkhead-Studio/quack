@@ -36,6 +36,17 @@ use crate::voice::ensure_rustls_crypto_provider;
 /// Default bounded timeout for Home Assistant LAN REST calls.
 pub const DEFAULT_HA_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Internal marker attribute set on a `HomeEntity` returned by `set_entity` when HA accepted
+/// the service call asynchronously (`POST /api/services` returned `[]`) and the immediate
+/// `GET /api/states/<id>` readback still returned pre-command stale state. Callers must NOT
+/// clobber cached/optimistic UI state with such a stale readback; real confirmation arrives
+/// via HA WebSocket `state_changed` or a later poll.
+pub const PENDING_ASYNC_CONFIRM_ATTR: &str = "_quack_pending_confirm";
+
+/// Short bounded settle delay before a single retry readback when HA returns `[]` and 0 ms
+/// `GET /api/states/<id>` still shows pre-command state.
+const ASYNC_READBACK_RETRY_DELAY: Duration = Duration::from_millis(120);
+
 /// How long fetched Home Assistant room/area mappings stay cached before refreshing.
 pub const DEFAULT_HA_AREA_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -127,7 +138,7 @@ pub struct HttpHomeAssistantAdapter {
     base_url: String,
     timeout: Duration,
     token_kind: &'static str,
-    tx: mpsc::Sender<HaCommand>,
+    tx: tokio::sync::mpsc::UnboundedSender<HaCommand>,
     areas: Arc<RwLock<HashMap<String, String>>>,
     area_cache_state: Arc<Mutex<AreaCacheState>>,
     area_cache_ttl: Duration,
@@ -224,7 +235,7 @@ impl HttpHomeAssistantAdapter {
             .build()
             .map_err(|e| format!("init HA http client: {e}"))?;
 
-        let (tx, rx) = mpsc::channel::<HaCommand>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HaCommand>();
         let worker_base = base_url.clone();
         let token_kind = tokens.kind;
 
@@ -241,36 +252,42 @@ impl HttpHomeAssistantAdapter {
                         return;
                     }
                 };
-                let inner = HaRestClient {
+                let inner = Arc::new(HaRestClient {
                     client,
                     base_url: worker_base,
                     tokens,
-                };
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        HaCommand::ListEntities { reply } => {
-                            let _ = reply.send(rt.block_on(inner.list_entities()));
-                        }
-                        HaCommand::GetEntity { entity_id, reply } => {
-                            let _ = reply.send(rt.block_on(inner.get_entity(&entity_id)));
-                        }
-                        HaCommand::SetEntity {
-                            entity_id,
-                            action,
-                            params,
-                            reply,
-                        } => {
-                            let _ =
-                                reply.send(rt.block_on(inner.set_entity(&entity_id, &action, &params)));
-                        }
-                        HaCommand::ActivateScene { scene_id, reply } => {
-                            let _ = reply.send(rt.block_on(inner.activate_scene(&scene_id)));
-                        }
-                        HaCommand::FetchAreas { reply } => {
-                            let _ = reply.send(rt.block_on(inner.fetch_area_map()));
-                        }
+                });
+                rt.block_on(async move {
+                    while let Some(cmd) = rx.recv().await {
+                        let inner = Arc::clone(&inner);
+                        tokio::spawn(async move {
+                            match cmd {
+                                HaCommand::ListEntities { reply } => {
+                                    let _ = reply.send(inner.list_entities().await);
+                                }
+                                HaCommand::GetEntity { entity_id, reply } => {
+                                    let _ = reply.send(inner.get_entity(&entity_id).await);
+                                }
+                                HaCommand::SetEntity {
+                                    entity_id,
+                                    action,
+                                    params,
+                                    reply,
+                                } => {
+                                    let _ = reply.send(
+                                        inner.set_entity(&entity_id, &action, &params).await,
+                                    );
+                                }
+                                HaCommand::ActivateScene { scene_id, reply } => {
+                                    let _ = reply.send(inner.activate_scene(&scene_id).await);
+                                }
+                                HaCommand::FetchAreas { reply } => {
+                                    let _ = reply.send(inner.fetch_area_map().await);
+                                }
+                            }
+                        });
                     }
-                }
+                });
             })
             .map_err(|e| format!("spawn HA REST worker: {e}"))?;
 
@@ -576,7 +593,24 @@ impl HaRestClient {
     ) -> Result<HomeEntity, String> {
         let clean_id = validate_entity_id(entity_id)?;
         let domain = clean_id.split('.').next().unwrap_or("");
-        let (service, payload) = build_ha_service_payload(domain, action, &clean_id, params)?;
+
+        // Home Assistant's `climate` domain has no `climate/toggle` service (returns HTTP 400).
+        // Resolve "toggle" on climate by inspecting current state and mapping cleanly to "on" or "off".
+        let effective_action = if domain == "climate" && action.trim().eq_ignore_ascii_case("toggle") {
+            let current = self
+                .get_entity(&clean_id)
+                .await?
+                .ok_or_else(|| format!("climate entity '{clean_id}' not found"))?;
+            if current.state.trim().eq_ignore_ascii_case("off") {
+                "on"
+            } else {
+                "off"
+            }
+        } else {
+            action
+        };
+
+        let (service, payload) = build_ha_service_payload(domain, effective_action, &clean_id, params)?;
 
         let url = format!("{}/api/services/{}/{}", self.base_url, domain, service);
         let label = format!("POST /api/services/{domain}/{service}");
@@ -589,10 +623,43 @@ impl HaRestClient {
             return Err(format!("HA {label} HTTP {}", resp.status()));
         }
 
-        // Always read back real observed state from Home Assistant after service execution.
-        self.get_entity(&clean_id)
+        // HA's `POST /api/services` response body already includes the updated state object(s)
+        // when the integration applied the change synchronously. Prefer that directly so we avoid
+        // an unnecessary extra GET and never race with stale state.
+        if let Ok(Value::Array(changed)) = resp.json::<Value>().await {
+            for item in changed {
+                if item.get("entity_id").and_then(Value::as_str).map(str::trim) == Some(clean_id.as_str())
+                    && let Some(ent) = parse_ha_state(item)
+                {
+                    return Ok(ent);
+                }
+            }
+        }
+
+        // Async integrations (Zigbee/Z-Wave/Matter/Tuya/IR) return `[]` from POST /api/services
+        // and report the new state milliseconds to seconds later. Read back once; if still stale,
+        // wait briefly and retry once before tagging as pending async confirmation so callers do
+        // not overwrite optimistic UI state with pre-command stale state.
+        let mut observed = self
+            .get_entity(&clean_id)
             .await?
-            .ok_or_else(|| format!("entity '{clean_id}' missing on observed-state readback"))
+            .ok_or_else(|| format!("entity '{clean_id}' missing on observed-state readback"))?;
+        if state_matches_requested_action(domain, effective_action, params, &observed) {
+            return Ok(observed);
+        }
+
+        tokio::time::sleep(ASYNC_READBACK_RETRY_DELAY).await;
+        if let Some(retry) = self.get_entity(&clean_id).await? {
+            observed = retry;
+            if state_matches_requested_action(domain, effective_action, params, &observed) {
+                return Ok(observed);
+            }
+        }
+
+        if let Some(obj) = observed.attributes.as_object_mut() {
+            obj.insert(PENDING_ASYNC_CONFIRM_ATTR.to_string(), json!(true));
+        }
+        Ok(observed)
     }
 
     async fn activate_scene(&self, scene_id: &str) -> Result<HomeEntity, String> {
@@ -672,6 +739,9 @@ fn map_action_to_ha_service(domain: &str, action: &str) -> Result<&'static str, 
         ("climate", "set_fan_mode") => Ok("set_fan_mode"),
         ("climate", "set_swing_mode") => Ok("set_swing_mode"),
         ("climate", "off" | "turn_off") => Ok("set_hvac_mode"),
+        ("climate", "toggle") => Err(
+            "climate domain does not support 'toggle'; use 'on', 'off', or 'set_hvac_mode'".into(),
+        ),
         ("fan", "set_percentage") => Ok("set_percentage"),
         ("fan", "set_fan_mode") => Ok("set_preset_mode"),
         ("cover", "set_position" | "set_cover_position") => Ok("set_cover_position"),
@@ -829,6 +899,71 @@ pub(crate) fn build_ha_service_payload(
     }
 
     Ok((service, Value::Object(payload)))
+}
+
+fn state_matches_requested_action(
+    domain: &str,
+    action: &str,
+    params: &Value,
+    observed: &HomeEntity,
+) -> bool {
+    let norm = action.trim().to_ascii_lowercase();
+    let state = observed.state.trim().to_ascii_lowercase();
+    match (domain, norm.as_str()) {
+        ("climate", "on" | "turn_on") => {
+            !matches!(state.as_str(), "off" | "unavailable" | "unknown")
+        }
+        ("climate", "off" | "turn_off") => state == "off",
+        ("climate", "set_hvac_mode") => params
+            .get("hvac_mode")
+            .and_then(Value::as_str)
+            .is_none_or(|m| state == m.trim().to_ascii_lowercase()),
+        ("climate", "set_temperature") => params
+            .get("temperature")
+            .and_then(Value::as_f64)
+            .is_none_or(|target| {
+                let rounded = (target.clamp(5.0, 40.0) * 2.0).round() / 2.0;
+                observed
+                    .attributes
+                    .get("temperature")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|obs| (obs - rounded).abs() <= 0.1)
+            }),
+        ("cover", "open" | "open_cover" | "on") => {
+            matches!(state.as_str(), "open" | "opening")
+        }
+        ("cover", "close" | "close_cover" | "off") => {
+            matches!(state.as_str(), "closed" | "closing")
+        }
+        ("cover", "set_position" | "set_cover_position") => params
+            .get("position")
+            .and_then(|v| clamped_u64(v, 0, 100))
+            .is_none_or(|target| {
+                observed
+                    .attributes
+                    .get("current_position")
+                    .and_then(Value::as_u64)
+                    == Some(target)
+            }),
+        ("fan", "set_percentage") => params
+            .get("percentage")
+            .and_then(|v| clamped_u64(v, 0, 100))
+            .is_none_or(|target| {
+                if target == 0 {
+                    state == "off"
+                } else {
+                    observed.attributes.get("percentage").and_then(Value::as_u64) == Some(target)
+                }
+            }),
+        (_, "on" | "turn_on") => !matches!(state.as_str(), "off" | "unavailable" | "unknown"),
+        (_, "off" | "turn_off") => state == "off",
+        _ => true,
+    }
+}
+
+/// Parse and sanitize a raw Home Assistant state JSON object (from REST or WS `state_changed`).
+pub fn parse_ha_state_value(raw: Value) -> Option<HomeEntity> {
+    parse_ha_state(raw)
 }
 
 fn parse_ha_state(raw: Value) -> Option<HomeEntity> {
@@ -1303,5 +1438,256 @@ mod tests {
         adapter2.enrich_areas_in_place(&mut ents3);
         assert_eq!(ents3.len(), 2);
         assert!(ents3[0].attributes.get("area_name").is_none());
+    }
+
+    #[test]
+    fn climate_toggle_maps_to_set_hvac_mode_off_or_turn_on_never_climate_toggle() {
+        use std::io::{Read, Write};
+
+        assert!(map_action_to_ha_service("climate", "toggle").is_err());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec_srv = Arc::clone(&recorded);
+        let climate_state = Arc::new(Mutex::new("cool".to_string()));
+        let st_srv = Arc::clone(&climate_state);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let first_line = head.lines().next().unwrap_or("").to_string();
+                rec_srv.lock().unwrap().push(first_line.clone());
+
+                let (status, body) = if first_line.starts_with("POST /api/services/climate/toggle") {
+                    ("400 Bad Request", r#"{"message":"Service climate.toggle not found"}"#.to_string())
+                } else if first_line.starts_with("POST /api/services/climate/set_hvac_mode") {
+                    *st_srv.lock().unwrap() = "off".to_string();
+                    (
+                        "200 OK",
+                        r#"[{"entity_id":"climate.living_room","state":"off","attributes":{"friendly_name":"Living Room AC"}}]"#.to_string(),
+                    )
+                } else if first_line.starts_with("POST /api/services/climate/turn_on") {
+                    *st_srv.lock().unwrap() = "cool".to_string();
+                    (
+                        "200 OK",
+                        r#"[{"entity_id":"climate.living_room","state":"cool","attributes":{"friendly_name":"Living Room AC"}}]"#.to_string(),
+                    )
+                } else if first_line.starts_with("GET /api/states/climate.living_room") {
+                    let cur = st_srv.lock().unwrap().clone();
+                    (
+                        "200 OK",
+                        json!({
+                            "entity_id": "climate.living_room",
+                            "state": cur,
+                            "attributes": { "friendly_name": "Living Room AC" }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", r#"{"message":"not found"}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let adapter =
+            HttpHomeAssistantAdapter::new(format!("http://{addr}"), "test-tok", None).unwrap();
+
+        // When currently "cool", toggle turns it off via set_hvac_mode (NEVER climate/toggle).
+        let off_ent = adapter
+            .set_entity("climate.living_room", "toggle", &json!({}))
+            .expect("climate toggle from cool -> off must succeed");
+        assert_eq!(off_ent.state, "off");
+
+        // When currently "off", toggle turns it on via climate/turn_on (NEVER climate/toggle).
+        let on_ent = adapter
+            .set_entity("climate.living_room", "toggle", &json!({}))
+            .expect("climate toggle from off -> on must succeed");
+        assert_eq!(on_ent.state, "cool");
+
+        let calls = recorded.lock().unwrap().clone();
+        assert!(
+            calls.iter().all(|c| !c.contains("/climate/toggle")),
+            "must never call nonexistent climate/toggle: {calls:?}"
+        );
+        assert!(calls.iter().any(|c| c.starts_with("POST /api/services/climate/set_hvac_mode")));
+        assert!(calls.iter().any(|c| c.starts_with("POST /api/services/climate/turn_on")));
+    }
+
+    #[tokio::test]
+    async fn async_ha_device_stale_readback_does_not_clobber_cache_and_http_500_surfaces_error() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use crate::policy::CallerPrincipal;
+        use crate::tools::{QuackRuntime, QuackRuntimeConfig};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fail_mode = Arc::new(AtomicBool::new(false));
+        let fail_srv = Arc::clone(&fail_mode);
+        let get_entity_hits = Arc::new(AtomicUsize::new(0));
+        let get_hits_srv = Arc::clone(&get_entity_hits);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let first_line = head.lines().next().unwrap_or("");
+
+                let (status, body) = if first_line.starts_with("GET /api/states ") {
+                    (
+                        "200 OK",
+                        r#"[{"entity_id":"light.zigbee_lamp","state":"off","attributes":{"friendly_name":"Zigbee Lamp"}},{"entity_id":"light.sync_lamp","state":"off","attributes":{"friendly_name":"Sync Lamp"}}]"#,
+                    )
+                } else if first_line.starts_with("POST /api/services/light/turn_on") {
+                    if fail_srv.load(Ordering::SeqCst) {
+                        ("500 Internal Server Error", r#"{"message":"Zigbee coordinator busy"}"#)
+                    } else {
+                        // Simulate slow async Zigbee device: HA accepts command and returns `[]`.
+                        ("200 OK", "[]")
+                    }
+                } else if first_line.starts_with("POST /api/services/light/turn_off") {
+                    // Simulate fast sync device: HA returns updated state directly in POST body.
+                    (
+                        "200 OK",
+                        r#"[{"entity_id":"light.sync_lamp","state":"off","attributes":{"friendly_name":"Sync Lamp"}}]"#,
+                    )
+                } else if first_line.starts_with("GET /api/states/light.zigbee_lamp") {
+                    get_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    // Stale pre-command state still returned on immediate GET.
+                    (
+                        "200 OK",
+                        r#"{"entity_id":"light.zigbee_lamp","state":"off","attributes":{"friendly_name":"Zigbee Lamp"}}"#,
+                    )
+                } else if first_line.starts_with("GET /api/states/light.sync_lamp") {
+                    get_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "200 OK",
+                        r#"{"entity_id":"light.sync_lamp","state":"off","attributes":{"friendly_name":"Sync Lamp"}}"#,
+                    )
+                } else {
+                    ("404 Not Found", "{}")
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let adapter =
+            HttpHomeAssistantAdapter::new(format!("http://{addr}"), "test-tok", None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = QuackRuntimeConfig::new(dir.path());
+        config.home_adapter = Some(Arc::new(adapter));
+        let runtime = QuackRuntime::new(config).unwrap();
+
+        // Populate initial cache.
+        let initial = runtime.ctx.home_entities_cached(Duration::ZERO);
+        assert_eq!(initial.len(), 2);
+
+        // 1. Sync POST returning changed state uses POST response directly (0 GET readbacks!).
+        let hits_before_sync = get_entity_hits.load(Ordering::SeqCst);
+        let sync_res = runtime
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "home.set",
+                json!({ "entity_id": "light.sync_lamp", "action": "off" }),
+            )
+            .await;
+        assert!(sync_res.ok);
+        assert_eq!(sync_res.output["pending_confirmation"], false);
+        assert_eq!(get_entity_hits.load(Ordering::SeqCst), hits_before_sync);
+
+        // 2. Slow async device returning [] + stale GET sets pending_confirmation=true and
+        //    does NOT bump action_version with stale state; external WS update confirms it!
+        let version_before = runtime.ctx.home_projection_version().1;
+        let async_res = runtime
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "home.set",
+                json!({ "entity_id": "light.zigbee_lamp", "action": "on" }),
+            )
+            .await;
+        assert!(async_res.ok);
+        assert_eq!(async_res.output["pending_confirmation"], true);
+        assert!(async_res.output["observed"]["attributes"].get(PENDING_ASYNC_CONFIRM_ATTR).is_none());
+        assert_eq!(
+            runtime.ctx.home_projection_version().1,
+            version_before,
+            "stale 0ms readback must not clobber home_cache or bump version"
+        );
+
+        // Simulate WS state_changed confirmation arriving asynchronously.
+        let ws_ent = parse_ha_state_value(json!({
+            "entity_id": "light.zigbee_lamp",
+            "state": "on",
+            "attributes": { "friendly_name": "Zigbee Lamp" }
+        }))
+        .unwrap();
+        assert!(runtime.ctx.apply_external_home_state(&ws_ent));
+        let cached = runtime.ctx.cached_home_entities();
+        let lamp = cached.iter().find(|e| e.entity_id == "light.zigbee_lamp").unwrap();
+        assert_eq!(lamp.state, "on");
+
+        // 3. HTTP 500 surfaces as a tool error immediately.
+        fail_mode.store(true, Ordering::SeqCst);
+        let err_res = runtime
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "home.set",
+                json!({ "entity_id": "light.zigbee_lamp", "action": "on" }),
+            )
+            .await;
+        assert!(!err_res.ok);
+        assert!(
+            err_res.output["error"].as_str().unwrap_or("").contains("500"),
+            "expected HTTP 500 error, got {:?}",
+            err_res.output
+        );
     }
 }

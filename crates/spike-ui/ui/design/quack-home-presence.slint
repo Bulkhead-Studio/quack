@@ -333,6 +333,8 @@ component MintDeviceTile inherits Rectangle {
     in property <bool> still: false;
     in property <bool> locks-controllable: false;
     callback toggled(string);
+    callback power-toggled(string, bool);
+    callback failed(string);
     callback controls-opened(string);
     callback level-changed(string, int);
     callback lock-requested(string);
@@ -361,17 +363,27 @@ component MintDeviceTile inherits Rectangle {
     property <bool> watched-available: root.tile.available;
     property <bool> watched-on: root.tile.on;
     property <int> watched-level: root.tile.level;
+    property <string> watched-tone: root.tile.tone;
+    property <bool> is-error-tone: root.tile.tone == "error" || root.tile.tone == "error2"
+        || root.tile.tone == "error-cool" || root.tile.tone == "error2-cool"
+        || root.tile.tone == "error-heat" || root.tile.tone == "error2-heat";
     changed watched-id => {
         root.optimistic-active = false;
     }
     changed watched-available => {
         if !root.watched-available { root.optimistic-active = false; }
     }
+    changed watched-tone => {
+        if root.is-error-tone {
+            root.optimistic-active = false;
+            root.failed(root.tile.name);
+        }
+    }
     // Older readbacks may arrive while a later tap or drag is already visible.
     changed watched-on => { root.acknowledge-observation(); }
     changed watched-level => { root.acknowledge-observation(); }
     rollback := Timer {
-        interval: 2500ms;
+        interval: 5000ms;
         running: root.optimistic-active;
         triggered => { root.optimistic-active = false; }
     }
@@ -386,13 +398,15 @@ component MintDeviceTile inherits Rectangle {
         root.optimistic-level = -1;
         root.optimistic-active = true;
         rollback.restart();
-        root.toggled(root.tile.id);
+        root.power-toggled(root.tile.id, root.optimistic-on);
     }
 
     property <bool> effective-on: root.optimistic-active ? root.optimistic-on : root.tile.on;
     property <bool> lit: (root.effective-on || (root.dimmable && track-touch.pressed && root.drag-level > 0)) && root.tile.available;
     property <bool> is-cooling: root.tile.kind == "fan"
-        || (root.tile.kind == "climate" && (root.tile.tone == "cool" || root.tile.detail == "Cool" || root.tile.detail == "Dry"));
+        || (root.tile.kind == "climate" && (root.tile.tone == "cool"
+            || root.tile.tone == "error-cool" || root.tile.tone == "error2-cool"
+            || root.tile.detail == "Cool" || root.tile.detail == "Dry"));
     property <color> sem-fg: root.tile.kind == "light" ? Theme.lamp
         : root.is-cooling ? Theme.cool
         : root.tile.kind == "climate" ? Theme.heat
@@ -2010,6 +2024,15 @@ export component QuackMintHomeApp inherits Rectangle {
         ? (root.presence-y - 20px - root.grid-y)
         : (root.height - 24px - root.grid-y);
 
+    // Inline error toast surfaced immediately when a Home command fails.
+    property <string> error-toast-text: "";
+    property <bool> error-toast-visible: false;
+    error-toast-timer := Timer {
+        interval: 3500ms;
+        running: root.error-toast-visible;
+        triggered => { root.error-toast-visible = false; }
+    }
+
     // Lock confirm sheet.
     property <bool> confirm-open: false;
     property <string> confirm-id;
@@ -2263,6 +2286,14 @@ export component QuackMintHomeApp inherits Rectangle {
             still: root.still;
             locks-controllable: root.locks-controllable;
             toggled(id) => { root.device-toggled(id); }
+            power-toggled(id, next-on) => {
+                root.device-command(id, next-on ? "on" : "off", "");
+            }
+            failed(name) => {
+                root.error-toast-text = "Couldn't update " + name;
+                root.error-toast-visible = true;
+                error-toast-timer.restart();
+            }
             controls-opened(id) => { root.device-sheet-opened(id); }
             level-changed(id, level) => { root.device-level-changed(id, level); }
             lock-requested(id) => {
@@ -2449,6 +2480,43 @@ export component QuackMintHomeApp inherits Rectangle {
                     }
                 }
             }
+        }
+    }
+
+    // ---- Inline Home command failure toast (self-contained inside QuackMintHomeApp) ----
+    if root.error-toast-visible && root.error-toast-text != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 22px;
+        width: clamp(toast-label.preferred-width + 52px, 240px, root.width - 120px);
+        height: 48px;
+        border-radius: 12px;
+        background: Theme.surface-2;
+        border-width: 1px;
+        border-color: Theme.danger.with-alpha(0.45);
+        z: 100;
+
+        Rectangle {
+            x: 16px;
+            y: (parent.height - 8px) / 2;
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: Theme.danger;
+        }
+        toast-label := Text {
+            x: 34px;
+            y: 0px;
+            width: parent.width - 48px;
+            height: parent.height;
+            text: root.error-toast-text;
+            font-size: 17px;
+            font-weight: 500;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        TouchArea {
+            clicked => { root.error-toast-visible = false; }
         }
     }
 }
