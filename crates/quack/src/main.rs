@@ -175,7 +175,35 @@ fn run(a: &args::Args, cfg: Config, first: quack::settings::FirstStart) -> ExitC
 
     // The screen.
     let kind = renderer::choose(&cfg.ui.renderer);
-    let rotation = renderer::rotation(&cfg.ui.rotation, kind);
+    let mut rotation = renderer::rotation(&cfg.ui.rotation, kind);
+    let appliance = matches!(kind, Kind::Gpu | Kind::Software);
+    let install_rotation_fixed = appliance && cfg.ui.rotation != "auto";
+    let accel_dir = appliance
+        .then(|| quack::ui::sensors::find_accelerometer(&cfg.screen.accelerometer))
+        .flatten();
+    let profile = &cfg.quack.orientation;
+    if appliance
+        && !install_rotation_fixed
+        && renderer::panel_size().is_none_or(|size| size == (profile.native_width, profile.native_height))
+    {
+        use quack::ui::orientation::{OrientationClassifier, SETTLED_ORIENTATION_FILE};
+        let classifier = OrientationClassifier::new(profile.clone(), rotation as u16);
+        let boot_rotation = accel_dir
+            .as_deref()
+            .and_then(quack::ui::sensors::accelerometer_sample)
+            .and_then(|g| classifier.initial_candidate(g));
+        let saved_rotation = || {
+            let saved = std::fs::read_to_string(SETTLED_ORIENTATION_FILE).ok()?;
+            match saved.trim() {
+                "portrait" => Some(profile.portrait_rotation()),
+                "landscape" => Some(profile.landscape_rotation()),
+                _ => None,
+            }
+        };
+        if let Some(initial) = boot_rotation.or_else(saved_rotation) {
+            rotation = initial.into();
+        }
+    }
     let demo = a.state.as_deref().and_then(Demo::parse);
     let quack_managed_character = demo.is_none();
     let opts = UiOptions {
@@ -220,15 +248,11 @@ fn run(a: &args::Args, cfg: Config, first: quack::settings::FirstStart) -> ExitC
     match kind {
         #[cfg(feature = "gpu")]
         Kind::Gpu => {
-            if kind == Kind::Gpu
-                && rotation != 0
-                && std::env::var_os("SLINT_KMS_ROTATION").is_none()
-            {
-                // SAFETY: no other thread exists yet.
-                unsafe { std::env::set_var("SLINT_KMS_ROTATION", rotation.to_string()) };
-            }
+            // Keep KMS, the touch transform and the splash on the same installed rotation.
+            // SAFETY: no other thread exists yet.
+            unsafe { std::env::set_var("SLINT_KMS_ROTATION", rotation.to_string()) };
             match renderer::prepare_gpu(rotation) {
-                Ok(p) => go(a, &cfg, p, character, opts, settings),
+                Ok(p) => go(a, &cfg, p, character, opts, settings, accel_dir),
                 Err(why) => {
                     let e = renderer::reexec_software(&why);
                     log::error!("{e}");
@@ -243,7 +267,7 @@ fn run(a: &args::Args, cfg: Config, first: quack::settings::FirstStart) -> ExitC
             ExitCode::from(exit::RENDERER)
         }
         Kind::Window => match renderer::prepare_window() {
-            Ok(p) => go(a, &cfg, p, character, opts, settings),
+            Ok(p) => go(a, &cfg, p, character, opts, settings, accel_dir),
             Err(e) => {
                 log::error!("{e}");
                 ExitCode::from(exit::RENDERER)
@@ -251,7 +275,7 @@ fn run(a: &args::Args, cfg: Config, first: quack::settings::FirstStart) -> ExitC
         },
         Kind::Software | Kind::Headless => {
             match renderer::prepare_fb(kind, Path::new(&cfg.ui.framebuffer), rotation) {
-                Ok(p) => go(a, &cfg, p, character, opts, settings),
+                Ok(p) => go(a, &cfg, p, character, opts, settings, accel_dir),
                 Err(e) => {
                     log::error!("{e}");
                     ExitCode::from(exit::RENDERER)
@@ -269,6 +293,7 @@ fn go<S: Screen>(
     character: Rc<character::Character>,
     opts: UiOptions,
     settings: Settings,
+    accel_dir: Option<std::path::PathBuf>,
 ) -> ExitCode {
     let (core_tx, core_rx) = mpsc::channel::<CoreEvent>();
     let (ui_tx, ui_rx) = mpsc::channel();
@@ -352,7 +377,7 @@ fn go<S: Screen>(
                 None
             }
         };
-        match quack::ui::sensors::find_accelerometer(&cfg.screen.accelerometer) {
+        match accel_dir {
             Some(dir) => {
                 orientation_sensor_available = true;
                 let (otx, orx) = mpsc::channel();
@@ -364,7 +389,7 @@ fn go<S: Screen>(
                     tx,
                     light,
                     Some((orientation_profile.clone(), prepared.rotation as u16, otx)),
-                    Some(Arc::clone(&vcnl_active)),
+                    Some((Arc::clone(&vcnl_active), cfg.screen.proximity_low_power)),
                 );
             }
             None if !cfg.screen.accelerometer.is_empty() => {
@@ -753,6 +778,7 @@ fn go<S: Screen>(
         orientation_rx,
         orientation_profile,
         orientation_sensor_available,
+        install_rotation_fixed: cfg.ui.rotation != "auto",
     };
     let ui_result = renderer::run(prepared, ctx);
     if let Err(e) = &ui_result {

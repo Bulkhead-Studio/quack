@@ -121,7 +121,7 @@ pub fn choose(name: &str) -> Kind {
 }
 
 /// The panel's native size (width, height) from sysfs, for `rotation = auto`.
-fn panel_size() -> Option<(u32, u32)> {
+pub fn panel_size() -> Option<(u32, u32)> {
     if let Ok(dir) = std::fs::read_dir("/sys/class/drm") {
         for e in dir.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -379,6 +379,22 @@ pub struct UiContext {
     pub orientation_profile: BoardOrientationProfile,
     /// True when a hardware accelerometer was probed at startup.
     pub orientation_sensor_available: bool,
+    /// A numeric installer rotation pins the first and all subsequent appliance frames.
+    pub install_rotation_fixed: bool,
+}
+
+fn appliance_rotation(
+    kind: Kind,
+    fixed: bool,
+    simulated: impl FnOnce() -> u16,
+    sensor_or_initial: u16,
+    initial: u16,
+) -> u16 {
+    match kind {
+        Kind::Gpu | Kind::Software if fixed => initial,
+        Kind::Gpu | Kind::Software => sensor_or_initial,
+        Kind::Window | Kind::Headless => simulated(),
+    }
 }
 
 /// Runs the screen until quit (core stopped, signal, `--exit-after`, window closed).
@@ -588,6 +604,8 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         let orientation_rx = ctx.orientation_rx;
         let orientation_profile = ctx.orientation_profile;
         let orientation_sensor_available = ctx.orientation_sensor_available;
+        let install_rotation_fixed = ctx.install_rotation_fixed;
+        let initial_rotation = orientation.rotation_deg();
         let shared_orientation = orientation.clone();
         let mut last_sensor_deg = shared_orientation.rotation_deg();
         let mut applied_deg = shared_orientation.rotation_deg();
@@ -636,8 +654,15 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
             if let Some(driver_rc) = &quack_driver
                 && let Ok(mut driver) = driver_rc.try_borrow_mut()
             {
-                let mode = driver.orientation_mode();
-                let desired_deg = orientation_profile.resolve_rotation(mode, last_sensor_deg);
+                // Persisted household preferences from older builds are safe to leave on disk.
+                // Only the simulator honors these controls. Appliance policy is installed.
+                let desired_deg = appliance_rotation(
+                    kind,
+                    install_rotation_fixed,
+                    || orientation_profile.resolve_rotation(driver.orientation_mode(), last_sensor_deg),
+                    last_sensor_deg,
+                    initial_rotation,
+                );
                 if desired_deg != applied_deg {
                     booster.pulse(Duration::from_millis(2500));
                     applied_deg = desired_deg;
@@ -793,5 +818,12 @@ mod tests {
         assert_eq!(delivered, notifications);
         assert!(!running);
         assert!(!drain_commands(&rx, |_| panic!("unexpected command")));
+    }
+
+    #[test]
+    fn old_manual_preference_cannot_override_appliance_auto_or_fixed_mount() {
+        assert_eq!(appliance_rotation(Kind::Gpu, false, || 0, 270, 0), 270);
+        assert_eq!(appliance_rotation(Kind::Software, true, || 270, 270, 0), 0);
+        assert_eq!(appliance_rotation(Kind::Headless, false, || 0, 270, 270), 0);
     }
 }

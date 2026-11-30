@@ -10,7 +10,7 @@
 set -eu
 
 BOOT_DIR="${QUACK_BOOT_DIR:-/usr/share/quack/boot}"
-STATE_FILE="${QUACK_ORIENT_STATE:-/var/lib/quack/boot/last-orientation}"
+STATE_FILE="${QUACK_ORIENT_STATE:-/var/lib/quack/settled-orientation}"
 FB_DEV="${QUACK_FB_DEV:-/dev/fb0}"
 IIO_DIR="${QUACK_IIO_DIR:-/sys/bus/iio/devices}"
 
@@ -46,7 +46,7 @@ detect_orientation() {
         fi
     done
 
-    # Fallback to last settled orientation persisted by quack-splash-sync.
+    # Fallback to the last settled orientation recorded by Quack.
     if [ -r "$STATE_FILE" ]; then
         saved=$(tr -d ' \r\n' < "$STATE_FILE" 2>/dev/null || true)
         if [ "$saved" = "portrait" ] || [ "$saved" = "landscape" ]; then

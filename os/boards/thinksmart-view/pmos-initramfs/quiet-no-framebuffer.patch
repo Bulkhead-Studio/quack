@@ -1,0 +1,9 @@
+--- a/init_functions.sh
++++ b/init_functions.sh
+@@ -65 +65,5 @@ setup_log()
+-	exec > >(tee /pmOS_init.log "$pmsg" "$console" | logger -t "$LOG_PREFIX" -p user.info) 2>&1
++	if [ "$deviceinfo_no_framebuffer" = "true" ]; then
++		# Preserve the inherited splash even if deviceinfo selects a fallback TTY.
++		console="/dev/null"
++	fi
++	exec > >(tee /pmOS_init.log "$pmsg" "$console" | logger -t "$LOG_PREFIX" -p user.info) 2>&1

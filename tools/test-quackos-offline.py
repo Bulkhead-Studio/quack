@@ -90,6 +90,9 @@ def decode_rle24_to_rgb(blob: bytes) -> bytes:
     while idx < len(rle) and len(bgr) < target:
         ctrl = rle[idx]
         idx += 1
+        pixels = (ctrl & 0x7F) + 1
+        if (len(bgr) // 3) % w + pixels > w:
+            raise AssertionError("RLE24 run crosses a scanline")
         if ctrl & 0x80:
             run = (ctrl & 0x7F) + 1
             bgr.extend(rle[idx : idx + 3] * run)

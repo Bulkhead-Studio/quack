@@ -261,7 +261,7 @@ def count_stray_legacy_gold_pixels(source, tol: int = 6) -> int:
     return matches
 
 
-def measure_ivory_mark_box(source, y_max: int | None = None) -> dict | None:
+def measure_ivory_mark_box(source, y_max: int | None = None, y_min: int = 0) -> dict | None:
     """Measure bounding box and centroid of the bright Warm Ivory duck mark."""
     img = _to_rgb(source)
     w, h = img.size
@@ -272,7 +272,7 @@ def measure_ivory_mark_box(source, y_max: int | None = None) -> dict | None:
     sum_x = 0
     sum_y = 0
     count = 0
-    for y in range(limit_y):
+    for y in range(y_min, limit_y):
         row_off = y * w * 3
         for x in range(w):
             i = row_off + x * 3
@@ -1458,11 +1458,14 @@ def run_workflows(
                         settled=True,
                         timeout_ms=4000,
                     )
+                    startup_captures = []
                     try:
-                        client.call("qa.startup_overlay", t=0.65, rms=0.0)
-                        time.sleep(0.15)
-                        label = f"00-startup-overlay-{orientation}"
-                        _, _ = grab(label, annotate=False, expect_non_black=0.005, expected_size=expected_size)
+                        for stage, t, rms in (("handoff", 0.0, 0.0), ("chime", 0.4, 0.9), ("release", 1.00, 0.0)):
+                            client.call("qa.startup_overlay", t=t, rms=rms)
+                            time.sleep(0.15)
+                            label = f"00-startup-overlay-{orientation}-{stage}"
+                            grab(label, annotate=False, expect_non_black=0.0, expected_size=expected_size)
+                            startup_captures.append((stage, label))
                     finally:
                         client.call("qa.startup_overlay", t=-1.0, rms=0.0)
                         time.sleep(0.08)
@@ -1485,18 +1488,26 @@ def run_workflows(
                     # Restrict below-mark crop above the "Quack" wordmark (cy + mark_sz * 0.52).
                     ref_box = measure_ivory_mark_box(ref_splash)
                     y_cut = (ref_box["y"] + ref_box["h"] + 12) if ref_box else None
-                    cap_box = measure_ivory_mark_box(out_dir / f"{label}.png", y_max=y_cut)
-                    dx = abs(cap_box["cx"] - ref_box["cx"]) if (cap_box and ref_box) else 999.0
-                    dy = abs(cap_box["cy"] - ref_box["cy"]) if (cap_box and ref_box) else 999.0
-                    dw = abs(cap_box["w"] - ref_box["w"]) if (cap_box and ref_box) else 999
-                    dh = abs(cap_box["h"] - ref_box["h"]) if (cap_box and ref_box) else 999
-                    check(
-                        f"00-startup-boot-alignment-{orientation}",
-                        roundtrip_ok and cap_box is not None and ref_box is not None
-                        and dx <= 4.0 and dy <= 4.0 and dw <= 8 and dh <= 8,
-                        f"roundtrip={roundtrip_ok} dx={dx:.2f}px dy={dy:.2f}px dw={dw}px dh={dh}px "
-                        f"cap={cap_box} ref={ref_box}",
-                    )
+                    handoff_box = None
+                    for stage, label in startup_captures:
+                        capture = out_dir / f"{label}.png"
+                        cap_box = measure_ivory_mark_box(capture, y_max=y_cut)
+                        if stage == "handoff":
+                            handoff_box = cap_box
+                        stationary = cap_box == handoff_box
+                        dx = abs(cap_box["cx"] - ref_box["cx"]) if (cap_box and ref_box) else 999.0
+                        dy = abs(cap_box["cy"] - ref_box["cy"]) if (cap_box and ref_box) else 999.0
+                        dw = abs(cap_box["w"] - ref_box["w"]) if (cap_box and ref_box) else 999
+                        dh = abs(cap_box["h"] - ref_box["h"]) if (cap_box and ref_box) else 999
+                        wordmark = measure_ivory_mark_box(capture, y_min=y_cut) if y_cut else None
+                        check(
+                            f"00-startup-boot-alignment-{orientation}-{stage}",
+                            roundtrip_ok and stationary and cap_box is not None and ref_box is not None
+                            and dx <= 4.0 and dy <= 4.0 and dw <= 8 and dh <= 8
+                            and (wordmark is None) == (stage == "handoff"),
+                            f"roundtrip={roundtrip_ok} dx={dx:.2f}px dy={dy:.2f}px dw={dw}px dh={dh}px "
+                            f"stationary={stationary} cap={cap_box} ref={ref_box} wordmark={wordmark}",
+                        )
                 client.call("display.orientation_set", mode="landscape")
                 client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
 

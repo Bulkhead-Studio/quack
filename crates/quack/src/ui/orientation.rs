@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// Default runtime state file read by `packaging/quack-camera-publisher`.
 pub const CAMERA_ORIENTATION_FILE: &str = "/run/quack-camera/orientation";
 
-/// Default persistent state file watched by `packaging/quack-splash-sync.path`.
+/// Last settled stance, read by the next boot splash and used when the sensor is inconclusive.
 pub const SETTLED_ORIENTATION_FILE: &str = "/var/lib/quack/settled-orientation";
 
 /// Declarative per-board display and accelerometer orientation profile.
@@ -258,26 +258,24 @@ impl OrientationClassifier {
         &self.profile
     }
 
-    /// Feed one raw IIO acceleration reading `(gx, gy, gz)` in m/s² at timestamp `now`.
-    /// Returns `Some(new_rotation_deg)` only when a distinct allowed stance has been sustained
-    /// continuously for at least `profile.dwell_ms`.
-    pub fn feed(&mut self, raw_g: [f32; 3], now: Instant) -> Option<u16> {
+    /// Classify a single sample for the initial display before the first frame.
+    pub fn initial_candidate(&self, raw_g: [f32; 3]) -> Option<u16> {
         let g = self.profile.apply_mount_matrix(raw_g);
         let mag = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
         if !mag.is_finite()
             || mag < self.profile.min_gravity_ms2
             || mag > self.profile.max_gravity_ms2
+            || g[2].abs() > self.profile.flat_z_reject_ms2
         {
-            self.pending = None;
             return None;
         }
-        // Reject when laid flat on a desk or held face-down.
-        if g[2].abs() > self.profile.flat_z_reject_ms2 {
-            self.pending = None;
-            return None;
-        }
+        self.classify_axis(g)
+    }
 
-        let candidate = self.classify_axis(g);
+    /// Feed one raw IIO acceleration reading `(gx, gy, gz)` in m/s² at timestamp `now`.
+    /// Returns `Some(new_rotation_deg)` only after the stance has sustained the configured dwell.
+    pub fn feed(&mut self, raw_g: [f32; 3], now: Instant) -> Option<u16> {
+        let candidate = self.initial_candidate(raw_g);
         let Some(target) = candidate else {
             self.pending = None;
             return None;

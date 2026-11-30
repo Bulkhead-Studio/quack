@@ -82,17 +82,8 @@ Every UI surface pulls semantically from one palette:
 - **60 fps standard & `<16.6 ms` UI-thread budget:** Use smooth spring deceleration (`cubic-bezier(0.22, 1.0, 0.36, 1.0)`) across Slint transitions, character/cast choreography, and orientation flips (`1280×800 ↔ 800×1280`). Offload all I/O, network calls, and image decodes off the Slint UI thread.
 - **`Sleep` focus is still:** Entering `FocusMode::Sleep` halts all motion immediately—clock, characters, screen saver, and animations stay still and dim.
 - **Startup Welcome → Main Screen Choreography (`brand/startup/`, `< 1.8 s` total):**
-  - Driven by Quack's native Option 1B rig engine (`crates/character/src/rig.rs` + `web/rig-player.js`, manifest `brand/startup/rig.json` with lossless transparent WebP layers `rig/duck.webp` & `rig/glow.webp`) paired exclusively with `brand/startup/chime.wav` (**chime-only, zero spoken greeting**).
-  - Never hard-cut or leave a dead-black pause between startup and the home screen. Every main-screen group enters on overlapping `cubic-bezier(0.22, 1.0, 0.36, 1.0)` springs so boot-to-ready feels effortless and lightning fast:
-    - `0–420 ms` (**Ignite**): Pure `#000000` wakes; radial glow + Warm Ivory Pure Duck lift in (`scale 0.90 → 1.0`, `dy +18 px → 0`) right on the chime's first note.
-    - `220–1120 ms` (**Poise**): Title-case `Quack` rises cleanly underneath (`dy +10 px → 0`); `QuackRigPlayer` holds a subtle chime-reactive breath.
-    - `1120–1440 ms` (**Release**): Startup mark + wordmark glide upward and dissolve (`dy 0 → -24 px`, `scale 1.0 → 0.94`, `opacity 1 → 0`).
-    - `1180–1720 ms` (**Staggered Main Screen Entrance**, overlapping the dissolve with zero dead frame):
-      1. `+0 ms` (`1180 ms`): Eyebrow date/weather slides down gently (`dy -14 px → 0`, `320 ms`).
-      2. `+50 ms` (`1230 ms`): Borderless `QuackMinimalClock` scales and lifts cleanly (`scale 0.94 → 1.0`, `dy +22 px → 0`, `380 ms`).
-      3. `+95 ms` (`1275 ms`): Active context card (if present) lifts softly (`dy +24 px → 0`, `360 ms`).
-      4. `+135 ms` (`1315 ms`): Bottom obsidian pill dock (`QuackHomeDock`) rises from the lower bezel (`dy +36 px → 0`, `380 ms`).
-      5. `+165 ms` (`1345 ms`): Quiet top-right stage toggle fades in (`280 ms`).
+  - The startup duck holds its boot position and size while the chime reveals the Quack wordmark.
+  - The mark dissolves in place as the main screen enters. Keep the transition continuous through the first interactive frame.
 
 ---
 

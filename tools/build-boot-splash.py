@@ -125,7 +125,7 @@ def to_native_panel(
     return native
 
 
-def encode_rle24(rgb_bytes: bytes) -> bytes:
+def encode_rle24(rgb_bytes: bytes, row_pixels: int) -> bytes:
     """Encode RGB888 bytes into Qualcomm RLE24 (BGR888 pixel order)."""
     n_pixels = len(rgb_bytes) // 3
     # Convert RGB -> BGR tuples
@@ -137,10 +137,12 @@ def encode_rle24(rgb_bytes: bytes) -> bytes:
     out = bytearray()
     i = 0
     while i < n_pixels:
+        # Qualcomm fbcon advances to the next row only at a packet boundary.
+        row_end = min(n_pixels, (i // row_pixels + 1) * row_pixels)
         p0 = bgr[i * 3 : i * 3 + 3]
         # Check run length (max 128)
         run = 1
-        while run < 128 and (i + run) < n_pixels and bgr[(i + run) * 3 : (i + run) * 3 + 3] == p0:
+        while run < 128 and (i + run) < row_end and bgr[(i + run) * 3 : (i + run) * 3 + 3] == p0:
             run += 1
         if run >= 3:
             out.append(0x80 | (run - 1))
@@ -150,9 +152,9 @@ def encode_rle24(rgb_bytes: bytes) -> bytes:
             # Literal run (max 128) until we hit a repeat of >= 3
             lit_start = i
             lit = 0
-            while lit < 128 and (i + lit) < n_pixels:
+            while lit < 128 and (i + lit) < row_end:
                 if (
-                    (i + lit + 2) < n_pixels
+                    (i + lit + 2) < row_end
                     and bgr[(i + lit) * 3 : (i + lit) * 3 + 3]
                     == bgr[(i + lit + 1) * 3 : (i + lit + 1) * 3 + 3]
                     == bgr[(i + lit + 2) * 3 : (i + lit + 2) * 3 + 3]
@@ -218,7 +220,7 @@ def build_splash_payload(
         raise ValueError(
             f"native image size {native_img.size} != expected {(panel_w, panel_h)}"
         )
-    rle = encode_rle24(native_img.tobytes())
+    rle = encode_rle24(native_img.tobytes(), panel_w)
     blocks = (len(rle) + 511) // 512
     padded_rle = rle + b"\x00" * (blocks * 512 - len(rle))
     header = SPLASH_MAGIC + struct.pack("<4I", panel_w, panel_h, SPLASH_TYPE_RLE24, blocks)
