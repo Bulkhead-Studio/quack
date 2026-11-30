@@ -10,6 +10,9 @@ use std::sync::Arc;
 
 use quack_agent::eval::{run_facade_ab_eval, run_golden_eval};
 use quack_agent::mcp_server::{bind_http, serve_http, serve_stdio};
+use quack_agent::memory_eval::{
+    run_live_memory_eval, run_memory_eval_negative_control, run_memory_policy_eval,
+};
 use quack_agent::policy::CallerPrincipal;
 use quack_agent::state::MockHomeAdapter;
 use quack_agent::tools::{QuackRuntime, QuackRuntimeConfig};
@@ -62,6 +65,7 @@ USAGE:
   quackctl prompt preview [--query <hint>] [--mock-home]
   quackctl trace [--limit <N>]
   quackctl eval [--compare-facade]
+  quackctl memory-eval [--offline] [--negative-control] [--model <id>] [--out-dir <path>]
   quackctl mcp-stdio [--principal mcp|maintainer] [--mock-home]
   quackctl mcp-http [--bind 127.0.0.1:0] [--principal mcp|maintainer] [--mock-home]
   quackctl cameras <sources|list|test <id>|presets [list|save|delete]> [--config <path>]
@@ -260,6 +264,54 @@ async fn run_cli() -> Result<(), String> {
                     }
                 }
                 Err(e) => Err(e),
+            }
+        }
+        "memory-eval" => {
+            if has_flag(&args, "--negative-control") {
+                let report = run_memory_eval_negative_control();
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if report.failed == 0 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{} negative-control check(s) failed to reject broken agent traces",
+                        report.failed
+                    ))
+                }
+            } else if has_flag(&args, "--offline") {
+                let report = run_memory_policy_eval().await?;
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if report.failed == 0 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{} offline memory policy eval case(s) failed",
+                        report.failed
+                    ))
+                }
+            } else {
+                let api_key = std::env::var("GEMINI_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        "GEMINI_API_KEY not set in environment (use --offline or --negative-control without API key)"
+                            .to_string()
+                    })?;
+                let model = parse_flag(&args, "--model")
+                    .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_MODEL.to_string());
+                let out_dir = parse_flag(&args, "--out-dir")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| std::env::temp_dir().join("quack-memory-eval"));
+                let report = run_live_memory_eval(&api_key, &model, &out_dir).await?;
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if report.failed == 0 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{} live memory agentic eval case(s) failed",
+                        report.failed
+                    ))
+                }
             }
         }
         other => {
