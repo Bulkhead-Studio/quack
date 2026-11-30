@@ -396,8 +396,8 @@ pub struct UiCfg {
     /// auto | gpu | software | window | headless
     pub renderer: String,
     pub framebuffer: String,
-    /// The companion screen is landscape: "auto" turns it by 90 degrees on a portrait panel;
-    /// else 0, 90, 180 or 270 (clockwise).
+    /// Appliance installation orientation. "auto" follows the accelerometer;
+    /// 0, 90, 180 or 270 (clockwise) fixes the mount.
     pub rotation: String,
     /// Touch screen: "auto" (the first /dev/input/event* with multi-touch axes), "" (none) or
     /// a device path. Not used in the simulator (the mouse is the touch there).
@@ -438,6 +438,8 @@ pub struct ScreenCfg {
     pub accelerometer: String,
     /// Movement between two readings (every 0.5 s) that wakes the screen, m/s² (0 = off).
     pub motion_threshold: f32,
+    /// Bench option for lower IR pulse energy. Recheck approach range on the installed bezel.
+    pub proximity_low_power: bool,
     /// The character's animations (false: still poses only).
     pub animations: bool,
     /// The loading animation plays from start-up until Home Assistant connects, at most this long.
@@ -601,6 +603,7 @@ impl Default for ScreenCfg {
             keys: true,
             accelerometer: "auto".into(),
             motion_threshold: 1.5,
+            proximity_low_power: false,
             animations: true,
             loading_seconds: 30.0,
         }

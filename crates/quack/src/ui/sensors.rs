@@ -242,6 +242,17 @@ pub fn find_accelerometer(setting: &str) -> Option<PathBuf> {
     }
 }
 
+pub fn accelerometer_sample(dir: &Path) -> Option<[f32; 3]> {
+    read_accel(dir, accelerometer_scale(dir))
+}
+
+fn accelerometer_scale(dir: &Path) -> f32 {
+    std::fs::read_to_string(dir.join("in_accel_scale"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(1.0)
+}
+
 fn read_accel(dir: &Path, scale: f32) -> Option<[f32; 3]> {
     let mut g = [0.0; 3];
     for (i, axis) in ["x", "y", "z"].iter().enumerate() {
@@ -296,12 +307,9 @@ pub fn spawn_motion_with_presence(
     tx: Sender<WakeSource>,
     light: Option<super::light::Als>,
     orientation: Option<(BoardOrientationProfile, u16, Sender<u16>)>,
-    vcnl_active: Option<Arc<AtomicBool>>,
+    vcnl: Option<(Arc<AtomicBool>, bool)>,
 ) {
-    let scale = std::fs::read_to_string(dir.join("in_accel_scale"))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(1.0);
+    let scale = accelerometer_scale(&dir);
     let name = std::fs::read_to_string(dir.join("name")).unwrap_or_default();
     let Some(first) = read_accel(&dir, scale) else {
         log::warn!("accelerometer {}: cannot read it", dir.display());
@@ -352,14 +360,15 @@ pub fn spawn_motion_with_presence(
                         super::light::set_lux(lux);
                     }
                 }
-                let prox_active = vcnl_active
+                let prox_active = vcnl
                     .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                    .is_some_and(|(flag, _)| flag.load(Ordering::Acquire));
                 if prox_active {
                     if !ps_configured
                         && let Some(als) = light.as_ref()
                     {
-                        match als.configure_proximity_active_force(200, 8, 9) {
+                        let low_power = vcnl.as_ref().is_some_and(|(_, low_power)| *low_power);
+                        match als.configure_presence(low_power) {
                             Ok(()) => ps_configured = true,
                             Err(err) => log::warn!("proximity configure: {err}"),
                         }

@@ -45,14 +45,13 @@ const PS_IT_MASK: u16 = 0b111 << 1;
 const PS_HD_BIT: u16 = 1 << 11;
 
 // PS_CONF3_MS (0x04) bit masks.
-const PS_SC_ADV_BIT: u16 = 1 << 0;
+const PS_SC_EN_BIT: u16 = 1 << 0;
 const PS_TRIG_BIT: u16 = 1 << 2;
 const PS_AF_BIT: u16 = 1 << 3;
 const PS_MPS_SHIFT: u16 = 5;
 const PS_MPS_MASK: u16 = 0b11 << PS_MPS_SHIFT;
 const LED_I_SHIFT: u16 = 8;
 const LED_I_MASK: u16 = 0b111 << LED_I_SHIFT;
-const PS_SPO_BIT: u16 = 1 << 12;
 
 /// Default delay after `PS_TRIG = 1` before reading `PS_DATA` (`9T` integration completes < 5 ms).
 const ACTIVE_FORCE_SETTLE: Duration = Duration::from_millis(10);
@@ -267,6 +266,8 @@ struct MockVcnl4200State {
     regs: BTreeMap<u8, u16>,
     ps_data: VecDeque<u16>,
     trig_count: usize,
+    #[cfg(test)]
+    reject_trigger: bool,
 }
 
 /// Deterministic in-memory VCNL4200 mock for unit tests and offline CLI probes.
@@ -289,6 +290,8 @@ impl Default for MockVcnl4200 {
                 regs,
                 ps_data: VecDeque::new(),
                 trig_count: 0,
+                #[cfg(test)]
+                reject_trigger: false,
             }),
         }
     }
@@ -330,6 +333,10 @@ impl Vcnl4200Bus for MockVcnl4200 {
     fn write_word(&self, reg: u8, val: u16) -> std::io::Result<()> {
         let mut guard = self.state.lock().unwrap();
         if reg == PS_CONF3_MS && (val & PS_TRIG_BIT) != 0 {
+            #[cfg(test)]
+            if guard.reject_trigger {
+                return Err(std::io::Error::other("fixture trigger write failure"));
+            }
             guard.trig_count += 1;
             if let Some(sample) = guard.ps_data.pop_front() {
                 guard.regs.insert(PS_DATA, sample);
@@ -378,15 +385,13 @@ fn map_pulses(pulses: u8) -> u16 {
 }
 
 fn map_integration_t(integration_t: u8) -> u16 {
+    // VCNL4200 datasheet table 6. Codes 6 and 7 are reserved.
     match integration_t {
-        0 | 1 => 0b000, // 1T
-        2 => 0b001,     // 1.5T / 2T step
-        3 => 0b010,     // 2T / 3T step
-        4 => 0b011,     // 4T
-        5 | 6 => 0b100, // 5T-6T
-        7 => 0b101,     // 7T
-        8 => 0b110,     // 8T
-        9.. => 0b111,   // 9T
+        0 | 1 => 0b000,
+        2 => 0b010,
+        3 | 4 => 0b011,
+        5..=8 => 0b100,
+        _ => 0b101,
     }
 }
 
@@ -461,12 +466,21 @@ impl<B: Vcnl4200Bus> Vcnl4200Device<B> {
 
         let mps_bits = (map_pulses(pulses) << PS_MPS_SHIFT) & PS_MPS_MASK;
         let led_bits = (map_led_ma(led_ma) << LED_I_SHIFT) & LED_I_MASK;
-        // PS_AF = 1 (Active Force), PS_SC_ADV = 1 (2x sunlight cancellation), PS_SPO = 0.
-        let conf3_ms = (led_bits | mps_bits | PS_AF_BIT | PS_SC_ADV_BIT) & !PS_SPO_BIT;
+        // Active Force with typical sunlight cancellation.
+        let conf3_ms = led_bits | mps_bits | PS_AF_BIT | PS_SC_EN_BIT;
         bus.write_word(PS_CONF3_MS, conf3_ms)?;
 
         *self.ps_configured.lock().unwrap() = true;
         Ok(())
+    }
+
+    /// Lower pulse energy without changing the sampling cadence or ALS registers.
+    pub fn configure_presence(&self, low_power: bool) -> std::io::Result<()> {
+        if low_power {
+            self.configure_proximity_active_force(50, 2, 9)
+        } else {
+            self.configure_proximity_active_force(200, 8, 9)
+        }
     }
 
     /// Write the cover-glass crosstalk cancellation baseline into `PS_CANC` (`0x05`).
@@ -493,10 +507,14 @@ impl<B: Vcnl4200Bus> Vcnl4200Device<B> {
         let (conf1_2_base, conf3_ms_base) = {
             let bus = self.bus.lock().unwrap();
             let conf1_2 = (bus.read_word(PS_CONF1_2).ok()? | PS_HD_BIT) & !PS_SD_BIT;
-            bus.write_word(PS_CONF1_2, conf1_2).ok()?;
-
             let conf3_ms = bus.read_word(PS_CONF3_MS).ok()? | PS_AF_BIT | PS_TRIG_BIT;
-            bus.write_word(PS_CONF3_MS, conf3_ms).ok()?;
+
+            if bus.write_word(PS_CONF1_2, conf1_2).is_err()
+                || bus.write_word(PS_CONF3_MS, conf3_ms).is_err()
+            {
+                let _ = bus.write_word(PS_CONF1_2, conf1_2 | PS_SD_BIT);
+                return None;
+            }
             (conf1_2, conf3_ms)
         };
 
@@ -525,7 +543,7 @@ impl<B: Vcnl4200Bus> Vcnl4200Device<B> {
         let chip_id = self.read_chip_id();
         let lux = self.read_lux();
         if !*self.ps_configured.lock().unwrap() {
-            let _ = self.configure_proximity_active_force(200, 8, 9);
+            let _ = self.configure_presence(false);
         }
 
         let mut samples_16bit = Vec::with_capacity(samples);
@@ -634,14 +652,8 @@ impl Als {
         self.device.read_lux()
     }
 
-    pub fn configure_proximity_active_force(
-        &self,
-        led_ma: u16,
-        pulses: u8,
-        integration_t: u8,
-    ) -> std::io::Result<()> {
-        self.device
-            .configure_proximity_active_force(led_ma, pulses, integration_t)
+    pub fn configure_presence(&self, low_power: bool) -> std::io::Result<()> {
+        self.device.configure_presence(low_power)
     }
 
     pub fn set_crosstalk_cancellation(&self, baseline_counts: u16) -> std::io::Result<()> {
@@ -715,6 +727,31 @@ mod tests {
     }
 
     #[test]
+    fn vcnl4200_failed_trigger_restores_shutdown() {
+        let dev = Vcnl4200Device::open_with_bus(MockVcnl4200::new()).unwrap();
+        dev.configure_presence(false).unwrap();
+        dev.bus().lock().unwrap().state.lock().unwrap().reject_trigger = true;
+        assert_eq!(dev.trigger_and_read_proximity_with_delay(Duration::ZERO), None);
+        assert_eq!(dev.proximity_off(), Some(true));
+    }
+
+    #[test]
+    fn vcnl4200_lower_energy_preserves_als_and_shuts_down_between_samples() {
+        let dev = Vcnl4200Device::open_with_bus(MockVcnl4200::new()).unwrap();
+        let original_lux = dev.read_lux();
+        dev.configure_presence(true).unwrap();
+        {
+            let bus = dev.bus().lock().unwrap();
+            let conf = bus.read_word(PS_CONF3_MS).unwrap();
+            assert_eq!(conf & LED_I_MASK, 0); // 50 mA
+            assert_eq!(conf & PS_MPS_MASK, 1 << PS_MPS_SHIFT); // two pulses
+        }
+        dev.trigger_and_read_proximity_with_delay(Duration::ZERO).unwrap();
+        assert_eq!(dev.proximity_off(), Some(true));
+        assert_eq!(dev.read_lux(), original_lux);
+    }
+
+    #[test]
     fn vcnl4200_active_force_configures_exact_16bit_registers_and_keeps_led_off() {
         let mock = MockVcnl4200::new();
         let dev = Vcnl4200Device::open_with_bus(mock).unwrap();
@@ -735,19 +772,18 @@ mod tests {
             )
         };
 
-        // PS_HD = 1 (bit 11), PS_IT = 9T (0b111 << 1), PS_DUTY = 0, PS_SD = 1 (bit 0).
+        // PS_HD = 1 (bit 11), PS_IT = 9T (0b101 << 1), PS_DUTY = 0, PS_SD = 1 (bit 0).
         assert_ne!(conf1_2 & PS_HD_BIT, 0, "PS_HD must be 1 for 16-bit output");
-        assert_eq!(conf1_2 & PS_IT_MASK, 0b111 << 1, "PS_IT must be 9T");
+        assert_eq!(conf1_2 & PS_IT_MASK, 0b101 << 1, "PS_IT must be 9T");
         assert_ne!(conf1_2 & PS_SD_BIT, 0, "PS_SD must remain 1 at rest");
-        assert_eq!(conf1_2, 0x080F);
+        assert_eq!(conf1_2, 0x080B);
 
-        // PS_AF = 1 (bit 3), PS_MPS = 8 pulses (0b11 << 5), PS_SC_ADV = 1 (bit 0),
-        // LED_I = 200 mA (0b111 << 8), PS_SPO = 0 (bit 12).
+        // PS_AF = 1 (bit 3), PS_MPS = 8 pulses (0b11 << 5), PS_SC_EN = 1 (bit 0),
+        // LED_I = 200 mA (0b111 << 8), PS_SPO = 0 (bit 11).
         assert_ne!(conf3_ms & PS_AF_BIT, 0, "PS_AF must be enabled");
         assert_eq!(conf3_ms & PS_MPS_MASK, 0b11 << 5);
-        assert_ne!(conf3_ms & PS_SC_ADV_BIT, 0);
+        assert_ne!(conf3_ms & PS_SC_EN_BIT, 0);
         assert_eq!(conf3_ms & LED_I_MASK, 0b111 << 8);
-        assert_eq!(conf3_ms & PS_SPO_BIT, 0);
         assert_eq!(conf3_ms, 0x0769);
     }
 
