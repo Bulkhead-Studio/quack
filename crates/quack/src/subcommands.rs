@@ -116,14 +116,6 @@ pub fn check_config(cfg: &Config, source: &Source) -> Result<(), String> {
         Source::File(p) => println!("config: {}", p.display()),
         Source::Missing(p) => println!("config: {} not found, defaults used", p.display()),
     }
-    let c = character::load(Path::new(&cfg.character.dir))
-        .map_err(|e| format!("character {}: {}", cfg.character.dir, e.join("; ")))?;
-    println!(
-        "character: {} ({}), languages {}",
-        c.name,
-        cfg.character.dir,
-        c.languages().collect::<Vec<_>>().join(", ")
-    );
     let l = locale::load_or_english(Path::new(&cfg.paths.locales_dir), &cfg.character.language)
         .map_err(|e| format!("locale: {}", e.join("; ")))?;
     println!("locale: {} ({})", l.code, cfg.paths.locales_dir);

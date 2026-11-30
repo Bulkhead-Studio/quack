@@ -43,7 +43,7 @@ impl<S: Screen> Ui<S> {
     pub(super) fn render_ha(&self) {
         use crate::ha::setup::Level;
         let l = self.locale.borrow();
-        let name = &self.character.name;
+        let name = helpers::DEVICE_NAME;
         let p = self.ha_page.borrow();
         let lines = p.rows
             .iter()
@@ -105,11 +105,8 @@ impl<S: Screen> Ui<S> {
                         p.asked = false;
                         let fine = !p.rows.iter().any(|r| r.level == Level::Bad);
                         if p.status.is_empty() && fine {
-                            // No line over the rows (it moved them): the character bows and
-                            // says it.
                             p.done = true;
                             drop(p);
-                            self.motion.borrow_mut().seq.done(Instant::now());
                             self.send(UiEvent::Success);
                         }
                     }
@@ -119,7 +116,7 @@ impl<S: Screen> Ui<S> {
                     if p.busy {
                         if let Some(r) = rows.iter().find(|r| !p.rows.contains(r)) {
                             let l = self.locale.borrow();
-                            let name = &self.character.name;
+                            let name = helpers::DEVICE_NAME;
                             p.step = format!(
                                 "{} · {}",
                                 word(&l, &format!("ha_row_{}", r.id), name),
@@ -131,7 +128,7 @@ impl<S: Screen> Ui<S> {
                 }
                 SetupEvent::Failed(why) => {
                     let (key, err) = why.split_once('\u{1f}').unwrap_or((why.as_str(), ""));
-                    p.status = word(&self.locale.borrow(), key, &self.character.name)
+                    p.status = word(&self.locale.borrow(), key, helpers::DEVICE_NAME)
                         .replace("{error}", err);
                 }
                 SetupEvent::Attention(a) => {
