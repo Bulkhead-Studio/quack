@@ -2051,10 +2051,48 @@ impl MusicService {
         explicit_provider: Option<&str>,
         explicit_account: Option<&str>,
     ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState), MusicError> {
+        self.play_with_history(query, explicit_provider, explicit_account, None)
+            .await
+    }
+
+    /// Discovery uses room history in newest-first order. Explicit playback keeps provider ranking.
+    pub(crate) async fn play_with_history(
+        &self,
+        query: &str,
+        explicit_provider: Option<&str>,
+        explicit_account: Option<&str>,
+        recent: Option<&[String]>,
+    ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState), MusicError> {
         let (provider, account) = self.resolve_target(explicit_provider, explicit_account)?;
-        let tracks = provider.search(query, 5, account.as_ref()).await?;
-        let track = tracks.into_iter().next().ok_or_else(|| {
-            MusicError::Backend(format!("no results for '{query}' on {}", provider.display_name()))
+        let query = if recent.is_some() && query.trim().is_empty() {
+            "popular music"
+        } else {
+            query
+        };
+        let mut tracks = provider
+            .search(query, 5, account.as_ref())
+            .await?
+            .into_iter();
+        let track = match recent {
+            None => tracks.next(),
+            Some(recent) => tracks
+                .enumerate()
+                .max_by_key(|(index, track)| {
+                    let key = format!("{} {}", track.title, track.artist)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                    let age = recent.iter().position(|previous| previous == &key);
+                    (age.unwrap_or(usize::MAX), std::cmp::Reverse(*index))
+                })
+                .map(|(_, track)| track),
+        }
+        .ok_or_else(|| {
+            MusicError::Backend(format!(
+                "no results for '{query}' on {}",
+                provider.display_name()
+            ))
         })?;
         let dispatch = provider.play(&track, account.as_ref()).await?;
         let np = {
@@ -2637,6 +2675,100 @@ mod tests {
             tracks[0].cover_url.as_deref(),
             Some("https://example.com/600x600bb.jpg")
         );
+    }
+
+    #[tokio::test]
+    async fn music_discovery_rotates_provider_candidates_and_preserves_explicit_play() {
+        use tokio::io::AsyncBufReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for expected in ["fixture:a", "fixture:b", "fixture:a", "fixture:b"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                tokio::io::BufReader::new(&mut socket)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                assert!(request.starts_with("GET /v1/music/search?"));
+                let mut tracks = vec![
+                    json!({"track_id": "fixture:a", "title": "First Song", "artist": "Artist"}),
+                    json!({"track_id": "fixture:b", "title": "Second Song", "artist": "Artist"}),
+                ];
+                if request.contains("q=Second+Song") {
+                    tracks.reverse();
+                }
+                let body = json!({ "tracks": tracks }).to_string();
+                reply(&mut socket, &body).await;
+
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("POST /v1/music/play "));
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(length) = line
+                        .trim()
+                        .to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                    {
+                        content_length = length.parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["track_id"], expected);
+                reply(&mut socket, "{}").await;
+            }
+        });
+
+        async fn reply(socket: &mut tokio::net::TcpStream, body: &str) {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = MusicConfig {
+            sources: vec![MusicSourceConfig {
+                id: "test_plugin".into(),
+                kind: MusicProviderKind::HttpPlugin,
+                enabled: true,
+                plugin_url: Some(format!("http://{addr}")),
+                ..Default::default()
+            }],
+            default_provider: Some("test_plugin".into()),
+            ..Default::default()
+        };
+        let service = MusicService::from_config(&config, dir.path()).unwrap();
+        let mut recent = Vec::new();
+        for expected in ["fixture:a", "fixture:b", "fixture:a"] {
+            let (track, dispatch, _) = service
+                .play_with_history("", None, None, Some(&recent))
+                .await
+                .unwrap();
+            assert!(dispatch.started);
+            assert_eq!(track.track_id, expected);
+            recent.retain(|key| key != &format!("{} {}", track.title, track.artist).to_lowercase());
+            recent.insert(
+                0,
+                format!("{} {}", track.title, track.artist).to_lowercase(),
+            );
+        }
+        let (track, _, _) = service.play("Second Song", None, None).await.unwrap();
+        assert_eq!(track.track_id, "fixture:b");
+        server.await.unwrap();
     }
 
     #[tokio::test]

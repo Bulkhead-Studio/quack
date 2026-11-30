@@ -3736,7 +3736,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "music.play",
-            "Play a song, artist, or playlist on the requested music provider (spotify, youtube_music, apple_music, youtube) or the household default player.",
+            "Play a song, artist or playlist. Discovery favors tracks the room has not played recently.",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -3747,12 +3747,18 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .trim();
                     let provider = args.get("provider").and_then(Value::as_str);
                     let account = args.get("account").and_then(Value::as_str);
+                    let discover = args.get("discover").and_then(Value::as_bool) == Some(true);
+                    let recent = if discover {
+                        Some(c.voice_memory.recent_room_play_keys().await)
+                    } else {
+                        None
+                    };
                     // Single-mixer handoff: stop active Sounds and YouTube video first.
                     let _ = c.sounds.stop();
                     let _ = c.youtube.stop();
                     let (track, dispatch, now_playing) = c
                         .music
-                        .play(query, provider, account)
+                        .play_with_history(query, provider, account, recent.as_deref())
                         .await
                         .map_err(|e| tool_err(e.to_string()))?;
                     let _ = c.settings.set_active_app("airplay");
@@ -3767,18 +3773,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Song, artist, or playlist to play (empty resumes/plays default)."
-                },
-                "provider": {
-                    "type": "string",
-                    "description": "Optional provider override (spotify, youtube_music, apple_music, youtube). Omit to use the household default player."
-                },
-                "account": {
-                    "type": "string",
-                    "description": "Optional household account display name or handle."
-                }
+                "query": { "type": "string" },
+                "provider": { "type": "string" },
+                "account": { "type": "string" },
+                "discover": { "type": "boolean" }
             }
         })));
     }

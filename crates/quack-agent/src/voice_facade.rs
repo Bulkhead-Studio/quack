@@ -122,13 +122,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("music")
-            .with_description("Play or control music playback and synced lyrics.")
+            .with_description("Use discover for general music requests; play for a named song, artist or playlist.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["play", "pause", "resume", "next", "previous", "stop", "lyrics"] },
-                    "query": { "type": "string", "description": "Song/artist/playlist, or show/hide for lyrics." },
-                    "provider": { "type": "string", "description": "spotify, youtube_music, apple_music, youtube." }
+                    "action": { "type": "string", "enum": ["play", "discover", "pause", "resume", "next", "previous", "stop", "lyrics"] },
+                    "query": { "type": "string", "description": "Search or show/hide lyrics." },
+                    "provider": { "type": "string" }
                 },
                 "required": ["action"]
             })),
@@ -460,10 +460,13 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             let obj = as_object_clean(args)?;
             let action = require_action(&obj, "music")?;
             match action.as_str() {
-                "play" => {
+                "play" | "discover" => {
                     let mut out = Map::new();
                     copy_opt_str(&mut out, &obj, "query");
                     copy_opt_str(&mut out, &obj, "provider");
+                    if action == "discover" {
+                        out.insert("discover".into(), Value::Bool(true));
+                    }
                     Ok(("music.play".into(), Value::Object(out)))
                 }
                 "pause" | "resume" | "next" | "previous" | "stop" => {
@@ -1044,6 +1047,35 @@ mod tests {
         for bad in [json!({"action":"set","value":101}), json!({"action":"adjust","value":-11})] {
             assert!(!runtime.invoke(CallerPrincipal::FamilyVoice, "speaker.volume", bad).await.ok);
         }
+    }
+
+    #[test]
+    fn music_discovery_routes_separately_from_explicit_play() {
+        let (tool, discovery) = resolve_voice_facade_call(
+            "music",
+            json!({
+                "action": "discover",
+                "provider": "spotify",
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "music.play");
+        assert_eq!(
+            discovery,
+            json!({ "provider": "spotify", "discover": true })
+        );
+
+        let (tool, explicit) = resolve_voice_facade_call(
+            "music",
+            json!({
+                "action": "play",
+                "query": "Exact track",
+                "discover": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "music.play");
+        assert_eq!(explicit, json!({ "query": "Exact track" }));
     }
 
     #[test]
