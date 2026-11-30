@@ -330,12 +330,21 @@ impl CompanionUiState {
         {
             let st = Arc::clone(state);
             screen.on_quack_companion_unpair_all(move || {
-                let guard = st.lock().unwrap();
-                if let Some(ref handle) = guard.handle {
-                    if let Err(err) = handle.revoke_all_devices() {
-                        log::warn!("companion revoke_all_devices failed: {err}");
-                    }
-                    guard.dirty.store(true, Ordering::Release);
+                let (handle, dirty, tokio_handle) = {
+                    let guard = st.lock().unwrap();
+                    (
+                        guard.handle.clone(),
+                        Arc::clone(&guard.dirty),
+                        guard.tokio_handle.clone(),
+                    )
+                };
+                if let Some(handle) = handle {
+                    tokio_handle.spawn_blocking(move || {
+                        if let Err(err) = handle.revoke_all_devices() {
+                            log::warn!("companion revoke_all_devices failed: {err}");
+                        }
+                        dirty.store(true, Ordering::Release);
+                    });
                 }
             });
         }

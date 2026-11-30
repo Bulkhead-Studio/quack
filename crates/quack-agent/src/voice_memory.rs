@@ -131,6 +131,8 @@ pub struct VoiceMemory {
     worker: Mutex<Option<ActiveWorker>>,
     #[cfg(test)]
     before_commit_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    test_helper: Mutex<Option<PathBuf>>,
 }
 
 impl VoiceMemory {
@@ -159,6 +161,8 @@ impl VoiceMemory {
             worker: Mutex::new(None),
             #[cfg(test)]
             before_commit_lock: Mutex::new(None),
+            #[cfg(test)]
+            test_helper: Mutex::new(None),
         });
         let consent_path = dir.join(CONSENT_FILE);
         // Restore cannot opt in another appliance. Malformed, public, symlinked,
@@ -243,7 +247,16 @@ impl VoiceMemory {
     }
 
     pub fn available(&self) -> bool {
+        #[cfg(test)]
+        if let Some(helper) = self.test_helper.lock().unwrap().as_ref() {
+            return helper.is_file();
+        }
         self.helper.is_file()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_helper(&self, helper: PathBuf) {
+        *self.test_helper.lock().unwrap() = Some(helper);
     }
 
     /// Called only by the paired Companion settings route. Consent is local to this

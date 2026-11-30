@@ -6176,10 +6176,10 @@ mod tests {
         use crate::notebook::{Notebook, NotebookScope, NotebookTurn};
         let dir = tempdir().unwrap();
         let (runtime, handle, _dirty) = spawn_test_server(dir.path()).await;
-        assert!(
-            runtime.ctx.voice_memory.available(),
-            "test expects speaker helper mounted at /opt/quack/speaker"
-        );
+        let fake_helper = dir.path().join("quack-speaker-test");
+        std::fs::write(&fake_helper, b"").unwrap();
+        runtime.ctx.voice_memory.set_test_helper(fake_helper);
+        assert!(runtime.ctx.voice_memory.available());
         let base = format!("http://{}", handle.local_addr());
         let client = reqwest::Client::new();
         let token_a = pair_via_qr(&handle, &client).await;
