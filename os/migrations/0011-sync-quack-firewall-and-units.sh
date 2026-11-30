@@ -179,8 +179,11 @@ if [ -f "$SHARE_OS/quack.service" ] && [ -f "$UNITS_DIR/quack.service" ]; then
         SYSTEMD_CHANGED=1
     fi
 fi
+CAMERA_PUB_CHANGED=0
 if [ -f "$SHARE_OS/quack-camera-publisher" ] && [ -f "${TARGET_ROOT}/usr/local/bin/quack-camera-publisher" ]; then
-    write_if_changed "$SHARE_OS/quack-camera-publisher" "${TARGET_ROOT}/usr/local/bin/quack-camera-publisher" 0755 || true
+    if write_if_changed "$SHARE_OS/quack-camera-publisher" "${TARGET_ROOT}/usr/local/bin/quack-camera-publisher" 0755; then
+        CAMERA_PUB_CHANGED=1
+    fi
 fi
 if [ -f "$SHARE_OS/quack-camera-demand" ] && [ -f "${TARGET_ROOT}/usr/local/bin/quack-camera-demand" ]; then
     write_if_changed "$SHARE_OS/quack-camera-demand" "${TARGET_ROOT}/usr/local/bin/quack-camera-demand" 0755 || true
@@ -188,10 +191,15 @@ fi
 if [ -f "$SHARE_OS/quack-camera-publisher.service" ] && [ -f "$UNITS_DIR/quack-camera-publisher.service" ]; then
     if write_if_changed "$SHARE_OS/quack-camera-publisher.service" "$UNITS_DIR/quack-camera-publisher.service" 0644; then
         SYSTEMD_CHANGED=1
+        CAMERA_PUB_CHANGED=1
     fi
 fi
 
 if [ -z "$TARGET_ROOT" ] && [ "$SYSTEMD_CHANGED" -eq 1 ] \
     && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+if [ -z "$TARGET_ROOT" ] && [ "$CAMERA_PUB_CHANGED" -eq 1 ] \
+    && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl try-restart --no-block quack-camera-publisher.service >/dev/null 2>&1 || true
 fi

@@ -552,7 +552,10 @@ impl QuackApplianceController {
                             && !conn.resumed
                         {
                             timer.trace.resumed = false;
-                            timer.trace.resume_fallback_reason = Some("fresh_session_fallback".to_string());
+                            timer.trace.resume_fallback_reason = conn
+                                .resume_fallback_reason
+                                .clone()
+                                .or_else(|| Some("fresh_session_fallback".to_string()));
                         }
                         result.map(|c| c.session)
                     }

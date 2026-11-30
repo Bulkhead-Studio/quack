@@ -234,7 +234,7 @@ def run_music_player_checks(client, dispatch, grab, check):
             client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
             open_now_playing(client, dispatch, size[0], artwork=True)
             grab(f"14-player-{orientation}", annotate=False, expected_size=size)
-            client.call("qa.act", action="tap", dispatch=dispatch, x=size[0] - 54, y=50, settle_ms=350)
+            client.call("qa.act", action="tap", dispatch=dispatch, label="Show lyrics", settle_ms=350)
             snap, _ = grab(f"14-music-synced-lyrics-{orientation}", annotate=False, expected_size=size)
             line = snap.get("music_lyric_current")
             visible = any(e.get("label") == line for e in client.call("qa.ui_tree")["elements"])
@@ -1565,8 +1565,8 @@ def run_workflows(
 
     def check_app_inventory(tree, orientation):
         buttons = {el.get("label") for el in tree["elements"] if el.get("role") == "Button"}
-        expected_apps = {"Sounds", "Weather", "YouTube", "Photos", "Settings"}
-        hidden_apps = {"Games", "AirPlay", "Characters"}
+        expected_apps = {"Sounds", "Weather", "Photos", "Settings"}
+        hidden_apps = {"Games", "AirPlay", "Characters", "YouTube"}
         check(f"02-app-inventory-{orientation}",
               expected_apps <= buttons and not (hidden_apps & buttons),
               f"buttons={sorted(label for label in buttons if label)}")
@@ -2572,8 +2572,19 @@ def run_workflows(
                 skip("07-player-live-entry", "no sender supplied an active music session")
 
         with collect_workflow("youtube"):
-            verify_touch_entry("07-youtube-touch-entry", "Apps → YouTube",
-                               lambda: launch_from_grid("YouTube", "youtube"), "youtube", "youtube")
+            # Standalone YouTube tile was removed from Apps Launcher (hardware AirPlay video is primary);
+            # keep voice/DIAL page routing verified via app.open.
+            reset_clock()
+            open_apps_from_clock()
+            apps_labels = {
+                el.get("label")
+                for el in client.call("qa.ui_tree")["elements"]
+                if el.get("role") == "Button"
+            }
+            check("07-youtube-hidden-from-apps", "YouTube" not in apps_labels,
+                  f"buttons={sorted(l for l in apps_labels if l)}")
+            client.call("app.open", app="youtube")
+            client.call("qa.wait_for", page="youtube", timeout_ms=3000)
             time.sleep(0.3)
             yt_snap, _ = grab("15-youtube-app", annotate=False, expect_non_black=0.01)
             yt_tree = client.call("qa.ui_tree")
