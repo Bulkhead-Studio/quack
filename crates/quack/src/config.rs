@@ -205,7 +205,7 @@ impl Default for QuackCfg {
     fn default() -> Self {
         QuackCfg {
             _legacy_enabled: None,
-            model: "models/gemini-2.5-flash-native-audio-latest".into(),
+            model: quack_agent::voice::DEFAULT_GEMINI_LIVE_MODEL.into(),
             api_key_env: "GEMINI_API_KEY".into(),
             mcp_bind: "127.0.0.1:8765".into(),
             mcp_allow_ips: Vec::new(),
@@ -1422,7 +1422,8 @@ mod tests {
             "version = 1\n[paths]\nstate_dir = \"state\"\n[quack]\nenabled = true\nmcp_bind = \"127.0.0.1:8765\"\nyoutube_viewer = \"wpe_tv\"\nha_allowed_entities = [\"light.kitchen\"]\n",
         );
         let (c, _) = load(Some(&p), false).unwrap();
-        assert_eq!(c.quack.model, "models/gemini-2.5-flash-native-audio-latest");
+        assert_eq!(c.quack.model, quack_agent::voice::DEFAULT_GEMINI_LIVE_MODEL);
+        assert_eq!(c.quack.model, "models/gemini-3.8-live");
         assert_eq!(c.quack.api_key_env, "GEMINI_API_KEY");
         assert_eq!(c.quack.mcp_bind, "127.0.0.1:8765");
         assert_eq!(c.quack.youtube_viewer, "wpe_tv");

@@ -38,8 +38,8 @@ use crate::state::MockHomeAdapter;
 use crate::tools::{QuackRuntime, QuackRuntimeConfig};
 pub use crate::voice_facade::ToolDefinition;
 
-/// Default Gemini Live model tested in the spike.
-pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-2.5-flash-native-audio-latest";
+/// Default Gemini Live native-audio model (`v1beta` `BidiGenerateContent`).
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-3.8-live";
 
 /// Default fallback prebuilt voice name for Gemini Live sessions.
 pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Puck";
@@ -527,6 +527,55 @@ pub struct TungsteniteGeminiLiveSession {
     uplink: std::sync::Mutex<PcmUplinkBatcher>,
 }
 
+/// Whether a Gemini Live model accepts `generationConfig.thinkingConfig.thinkingBudget`.
+///
+/// Gemini 2.5 native-audio models accept `thinkingBudget` (default `0` to disable hidden
+/// reasoning delay). Gemini 3.x Live models (`models/gemini-3.8-live`,
+/// `models/gemini-3.1-flash-live-preview`) reject `thinkingBudget` with WS `1007`, and
+/// standard `gemini-3.8-live` is already zero-thinking low-latency so `thinkingConfig`
+/// must be omitted.
+pub fn gemini_live_supports_thinking_budget(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().contains("gemini-2.5")
+}
+
+/// Normalize a tool response payload for Gemini Live `toolResponse.functionResponses[].response`.
+///
+/// Gemini 3.8 Live rejects or re-sweeps empty `{}` / `null` tool responses unless explicit
+/// status metadata is present. Preserves all caller fields while guaranteeing a non-empty
+/// object with `status` and `retryable` populated.
+pub fn normalize_gemini_live_tool_response(response: Value) -> Value {
+    match response {
+        Value::Object(mut map) => {
+            if map.is_empty() {
+                return json!({
+                    "status": "ok",
+                    "retryable": false,
+                    "message": "Completed."
+                });
+            }
+            if !map.contains_key("status") {
+                let is_err = map.get("ok").and_then(Value::as_bool) == Some(false)
+                    || map.get("error").is_some_and(|v| !v.is_null());
+                map.insert("status".into(), json!(if is_err { "error" } else { "ok" }));
+            }
+            if !map.contains_key("retryable") {
+                map.insert("retryable".into(), json!(false));
+            }
+            Value::Object(map)
+        }
+        Value::Null => json!({
+            "status": "ok",
+            "retryable": false,
+            "message": "Completed."
+        }),
+        other => json!({
+            "status": "ok",
+            "retryable": false,
+            "result": other
+        }),
+    }
+}
+
 /// Gemini Live `BidiGenerateContent` `setup` payload for the raw WebSocket backend.
 /// Always requests session-resumption updates and sliding-window context compression;
 /// resumes from `opts.resume_handle` when set.
@@ -554,7 +603,9 @@ pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOpti
             }
         }
     });
-    if let Some(budget) = opts.thinking_budget {
+    if let Some(budget) = opts.thinking_budget
+        && gemini_live_supports_thinking_budget(&cfg.model)
+    {
         generation_config["thinkingConfig"] = json!({ "thinkingBudget": budget });
     }
 
@@ -966,11 +1017,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
         name: &str,
         response: Value,
     ) -> Result<(), String> {
-        let payload = if response.is_object() {
-            response
-        } else {
-            json!({ "result": response })
-        };
+        let payload = normalize_gemini_live_tool_response(response);
         self.send_json(&json!({
             "toolResponse": {
                 "functionResponses": [{
@@ -1058,6 +1105,10 @@ pub struct ConnectedVoiceSession {
     pub backend: &'static str,
     /// Whether a resumption handle was offered in `setup` (the server may still start fresh).
     pub resumed: bool,
+    /// When a resumption handle was supplied (`opts.resume_handle.is_some()`) but the resumed
+    /// connect failed and recovered via a fresh session, records the redacted failure reason
+    /// so voice trace logs can diagnose context resets.
+    pub resume_fallback_reason: Option<String>,
     /// Why the primary `TungsteniteGeminiLiveSession` backend failed, when the fallback is in use.
     pub primary_error: Option<String>,
 }
@@ -1094,6 +1145,7 @@ async fn connect_voice_session_to_url(
 ) -> Result<ConnectedVoiceSession, String> {
     let resume_requested = opts.resume_handle.is_some();
     let mut resumed = resume_requested;
+    let mut resume_fallback_reason: Option<String> = None;
     let primary = match TungsteniteGeminiLiveSession::connect_to_url_with_options(
         url,
         api_key,
@@ -1106,6 +1158,7 @@ async fn connect_voice_session_to_url(
         Err(e) if resume_requested => {
             tracing::warn!(error = %e, "direct voice connect with resume handle failed; retrying fresh");
             resumed = false;
+            resume_fallback_reason = Some(redact_secret_from_error(&e, api_key));
             let fresh_opts = opts.clone().with_resume_handle(None);
             match TungsteniteGeminiLiveSession::connect_to_url_with_options(
                 url,
@@ -1148,12 +1201,14 @@ async fn connect_voice_session_to_url(
             backend: s.backend_name(),
             session: Arc::new(s),
             resumed,
+            resume_fallback_reason,
             primary_error: None,
         }),
         #[cfg(feature = "adk-realtime-legacy")]
         Err(ws_err) => {
             tracing::warn!(error = %ws_err, "direct Gemini Live WebSocket failed; falling back to adk-realtime");
             resumed = resume_requested;
+            let mut adk_resume_fallback_reason: Option<String> = None;
             let fallback = match AdkRealtimeVoiceSession::connect_with_options(
                 api_key,
                 cfg.clone(),
@@ -1164,6 +1219,7 @@ async fn connect_voice_session_to_url(
                 Err(e) if resume_requested => {
                     tracing::warn!(error = %e, "adk-realtime connect with resume handle failed; retrying fresh");
                     resumed = false;
+                    adk_resume_fallback_reason = Some(redact_secret_from_error(&e, api_key));
                     AdkRealtimeVoiceSession::connect_with_options(
                         api_key,
                         cfg,
@@ -1179,6 +1235,7 @@ async fn connect_voice_session_to_url(
                 backend: s.backend_name(),
                 session: Arc::new(s),
                 resumed,
+                resume_fallback_reason: adk_resume_fallback_reason,
                 primary_error: Some(ws_err),
             })
         }
@@ -1911,7 +1968,7 @@ mod tests {
     #[test]
     fn gemini_live_setup_requests_resumption_and_resumes_from_handle() {
         let cfg = VoiceSessionConfig {
-            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            model: "models/gemini-2.5-flash-native-audio-latest".to_string(),
             system_instruction: "be brief".into(),
             voice: "Puck".into(),
             tools: spike_tool_definitions(),
@@ -1921,6 +1978,8 @@ mod tests {
         assert_eq!(fresh["sessionResumption"], json!({}));
         assert_eq!(fresh["contextWindowCompression"], json!({ "slidingWindow": {} }));
         assert_eq!(fresh["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+        assert!(fresh.get("enableAffectiveDialog").is_none());
+        assert!(fresh.get("proactivity").is_none());
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
             false
@@ -1967,6 +2026,64 @@ mod tests {
 
         let blank = VoiceConnectOptions::default().with_resume_handle(Some("  ".into()));
         assert!(blank.resume_handle.is_none());
+    }
+
+    #[test]
+    fn gemini_live_setup_omits_thinking_budget_for_gemini_3_models() {
+        for model in [
+            "models/gemini-3.8-live",
+            "models/gemini-3.1-flash-live-preview",
+        ] {
+            assert!(!gemini_live_supports_thinking_budget(model));
+            let cfg = VoiceSessionConfig {
+                model: model.to_string(),
+                system_instruction: "be brief".into(),
+                voice: "Puck".into(),
+                tools: spike_tool_definitions(),
+                manual_vad: false,
+            };
+            let setup = build_gemini_live_setup(&cfg, &VoiceConnectOptions::default());
+            assert!(
+                setup["generationConfig"].get("thinkingConfig").is_none(),
+                "{model} must omit thinkingConfig to avoid WS 1007 rejection"
+            );
+            assert!(setup.get("enableAffectiveDialog").is_none());
+            assert!(setup.get("proactivity").is_none());
+            assert_eq!(setup["sessionResumption"], json!({}));
+        }
+        assert!(gemini_live_supports_thinking_budget(
+            "models/gemini-2.5-flash-native-audio-latest"
+        ));
+    }
+
+    #[test]
+    fn normalize_gemini_live_tool_response_guarantees_non_empty_structured_status() {
+        let empty = normalize_gemini_live_tool_response(json!({}));
+        assert_eq!(empty["status"], "ok");
+        assert_eq!(empty["retryable"], false);
+        assert_eq!(empty["message"], "Completed.");
+
+        let null_resp = normalize_gemini_live_tool_response(Value::Null);
+        assert_eq!(null_resp["status"], "ok");
+        assert_eq!(null_resp["retryable"], false);
+
+        let err_resp =
+            normalize_gemini_live_tool_response(json!({ "ok": false, "error": "denied" }));
+        assert_eq!(err_resp["ok"], false);
+        assert_eq!(err_resp["error"], "denied");
+        assert_eq!(err_resp["status"], "error");
+        assert_eq!(err_resp["retryable"], false);
+
+        let playing =
+            normalize_gemini_live_tool_response(json!({ "status": "playing", "cache_hit": true }));
+        assert_eq!(playing["status"], "playing");
+        assert_eq!(playing["cache_hit"], true);
+        assert_eq!(playing["retryable"], false);
+
+        let scalar = normalize_gemini_live_tool_response(json!("done"));
+        assert_eq!(scalar["status"], "ok");
+        assert_eq!(scalar["retryable"], false);
+        assert_eq!(scalar["result"], "done");
     }
 
     #[test]
@@ -2422,6 +2539,15 @@ mod tests {
             .await
             .expect("stale resume handle must auto-recover via fresh retry");
         assert!(!connected.resumed, "retried session must be marked fresh");
+        let reason = connected
+            .resume_fallback_reason
+            .as_deref()
+            .expect("stale resume fallback must record diagnostic reason");
+        assert!(
+            reason.contains("expired resumption handle"),
+            "unexpected fallback reason: {reason}"
+        );
+        assert!(!reason.contains("secret"), "secret must stay redacted");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(matches!(
             connected.session.next_event(Duration::from_secs(2)).await.unwrap(),
@@ -2495,5 +2621,89 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         let _ = connected.session.close().await;
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "live 0 dB Gemini Live API verification (requires GEMINI_API_KEY)"]
+    async fn live_gemini_38_session_resumption_retains_context_across_reconnect() {
+        let api_key = std::env::var("GEMINI_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .expect("GEMINI_API_KEY required for ignored live test");
+        let cfg = VoiceSessionConfig {
+            model: "models/gemini-3.8-live".to_string(),
+            system_instruction:
+                "You are a concise voice assistant. Reply in one short English sentence.".into(),
+            voice: "Puck".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+
+        let first = connect_voice_session(&api_key, cfg.clone(), VoiceConnectOptions::default())
+            .await
+            .expect("initial gemini-3.8-live connect must succeed");
+        first
+            .session
+            .send_text("Remember this secret word for our next turn: albatross. Just say ok.")
+            .await
+            .unwrap();
+
+        let mut handle: Option<String> = None;
+        let mut turn1_done = false;
+        let deadline1 = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline1 && !(turn1_done && handle.is_some()) {
+            match first.session.next_event(Duration::from_secs(5)).await {
+                Ok(Some(VoiceEvent::ResumeToken(tok))) => handle = Some(tok),
+                Ok(Some(VoiceEvent::TurnComplete)) => turn1_done = true,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let _ = first.session.close().await;
+        let tok = handle.expect("gemini-3.8-live must emit sessionResumptionUpdate.newHandle");
+        assert!(turn1_done, "turn 1 must complete before reconnect");
+
+        let resumed = connect_voice_session(
+            &api_key,
+            cfg,
+            VoiceConnectOptions::default().with_resume_handle(Some(tok)),
+        )
+        .await
+        .expect("resumed gemini-3.8-live connect must succeed");
+        assert!(
+            resumed.resumed && resumed.resume_fallback_reason.is_none(),
+            "expected clean resume without fallback, got resumed={} reason={:?}",
+            resumed.resumed,
+            resumed.resume_fallback_reason
+        );
+
+        resumed
+            .session
+            .send_text("What was the secret word I just asked you to remember?")
+            .await
+            .unwrap();
+
+        let mut transcript = String::new();
+        let mut audio_bytes = 0usize;
+        let deadline2 = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline2 {
+            match resumed.session.next_event(Duration::from_secs(6)).await {
+                Ok(Some(VoiceEvent::OutputTranscript(t))) => transcript.push_str(&t),
+                Ok(Some(VoiceEvent::AudioPcm24k(b))) => audio_bytes += b.len(),
+                Ok(Some(VoiceEvent::TurnComplete)) => {
+                    if audio_bytes > 0 || !transcript.is_empty() {
+                        break;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let _ = resumed.session.close().await;
+        assert!(audio_bytes > 0, "resumed turn must produce audio");
+        assert!(
+            transcript.to_ascii_lowercase().contains("albatross"),
+            "resumed session lost context; transcript={transcript:?}"
+        );
     }
 }
