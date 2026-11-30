@@ -74,6 +74,9 @@ pub struct DailyForecast {
     pub low: f64,
     pub precipitation_probability: Option<u8>,
     pub precipitation_mm: Option<f64>,
+    pub sunrise: Option<String>,
+    pub sunset: Option<String>,
+    pub uv_max: Option<f64>,
 }
 
 /// Normalized weather snapshot displayed on the Clock/Weather surfaces and read by tools.
@@ -277,6 +280,9 @@ impl WeatherSnapshot {
                 low: ((temp + low_offset) * 10.0).round() / 10.0,
                 precipitation_probability: Some(d_prob),
                 precipitation_mm: Some(d_mm),
+                sunrise: Some(format!("06:{:02}", 42 - d)),
+                sunset: Some(format!("19:{:02}", 18 + d)),
+                uv_max: Some(uv_index),
             });
         }
 
@@ -628,30 +634,11 @@ pub fn parse_open_meteo_json(
         }
     }
 
+    let daily_value = |key: &str, idx: usize| raw.get("daily")?.get(key)?.get(idx);
+    let sun_time = |key: &str, idx| daily_value(key, idx)?.as_str().and_then(extract_hh_mm);
     let mut daily = Vec::new();
-    let mut sunrise = None;
-    let mut sunset = None;
-    let mut uv_index = None;
 
     if let Some(daily_obj) = raw.get("daily").and_then(Value::as_object) {
-        sunrise = daily_obj
-            .get("sunrise")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(Value::as_str)
-            .and_then(extract_hh_mm);
-        sunset = daily_obj
-            .get("sunset")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(Value::as_str)
-            .and_then(extract_hh_mm);
-        uv_index = daily_obj
-            .get("uv_index_max")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(Value::as_f64);
-
         if let Some(dates) = daily_obj.get("time").and_then(Value::as_array) {
             let codes = daily_obj
                 .get("weather_code")
@@ -696,15 +683,19 @@ pub fn parse_open_meteo_json(
                     low,
                     precipitation_probability: d_prob,
                     precipitation_mm: d_mm,
+                    sunrise: sun_time("sunrise", idx),
+                    sunset: sun_time("sunset", idx),
+                    uv_max: daily_value("uv_index_max", idx).and_then(Value::as_f64),
                 });
             }
         }
     }
 
-    if uv_index.is_none() {
-        uv_index = current.get("uv_index").and_then(Value::as_f64);
-    }
-
+    let sunrise = sun_time("sunrise", 0);
+    let sunset = sun_time("sunset", 0);
+    let uv_index = daily_value("uv_index_max", 0)
+        .and_then(Value::as_f64)
+        .or_else(|| current.get("uv_index").and_then(Value::as_f64));
     let clean_loc = sanitize_text(location_name.trim(), 64);
     let location = if clean_loc.is_empty() {
         "Home".to_string()
@@ -1661,6 +1652,9 @@ mod tests {
 
         assert_eq!(snap.daily.len(), 7);
         assert_eq!(snap.daily[0].date, "2026-04-01");
+        assert_eq!(snap.daily[0].sunrise.as_deref(), Some("06:42"));
+        assert_eq!(snap.daily[1].sunrise, None);
+        assert_eq!(snap.daily[1].uv_max, Some(4.1));
         assert_eq!(snap.daily[1].condition, "rainy");
         assert_eq!(snap.daily[1].precipitation_mm, Some(8.4));
 

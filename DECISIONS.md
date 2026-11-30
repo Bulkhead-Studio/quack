@@ -63,3 +63,7 @@
 - **Pure-Rust trajectory scorer (`eval.rs`) & retired upstream updater/HA Assist provisioning over `adk-eval` / stock self-updater:** Rejected bundling `adk-eval` (pulled 11 extra crates including `adk-model`/`adk-runner`/`adk-session` into the 2 GB appliance build for 3 simple scorer types), rejected keeping `update.rs`/`home-companion-update.*` (defaulted to `m0s4ik/home-companion` and risked self-overwriting Quack units), and rejected post-boot HA Assist prompt/TTS writes in `ha/setup.rs`. *(2026-11-30)*
 - Routine updates hand staged Linux framebuffer branding to the target for installation. Raw aboot splash writes require a deliberate bench operation. *(2026-11-30)*
 - Stage and verify the complete release before activation. The target owns activation, local health checks, and recovery after controller disconnects. *(2026-11-30)*
+
+## Daily forecast navigation
+
+A forecast day opens a full-screen Weather view. Selecting another day updates that view in place, so one Back action always restores the forecast overview. The compact popup left too little space to compare daily temperature ranges.

@@ -1024,7 +1024,9 @@ export component CompanionWindow inherits Window {
 
     function perform-swipe-back() {
         Feedback.back();
-        if (root.quack-companion-open) {
+        if (root.norm-page == "weather" && root.quack-weather-detail-kind != "") {
+            root.quack-weather-detail-kind = "";
+        } else if (root.quack-companion-open) {
             root.quack-companion-open = false;
             root.quack-companion-close-requested();
         } else if (root.quack-presence-setup-open) {

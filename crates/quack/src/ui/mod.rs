@@ -319,7 +319,10 @@ pub struct QuackWeatherHourView {
 /// One daily forecast row on `QuackWeatherApp` with normalized 7-day range-bar fractions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuackWeatherDayView {
-    pub detail: String,
+    pub sunlight: String,
+    pub condition: String,
+    pub rain: String,
+    pub date: String,
     pub day: String,
     pub kind: String,
     pub precip: String,
@@ -3328,7 +3331,10 @@ macro_rules! impl_screen {
                     .iter()
                     .map(|d| $m::QuackWeatherDay {
                         day: d.day.as_str().into(),
-                        detail: d.detail.as_str().into(),
+                        condition: d.condition.as_str().into(),
+                        rain: d.rain.as_str().into(),
+                        date: d.date.as_str().into(),
+                        sunlight: d.sunlight.as_str().into(),
                         kind: d.kind.as_str().into(),
                         precip: d.precip.as_str().into(),
                         low: d.low.as_str().into(),

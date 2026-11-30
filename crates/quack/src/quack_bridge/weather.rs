@@ -74,26 +74,18 @@ pub(super) fn weather_condition_label(condition: &str) -> &'static str {
     }
 }
 
-pub(super) fn weather_day_label(idx: usize, date: &str) -> String {
-    if idx == 0 {
-        return "Today".to_string();
-    }
-    if idx == 1 {
-        return "Tomorrow".to_string();
-    }
-    let Some(ymd) = date.get(..10) else {
-        return date.to_string();
-    };
+fn forecast_date(date: &str) -> Option<(String, &str)> {
+    let ymd = date.get(..10)?;
     let mut parts = ymd.split('-');
     let (Some(y), Some(m), Some(d)) = (
         parts.next().and_then(|s| s.parse::<i64>().ok()),
         parts.next().and_then(|s| s.parse::<i64>().ok()),
         parts.next().and_then(|s| s.parse::<i64>().ok()),
     ) else {
-        return date.to_string();
+        return None;
     };
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return date.to_string();
+        return None;
     }
     // Howard Hinnant civil-from-days / days-from-civil; 1970-01-01 was Thursday (4).
     let y = if m <= 2 { y - 1 } else { y };
@@ -103,18 +95,22 @@ pub(super) fn weather_day_label(idx: usize, date: &str) -> String {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    WEEKDAYS[(days + 4).rem_euclid(7) as usize].to_string()
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    Some((
+        format!("{} {d}", MONTHS[(m - 1) as usize]),
+        WEEKDAYS[(days + 4).rem_euclid(7) as usize],
+    ))
 }
 
-fn forecast_detail(condition: &str, probability: Option<u8>, amount: Option<f64>) -> String {
-    let mut parts = vec![weather_condition_label(condition).to_string()];
-    if let Some(probability) = probability {
-        parts.push(format!("{probability}% chance of precipitation"));
+fn precipitation_detail(probability: Option<u8>, amount: Option<f64>) -> String {
+    match (probability, amount) {
+        (Some(p), Some(mm)) => format!("{p}% chance of precipitation · {mm:.1} mm"),
+        (Some(p), None) => format!("{p}% chance of precipitation"),
+        (None, Some(mm)) => format!("{mm:.1} mm of precipitation"),
+        (None, None) => String::new(),
     }
-    if let Some(amount) = amount {
-        parts.push(format!("{amount:.1} mm"));
-    }
-    parts.join(" · ")
 }
 
 pub(super) fn build_quack_weather_view(
@@ -169,7 +165,13 @@ pub(super) fn build_quack_weather_view(
         .iter()
         .take(12)
         .map(|h| QuackWeatherHourView {
-            detail: forecast_detail(&h.condition, h.precipitation_probability, None),
+            detail: match h.precipitation_probability {
+                Some(p) => format!(
+                    "{} · {p}% chance of precipitation",
+                    weather_condition_label(&h.condition),
+                ),
+                None => weather_condition_label(&h.condition).to_owned(),
+            },
             time: h.time_label.clone(),
             kind: h.condition.clone(),
             temp: format!("{}°", h.temperature.round() as i64),
@@ -214,9 +216,27 @@ pub(super) fn build_quack_weather_view(
             } else {
                 0.0
             };
+            let (date, weekday) =
+                forecast_date(&d.date).unwrap_or_else(|| (d.date.clone(), d.date.as_str()));
             QuackWeatherDayView {
-                detail: forecast_detail(&d.condition, d.precipitation_probability, d.precipitation_mm),
-                day: weather_day_label(idx, &d.date),
+                condition: weather_condition_label(&d.condition).to_owned(),
+                date,
+                sunlight: [
+                    d.sunrise.as_ref().map(|time| format!("Sunrise  {time}")),
+                    d.sunset.as_ref().map(|time| format!("Sunset  {time}")),
+                    d.uv_max.map(|uv| format!("Peak UV  {uv:.0}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("    ·    "),
+                rain: precipitation_detail(d.precipitation_probability, d.precipitation_mm),
+                day: match idx {
+                    0 => "Today",
+                    1 => "Tomorrow",
+                    _ => weekday,
+                }
+                .to_owned(),
                 kind: d.condition.clone(),
                 precip: d
                     .precipitation_probability
@@ -249,5 +269,23 @@ pub(super) fn build_quack_weather_view(
         ambient_hint,
         hourly,
         daily,
+    }
+}
+
+#[cfg(test)]
+mod daily_page_tests {
+    use super::*;
+
+    #[test]
+    fn selected_day_projects_its_own_date_and_available_sun_data() {
+        let mut snap = quack_agent::WeatherSnapshot::demo();
+        snap.daily[1].sunrise = None;
+        snap.daily[1].uv_max = Some(3.0);
+        let view = build_quack_weather_view(&snap, None);
+        assert_eq!(view.daily[1].day, "Tomorrow");
+        assert_eq!(view.daily[1].date, "Apr 2");
+        assert_eq!(view.daily[1].sunlight, "Sunset  19:19    ·    Peak UV  3");
+        assert_eq!(view.daily[2].day, "Fri");
+        assert!(forecast_date("unknown").is_none());
     }
 }

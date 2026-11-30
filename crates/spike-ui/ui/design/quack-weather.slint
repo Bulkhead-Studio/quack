@@ -18,7 +18,10 @@ export struct QuackWeatherHour {
 }
 
 export struct QuackWeatherDay {
-    detail: string,
+    sunlight: string,
+    condition: string,
+    rain: string,
+    date: string,
     day: string,
     kind: string,
     precip: string,
@@ -358,6 +361,130 @@ component DailyForecastCard inherits Rectangle {
     }
 }
 
+component DailyForecastPage inherits Rectangle {
+    in property <[QuackWeatherDay]> days;
+    in property <int> index;
+    in property <bool> portrait;
+    in property <bool> sleep-mode;
+    in property <string> location;
+    callback select(int);
+    callback back();
+    private property <QuackWeatherDay> chosen: root.days[clamp(root.index, 0, max(0, root.days.length - 1))];
+    private property <length> gutter: root.portrait ? 40px : 54px;
+
+    accessible-role: groupbox;
+    accessible-label: "Daily forecast details";
+    background: root.sleep-mode ? #05080d : @linear-gradient(180deg, #224967 0%, #142e49 52%, #101d30 100%);
+
+    Rectangle {
+        x: root.gutter;
+        y: 44px;
+        width: 145px;
+        height: 56px;
+        border-radius: 28px;
+        background: back-touch.pressed ? #ffffff34 : #ffffff16;
+        Icon { x: 18px; y: 16px; width: 24px; height: 24px; source: QuackIcons.arrow-left; color: #ffffff; }
+        Text { x: 50px; height: parent.height; text: "Weather"; font-size: 22px; color: #ffffff; vertical-alignment: center; }
+        back-touch := TouchArea {
+            accessible-role: button;
+            accessible-label: "Back to Weather";
+            clicked => { Feedback.back(); root.back(); }
+        }
+    }
+    Text {
+        x: root.gutter + 165px; y: 44px; height: 56px;
+        width: parent.width - root.gutter * 2 - 165px;
+        text: root.location; font-size: 24px; color: #ffffffc9;
+        vertical-alignment: center; horizontal-alignment: right; overflow: elide;
+    }
+
+    hero := VerticalLayout {
+        x: root.gutter;
+        y: root.portrait ? 140px : (parent.height - self.height) / 2 + 24px;
+        width: root.portrait ? parent.width - 2 * root.gutter : parent.width * 0.35;
+        height: self.preferred-height;
+        spacing: 9px;
+        Text { text: root.chosen.date; color: #c6d8e6; font-size: 22px; }
+        Text { text: root.chosen.day; color: white; font-size: 62px; font-weight: 600; }
+        HorizontalLayout {
+            height: 92px; spacing: 18px;
+            WeatherGlyph { width: 76px; height: 76px; kind: root.chosen.kind; }
+            Text {
+                text: root.chosen.condition; font-size: 29px; color: white;
+                vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap;
+            }
+        }
+        Text { text: "High " + root.chosen.high + "   Low " + root.chosen.low; font-size: 32px; color: white; }
+        if root.chosen.rain != "": Text {
+            text: root.chosen.rain; font-size: 22px; color: #c6d8e6; wrap: word-wrap;
+        }
+    }
+
+    if root.chosen.sunlight != "": Text {
+        x: root.gutter;
+        y: hero.y + hero.height + 16px;
+        width: hero.width;
+        text: root.chosen.sunlight;
+        font-size: 18px;
+        color: #c6d8e6;
+        wrap: word-wrap;
+    }
+
+    chart := Rectangle {
+        x: root.portrait ? root.gutter : root.gutter + hero.width + 36px;
+        y: root.portrait ? hero.y + hero.height + (root.chosen.sunlight == "" ? 48px : 84px) : 152px;
+        width: parent.width - self.x - root.gutter;
+        height: parent.height - self.y - root.gutter;
+        border-radius: 22px;
+        background: #09182892;
+        Text {
+            x: 24px; y: 22px;
+            text: "Daily highs and lows"; color: white; font-size: 26px; font-weight: 600;
+        }
+        HorizontalLayout {
+            x: 14px; y: 84px; width: parent.width - 28px; height: parent.height - 100px;
+            for day[i] in root.days: column := Rectangle {
+                horizontal-stretch: 1;
+                border-radius: 16px;
+                background: i == root.index ? #ffffff16 : #00000000;
+                rail := Rectangle {
+                    y: 48px; height: parent.height - 163px;
+                    width: parent.width;
+                    range := Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (1 - day.high-frac) * parent.height;
+                        width: 14px;
+                        height: max(4px, (day.high-frac - day.low-frac) * parent.height);
+                        border-radius: 7px;
+                        background: @linear-gradient(180deg, #f4bd75 0%, #8acbe0 100%);
+                    }
+                    Text {
+                        y: range.y - 37px; width: parent.width; height: 32px;
+                        text: day.high; font-size: 23px; color: white; horizontal-alignment: center;
+                    }
+                    Text {
+                        y: range.y + range.height + 8px; width: parent.width; height: 32px;
+                        text: day.low; font-size: 22px; color: #c6d8e6; horizontal-alignment: center;
+                    }
+                }
+                WeatherGlyph {
+                    x: (parent.width - self.width) / 2; y: parent.height - 69px;
+                    width: 25px; height: 25px; kind: day.kind;
+                }
+                Text {
+                    y: parent.height - 38px; width: parent.width; height: 28px;
+                    text: day.day; font-size: 18px; color: white; horizontal-alignment: center;
+                }
+                TouchArea {
+                    accessible-role: button;
+                    accessible-label: "View " + day.day;
+                    clicked => { Feedback.tap(); root.select(i); }
+                }
+            }
+        }
+    }
+}
+
 export component QuackWeatherApp inherits Rectangle {
     in property <bool> active: false;
     in property <bool> portrait: false;
@@ -392,7 +519,7 @@ export component QuackWeatherApp inherits Rectangle {
     callback engaged();
 
     // 0 fps when inactive or in Sleep mode: animation-tick() is not sampled.
-    property <float> anim-phase: root.active && !root.sleep-mode ? mod(animation-tick() / 1s, 60.0) : 0.0;
+    property <float> anim-phase: root.active && !root.sleep-mode && root.detail-kind != "daily" ? mod(animation-tick() / 1s, 60.0) : 0.0;
 
     // Sky classification helpers.
     property <bool> is-rainy: root.condition-kind == "rainy"
@@ -630,7 +757,7 @@ export component QuackWeatherApp inherits Rectangle {
     }
 
     // ---- Top Bar (height: 68px) -------------------------------------------------------------
-    Rectangle {
+    if root.detail-kind != "daily": Rectangle {
         x: 0;
         y: 0;
         width: parent.width;
@@ -703,7 +830,7 @@ export component QuackWeatherApp inherits Rectangle {
     }
 
     // ---- Landscape Layout (1280x800) --------------------------------------------------------
-    if !root.portrait: Rectangle {
+    if !root.portrait && root.detail-kind != "daily": Rectangle {
         property <length> col-h: parent.height - (root.show-ambient-pill ? 132px : 116px);
 
         x: 0;
@@ -841,7 +968,7 @@ export component QuackWeatherApp inherits Rectangle {
     }
 
     // ---- Portrait Layout (800x1280) ---------------------------------------------------------
-    if root.portrait: Rectangle {
+    if root.portrait && root.detail-kind != "daily": Rectangle {
         property <length> body-h: parent.height - (root.show-ambient-pill ? 124px : 100px);
 
         x: 24px;
@@ -997,16 +1124,25 @@ export component QuackWeatherApp inherits Rectangle {
             overflow: elide;
         }
     }
-    if root.detail-kind != "": Rectangle {
+    if root.detail-kind == "daily": DailyForecastPage {
+        width: parent.width;
+        height: parent.height;
+        days: root.daily;
+        index: root.detail-index;
+        portrait: root.portrait;
+        sleep-mode: root.sleep-mode;
+        location: root.location;
+        select(i) => { root.detail-index = i; }
+        back => { root.detail-kind = ""; }
+    }
+    if root.detail-kind == "hourly" || root.detail-kind == "location": Rectangle {
         background: #00000088;
         TouchArea { clicked => { root.detail-kind = ""; } }
         panel := Rectangle {
-            property <bool> hourly-detail: root.detail-kind == "hourly";
             property <bool> location-detail: root.detail-kind == "location";
-            property <int> count: self.hourly-detail ? root.hourly.length : root.daily.length;
+            property <int> count: root.hourly.length;
             property <int> idx: clamp(root.detail-index, 0, max(0, self.count - 1));
             property <QuackWeatherHour> hour: root.hourly[self.idx];
-            property <QuackWeatherDay> day: root.daily[self.idx];
             width: min(520px, parent.width - 48px);
             height: 254px;
             x: (parent.width - self.width) / 2;
@@ -1023,16 +1159,14 @@ export component QuackWeatherApp inherits Rectangle {
                     color: #bfc8d2;
                 }
                 Text {
-                    text: panel.location-detail ? root.location : panel.hourly-detail
-                        ? panel.hour.time + "   " + panel.hour.temp
-                        : panel.day.day + "   " + panel.day.low + " – " + panel.day.high;
+                    text: panel.location-detail ? root.location : panel.hour.time + "   " + panel.hour.temp;
                     font-size: 32px;
                     font-weight: 600;
                     color: white;
                     overflow: elide;
                 }
                 Text {
-                    text: panel.location-detail ? "Ask about another city, or set your home city on your phone." : panel.hourly-detail ? panel.hour.detail : panel.day.detail;
+                    text: panel.location-detail ? "Ask about another city, or set your home city on your phone." : panel.hour.detail;
                     font-size: 18px;
                     color: #efe9df;
                     wrap: word-wrap;
