@@ -54,6 +54,8 @@ CacheDirectory=quack
 # UxPlay's debug log, in RAM (crates/quack/src/airplay.rs)
 RuntimeDirectory=quack
 RuntimeDirectoryPreserve=yes
+# Optional camera orientation handoff directory (prefix '-' prevents 226/NAMESPACE on cold boot).
+ReadWritePaths=-/run/quack-camera
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes

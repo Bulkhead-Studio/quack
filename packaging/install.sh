@@ -708,6 +708,31 @@ EOF
     put "$HERE/packaging/quack-camera-gate.service" "$UNITS/quack-camera-gate.service" 0644
     put "$HERE/packaging/quack-camera-publisher.service" "$UNITS/quack-camera-publisher.service" 0644
     put "$HERE/packaging/mediamtx.service" "$UNITS/mediamtx.service" 0644
+    # Create /run/quack-camera at boot via tmpfiles.d and use optional ReadWritePaths=-/run/quack-camera
+    # so quack.service never hits 226/NAMESPACE on cold boot before ExecStartPre runs.
+    if [ -n "$DRY" ]; then
+        note "write /etc/tmpfiles.d/quack-camera.conf and $UNITS/quack.service.d/20-quack-camera-orientation.conf"
+    else
+        (
+            umask 022
+            install -d -m 0755 /etc/tmpfiles.d "$UNITS/quack.service.d"
+            cat > /etc/tmpfiles.d/quack-camera.conf.new <<'EOF'
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+d /run/quack-camera 0775 root quack -
+EOF
+            mv -f /etc/tmpfiles.d/quack-camera.conf.new /etc/tmpfiles.d/quack-camera.conf
+            cat > "$UNITS/quack.service.d/20-quack-camera-orientation.conf.new" <<'EOF'
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+[Service]
+ReadWritePaths=-/run/quack-camera
+EOF
+            mv -f "$UNITS/quack.service.d/20-quack-camera-orientation.conf.new" \
+                "$UNITS/quack.service.d/20-quack-camera-orientation.conf"
+        )
+        command -v systemd-tmpfiles >/dev/null 2>&1 && systemd-tmpfiles --create /etc/tmpfiles.d/quack-camera.conf || true
+    fi
     # The app owns the setting. Systemd applies it to the root-run publisher without giving the app
     # permission to manage system units. The publisher condition also applies on boot and on demand.
     _privacy_dropin=$UNITS/quack-camera-publisher.service.d
