@@ -10,6 +10,8 @@
     snapshot: null,
     backupStatus: null,
     voiceMemoryBusy: false,
+    voiceConsentTimer: null,
+    voiceConsentDeadline: 0,
     pollTimer: null,
     activeTab: "home",
     pendingLinkCode: null,
@@ -1101,13 +1103,73 @@
     toggle.textContent = enabled ? "Pause" : "Turn on";
     $("btn-voice-memory-erase").disabled = state.voiceMemoryBusy || !memory;
     $("btn-voice-memory-confirm").disabled = state.voiceMemoryBusy;
+
+    const consent = enabled && available ? memory.consent : "idle";
+    const awaiting = ["armed", "listening", "confirm"].includes(consent);
+    const messages = {
+      idle: "Unknown voices are never added automatically.",
+      armed: "Make one request as usual. You have 90 seconds to make the request and confirm.",
+      listening: "Waiting for the request to finish.",
+      confirm: "Did you just make that request? Confirm only if it was you.",
+    };
+    const consentButton = $("btn-voice-consent");
+    const erasing = !$("voice-memory-confirm").classList.contains("hidden");
+    $("voice-memory-actions").classList.toggle("hidden", awaiting || erasing);
+    $("voice-consent-panel").classList.toggle("hidden", !enabled || !available || erasing);
+    $("voice-consent-status").textContent = messages[consent] || messages.idle;
+    consentButton.textContent = consent === "confirm" ? "That was me" : "Learn my voice";
+    consentButton.classList.toggle("hidden", awaiting && consent !== "confirm");
+    consentButton.disabled = state.voiceMemoryBusy;
+    const cancel = $("btn-voice-consent-cancel");
+    cancel.classList.toggle("hidden", !awaiting);
+    cancel.disabled = state.voiceMemoryBusy;
+
+    if (awaiting) {
+      if (!state.voiceConsentDeadline) state.voiceConsentDeadline = Date.now() + 95000;
+      if (!state.voiceConsentTimer && !state.voiceMemoryBusy) {
+        state.voiceConsentTimer = setTimeout(readVoiceConsent, 1500);
+      }
+    } else {
+      clearTimeout(state.voiceConsentTimer);
+      state.voiceConsentTimer = null;
+      state.voiceConsentDeadline = 0;
+    }
+  }
+
+  async function readVoiceConsent() {
+    state.voiceConsentTimer = null;
+    if (state.voiceMemoryBusy || !state.voiceConsentDeadline) return;
+    if (Date.now() >= state.voiceConsentDeadline) {
+      state.snapshot.voice_memory = { ...state.snapshot.voice_memory, consent: "idle" };
+      renderVoiceMemory(state.snapshot.voice_memory);
+      showToast("Voice learning expired. Try again when you're ready.");
+      return;
+    }
+    const previous = state.snapshot?.voice_memory;
+    try {
+      const memory = await apiFetch("/api/voice-memory");
+      if (state.voiceMemoryBusy || !state.voiceConsentDeadline || previous !== state.snapshot?.voice_memory) return;
+      state.snapshot.voice_memory = memory;
+      renderVoiceMemory(memory);
+      if (memory.enabled && memory.consent === "idle") {
+        showToast("Voice learning expired. Try again when you're ready.");
+      }
+    } catch (err) {
+      if (err.status === 401) {
+        setPairedUi(false);
+        clearTimeout(state.voiceConsentTimer);
+        state.voiceConsentDeadline = 0;
+      } else {
+        renderVoiceMemory(state.snapshot?.voice_memory);
+      }
+    }
   }
 
   function showVoiceMemoryConfirmation(show) {
     const erase = $("btn-voice-memory-erase");
     erase.setAttribute("aria-expanded", show ? "true" : "false");
-    $("voice-memory-actions").classList.toggle("hidden", show);
     $("voice-memory-confirm").classList.toggle("hidden", !show);
+    renderVoiceMemory(state.snapshot?.voice_memory);
     (show ? $("btn-voice-memory-cancel") : erase).focus();
   }
 
@@ -1123,6 +1185,7 @@
       });
       state.snapshot.voice_memory = memory;
       if (action === "erase") showToast("Voice memory erased");
+      if (action === "confirm") showToast("Voice learning confirmed");
     } catch (err) {
       showToast(err.message);
       await loadAppState();
@@ -1634,6 +1697,11 @@
       await invokeTool("sounds.close", {});
     });
 
+    $("btn-voice-consent").addEventListener("click", () => {
+      const action = state.snapshot?.voice_memory?.consent === "confirm" ? "confirm" : "arm";
+      changeVoiceMemory(action);
+    });
+    $("btn-voice-consent-cancel").addEventListener("click", () => changeVoiceMemory("cancel"));
     $("btn-voice-memory-toggle").addEventListener("click", () => {
       changeVoiceMemory(state.snapshot?.voice_memory?.enabled ? "pause" : "enable");
     });

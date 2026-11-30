@@ -415,12 +415,19 @@
             <span id="voice-memory-status" class="muted small" role="status">Checking…</span>
           </div>
           <div class="stack-sm">
-            <p class="muted small m-0">Turn this on only if everyone who regularly uses this display agrees to have their voice learned during use.</p>
+            <p class="muted small m-0">Each person chooses whether to teach the display their voice. Guests can make requests without joining.</p>
             <p class="muted small m-0">This display stores voiceprints, matched request text, short summaries, and shared room music history. The assistant may use a voice match to recall that person's requests. Encrypted backups include this data.</p>
             <p class="muted small m-0">Pausing stops voice memory and keeps what's saved.</p>
             <div id="voice-memory-actions" class="row wrap gap-sm">
               <button id="btn-voice-memory-toggle" class="btn btn-secondary btn-sm" type="button" disabled>Turn on</button>
               <button id="btn-voice-memory-erase" class="btn btn-ghost btn-sm" type="button" aria-controls="voice-memory-confirm" aria-expanded="false" disabled>Erase memory…</button>
+            </div>
+            <div id="voice-consent-panel" class="backup-section stack-sm hidden">
+              <p id="voice-consent-status" class="muted small m-0" role="status"></p>
+              <div class="row wrap gap-sm">
+                <button id="btn-voice-consent" class="btn btn-secondary btn-sm" type="button">Learn my voice</button>
+                <button id="btn-voice-consent-cancel" class="btn btn-ghost btn-sm hidden" type="button">Cancel voice learning</button>
+              </div>
             </div>
             <div id="voice-memory-confirm" class="backup-section stack-sm hidden">
               <p class="small m-0">Erase all voice memory from this display and turn it off? Previously exported backups can still contain this data.</p>
