@@ -1097,12 +1097,20 @@
   }
 
   function renderVoiceMemory(memory) {
-    const toggle = $("btn-voice-memory-toggle");
     const available = memory?.available === true;
     const enabled = memory?.enabled === true;
-    $("voice-memory-status").textContent = available ? (enabled ? "On" : "Off") : "Unavailable";
-    toggle.disabled = state.voiceMemoryBusy || (!enabled && !available);
-    toggle.textContent = enabled ? "Pause" : "Turn on";
+    const room = enabled || memory?.room_listening === true;
+    $("voice-memory-status").textContent = !memory ? "Checking…" : enabled ? "Personal + room" : room ? "Room only" : "Off";
+    const roomButton = $("btn-voice-memory-room");
+    roomButton.classList.toggle("hidden", room && !enabled);
+    roomButton.disabled = state.voiceMemoryBusy || !memory;
+    const personalButton = $("btn-voice-memory-personal");
+    personalButton.classList.toggle("hidden", enabled);
+    personalButton.disabled = state.voiceMemoryBusy || !available;
+    const pauseButton = $("btn-voice-memory-pause");
+    pauseButton.classList.toggle("hidden", !room);
+    pauseButton.disabled = state.voiceMemoryBusy;
+    $("voice-memory-unavailable").classList.toggle("hidden", !memory || available);
     $("btn-voice-memory-erase").disabled = state.voiceMemoryBusy || !memory;
     $("btn-voice-memory-forget-me").disabled = state.voiceMemoryBusy || !memory;
     $("btn-voice-memory-confirm").disabled = state.voiceMemoryBusy;
@@ -1746,9 +1754,9 @@
       changeVoiceMemory(action);
     });
     $("btn-voice-consent-cancel").addEventListener("click", () => changeVoiceMemory("cancel"));
-    $("btn-voice-memory-toggle").addEventListener("click", () => {
-      changeVoiceMemory(state.snapshot?.voice_memory?.enabled ? "pause" : "enable");
-    });
+    $("btn-voice-memory-room").addEventListener("click", () => changeVoiceMemory("room"));
+    $("btn-voice-memory-personal").addEventListener("click", () => changeVoiceMemory("enable"));
+    $("btn-voice-memory-pause").addEventListener("click", () => changeVoiceMemory("pause"));
     $("btn-voice-memory-erase").addEventListener("click", () => showVoiceMemoryConfirmation("erase"));
     $("btn-voice-memory-forget-me").addEventListener("click", () => showVoiceMemoryConfirmation("forget_me"));
     $("btn-voice-memory-cancel").addEventListener("click", () => showVoiceMemoryConfirmation(null));

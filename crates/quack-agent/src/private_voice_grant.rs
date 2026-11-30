@@ -102,6 +102,40 @@ impl Grants {
         }
     }
 
+    pub(crate) fn approved(&self, owner: &str, nonce: &str) -> bool {
+        self.current.lock().unwrap().as_ref().is_some_and(|grant| {
+            grant.owner == owner
+                && grant.nonce == nonce
+                && Instant::now() < grant.expires
+                && *grant.result.borrow() == Some(true)
+        })
+    }
+
+    pub(crate) fn approved_owner(&self, nonce: &str) -> Option<String> {
+        self.current
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|grant| {
+                grant.nonce == nonce
+                    && Instant::now() < grant.expires
+                    && *grant.result.borrow() == Some(true)
+            })
+            .map(|grant| grant.owner.clone())
+    }
+
+    pub(crate) fn forget_owner(&self, owner: &str) {
+        if let Some(grant) = self
+            .current
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|g| g.owner == owner)
+        {
+            grant.revoke();
+        }
+    }
+
     pub(crate) fn clear(&self) {
         // Keep the terminal denial until another request replaces it, so a
         // repeated offer from the revoked request cannot start a fresh window.

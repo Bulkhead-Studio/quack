@@ -851,7 +851,7 @@ impl QuackRuntime {
 
         let runtime_ctx = Arc::new(RuntimeContext {
             speaker_volume: Default::default(),
-            voice_memory: crate::voice_memory::VoiceMemory::open(&cfg.data_dir),
+            voice_memory: crate::voice_memory::VoiceMemory::for_runtime(&cfg.data_dir, Arc::clone(&system2)),
             data_dir: cfg.data_dir,
             settings,
             timers,
@@ -937,7 +937,7 @@ impl QuackRuntime {
         self.tools
             .values()
             .filter(|t| {
-                if t.name() == "memory" && (principal != CallerPrincipal::FamilyVoice || !self.ctx.voice_memory.enabled()) {
+                if t.name() == "memory" && (principal != CallerPrincipal::FamilyVoice || !self.ctx.voice_memory.room_listening()) {
                     return false;
                 }
                 if t.name() == REQUEST_RESTART_TOOL && principal != CallerPrincipal::FamilyVoice {

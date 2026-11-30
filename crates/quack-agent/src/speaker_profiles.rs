@@ -252,6 +252,23 @@ impl SpeakerProfiles {
         now: Instant,
         seed_owner: Option<&str>,
     ) -> Result<Option<SpeakerProfileId>, SpeakerProfileError> {
+        self.observe_with_gate(request_id, embedding, now, seed_owner, |commit| commit())
+    }
+
+    /// Linearized variant whose `commit_gate` runs atomically around the final
+    /// `rename` (or state mutation when no promotion writes disk). If `commit_gate`
+    /// declines before `rename`, in-memory and on-disk state remain untouched.
+    pub(crate) fn observe_with_gate<F>(
+        &mut self,
+        request_id: u64,
+        embedding: Option<&SpeakerEmbedding>,
+        now: Instant,
+        seed_owner: Option<&str>,
+        commit_gate: F,
+    ) -> Result<Option<SpeakerProfileId>, SpeakerProfileError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    {
         if seed_owner.is_some_and(|owner| !valid_owner(owner)) {
             return Err(SpeakerProfileError::InvalidSeedOwner);
         }
@@ -261,18 +278,25 @@ impl SpeakerProfiles {
         if self.last_request.is_some_and(|last| request_id <= last) {
             return Ok(None);
         }
-        self.last_request = Some(request_id);
-        self.pending.retain(|candidate| candidate.active(now));
         let Some(embedding) = embedding else {
+            commit_gate(&mut || Ok(()))?;
+            self.pending.retain(|candidate| candidate.active(now));
+            self.last_request = Some(request_id);
             return Ok(None);
         };
 
         let (best, runner) = self.rank_observation(embedding, now);
         if let Some(best) = best {
             if let Some(id) = self.established_match(best, runner) {
+                commit_gate(&mut || Ok(()))?;
+                self.pending.retain(|candidate| candidate.active(now));
+                self.last_request = Some(request_id);
                 return Ok(Some(id));
             }
             if self.profiles.len() == MAX_PROFILES {
+                commit_gate(&mut || Ok(()))?;
+                self.pending.retain(|candidate| candidate.active(now));
+                self.last_request = Some(request_id);
                 return Ok(None);
             }
             if best.index >= self.profiles.len()
@@ -280,13 +304,20 @@ impl SpeakerProfiles {
                 && runner <= NOVELTY_CEILING
                 && best.weakest - runner >= RUNNER_UP_MARGIN
             {
-                self.confirm(best.index - self.profiles.len(), embedding)?;
+                let index = best.index - self.profiles.len();
+                self.confirm_with_gate(index, embedding, now, request_id, commit_gate)?;
                 return Ok(None);
             }
             if best.strongest > NOVELTY_CEILING {
+                commit_gate(&mut || Ok(()))?;
+                self.pending.retain(|candidate| candidate.active(now));
+                self.last_request = Some(request_id);
                 return Ok(None);
             }
         }
+        commit_gate(&mut || Ok(()))?;
+        self.pending.retain(|candidate| candidate.active(now));
+        self.last_request = Some(request_id);
         if let Some(owner) = seed_owner
             && self.profiles.len() < MAX_PROFILES
             && self.pending.len() < MAX_PENDING
@@ -335,41 +366,84 @@ impl SpeakerProfiles {
             .then(|| SpeakerProfileId(profile.id.clone()))
     }
 
-    fn confirm(
+    fn confirm_with_gate<F>(
         &mut self,
         index: usize,
         embedding: &SpeakerEmbedding,
-    ) -> Result<(), SpeakerProfileError> {
-        let samples = &mut self.pending[index].samples;
-        if samples.iter().any(|sample| sample.0 == embedding.0) {
+        now: Instant,
+        request_id: u64,
+        commit_gate: F,
+    ) -> Result<(), SpeakerProfileError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    {
+        if self.pending[index]
+            .samples
+            .iter()
+            .any(|sample| sample.0 == embedding.0)
+        {
+            commit_gate(&mut || Ok(()))?;
+            self.pending.retain(|candidate| candidate.active(now));
+            self.last_request = Some(request_id);
             return Ok(());
         }
-        samples.push(embedding.clone());
-        if samples.len() < SAMPLE_COUNT {
+        if self.pending[index].samples.len() + 1 < SAMPLE_COUNT {
+            commit_gate(&mut || Ok(()))?;
+            self.pending[index].samples.push(embedding.clone());
+            self.pending.retain(|candidate| candidate.active(now));
+            self.last_request = Some(request_id);
             return Ok(());
         }
 
-        let candidate = self.pending.swap_remove(index);
-        self.profiles.push(Profile {
+        let mut promoted_samples = self.pending[index].samples.clone();
+        promoted_samples.push(embedding.clone());
+        let new_profile = Profile {
             id: Uuid::new_v4().hyphenated().to_string(),
-            owner: candidate.owner,
-            samples: candidate
-                .samples
+            owner: self.pending[index].owner.clone(),
+            samples: promoted_samples
                 .try_into()
                 .ok()
                 .expect("complete candidate"),
+        };
+        let mut next_refs: Vec<&Profile> = self.profiles.iter().collect();
+        next_refs.push(&new_profile);
+        let mut gate_called = false;
+        let mut commit_attempted = false;
+        let res = self.persist_with_gate(&next_refs, |commit| {
+            gate_called = true;
+            commit_gate(&mut || {
+                commit_attempted = true;
+                commit()
+            })
         });
-        if let Err(error) = self.persist(&self.profiles) {
-            // A failed directory sync can occur after rename. Require a fresh read
-            // before issuing more matches or making any more changes.
-            self.profiles.pop();
-            self.write_failed = true;
+        if let Err(error) = res {
+            // A real disk/persistence failure (temp write/sync/chmod, rename, or parent sync)
+            // poisons the store so it fails closed. Only a deliberate pre-commit gate denial
+            // (where the gate ran and declined to call `commit`) leaves the store intact.
+            if !gate_called || commit_attempted {
+                self.write_failed = true;
+            }
             return Err(error);
         }
+        self.pending.swap_remove(index);
+        self.pending.retain(|candidate| candidate.active(now));
+        self.profiles.push(new_profile);
+        self.last_request = Some(request_id);
         Ok(())
     }
 
     fn persist(&self, profiles: &[impl Serialize]) -> Result<(), SpeakerProfileError> {
+        self.persist_with_gate(profiles, |commit| commit())
+    }
+
+    fn persist_with_gate<F>(
+        &self,
+        profiles: &[impl Serialize],
+        commit_gate: F,
+    ) -> Result<(), SpeakerProfileError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    {
         let bytes = serde_json::to_vec(&ProfileFile {
             version: DISK_VERSION,
             model: SPEAKER_EMBEDDING_MODEL,
@@ -379,7 +453,12 @@ impl SpeakerProfiles {
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(SpeakerProfileError::InvalidState);
         }
-        crate::backup::write_file_atomic_durable(&self.path, &bytes, 0o600)?;
+        crate::backup::write_file_atomic_durable_with_commit_gate(
+            &self.path,
+            &bytes,
+            0o600,
+            commit_gate,
+        )?;
         Ok(())
     }
 }
