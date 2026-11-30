@@ -203,20 +203,30 @@ install -D -m 0644 "$REPO_ROOT/packaging/quack-perf-tune.service" \
     "$ROOTFS/etc/systemd/system/quack-perf-tune.service"
 install -D -m 0644 "$REPO_ROOT/packaging/quack-perf-tune.service" \
     "$ROOTFS/usr/share/quack/os/quack-perf-tune.service"
-install -D -m 0644 "$REPO_ROOT/packaging/home-companion-turbo.conf" \
-    "$ROOTFS/etc/systemd/system/home-companion.service.d/10-quack-turbo.conf"
-install -D -m 0644 "$REPO_ROOT/packaging/home-companion-turbo.conf" \
-    "$ROOTFS/usr/share/quack/os/home-companion.service.d/10-quack-turbo.conf"
+install -D -m 0644 "$REPO_ROOT/packaging/quack-turbo.conf" \
+    "$ROOTFS/etc/systemd/system/quack.service.d/10-quack-turbo.conf"
+install -D -m 0644 "$REPO_ROOT/packaging/quack-turbo.conf" \
+    "$ROOTFS/usr/share/quack/os/quack.service.d/10-quack-turbo.conf"
 install -D -m 0755 "$REPO_ROOT/packaging/quack-boot-splash" \
     "$ROOTFS/usr/local/sbin/quack-boot-splash"
 install -D -m 0644 "$REPO_ROOT/packaging/quack-boot-splash.service" \
     "$ROOTFS/etc/systemd/system/quack-boot-splash.service"
+install -D -m 0644 "$REPO_ROOT/packaging/quack-boot-splash.service" \
+    "$ROOTFS/usr/share/quack/os/quack-boot-splash.service"
 install -D -m 0755 "$REPO_ROOT/packaging/quack-splash-sync" \
     "$ROOTFS/usr/local/sbin/quack-splash-sync"
 install -D -m 0644 "$REPO_ROOT/packaging/quack-splash-sync.path" \
     "$ROOTFS/etc/systemd/system/quack-splash-sync.path"
+install -D -m 0644 "$REPO_ROOT/packaging/quack-splash-sync.path" \
+    "$ROOTFS/usr/share/quack/os/quack-splash-sync.path"
 install -D -m 0644 "$REPO_ROOT/packaging/quack-splash-sync.service" \
     "$ROOTFS/etc/systemd/system/quack-splash-sync.service"
+install -D -m 0644 "$REPO_ROOT/packaging/quack-splash-sync.service" \
+    "$ROOTFS/usr/share/quack/os/quack-splash-sync.service"
+install -D -m 0644 "$REPO_ROOT/packaging/quack.service" \
+    "$ROOTFS/usr/share/quack/os/quack.service"
+install -D -m 0644 "$REPO_ROOT/packaging/quack-web.service" \
+    "$ROOTFS/usr/share/quack/os/quack-web.service"
 
 # 3. Write QuackOS identity & board metadata
 mkdir -p "$ROOTFS/etc"
@@ -318,7 +328,7 @@ required_files=(
     "$ROOTFS/etc/sysctl.d/99-quack-appliance.conf"
     "$ROOTFS/etc/systemd/system/quack-zram.service"
     "$ROOTFS/etc/systemd/system/quack-perf-tune.service"
-    "$ROOTFS/etc/systemd/system/home-companion.service.d/10-quack-turbo.conf"
+    "$ROOTFS/etc/systemd/system/quack.service.d/10-quack-turbo.conf"
     "$ROOTFS/etc/systemd/system/btproxy.service.d/10-quack-defer.conf"
     "$ROOTFS/etc/systemd/system/mediamtx.service.d/10-quack-defer.conf"
     "$ROOTFS/etc/systemd/system/quack-camera-gate.service.d/10-quack-defer.conf"
@@ -343,7 +353,9 @@ required_files=(
     "$ROOTFS/usr/share/quack/os/quack-bench"
     "$ROOTFS/usr/share/quack/os/99-quack-appliance.conf"
     "$ROOTFS/usr/share/quack/os/quack-perf-tune.service"
-    "$ROOTFS/usr/share/quack/os/home-companion.service.d/10-quack-turbo.conf"
+    "$ROOTFS/usr/share/quack/os/quack.service.d/10-quack-turbo.conf"
+    "$ROOTFS/usr/share/quack/os/quack.service"
+    "$ROOTFS/usr/share/quack/os/quack-web.service"
     "$ROOTFS/usr/share/quack/os/60-quack-hw-perms.rules"
     "$ROOTFS/usr/share/quack/os/99-quack-wifi-lowlatency.rules"
     "$ROOTFS/usr/share/quack/os/90-quack-usb-nosuspend.conf"

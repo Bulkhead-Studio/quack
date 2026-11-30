@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
-# home-companion on the ThinkSmart View (thinksmart-view-debian). Layout: packaging/INSTALL.md.
+# quack on the ThinkSmart View (thinksmart-view-debian). Layout: packaging/INSTALL.md.
 # First version (M1): no automatic rollback yet (M2b).
 [Unit]
-Description=Home Companion (voice satellite and screen)
+Description=Project Quack (voice satellite and screen)
 After=thinksmart-audio.service sound.target
 
 [Service]
 # Bound glibc heap arenas on the memory-constrained reference appliance.
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=524288
-Environment=XDG_CACHE_HOME=/var/cache/home-companion
-Environment=MESA_SHADER_CACHE_DIR=/var/cache/home-companion/mesa_shader_cache
+Environment=XDG_CACHE_HOME=/var/cache/quack
+Environment=MESA_SHADER_CACHE_DIR=/var/cache/quack/mesa_shader_cache
 Environment=MESA_SHADER_CACHE_MAX_SIZE=32M
 Environment=MESA_NO_ERROR=1
 Nice=-10
@@ -22,34 +22,34 @@ IOSchedulingPriority=0
 MemoryLow=160M
 OOMScoreAdjust=-900
 Type=simple
-User=home-companion
-Group=home-companion
+User=quack
+Group=quack
 SupplementaryGroups=audio video input tty render
 # Grant access to the CPU/GPU governors (Casa), suspend/RTC (Settings), and light sensor (auto brightness).
 ExecStartPre=-+/bin/sh -c '\
     for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor /sys/class/devfreq/*/governor; do \
         [ -e "$$g" ] && chgrp video "$$g" && chmod g+w "$$g"; done; \
     for f in /sys/power/state /sys/class/rtc/rtc0/wakealarm; do \
-        [ -e "$$f" ] && chgrp home-companion "$$f" && chmod g+w "$$f"; done; \
+        [ -e "$$f" ] && chgrp quack "$$f" && chmod g+w "$$f"; done; \
     for d in /sys/bus/iio/devices/iio:device*; do \
         grep -qs "^vcnl4000$$" "$$d/name" || continue; \
         p=$$(readlink -f "$$d") || continue; \
         p=$${p%%/*}; p=$${p%%/*}; \
-        case "$${p##*/}" in i2c-*) b=/dev/$${p##*/}; chgrp home-companion "$$b" && chmod g+rw "$$b";; esac; \
+        case "$${p##*/}" in i2c-*) b=/dev/$${p##*/}; chgrp quack "$$b" && chmod g+rw "$$b";; esac; \
         break; done'
-ExecStart=/opt/home-companion/home-companion --config /etc/home-companion/home-companion.toml
-# give the console back to text mode if home-companion died while drawing
-ExecStopPost=-/opt/home-companion/home-companion --reset-console
-ExecStopPost=-+/opt/home-companion/home-companion-audio-reboot.sh ${STATE_DIRECTORY}/audio-reboot
+ExecStart=/opt/quack/quack --config /etc/quack/quack.toml
+# give the console back to text mode if quack died while drawing
+ExecStopPost=-/opt/quack/quack --reset-console
+ExecStopPost=-+/opt/quack/quack-audio-reboot.sh ${STATE_DIRECTORY}/audio-reboot
 # KDSETMODE on /dev/tty0 (graphics mode while drawing) needs CAP_SYS_TTY_CONFIG
 AmbientCapabilities=CAP_SYS_TTY_CONFIG
 CapabilityBoundingSet=CAP_SYS_TTY_CONFIG
 # SCHED_FIFO for the audio threads ([audio] realtime = true)
 LimitRTPRIO=20
-StateDirectory=home-companion
-CacheDirectory=home-companion
-# UxPlay's debug log, in RAM (crates/home-companion/src/airplay.rs)
-RuntimeDirectory=home-companion
+StateDirectory=quack
+CacheDirectory=quack
+# UxPlay's debug log, in RAM (crates/quack/src/airplay.rs)
+RuntimeDirectory=quack
 RuntimeDirectoryPreserve=yes
 Restart=on-failure
 RestartSec=3
@@ -68,3 +68,4 @@ SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target
+Alias=home-companion.service

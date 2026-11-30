@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-// A minimal off-screen WPEPlatform implementation for home-companion-web.
+// A minimal off-screen WPEPlatform implementation for quack-web.
 //
 // WPE's own headless platform (WPEDisplayHeadless/WPEViewHeadless) does receive every frame as a
 // WPEBufferDMABuf, but it releases each buffer by itself on a 60 Hz timer and its types are final, so the

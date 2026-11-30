@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 set -euo pipefail
 
-helper="$(cd "$(dirname "$0")/.." && pwd)/packaging/home-companion-audio-reboot.sh"
+helper="$(cd "$(dirname "$0")/.." && pwd)/packaging/quack-audio-reboot.sh"
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/bin"
@@ -11,7 +11,7 @@ mkdir "$scratch/bin"
 cat > "$scratch/bin/systemctl" <<'STUB'
 #!/bin/sh
 case "$*" in
-    "show -p ActiveState --value home-companion-update.service")
+    "show -p ActiveState --value quack-update.service")
         echo "$UPDATE_STATE"
         exit "$SHOW_STATUS" ;;
     "--no-block reboot")
@@ -26,7 +26,7 @@ exit "$REBOOT_STATUS"
 STUB
 cat > "$scratch/bin/runuser" <<'STUB'
 #!/bin/sh
-[ "$1" = -u ] && [ "$2" = home-companion ] && [ "$3" = -- ] || exit 2
+[ "$1" = -u ] && [ "$2" = quack ] && [ "$3" = -- ] || exit 2
 shift 3
 exec "$@"
 STUB

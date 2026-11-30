@@ -5,4 +5,4 @@
 
 ACTION=="add", SUBSYSTEM=="cpu", KERNEL=="cpu0", RUN+="/bin/sh -c 'chgrp video /sys/devices/system/cpu/cpufreq/policy*/scaling_governor 2>/dev/null || true; chmod 0664 /sys/devices/system/cpu/cpufreq/policy*/scaling_governor 2>/dev/null || true'"
 ACTION=="add", SUBSYSTEM=="devfreq", KERNEL=="*gpu*|*kgsl*|*1c00000*|*panfrost*|*mali*", RUN+="/bin/sh -c 'chgrp video \"$$1/governor\" \"$$1/min_freq\" 2>/dev/null || true; chmod 0664 \"$$1/governor\" \"$$1/min_freq\" 2>/dev/null || true' _ %S%p"
-ACTION=="add", SUBSYSTEM=="rtc", KERNEL=="rtc0", TEST=="wakealarm", RUN+="/bin/sh -c 'chgrp home-companion \"$$1/wakealarm\" && chmod 0664 \"$$1/wakealarm\" || true' _ %S%p"
+ACTION=="add", SUBSYSTEM=="rtc", KERNEL=="rtc0", TEST=="wakealarm", RUN+="/bin/sh -c 'chgrp quack \"$$1/wakealarm\" && chmod 0664 \"$$1/wakealarm\" || true' _ %S%p"

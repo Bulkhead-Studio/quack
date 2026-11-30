@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 //
 // Injected Quiet Hardware obsidian-and-ivory base harness, strict offline CSP, and bidirectional
-// `window.quack` JS <-> Rust bridge for `home-companion-web --canvas` (`.agents/skills/quack-packs-and-canvas/SKILL.md`).
+// `window.quack` JS <-> Rust bridge for `quack-web --canvas` (`.agents/skills/quack-packs-and-canvas/SKILL.md`).
 
 #ifndef HC_WEB_CANVAS_HARNESS_H
 #define HC_WEB_CANVAS_HARNESS_H

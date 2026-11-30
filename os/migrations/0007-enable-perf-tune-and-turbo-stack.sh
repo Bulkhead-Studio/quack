@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
 # Install/update QuackOS turbo sysctl, hw-perms udev rules, quack-perf-tune,
-# quack-bench, and home-companion turbo drop-in, and enable quack-perf-tune.service.
+# quack-bench, and quack turbo drop-in, and enable quack-perf-tune.service.
 
 TARGET_ROOT=""
 if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${QUACK_TARGET_ROOT:-}" ]; then
@@ -33,7 +33,13 @@ copy_with_mode "$SHARE_OS/quack-perf-tune.service" \
 copy_with_mode "$SHARE_OS/quack-bench" \
     "${TARGET_ROOT}/usr/local/bin/quack-bench" 0755
 
-if [ -f "$SHARE_OS/home-companion.service.d/10-quack-turbo.conf" ]; then
+if [ -f "$SHARE_OS/quack.service.d/10-quack-turbo.conf" ]; then
+    copy_with_mode "$SHARE_OS/quack.service.d/10-quack-turbo.conf" \
+        "${TARGET_ROOT}/etc/systemd/system/quack.service.d/10-quack-turbo.conf" 0644
+elif [ -f "$SHARE_OS/quack-turbo.conf" ]; then
+    copy_with_mode "$SHARE_OS/quack-turbo.conf" \
+        "${TARGET_ROOT}/etc/systemd/system/quack.service.d/10-quack-turbo.conf" 0644
+elif [ -f "$SHARE_OS/home-companion.service.d/10-quack-turbo.conf" ]; then
     copy_with_mode "$SHARE_OS/home-companion.service.d/10-quack-turbo.conf" \
         "${TARGET_ROOT}/etc/systemd/system/home-companion.service.d/10-quack-turbo.conf" 0644
 elif [ -f "$SHARE_OS/home-companion-turbo.conf" ]; then

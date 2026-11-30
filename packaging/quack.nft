@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+#
+# quack's inbound firewall rules, for thinksmart-view-debian's /etc/nftables.d/ (rule lines of its
+# input chain; $LAN_V4 and $LAN_V6 are the local network of the image's config.env). Install as
+# /etc/nftables.d/quack.nft, then `nft -c -f /etc/nftables.conf && systemctl reload nftables`.
+# Only from the LAN; a port nobody listens on answers nothing.
+
+# Home Assistant QR pairing ([home_assistant] link_port).
+ip saddr $LAN_V4 tcp dport 8124 accept comment "quack: link"
+ip6 saddr $LAN_V6 tcp dport 8124 accept comment "quack: link (IPv6)"
+
+# AirPlay ([airplay], only while it is on): UxPlay with `-p 6010` ([airplay] port). TCP 6010 is the
+# mirrored screen's video, TCP 6011 the RTSP/HTTP server the sender connects to; UDP 6010, 6011 and
+# 6012 are the timing, control and audio ports of a session (UxPlay asks for TCP 6012 too but never
+# binds it). Discovery is mDNS (UDP 5353), opened by the system image itself for avahi.
+ip saddr $LAN_V4 tcp dport 6010-6011 accept comment "quack: AirPlay"
+ip saddr $LAN_V4 udp dport 6010-6012 accept comment "quack: AirPlay"
+ip6 saddr $LAN_V6 tcp dport 6010-6011 accept comment "quack: AirPlay (IPv6)"
+ip6 saddr $LAN_V6 udp dport 6010-6012 accept comment "quack: AirPlay (IPv6)"
+
+# YouTube DIAL discovery and HTTP app control in Quack mode. Keep this port aligned
+# with [quack] dial_port when using a custom port.
+ip saddr $LAN_V4 ip daddr 239.255.255.250 udp dport 1900 accept comment "quack: DIAL discovery"
+ip saddr $LAN_V4 tcp dport 8008 accept comment "quack: DIAL HTTP"
+
+# Local Web Companion (Phone Companion web UI & API over LAN TCP 8080).
+# Optional: redirect LAN TCP 80 -> 8080 in an nft prerouting chain for portless URLs.
+ip saddr $LAN_V4 tcp dport 8080 accept comment "quack: Local Web Companion"
+ip6 saddr $LAN_V6 tcp dport 8080 accept comment "quack: Local Web Companion (IPv6)"

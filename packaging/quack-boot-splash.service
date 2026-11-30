@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
 # Blits the live-oriented Pure Monolith Duck onto /dev/fb0 immediately after msm DRM
-# takes over from Qualcomm aboot's cont-splash, bridging seamlessly into home-companion.
+# takes over from Qualcomm aboot's cont-splash, bridging seamlessly into quack.
 
 [Unit]
 Description=Project Quack early framebuffer boot splash
 DefaultDependencies=no
 After=systemd-udevd.service
-Before=home-companion.service multi-user.target
+Before=quack.service multi-user.target
 Conflicts=shutdown.target
 ConditionPathIsDirectory=/usr/share/quack/boot
 

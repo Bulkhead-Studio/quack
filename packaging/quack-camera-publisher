@@ -5,8 +5,11 @@ set -euo pipefail
 
 SHUTTER_FILE="/run/quack-camera/shutter"
 ORIENTATION_FILE="/run/quack-camera/orientation"
-POLICY_FILE="/etc/home-companion/camera-orientation-policy"
-if [ -e /var/lib/home-companion/camera-disabled ]; then
+POLICY_FILE="/etc/quack/camera-orientation-policy"
+if [ ! -r "$POLICY_FILE" ] && [ -r /etc/home-companion/camera-orientation-policy ]; then
+  POLICY_FILE="/etc/home-companion/camera-orientation-policy"
+fi
+if [ -e /var/lib/quack/camera-disabled ] || [ -e /var/lib/home-companion/camera-disabled ]; then
   echo "quack-camera-publisher: camera is disabled in Settings" >&2
   exit 1
 fi

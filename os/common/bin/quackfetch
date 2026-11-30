@@ -233,7 +233,10 @@ if [ -r "${ROOT}/proc/meminfo" ]; then
 fi
 
 # Stance
-stance="$(read_trimmed_first_line "${ROOT}/var/lib/home-companion/settled-orientation")"
+stance="$(read_trimmed_first_line "${ROOT}/var/lib/quack/settled-orientation")"
+if [ -z "$stance" ]; then
+    stance="$(read_trimmed_first_line "${ROOT}/var/lib/home-companion/settled-orientation")"
+fi
 if [ -z "$stance" ]; then
     stance="$(read_trimmed_first_line "${ROOT}/run/quack-camera/orientation")"
 fi
@@ -242,7 +245,11 @@ fi
 # Quack service status
 quack_status="offline"
 if [ -z "$ROOT" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    svc_state="$(systemctl is-active home-companion.service 2>/dev/null || true)"
+    svc_state="$(systemctl is-active quack.service 2>/dev/null || true)"
+    if [ -z "$svc_state" ] || [ "$svc_state" = "inactive" ] || [ "$svc_state" = "unknown" ]; then
+        legacy_state="$(systemctl is-active home-companion.service 2>/dev/null || true)"
+        [ -n "$legacy_state" ] && [ "$legacy_state" != "unknown" ] && svc_state="$legacy_state"
+    fi
     [ -n "$svc_state" ] && quack_status="$svc_state"
 elif [ -n "$ROOT" ] && [ -r "${ROOT}/run/quack-service-state" ]; then
     svc_state="$(read_trimmed_first_line "${ROOT}/run/quack-service-state")"

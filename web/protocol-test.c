@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 //
-// Checks web/home-companion-web/protocol.h against the bytes the Rust crate produces (the same hex
+// Checks web/quack-web/protocol.h against the bytes the Rust crate produces (the same hex
 // strings as `golden` in crates/webview-proto/src/lib.rs) and passes fds over a socketpair.
 //   cc -std=c11 -Wall -Wextra -Werror -o /tmp/protocol-test web/protocol-test.c && /tmp/protocol-test
 
 #define _GNU_SOURCE
-#include "home-companion-web/protocol.h"
+#include "quack-web/protocol.h"
 
 #include <stdio.h>
 #include <stdlib.h>

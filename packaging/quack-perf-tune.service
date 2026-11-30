@@ -6,7 +6,7 @@
 [Unit]
 Description=Project Quack kernel, CPU/GPU, and Wi-Fi turbo tuning
 After=local-fs.target systemd-udev-trigger.service
-Before=home-companion.service
+Before=quack.service
 
 [Service]
 Type=oneshot

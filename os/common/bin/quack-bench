@@ -236,58 +236,64 @@ tcp_slow_start_after_idle="$(read_trimmed "${ROOT}/proc/sys/net/ipv4/tcp_slow_st
 sched_autogroup="$(read_trimmed "${ROOT}/proc/sys/kernel/sched_autogroup_enabled")"
 [ -n "$sched_autogroup" ] || sched_autogroup="unknown"
 
-# 9. home-companion process priority, OOM adj, RSS
-home_companion_nice="offline"
-home_companion_oom_adj="offline"
-home_companion_rss_mib="offline"
+# 9. quack process priority, OOM adj, RSS
+quack_nice="offline"
+quack_oom_adj="offline"
+quack_rss_mib="offline"
 
 if [ -n "$ROOT" ]; then
-    if [ -r "${ROOT}/run/quack-bench/home-companion.nice" ]; then
-        v="$(read_trimmed "${ROOT}/run/quack-bench/home-companion.nice")"
-        [ -n "$v" ] && home_companion_nice="$v"
-    fi
-    if [ -r "${ROOT}/run/quack-bench/home-companion.oom_score_adj" ]; then
-        v="$(read_trimmed "${ROOT}/run/quack-bench/home-companion.oom_score_adj")"
-        [ -n "$v" ] && home_companion_oom_adj="$v"
-    fi
-    if [ -r "${ROOT}/run/quack-bench/home-companion.rss_kib" ]; then
-        v="$(read_trimmed "${ROOT}/run/quack-bench/home-companion.rss_kib")"
-        if [[ "$v" =~ ^[0-9]+$ ]]; then
-            home_companion_rss_mib="$((v / 1024))"
+    for prefix in quack home-companion; do
+        if [ "$quack_nice" = "offline" ] && [ -r "${ROOT}/run/quack-bench/${prefix}.nice" ]; then
+            v="$(read_trimmed "${ROOT}/run/quack-bench/${prefix}.nice")"
+            [ -n "$v" ] && quack_nice="$v"
         fi
-    fi
+        if [ "$quack_oom_adj" = "offline" ] && [ -r "${ROOT}/run/quack-bench/${prefix}.oom_score_adj" ]; then
+            v="$(read_trimmed "${ROOT}/run/quack-bench/${prefix}.oom_score_adj")"
+            [ -n "$v" ] && quack_oom_adj="$v"
+        fi
+        if [ "$quack_rss_mib" = "offline" ] && [ -r "${ROOT}/run/quack-bench/${prefix}.rss_kib" ]; then
+            v="$(read_trimmed "${ROOT}/run/quack-bench/${prefix}.rss_kib")"
+            if [[ "$v" =~ ^[0-9]+$ ]]; then
+                quack_rss_mib="$((v / 1024))"
+            fi
+        fi
+    done
 else
-    hc_pid=""
+    q_pid=""
     if command -v pgrep >/dev/null 2>&1; then
-        hc_pid="$(pgrep -x home-companion 2>/dev/null | head -n 1 || true)"
+        q_pid="$(pgrep -x quack 2>/dev/null | head -n 1 || true)"
+        [ -n "$q_pid" ] || q_pid="$(pgrep -x home-companion 2>/dev/null | head -n 1 || true)"
     fi
-    if [ -n "$hc_pid" ] && [ -d "/proc/$hc_pid" ]; then
-        if [ -r "/proc/$hc_pid/stat" ]; then
-            stat_line="$(< "/proc/$hc_pid/stat")"
+    if [ -n "$q_pid" ] && [ -d "/proc/$q_pid" ]; then
+        if [ -r "/proc/$q_pid/stat" ]; then
+            stat_line="$(< "/proc/$q_pid/stat")"
             after_comm="${stat_line##*) }"
             read -r -a stat_fields <<< "$after_comm"
             # After comm (field 2), index 16 corresponds to /proc/pid/stat field 19 (nice).
             if [ "${#stat_fields[@]}" -gt 16 ]; then
-                home_companion_nice="${stat_fields[16]}"
+                quack_nice="${stat_fields[16]}"
             fi
         fi
-        if [ -r "/proc/$hc_pid/oom_score_adj" ]; then
-            home_companion_oom_adj="$(read_trimmed "/proc/$hc_pid/oom_score_adj")"
+        if [ -r "/proc/$q_pid/oom_score_adj" ]; then
+            quack_oom_adj="$(read_trimmed "/proc/$q_pid/oom_score_adj")"
         fi
-        if [ -r "/proc/$hc_pid/status" ]; then
+        if [ -r "/proc/$q_pid/status" ]; then
             while read -r skey sval _; do
                 if [ "$skey" = "VmRSS:" ] && [[ "$sval" =~ ^[0-9]+$ ]]; then
-                    home_companion_rss_mib="$((sval / 1024))"
+                    quack_rss_mib="$((sval / 1024))"
                     break
                 fi
-            done < "/proc/$hc_pid/status"
+            done < "/proc/$q_pid/status"
         fi
     fi
 fi
 
 # 10. Mesa shader cache file count
 mesa_shader_cache_files=0
-mesa_dir="${ROOT}/var/cache/home-companion/mesa_shader_cache"
+mesa_dir="${ROOT}/var/cache/quack/mesa_shader_cache"
+if [ ! -d "$mesa_dir" ] && [ -d "${ROOT}/var/cache/home-companion/mesa_shader_cache" ]; then
+    mesa_dir="${ROOT}/var/cache/home-companion/mesa_shader_cache"
+fi
 if [ -d "$mesa_dir" ]; then
     mesa_shader_cache_files="$(find "$mesa_dir" -type f 2>/dev/null | wc -l | tr -d ' ')"
     [[ "$mesa_shader_cache_files" =~ ^[0-9]+$ ]] || mesa_shader_cache_files=0
@@ -308,7 +314,7 @@ elif [ -d /run/systemd/system ] && command -v systemd-analyze >/dev/null 2>&1; t
 fi
 
 if [ "$JSON_FLAG" -eq 1 ]; then
-    printf '{"board":"%s","kernel":"%s","cpu_governor":"%s","schedutil_up_us":"%s","gpu_devfreq":"%s","io_scheduler":"%s","rootfs_noatime":"%s","zram":"%s","wifi_powersave":"%s","tcp_cc":"%s","tcp_fastopen":"%s","tcp_slow_start_after_idle":"%s","sched_autogroup":"%s","home_companion_nice":"%s","home_companion_oom_adj":"%s","home_companion_rss_mib":"%s","mesa_shader_cache_files":%s,"boot_userspace_s":"%s"}\n' \
+    printf '{"board":"%s","kernel":"%s","cpu_governor":"%s","schedutil_up_us":"%s","gpu_devfreq":"%s","io_scheduler":"%s","rootfs_noatime":"%s","zram":"%s","wifi_powersave":"%s","tcp_cc":"%s","tcp_fastopen":"%s","tcp_slow_start_after_idle":"%s","sched_autogroup":"%s","quack_nice":"%s","quack_oom_adj":"%s","quack_rss_mib":"%s","mesa_shader_cache_files":%s,"boot_userspace_s":"%s"}\n' \
         "$(json_escape "$board")" \
         "$(json_escape "$kernel")" \
         "$(json_escape "$cpu_governor")" \
@@ -322,9 +328,9 @@ if [ "$JSON_FLAG" -eq 1 ]; then
         "$(json_escape "$tcp_fastopen")" \
         "$(json_escape "$tcp_slow_start_after_idle")" \
         "$(json_escape "$sched_autogroup")" \
-        "$(json_escape "$home_companion_nice")" \
-        "$(json_escape "$home_companion_oom_adj")" \
-        "$(json_escape "$home_companion_rss_mib")" \
+        "$(json_escape "$quack_nice")" \
+        "$(json_escape "$quack_oom_adj")" \
+        "$(json_escape "$quack_rss_mib")" \
         "$mesa_shader_cache_files" \
         "$(json_escape "$boot_userspace_s")"
     exit 0
@@ -368,6 +374,6 @@ print_row "zram:" "$zram"
 print_row "Wi-Fi powersave:" "$wifi_powersave"
 print_row "TCP stack:" "cc=${tcp_cc} fastopen=${tcp_fastopen} ssi=${tcp_slow_start_after_idle}"
 print_row "Sched autogroup:" "$sched_autogroup"
-print_row "home-companion:" "nice=${home_companion_nice} oom=${home_companion_oom_adj} rss=${home_companion_rss_mib} MiB"
+print_row "quack:" "nice=${quack_nice} oom=${quack_oom_adj} rss=${quack_rss_mib} MiB"
 print_row "Mesa shader cache:" "${mesa_shader_cache_files} files"
 print_row "Boot userspace:" "${boot_userspace_s}s"

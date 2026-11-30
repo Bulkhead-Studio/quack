@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
-# /etc/home-companion/home-companion.toml, written by install.sh on the first install (never overwritten:
+# /etc/quack/quack.toml, written by install.sh on the first install (never overwritten:
 # a newer install.sh keeps it). Every key not written here has its default: see them all with
-#   /opt/home-companion/home-companion --print-config
-# After a change: systemctl restart home-companion
+#   /opt/quack/quack --print-config
+# After a change: systemctl restart quack
 version = 1
 
 [satellite]
@@ -16,7 +16,7 @@ bind = "0.0.0.0:10700"
 allowed = [@ALLOWED@]
 
 [character]
-dir = "/opt/home-companion/characters/alfred"
+dir = "/opt/quack/characters/alfred"
 # The language ("it", "en"); commented out = chosen on the screen at first start (the choice made on the
 # screen is kept in the state directory and wins)
 @LANG_SET@language = "@LANGUAGE@"
@@ -36,7 +36,7 @@ shopping = ""
 
 [reflexes]
 # Timers, alarms, the time, the volume and the music handled on the device, also without the network
-# (Vosk models in /opt/home-companion/reflex/<lang>, downloaded by install.sh)
+# (Vosk models in /opt/quack/reflex/<lang>, downloaded by install.sh)
 enabled = @REFLEXES@
 
 [web]
@@ -55,8 +55,8 @@ enabled = @AIRPLAY@
 enabled = false
 
 [paths]
-state_dir = "/var/lib/home-companion"
-locales_dir = "/opt/home-companion/locales"
+state_dir = "/var/lib/quack"
+locales_dir = "/opt/quack/locales"
 
 [log]
 level = "info"

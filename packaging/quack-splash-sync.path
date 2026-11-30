@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
-# Watches home-companion's unprivileged settled-orientation file and triggers
+# Watches quack's unprivileged settled-orientation file and triggers
 # the root-isolated quack-splash-sync.service to update aboot's splash partition.
 
 [Unit]
@@ -9,7 +9,7 @@ Description=Watch Quack settled orientation for boot splash sync
 ConditionPathIsDirectory=/usr/share/quack/boot
 
 [Path]
-PathChanged=/var/lib/home-companion/settled-orientation
+PathChanged=/var/lib/quack/settled-orientation
 Unit=quack-splash-sync.service
 
 [Install]

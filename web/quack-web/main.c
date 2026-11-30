@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-// home-companion-web: Home Assistant's frontend in WPE WebKit, rendered off screen. Each frame is a dma-buf for the
-// body (home-companion) to show. See README.md.
+// quack-web: Home Assistant's frontend in WPE WebKit, rendered off screen. Each frame is a dma-buf for the
+// body (quack) to show. See README.md.
 //
 // With --socket PATH the helper listens on the protocol's socket (`crates/webview-proto`) and the body takes the
 // frames. While no body is connected (and without --socket), a local consumer stands in for it: it
@@ -1822,11 +1822,11 @@ static void start(void)
 {
     GError *error = NULL;
     if (!create_web_view(&error)) {
-        g_printerr("home-companion-web: %s\n", error->message);
+        g_printerr("quack-web: %s\n", error->message);
         exit(1);
     }
     if (app.socket_path && !body_listen(app.socket_path, &error)) {
-        g_printerr("home-companion-web: %s\n", error->message);
+        g_printerr("quack-web: %s\n", error->message);
         exit(1);
     }
     if (app.token_json) {
@@ -1845,7 +1845,7 @@ static void on_token_line(GObject *source, GAsyncResult *result, gpointer data)
     (void)data;
     char *line = g_data_input_stream_read_line_finish_utf8(G_DATA_INPUT_STREAM(source), result, NULL, NULL);
     if (!line || line[0] != '{') {
-        g_printerr("home-companion-web: --token-stdin: the first line of standard input must be the token JSON\n");
+        g_printerr("quack-web: --token-stdin: the first line of standard input must be the token JSON\n");
         exit(2);
     }
     app.token_json = g_strstrip(line);
@@ -1883,18 +1883,18 @@ int main(int argc, char **argv)
     g_option_context_add_main_entries(options, entries, NULL);
     GError *error = NULL;
     if (!g_option_context_parse(options, &argc, &argv, &error)) {
-        g_printerr("home-companion-web: %s\n", error->message);
+        g_printerr("quack-web: %s\n", error->message);
         return 2;
     }
     g_option_context_free(options);
     if (!app.canvas_mode && (!app.url || !app.data_dir || !app.cache_dir)) {
-        g_printerr("home-companion-web: --url, --data-dir and --cache-dir are required\n");
+        g_printerr("quack-web: --url, --data-dir and --cache-dir are required\n");
         return 2;
     }
     if (app.canvas_mode && !app.url)
         app.url = g_strdup("about:blank");
     if (app.scale < 0.5 || app.scale > 4 || app.width < 64 || app.height < 64) {
-        g_printerr("home-companion-web: bad size or scale\n");
+        g_printerr("quack-web: bad size or scale\n");
         return 2;
     }
     if (!app.theme)
@@ -1910,7 +1910,7 @@ int main(int argc, char **argv)
 
     app.display = hc_display_new(app.render_node, app.primary_node, &error);
     if (!app.display) {
-        g_printerr("home-companion-web: %s\n", error->message);
+        g_printerr("quack-web: %s\n", error->message);
         return 1;
     }
     wpe_display_set_primary(app.display);
@@ -1928,7 +1928,7 @@ int main(int argc, char **argv)
     GInputStream *stdin_stream = g_unix_input_stream_new(0, FALSE);
     app.input = g_data_input_stream_new(stdin_stream);
     g_object_unref(stdin_stream);
-    say("home-companion-web %s, WebKit %u.%u.%u, FD_MESA_DEBUG=%s", app.url, webkit_get_major_version(),
+    say("quack-web %s, WebKit %u.%u.%u, FD_MESA_DEBUG=%s", app.url, webkit_get_major_version(),
         webkit_get_minor_version(), webkit_get_micro_version(), g_getenv("FD_MESA_DEBUG"));
     if (app.token_stdin)
         g_data_input_stream_read_line_async(app.input, G_PRIORITY_DEFAULT, NULL, on_token_line, NULL);

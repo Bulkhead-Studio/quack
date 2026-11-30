@@ -13,7 +13,7 @@ case "$STREAM" in
 esac
 REFDIR="/run/quack-camera/refs"
 SHUTTER_FILE="/run/quack-camera/shutter"
-if [ -e /var/lib/home-companion/camera-disabled ]; then
+if [ -e /var/lib/quack/camera-disabled ] || [ -e /var/lib/home-companion/camera-disabled ]; then
   exit 0
 fi
 
@@ -37,7 +37,7 @@ trap cleanup EXIT INT TERM
 systemctl start quack-camera-publisher.service
 
 while true; do
-  if [ -e /var/lib/home-companion/camera-disabled ]; then
+  if [ -e /var/lib/quack/camera-disabled ] || [ -e /var/lib/home-companion/camera-disabled ]; then
     exit 0
   fi
   if [ "$(cat "$SHUTTER_FILE" 2>/dev/null || true)" != "open" ]; then

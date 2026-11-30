@@ -13,12 +13,12 @@ case $seconds in ''|*[!0-9]*) exit 0 ;; esac
 [ "$seconds" -ge 300 ] || exit 0
 
 # Publish a regular file without replacing or following anything already at the marker.
-as_service_user() { runuser -u home-companion -- "$@"; }
+as_service_user() { runuser -u quack -- "$@"; }
 tmp=$(as_service_user mktemp -- "$marker.XXXXXX") || exit 0
 trap 'as_service_user rm -f -- "$tmp"' EXIT
 as_service_user ln -T -- "$tmp" "$marker" || exit 0
 # Check last. The updater is a oneshot and may still roll back while "activating".
-if state=$(systemctl show -p ActiveState --value home-companion-update.service); then
+if state=$(systemctl show -p ActiveState --value quack-update.service); then
     case $state in
         inactive|failed)
             echo "Audio device did not start after retries. Requesting one recovery reboot."

@@ -18,7 +18,7 @@ Runs entirely offline without Unit 01 hardware:
   6. Exercises quack-os-migrate ordering/75-defer/idempotency/--first-install
      and build-quackos.sh --dry-run across boards.
   7. Verifies duck.ascii, quackfetch (plain/24-bit/256-color), and SSH MOTD guard.
-  8. Replays real migrations 0001..0008 against staged QUACK_TARGET_ROOT, tests
+  8. Replays real migrations 0001..0009 against staged QUACK_TARGET_ROOT, tests
      flock/filename/symlink/stdin-isolation safety, and checks root EUID guard.
   9. Scans os/ and packaging/quack-* for unsafe heredoc expansions, verifies
      thinksmart-view vs qemu-virt overlay divergence, and runs shellcheck.
@@ -565,7 +565,7 @@ def check_systemd_and_sysctl() -> str:
     sync_path = configparser.ConfigParser(interpolation=None)
     sync_path.optionxform = str
     sync_path.read(REPO_ROOT / "packaging" / "quack-splash-sync.path")
-    assert sync_path.get("Path", "PathChanged") == "/var/lib/home-companion/settled-orientation"
+    assert sync_path.get("Path", "PathChanged") == "/var/lib/quack/settled-orientation"
     assert sync_path.get("Path", "Unit") == "quack-splash-sync.service"
     assert sync_path.get("Install", "WantedBy") == "multi-user.target"
 
@@ -604,19 +604,20 @@ def check_systemd_and_sysctl() -> str:
     assert perf_svc.get("Service", "ExecStart") == "/usr/local/sbin/quack-perf-tune"
     assert "local-fs.target" in perf_svc.get("Unit", "After")
     assert "systemd-udev-trigger.service" in perf_svc.get("Unit", "After")
-    assert "home-companion.service" in perf_svc.get("Unit", "Before")
+    assert "quack.service" in perf_svc.get("Unit", "Before")
     assert perf_svc.get("Install", "WantedBy") == "multi-user.target"
 
-    # 1b. home-companion.service + home-companion-turbo.conf parity
-    turbo_dropin = REPO_ROOT / "packaging" / "home-companion-turbo.conf"
-    hc_svc = REPO_ROOT / "packaging" / "home-companion.service"
-    for path in (turbo_dropin, hc_svc):
+    # 1b. quack.service + quack-web.service aliases + quack-turbo.conf parity
+    turbo_dropin = REPO_ROOT / "packaging" / "quack-turbo.conf"
+    quack_svc = REPO_ROOT / "packaging" / "quack.service"
+    quack_web_svc = REPO_ROOT / "packaging" / "quack-web.service"
+    for path in (turbo_dropin, quack_svc):
         if not path.is_file():
             raise AssertionError(f"missing service/drop-in file: {path}")
         text = path.read_text(encoding="utf-8")
         for expected_line in (
-            "Environment=XDG_CACHE_HOME=/var/cache/home-companion",
-            "Environment=MESA_SHADER_CACHE_DIR=/var/cache/home-companion/mesa_shader_cache",
+            "Environment=XDG_CACHE_HOME=/var/cache/quack",
+            "Environment=MESA_SHADER_CACHE_DIR=/var/cache/quack/mesa_shader_cache",
             "Environment=MESA_SHADER_CACHE_MAX_SIZE=32M",
             "Environment=MESA_NO_ERROR=1",
             "Nice=-10",
@@ -630,8 +631,13 @@ def check_systemd_and_sysctl() -> str:
         ):
             if expected_line not in text:
                 raise AssertionError(f"{path.name} missing directive {expected_line!r}")
-    if "/sys/class/devfreq/*/governor" not in hc_svc.read_text(encoding="utf-8"):
-        raise AssertionError("home-companion.service ExecStartPre missing /sys/class/devfreq/*/governor")
+    quack_svc_text = quack_svc.read_text(encoding="utf-8")
+    if "/sys/class/devfreq/*/governor" not in quack_svc_text:
+        raise AssertionError("quack.service ExecStartPre missing /sys/class/devfreq/*/governor")
+    if "Alias=home-companion.service" not in quack_svc_text:
+        raise AssertionError("quack.service missing Alias=home-companion.service")
+    if "Alias=home-companion-web.service" not in quack_web_svc.read_text(encoding="utf-8"):
+        raise AssertionError("quack-web.service missing Alias=home-companion-web.service")
 
     # 2. Sysctl drop-in check
     sysctl_path = REPO_ROOT / "packaging" / "99-quack-appliance.conf"
@@ -869,7 +875,7 @@ def check_quackfetch_and_ssh_motd(tmp: Path) -> str:
     mock_root = tmp / "quackfetch-root"
     (mock_root / "etc").mkdir(parents=True, exist_ok=True)
     (mock_root / "proc").mkdir(parents=True, exist_ok=True)
-    (mock_root / "var" / "lib" / "home-companion").mkdir(parents=True, exist_ok=True)
+    (mock_root / "var" / "lib" / "quack").mkdir(parents=True, exist_ok=True)
     (mock_root / "usr" / "share" / "quack" / "os").mkdir(parents=True, exist_ok=True)
 
     (mock_root / "usr" / "share" / "quack" / "os" / "duck.ascii").write_text(duck_text, encoding="utf-8")
@@ -892,7 +898,7 @@ def check_quackfetch_and_ssh_motd(tmp: Path) -> str:
         "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t524284\t12288\t100\n",
         encoding="utf-8",
     )
-    (mock_root / "var" / "lib" / "home-companion" / "settled-orientation").write_text(
+    (mock_root / "var" / "lib" / "quack" / "settled-orientation").write_text(
         "portrait\n",
         encoding="utf-8",
     )
@@ -1117,10 +1123,15 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
     )
     shutil.copy2(REPO_ROOT / "packaging" / "quack-zram.service", share_os / "quack-zram.service")
     shutil.copy2(REPO_ROOT / "packaging" / "quack-perf-tune.service", share_os / "quack-perf-tune.service")
-    (share_os / "home-companion.service.d").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / "packaging" / "quack.service", share_os / "quack.service")
+    shutil.copy2(REPO_ROOT / "packaging" / "quack-web.service", share_os / "quack-web.service")
+    shutil.copy2(REPO_ROOT / "packaging" / "quack-boot-splash.service", share_os / "quack-boot-splash.service")
+    shutil.copy2(REPO_ROOT / "packaging" / "quack-splash-sync.path", share_os / "quack-splash-sync.path")
+    shutil.copy2(REPO_ROOT / "packaging" / "quack-splash-sync.service", share_os / "quack-splash-sync.service")
+    (share_os / "quack.service.d").mkdir(parents=True, exist_ok=True)
     shutil.copy2(
-        REPO_ROOT / "packaging" / "home-companion-turbo.conf",
-        share_os / "home-companion.service.d" / "10-quack-turbo.conf",
+        REPO_ROOT / "packaging" / "quack-turbo.conf",
+        share_os / "quack.service.d" / "10-quack-turbo.conf",
     )
     shutil.copy2(
         REPO_ROOT / "os" / "common" / "systemd" / "defer-boot.conf",
@@ -1175,8 +1186,8 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
         )
 
     real_migrations = sorted(p.name for p in migrations_src.glob("*.sh"))
-    if len(real_migrations) < 8:
-        raise AssertionError(f"expected >= 8 real migrations, found {real_migrations}")
+    if len(real_migrations) < 9:
+        raise AssertionError(f"expected >= 9 real migrations, found {real_migrations}")
     for mname in real_migrations:
         if not (state_dir / mname).is_file():
             raise AssertionError(f"missing marker for replayed migration: {mname}")
@@ -1191,7 +1202,9 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
         target_root / "etc" / "systemd" / "system" / "user@.service.d" / "10-quack-shutdown.conf",
         target_root / "etc" / "systemd" / "system" / "quack-zram.service",
         target_root / "etc" / "systemd" / "system" / "quack-perf-tune.service",
-        target_root / "etc" / "systemd" / "system" / "home-companion.service.d" / "10-quack-turbo.conf",
+        target_root / "etc" / "systemd" / "system" / "quack.service",
+        target_root / "etc" / "systemd" / "system" / "quack-web.service",
+        target_root / "etc" / "systemd" / "system" / "quack.service.d" / "10-quack-turbo.conf",
         target_root / "etc" / "systemd" / "system" / "btproxy.service.d" / "10-quack-defer.conf",
         target_root / "etc" / "systemd" / "system" / "mediamtx.service.d" / "10-quack-defer.conf",
         target_root / "etc" / "systemd" / "system" / "quack-camera-gate.service.d" / "10-quack-defer.conf",
@@ -1223,6 +1236,7 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
         f"systemctl --root={target_root} mask systemd-networkd-wait-online.service",
         f"systemctl --root={target_root} mask ModemManager.service",
         f"systemctl --root={target_root} enable quack-perf-tune.service",
+        f"systemctl --root={target_root} enable quack.service",
     ):
         if expected_sub not in calls_after_1:
             raise AssertionError(f"expected stub call {expected_sub!r} missing from {calls_after_1}")
@@ -1385,7 +1399,7 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
             unshare_note = "unshare-euid0=ok"
 
     return (
-        f"replay 0001..0008 + idempotent ({len(calls_after_1)} calls), "
+        f"replay 0001..0009 + idempotent ({len(calls_after_1)} calls), "
         f"flock/badname/symlink/stdin-iso ok, {unshare_note}"
     )
 
@@ -1740,7 +1754,7 @@ def check_turbo_os_stack(tmp: Path) -> str:
         "sys/block/zram0",
         "sys/class/net/wlan0/wireless",
         "run/quack-bench",
-        "var/cache/home-companion/mesa_shader_cache",
+        "var/cache/quack/mesa_shader_cache",
     ):
         (bench_root / sub).mkdir(parents=True, exist_ok=True)
     (bench_root / "etc" / "quack-board").write_text("thinksmart-view\n", encoding="utf-8")
@@ -1772,12 +1786,12 @@ def check_turbo_os_stack(tmp: Path) -> str:
     (bench_root / "sys" / "block" / "zram0" / "comp_algorithm").write_text("[lzo-rle] zstd lz4\n", encoding="utf-8")
     (bench_root / "sys" / "block" / "zram0" / "disksize").write_text("536870912\n", encoding="utf-8")
     (bench_root / "run" / "quack-wifi-powersave").write_text("off\n", encoding="utf-8")
-    (bench_root / "run" / "quack-bench" / "home-companion.nice").write_text("-10\n", encoding="utf-8")
-    (bench_root / "run" / "quack-bench" / "home-companion.oom_score_adj").write_text("-900\n", encoding="utf-8")
-    (bench_root / "run" / "quack-bench" / "home-companion.rss_kib").write_text("65536\n", encoding="utf-8")
+    (bench_root / "run" / "quack-bench" / "quack.nice").write_text("-10\n", encoding="utf-8")
+    (bench_root / "run" / "quack-bench" / "quack.oom_score_adj").write_text("-900\n", encoding="utf-8")
+    (bench_root / "run" / "quack-bench" / "quack.rss_kib").write_text("65536\n", encoding="utf-8")
     (bench_root / "run" / "quack-bench" / "boot_userspace_s").write_text("2.41\n", encoding="utf-8")
-    (bench_root / "var" / "cache" / "home-companion" / "mesa_shader_cache" / "a.bin").write_bytes(b"1")
-    (bench_root / "var" / "cache" / "home-companion" / "mesa_shader_cache" / "b.bin").write_bytes(b"2")
+    (bench_root / "var" / "cache" / "quack" / "mesa_shader_cache" / "a.bin").write_bytes(b"1")
+    (bench_root / "var" / "cache" / "quack" / "mesa_shader_cache" / "b.bin").write_bytes(b"2")
 
     bench_env = dict(os.environ, QUACK_BENCH_ROOT=str(bench_root))
     r_bench = subprocess.run([str(bench_bin), "--json"], env=bench_env, capture_output=True, text=True, check=False)
@@ -1802,9 +1816,9 @@ def check_turbo_os_stack(tmp: Path) -> str:
         "tcp_fastopen": "3",
         "tcp_slow_start_after_idle": "0",
         "sched_autogroup": "0",
-        "home_companion_nice": "-10",
-        "home_companion_oom_adj": "-900",
-        "home_companion_rss_mib": "64",
+        "quack_nice": "-10",
+        "quack_oom_adj": "-900",
+        "quack_rss_mib": "64",
         "mesa_shader_cache_files": 2,
         "boot_userspace_s": "2.41",
     }
@@ -1898,8 +1912,8 @@ def check_wave2_boot_defer_and_splash(tmp: Path) -> str:
     cp_defer = configparser.ConfigParser(interpolation=None)
     cp_defer.optionxform = str
     cp_defer.read(defer_conf, encoding="utf-8")
-    if cp_defer.get("Unit", "After") != "home-companion.service":
-        raise AssertionError("defer-boot.conf Unit.After != home-companion.service")
+    if cp_defer.get("Unit", "After") != "quack.service":
+        raise AssertionError("defer-boot.conf Unit.After != quack.service")
     if cp_defer.get("Service", "Nice") != "10":
         raise AssertionError("defer-boot.conf Service.Nice != 10")
     if cp_defer.get("Service", "IOSchedulingClass") != "idle":
@@ -2064,6 +2078,132 @@ def check_wave2_boot_defer_and_splash(tmp: Path) -> str:
     )
 
 
+def check_migration_0009_rename(tmp: Path) -> str:
+    mig_0009 = REPO_ROOT / "os" / "migrations" / "0009-migrate-home-companion-to-quack.sh"
+    if not mig_0009.is_file():
+        raise AssertionError(f"missing migration: {mig_0009}")
+    if (mig_0009.stat().st_mode & 0o111) != 0:
+        raise AssertionError("0009-migrate-home-companion-to-quack.sh must have mode 0644 (non-executable)")
+    mig_text = mig_0009.read_text(encoding="utf-8")
+    if mig_text.startswith("#!"):
+        raise AssertionError("0009-migrate-home-companion-to-quack.sh must not have a shebang")
+    if "EUID" not in mig_text or "unset QUACK_TARGET_ROOT" not in mig_text:
+        raise AssertionError("0009-migrate-home-companion-to-quack.sh missing EUID == 0 root guard")
+    r_syntax = subprocess.run(["bash", "-n", str(mig_0009)], capture_output=True, text=True, check=False)
+    if r_syntax.returncode != 0:
+        raise AssertionError(f"bash -n 0009 failed: {r_syntax.stderr}")
+
+    sim_root = tmp / "mig-0009-legacy"
+    stub_bin = tmp / "mig-0009-stubs"
+    stub_bin.mkdir(parents=True, exist_ok=True)
+    calls_log = tmp / "mig-0009-calls.log"
+    calls_log.write_text("", encoding="utf-8")
+    sc_stub = stub_bin / "systemctl"
+    sc_stub.write_text(
+        f"#!/bin/sh\nprintf 'systemctl %s\\n' \"$*\" >> {shlex.quote(str(calls_log))}\nexit 0\n",
+        encoding="utf-8",
+    )
+    sc_stub.chmod(0o755)
+
+    # Seed realistic pre-rename live device state
+    (sim_root / "etc" / "home-companion").mkdir(parents=True, exist_ok=True)
+    (sim_root / "etc" / "home-companion" / "home-companion.toml").write_text(
+        'version = 1\n[quack]\nenabled = true\n', encoding="utf-8"
+    )
+    (sim_root / "etc" / "home-companion" / "quack-secrets.env").write_text("DUMMY=1\n", encoding="utf-8")
+    (sim_root / "opt" / "home-companion").mkdir(parents=True, exist_ok=True)
+    (sim_root / "opt" / "home-companion" / "VERSION").write_text("version=0.3.1\n", encoding="utf-8")
+    (sim_root / "var" / "lib" / "home-companion").mkdir(parents=True, exist_ok=True)
+    (sim_root / "var" / "lib" / "home-companion" / "settled-orientation").write_text("portrait\n", encoding="utf-8")
+    (sim_root / "var" / "cache" / "home-companion" / "mesa_shader_cache").mkdir(parents=True, exist_ok=True)
+    (sim_root / "var" / "cache" / "home-companion" / "mesa_shader_cache" / "s.bin").write_bytes(b"abc")
+
+    units_dir = sim_root / "etc" / "systemd" / "system"
+    (units_dir / "home-companion.service.d").mkdir(parents=True, exist_ok=True)
+    (units_dir / "home-companion.service.d" / "10-quack-turbo.conf").write_text("[Service]\nNice=-10\n", encoding="utf-8")
+    (units_dir / "home-companion.service").write_text("[Unit]\nDescription=Legacy\n", encoding="utf-8")
+    (units_dir / "home-companion-web.service").write_text("[Unit]\nDescription=Legacy Web\n", encoding="utf-8")
+    (units_dir / "multi-user.target.wants").mkdir(parents=True, exist_ok=True)
+    (units_dir / "multi-user.target.wants" / "home-companion.service").symlink_to(
+        "/etc/systemd/system/home-companion.service"
+    )
+    (units_dir / "home-companion.service.wants").mkdir(parents=True, exist_ok=True)
+    (units_dir / "home-companion.service.wants" / "home-companion-web.service").symlink_to(
+        "/etc/systemd/system/home-companion-web.service"
+    )
+
+    share_os = sim_root / "usr" / "share" / "quack" / "os"
+    (share_os / "quack.service.d").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / "packaging" / "quack-turbo.conf", share_os / "quack.service.d" / "10-quack-turbo.conf")
+    shutil.copy2(REPO_ROOT / "packaging" / "quack.service", share_os / "quack.service")
+    shutil.copy2(REPO_ROOT / "packaging" / "quack-web.service", share_os / "quack-web.service")
+    shutil.copy2(REPO_ROOT / "os" / "common" / "systemd" / "defer-boot.conf", share_os / "defer-boot.conf")
+
+    mig_env = os.environ.copy()
+    mig_env["QUACK_TARGET_ROOT"] = str(sim_root)
+    mig_env["PATH"] = f"{stub_bin}:{mig_env.get('PATH', '')}"
+
+    for run_idx in (1, 2):
+        r = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f"source {shlex.quote(str(mig_0009))}"],
+            env=mig_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r.returncode != 0:
+            raise AssertionError(f"0009 migration run #{run_idx} failed ({r.returncode}): {r.stderr}")
+
+    # Verify directories migrated and compatibility symlinks installed
+    for old_rel, new_rel in (
+        ("etc/home-companion", "/etc/quack"),
+        ("opt/home-companion", "/opt/quack"),
+        ("var/lib/home-companion", "/var/lib/quack"),
+        ("var/cache/home-companion", "/var/cache/quack"),
+    ):
+        old_p = sim_root / old_rel
+        if not old_p.is_symlink() or os.readlink(old_p) != new_rel:
+            raise AssertionError(f"expected symlink {old_p} -> {new_rel}")
+
+    quack_toml = sim_root / "etc" / "quack" / "quack.toml"
+    legacy_toml_link = sim_root / "etc" / "quack" / "home-companion.toml"
+    if not quack_toml.is_file() or "enabled = true" not in quack_toml.read_text(encoding="utf-8"):
+        raise AssertionError("quack.toml missing or content lost after 0009 migration")
+    if not legacy_toml_link.is_symlink() or os.readlink(legacy_toml_link) != "quack.toml":
+        raise AssertionError("missing relative symlink /etc/quack/home-companion.toml -> quack.toml")
+    if not (sim_root / "etc" / "quack" / "quack-secrets.env").is_file():
+        raise AssertionError("quack-secrets.env lost during /etc migration")
+    if (sim_root / "var" / "lib" / "quack" / "settled-orientation").read_text(encoding="utf-8").strip() != "portrait":
+        raise AssertionError("settled-orientation lost during /var/lib migration")
+    if not (sim_root / "var" / "cache" / "quack" / "mesa_shader_cache" / "s.bin").is_file():
+        raise AssertionError("mesa_shader_cache lost during /var/cache migration")
+
+    # Verify units + aliases + turbo drop-in cleanup
+    if not (units_dir / "quack.service").is_file() or not (units_dir / "quack-web.service").is_file():
+        raise AssertionError("quack.service or quack-web.service not installed by 0009")
+    for alias_name, target_name in (
+        ("home-companion.service", "quack.service"),
+        ("home-companion-web.service", "quack-web.service"),
+    ):
+        ap = units_dir / alias_name
+        if not ap.is_symlink() or os.readlink(ap) != target_name:
+            raise AssertionError(f"expected unit alias symlink {ap} -> {target_name}")
+    if (units_dir / "home-companion.service.d" / "10-quack-turbo.conf").exists():
+        raise AssertionError("legacy home-companion.service.d/10-quack-turbo.conf was not cleaned up")
+    if not (units_dir / "quack.service.d" / "10-quack-turbo.conf").is_file():
+        raise AssertionError("quack.service.d/10-quack-turbo.conf not installed by 0009")
+
+    calls = calls_log.read_text(encoding="utf-8").splitlines()
+    for want_call in (
+        f"systemctl --root={sim_root} enable quack.service",
+        f"systemctl --root={sim_root} enable quack-web.service",
+    ):
+        if want_call not in calls:
+            raise AssertionError(f"0009 missing expected call {want_call!r} in {calls}")
+
+    return "0009 migrated /etc+/opt+/var/lib+/var/cache + symlinks + quack*.service aliases idempotently"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2225,6 +2365,15 @@ def main() -> int:
                 "12. Wave 2 boot defer + native splash",
                 lambda: check_wave2_boot_defer_and_splash(tmp),
                 needs_boot_fixtures=True,
+            ),
+        ),
+        (
+            "migration-0009-rename",
+            "13. Migration 0009 home-companion->quack",
+            make_simple_runner(
+                "migration-0009-rename",
+                "13. Migration 0009 home-companion->quack",
+                lambda: check_migration_0009_rename(tmp),
             ),
         ),
     ]

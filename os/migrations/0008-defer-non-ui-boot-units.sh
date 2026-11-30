@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
 # Defer non-UI boot daemons (btproxy, mediamtx, quack-camera-gate) until after
-# home-companion.service starts and lower their CPU/I/O scheduling priority.
+# quack.service starts and lower their CPU/I/O scheduling priority.
 
 TARGET_ROOT=""
 if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${QUACK_TARGET_ROOT:-}" ]; then
