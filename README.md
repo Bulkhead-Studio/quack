@@ -23,7 +23,7 @@
 
 ---
 
-**Project Quack** turns affordable 2 GB Linux touchscreens (Reference Board #1: Lenovo ThinkSmart View on Debian 13 ARM64) into a calm, local-first, multilingual (**EN / HE / RU**) family voice hub—**pure Rust + 60 fps Slint**, standalone out of the box, with optional Home Assistant, RTSP/HTTP cameras, AirPlay, Music, YouTube, Photo Screen Saver, interactive kid Games, encrypted backups, and an embedded Phone Companion PWA + thin iOS shell.
+**Project Quack** turns affordable 2 GB Linux touchscreens (Reference Board #1: Lenovo ThinkSmart View on Debian 13 ARM64) into a calm, local-first, multilingual (**EN / HE / RU**) family voice hub—**pure Rust + 60 fps Slint**, standalone out of the box, with optional Home Assistant, RTSP/HTTP cameras, AirPlay, Music, YouTube, Photo Screen Saver, encrypted backups, and an embedded Phone Companion PWA + thin iOS shell.
 
 ## Quick Start
 

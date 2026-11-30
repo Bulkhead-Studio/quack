@@ -19,6 +19,8 @@ Non-inferable product taste, decision hierarchy, and boundaries for humans and a
 
 ## 2. Household Experience Bar
 
+The household clock, Talk, and Home work on a fresh unit with no art packs. A creator can supply art for an invited activity. When the activity ends, the appliance returns to the previous screen and keeps its usual voice.
+
 - **Seamless multilingual voice (EN / HE / RU):** Automatic language detection and code-switching with zero language toggle. Must handle short words, accented speech, child voices, and full Hebrew RTL layouts cleanly.
 - **Latency feel:** Immediate wake feedback; **p95 < 2 s** end-of-speech to ordinary home action or cached sound; warm generation target **5 s** (surface calm progress if longer).
 - **Unified Picture + Sound contract:** One canonical subject across image, label, and audio. Always render **first frame before audio starts** and keep the visual up during playback/replay. Newer requests preempt in-flight work. `"Again"` replays exact clip; `"different"` swaps take (or creates if none left); `"make a new one"` bypasses cache. Never silently substitute a wrong subject on miss—ask one short clarification. Prefer real photos for real-world subjects, illustrations for fictional ones, and mark generated takes (`✦`).
