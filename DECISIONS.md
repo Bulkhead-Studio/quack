@@ -33,7 +33,7 @@
 
 ## Hardware, OS & Sensors
 
-- **Local touch confirmation for app restart.** Voice can open the prompt. The household commits the interruption on the device, and the existing service lifecycle handles recovery. *(2026-11-30)*
+- **Local touch confirmation for app restart.** Settings offers recovery for a stuck session. Voice can open the prompt, and a tap on the device authorizes the interruption. A voice-only restart could interrupt the household on a misheard request. The existing app lifecycle handles recovery without additional reboot privileges. In the silent simulator, Quack returned to Clock and kept the timer deadline and alarm schedule. *(2026-11-30)*
 
 - **Standard Debian 13 + declarative `BoardProfile` (`os/boards/*`) over Yocto/Buildroot/Android HAL or hardcoded GPIOs:** Rejected custom OS/kernel maintenance burden, heavy Binder/HAL layers, and board-specific branches in core crates. *(2026-11-25, 2026-11-28)*
 - **Zero-restart dynamic KMS rotation over process re-exec / `.slint`-only rotation / `iio-sensor-proxy`:** Rejected re-exec (1.5–2.5 s black flash killing live audio/streams), Slint-only rotation (limited to `Image`), and adding D-Bus `iio-sensor-proxy` over existing `sensors.rs` IIO polling. *(2026-11-25)*
