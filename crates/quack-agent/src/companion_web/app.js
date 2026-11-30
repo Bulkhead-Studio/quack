@@ -10,6 +10,7 @@
     snapshot: null,
     backupStatus: null,
     voiceMemoryBusy: false,
+    voiceEraseAction: null,
     voiceMemoryTimer: null,
     voiceConsentDeadline: 0,
     decidedVoiceRequest: null,
@@ -1041,14 +1042,24 @@
   }
 
   function renderVoiceMemory(memory) {
-    const toggle = $("btn-voice-memory-toggle");
     const available = memory?.available === true;
     const enabled = memory?.enabled === true;
-    $("voice-memory-status").textContent = available ? (enabled ? "On" : "Off") : "Unavailable";
-    toggle.disabled = state.voiceMemoryBusy || (!enabled && !available);
-    toggle.textContent = enabled ? "Pause" : "Turn on";
+    const room = enabled || memory?.room_listening === true;
+    $("voice-memory-status").textContent = !memory ? "Checking…" : enabled ? "Personal + room" : room ? "Room only" : "Off";
+    const roomButton = $("btn-voice-memory-room");
+    roomButton.classList.toggle("hidden", room && !enabled);
+    roomButton.disabled = state.voiceMemoryBusy || !memory;
+    const personalButton = $("btn-voice-memory-personal");
+    personalButton.classList.toggle("hidden", enabled);
+    personalButton.disabled = state.voiceMemoryBusy || !available;
+    const pauseButton = $("btn-voice-memory-pause");
+    pauseButton.classList.toggle("hidden", !room);
+    pauseButton.disabled = state.voiceMemoryBusy;
+    $("voice-memory-unavailable").classList.toggle("hidden", !memory || available);
     $("btn-voice-memory-erase").disabled = state.voiceMemoryBusy || !memory;
+    $("btn-voice-memory-forget-me").disabled = state.voiceMemoryBusy || !memory;
     $("btn-voice-memory-confirm").disabled = state.voiceMemoryBusy;
+    $("btn-voice-memory-cancel").disabled = state.voiceMemoryBusy;
 
     const consent = enabled && available ? memory.consent : "idle";
     const awaiting = ["armed", "listening", "confirm"].includes(consent);
@@ -1123,12 +1134,18 @@
     }
   }
 
-  function showVoiceMemoryConfirmation(show) {
-    const erase = $("btn-voice-memory-erase");
-    erase.setAttribute("aria-expanded", show ? "true" : "false");
-    $("voice-memory-confirm").classList.toggle("hidden", !show);
+  function showVoiceMemoryConfirmation(action) {
+    const focusAction = action || state.voiceEraseAction;
+    state.voiceEraseAction = action;
+    const forget = focusAction === "forget_me";
+    const trigger = forget ? $("btn-voice-memory-forget-me") : $("btn-voice-memory-erase");
+    trigger.setAttribute("aria-expanded", action ? "true" : "false");
+    $("voice-memory-erase-warning").classList.toggle("hidden", forget);
+    $("voice-memory-forget-warning").classList.toggle("hidden", !forget);
+    $("btn-voice-memory-confirm").textContent = forget ? "Forget me on this display" : "Erase and turn off";
+    $("voice-memory-confirm").classList.toggle("hidden", !action);
     renderVoiceMemory(state.snapshot?.voice_memory);
-    (show ? $("btn-voice-memory-cancel") : erase).focus();
+    (action ? $("btn-voice-memory-cancel") : trigger).focus();
   }
 
   async function changeVoiceMemory(action, request) {
@@ -1144,6 +1161,7 @@
       if (request) state.decidedVoiceRequest = request;
       state.snapshot.voice_memory = memory;
       if (action === "erase") showToast("Voice memory erased");
+      if (action === "forget_me") showToast("Personal voice memory removed from this display");
       if (action === "confirm") showToast("Voice learning confirmed");
       if (action === "allow_private") showToast("Memory allowed for this request");
       if (action === "deny_private") showToast("Memory declined for this request");
@@ -1154,7 +1172,7 @@
     } finally {
       state.voiceMemoryBusy = false;
       renderVoiceMemory(state.snapshot?.voice_memory);
-      if (action === "erase") showVoiceMemoryConfirmation(false);
+      if (action === "erase" || action === "forget_me") showVoiceMemoryConfirmation(null);
     }
   }
 
@@ -1691,12 +1709,15 @@
       changeVoiceMemory(action);
     });
     $("btn-voice-consent-cancel").addEventListener("click", () => changeVoiceMemory("cancel"));
-    $("btn-voice-memory-toggle").addEventListener("click", () => {
-      changeVoiceMemory(state.snapshot?.voice_memory?.enabled ? "pause" : "enable");
+    $("btn-voice-memory-room").addEventListener("click", () => changeVoiceMemory("room"));
+    $("btn-voice-memory-personal").addEventListener("click", () => changeVoiceMemory("enable"));
+    $("btn-voice-memory-pause").addEventListener("click", () => changeVoiceMemory("pause"));
+    $("btn-voice-memory-erase").addEventListener("click", () => showVoiceMemoryConfirmation("erase"));
+    $("btn-voice-memory-forget-me").addEventListener("click", () => showVoiceMemoryConfirmation("forget_me"));
+    $("btn-voice-memory-cancel").addEventListener("click", () => showVoiceMemoryConfirmation(null));
+    $("btn-voice-memory-confirm").addEventListener("click", () => {
+      if (state.voiceEraseAction) changeVoiceMemory(state.voiceEraseAction);
     });
-    $("btn-voice-memory-erase").addEventListener("click", () => showVoiceMemoryConfirmation(true));
-    $("btn-voice-memory-cancel").addEventListener("click", () => showVoiceMemoryConfirmation(false));
-    $("btn-voice-memory-confirm").addEventListener("click", () => changeVoiceMemory("erase"));
 
     $("btn-backup-download").addEventListener("click", downloadBackupNow);
     $("btn-backup-recovery-key").addEventListener("click", revealRecoveryKey);

@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::backup::write_file_atomic_durable;
+use crate::backup::write_file_atomic_durable_with_commit_gate;
 use crate::policy::sanitize_text;
 
 const MAX_PEOPLE: usize = 16;
@@ -122,10 +122,122 @@ impl Notebook {
         scope: NotebookScope<'_>,
         entry: NotebookEntry,
     ) -> Result<(), NotebookError> {
+        self.record_with_gate(scope, entry, |commit| commit())
+    }
+
+    pub(crate) fn record_with_gate<F>(
+        &self,
+        scope: NotebookScope<'_>,
+        entry: NotebookEntry,
+        commit_gate: F,
+    ) -> Result<(), NotebookError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    {
         validate_entry(&entry)?;
-        self.update(scope, true, |shelf| {
-            insert(shelf, entry);
+        self.update_with_gate(
+            scope,
+            true,
+            |shelf| {
+                // Listening events retain a short dated play log alongside deduplicated subjects.
+                if entry.kind == NotebookKind::Listening {
+                    shelf.turns.retain(|turn| turn.source != entry.source);
+                    shelf.turns.insert(
+                        0,
+                        NotebookTurn {
+                            source: entry.source.clone(),
+                            text: entry.summary_he.clone(),
+                            unix_time: entry.unix_time,
+                        },
+                    );
+                    shelf.turns.truncate(RECENT_TURNS + LONGER_TURNS);
+                }
+                insert(shelf, entry);
+            },
+            commit_gate,
+        )
+    }
+
+    /// Project only provider-confirmed playback from the authorized shelf. Local dates
+    /// describe the room at playback. Verbatim requests never enter this result.
+    pub fn plays(
+        &self,
+        scope: NotebookScope<'_>,
+        terms: &[String],
+        day: Option<chrono::NaiveDate>,
+    ) -> Result<Vec<NotebookTurn>, NotebookError> {
+        if terms.len() > ALIAS_COUNT {
+            return Err(NotebookError::Invalid);
+        }
+        let keys = terms
+            .iter()
+            .map(|s| search_key(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.read(scope, |shelf| {
+            shelf
+                .into_iter()
+                .flat_map(|s| &s.turns)
+                .filter(|turn| turn.source.starts_with("play-"))
+                .filter(|turn| {
+                    day.is_none_or(|d| {
+                        chrono::DateTime::from_timestamp(turn.unix_time, 0).is_some_and(|stamp| {
+                            stamp.with_timezone(&chrono::Local).date_naive() == d
+                        })
+                    })
+                })
+                .filter(|turn| {
+                    keys.is_empty() || {
+                        let words = format!(" {} ", alias_key(&turn.text));
+                        keys.iter().any(|k| words.contains(k))
+                    }
+                })
+                .take(6)
+                .cloned()
+                .collect()
         })
+    }
+
+    /// A delayed model proposal cannot reintroduce a forgotten turn or overwrite an
+    /// explicit correction. Both checks and the insertion share one disk transaction.
+    pub(crate) fn record_proposal(
+        &self,
+        scope: NotebookScope<'_>,
+        entry: NotebookEntry,
+    ) -> Result<bool, NotebookError> {
+        self.record_proposal_with_gate(scope, entry, |commit| commit())
+    }
+
+    pub(crate) fn record_proposal_with_gate<F>(
+        &self,
+        scope: NotebookScope<'_>,
+        entry: NotebookEntry,
+        commit_gate: F,
+    ) -> Result<bool, NotebookError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    {
+        validate_entry(&entry)?;
+        if !matches!(entry.kind, NotebookKind::Fact | NotebookKind::Mention) {
+            return Err(NotebookError::Invalid);
+        }
+        self.update_with_gate(
+            scope,
+            false,
+            |shelf| {
+                let keys: HashSet<_> = entry.aliases.iter().map(|s| alias_key(s)).collect();
+                if !shelf.turns.iter().any(|turn| turn.source == entry.source)
+                    || shelf.entries.iter().any(|saved| {
+                        saved.source == entry.source
+                            || saved.aliases.iter().any(|s| keys.contains(&alias_key(s)))
+                    })
+                {
+                    return false;
+                }
+                insert(shelf, entry);
+                true
+            },
+            commit_gate,
+        )
     }
 
     /// Newest first.
@@ -150,8 +262,66 @@ impl Notebook {
         })
     }
 
+    /// A playback correction cannot delete a transcript, favorite, or another shelf's data.
+    pub fn remove_play(
+        &self,
+        scope: NotebookScope<'_>,
+        source: &str,
+    ) -> Result<bool, NotebookError> {
+        self.remove_play_with_gate(scope, source, |commit| commit())
+    }
+
+    pub(crate) fn remove_play_with_gate<F>(
+        &self,
+        scope: NotebookScope<'_>,
+        source: &str,
+        commit_gate: F,
+    ) -> Result<bool, NotebookError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    {
+        if !source
+            .strip_prefix("play-")
+            .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+        {
+            return Err(NotebookError::Invalid);
+        }
+        self.update_with_gate(
+            scope,
+            false,
+            |shelf| {
+                let before = shelf.turns.len() + shelf.entries.len();
+                shelf.turns.retain(|t| t.source != source);
+                shelf
+                    .entries
+                    .retain(|e| e.kind != NotebookKind::Listening || e.source != source);
+                before > shelf.turns.len() + shelf.entries.len()
+            },
+            commit_gate,
+        )
+    }
+
+    /// Removes all personal sources under this bound profile, including raw turns.
+    pub(crate) fn forget_person(&self, person: &str) -> Result<(), NotebookError> {
+        self.update(NotebookScope::Personal(person), false, |shelf| {
+            *shelf = Shelf::default()
+        })
+    }
+
     pub fn forget(&self, scope: NotebookScope<'_>, alias: &str) -> Result<usize, NotebookError> {
-        self.update(scope, false, |shelf| remove(shelf, alias))?
+        self.forget_with_gate(scope, alias, |commit| commit())
+    }
+
+    pub(crate) fn forget_with_gate<F>(
+        &self,
+        scope: NotebookScope<'_>,
+        alias: &str,
+        commit_gate: F,
+    ) -> Result<usize, NotebookError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    {
+        self.update_with_gate(scope, false, |shelf| remove(shelf, alias), commit_gate)?
     }
 
     pub fn correct(
@@ -160,14 +330,32 @@ impl Notebook {
         alias: &str,
         replacement: NotebookEntry,
     ) -> Result<bool, NotebookError> {
+        self.correct_with_gate(scope, alias, replacement, |commit| commit())
+    }
+
+    pub(crate) fn correct_with_gate<F>(
+        &self,
+        scope: NotebookScope<'_>,
+        alias: &str,
+        replacement: NotebookEntry,
+        commit_gate: F,
+    ) -> Result<bool, NotebookError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    {
         validate_entry(&replacement)?;
-        self.update(scope, false, |shelf| {
-            let existed = remove(shelf, alias)? != 0;
-            if existed {
-                insert(shelf, replacement);
-            }
-            Ok(existed)
-        })?
+        self.update_with_gate(
+            scope,
+            false,
+            |shelf| {
+                let existed = remove(shelf, alias)? != 0;
+                if existed {
+                    insert(shelf, replacement);
+                }
+                Ok(existed)
+            },
+            commit_gate,
+        )?
     }
 
     pub fn record_turn(
@@ -175,23 +363,40 @@ impl Notebook {
         scope: NotebookScope<'_>,
         turn: NotebookTurn,
     ) -> Result<(), NotebookError> {
+        self.record_turn_with_gate(scope, turn, |commit| commit())
+    }
+
+    pub(crate) fn record_turn_with_gate<F>(
+        &self,
+        scope: NotebookScope<'_>,
+        turn: NotebookTurn,
+        commit_gate: F,
+    ) -> Result<(), NotebookError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    {
         validate_turn(&turn)?;
-        self.update(scope, true, |shelf| {
-            if let Some(previous) = shelf
-                .turns
-                .iter()
-                .find(|previous| previous.source == turn.source)
-            {
-                return if previous.text == turn.text {
-                    Ok(())
-                } else {
-                    Err(NotebookError::Invalid)
-                };
-            }
-            shelf.turns.insert(0, turn);
-            shelf.turns.truncate(RECENT_TURNS + LONGER_TURNS);
-            Ok(())
-        })?
+        self.update_with_gate(
+            scope,
+            true,
+            |shelf| {
+                if let Some(previous) = shelf
+                    .turns
+                    .iter()
+                    .find(|previous| previous.source == turn.source)
+                {
+                    return if previous.text == turn.text {
+                        Ok(())
+                    } else {
+                        Err(NotebookError::Invalid)
+                    };
+                }
+                shelf.turns.insert(0, turn);
+                shelf.turns.truncate(RECENT_TURNS + LONGER_TURNS);
+                Ok(())
+            },
+            commit_gate,
+        )?
     }
 
     pub fn windows(&self, scope: NotebookScope<'_>) -> Result<TurnWindows, NotebookError> {
@@ -272,6 +477,19 @@ impl Notebook {
         create: bool,
         operation: impl FnOnce(&mut Shelf) -> T,
     ) -> Result<T, NotebookError> {
+        self.update_with_gate(scope, create, operation, |commit| commit())
+    }
+
+    fn update_with_gate<T, F>(
+        &self,
+        scope: NotebookScope<'_>,
+        create: bool,
+        operation: impl FnOnce(&mut Shelf) -> T,
+        commit_gate: F,
+    ) -> Result<T, NotebookError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    {
         let _transaction = TRANSACTION.lock().map_err(|_| NotebookError::Invalid)?;
         let mut store = load(&self.path)?;
         let shelf = match scope {
@@ -280,7 +498,9 @@ impl Notebook {
                 validate_person(person)?;
                 if !store.personal.contains_key(person) {
                     if !create {
-                        return Ok(operation(&mut Shelf::default()));
+                        let result = operation(&mut Shelf::default());
+                        commit_gate(&mut || Ok(()))?;
+                        return Ok(result);
                     }
                     if store.personal.len() >= MAX_PEOPLE {
                         return Err(NotebookError::Full);
@@ -292,12 +512,15 @@ impl Notebook {
         let before = shelf.clone();
         let result = operation(shelf);
         if before != *shelf {
-            if let NotebookScope::Personal(person) = scope {
-                if shelf.entries.is_empty() && shelf.turns.is_empty() {
-                    store.personal.remove(person);
-                }
+            if let NotebookScope::Personal(person) = scope
+                && shelf.entries.is_empty()
+                && shelf.turns.is_empty()
+            {
+                store.personal.remove(person);
             }
-            persist(&self.path, &store)?;
+            persist_with_gate(&self.path, &store, commit_gate)?;
+        } else {
+            commit_gate(&mut || Ok(()))?;
         }
         Ok(result)
     }
@@ -364,7 +587,7 @@ fn remove(shelf: &mut Shelf, alias: &str) -> Result<usize, NotebookError> {
     Ok(original_len - shelf.entries.len() + before_turns - shelf.turns.len())
 }
 
-fn alias_key(value: &str) -> String {
+pub(crate) fn alias_key(value: &str) -> String {
     value
         .chars()
         .filter(|ch| !matches!(*ch, '\u{0591}'..='\u{05bd}' | '\u{05bf}' | '\u{05c1}'..='\u{05c2}' | '\u{05c4}'..='\u{05c5}' | '\u{05c7}'))
@@ -406,7 +629,7 @@ fn validate_summary(summary: &str) -> Result<(), NotebookError> {
     Ok(())
 }
 
-fn validate_entry(entry: &NotebookEntry) -> Result<(), NotebookError> {
+pub(crate) fn validate_entry(entry: &NotebookEntry) -> Result<(), NotebookError> {
     validate_summary(&entry.summary_he)?;
     validate_text(&entry.source, SOURCE_CHARS)?;
     if entry.aliases.is_empty() || entry.aliases.len() > ALIAS_COUNT {
@@ -530,18 +753,22 @@ fn check_file(metadata: &fs::Metadata) -> Result<(), NotebookError> {
     Ok(())
 }
 
-fn persist(path: &Path, store: &Store) -> Result<(), NotebookError> {
+fn persist_with_gate<F>(path: &Path, store: &Store, commit_gate: F) -> Result<(), NotebookError>
+where
+    F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+{
     let bytes = serde_json::to_vec(store).map_err(|_| NotebookError::Invalid)?;
     if bytes.len() > MAX_FILE_BYTES {
         return Err(NotebookError::Full);
     }
-    write_file_atomic_durable(path, &bytes, 0o600)?;
+    write_file_atomic_durable_with_commit_gate(path, &bytes, 0o600, commit_gate)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::write_file_atomic_durable;
 
     const ALPHA: NotebookScope<'_> = NotebookScope::Personal("profile-alpha");
     const BETA: NotebookScope<'_> = NotebookScope::Personal("profile-beta");
@@ -562,6 +789,65 @@ mod tests {
             source: source.into(),
             unix_time: 1,
         }
+    }
+
+    #[test]
+    fn delayed_proposal_cannot_restore_a_forgotten_turn_or_overwrite_a_correction() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = Notebook::open(&dir.path().join("notes")).unwrap();
+        let proposal = entry(NotebookKind::Fact, &["blanket"], "ref-1");
+        book.record_turn(ALPHA, turn("picnic blanket", "ref-1"))
+            .unwrap();
+        assert!(book.record_proposal(ALPHA, proposal.clone()).unwrap());
+        assert!(!book.record_proposal(BETA, proposal.clone()).unwrap());
+        book.correct(
+            ALPHA,
+            "blanket",
+            entry(NotebookKind::Fact, &["blanket"], "ref-2"),
+        )
+        .unwrap();
+        assert!(!book.record_proposal(ALPHA, proposal.clone()).unwrap());
+        book.forget(ALPHA, "blanket").unwrap();
+        assert!(!book.record_proposal(ALPHA, proposal).unwrap());
+    }
+
+    #[test]
+    fn dated_plays_preserve_repeated_requests_and_exclude_private_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = Notebook::open(&dir.path().join("notes")).unwrap();
+        let today = chrono::Local::now();
+        let yesterday = today - chrono::Duration::days(1);
+        let mut source_ids = Vec::new();
+        for when in [yesterday, today] {
+            let source = format!("play-{}", uuid::Uuid::new_v4());
+            let mut e = entry(NotebookKind::Listening, &["Blue Wave Band"], &source);
+            e.summary_he = "הושמע השיר Blue Wave — Band".into();
+            e.unix_time = when.timestamp();
+            book.record(ALPHA, e).unwrap();
+            source_ids.push(source);
+        }
+        book.record_turn(
+            ALPHA,
+            turn("Private comment about Blue Wave", "private-turn"),
+        )
+        .unwrap();
+        let old = book
+            .plays(ALPHA, &["Blue Wave".into()], Some(yesterday.date_naive()))
+            .unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].source, source_ids[0]);
+        assert!(book.plays(BETA, &[], None).unwrap().is_empty());
+        assert!(book.remove_play(ALPHA, "private-turn").is_err());
+        assert!(!book.remove_play(BETA, &source_ids[0]).unwrap());
+        assert!(book.remove_play(ALPHA, &source_ids[0]).unwrap());
+        assert_eq!(
+            book.plays(ALPHA, &[], None).unwrap()[0].source,
+            source_ids[1]
+        );
+        assert_eq!(
+            book.windows(ALPHA).unwrap().recent[0].source,
+            "private-turn"
+        );
     }
 
     #[test]

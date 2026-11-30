@@ -51,8 +51,6 @@ const TRACKED_ROOT_FILES: &[&str] = &[
     "settings.json",
     "settings.toml",
     "timers.json",
-    crate::speaker_profiles::SPEAKER_PROFILES_FILE,
-    crate::voice_memory::NOTEBOOK_FILE,
     "alarms.json",
     "ha-setup.json",
     "ha-auth.json",
@@ -263,6 +261,21 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
 /// Atomically write `bytes` to `path` with `write_all` -> `sync_all` -> `mode` -> `rename` ->
 /// parent-directory `sync_all`.
 pub fn write_file_atomic_durable(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    write_file_atomic_durable_with_commit_gate(path, bytes, mode, |commit| commit())
+}
+
+/// Atomically write `bytes` to `path`, invoking `commit_gate` around the final `fs::rename`
+/// after the temp file is written, synced, and chmodded. If `commit_gate` returns an error or
+/// declines to run the commit closure, the temp file is deleted and `path` is untouched.
+pub(crate) fn write_file_atomic_durable_with_commit_gate<F>(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    commit_gate: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+{
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -295,7 +308,19 @@ pub fn write_file_atomic_durable(path: &Path, bytes: &[u8], mode: u32) -> io::Re
     #[cfg(not(unix))]
     let _ = mode;
 
-    fs::rename(&tmp, path)?;
+    let mut committed = false;
+    let mut do_commit = || -> io::Result<()> {
+        fs::rename(&tmp, path)?;
+        committed = true;
+        Ok(())
+    };
+    commit_gate(&mut do_commit)?;
+    if !committed {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "atomic write commit gate declined commit",
+        ));
+    }
     guard.disarm();
     sync_parent_dir(path)?;
     Ok(())
@@ -855,6 +880,9 @@ fn validate_archive_rel_path(path: &Path, is_dir: bool) -> Result<String, String
     if is_disposable_filename(last_name)
         || state_rel == RECOVERY_KEY_FILE
         || state_rel == BACKUP_META_FILE
+        || state_rel == crate::speaker_profiles::SPEAKER_PROFILES_FILE
+        || state_rel == crate::voice_memory::NOTEBOOK_FILE
+        || state_rel == crate::voice_memory::CONSENT_FILE
     {
         return Err(format!("forbidden file in backup archive: {normalized}"));
     }
@@ -1207,10 +1235,13 @@ mod tests {
         assert!(!dst_dir.path().join("settings.json.bak").exists());
         assert!(!dst_dir.path().join("settings.json.tmp").exists());
         assert!(!dst_dir.path().join("backup-recovery.key").exists());
-        for file in ["speaker-profiles.json", "voice-notebook.json"] {
-            assert_eq!(fs::read(dst_dir.path().join(file)).unwrap(), b"sample");
+        for file in [
+            "speaker-profiles.json",
+            "voice-notebook.json",
+            "voice-learning-consent",
+        ] {
+            assert!(!dst_dir.path().join(file).exists());
         }
-        assert!(!dst_dir.path().join("voice-learning-consent").exists());
 
         let restored_conn = Connection::open(dst_dir.path().join("cameras.db")).unwrap();
         let name: String = restored_conn
@@ -1420,5 +1451,73 @@ mod tests {
         write_file_atomic_durable_with_bak(&path, br#"{"v":2}"#, 0o600).unwrap();
         assert_eq!(fs::read(&path).unwrap(), br#"{"v":2}"#);
         assert_eq!(fs::read(&bak).unwrap(), br#"{"v":1}"#);
+    }
+
+    #[test]
+    fn voice_memory_stores_are_excluded_from_export_and_rejected_on_restore() {
+        let src = tempdir().unwrap();
+        let key = ensure_recovery_key(src.path()).unwrap();
+        let key_bytes = decode_recovery_key(&key).unwrap();
+        fs::write(src.path().join("settings.json"), br#"{"volume":45}"#).unwrap();
+        write_file_atomic_durable(
+            &src.path().join(crate::speaker_profiles::SPEAKER_PROFILES_FILE),
+            br#"{"version":2,"model":"test","profiles":[]}"#,
+            0o600,
+        )
+        .unwrap();
+        write_file_atomic_durable(
+            &src.path().join(crate::voice_memory::NOTEBOOK_FILE),
+            br#"{"version":1,"household":{"entries":[],"turns":[]},"personal":{}}"#,
+            0o600,
+        )
+        .unwrap();
+        write_file_atomic_durable(&src.path().join("voice-learning-consent"), b"enabled", 0o600)
+            .unwrap();
+
+        let exported = export_encrypted_backup(src.path(), &BackupOptions::default()).unwrap();
+        assert_eq!(
+            exported.file_count, 1,
+            "shared backup must only include settings.json, never speaker profiles or voice notebook"
+        );
+
+        let dst = tempdir().unwrap();
+        restore_encrypted_backup(dst.path(), &exported.bytes, &key, None).unwrap();
+        assert!(dst.path().join("settings.json").exists());
+        assert!(!dst.path().join(crate::speaker_profiles::SPEAKER_PROFILES_FILE).exists());
+        assert!(!dst.path().join(crate::voice_memory::NOTEBOOK_FILE).exists());
+        assert!(!dst.path().join("voice-learning-consent").exists());
+
+        for forbidden in [
+            crate::speaker_profiles::SPEAKER_PROFILES_FILE,
+            crate::voice_memory::NOTEBOOK_FILE,
+            "voice-learning-consent",
+        ] {
+            let rel = format!("state/{forbidden}");
+            let payload = b"forged-private-state";
+            let manifest = serde_json::to_vec(&BackupManifest {
+                format_version: 1,
+                created_at_unix: 100,
+                include_packs: false,
+                content_etag: "abc".into(),
+                files: vec![ManifestFileEntry {
+                    path: rel.clone(),
+                    size: payload.len() as u64,
+                    sha256: sha256_hex(payload),
+                }],
+            })
+            .unwrap();
+            let forged = build_custom_encrypted_archive(
+                &key_bytes,
+                &[
+                    ("manifest.json", tar::EntryType::Regular, &manifest, None),
+                    (&rel, tar::EntryType::Regular, payload, None),
+                ],
+            );
+            assert!(
+                restore_encrypted_backup(dst.path(), &forged, &key, None).is_err(),
+                "restore must reject forged archive containing {rel}"
+            );
+            assert!(!dst.path().join(forbidden).exists());
+        }
     }
 }

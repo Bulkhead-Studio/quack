@@ -113,8 +113,8 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "properties": {
                     "action": { "type": "string", "enum": ["play", "replay", "different", "close", "create"] },
                     "subject": { "type": "string", "description": "Subject in English, e.g. duck." },
-                    "qualifier": { "type": "string", "description": "Variation." },
-                    "lang": { "type": "string", "description": "ISO language tag." }
+                    "qualifier": { "type": "string" },
+                    "lang": { "type": "string" }
                 },
                 "required": ["action"]
             })),
@@ -122,13 +122,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("music")
-            .with_description("Play or control music playback and synced lyrics.")
+            .with_description("Use discover for general music requests; play for a named song, artist or playlist.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["play", "pause", "resume", "next", "previous", "stop", "lyrics"] },
-                    "query": { "type": "string", "description": "Song/artist/playlist, or show/hide for lyrics." },
-                    "provider": { "type": "string", "description": "spotify, youtube_music, apple_music, youtube." }
+                    "action": { "type": "string", "enum": ["play", "discover", "pause", "resume", "next", "previous", "stop", "lyrics"] },
+                    "query": { "type": "string", "description": "Search or show/hide lyrics." },
+                    "provider": { "type": "string" }
                 },
                 "required": ["action"]
             })),
@@ -141,7 +141,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "close"] },
-                    "query": { "type": "string", "description": "Query or topic." }
+                    "query": { "type": "string" }
                 },
                 "required": ["action"]
             })),
@@ -149,12 +149,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("cameras")
-            .with_description("Open, focus, mute/unmute, or close live cameras.")
+            .with_description("Control live cameras.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["show", "open", "mute", "unmute", "close"] },
-                    "camera": { "type": "string", "description": "Camera name/ID." },
+                    "camera": { "type": "string" },
                     "layout": { "type": "integer", "description": "Tile count 1-4." }
                 },
                 "required": ["action"]
@@ -163,7 +163,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("photos")
-            .with_description("Control ambient photo screensaver and albums.")
+            .with_description("Control photo screensaver.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -183,10 +183,10 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["set", "scene", "list", "get"] },
-                        "entity_id": { "type": "string", "description": "e.g. light.kitchen" },
+                        "entity_id": { "type": "string" },
                         "command": { "type": "string", "description": "on, off, toggle, set_temperature, set_percentage, set_position, set_hvac_mode." },
-                        "value": { "type": "string", "description": "e.g. brightness, temperature, mode" },
-                        "scene": { "type": "string", "description": "Scene ID." }
+                        "value": { "type": "string" },
+                        "scene": { "type": "string" }
                     },
                     "required": ["action"]
                 })),
@@ -195,13 +195,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("timer")
-            .with_description("Set, list, or cancel local kitchen timers.")
+            .with_description("Manage kitchen timers.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["set", "list", "cancel"] },
-                    "duration_secs": { "type": "integer", "description": "Duration in seconds." },
-                    "label": { "type": "string", "description": "Label." },
+                    "duration_secs": { "type": "integer" },
+                    "label": { "type": "string" },
                     "id": { "type": "string", "description": "Timer ID or label." }
                 },
                 "required": ["action"]
@@ -240,7 +240,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("weather")
-            .with_description("Get or show weather for Home or any world city, or pin/reset Home location.")
+            .with_description("Weather here or in another city.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -252,19 +252,19 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("media_stop")
-            .with_description("Stop active audio, sound, music, or YouTube playback.")
+            .with_description("Stop current playback.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("clock_now")
-            .with_description("Get current local date, time, and weekday.")
+            .with_description("Local date and time.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("calendar_next")
-            .with_description("Read next upcoming calendar event.")
+            .with_description("Next calendar event.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
@@ -275,7 +275,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "cancel"] },
-                    "job_id": { "type": "string", "description": "Job ID." }
+                    "job_id": { "type": "string" }
                 },
                 "required": ["action"]
             })),
@@ -314,7 +314,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                             "value": { "type": "string" }
                         }
                     },
-                    "round_id": { "type": "integer", "description": "Round ID." }
+                    "round_id": { "type": "integer" }
                 },
                 "required": ["command"]
             })),
@@ -354,7 +354,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
-    if runtime.ctx.voice_memory.enabled() {
+    if runtime.ctx.voice_memory.room_listening() {
         defs.push(crate::voice_memory::definition());
     }
     defs
@@ -444,10 +444,13 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             let obj = as_object_clean(args)?;
             let action = require_action(&obj, "music")?;
             match action.as_str() {
-                "play" => {
+                "play" | "discover" => {
                     let mut out = Map::new();
                     copy_opt_str(&mut out, &obj, "query");
                     copy_opt_str(&mut out, &obj, "provider");
+                    if action == "discover" {
+                        out.insert("discover".into(), Value::Bool(true));
+                    }
                     Ok(("music.play".into(), Value::Object(out)))
                 }
                 "pause" | "resume" | "next" | "previous" | "stop" => {
@@ -1028,6 +1031,54 @@ mod tests {
         for bad in [json!({"action":"set","value":101}), json!({"action":"adjust","value":-11})] {
             assert!(!runtime.invoke(CallerPrincipal::FamilyVoice, "speaker.volume", bad).await.ok);
         }
+    }
+
+    #[test]
+    fn music_discovery_routes_separately_from_explicit_play() {
+        let (tool, discovery) = resolve_voice_facade_call(
+            "music",
+            json!({
+                "action": "discover",
+                "provider": "spotify",
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "music.play");
+        assert_eq!(
+            discovery,
+            json!({ "provider": "spotify", "discover": true })
+        );
+
+        let (tool, explicit) = resolve_voice_facade_call(
+            "music",
+            json!({
+                "action": "play",
+                "query": "Exact track",
+                "discover": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "music.play");
+        assert_eq!(explicit, json!({ "query": "Exact track" }));
+    }
+
+    #[test]
+    fn opted_in_voice_memory_stays_within_wire_budget() {
+        let dir = tempdir().unwrap();
+        crate::backup::write_file_atomic_durable(
+            &dir.path().join("runtime/voice-learning-consent"),
+            b"enabled",
+            0o600,
+        )
+        .unwrap();
+        let rt = build_full_test_runtime(dir.path());
+        let defs = voice_facade_tool_definitions(&rt);
+        assert!(defs.iter().any(|d| d.name == "memory"));
+        let bytes = measure_tool_definitions(&defs).schema_bytes;
+        assert!(
+            bytes <= MAX_FACADE_SCHEMA_BYTES,
+            "consented household sent {bytes} schema bytes"
+        );
     }
 
     #[test]

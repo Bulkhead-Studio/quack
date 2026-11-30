@@ -1826,7 +1826,7 @@ async fn handle_get_state(
             "wake": wake.output,
             "auth": auth,
             "paired_devices": paired_devices,
-            "voice_memory": voice_memory.unwrap_or_else(|_| json!({ "enabled": false, "available": false, "consent": "idle", "private_request": null })),
+            "voice_memory": voice_memory.unwrap_or_else(|_| json!({ "enabled": false, "room_listening": false, "available": false, "consent": "idle", "private_request": null })),
             "family": {
                 "unit_id": fl.unit_id(),
                 "unit_name": fl.unit_name(),
@@ -1842,18 +1842,20 @@ async fn handle_get_state(
 
 fn voice_memory_status(runtime: &QuackRuntime, principal: &str) -> Value {
     let memory = &runtime.ctx.voice_memory;
-    json!({ "enabled": memory.enabled(), "available": memory.available(), "consent": memory.consent_status(principal), "private_request": memory.private_request(principal) })
+    json!({ "enabled": memory.enabled(), "room_listening": memory.room_listening(), "available": memory.available(), "consent": memory.consent_status(principal), "private_request": memory.private_request(principal) })
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum VoiceMemoryAction {
     Enable,
+    Room,
     Pause,
     Erase,
     Arm,
     Confirm,
     Cancel,
+    ForgetMe,
     AllowPrivate,
     DenyPrivate,
 }
@@ -1926,6 +1928,12 @@ async fn handle_voice_memory(
                     "This memory request is unavailable or expired.",
                 ))?;
             }
+            VoiceMemoryAction::ForgetMe => {
+                memory.consent_step(&principal, "forget_me").map_err(|_| (
+                    "503 Service Unavailable",
+                    "Couldn't forget personal voice memory on this display. Try again.",
+                ))?;
+            }
             VoiceMemoryAction::Arm | VoiceMemoryAction::Confirm | VoiceMemoryAction::Cancel => {
                 let action = match change.action {
                     VoiceMemoryAction::Arm => "arm",
@@ -1937,9 +1945,10 @@ async fn handle_voice_memory(
                     "Voice learning couldn't continue. Check its status and try again.",
                 ))?;
             }
-            VoiceMemoryAction::Enable | VoiceMemoryAction::Pause | VoiceMemoryAction::Erase => {
+            VoiceMemoryAction::Enable | VoiceMemoryAction::Room | VoiceMemoryAction::Pause | VoiceMemoryAction::Erase => {
                 let action = match change.action {
                     VoiceMemoryAction::Enable => "enable",
+                    VoiceMemoryAction::Room => "room",
                     VoiceMemoryAction::Pause => "pause",
                     _ => "erase",
                 };
@@ -5109,6 +5118,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status().as_u16(), 401);
+        let unpaired = client
+            .post(&endpoint)
+            .json(&json!({ "action": "forget_me" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unpaired.status().as_u16(), 401);
         let response = client
             .get(format!("{base}/api/state"))
             .send()
@@ -5137,6 +5153,8 @@ mod tests {
         for invalid in [
             json!({ "action": "download" }),
             json!({ "action": "enable", "person": "untrusted" }),
+            json!({ "action": "forget_me", "profile": "untrusted" }),
+            json!({ "action": "forget_me", "request": "e8d75a2a-88dd-4c91-9376-154d5a5744a1" }),
             json!({ "action": "allow_private" }),
             json!({ "action": "deny_private", "request": "untrusted" }),
             json!({}),
@@ -5165,6 +5183,7 @@ mod tests {
             snapshot["voice_memory"],
             json!({
                 "enabled": false,
+                "room_listening": false,
                 "available": runtime.ctx.voice_memory.available(),
                 "consent": "idle",
                 "private_request": null,
@@ -5182,6 +5201,54 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status().as_u16(), 409);
         }
+
+        let response = post()
+            .json(&json!({ "action": "room" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({
+                "enabled": false,
+                "room_listening": true,
+                "available": runtime.ctx.voice_memory.available(),
+                "consent": "idle",
+                "private_request": null,
+            })
+        );
+        let response = client
+            .get(&endpoint)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["room_listening"],
+            true
+        );
+        let response = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["voice_memory"]["room_listening"],
+            true
+        );
+        let response = post()
+            .json(&json!({ "action": "pause" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["room_listening"],
+            false
+        );
 
         let notebook_path = dir
             .path()
@@ -5206,7 +5273,9 @@ mod tests {
             .unwrap();
         if runtime.ctx.voice_memory.available() {
             assert_eq!(response.status().as_u16(), 200);
-            assert_eq!(response.json::<Value>().await.unwrap()["enabled"], true);
+            let status = response.json::<Value>().await.unwrap();
+            assert_eq!(status["enabled"], true);
+            assert_eq!(status["room_listening"], true);
             let response = post()
                 .json(&json!({ "action": "arm" }))
                 .send()
@@ -5284,6 +5353,33 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(replay.status().as_u16(), 409);
+
+            let request = runtime.ctx.voice_memory.fixture_private_request(&principal);
+            let response = client
+                .post(&endpoint)
+                .bearer_auth(&other_token)
+                .json(&json!({ "action": "forget_me" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            let status = client
+                .get(&endpoint)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                status.json::<Value>().await.unwrap()["private_request"],
+                request
+            );
+            let response = post()
+                .json(&json!({ "action": "forget_me" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            assert!(response.json::<Value>().await.unwrap()["private_request"].is_null());
         } else {
             assert_eq!(response.status().as_u16(), 503);
             assert_eq!(
@@ -5293,7 +5389,7 @@ mod tests {
             assert!(!runtime.ctx.voice_memory.enabled());
         }
 
-        for action in ["pause", "erase"] {
+        for action in ["pause", "forget_me", "erase"] {
             let response = post()
                 .json(&json!({ "action": action }))
                 .send()
@@ -5302,9 +5398,9 @@ mod tests {
             assert_eq!(response.status().as_u16(), 200, "{action}");
             assert_eq!(
                 response.json::<Value>().await.unwrap(),
-                json!({ "enabled": false, "available": runtime.ctx.voice_memory.available(), "consent": "idle", "private_request": null })
+                json!({ "enabled": false, "room_listening": false, "available": runtime.ctx.voice_memory.available(), "consent": "idle", "private_request": null })
             );
-            assert_eq!(notebook_path.exists(), action == "pause");
+            assert_eq!(notebook_path.exists(), action != "erase");
         }
         assert!(!runtime.ctx.voice_memory.enabled());
         handle.shutdown();
@@ -5332,6 +5428,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(save_auth.status().as_u16(), 200);
+
+        // Seed voice-memory files in companion_state and confirm shared backups omit them.
+        for private_file in [
+            crate::speaker_profiles::SPEAKER_PROFILES_FILE,
+            crate::voice_memory::NOTEBOOK_FILE,
+            "voice-learning-consent",
+        ] {
+            crate::backup::write_file_atomic_durable(
+                &dir.path().join("companion_state").join(private_file),
+                b"private-voice-state",
+                0o600,
+            )
+            .unwrap();
+        }
 
         // Fetch recovery key.
         let key_resp = client
@@ -5361,6 +5471,7 @@ mod tests {
             .unwrap();
         assert_eq!(dl.status().as_u16(), 200);
         let archive = dl.bytes().await.unwrap();
+        let dl_bytes = archive.clone();
         assert_eq!(&archive[..4], b"QBK1");
 
         // Status reflects initialized key and tracked files.
@@ -5413,6 +5524,26 @@ mod tests {
         assert!(ai_auth_path.exists());
         let restored_auth = std::fs::read_to_string(&ai_auth_path).unwrap();
         assert!(restored_auth.contains(&secret_val));
+
+        // Verify downloaded shared backup never included voice profiles, notebook, or consent.
+        let clean_restore = tempdir().unwrap();
+        crate::backup::restore_encrypted_backup(
+            clean_restore.path(),
+            &dl_bytes,
+            &recovery_key,
+            None,
+        )
+        .unwrap();
+        for private_file in [
+            crate::speaker_profiles::SPEAKER_PROFILES_FILE,
+            crate::voice_memory::NOTEBOOK_FILE,
+            "voice-learning-consent",
+        ] {
+            assert!(
+                !clean_restore.path().join(private_file).exists(),
+                "shared HTTP backup must not export {private_file}"
+            );
+        }
 
         handle.shutdown();
     }
