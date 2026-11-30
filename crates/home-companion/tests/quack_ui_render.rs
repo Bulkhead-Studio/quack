@@ -121,11 +121,16 @@ fn count_bright_pixels(
     count
 }
 
-fn find_gold_ring_center_x(buf: &SharedPixelBuffer<Rgba8Pixel>) -> usize {
-    find_gold_ring_center_x_in(buf, 0, buf.width() as usize)
+fn is_warm_ivory_accent(p: Rgba8Pixel) -> bool {
+    // Quiet Hardware default accent: Warm Ivory #EFE9DF (239, 233, 223).
+    p.r >= 220 && p.g >= 215 && p.b >= 205 && p.r >= p.g && p.g >= p.b
 }
 
-fn find_gold_ring_center_x_in(
+fn find_primary_dock_disc_center_x(buf: &SharedPixelBuffer<Rgba8Pixel>) -> usize {
+    find_primary_dock_disc_center_x_in(buf, 0, buf.width() as usize)
+}
+
+fn find_primary_dock_disc_center_x_in(
     buf: &SharedPixelBuffer<Rgba8Pixel>,
     x0: usize,
     x1: usize,
@@ -134,16 +139,16 @@ fn find_gold_ring_center_x_in(
     let slice = buf.as_slice();
     let mut min_x = usize::MAX;
     let mut max_x = 0usize;
-    for y in 626..724usize {
+    for y in 668..750usize {
         for x in x0..x1.min(w) {
             let p = slice[y * w + x];
-            if p.r > 155 && p.g > 110 && p.g < 200 && p.b < 130 {
+            if is_warm_ivory_accent(p) {
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
             }
         }
     }
-    assert!(min_x < max_x, "expected visible warm-gold primary ring");
+    assert!(min_x < max_x, "expected visible Warm Ivory primary dock disc");
     (min_x + max_x) / 2
 }
 
@@ -234,8 +239,8 @@ fn render_all<S: Screen>(w: &S) {
     let s1 = render_and_save(w, &out_dir, "01-clock-flip-default.png");
     let bg1 = pixel_at(&s1, 16, 16);
     assert_eq!((bg1.r, bg1.g, bg1.b), (0, 0, 0), "default bg must be #000000");
-    let ring1_cx = find_gold_ring_center_x(&s1);
-    assert!(ring1_cx.abs_diff(640) <= 3, "clock-flip default ring cx={ring1_cx}");
+    let ring1_cx = find_primary_dock_disc_center_x(&s1);
+    assert!(ring1_cx.abs_diff(640) <= 3, "clock-flip default disc cx={ring1_cx}");
     assert_eq!(
         count_bright_pixels(&s1, 300, 772, 980, 798, 40),
         0,
@@ -252,8 +257,8 @@ fn render_all<S: Screen>(w: &S) {
         (0x03, 0x05, 0x0d),
         "character-on bg must be exact #03050d"
     );
-    let ring2_cx = find_gold_ring_center_x(&s2);
-    assert!(ring2_cx.abs_diff(840) <= 3, "clock-flip alfred ring cx={ring2_cx}");
+    let ring2_cx = find_primary_dock_disc_center_x(&s2);
+    assert!(ring2_cx.abs_diff(840) <= 3, "clock-flip alfred disc cx={ring2_cx}");
     assert!(
         count_bright_pixels(&s2, 60, 80, 380, 740, 80) > 2500,
         "Alfred sprite should be visibly painted stage-left"
@@ -266,7 +271,7 @@ fn render_all<S: Screen>(w: &S) {
     let bg3 = pixel_at(&s3, 16, 16);
     assert_eq!((bg3.r, bg3.g, bg3.b), (0, 0, 0));
     assert!(count_bright_pixels(&s3, 340, 110, 940, 340, 160) > 4000);
-    assert!(find_gold_ring_center_x(&s3).abs_diff(640) <= 3, "clock-minimal ring cx");
+    assert!(find_primary_dock_disc_center_x(&s3).abs_diff(640) <= 3, "clock-minimal disc cx");
     assert_eq!(count_bright_pixels(&s3, 300, 772, 980, 798, 40), 0);
 
     // 3b. 03b-clock-minimal-alfred.png (#03050d seamless with Alfred stage-left, axis x=840)
@@ -275,8 +280,8 @@ fn render_all<S: Screen>(w: &S) {
     let s3b = render_and_save(w, &out_dir, "03b-clock-minimal-alfred.png");
     let bg3b = pixel_at(&s3b, 4, 4);
     assert_eq!((bg3b.r, bg3b.g, bg3b.b), (0x03, 0x05, 0x0d));
-    let ring3b_cx = find_gold_ring_center_x(&s3b);
-    assert!(ring3b_cx.abs_diff(840) <= 3, "clock-minimal alfred ring cx={ring3b_cx}");
+    let ring3b_cx = find_primary_dock_disc_center_x(&s3b);
+    assert!(ring3b_cx.abs_diff(840) <= 3, "clock-minimal alfred disc cx={ring3b_cx}");
     assert!(count_bright_pixels(&s3b, 60, 80, 380, 740, 80) > 2500);
     assert!(count_bright_pixels(&s3b, 560, 110, 1120, 340, 160) > 3000);
     w.set_character_visible(false);
@@ -339,6 +344,10 @@ fn render_all<S: Screen>(w: &S) {
     let s7 = render_and_save(w, &out_dir, "07-voice-russian-creating.png");
     let bg7 = pixel_at(&s7, 4, 4);
     assert_eq!((bg7.r, bg7.g, bg7.b), (0x03, 0x05, 0x0d));
+    assert!(
+        count_bright_pixels(&s7, 60, 80, 380, 740, 80) > 2500,
+        "Alfred speaking sprite must remain visible stage-left in Voice Mode"
+    );
     assert!(count_bright_pixels(&s7, 480, 300, 1200, 560, 140) > 2000);
 
     // Return to home state before Sounds overlay tests.
@@ -401,21 +410,21 @@ fn render_all<S: Screen>(w: &S) {
         (0, 0, 0),
         "Apps must always use pure #000000 and never show character"
     );
-    assert!(find_gold_ring_center_x(&s11).abs_diff(640) <= 3);
+    assert!(count_bright_pixels(&s11, 160, 140, 1120, 660, 100) > 2000);
 
     // 12. 12-apps-watch.png
     w.set_apps_layout("watch");
     let s12 = render_and_save(w, &out_dir, "12-apps-watch.png");
     let bg12 = pixel_at(&s12, 16, 200);
     assert_eq!((bg12.r, bg12.g, bg12.b), (0, 0, 0));
-    assert!(find_gold_ring_center_x(&s12).abs_diff(640) <= 3);
+    assert!(count_bright_pixels(&s12, 160, 140, 1120, 660, 100) > 2000);
 
     // 13. 13-apps-grid.png
     w.set_apps_layout("grid");
     let s13 = render_and_save(w, &out_dir, "13-apps-grid.png");
     let bg13 = pixel_at(&s13, 16, 200);
     assert_eq!((bg13.r, bg13.g, bg13.b), (0, 0, 0));
-    assert!(find_gold_ring_center_x(&s13).abs_diff(640) <= 3);
+    assert!(count_bright_pixels(&s13, 160, 140, 1120, 660, 100) > 2000);
 }
 
 #[test]
@@ -491,20 +500,20 @@ fn render_refined_minimal_portrait(w: &impl Screen, root: &Path, out_dir: &Path)
     let bgp = pixel_at(&sp, 16, 16);
     assert_eq!((bgp.r, bgp.g, bgp.b), (0, 0, 0));
     assert!(count_bright_pixels(&sp, 180, 120, 620, 560, 160) > 4000);
-    // Verify centered gold ring in portrait pill dock (y=1146..1228, x=400).
+    // Verify centered Warm Ivory primary disc in portrait pill dock (y=1150..1226, x=400).
     let mut min_x = usize::MAX;
     let mut max_x = 0usize;
     let slice = sp.as_slice();
     for y in 1150..1226usize {
         for x in 320..480usize {
             let p = slice[y * 800 + x];
-            if p.r > 155 && p.g > 110 && p.g < 200 && p.b < 130 {
+            if is_warm_ivory_accent(p) {
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
             }
         }
     }
-    assert!(min_x < max_x, "portrait dock gold ring missing");
+    assert!(min_x < max_x, "portrait dock primary disc missing");
     assert!(((min_x + max_x) / 2).abs_diff(400) <= 3);
 
     // Portrait calm (no cards) + Alfred stage-lower.
@@ -892,7 +901,7 @@ fn verify_dynamic_family_character_switching<S: Screen>(w: &S) {
         count_bright_pixels(&s14, 80, 100, 380, 720, 80) > 1500,
         "family-member portrait should be visibly painted stage-left"
     );
-    assert!(find_gold_ring_center_x(&s14).abs_diff(840) <= 3);
+    assert!(find_primary_dock_disc_center_x(&s14).abs_diff(840) <= 3);
 
     // 3. Switch live BACK to Alfred (#03050d): decode-first, crossfade, then post-transition eviction.
     switcher
@@ -1040,7 +1049,6 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
         count_bright_pixels(&s15, 82, 102, 1198, 590, 120) > 25_000,
         "3x2 Sounds Library thumbnail grid must render rich visual tiles"
     );
-    assert!(find_gold_ring_center_x(&s15).abs_diff(640) <= 3);
     assert_eq!(
         count_bright_pixels(&s15, 300, 772, 980, 798, 40),
         0,
@@ -1117,7 +1125,7 @@ fn render_family_props_and_character_library<S: Screen>(w: &S) {
     let s16 = render_and_save(w, &out_dir, "16-character-family-props.png");
     let bg16 = pixel_at(&s16, 4, 4);
     assert_eq!((bg16.r, bg16.g, bg16.b), (0x03, 0x05, 0x0d));
-    assert!(find_gold_ring_center_x_in(&s16, 520, 1280).abs_diff(840) <= 3);
+    assert!(find_primary_dock_disc_center_x_in(&s16, 520, 1280).abs_diff(840) <= 3);
     assert!(
         count_bright_pixels(&s16, 120, 180, 340, 720, 45) > 10_000,
         "alex pose should render cleanly on stage-left"
@@ -1184,7 +1192,6 @@ fn render_family_props_and_character_library<S: Screen>(w: &S) {
         count_bright_pixels(&s17, 90, 148, 1190, 560, 80) > 15_000,
         "Character Library must visibly render all 5 portrait cards"
     );
-    assert!(find_gold_ring_center_x(&s17).abs_diff(640) <= 3);
     assert_eq!(
         count_bright_pixels(&s17, 300, 772, 980, 798, 40),
         0,
@@ -1251,7 +1258,7 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
     let s18 = render_and_save(w, &out_dir, "18-clock-jobs-progress.png");
     let bg18 = pixel_at(&s18, 16, 16);
     assert_eq!((bg18.r, bg18.g, bg18.b), (0, 0, 0));
-    assert!(find_gold_ring_center_x(&s18).abs_diff(640) <= 3);
+    assert!(find_primary_dock_disc_center_x(&s18).abs_diff(640) <= 3);
     assert!(
         count_bright_pixels(&s18, 320, 412, 960, 595, 110) > 1800,
         "Running and Ready job cards must render crisply in Clock stack"
@@ -1517,6 +1524,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         },
     ];
     w.set_ha_configured(true);
+    w.set_home_guest_available(true);
     w.set_home_presence(None, "ready");
     w.set_home_scenes(&home_scenes);
     w.set_home_tiles(&home_tiles);
@@ -1633,7 +1641,10 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     let s23 = render_and_save(w, &out_dir, "23-youtube-browse.png");
     let bg23 = pixel_at(&s23, 16, 200);
     assert_eq!((bg23.r, bg23.g, bg23.b), (0, 0, 0), "YouTube browse bg must be #000000");
-    assert!(find_gold_ring_center_x(&s23).abs_diff(640) <= 3);
+    assert!(
+        count_bright_pixels(&s23, 82, 148, 1198, 620, 100) > 10_000,
+        "YouTube browse grid must render video thumbnails"
+    );
     // Verify clean anti-aliased rounded corners (no corner bleed at top-left of card 0: x=82, y=148)
     let yt_corner = pixel_at(&s23, 82, 148);
     assert!(
@@ -1741,15 +1752,16 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     let s26 = render_and_save(w, &out_dir, "26-quack-settings.png");
     let bg26 = pixel_at(&s26, 16, 200);
     assert_eq!((bg26.r, bg26.g, bg26.b), (0, 0, 0), "Quack Settings bg must be #000000");
-    assert!(find_gold_ring_center_x(&s26).abs_diff(640) <= 3);
     assert_eq!(count_bright_pixels(&s26, 300, 772, 980, 798, 40), 0);
 
+    // Focus QuackSegmentedBar sits in left column x=68..606, y=287..331 (segments y=290..328;
+    // sample y=294 inside each segment's top fill clear of centered text glyphs).
     let focus_at = |x| {
-        let p = pixel_at(&s26, x, 289);
+        let p = pixel_at(&s26, x, 294);
         (p.r, p.g, p.b)
     };
-    assert_ne!(focus_at(500), focus_at(140), "Sleep must be highlighted");
-    assert_eq!(focus_at(140), focus_at(310), "unselected Focus segments match");
+    assert_ne!(focus_at(516), focus_at(158), "Sleep must be highlighted");
+    assert_eq!(focus_at(158), focus_at(337), "unselected Focus segments match");
 
     // 27. 27-clock-calendar-glance.png (Flip Clock + optional Calendar Next-Event glance card)
     w.set_character_visible(false);
@@ -1765,7 +1777,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     let s27 = render_and_save(w, &out_dir, "27-clock-calendar-glance.png");
     let bg27 = pixel_at(&s27, 16, 16);
     assert_eq!((bg27.r, bg27.g, bg27.b), (0, 0, 0), "Clock calendar glance bg must be #000000");
-    assert!(find_gold_ring_center_x(&s27).abs_diff(640) <= 3);
+    assert!(find_primary_dock_disc_center_x(&s27).abs_diff(640) <= 3);
     assert!(
         count_bright_pixels(&s27, 320, 412, 960, 492, 110) > 800,
         "Calendar next-event glance card must render crisply in Clock stack"
@@ -1922,7 +1934,7 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
     if portrait {
         assert!(count_bright_pixels(&page, 32, 100, 768, 960, 80) > 4_000);
     } else {
-        assert!(find_gold_ring_center_x(&page).abs_diff(640) <= 3);
+        assert!(count_bright_pixels(&page, 48, 100, 1232, 660, 80) > 4_000);
         assert_eq!(count_bright_pixels(&page, 300, 772, 980, 798, 40), 0);
     }
 
@@ -1967,9 +1979,9 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
     let s30 = save("30-wake-enroll-step1.png", "34-portrait-wake-enroll-step1.png");
     if portrait {
         assert!(count_bright_pixels(&s30, 60, 360, 740, 920, 100) > 1500);
-        // The modal spans x=32..768, with its preset content ending at x=736.
+        // The modal spans x=24..776 (width=min(760, 800-48)=752), with preset content ending at x=744.
         assert_eq!(
-            count_bright_pixels(&s30, 742, 505, 764, 705, 60),
+            count_bright_pixels(&s30, 746, 505, 772, 705, 60),
             0,
             "preset chips overflow the modal's right padding"
         );

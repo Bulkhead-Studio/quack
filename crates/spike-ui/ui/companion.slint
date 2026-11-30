@@ -2708,12 +2708,14 @@ export component CompanionWindow inherits Window {
         interact(cmd, arg) => { root.quack-canvas-interact(cmd, arg); }
     }
 
-    // ---- Voice Mode: opaque zero-flash layer with fluid 60 fps sound waves on the unified desk axis,
+    // ---- Voice Mode: zero-flash layer with fluid 60 fps sound waves on the unified desk axis,
     // crisp RTL/LTR utterance and reply text, quiet hairline tool-result pill with Undo, and Stop button.
+    // Keep background transparent when character stage is active so stage-wrap and character-background
+    // remain seamlessly visible beside the desk column; keep opaque #000000 otherwise.
     voice-view := Rectangle {
         width: root.width;
         height: root.height;
-        background: #000000;
+        background: root.stage-active ? transparent : #000000;
         transform-scale: root.conversation ? 1.0 : 0.985;
         visible: root.conversation;
         animate transform-scale {
@@ -2871,6 +2873,7 @@ export component CompanionWindow inherits Window {
             y: 18px;
             icon: QuackIcons.person;
             active: root.character-visible;
+            still: root.is-night || root.still;
             clicked => {
                 root.request-character-visible(!root.character-visible);
             }

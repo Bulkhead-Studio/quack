@@ -62,10 +62,12 @@ fn test_portrait_timer_list_and_dialog_touch_targets() {
         .filter(|el| el["type"] == "TimerLine")
         .collect();
     assert!(!landscape_rows.is_empty());
+    // Quiet Hardware Timers page centers an 880px column inside the 32..1248 Flickable (x=200).
     assert!(
         landscape_rows
             .iter()
-            .all(|el| el["bounds"][0] == 424.0 && el["bounds"][2] == 808.0)
+            .all(|el| el["bounds"][0] == 200.0 && el["bounds"][2] == 880.0),
+        "unexpected landscape timer row bounds: {landscape_rows:?}"
     );
 
     app.call("display.orientation_set", json!({"mode": "portrait"}));
@@ -80,11 +82,16 @@ fn test_portrait_timer_list_and_dialog_touch_targets() {
     };
     let tree = app.ui.screen.qa_ui_tree().0;
     let elements = tree["elements"].as_array().unwrap();
-    let clock = elements
+    let header = elements
         .iter()
-        .find(|el| el["id"] == "PageHeader::clock-text")
-        .unwrap();
-    assert!(fits(clock), "portrait header clock outside viewport: {clock}");
+        .find(|el| el["type"] == "QuackPageHeader")
+        .expect("missing portrait QuackPageHeader on Timers page");
+    assert!(fits(header), "portrait page header outside viewport: {header}");
+    let new_timer = elements
+        .iter()
+        .find(|el| el["label"] == "New timer")
+        .expect("missing portrait New timer header action");
+    assert!(fits(new_timer), "portrait New timer action outside viewport: {new_timer}");
     let mut row_y = Vec::new();
     for row in elements.iter().filter(|el| el["type"] == "TimerLine") {
         assert!(fits(row), "portrait timer row outside viewport: {row}");
@@ -344,9 +351,9 @@ fn test_settings_focus_segments_select_each_mode() {
     let mut app = Appliance::new(false);
     app.app("settings");
     app.settle(ANIMATE);
-    // Focus card sits at left column x=100..608, bar y=266..312 (3 equal segments).
-    for (x, mode) in [(524.0, "sleep"), (355.0, "do_not_disturb"), (186.0, "off")] {
-        app.gesture(&[[x, 289.0]]);
+    // Focus QuackSegmentedBar sits in left column x=68..606, y=287..331 (segments y=290..328).
+    for (x, mode) in [(516.0, "sleep"), (337.0, "do_not_disturb"), (158.0, "off")] {
+        app.gesture(&[[x, 309.0]]);
         assert!(app.wait(Duration::from_secs(2), |a| {
             let snap = a.snap();
             snap["focus_mode"] == mode && snap["dnd"] == (mode != "off")
@@ -370,12 +377,12 @@ fn test_wake_enrollment_from_settings_in_both_orientations() {
     let timeout = Duration::from_secs(2);
     for (orientation, settings, record, chip, gutter, start, close) in [
         (
-            "landscape", [925.0, 392.0], [1170.0, 45.0], [816.0, 285.0],
-            [1006.0, 285.0], [888.0, 619.0], [986.0, 162.0],
+            "landscape", [943.0, 316.0], [1170.0, 45.0], [818.0, 309.0],
+            [1004.0, 309.0], [883.0, 621.0], [976.0, 162.0],
         ),
         (
-            "portrait", [400.0, 864.0], [690.0, 45.0], [572.0, 549.0],
-            [752.0, 549.0], [626.0, 859.0], [724.0, 402.0],
+            "portrait", [400.0, 710.0], [690.0, 45.0], [576.0, 549.0],
+            [760.0, 549.0], [639.0, 861.0], [732.0, 402.0],
         ),
     ] {
         app.call("display.orientation_set", json!({"mode": orientation}));
@@ -418,7 +425,7 @@ fn test_home_focus_changes_respect_a_local_override() {
 
     app.app("settings");
     app.settle(ANIMATE);
-    app.gesture(&[[186.0, 289.0]]);
+    app.gesture(&[[158.0, 309.0]]);
     assert!(app.wait(Duration::from_secs(2), |a| a.snap()["focus_mode"] == "off"));
 
     app.controller.runtime().ctx.attach_home(focus_fixture(" NIGHT ", "Refreshed Focus"));
@@ -811,8 +818,9 @@ fn test_home_climate_sheet_opens_controls_and_closes() {
         home.get_entity("climate.living_room")
     );
 
-    // Backdrop tap outside the centered modal dismisses the sheet cleanly.
-    app.gesture(&[[40.0, 400.0]]);
+    // Backdrop tap outside the centered modal (x=250..1030) and left-edge swipe hotzone (x=0..64)
+    // dismisses the sheet cleanly.
+    app.gesture(&[[120.0, 400.0]]);
     assert!(
         app.wait(Duration::from_secs(2), |a| a.snap()["home_sheet_open"] == false),
         "backdrop tap did not close control sheet: {}",
