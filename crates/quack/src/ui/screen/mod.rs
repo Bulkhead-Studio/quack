@@ -1231,6 +1231,7 @@ impl<S: Screen> Ui<S> {
         }
         match cmd {
             UiCommand::View(p) => self.show(p),
+            UiCommand::QuackRestartRequested => self.screen.request_quack_restart(),
             UiCommand::Heard(s) => {
                 if !s.trim().is_empty() {
                     self.desk.borrow_mut().heard = s.clone();

@@ -35,6 +35,9 @@ impl<S: Screen> Ui<S> {
                 ui.on_page(&page);
             }
         });
+        if self.opts.demo.is_none() {
+            self.screen.on_quack_restart_confirmed(crate::signals::request_restart);
+        }
         let tx = self.core.clone();
         self.screen.on_talk_clicked(move || {
             record_user_activity();

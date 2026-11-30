@@ -20,6 +20,10 @@ starting = "Getting ready…"
 # Settings → Suspend: the whole device to sleep ({name} = the character\'s name)
 suspend = "Suspend"
 cancel = "Cancel"
+restart_quack = "Restart Quack"
+restart = "Restart"
+restart_question = "Restart Quack?"
+restart_text = "Quack will be briefly unavailable."
 
 # The quiet desk (companion.slint). Titles and sentences say "Home Assistant"; only the
 # dock and tight labels say "HA".

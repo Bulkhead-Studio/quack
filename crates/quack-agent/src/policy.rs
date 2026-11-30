@@ -438,6 +438,8 @@ impl EnhancedPlugin for QuackPolicyPlugin {
             tool_name,
             "agent.turn" | "device.diagnostics" | "device.snapshot"
         ) && !principal.is_maintainer())
+            || (tool_name == crate::voice_facade::REQUEST_RESTART_TOOL
+                && principal != CallerPrincipal::FamilyVoice)
             || (principal == CallerPrincipal::FamilyVoice
                 && matches!(
                     tool_name,

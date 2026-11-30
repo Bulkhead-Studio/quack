@@ -225,6 +225,7 @@ pub enum UiCommand {
     VolumeNow(u8),
     Brightness(u8),
     QuackFocus(quack_agent::state::FocusMode),
+    QuackRestartRequested,
     QuackWakePhrase(String),
     PackReady(String),
     /// Do-not-disturb expiration, or None when it is off.

@@ -33,6 +33,8 @@
 
 ## Hardware, OS & Sensors
 
+- **Local touch confirmation for app restart.** Voice can open the prompt. The household commits the interruption on the device, and the existing service lifecycle handles recovery. *(2026-11-30)*
+
 - **Standard Debian 13 + declarative `BoardProfile` (`os/boards/*`) over Yocto/Buildroot/Android HAL or hardcoded GPIOs:** Rejected custom OS/kernel maintenance burden, heavy Binder/HAL layers, and board-specific branches in core crates. *(2026-11-25, 2026-11-28)*
 - **Zero-restart dynamic KMS rotation over process re-exec / `.slint`-only rotation / `iio-sensor-proxy`:** Rejected re-exec (1.5–2.5 s black flash killing live audio/streams), Slint-only rotation (limited to `Image`), and adding D-Bus `iio-sensor-proxy` over existing `sensors.rs` IIO polling. *(2026-11-25)*
 - **Dual-modality VCNL4200 IR + pulsed FMCW ultrasonic sonar over CW ultrasound / camera CV / external mmWave:** Rejected CW Doppler (misses stationary people, harsher on pets), always-on camera CV (fails in dark/shutter-closed rooms, breaks green-dot trust), and extra external mmWave parts. *(2026-11-28)*

@@ -48,6 +48,8 @@ export component QuackSettingsPage inherits Rectangle {
     in property <int> companion-paired-count: 0;
     in property <bool> companion-pending-approval: false;
     callback open-companion();
+    in property <string> restart-label: "Restart Quack";
+    callback restart-requested();
     // Kept for backward compatibility; settings.undo is voice/MCP-only (no persistent top-right button).
     in property <bool> can-undo: true;
     in property <bool> still: false;
@@ -71,6 +73,9 @@ export component QuackSettingsPage inherits Rectangle {
         : (root.width - root.side-pad * 2 - root.col-gap) / 2;
     property <length> left-panel-h: 344px;
     property <length> right-panel-h: 320px + (root.camera-available ? 79px : 0px);
+    property <length> restart-row-y: 28px + (root.portrait
+        ? root.left-panel-h + 24px + 28px + root.right-panel-h
+        : max(root.left-panel-h, root.right-panel-h)) + 20px;
 
     width: 100%;
     height: 100%;
@@ -148,9 +153,7 @@ export component QuackSettingsPage inherits Rectangle {
         y: 92px;
         width: parent.width;
         height: parent.height - 104px;
-        content-height: max(self.height,
-            root.portrait ? (28px + root.left-panel-h + 24px + 28px + root.right-panel-h + 24px)
-                          : (28px + max(root.left-panel-h, root.right-panel-h) + 24px));
+        content-height: max(self.height, restart-row.y + restart-row.height + 24px);
 
         // ---- Left / Upper Group: Display & Focus ----
         Text {
@@ -740,6 +743,43 @@ export component QuackSettingsPage inherits Rectangle {
                     toggled(allow) => {
                         root.camera-allow-changed(allow);
                     }
+                }
+            }
+        }
+
+        restart-row := Rectangle {
+            x: root.portrait ? root.side-pad : root.side-pad + root.col-w + root.col-gap;
+            y: root.restart-row-y;
+            width: root.col-w;
+            height: 64px;
+            border-radius: 14px;
+            background: restart-touch.pressed ? Theme.surface-2 : Theme.surface;
+
+            Text {
+                x: 20px;
+                width: parent.width - 72px;
+                height: parent.height;
+                text: root.restart-label;
+                font-size: 19px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            Icon {
+                x: parent.width - 38px;
+                y: (parent.height - self.height) / 2;
+                width: 18px;
+                height: 18px;
+                source: Icons.chevron-right-28;
+                color: Theme.text-3;
+            }
+            restart-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: root.restart-label;
+                clicked => {
+                    Feedback.tap();
+                    root.restart-requested();
                 }
             }
         }

@@ -1103,6 +1103,42 @@ def _make_vp9_hls(directory: Path, source: list[str]) -> Path:
     return playlist
 
 
+def check_restart_cancellation(client, dispatch, capture, portrait):
+    """Tap through the Settings confirmation while the full tour stays in one process."""
+    orientation = "portrait" if portrait else "landscape"
+    size = (800, 1280) if portrait else (1280, 800)
+
+    def button(elements, label):
+        for element in elements:
+            if element.get("role") == "Button" and element.get("label") == label:
+                return element
+        raise RuntimeError(f"missing {label!r} button in {orientation}")
+
+    settings = client.call("qa.ui_tree")["elements"]
+    back_x, back_y = button(settings, "Back")["center"]
+    row = button(settings, "Restart Quack")
+    client.call("qa.act", action="tap", dispatch=dispatch, ref=row["ref"], settle_ms=250)
+    dialog = client.call("qa.ui_tree")["elements"]
+    if not any(el.get("label") == "Restart Quack?" for el in dialog):
+        raise RuntimeError("Restart Quack confirmation did not open")
+    button(dialog, "Cancel")
+    button(dialog, "Restart")
+    capture(f"06-restart-dialog-{orientation}", annotate=False, expected_size=size)
+
+    # Exercise the Settings Back button through the scrim. It must stay blocked.
+    client.call("qa.act", action="tap", dispatch=dispatch, x=round(back_x), y=round(back_y), settle_ms=250)
+    still_open = client.call("qa.ui_tree")["elements"]
+    if not any(el.get("label") == "Restart Quack?" for el in still_open):
+        raise RuntimeError("outside tap dismissed the restart confirmation")
+    cancel = button(still_open, "Cancel")
+    client.call("qa.act", action="tap", dispatch=dispatch, ref=cancel["ref"], settle_ms=250)
+    client.call("qa.wait_for", page="quack-settings", portrait=portrait, settled=True, timeout_ms=3000)
+    restored = client.call("qa.ui_tree")["elements"]
+    if any(el.get("label") == "Restart Quack?" for el in restored):
+        raise RuntimeError("Cancel left the restart confirmation open")
+    button(restored, "Restart Quack")
+
+
 def run_workflows(
     client: McpClient,
     out_dir: Path,
@@ -1645,6 +1681,10 @@ def run_workflows(
                     all_presets_ok and restored_acc.get("accent") == "ivory",
                     f"presets={preset_results} restored={restored_acc.get('accent')}",
                 )
+
+            with collect_workflow("02-restart-cancel-landscape"):
+                check_restart_cancellation(client, dispatch, grab, portrait=False)
+                check("02-restart-cancel-landscape", True, "outside tap blocked and Cancel returned to Settings")
 
             settings_tree = client.call("qa.ui_tree")
             check("02-settings-no-legacy-code", "482-910" not in json.dumps(settings_tree), "no legacy code in UI tree")
@@ -2572,6 +2612,10 @@ def run_workflows(
                                open_portrait_settings, "settings", "quack-settings")
             time.sleep(0.32)
             grab("20-portrait-settings", annotate=False, expect_non_black=0.015, expected_size=(800, 1280))
+            with collect_workflow("02-restart-cancel-portrait"):
+                check_restart_cancellation(client, dispatch, grab, portrait=True)
+                check("02-restart-cancel-portrait", True, "outside tap blocked and Cancel returned to Settings")
+
             client.call("qa.act", action="swipe", dispatch=dispatch,
                         points=[[24, 640], [210, 640]], duration_ms=220, settle_ms=260)
             p_back = client.call("qa.wait_for", page="home", timeout_ms=3000)["snapshot"]

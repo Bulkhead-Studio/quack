@@ -310,6 +310,7 @@ impl QuackApplianceController {
             let (tool_res_tx, mut tool_res_rx) =
                 tokio::sync::mpsc::unbounded_channel::<CompletedToolCall>();
             let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+            let mut restart_confirmation_requested = false;
             let inbox_notify = runtime.ctx.voice_inbox.notify_handle();
 
             let mut audio_feeder: Option<VoiceAudioFeeder> = None;
@@ -378,6 +379,7 @@ impl QuackApplianceController {
                         answer.clear();
                         thinking_notified = false;
                         speaking_notified = false;
+                        restart_confirmation_requested = false;
                         if let Some(id) = pending_sound.take().filter(|id| {
                             runtime.ctx.sounds.active().is_some_and(|sound| {
                                 sound.playing && sound.presentation_id == *id
@@ -450,6 +452,13 @@ impl QuackApplianceController {
                         if !cancel_bg.load(Ordering::Acquire)
                             && runtime.ctx.sessions.is_turn_current(turn_id)
                         {
+                            if completed.res.ok
+                                && completed.res.tool == quack_agent::voice_facade::REQUEST_RESTART_TOOL
+                                && !restart_confirmation_requested
+                            {
+                                restart_confirmation_requested = true;
+                                let _ = ui_tx.send(UiCommand::QuackRestartRequested);
+                            }
                             let _ = session
                                 .send_tool_response(
                                     &completed.call_id,
@@ -656,6 +665,7 @@ impl QuackApplianceController {
                             answer.clear();
                             thinking_notified = false;
                             speaking_notified = false;
+                            restart_confirmation_requested = false;
                             pending_sound = None;
                             let _ = ui_tx.send(UiCommand::Heard(String::new()));
                             let _ = ui_tx.send(UiCommand::Answer(String::new()));
@@ -706,6 +716,7 @@ impl QuackApplianceController {
                                 answer.clear();
                                 thinking_notified = false;
                                 speaking_notified = false;
+                                restart_confirmation_requested = false;
                                 if let Some(id) = pending_sound.take().filter(|id| {
                                     runtime.ctx.sounds.active().is_some_and(|sound| {
                                         sound.playing && sound.presentation_id == *id
