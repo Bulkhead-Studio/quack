@@ -76,7 +76,9 @@ check check_private
 
 export QUACK_UI_QA_DIR=/target/quack-ui-qa
 # Default workspace members exclude legacy M0 spike crates and libvosk coupling.
-check cargo test --locked --no-fail-fast --no-default-features --features quack/fbdev -- --test-threads=1
+# quack-agent tests use isolated tempdirs and :0 ports so they run safely in parallel.
+check cargo test --locked --no-fail-fast -p quack-agent -- --test-threads=8
+check cargo test --locked --no-fail-fast --workspace --exclude quack-agent --no-default-features --features quack/fbdev -- --test-threads=1
 if "$QUACK_FULL"; then
     check cargo test --locked --no-default-features --features quack/fbdev,quack/qa \
         --no-fail-fast -p audio -p quack --test app_visibility --test sound_pcm_qa --test quack_visual_matrix \

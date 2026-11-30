@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 CONTAINER=${QUACK_SIM_CONTAINER:-quack-sim}
 PORT=${QUACK_SIM_PORT:-18765}
 CARGO_CACHE=${QUACK_CARGO_CACHE:-"$HOME/.cache/quack-cargo"}
-TARGET_CACHE=${QUACK_SIM_TARGET_CACHE:-${QUACK_TARGET_CACHE:-/tmp/quack-target-sim}}
+TARGET_CACHE=${QUACK_SIM_TARGET_CACHE:-${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target-sim"}}
 IPC_DIR=${QUACK_SIM_IPC_DIR:-${XDG_RUNTIME_DIR:-/tmp}/quack-sim-ipc-$UID}
 SIM_CHARACTERS=${QUACK_SIM_CHARACTERS:-}
 
@@ -50,13 +50,14 @@ build_sim() {
     docker run --rm -i --platform linux/arm64 \
         -v "$PWD:/work:ro" -v "$CARGO_CACHE:/cargo" -v "$TARGET_CACHE:/target" -w /work \
         -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+        -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-12}" \
         -e CARGO_PROFILE_RELEASE_LTO=off -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         quack-gate2-builder:trixie bash -se <<'BUILDER'
 set -euo pipefail
 if command -v ld.lld >/dev/null; then
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
 fi
-cargo build --locked --release -p quack -p quack-agent \
+cargo build --locked --release -j "${CARGO_BUILD_JOBS:-12}" -p quack -p quack-agent \
     --bin quack --bin quackctl --no-default-features \
     --features quack/fbdev,quack/qa
 BUILDER
@@ -270,8 +271,31 @@ case "$cmd" in
             }
             trap cleanup_sim EXIT
         fi
+        rm -f "$out_dir/sim-attestation.json"
         ./tools/quack-e2e.py --mcp "http://127.0.0.1:${PORT}/mcp" --out "$out_dir" --ipc-dir "$IPC_DIR" \
             --presence-fixture "${qa_args[@]}"
+        python3 - "$PWD" "$out_dir" <<'ATTEST'
+import datetime, hashlib, json, subprocess, sys
+from pathlib import Path
+
+repo, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
+report_path = out_dir / "report.json"
+if not report_path.is_file():
+    sys.exit(0)
+report = json.loads(report_path.read_text(encoding="utf-8"))
+head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+dirty = bool(subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True).strip())
+attest = {
+    "git_head": head,
+    "git_dirty": dirty,
+    "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
+    "ok": bool(report.get("ok") is True and not report.get("failures")),
+    "unit01": bool(report.get("unit01")),
+    "audible": bool(report.get("audible")),
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}
+(out_dir / "sim-attestation.json").write_text(json.dumps(attest, indent=2) + "\n", encoding="utf-8")
+ATTEST
         ;;
     *)
         usage >&2

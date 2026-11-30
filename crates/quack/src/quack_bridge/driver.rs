@@ -254,6 +254,22 @@ impl QuackUiDriver {
         self.controller.runtime.ctx.settings.get().orientation_mode
     }
 
+    /// True only while the `qa` feature is enabled and an unexpired `qa.lease` is active,
+    /// allowing `display.orientation_set` to override live appliance orientation during QA.
+    pub fn qa_orientation_override_active(&self) -> bool {
+        #[cfg(feature = "qa")]
+        {
+            self.qa
+                .lease
+                .as_ref()
+                .is_some_and(|lease| Instant::now() < lease.expires_at)
+        }
+        #[cfg(not(feature = "qa"))]
+        {
+            false
+        }
+    }
+
     /// Publish live hardware orientation telemetry for `display.orientation_get`.
     pub fn set_orientation_snapshot(&self, snap: quack_agent::state::DisplayOrientationSnapshot) {
         self.controller.runtime.ctx.set_orientation_snapshot(snap);

@@ -1623,13 +1623,20 @@ export component LevelBar inherits Rectangle {
     callback changed(int);
     property <length> fill-w: self.width * clamp(root.level, 0, 100) / 100;
     height: 72px;
-    border-radius: 12px;
-    background: Theme.surface;
+    // Track and fill paint their own 12 px corners so this clip stays a
+    // rectangular scissor on FemtoVG instead of allocating an offscreen FBO layer.
     clip: true;
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 12px;
+        background: Theme.surface;
+    }
     Rectangle {
         x: 0;
         y: 0;
-        width: root.fill-w;
+        visible: root.level > 0 && parent.width > 0px;
+        width: min(parent.width, max(24px, root.fill-w));
         height: parent.height;
         border-radius: 12px;
         background: root.dim ? Theme.surface-2

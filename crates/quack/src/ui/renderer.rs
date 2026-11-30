@@ -386,11 +386,13 @@ pub struct UiContext {
 fn appliance_rotation(
     kind: Kind,
     fixed: bool,
+    qa_override: bool,
     simulated: impl FnOnce() -> u16,
     sensor_or_initial: u16,
     initial: u16,
 ) -> u16 {
     match kind {
+        Kind::Gpu | Kind::Software if qa_override => simulated(),
         Kind::Gpu | Kind::Software if fixed => initial,
         Kind::Gpu | Kind::Software => sensor_or_initial,
         Kind::Window | Kind::Headless => simulated(),
@@ -663,10 +665,12 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                 && let Ok(mut driver) = driver_rc.try_borrow_mut()
             {
                 // Persisted household preferences from older builds are safe to leave on disk.
-                // Only the simulator honors these controls. Appliance policy is installed.
+                // Only the simulator (or an active `qa` lease) honors these controls; unleased
+                // appliances remain strictly accelerometer-only or install-fixed.
                 let desired_deg = appliance_rotation(
                     kind,
                     install_rotation_fixed,
+                    driver.qa_orientation_override_active(),
                     || orientation_profile.resolve_rotation(driver.orientation_mode(), last_sensor_deg),
                     last_sensor_deg,
                     initial_rotation,
@@ -830,8 +834,17 @@ mod tests {
 
     #[test]
     fn old_manual_preference_cannot_override_appliance_auto_or_fixed_mount() {
-        assert_eq!(appliance_rotation(Kind::Gpu, false, || 0, 270, 0), 270);
-        assert_eq!(appliance_rotation(Kind::Software, true, || 270, 270, 0), 0);
-        assert_eq!(appliance_rotation(Kind::Headless, false, || 0, 270, 270), 0);
+        assert_eq!(appliance_rotation(Kind::Gpu, false, false, || 0, 270, 0), 270);
+        assert_eq!(appliance_rotation(Kind::Gpu, true, false, || 270, 270, 180), 180);
+        assert_eq!(appliance_rotation(Kind::Software, true, false, || 270, 270, 0), 0);
+        assert_eq!(appliance_rotation(Kind::Headless, false, false, || 0, 270, 270), 0);
+    }
+
+    #[test]
+    fn qa_lease_override_allows_simulated_orientation_on_gpu() {
+        // Active QA lease honors simulated() even when fixed=true or sensor reports landscape (270).
+        assert_eq!(appliance_rotation(Kind::Gpu, false, true, || 0, 270, 180), 0);
+        assert_eq!(appliance_rotation(Kind::Gpu, true, true, || 0, 270, 180), 0);
+        assert_eq!(appliance_rotation(Kind::Software, true, true, || 0, 270, 180), 0);
     }
 }

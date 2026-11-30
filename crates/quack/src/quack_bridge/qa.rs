@@ -40,6 +40,8 @@ impl QuackUiDriver {
             );
         }
         value["music_active"] = json!(self.quack_music_active);
+        value["ha_configured"] = json!(self.controller.runtime.home_configured());
+        value["sounds_packs_count"] = json!(self.controller.runtime.ctx.sounds.list_packs().len());
         value["sounds_take_id"] = json!(self.controller.runtime.ctx.sounds.active().map(|s| s.take_id));
         value["spoken_languages"] = json!(self.controller.runtime.ctx.locale().spoken_languages);
         value["companion_port"] = json!(self.controller.companion_port().unwrap_or(0));

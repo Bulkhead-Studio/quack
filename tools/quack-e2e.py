@@ -805,7 +805,13 @@ MIN_RENDERED_FRAMES = 30
 UNIT01_RSS_LIMIT_MIB = 120  # v1 roadmap and auto-portrait hardware gate.
 
 
-def audit_unit01_hw_health(pre: dict, post: dict, journal: list[dict], timings: dict) -> list[str]:
+def audit_unit01_hw_health(
+    pre: dict,
+    post: dict,
+    journal: list[dict],
+    timings: dict,
+    require_home: bool = True,
+) -> list[str]:
     """Validate Unit 01 resource evidence, actual KMS CPU and action timings, and clean logs."""
     issues = []
     valid = {}
@@ -838,9 +844,14 @@ def audit_unit01_hw_health(pre: dict, post: dict, journal: list[dict], timings: 
         if snapshot["zombies"]:
             issues.append(f"{label} detected {snapshot['zombies']} zombie processes")
 
-    for name, limit in (("max_frame_cpu_ms", 16.6), ("home_open_ms", 600.0),
-                        ("rotation_to_portrait_ms", 250.0),
-                        ("rotation_to_landscape_ms", 250.0)):
+    timing_budgets = [
+        ("max_frame_cpu_ms", 16.6),
+        ("rotation_to_portrait_ms", 250.0),
+        ("rotation_to_landscape_ms", 250.0),
+    ]
+    if require_home:
+        timing_budgets.insert(1, ("home_open_ms", 600.0))
+    for name, limit in timing_budgets:
         value = timings.get(name)
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             issues.append(f"{name} measurement is missing or invalid")
@@ -1400,6 +1411,7 @@ def run_workflows(
     presence_fixture: bool = False,
     feature_seeds: tuple[int, ...] = DEFAULT_FEATURE_SEEDS,
     feature_negative_control: bool = False,
+    expect_no_ha: bool = False,
 ) -> dict:
     """Run all 12 Quack app workflows and Gates 1-5 at 0 dB default silence."""
     if presence_fixture and (unit01 or audible):
@@ -1414,6 +1426,7 @@ def run_workflows(
     recorded_clips = []
     feature_journeys = []
     timings = {"max_ui_tick_ms": 0.0}
+    home_skipped = False
 
     pre_hw = None
     post_hw = None
@@ -2023,301 +2036,316 @@ def run_workflows(
                     client.call("qa.wait_for", fixture_atlas_home=before, timeout_ms=6000)
 
         # ---- 4. Gate 3: Home App UX Invariants (2-Line, Zero-Blink, Stable Order, Sheet) ---
+        home_skipped = False
         with collect_workflow("home"):
             client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
-            home_snap, t0 = launch_from_grid("Home", "home-app")
-            deadline = time.monotonic() + 2.0
-            while home_snap["home_tile_count"] == 0 and time.monotonic() < deadline:
-                time.sleep(0.04)
-                home_snap = client.call("qa.snapshot")
-            home_ms = (time.monotonic() - t0) * 1000.0
-            if home_snap["page"] == "home-app" and home_snap["home_tile_count"] > 0:
-                timings["home_open_ms"] = home_ms
-            time.sleep(0.3)
-            grab("09-home-app", annotate=False, expect_non_black=0.01)
-
-            home_budget = 600.0 if unit01 else 1500.0
-            check("04-gate3-home-open", "home_open_ms" in timings and home_ms < home_budget,
-                  f"tiles={home_snap['home_tile_count']} open_ms={home_ms:.0f}")
-
-            home_tree = client.call("qa.ui_tree")
-            tiles = home_snap.get("home_tiles") or []
-            ids_before = [t["id"] for t in tiles]
-
-            if not unit01:
-                long_tile = next((t for t in tiles if "Living Room Ceiling Chandelier" in t.get("name", "")), None)
-                long_el = next((el for el in home_tree.get("elements", [])
-                                if el.get("role") == "Text"
-                                and el.get("label") == "Living Room Ceiling Chandelier"), None)
-                bounds_ok = long_el is not None and long_el["bounds"][3] >= 44
-                check(
-                    "04-gate3-home-2line-names",
-                    long_tile is not None and bounds_ok,
-                    f"found={long_tile is not None} bounds={long_el.get('bounds') if long_el else None}",
-                )
-
-            def tap_home_badge(tree, tile):
-                button = next((el for el in tree.get("elements", [])
-                               if tile and el.get("role") == "Button" and el.get("label") == tile["name"]), None)
-                if button:
-                    bx, by, _, _ = button["bounds"]
-                    client.call("qa.act", action="tap", dispatch=dispatch,
-                                x=round(bx + 48), y=round(by + 48), settle_ms=320)
-                    return
-                raise RuntimeError("no visible semantic UI target for a home tile icon")
-
-            if unit01:
-                # Home is read-only on real hardware: never toggle a discovered household load.
-                states_before = {t["id"]: t.get("on") for t in tiles if isinstance(t.get("on"), bool)}
-                film_home = record_clip(
-                    "02-home-readonly-stability",
-                    "02 · Home Read-Only Stability",
-                    lambda: time.sleep(1.0),
-                    fps=20,
-                    max_frames=24,
-                )
-                after_home_snap = client.call("qa.snapshot")
-                after_tiles = after_home_snap.get("home_tiles") or []
-                ids_after = [t["id"] for t in after_tiles]
-                states_after = {t["id"]: t.get("on") for t in after_tiles if isinstance(t.get("on"), bool)}
-                check(
-                    "04-gate3-home-readonly-stability",
-                    int(film_home.get("frame_count", 0)) >= 2
-                    and bool(tiles)
-                    and states_after == states_before
-                    and film_home.get("home_blink_count") == 0
-                    and float(film_home["max_ui_tick_ms"]) < 16.6
-                    and ids_after == ids_before,
-                    f"frames={film_home['frame_count']} state/order stable={states_after == states_before and ids_after == ids_before} "
-                    f"blink={film_home.get('home_blink_count')} tick={film_home['max_ui_tick_ms']}ms",
-                )
+            pre_home_snap = client.call("qa.snapshot")
+            if unit01 and expect_no_ha and pre_home_snap.get("ha_configured") is False:
+                reset_clock()
+                open_apps_from_clock()
+                apps_labels = {
+                    el.get("label")
+                    for el in client.call("qa.ui_tree")["elements"]
+                    if el.get("role") == "Button"
+                }
+                check("04-home-hidden-when-unconfigured", "Home" not in apps_labels, f"buttons={sorted(l for l in apps_labels if l)}")
+                skip("04-gate3-home-open", "HA unconfigured on bench canary (--expect-no-ha)")
+                home_skipped = True
+                reset_clock()
             else:
-                toggles = [t for t in tiles if t.get("kind") in ("switch", "plug", "light") and t.get("available", True)]
-                target_tile = next((tile for tile in toggles if tile["kind"] in ("switch", "plug")),
-                                   toggles[0] if toggles else None)
-                home_state_before = {t["id"]: t.get("on") for t in tiles if isinstance(t.get("on"), bool)}
-                film_home = record_clip(
-                    "02-home-switch-noblink",
-                    "02 · Home Switch Zero-Blink (Simulator Fixture)",
-                    lambda: tap_home_badge(home_tree, target_tile),
-                    fps=20,
-                    max_frames=24,
-                )
-                after_toggle_snap = client.call("qa.snapshot")
-                ids_after = [t["id"] for t in (after_toggle_snap.get("home_tiles") or [])]
-                toggled = next((t for t in after_toggle_snap.get("home_tiles", [])
-                                if target_tile and t.get("id") == target_tile.get("id")), None)
-                state_changed = bool(target_tile and target_tile.get("id") in home_state_before
-                                     and toggled and toggled.get("on") != home_state_before[target_tile["id"]])
-                check(
-                    "04-gate3-home-noblink-order",
-                    int(film_home.get("frame_count", 0)) >= 2
-                    and state_changed
-                    and target_tile is not None
-                    and isinstance(home_state_before.get(target_tile["id"]), bool)
-                    and film_home.get("home_blink_count") == 0
-                    and float(film_home["max_ui_tick_ms"]) < 16.6
-                    and ids_after == ids_before,
-                    f"frames={film_home['frame_count']} state_changed={state_changed} "
-                    f"blink={film_home.get('home_blink_count')} tick={film_home['max_ui_tick_ms']}ms "
-                    f"order_same={ids_after == ids_before}",
-                )
+                home_snap, t0 = launch_from_grid("Home", "home-app")
+                deadline = time.monotonic() + 2.0
+                while home_snap["home_tile_count"] == 0 and time.monotonic() < deadline:
+                    time.sleep(0.04)
+                    home_snap = client.call("qa.snapshot")
+                home_ms = (time.monotonic() - t0) * 1000.0
+                if home_snap["page"] == "home-app" and home_snap["home_tile_count"] > 0:
+                    timings["home_open_ms"] = home_ms
+                time.sleep(0.3)
+                grab("09-home-app", annotate=False, expect_non_black=0.01)
 
-            # Verify Room tab stability & Scene/Climate/Light control in Simulator.
-            if not unit01:
-                selected_room = "Kitchen"
-                room_el = next((el for el in home_tree.get("elements", [])
-                                if el.get("label") == selected_room and el.get("role") == "Button"), None)
-                if room_el:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=room_el["ref"], settle_ms=220)
-                    before = client.call("qa.snapshot")
-                    room_tiles = before.get("home_tiles", [])
-                    switch = next((t for t in room_tiles if t.get("kind") == "switch"), None)
-                    if switch:
-                        tap_home_badge(client.call("qa.ui_tree"), switch)
-                    after = client.call("qa.snapshot")
-                    after_tiles = after.get("home_tiles", [])
-                    changed = any(switch and t["id"] == switch["id"] and t["on"] != switch["on"] for t in after_tiles)
-                    order_same = [t["id"] for t in after_tiles] == [t["id"] for t in room_tiles]
-                    check("04-gate3-room-tab-order", before.get("home_room") == selected_room and changed and order_same,
-                          f"room={before.get('home_room')} tiles={len(room_tiles)} changed={changed} order_same={order_same}")
+                home_budget = 600.0 if unit01 else 1500.0
+                check("04-gate3-home-open", "home_open_ms" in timings and home_ms < home_budget,
+                      f"tiles={home_snap['home_tile_count']} open_ms={home_ms:.0f}")
+
+                home_tree = client.call("qa.ui_tree")
+                tiles = home_snap.get("home_tiles") or []
+                ids_before = [t["id"] for t in tiles]
+
+                if not unit01:
+                    long_tile = next((t for t in tiles if "Living Room Ceiling Chandelier" in t.get("name", "")), None)
+                    long_el = next((el for el in home_tree.get("elements", [])
+                                    if el.get("role") == "Text"
+                                    and el.get("label") == "Living Room Ceiling Chandelier"), None)
+                    bounds_ok = long_el is not None and long_el["bounds"][3] >= 44
+                    check(
+                        "04-gate3-home-2line-names",
+                        long_tile is not None and bounds_ok,
+                        f"found={long_tile is not None} bounds={long_el.get('bounds') if long_el else None}",
+                    )
+
+                def tap_home_badge(tree, tile):
+                    button = next((el for el in tree.get("elements", [])
+                                   if tile and el.get("role") == "Button" and el.get("label") == tile["name"]), None)
+                    if button:
+                        bx, by, _, _ = button["bounds"]
+                        client.call("qa.act", action="tap", dispatch=dispatch,
+                                    x=round(bx + 48), y=round(by + 48), settle_ms=320)
+                        return
+                    raise RuntimeError("no visible semantic UI target for a home tile icon")
+
+                if unit01:
+                    # Home is read-only on real hardware: never toggle a discovered household load.
+                    states_before = {t["id"]: t.get("on") for t in tiles if isinstance(t.get("on"), bool)}
+                    film_home = record_clip(
+                        "02-home-readonly-stability",
+                        "02 · Home Read-Only Stability",
+                        lambda: time.sleep(1.0),
+                        fps=20,
+                        max_frames=24,
+                    )
+                    after_home_snap = client.call("qa.snapshot")
+                    after_tiles = after_home_snap.get("home_tiles") or []
+                    ids_after = [t["id"] for t in after_tiles]
+                    states_after = {t["id"]: t.get("on") for t in after_tiles if isinstance(t.get("on"), bool)}
+                    check(
+                        "04-gate3-home-readonly-stability",
+                        int(film_home.get("frame_count", 0)) >= 2
+                        and bool(tiles)
+                        and states_after == states_before
+                        and film_home.get("home_blink_count") == 0
+                        and float(film_home["max_ui_tick_ms"]) < 16.6
+                        and ids_after == ids_before,
+                        f"frames={film_home['frame_count']} state/order stable={states_after == states_before and ids_after == ids_before} "
+                        f"blink={film_home.get('home_blink_count')} tick={film_home['max_ui_tick_ms']}ms",
+                    )
                 else:
-                    check("04-gate3-room-tab-order", False, "Kitchen room tab has no visible touch target")
+                    toggles = [t for t in tiles if t.get("kind") in ("switch", "plug", "light") and t.get("available", True)]
+                    target_tile = next((tile for tile in toggles if tile["kind"] in ("switch", "plug")),
+                                       toggles[0] if toggles else None)
+                    home_state_before = {t["id"]: t.get("on") for t in tiles if isinstance(t.get("on"), bool)}
+                    film_home = record_clip(
+                        "02-home-switch-noblink",
+                        "02 · Home Switch Zero-Blink (Simulator Fixture)",
+                        lambda: tap_home_badge(home_tree, target_tile),
+                        fps=20,
+                        max_frames=24,
+                    )
+                    after_toggle_snap = client.call("qa.snapshot")
+                    ids_after = [t["id"] for t in (after_toggle_snap.get("home_tiles") or [])]
+                    toggled = next((t for t in after_toggle_snap.get("home_tiles", [])
+                                    if target_tile and t.get("id") == target_tile.get("id")), None)
+                    state_changed = bool(target_tile and target_tile.get("id") in home_state_before
+                                         and toggled and toggled.get("on") != home_state_before[target_tile["id"]])
+                    check(
+                        "04-gate3-home-noblink-order",
+                        int(film_home.get("frame_count", 0)) >= 2
+                        and state_changed
+                        and target_tile is not None
+                        and isinstance(home_state_before.get(target_tile["id"]), bool)
+                        and film_home.get("home_blink_count") == 0
+                        and float(film_home["max_ui_tick_ms"]) < 16.6
+                        and ids_after == ids_before,
+                        f"frames={film_home['frame_count']} state_changed={state_changed} "
+                        f"blink={film_home.get('home_blink_count')} tick={film_home['max_ui_tick_ms']}ms "
+                        f"order_same={ids_after == ids_before}",
+                    )
 
-                climate_ready = "home_sheet_open" in client.call("qa.snapshot")
-                if climate_ready:
-                    for orientation in ("landscape", "portrait"):
-                        portrait = orientation == "portrait"
-                        client.call("display.orientation_set", mode=orientation)
-                        client.call("qa.wait_for", portrait=portrait, settled=True, timeout_ms=4000)
-                        client.call("qa.act", action="tap", dispatch=dispatch, label="Kitchen", settle_ms=260)
-                        kitchen_ids = [tile["id"] for tile in client.call("qa.snapshot")["home_tiles"]]
-                        island_id = "light.kitchen_island"
-                        neighbors = {
-                            eid: client.call("home.get", entity_id=eid)["entity"]
-                            for eid in kitchen_ids if eid != island_id
-                        }
-                        island = next(el for el in client.call("qa.ui_tree")["elements"]
-                                      if el.get("role") == "Button" and el.get("label") == "Kitchen Island")
-                        x, y, w, h = island["bounds"]
-                        target = 41 if not portrait else 63
-                        track_y = round(y + h - 22)
-                        client.call(
-                            "qa.act", action="drag", dispatch=dispatch, duration_ms=180, settle_ms=260,
-                            points=[[round(x + w / 2), track_y],
-                                    [round(x + 20 + (w - 40) * target / 100), track_y]],
-                        )
-                        level = client.call("home.get", entity_id=island_id)["entity"]["attributes"].get("brightness_pct")
-                        room_ids = [tile["id"] for tile in client.call("qa.snapshot")["home_tiles"]]
-                        client.call("qa.act", action="tap", dispatch=dispatch, settle_ms=260,
-                                    x=round(x + w * 0.75), y=round(y + h * 0.55))
-                        sheet = client.call("qa.snapshot")
-                        visible_level = any(el.get("label") == f"{level}%"
-                                            for el in client.call("qa.ui_tree")["elements"])
-                        check(
-                            f"04-gate3-room-dimmer-{orientation}",
-                            isinstance(level, int) and abs(level - target) <= 1
-                            and room_ids == kitchen_ids and visible_level
-                            and sheet.get("home_sheet_entity_id") == island_id
-                            and all(client.call("home.get", entity_id=eid)["entity"] == entity
-                                    for eid, entity in neighbors.items()),
-                            f"level={level} target={target} room_order={room_ids == kitchen_ids} "
-                            f"sheet={sheet.get('home_sheet_entity_id')} visible_level={visible_level}",
-                        )
-                        if sheet.get("home_sheet_open"):
-                            grab(f"09-dimmer-{orientation}", annotate=False,
-                                 expected_size=(800, 1280) if portrait else (1280, 800))
-                            client.call("qa.act", action="swipe", dispatch=dispatch,
-                                        points=[[25, 400], [230, 400]], duration_ms=200, settle_ms=260)
-                            client.call("qa.wait_for", home_sheet_open=False, timeout_ms=3000)
-                        client.call("qa.act", action="tap", dispatch=dispatch, label="Living Room", settle_ms=320)
-                        tree = client.call("qa.ui_tree")
-                        thermostat = next((el for el in tree.get("elements", [])
-                                           if el.get("role") == "Button" and el.get("label") == "Thermostat"), None)
-                        if thermostat:
-                            bx, by, bw, bh = thermostat["bounds"]
-                            client.call("qa.act", action="tap", dispatch=dispatch,
-                                        x=round(bx + bw * 0.75), y=round(by + bh * 0.55), settle_ms=300)
-                        opened = client.call("qa.snapshot").get("home_sheet_open") is True
-                        check(f"04-gate3-climate-sheet-{orientation}", opened, f"thermostat={bool(thermostat)} opened={opened}")
-                        if opened:
-                            grab(f"09-climate-{orientation}", annotate=False,
-                                 expected_size=(800, 1280) if portrait else (1280, 800))
-                            if portrait:
-                                # Live swipe-down on the Portrait grabber pill dismisses MintDeviceSheet.
-                                film_sheet = record_clip(
-                                    "08g-portrait-sheet-swipe-down",
-                                    "08g · Portrait Sheet Swipe-Down",
-                                    lambda: (
-                                        client.call(
-                                            "qa.act",
-                                            action="swipe",
-                                            dispatch=dispatch,
-                                            points=[[400, 515], [400, 715]],
-                                            duration_ms=240,
-                                            settle_ms=300,
+                # Verify Room tab stability & Scene/Climate/Light control in Simulator.
+                if not unit01:
+                    selected_room = "Kitchen"
+                    room_el = next((el for el in home_tree.get("elements", [])
+                                    if el.get("label") == selected_room and el.get("role") == "Button"), None)
+                    if room_el:
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=room_el["ref"], settle_ms=220)
+                        before = client.call("qa.snapshot")
+                        room_tiles = before.get("home_tiles", [])
+                        switch = next((t for t in room_tiles if t.get("kind") == "switch"), None)
+                        if switch:
+                            tap_home_badge(client.call("qa.ui_tree"), switch)
+                        after = client.call("qa.snapshot")
+                        after_tiles = after.get("home_tiles", [])
+                        changed = any(switch and t["id"] == switch["id"] and t["on"] != switch["on"] for t in after_tiles)
+                        order_same = [t["id"] for t in after_tiles] == [t["id"] for t in room_tiles]
+                        check("04-gate3-room-tab-order", before.get("home_room") == selected_room and changed and order_same,
+                              f"room={before.get('home_room')} tiles={len(room_tiles)} changed={changed} order_same={order_same}")
+                    else:
+                        check("04-gate3-room-tab-order", False, "Kitchen room tab has no visible touch target")
+
+                    climate_ready = "home_sheet_open" in client.call("qa.snapshot")
+                    if climate_ready:
+                        for orientation in ("landscape", "portrait"):
+                            portrait = orientation == "portrait"
+                            client.call("display.orientation_set", mode=orientation)
+                            client.call("qa.wait_for", portrait=portrait, settled=True, timeout_ms=4000)
+                            client.call("qa.act", action="tap", dispatch=dispatch, label="Kitchen", settle_ms=260)
+                            kitchen_ids = [tile["id"] for tile in client.call("qa.snapshot")["home_tiles"]]
+                            island_id = "light.kitchen_island"
+                            neighbors = {
+                                eid: client.call("home.get", entity_id=eid)["entity"]
+                                for eid in kitchen_ids if eid != island_id
+                            }
+                            island = next(el for el in client.call("qa.ui_tree")["elements"]
+                                          if el.get("role") == "Button" and el.get("label") == "Kitchen Island")
+                            x, y, w, h = island["bounds"]
+                            target = 41 if not portrait else 63
+                            track_y = round(y + h - 22)
+                            client.call(
+                                "qa.act", action="drag", dispatch=dispatch, duration_ms=180, settle_ms=260,
+                                points=[[round(x + w / 2), track_y],
+                                        [round(x + 20 + (w - 40) * target / 100), track_y]],
+                            )
+                            level = client.call("home.get", entity_id=island_id)["entity"]["attributes"].get("brightness_pct")
+                            room_ids = [tile["id"] for tile in client.call("qa.snapshot")["home_tiles"]]
+                            client.call("qa.act", action="tap", dispatch=dispatch, settle_ms=260,
+                                        x=round(x + w * 0.75), y=round(y + h * 0.55))
+                            sheet = client.call("qa.snapshot")
+                            visible_level = any(el.get("label") == f"{level}%"
+                                                for el in client.call("qa.ui_tree")["elements"])
+                            check(
+                                f"04-gate3-room-dimmer-{orientation}",
+                                isinstance(level, int) and abs(level - target) <= 1
+                                and room_ids == kitchen_ids and visible_level
+                                and sheet.get("home_sheet_entity_id") == island_id
+                                and all(client.call("home.get", entity_id=eid)["entity"] == entity
+                                        for eid, entity in neighbors.items()),
+                                f"level={level} target={target} room_order={room_ids == kitchen_ids} "
+                                f"sheet={sheet.get('home_sheet_entity_id')} visible_level={visible_level}",
+                            )
+                            if sheet.get("home_sheet_open"):
+                                grab(f"09-dimmer-{orientation}", annotate=False,
+                                     expected_size=(800, 1280) if portrait else (1280, 800))
+                                client.call("qa.act", action="swipe", dispatch=dispatch,
+                                            points=[[25, 400], [230, 400]], duration_ms=200, settle_ms=260)
+                                client.call("qa.wait_for", home_sheet_open=False, timeout_ms=3000)
+                            client.call("qa.act", action="tap", dispatch=dispatch, label="Living Room", settle_ms=320)
+                            tree = client.call("qa.ui_tree")
+                            thermostat = next((el for el in tree.get("elements", [])
+                                               if el.get("role") == "Button" and el.get("label") == "Thermostat"), None)
+                            if thermostat:
+                                bx, by, bw, bh = thermostat["bounds"]
+                                client.call("qa.act", action="tap", dispatch=dispatch,
+                                            x=round(bx + bw * 0.75), y=round(by + bh * 0.55), settle_ms=300)
+                            opened = client.call("qa.snapshot").get("home_sheet_open") is True
+                            check(f"04-gate3-climate-sheet-{orientation}", opened, f"thermostat={bool(thermostat)} opened={opened}")
+                            if opened:
+                                grab(f"09-climate-{orientation}", annotate=False,
+                                     expected_size=(800, 1280) if portrait else (1280, 800))
+                                if portrait:
+                                    # Live swipe-down on the Portrait grabber pill dismisses MintDeviceSheet.
+                                    film_sheet = record_clip(
+                                        "08g-portrait-sheet-swipe-down",
+                                        "08g · Portrait Sheet Swipe-Down",
+                                        lambda: (
+                                            client.call(
+                                                "qa.act",
+                                                action="swipe",
+                                                dispatch=dispatch,
+                                                points=[[400, 515], [400, 715]],
+                                                duration_ms=240,
+                                                settle_ms=300,
+                                            ),
+                                            client.call("qa.wait_for", home_sheet_open=False, timeout_ms=2000),
                                         ),
-                                        client.call("qa.wait_for", home_sheet_open=False, timeout_ms=2000),
-                                    ),
-                                    fps=24,
-                                    max_frames=36,
-                                )
-                                check(f"04-gate3-climate-dismiss-{orientation}",
-                                      client.call("qa.snapshot").get("home_sheet_open") is False, "portrait grabber swipe-down")
-                                sheet_smooth = audit_drag_smoothness(film_sheet.get("frames_png_base64") or [])
-                                check("04-portrait-sheet-swipe-smoothness", sheet_smooth["ok"], f"smooth={sheet_smooth}")
-                            else:
-                                client.call("qa.act", action="tap", dispatch=dispatch, x=32, y=32, settle_ms=300)
-                                check(f"04-gate3-climate-dismiss-{orientation}",
-                                      client.call("qa.snapshot").get("home_sheet_open") is False, "backdrop tap")
-                    client.call("display.orientation_set", mode="landscape")
-                    client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
-                else:
-                    check("04-gate3-climate-sheet", False, "Climate sheet is absent from this build")
+                                        fps=24,
+                                        max_frames=36,
+                                    )
+                                    check(f"04-gate3-climate-dismiss-{orientation}",
+                                          client.call("qa.snapshot").get("home_sheet_open") is False, "portrait grabber swipe-down")
+                                    sheet_smooth = audit_drag_smoothness(film_sheet.get("frames_png_base64") or [])
+                                    check("04-portrait-sheet-swipe-smoothness", sheet_smooth["ok"], f"smooth={sheet_smooth}")
+                                else:
+                                    client.call("qa.act", action="tap", dispatch=dispatch, x=32, y=32, settle_ms=300)
+                                    check(f"04-gate3-climate-dismiss-{orientation}",
+                                          client.call("qa.snapshot").get("home_sheet_open") is False, "backdrop tap")
+                        client.call("display.orientation_set", mode="landscape")
+                        client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
+                    else:
+                        check("04-gate3-climate-sheet", False, "Climate sheet is absent from this build")
 
-                # Long-press directly on a device tile's left icon badge opens its detail sheet
-                # without toggling power, and left-to-right edge-swipe dismisses the sheet 1 level back.
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Kitchen", settle_ms=260)
-                lp_entity_id = "light.kitchen_island"
-                lp_before_state = client.call("home.get", entity_id=lp_entity_id)["entity"]["state"]
-                lp_tree = client.call("qa.ui_tree")
-                lp_tile = next(
-                    (el for el in lp_tree.get("elements", [])
-                     if el.get("role") == "Button" and el.get("label") == "Kitchen Island"),
-                    None,
-                )
-                lp_opened = False
-                lp_sheet_id = None
-                lp_state_unchanged = False
-                lp_swipe_dismissed = False
-                lp_stayed_home = False
-                if lp_tile is not None:
-                    bx, by, _, _ = lp_tile["bounds"]
-                    client.call(
-                        "qa.act",
-                        action="long_press",
-                        dispatch=dispatch,
-                        x=round(bx + 44),
-                        y=round(by + 44),
-                        hold_ms=600,
-                        settle_ms=300,
+                    # Long-press directly on a device tile's left icon badge opens its detail sheet
+                    # without toggling power, and left-to-right edge-swipe dismisses the sheet 1 level back.
+                    client.call("qa.act", action="tap", dispatch=dispatch, label="Kitchen", settle_ms=260)
+                    lp_entity_id = "light.kitchen_island"
+                    lp_before_state = client.call("home.get", entity_id=lp_entity_id)["entity"]["state"]
+                    lp_tree = client.call("qa.ui_tree")
+                    lp_tile = next(
+                        (el for el in lp_tree.get("elements", [])
+                         if el.get("role") == "Button" and el.get("label") == "Kitchen Island"),
+                        None,
                     )
-                    lp_snap = client.call("qa.wait_for", home_sheet_open=True, timeout_ms=3000)["snapshot"]
-                    lp_opened = lp_snap.get("home_sheet_open") is True
-                    lp_sheet_id = lp_snap.get("home_sheet_entity_id")
-                    lp_after_state = client.call("home.get", entity_id=lp_entity_id)["entity"]["state"]
-                    lp_state_unchanged = lp_after_state == lp_before_state
-                    client.call(
-                        "qa.act",
-                        action="swipe",
-                        dispatch=dispatch,
-                        points=[[30, 400], [230, 400]],
-                        duration_ms=220,
-                        settle_ms=260,
-                    )
-                    after_swipe = client.call("qa.wait_for", home_sheet_open=False, timeout_ms=3000)["snapshot"]
-                    lp_swipe_dismissed = after_swipe.get("home_sheet_open") is False
-                    lp_stayed_home = after_swipe.get("page") == "home-app"
-                check(
-                    "04-gate3-home-long-press-sheet",
-                    lp_opened and lp_sheet_id == lp_entity_id and lp_state_unchanged
-                    and lp_swipe_dismissed and lp_stayed_home,
-                    f"tile={bool(lp_tile)} opened={lp_opened} sheet={lp_sheet_id} "
-                    f"state_unchanged={lp_state_unchanged} swipe_dismissed={lp_swipe_dismissed} stayed_home={lp_stayed_home}",
-                )
-
-                # Verify tapping the › chevron area on a dimmable light opens its sheet
-                # instead of being stolen by the bottom inline dimmer track.
-                chev_opened = False
-                if lp_tile is not None:
-                    bx, by, bw, _ = lp_tile["bounds"]
-                    client.call(
-                        "qa.act",
-                        action="tap",
-                        dispatch=dispatch,
-                        x=round(bx + bw - 22),
-                        y=round(by + 130),
-                        settle_ms=300,
-                    )
-                    chev_snap = client.call("qa.snapshot")
-                    chev_opened = (
-                        chev_snap.get("home_sheet_open") is True
-                        and chev_snap.get("home_sheet_entity_id") == lp_entity_id
-                    )
-                    if chev_snap.get("home_sheet_open"):
+                    lp_opened = False
+                    lp_sheet_id = None
+                    lp_state_unchanged = False
+                    lp_swipe_dismissed = False
+                    lp_stayed_home = False
+                    if lp_tile is not None:
+                        bx, by, _, _ = lp_tile["bounds"]
+                        client.call(
+                            "qa.act",
+                            action="long_press",
+                            dispatch=dispatch,
+                            x=round(bx + 44),
+                            y=round(by + 44),
+                            hold_ms=600,
+                            settle_ms=300,
+                        )
+                        lp_snap = client.call("qa.wait_for", home_sheet_open=True, timeout_ms=3000)["snapshot"]
+                        lp_opened = lp_snap.get("home_sheet_open") is True
+                        lp_sheet_id = lp_snap.get("home_sheet_entity_id")
+                        lp_after_state = client.call("home.get", entity_id=lp_entity_id)["entity"]["state"]
+                        lp_state_unchanged = lp_after_state == lp_before_state
                         client.call(
                             "qa.act",
                             action="swipe",
                             dispatch=dispatch,
                             points=[[30, 400], [230, 400]],
-                            duration_ms=200,
-                            settle_ms=240,
+                            duration_ms=220,
+                            settle_ms=260,
                         )
-                        client.call("qa.wait_for", home_sheet_open=False, timeout_ms=3000)
-                check("04-gate3-dimmer-chevron-no-steal", chev_opened, f"chevron_opened_sheet={chev_opened}")
+                        after_swipe = client.call("qa.wait_for", home_sheet_open=False, timeout_ms=3000)["snapshot"]
+                        lp_swipe_dismissed = after_swipe.get("home_sheet_open") is False
+                        lp_stayed_home = after_swipe.get("page") == "home-app"
+                    check(
+                        "04-gate3-home-long-press-sheet",
+                        lp_opened and lp_sheet_id == lp_entity_id and lp_state_unchanged
+                        and lp_swipe_dismissed and lp_stayed_home,
+                        f"tile={bool(lp_tile)} opened={lp_opened} sheet={lp_sheet_id} "
+                        f"state_unchanged={lp_state_unchanged} swipe_dismissed={lp_swipe_dismissed} stayed_home={lp_stayed_home}",
+                    )
 
-            client.call("qa.act", action="swipe", dispatch=dispatch,
-                        points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
+                    # Verify tapping the › chevron area on a dimmable light opens its sheet
+                    # instead of being stolen by the bottom inline dimmer track.
+                    chev_opened = False
+                    if lp_tile is not None:
+                        bx, by, bw, _ = lp_tile["bounds"]
+                        client.call(
+                            "qa.act",
+                            action="tap",
+                            dispatch=dispatch,
+                            x=round(bx + bw - 22),
+                            y=round(by + 130),
+                            settle_ms=300,
+                        )
+                        chev_snap = client.call("qa.snapshot")
+                        chev_opened = (
+                            chev_snap.get("home_sheet_open") is True
+                            and chev_snap.get("home_sheet_entity_id") == lp_entity_id
+                        )
+                        if chev_snap.get("home_sheet_open"):
+                            client.call(
+                                "qa.act",
+                                action="swipe",
+                                dispatch=dispatch,
+                                points=[[30, 400], [230, 400]],
+                                duration_ms=200,
+                                settle_ms=240,
+                            )
+                            client.call("qa.wait_for", home_sheet_open=False, timeout_ms=3000)
+                    check("04-gate3-dimmer-chevron-no-steal", chev_opened, f"chevron_opened_sheet={chev_opened}")
+
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
 
         # ---- 5. Gate 4: Sounds Multilingual Subtitles + Full-Bleed Dice Zero-Drop Swap -------
         with collect_workflow("sounds"):
@@ -4772,7 +4800,9 @@ def run_workflows(
                     journal = collect_unit01_journal(*ssh_ctx, "--after-cursor", journal_cursor)
                 except Exception as exc:
                     telemetry_errors.append(f"Unable to collect service journal ({type(exc).__name__})")
-        hw_issues = telemetry_errors + audit_unit01_hw_health(pre_hw or {}, post_hw or {}, journal, timings)
+        hw_issues = telemetry_errors + audit_unit01_hw_health(
+            pre_hw or {}, post_hw or {}, journal, timings, require_home=not home_skipped
+        )
         hw_audit = {
             "pre": pre_hw,
             "post": post_hw,
@@ -4788,9 +4818,11 @@ def run_workflows(
     motion_info = {"motion_video": None, "clips": []}
     expected_home_clip = "02-home-readonly-stability" if unit01 else "02-home-switch-noblink"
     expected_clips = {
-        "01-control-tray-swipe", expected_home_clip, "03-sounds-dice-swap",
+        "01-control-tray-swipe", "03-sounds-dice-swap",
         "05-portrait-flip", "07-play-canvas-interactive",
     }
+    if not home_skipped:
+        expected_clips.add(expected_home_clip)
     if not unit01:
         expected_clips.add("04-airplay-live-video")
         expected_clips.add("06-screensaver-transitions")
@@ -4875,6 +4907,9 @@ def run_self_test() -> int:
     assert any("rotation_to_portrait_ms measurement" in x for x in missing)
     assert any("post-tour fds measurement" in x for x in missing)
     assert audit_unit01_hw_health(clean_pre, clean_post, [], clean_timings) == []
+    no_home_timings = {k: v for k, v in clean_timings.items() if k != "home_open_ms"}
+    assert any("home_open_ms measurement" in x for x in audit_unit01_hw_health(clean_pre, clean_post, clean_journal, no_home_timings))
+    assert audit_unit01_hw_health(clean_pre, clean_post, clean_journal, no_home_timings, require_home=False) == []
     edge = {**clean_timings, "max_frame_cpu_ms": 16.6, "kms_rendered_frames": MIN_RENDERED_FRAMES - 1}
     edge_issues = audit_unit01_hw_health(clean_pre, clean_post, clean_journal, edge)
     assert any("max_frame_cpu_ms" in x for x in edge_issues)
@@ -5033,6 +5068,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mcp", default="http://127.0.0.1:18765/mcp", help="Target MCP URL (Simulator)")
     parser.add_argument("--unit01", action="store_true", help="Tunnel to Live Unit 01 over SSH and use kernel evdev touch")
+    parser.add_argument(
+        "--expect-no-ha",
+        action="store_true",
+        help="Allow an unconfigured bench canary (--unit01) with ha_configured=false to skip the Home workflow after verifying Home is hidden",
+    )
     parser.add_argument("--presence-fixture", "--stage-fixtures", action="store_true",
                         help="Inject a simulated household arrival on Clock and Apps")
     parser.add_argument("--feature-seed", type=int, action="append",
@@ -5060,6 +5100,8 @@ def main() -> int:
 
     if args.presence_fixture and (args.unit01 or args.allow_speaker_audio):
         parser.error("--presence-fixture requires the silent simulator")
+    if args.expect_no_ha and not args.unit01:
+        parser.error("--expect-no-ha requires --unit01")
     if (args.feature_seed or args.feature_negative_control) and (args.unit01 or args.allow_speaker_audio):
         parser.error("feature replay requires the silent simulator")
     if args.feature_negative_control and len(args.feature_seed or []) != 1:
@@ -5082,6 +5124,7 @@ def main() -> int:
                 unit01=True,
                 ipc_dir=args.ipc_dir,
                 ssh_ctx=(ssh_base, host),
+                expect_no_ha=args.expect_no_ha,
             )
     else:
         out_dir = args.out or Path("/tmp/quack-sim-e2e")
