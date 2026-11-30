@@ -201,6 +201,8 @@ if [ -n "$UNINSTALL" ]; then
 fi
 
 # ---------------------------------------------------------------- the system
+"$HERE/packaging/speaker/verify-bundle.sh" "$HERE/opt/speaker" ||
+    die "the speaker worker bundle is missing or failed verification"
 say "quack $BUNDLE_VERSION"
 [ "$(dpkg --print-architecture 2>/dev/null)" = arm64 ] || die "this bundle is for arm64 Debian; this system is $(dpkg --print-architecture 2>/dev/null || uname -m)"
 # in a subshell: os-release's variables (NAME, VERSION...) stay out of this script
@@ -430,6 +432,7 @@ for kit in "$HERE"/opt/characters/*; do
     fi
 done
 tree "$HERE/opt/locales" "$PREFIX/locales"
+tree "$HERE/opt/speaker" "$PREFIX/speaker"
 if [ -d "$HERE/opt/wakewords" ]; then
     run install -d -m 0755 "$PREFIX/wakewords"
     for file in okay_nabu.json okay_nabu.tflite LICENSE-okay-nabu; do

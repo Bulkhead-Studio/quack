@@ -13,6 +13,8 @@
 #   WEB_HELPER=<file>  the web helper quack-web (web/, C) already built for arm64: it needs
 #                      libwpewebkit-2.0-dev 2.54, which an amd64 cross setup does not have; built here with
 #                      `make -C web/quack-web` when its pkg-config file is found
+#   SPEAKER_BUNDLE=<dir>  verified prebuilt ARM64 worker bundle from packaging/speaker/build-bundle.sh
+#                         (required when cross-building from a non-ARM64 host)
 #   UXPLAY=<file>      UxPlay already built by tools/airplay/build-uxplay.sh (else it is built now)
 #   JOBS=<n>           cargo's jobs (default 6)
 set -eu
@@ -27,6 +29,14 @@ REL=$ROOT/target/$TARGET/release
 STRIP=aarch64-linux-gnu-strip
 
 case "$VERSION" in *[!0-9A-Za-z.~+-]*) echo "version: letters, digits and . ~ + - only" >&2; exit 2 ;; esac
+if [ -z "${SPEAKER_BUNDLE:-}" ] && [ "$(uname -m)" != aarch64 ]; then
+    echo "Cross-build requires SPEAKER_BUNDLE=<ARM64 output from packaging/speaker/build-bundle.sh>." >&2
+    exit 1
+fi
+if [ -n "${SPEAKER_BUNDLE:-}" ]; then
+    SPEAKER_BUNDLE=$(realpath -es -- "$SPEAKER_BUNDLE")
+    "$ROOT/packaging/speaker/verify-bundle.sh" "$SPEAKER_BUNDLE"
+fi
 cd "$ROOT"
 COMMIT=$(git rev-parse --short HEAD)
 DIRTY=
@@ -67,6 +77,18 @@ else
 fi
 file "$STAGE/opt/airplay/uxplay" | grep -q 'ARM aarch64' || { echo "uxplay: not an arm64 binary" >&2; exit 1; }
 
+echo "== speaker worker"
+if [ -n "${SPEAKER_BUNDLE:-}" ]; then
+    cp -R -- "$SPEAKER_BUNDLE" "$STAGE/opt/speaker"
+else
+    packaging/speaker/build-bundle.sh "$STAGE/opt/speaker"
+fi
+packaging/speaker/verify-bundle.sh "$STAGE/opt/speaker"
+mkdir -p "$STAGE/packaging/speaker"
+install -m 0755 packaging/speaker/verify-bundle.sh "$STAGE/packaging/speaker/"
+install -m 0644 packaging/speaker/sherpa-notices.lock "$STAGE/packaging/speaker/"
+cp tools/speaker/quack-speaker.c "$STAGE/source/"
+
 echo "== data, packaging, docs"
 cp -R characters "$STAGE/opt/characters"
 cp -R locales "$STAGE/opt/locales"
@@ -103,6 +125,9 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/build-uxplay.s
   opt/quack (the wake word): licenses/wakeword-THIRD_PARTY.md.
 - femtovg 0.27.0 (in opt/quack): MIT OR Apache-2.0, with source/femtovg-0.27.0-rotation.patch."
     echo "- opt/quack-web links the system's WPE WebKit (LGPL-2.1/BSD) dynamically; nothing of it is in the bundle."
+    echo
+    echo "- opt/speaker contains the local speaker worker (GPL-3.0-or-later) with CAM++ and Sherpa (Apache-2.0),"
+    echo "  and Pyannote segmentation and ONNX Runtime (MIT). See opt/speaker/SOURCES and opt/speaker/licenses/."
     echo
     echo "## Rust crates compiled into the binaries (name version | licence)"
     echo
