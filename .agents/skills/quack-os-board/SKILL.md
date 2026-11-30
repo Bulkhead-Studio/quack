@@ -15,7 +15,7 @@ description: >-
 - **Common overlay & scripts:** `os/common/` (`packages.txt`, `dpkg/`, `bin/quack-os-migrate`, `bin/quack-perf-tune`, `bin/quack-wifi-tune`, `bin/quack-bench`, `bin/quackfetch`, `systemd/`, `udev/`).
 - **Board overlays:** `os/boards/<board>/{board.env,apply.sh}` (`thinksmart-view`, `qemu-virt`).
 - **Convergent migrations:** `os/migrations/NNNN-*.sh` (idempotent scripts executed sequentially by `quack-os-migrate`).
-- **Turbo drop-ins & kernel/driver:** `packaging/99-quack-appliance.conf`, `packaging/home-companion-turbo.conf`, `os/common/kernel/`, `os/boards/thinksmart-view/kernel/`, `os/drivers/quack-input-boost/`.
+- **Turbo drop-ins & kernel/driver:** `packaging/99-quack-appliance.conf`, `packaging/quack-turbo.conf`, `os/common/kernel/`, `os/boards/thinksmart-view/kernel/`, `os/drivers/quack-input-boost/`.
 
 ## 2. Adding a Migration or Board
 

@@ -447,10 +447,13 @@ def audit_stage_sprite_aspect(snapshot: dict, ui_tree: dict, *, max_rel_err: flo
 
 
 def collect_unit01_hw_snapshot(ssh_cmd_base: list[str], host: str) -> dict:
-    """Read live home-companion RSS, FDs, threads, and zombie process count on Unit 01."""
+    """Read live quack RSS, FDs, threads, and zombie process count on Unit 01."""
     script = r"""
 set -euo pipefail
-pid=$(systemctl show --property=MainPID --value home-companion.service)
+pid=$(systemctl show --property=MainPID --value quack.service)
+if [ "${pid:-0}" -le 0 ] 2>/dev/null; then
+    pid=$(systemctl show --property=MainPID --value home-companion.service)
+fi
 test "$pid" -gt 0
 echo "PID=$pid"
 awk '/^(VmRSS|VmHWM|RssAnon|RssFile|RssShmem|VmSwap|Threads):/ { print $1, $2 }' "/proc/$pid/status"
@@ -513,7 +516,7 @@ ps -eo stat=,ppid=,comm=
 
 def collect_unit01_journal(ssh_cmd_base: list[str], host: str, *argv: str) -> list[dict]:
     """Fetch structured Unit 01 journal entries without comparing host/device clocks."""
-    args = ["journalctl", "-u", "home-companion.service", "--no-pager", "--output=json", *argv]
+    args = ["journalctl", "-u", "quack.service", "--no-pager", "--output=json", *argv]
     res = subprocess.run(
         [*ssh_cmd_base, host, shlex.join(args)],
         text=True,
@@ -542,7 +545,7 @@ def audit_unit01_hw_health(pre: dict, post: dict, journal: list[dict], timings: 
         valid[label] = good
     if all(valid.values()):
         if pre["pid"] != post["pid"]:
-            issues.append(f"home-companion PID changed mid-run ({pre['pid']} -> {post['pid']})")
+            issues.append(f"quack PID changed mid-run ({pre['pid']} -> {post['pid']})")
         rss_delta_mib = (post["rss_kb"] - pre["rss_kb"]) / 1024.0
         if rss_delta_mib > 35.0:
             issues.append(f"VmRSS grew by {rss_delta_mib:.1f} MiB (> 35.0 MiB limit)")

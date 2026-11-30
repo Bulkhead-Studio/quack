@@ -47,14 +47,14 @@ When changing structs, flags, ports, limits, schemas, or tuning knobs, update co
 ./tools/quack-docs-agent.py --bundle out/knowledge --mcp-stdio
 
 # Rust tests, unified eval & mandatory Layer-1 0 dB silent visual E2E
-cargo test -p home-companion --lib
+cargo test -p quack --lib
 cargo test -p quack-agent
 ./tools/quack-eval.py --scope all --json
 ./tools/quack-sim.sh e2e --out /tmp/quack-sim-e2e
 ./tools/verify-release.sh --full
 ```
 
-ARM64 build: `cargo build --release --target aarch64-unknown-linux-gnu -p home-companion --no-default-features --features fbdev,gpu` (Debian 13 ARM64 cross-build toolchain/container).
+ARM64 build: `cargo build --release --target aarch64-unknown-linux-gnu -p quack --no-default-features --features fbdev,gpu` (Debian 13 ARM64 cross-build toolchain/container).
 
 ## Non-Inferable Landmines
 

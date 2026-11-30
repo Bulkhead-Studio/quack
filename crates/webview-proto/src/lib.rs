@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! The protocol between the body (`home-companion`) and the web view helper (`home-companion-web`), over a
+//! The protocol between the body (`quack`) and the web view helper (`quack-web`), over a
 //! `SOCK_SEQPACKET` Unix socket: one message per packet, an 8-byte little-endian header
 //! (type, flags, length) and a payload; file descriptors (the dma-buf planes of a frame) travel
 //! as `SCM_RIGHTS`. The same wire layout is kept in lockstep in
-//! `web/home-companion-web/protocol.h` for the C helper (verified by `web/protocol-test.c`).
+//! `web/quack-web/protocol.h` for the C helper (verified by `web/protocol-test.c`).
 //!
 //! Compatibility: a receiver ignores message types it does not know and bytes after the
 //! fields it knows, so later versions can add messages and append fields.

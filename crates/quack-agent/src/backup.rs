@@ -496,7 +496,7 @@ fn collect_tracked_paths(
         && let Ok(meta) = fs::symlink_metadata(cfg_path)
         && meta.file_type().is_file()
     {
-        files.insert("config/home-companion.toml".into(), cfg_path.clone());
+        files.insert("config/quack.toml".into(), cfg_path.clone());
     }
     let cameras_db = state_dir.join("cameras.db");
     let has_cameras_db = fs::symlink_metadata(&cameras_db)
@@ -679,7 +679,7 @@ fn mode_for_archive_path(archive_path: &str) -> u32 {
     {
         return 0o600;
     }
-    if archive_path == "config/home-companion.toml" {
+    if archive_path == "config/quack.toml" || archive_path == "config/home-companion.toml" {
         return 0o600;
     }
     0o644
@@ -839,7 +839,10 @@ fn validate_archive_rel_path(path: &Path, is_dir: bool) -> Result<String, String
         return Ok(normalized);
     }
 
-    if normalized == "manifest.json" || normalized == "config/home-companion.toml" {
+    if normalized == "manifest.json"
+        || normalized == "config/quack.toml"
+        || normalized == "config/home-companion.toml"
+    {
         return Ok(normalized);
     }
 
@@ -1034,7 +1037,7 @@ pub fn restore_encrypted_backup(
     for (rel, (staged_path, _, _)) in &extracted_files {
         let bytes = fs::read(staged_path)
             .map_err(|e| format!("read staged {rel}: {e}"))?;
-        if rel == "config/home-companion.toml" {
+        if rel == "config/quack.toml" || rel == "config/home-companion.toml" {
             if let Some(cfg_dst) = config_restore_path {
                 write_file_atomic_durable(cfg_dst, &bytes, 0o600)
                     .map_err(|e| format!("restore {}: {e}", cfg_dst.display()))?;

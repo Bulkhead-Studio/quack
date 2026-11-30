@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
-# Builds the release bundle home-companion-<version>-arm64.tar.gz: the binaries cross-built for arm64 and
+# Builds the release bundle quack-<version>-arm64.tar.gz: the binaries cross-built for arm64 and
 # stripped, the character, the locales, the systemd units, the firewall and udev files, install.sh and the
 # licences, in one tree that install.sh installs on the device (packaging/INSTALL.md).
 #
@@ -10,9 +10,9 @@
 #
 # Runs on amd64 Debian 13 with the arm64 multiarch libraries, Rust's aarch64-unknown-linux-gnu target and
 # aarch64-linux-gnu-gcc, like the device builds. Environment:
-#   WEB_HELPER=<file>  the web helper home-companion-web (web/, C) already built for arm64: it needs
+#   WEB_HELPER=<file>  the web helper quack-web (web/, C) already built for arm64: it needs
 #                      libwpewebkit-2.0-dev 2.54, which an amd64 cross setup does not have; built here with
-#                      `make -C web/home-companion-web` when its pkg-config file is found
+#                      `make -C web/quack-web` when its pkg-config file is found
 #   UXPLAY=<file>      UxPlay already built by tools/airplay/build-uxplay.sh (else it is built now)
 #   JOBS=<n>           cargo's jobs (default 6)
 set -eu
@@ -20,7 +20,7 @@ set -eu
 VERSION=${1:?usage: build-bundle.sh <version> [out-dir]}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$(mkdir -p "${2:-$ROOT/out/release}" && cd "${2:-$ROOT/out/release}" && pwd)
-NAME=home-companion-$VERSION-arm64
+NAME=quack-$VERSION-arm64
 STAGE=$OUT/$NAME
 TARGET=aarch64-unknown-linux-gnu
 REL=$ROOT/target/$TARGET/release
@@ -36,27 +36,27 @@ export PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS="${JOBS:-6}"
 export PKG_CONFIG_SYSROOT_DIR=/ PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig PKG_CONFIG_ALLOW_CROSS=1
 
 echo "== binaries ($TARGET)"
-cargo build -q --release --target $TARGET -p home-companion --no-default-features --features fbdev,gpu
+cargo build -q --release --target $TARGET -p quack --no-default-features --features fbdev,gpu
 git checkout -q Cargo.lock 2>/dev/null || true
 
 rm -rf "$STAGE" "$OUT/$NAME.tar.gz"
 mkdir -p "$STAGE/opt/airplay" "$STAGE/packaging" "$STAGE/licenses" "$STAGE/source"
-$STRIP -o "$STAGE/opt/home-companion" "$REL/home-companion"
+$STRIP -o "$STAGE/opt/quack" "$REL/quack"
 
 echo "== web helper"
 if [ -n "${WEB_HELPER:-}" ]; then
-    install -m 0755 "$WEB_HELPER" "$STAGE/opt/home-companion-web"
+    install -m 0755 "$WEB_HELPER" "$STAGE/opt/quack-web"
     WEB_FROM="prebuilt ($(basename "$WEB_HELPER"), sha256 $(sha256sum "$WEB_HELPER" | cut -c1-16))"
 elif PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --exists wpe-webkit-2.0; then
-    make -C web/home-companion-web CC=aarch64-linux-gnu-gcc \
+    make -C web/quack-web CC=aarch64-linux-gnu-gcc \
         PKG_CONFIG="env PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config" >/dev/null
-    $STRIP -o "$STAGE/opt/home-companion-web" web/home-companion-web/home-companion-web
-    WEB_FROM="built from web/home-companion-web"
+    $STRIP -o "$STAGE/opt/quack-web" web/quack-web/quack-web
+    WEB_FROM="built from web/quack-web"
 else
-    echo "no libwpewebkit-2.0-dev for arm64 here: set WEB_HELPER=<prebuilt home-companion-web>" >&2
+    echo "no libwpewebkit-2.0-dev for arm64 here: set WEB_HELPER=<prebuilt quack-web>" >&2
     exit 1
 fi
-file "$STAGE/opt/home-companion-web" | grep -q 'ARM aarch64' || { echo "$WEB_HELPER: not an arm64 binary" >&2; exit 1; }
+file "$STAGE/opt/quack-web" | grep -q 'ARM aarch64' || { echo "$WEB_HELPER: not an arm64 binary" >&2; exit 1; }
 
 echo "== UxPlay"
 if [ -n "${UXPLAY:-}" ]; then
@@ -75,10 +75,10 @@ for file in okay_nabu.json okay_nabu.tflite; do
     install -m 0644 "crates/wakeword/fixtures/okay_nabu/$file" "$STAGE/opt/wakewords/$file"
 done
 install -m 0644 crates/wakeword/fixtures/okay_nabu/LICENSE "$STAGE/opt/wakewords/LICENSE-okay-nabu"
-cp packaging/home-companion.service packaging/home-companion-web.service \
-    packaging/home-companion.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
-    packaging/99-home-companion-backlight.rules packaging/home-companion-audio-reboot.sh \
-    packaging/home-companion.toml.in "$STAGE/packaging/"
+cp packaging/quack.service packaging/quack-web.service \
+    packaging/quack.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
+    packaging/99-quack-backlight.rules packaging/quack-audio-reboot.sh \
+    packaging/quack.toml.in "$STAGE/packaging/"
 install -m 0755 packaging/install.sh "$STAGE/install.sh"
 cp packaging/INSTALL.md "$STAGE/INSTALL.md"
 cp LICENSE "$STAGE/LICENSE"
@@ -89,9 +89,9 @@ cp crates/wakeword/THIRD_PARTY.md "$STAGE/licenses/wakeword-THIRD_PARTY.md"
 cp third_party/femtovg/femtovg-0.27.0-rotation.patch "$STAGE/source/" 2>/dev/null || cp third_party/femtovg-0.27.0-rotation.patch "$STAGE/source/"
 cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/build-uxplay.sh "$STAGE/source/"
 {
-    echo "# Third-party software in home-companion $VERSION"
+    echo "# Third-party software in quack $VERSION"
     echo
-    echo "home-companion itself is GPL-3.0-or-later (LICENSE); the built-in characters (alfred, bramble, truffle, tumble) are CC0-1.0 (opt/characters/*),"
+    echo "quack itself is GPL-3.0-or-later (LICENSE); the built-in characters (alfred, bramble, truffle, tumble) are CC0-1.0 (opt/characters/*),"
     echo "except the wake and stop word models, whose licences are next to them (opt/characters/alfred/wakeword/LICENSE,"
     echo "opt/characters/alfred/stopword/LICENSE-stop and README.md: \"basta\" and \"stop_alfred\" were trained with"
     echo "synthetic voices that include Piper voices under non-commercial licences)."
@@ -100,13 +100,13 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/build-uxplay.s
     echo "- opt/airplay/uxplay: UxPlay 1.73.7 (https://github.com/FDH2/UxPlay, tag v1.73.7), GPL-3.0 (LICENSE), with"
     echo "  source/uxplay-1.73.7-home-companion.patch, built by source/build-uxplay.sh."
     echo "- TensorFlow Lite Micro, microfrontend, FlatBuffers (Apache-2.0) and KISS FFT (BSD-3-Clause) in
-  opt/home-companion (the wake word): licenses/wakeword-THIRD_PARTY.md.
-- femtovg 0.27.0 (in opt/home-companion): MIT OR Apache-2.0, with source/femtovg-0.27.0-rotation.patch."
-    echo "- opt/home-companion-web links the system's WPE WebKit (LGPL-2.1/BSD) dynamically; nothing of it is in the bundle."
+  opt/quack (the wake word): licenses/wakeword-THIRD_PARTY.md.
+- femtovg 0.27.0 (in opt/quack): MIT OR Apache-2.0, with source/femtovg-0.27.0-rotation.patch."
+    echo "- opt/quack-web links the system's WPE WebKit (LGPL-2.1/BSD) dynamically; nothing of it is in the bundle."
     echo
     echo "## Rust crates compiled into the binaries (name version | licence)"
     echo
-    cargo tree -p home-companion --no-default-features --features fbdev,gpu --target $TARGET -e normal --prefix none -f '{p}|{l}' 2>/dev/null \
+    cargo tree -p quack --no-default-features --features fbdev,gpu --target $TARGET -e normal --prefix none -f '{p}|{l}' 2>/dev/null \
         | sed -e 's/ (\*)$//' -e 's/ (\/[^)]*)//' -e 's/ (proc-macro)//' | sort -u | sed 's/^/- /'
 } >"$STAGE/THIRD-PARTY.md"
 printf 'version=%s\ncommit=%s%s\nbuilt=%s\nweb_helper=%s\n' "$VERSION" "$COMMIT" "$DIRTY" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

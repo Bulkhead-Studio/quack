@@ -102,9 +102,9 @@ builder_image=${QUACK_BUILDER_IMAGE:-"quack-gate2-builder:trixie"}
 
 qa_feature=
 if "$sim_train"; then
-    qa_feature=",home-companion/qa"
+    qa_feature=",quack/qa"
 fi
-features="home-companion/fbdev,home-companion/gpu,home-companion/webrtc-system${qa_feature}"
+features="quack/fbdev,quack/gpu,quack/webrtc-system${qa_feature}"
 
 if "$dry_run"; then
     cat <<EOF
@@ -123,24 +123,24 @@ if "$dry_run"; then
 
 Stage 1 (profile-generate):
   RUSTFLAGS="${board_rustflags} -C link-arg=-Wl,-rpath,\$ORIGIN -C link-arg=-fuse-ld=lld -C profile-generate=/pgo-prof"
-  cargo build --locked --release -p home-companion -p quack-agent --bin home-companion --bin quackctl --no-default-features --features "${features}"
+  cargo build --locked --release -p quack -p quack-agent --bin quack --bin quackctl --no-default-features --features "${features}"
 
 Stage 2 (profile training, LLVM_PROFILE_FILE=/pgo-prof/quack-%p-%m.profraw):
   /target/release/quackctl eval --compare-facade
   /target/release/quackctl prompt preview --mock-home --query "turn on kitchen light"
   /target/release/quackctl tools --mock-home --principal family
-  /target/release/home-companion --version
-  /target/release/home-companion --simulator --print-config >/dev/null
-  /target/release/home-companion check-config --simulator
-  /target/release/home-companion presence-probe --simulate --samples 5
+  /target/release/quack --version
+  /target/release/quack --simulator --print-config >/dev/null
+  /target/release/quack check-config --simulator
+  /target/release/quack presence-probe --simulate --samples 5
   cargo test --locked --release -p character -- neon
   $(if "$sim_train"; then printf '%s' "QUACK_SIM_TARGET_CACHE=${target_cache} ./tools/quack-sim.sh e2e --skip-build"; fi)
 
 Stage 3 (llvm-profdata merge + profile-use + LTO=${lto_mode}):
   llvm-profdata merge -o /pgo-prof/merged.profdata /pgo-prof/*.profraw
   RUSTFLAGS="${board_rustflags} -C link-arg=-Wl,-rpath,\$ORIGIN -C link-arg=-fuse-ld=lld -C profile-use=/pgo-prof/merged.profdata -C lto=${lto_mode} -C codegen-units=1"
-  cargo build --locked --release -p home-companion -p quack-agent --bin home-companion --bin quackctl --no-default-features --features "${features}"
-  install -> ${out_dir}/{home-companion,quackctl,libwebrtc-audio-processing-2.so.1,merged.profdata}
+  cargo build --locked --release -p quack -p quack-agent --bin quack --bin quackctl --no-default-features --features "${features}"
+  install -> ${out_dir}/{quack,quackctl,libwebrtc-audio-processing-2.so.1,merged.profdata}
 EOF
     exit 0
 fi
@@ -183,8 +183,8 @@ fi
 
 echo "==> [Stage 1/3] Building PGO-instrumented binaries (-C profile-generate)"
 export RUSTFLAGS="$base_flags -C profile-generate=/pgo-prof"
-cargo build --locked --release -p home-companion -p quack-agent \
-    --bin home-companion --bin quackctl --no-default-features \
+cargo build --locked --release -p quack -p quack-agent \
+    --bin quack --bin quackctl --no-default-features \
     --features "$QUACK_FEATURES"
 
 echo "==> [Stage 2/3] Running ARM64 PGO training workloads"
@@ -196,10 +196,10 @@ mkdir -p "$QUACK_DATA_DIR"
 /target/release/quackctl eval --compare-facade >/dev/null
 /target/release/quackctl prompt preview --mock-home --query "turn on kitchen light" >/dev/null
 /target/release/quackctl tools --mock-home --principal family >/dev/null
-/target/release/home-companion --version >/dev/null
-/target/release/home-companion --simulator --print-config >/dev/null
-/target/release/home-companion check-config --simulator >/dev/null
-/target/release/home-companion presence-probe --simulate --samples 5 >/dev/null || true
+/target/release/quack --version >/dev/null
+/target/release/quack --simulator --print-config >/dev/null
+/target/release/quack check-config --simulator >/dev/null
+/target/release/quack presence-probe --simulate --samples 5 >/dev/null || true
 cargo test --locked --release -p character -- neon >/dev/null
 
 chown -R "$OWNER" /pgo-prof || true
@@ -289,11 +289,11 @@ fi
 
 echo "==> [Stage 3/3] Building PGO + LTO=${QUACK_LTO} release binaries"
 export RUSTFLAGS="$base_flags -C profile-use=/pgo-prof/merged.profdata -C lto=${QUACK_LTO} -C codegen-units=1"
-cargo build --locked --release -p home-companion -p quack-agent \
-    --bin home-companion --bin quackctl --no-default-features \
+cargo build --locked --release -p quack -p quack-agent \
+    --bin quack --bin quackctl --no-default-features \
     --features "$QUACK_FEATURES"
 
-for bin in home-companion quackctl; do
+for bin in quack quackctl; do
     install -m 0755 "/target/release/$bin" "/artifacts/$bin"
     chown "$OWNER" "/artifacts/$bin"
     stat -c '%s' "/artifacts/$bin" |

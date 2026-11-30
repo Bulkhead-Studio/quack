@@ -32,16 +32,16 @@ git clone https://github.com/Guydada/quack.git
 cd quack
 
 # 1. Interactive desktop simulator
-cargo run -p home-companion -- --simulator
+cargo run -p quack -- --simulator
 
 # 2. Headless 0 dB screenshot check
-cargo run -p home-companion -- --renderer headless --state home --exit-after 3 --screenshot /tmp/quack-home.png
+cargo run -p quack -- --renderer headless --state home --exit-after 3 --screenshot /tmp/quack-home.png
 
 # 3. Full 0 dB Docker simulator visual E2E suite (landscape + portrait)
 ./tools/quack-sim.sh e2e
 ```
 
-Minimal private config (`/etc/home-companion/home-companion.toml`, secrets in `0600` `/etc/home-companion/quack-secrets.env`):
+Minimal private config (`/etc/quack/quack.toml`, secrets in `0600` `/etc/quack/quack-secrets.env`):
 
 ```toml
 version = 1
@@ -59,8 +59,8 @@ spoken_languages = ["en", "he", "ru"]
 follow_spoken_language = true
 ```
 
-Validate config: `cargo run -p home-companion -- check-config --config /etc/home-companion/home-companion.toml`.
-Build ARM64 release: `cargo build --release --target aarch64-unknown-linux-gnu -p home-companion --no-default-features --features fbdev,gpu` (`./tools/release/build-bundle.sh` for device bundles; see [`packaging/INSTALL.md`](packaging/INSTALL.md)).
+Validate config: `cargo run -p quack -- check-config --config /etc/quack/quack.toml`.
+Build ARM64 release: `cargo build --release --target aarch64-unknown-linux-gnu -p quack --no-default-features --features fbdev,gpu` (`./tools/release/build-bundle.sh` for device bundles; see [`packaging/INSTALL.md`](packaging/INSTALL.md)).
 
 ## Agent-First Knowledge Map (No Prose `docs/`)
 

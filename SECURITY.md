@@ -25,7 +25,7 @@ public internet) while defending against realistic in-home and software threats:
    `${ENV_VAR}` placeholders), malicious redirects, path traversal (`../`, escaping symlinks), or
    image decompression bombs intended to OOM a 2 GB RAM device.
 4. **Local Privilege Escalation & Hardware Sensor Privacy:**
-   If a network-facing or media-parsing service (`home-companion`, `mediamtx`, `home-companion-web`)
+   If a network-facing or media-parsing service (`quack`, `mediamtx`, `quack-web`)
    is compromised, OS sandboxing and least-privilege boundaries must block escalation to `root` and
    prevent bypassing the physical camera lens shutter (`SW_CAMERA_LENS_COVER`).
 5. **Credential & Household Privacy Exposure:**
@@ -54,7 +54,7 @@ public internet) while defending against realistic in-home and software threats:
 - **Key-only SSH:** Provisioning disables password login (`PasswordAuthentication no`,
   `KbdInteractiveAuthentication no`, `PermitRootLogin prohibit-password`) and deployment scripts
   pin `StrictHostKeyChecking=yes` with `ssh-ed25519` known-hosts files.
-- **Local Web Companion (`0.0.0.0:8080`, LAN-scoped in `packaging/home-companion.nft`):**
+- **Local Web Companion (`0.0.0.0:8080`, LAN-scoped in `packaging/quack.nft`):**
   - Designed for **trusted private residential LANs** over plain `HTTP` by default (zero cloud,
     custom-CA, or Tailscale dependency for standalone OSS installs; isolate untrusted guest Wi-Fi
     to a guest SSID/VLAN and never port-forward TCP `8080`).
@@ -74,12 +74,12 @@ public internet) while defending against realistic in-home and software threats:
 
 ### Layer 2 — OS Sandboxing, Least Privilege & Fail-Closed Hardware Privacy
 - **Systemd sandboxing across all services:**
-  `home-companion`, `home-companion-brain`, `home-companion-web`, `btproxy`, `mediamtx`,
+  `quack`, `quack-web`, `btproxy`, `mediamtx`,
   `quack-camera-gate`, and `quack-camera-publisher` enforce `NoNewPrivileges=yes`,
   `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `ProtectKernelModules=yes`,
   `ProtectKernelLogs=yes`, `ProtectControlGroups=yes`, `LockPersonality=yes`, `RestrictSUIDSGID=yes`,
   `RestrictNamespaces=yes`, `SystemCallArchitectures=native`, and minimal `RestrictAddressFamilies`.
-  `home-companion.service` sets `UMask=0077`.
+  `quack.service` sets `UMask=0077`.
 - **No unattended root self-updater:**
   The inherited GitHub release updater (`home-companion-update.{path,service}`) is retired; it
   followed the upstream fork's releases as root. Upgrades come only from an operator-run release
@@ -89,7 +89,7 @@ public internet) while defending against realistic in-home and software threats:
   On hardware where the physical shutter (`SW_CAMERA_LENS_COVER`) does not cut sensor power
   electrically, `quack-camera-gate`, `quack-camera-demand`, `quack-camera-publisher`, and systemd
   `ExecCondition`/`ConditionPathExists` all **fail closed** unless `/run/quack-camera/shutter`
-  explicitly reads `open` AND `/var/lib/home-companion/camera-disabled` is absent.
+  explicitly reads `open` AND `/var/lib/quack/camera-disabled` is absent.
 
 ### Layer 3 — Deterministic Rust Agentic Guardrails
 - **Caller Principal Separation (`crates/quack-agent/src/policy.rs`):**

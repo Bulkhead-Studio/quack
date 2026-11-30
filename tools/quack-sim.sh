@@ -58,9 +58,9 @@ set -euo pipefail
 if command -v ld.lld >/dev/null; then
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
 fi
-cargo build --locked --release -p home-companion -p quack-agent \
-    --bin home-companion --bin quackctl --no-default-features \
-    --features home-companion/fbdev,home-companion/qa
+cargo build --locked --release -p quack -p quack-agent \
+    --bin quack --bin quackctl --no-default-features \
+    --features quack/fbdev,quack/qa
 BUILDER
 }
 
@@ -72,8 +72,8 @@ start_sim() {
     if ! "$skip_build"; then
         build_sim
     fi
-    if [[ ! -x "$TARGET_CACHE/release/home-companion" ]]; then
-        printf 'Missing simulator binary at %s/release/home-companion\n' "$TARGET_CACHE" >&2
+    if [[ ! -x "$TARGET_CACHE/release/quack" ]]; then
+        printf 'Missing simulator binary at %s/release/quack\n' "$TARGET_CACHE" >&2
         exit 1
     fi
     stop_sim
@@ -134,7 +134,7 @@ done
 # Prepare writable copies only. Synthetic aliases deliberately exercise PNG fallback.
 for pack in /tmp/sim-chars/*; do
     if [[ ! -L "$pack/poses" ]]; then
-        /target/release/home-companion prepare-stage "$pack"
+        /target/release/quack prepare-stage "$pack"
     fi
 done
 
@@ -209,15 +209,15 @@ pip = 105
 bark = 45
 TOML
 
-exec /target/release/home-companion --config /tmp/sim.toml
+exec /target/release/quack --config /tmp/sim.toml
 SIM
 )
     docker run -d --name "$CONTAINER" --platform linux/arm64 \
         --network host \
-        --env-file <(sed -En 's/^Environment=((MALLOC_ARENA_MAX|MALLOC_MMAP_THRESHOLD_)=[0-9]+)$/\1/p' packaging/home-companion.service) \
+        --env-file <(sed -En 's/^Environment=((MALLOC_ARENA_MAX|MALLOC_MMAP_THRESHOLD_)=[0-9]+)$/\1/p' packaging/quack.service) \
         -v "$PWD:/work:ro" -v "$TARGET_CACHE:/target:ro" -v "$IPC_DIR:$IPC_DIR" \
         "${character_mount[@]}" -w /work \
-        -e HOME_COMPANION_QA_FIXTURES=1 \
+        -e QUACK_QA_FIXTURES=1 \
         -e QUACK_REPO_ROOT=/work \
         -e QUACK_SIM_PORT="$PORT" \
         -e QUACK_SIM_IPC_DIR="$IPC_DIR" \

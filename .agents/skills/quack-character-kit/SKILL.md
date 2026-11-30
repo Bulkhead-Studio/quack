@@ -19,7 +19,7 @@ Build drop-in character packs for **Project Quack** that match Alfred's 2D hand-
 ## Built-in OSS vs. BYOC (Custom) Boundary
 
 - **Built-in OSS cast (`characters/{alfred,bramble,truffle,tumble}/`):** Ships in the public repository (`CC0-1.0`, zero personal names or household data). Enforced by `./tools/check-private.sh` and `tools/character_kit.py install --builtin`.
-- **BYOC / Custom packs:** Author in a private staging directory outside `characters/` (default `install` output is `out/characters/<id>`). Deploy to the device's custom packs directory (`[quack.characters].custom_dir`, default `/var/lib/home-companion/packs/characters/<id>/`) or upload via the Web Companion. Keep personal traits, voice presets, stage-height overrides, and custom Veo prompts in a private `--spec <spec.json>` file—never in this repository.
+- **BYOC / Custom packs:** Author in a private staging directory outside `characters/` (default `install` output is `out/characters/<id>`). Deploy to the device's custom packs directory (`[quack.characters].custom_dir`, default `/var/lib/quack/packs/characters/<id>/`) or upload via the Web Companion. Keep personal traits, voice presets, stage-height overrides, and custom Veo prompts in a private `--spec <spec.json>` file—never in this repository.
 
 ## Canonical Pack Layout
 

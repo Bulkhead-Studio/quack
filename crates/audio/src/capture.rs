@@ -76,7 +76,7 @@ impl CaptureShared {
     }
 }
 
-/// Development only: with `HOME_COMPANION_INJECT_DIR` set, a 16 kHz WAV dropped there as
+/// Development only: with `QUACK_INJECT_DIR` (or legacy `HOME_COMPANION_INJECT_DIR`) set, a 16 kHz WAV dropped there as
 /// `inject.wav` replaces the microphone, frame by frame at the card's pace, then the file is
 /// removed and the microphone comes back. It lets recorded voices drive the running body (the
 /// wake word, the reflexes, Home Assistant) for trials without a person in the room.
@@ -88,7 +88,8 @@ struct Injector {
 
 impl Injector {
     fn from_env() -> Option<Injector> {
-        let dir = std::env::var_os("HOME_COMPANION_INJECT_DIR")?;
+        let dir = std::env::var_os("QUACK_INJECT_DIR")
+            .or_else(|| std::env::var_os("HOME_COMPANION_INJECT_DIR"))?;
         let path = std::path::PathBuf::from(dir).join("inject.wav");
         log::warn!("capture: test injection on, from {}", path.display());
         Some(Injector {

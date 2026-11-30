@@ -3,7 +3,7 @@
 
 [package]
 name = "webview-proto"
-description = "The socket protocol between the body and the web view helper (home-companion-web): frames as dma-buf, input, control (crates/webview-proto)"
+description = "The socket protocol between the body and the web view helper (quack-web): frames as dma-buf, input, control (crates/webview-proto)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

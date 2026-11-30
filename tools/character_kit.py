@@ -474,7 +474,7 @@ def install_character(char_dir: Path, target_root: Path, *, builtin: bool = Fals
             f"Refusing to install BYOC pack '{char_id}' into built-in OSS directory {oss_builtin_root}. "
             f"Allowed built-ins: {sorted(BUILTIN_CHARACTER_IDS)}. "
             "Install BYOC packs to a custom directory (e.g. --target-root out/characters or "
-            "/var/lib/home-companion/packs/characters)."
+            "/var/lib/quack/packs/characters)."
         )
 
     ok, errs = validate_character(char_dir, installed=False)

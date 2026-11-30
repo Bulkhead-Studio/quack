@@ -241,7 +241,7 @@ async fn run_cli() -> Result<(), String> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
-                    "GEMINI_API_KEY not set in environment (pass --env-file /etc/home-companion/quack-secrets.env)"
+                    "GEMINI_API_KEY not set in environment (pass --env-file /etc/quack/quack-secrets.env)"
                         .to_string()
                 })?;
             let model = parse_flag(&args, "--model")
@@ -300,8 +300,12 @@ fn load_cameras_cli_config(path: Option<String>) -> Result<CliRootConfig, String
     let resolved = path
         .map(PathBuf::from)
         .or_else(|| {
-            let default = PathBuf::from("/etc/home-companion/home-companion.toml");
-            default.exists().then_some(default)
+            let primary = PathBuf::from("/etc/quack/quack.toml");
+            if primary.exists() {
+                return Some(primary);
+            }
+            let legacy = PathBuf::from("/etc/home-companion/home-companion.toml");
+            legacy.exists().then_some(legacy)
         });
     let Some(cfg_path) = resolved else {
         return Ok(CliRootConfig::default());

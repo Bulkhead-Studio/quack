@@ -1,7 +1,7 @@
 ---
 name: quack-packs-and-canvas
 description: >-
-  Workflows, invariants, and source pointers for home-companion-web Canvas IPC,
+  Workflows, invariants, and source pointers for quack-web Canvas IPC,
   character kits and Streaming WebP rigs, locales, and the Sound Pack v2 media
   builder.
 ---
@@ -10,9 +10,9 @@ description: >-
 
 **Thesis:** Keep protocol headers, rig security bounds, locale keys, and media specs authoritative in code—never copy struct layouts or byte constants into Markdown.
 
-## 1. `home-companion-web` Socket Protocol & Canvas Mode
+## 1. `quack-web` Socket Protocol & Canvas Mode
 
-- **Authoritative code:** `crates/webview-proto/src/lib.rs` (Rust) and `web/home-companion-web/protocol.h` (C), kept in lockstep by `web/protocol-test.c` (plus `crates/webview-fake` and `crates/webview-viewer` test helpers).
+- **Authoritative code:** `crates/webview-proto/src/lib.rs` (Rust) and `web/quack-web/protocol.h` (C), kept in lockstep by `web/protocol-test.c`.
 - **Non-inferable invariants:**
   - Single Unix `SOCK_SEQPACKET` socket with dma-buf fds over `SCM_RIGHTS`.
   - Canvas Mode loads strictly under `quack-asset://` with offline CSP and exits cleanly on close so idle WPE RAM drops to `0 MiB`.

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
-# UxPlay 1.73.7 with our patch (uxplay-1.73.7-home-companion.patch: option -hc, see crates/home-companion/src/airplay.rs) for
-# arm64 Debian 13. Output: <out>/uxplay, stripped, to install as /opt/home-companion/airplay/uxplay.
+# UxPlay 1.73.7 with our patch (uxplay-1.73.7-home-companion.patch: option -hc, see crates/quack/src/airplay.rs) for
+# arm64 Debian 13. Output: <out>/uxplay, stripped, to install as /opt/quack/airplay/uxplay.
 #
 #   tools/airplay/build-uxplay.sh [out]          # out defaults to ./out/uxplay
 #

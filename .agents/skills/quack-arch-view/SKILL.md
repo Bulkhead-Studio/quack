@@ -42,7 +42,7 @@ What `tools/build-knowledge.py` extracts live from source:
 ## 3. Render Custom On-Demand Subsystem Diagrams
 
 When a user asks for a deep dive into a specific subsystem (e.g., `VoiceInbox`, `CameraAggregator`, `BoardProfile`, `QuackPolicyPlugin`):
-1. Read the live Rust files directly (`crates/quack-agent/src/*.rs`, `crates/home-companion/src/*.rs`) plus `out/knowledge/knowledge.json`.
+1. Read the live Rust files directly (`crates/quack-agent/src/*.rs`, `crates/quack/src/*.rs`) plus `out/knowledge/knowledge.json`.
 2. Render a fresh Mermaid or self-contained HTML/SVG chart directly in the conversation (or inspect `out/knowledge/crates.svg`).
 3. Do **not** commit generated subsystem prose or static diagrams back into a `docs/` directory (blocked by `./tools/check-docs.sh`).
 

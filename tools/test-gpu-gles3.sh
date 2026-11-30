@@ -115,7 +115,7 @@ femtovg = { path = "/work/third_party/femtovg", default-features = false, featur
 imgref = "1.11.0"
 rgb = "0.8.50"
 TOML
-ln -s /work/crates/home-companion/tests/mesa_gles3_parity.rs "$HARNESS/src/main.rs"
+ln -s /work/crates/quack/tests/mesa_gles3_parity.rs "$HARNESS/src/main.rs"
 cp /work/Cargo.lock "$HARNESS/Cargo.lock"
 CARGO_TARGET_DIR=/target/standalone \
     RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg mesa_gles3_standalone" \
@@ -125,15 +125,15 @@ if [[ "$HAS_TFLM" == "1" ]]; then
     echo "==> [2/3] Building + running Slint FemtoVGRenderer Mesa GLES 3.2 parity (--features gpu)..."
     cd "$WS"
     cargo test --offline -j 4 \
-        -p home-companion --no-default-features --features fbdev,gpu \
+        -p quack --no-default-features --features fbdev,gpu \
         --test mesa_gles3_parity -- --nocapture
 
     echo "==> [3/3] Verifying clean compilation WITHOUT --features gpu (--features fbdev)..."
     cargo test --offline -j 4 \
-        -p home-companion --no-default-features --features fbdev \
+        -p quack --no-default-features --features fbdev \
         --test mesa_gles3_parity
 else
-    echo "==> [2/3] & [3/3] Skipping home-companion Cargo test (crates/wakeword/third_party missing; run fetch-tflm.sh)"
+    echo "==> [2/3] & [3/3] Skipping quack Cargo test (crates/wakeword/third_party missing; run fetch-tflm.sh)"
 fi
 RUNNER
 

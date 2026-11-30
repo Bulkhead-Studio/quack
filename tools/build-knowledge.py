@@ -501,7 +501,7 @@ def build_code_extracted_chunks(
 
 
 def crate_column(name: str) -> int:
-    if name == "home-companion" or name.startswith("quack-"):
+    if name == "quack" or name.startswith("quack-"):
         return 0
     if name.startswith("webview-"):
         return 2
@@ -578,7 +578,7 @@ def generate_crates_svg(
         cols[crate_column(c["name"])].append(c)
 
     order_hint = {
-        0: ["home-companion", "quack-agent", "quack-init", "quack-fw-loader", "quack-boot-splash"],
+        0: ["quack", "quack-agent", "quack-init", "quack-fw-loader", "quack-boot-splash"],
         1: ["audio", "wakeword", "locale", "character"],
     }
     for col_idx, items in cols.items():

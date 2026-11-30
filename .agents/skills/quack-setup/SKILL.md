@@ -22,10 +22,10 @@ git clone https://github.com/Guydada/quack.git
 cd quack
 
 # Interactive desktop window (uses host mic/speaker)
-cargo run -p home-companion -- --simulator
+cargo run -p quack -- --simulator
 
 # Headless 0 dB screenshot check
-cargo run -p home-companion -- --renderer headless --state home --exit-after 3 --screenshot /tmp/quack-home.png
+cargo run -p quack -- --renderer headless --state home --exit-after 3 --screenshot /tmp/quack-home.png
 
 # Full 0 dB Docker simulator E2E suite (landscape + portrait)
 ./tools/quack-sim.sh e2e --out /tmp/quack-sim-e2e
@@ -33,15 +33,15 @@ cargo run -p home-companion -- --renderer headless --state home --exit-after 3 -
 
 ## 3. Create Private Secrets (`0600`) & Config TOML
 
-Keep household settings strictly outside Git in `/etc/home-companion/home-companion.toml` (or `~/.config/home-companion/home-companion.toml` for simulator runs) and API credentials in a `0600` env file:
+Keep household settings strictly outside Git in `/etc/quack/quack.toml` (or `~/.config/quack/quack.toml` for simulator runs) and API credentials in a `0600` env file:
 
 ```sh
 umask 077
-sudo install -d -m 0750 /etc/home-companion
-cat <<'EOF' | sudo tee /etc/home-companion/quack-secrets.env >/dev/null
+sudo install -d -m 0750 /etc/quack
+cat <<'EOF' | sudo tee /etc/quack/quack-secrets.env >/dev/null
 GEMINI_API_KEY=replace-with-your-key
 EOF
-sudo chmod 0600 /etc/home-companion/quack-secrets.env
+sudo chmod 0600 /etc/quack/quack-secrets.env
 ```
 
 Minimal standalone config (add optional `[home_assistant]`, `[[quack.cameras.sources]]`, `[[quack.system2.sources]]`, or `[quack.focus]` as needed — see [quack-integrations](../quack-integrations/SKILL.md)):
@@ -69,14 +69,14 @@ follow_spoken_language = true
 Always validate config before starting or restarting the service:
 
 ```sh
-cargo run -p home-companion -- check-config --config /etc/home-companion/home-companion.toml
+cargo run -p quack -- check-config --config /etc/quack/quack.toml
 ```
 
 ## 4. Build & Package for ARM64 Appliances
 
 ```sh
 cargo build --release --target aarch64-unknown-linux-gnu \
-  -p home-companion --no-default-features --features fbdev,gpu
+  -p quack --no-default-features --features fbdev,gpu
 
 # Assemble release tarball (includes packaging/INSTALL.md, systemd units, nftables)
 ./tools/release/build-bundle.sh 0.3.1
