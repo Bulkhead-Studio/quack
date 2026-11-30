@@ -290,7 +290,7 @@ if [ "$SKIP_SPLASH" -eq 0 ]; then
     fi
 fi
 
-# 7. Install quack-os-migrate + sequential migrations, and seed first-install markers
+# 7. Install quack-os-migrate + sequential migrations. Seed markers only in a new image.
 install -D -m 0755 "$OS_DIR/common/bin/quack-os-migrate" \
     "$ROOTFS/usr/local/sbin/quack-os-migrate"
 
@@ -304,11 +304,16 @@ for mf in "${migration_files[@]}"; do
     install -D -m 0644 "$mf" "$ROOTFS/usr/share/quack/os/migrations/$(basename "$mf")"
 done
 
-"$OS_DIR/common/bin/quack-os-migrate" \
-    --first-install \
-    --migrations-dir "$ROOTFS/usr/share/quack/os/migrations" \
-    --state-dir "$ROOTFS/var/lib/quack/os-migrations" \
-    --lock-file "$LOCK_FILE"
+seed_markers=true
+if [ "$ROOTFS" -ef / ]; then
+    seed_markers=false
+else
+    "$OS_DIR/common/bin/quack-os-migrate" \
+        --first-install \
+        --migrations-dir "$ROOTFS/usr/share/quack/os/migrations" \
+        --state-dir "$ROOTFS/var/lib/quack/os-migrations" \
+        --lock-file "$LOCK_FILE"
+fi
 
 # 8. Verify installed overlay artifacts
 required_files=(
@@ -408,7 +413,7 @@ for mf in "${migration_files[@]}"; do
     mname="$(basename "$mf")"
     [ -f "$ROOTFS/usr/share/quack/os/migrations/$mname" ] || \
         die "verification failed: missing staged migration $mname"
-    [ -f "$ROOTFS/var/lib/quack/os-migrations/$mname" ] || \
+    ! "$seed_markers" || [ -f "$ROOTFS/var/lib/quack/os-migrations/$mname" ] || \
         die "verification failed: missing first-install marker $mname"
 done
 
@@ -419,8 +424,7 @@ if [ "$SKIP_SPLASH" -eq 0 ]; then
         die "verification failed: missing fb0-portrait.bgrx.gz"
 fi
 
-file_count="$(find "$ROOTFS" \( -type f -o -type l \) | wc -l | tr -d ' ')"
-marker_count="$(find "$ROOTFS/var/lib/quack/os-migrations" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+file_count=$((${#required_files[@]} + ${#required_symlinks[@]} + ${#migration_files[@]}))
 
 log "summary: board=${BOARD} arch=${BOARD_ARCH} panel=${PANEL_W}x${PANEL_H} rot=${LANDSCAPE_ROT} splash=${SPLASH_FMT} (skip_splash=${SKIP_SPLASH})"
-log "summary: verified ${file_count} files/symlinks and ${marker_count} seeded migration markers (dry_run=${DRY_RUN})"
+log "summary: verified ${file_count} listed overlay files/symlinks (dry_run=${DRY_RUN}, seed_markers=${seed_markers})"

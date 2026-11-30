@@ -813,10 +813,16 @@ def check_quackos_migrate_and_boards(tmp: Path) -> CheckResult:
     if not (_has_migration_marker(first_state_dir, "0001-ok") and _has_migration_marker(first_state_dir, "0002-defer")):
         raise AssertionError("--first-install did not seed markers for 0001-ok and 0002-defer")
 
-    # 4. Dry-run board builds (including real splash generation)
+    # 4. Verify only listed artifacts. A recursive scan of a live root races /proc.
+    build_tools = mig_root / "build-tools"
+    build_tools.mkdir()
+    blocked_find = build_tools / "find"
+    blocked_find.write_text("#!/bin/sh\necho 'unexpected root scan' >&2\nexit 17\n")
+    blocked_find.chmod(0o755)
+    build_env = dict(os.environ, PATH=f"{build_tools}{os.pathsep}{os.environ['PATH']}")
     for board in ("thinksmart-view", "qemu-virt"):
         cmd = ["bash", str(build_script), "--board", board, "--dry-run"]
-        rb = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        rb = subprocess.run(cmd, env=build_env, capture_output=True, text=True, check=False)
         if rb.returncode != 0:
             raise AssertionError(
                 f"build-quackos.sh --board {board} --dry-run failed ({rb.returncode}): "
