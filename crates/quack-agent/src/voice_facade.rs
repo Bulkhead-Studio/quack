@@ -308,7 +308,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"] },
                     "pack_id": { "type": "string" },
-                    "cameo_character_id": { "type": "string", "description": "Character ID when invited by the user. Set pack_id to builtin-duck-story." },
+                    "cameo_character_id": { "type": "string", "description": "Invited character ID or exact display name. Set pack_id to builtin-duck-story." },
                     "lang": { "type": "string" },
                     "update_current": { "type": "boolean" },
                     "save_title": { "type": "string" }

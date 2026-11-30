@@ -1023,16 +1023,22 @@ impl CanvasService {
         *self.story_cast.write().unwrap() = Some((characters, settings));
     }
 
-    fn resolve_story_cameo(&self, id: &str) -> Result<StoryCameo, String> {
-        let unavailable = || "story cameo requires an enabled and installed Character Pack".to_string();
-        if !is_safe_slug(id, 48) || id != id.trim() {
+    fn resolve_story_cameo(&self, reference: &str) -> Result<StoryCameo, String> {
+        let unavailable = || {
+            "story cameo requires a unique enabled Character Pack ID or display name".to_string()
+        };
+        let reference = reference.trim();
+        if reference.is_empty() || reference.chars().count() > 128 {
             return Err(unavailable());
         }
         let (characters, settings) = self.story_cast.read().unwrap().clone().ok_or_else(unavailable)?;
-        if settings.get().disabled_characters.contains(id) {
+        let pack = characters
+            .resolve_story_guest(reference, &settings.get().disabled_characters)
+            .ok_or_else(unavailable)?;
+        let id = pack.id.as_str();
+        if !is_safe_slug(id, 48) || id != id.trim() {
             return Err(unavailable());
         }
-        let pack = characters.get(id).ok_or_else(unavailable)?;
         let root = characters.characters_dir().canonicalize().map_err(|_| unavailable())?;
         let expected_pack_dir = root.join(id);
         let art = ["rig/idle.webp", "poses/idle.png", "poses/idle.webp"]
@@ -2830,7 +2836,7 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                     "template_kind": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"], "description": "Fast-Path template kind." },
                     "lang": { "type": "string", "enum": ["en", "he", "ru"], "description": "Activity language." },
                     "age_band": { "type": "string", "enum": ["toddler", "early", "older"], "description": "Kid difficulty level." },
-                    "cameo_character_id": { "type": "string", "description": "An enabled Character Pack ID explicitly invited into this session of builtin-duck-story. The current assistant narrates." },
+                    "cameo_character_id": { "type": "string", "description": "An enabled Character Pack ID or exact display name explicitly invited into builtin-duck-story. The current assistant narrates." },
                     "creative": { "type": "boolean", "description": "Use Tier 2 Creative HTML generation instead of a Fast-Path template." },
                     "update_current": { "type": "boolean", "description": "Modify the currently displayed Creative HTML canvas." },
                     "force_new": { "type": "boolean", "description": "Bypass FTS5 cache and generate a fresh pack." },
@@ -3199,23 +3205,24 @@ mod tests {
 
         let (dir, svc, _sink) = make_service();
         let root = dir.path().join("characters");
-        let pack = root.join("guest");
-        fs::create_dir_all(pack.join("poses")).unwrap();
-        fs::write(
-            pack.join("character.toml"),
-            "format = 1\nid = \"guest\"\nname = \"Story Guest\"\n",
-        )
-        .unwrap();
-        fs::copy(
-            CharacterCatalog::default_dir().join("alfred/poses/idle.png"),
-            pack.join("poses/idle.png"),
-        )
-        .unwrap();
+        let install_guest = |id: &str| {
+            let pack = root.join(id);
+            fs::create_dir_all(pack.join("poses")).unwrap();
+            fs::write(
+                pack.join("character.toml"),
+                format!("format = 1\nid = \"{id}\"\nname = \"Story Guest\"\n"),
+            )
+            .unwrap();
+            fs::copy(
+                CharacterCatalog::default_dir().join("alfred/poses/idle.png"),
+                pack.join("poses/idle.png"),
+            )
+            .unwrap();
+        };
+        install_guest("guest");
         let settings = Arc::new(SettingsStore::open(dir.path()).unwrap());
-        svc.set_story_cast(
-            Arc::new(CharacterCatalog::scan(&root)),
-            Arc::clone(&settings),
-        );
+        let cast = Arc::new(CharacterCatalog::scan(&root));
+        svc.set_story_cast(Arc::clone(&cast), Arc::clone(&settings));
         let original = settings.get();
         let show = canvas_tools(Arc::clone(&svc))
             .into_iter()
@@ -3226,7 +3233,7 @@ mod tests {
             json!({
                 "brief": "Tell the duck story with Story Guest",
                 "pack_id": BUILTIN_DUCK_STORY_ID,
-                "cameo_character_id": "guest",
+                "cameo_character_id": "story guest",
             }),
         )
         .unwrap();
@@ -3268,14 +3275,24 @@ mod tests {
             original.effective_lead_character_id(),
             settings.get().effective_lead_character_id()
         );
+        install_guest("duplicate-guest");
+        cast.refresh();
+        assert!(show.execute(ctx.clone(), args.clone()).await.is_err());
+        assert_eq!(svc.snapshot().session_id, replay.session_id);
+
+        let mut by_id = args;
+        by_id["cameo_character_id"] = json!("guest");
+        let shown = show.execute(ctx.clone(), by_id.clone()).await.unwrap();
+        assert_eq!(shown["session"]["cameo_character_id"], "guest");
+        let active_session = svc.snapshot().session_id;
         settings
             .patch(SettingsPatch {
                 disabled_characters: Some(["guest".to_string()].into_iter().collect()),
                 ..Default::default()
             })
             .unwrap();
-        assert!(show.execute(ctx, args).await.is_err());
-        assert_eq!(svc.snapshot().session_id, replay.session_id);
+        assert!(show.execute(ctx, by_id).await.is_err());
+        assert_eq!(svc.snapshot().session_id, active_session);
     }
 
     #[tokio::test]
