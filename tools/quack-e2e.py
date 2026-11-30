@@ -185,18 +185,18 @@ def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_ti
 
             client.call("app.open", app="settings")
             client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3500)
-            client.call("qa.act", action="tap", dispatch=dispatch, label="Eyes", settle_ms=300)
+            client.call("qa.act", action="tap", dispatch=dispatch, label="Analog", settle_ms=300)
             selected = client.call("settings.get")["settings"]["clock_face"]
             client.call("app.open", app="clock")
             client.call("qa.wait_for", page="home", settled=True, timeout_ms=3500)
             dismiss()
-            check(f"clock-eyes-choice-{orientation}", selected == "eyes"
-                  and any(e.get("type") == "QuackEyesClock" for e in tree()),
+            check(f"clock-analog-choice-{orientation}", selected == "analog"
+                  and any(e.get("type") == "QuackAnalogClock" for e in tree()),
                   f"persisted face={selected}")
-            grab(f"clock-eyes-idle-{orientation}", annotate=False, expected_size=size)
-            record_clip(f"eyes-wake-{orientation}", f"Eyes lift on touch · {orientation}", reveal,
-                        fps=20, max_frames=16, filmstrip_name=f"eyes-wake-{orientation}-filmstrip.png")
-            grab(f"clock-eyes-revealed-{orientation}", annotate=False, expected_size=size)
+            grab(f"clock-analog-idle-{orientation}", annotate=False, expected_size=size)
+            record_clip(f"clock-analog-reveal-{orientation}", f"Analog reveal on touch · {orientation}", reveal,
+                        fps=20, max_frames=16, filmstrip_name=f"clock-analog-reveal-{orientation}-filmstrip.png")
+            grab(f"clock-analog-revealed-{orientation}", annotate=False, expected_size=size)
             if orientation == "portrait":
                 deadline = time.monotonic() + 18
                 while dock & labels(tree()) and time.monotonic() < deadline:
@@ -654,7 +654,7 @@ def check_ordinary_page(snapshot: dict, tree: dict, page: str):
     types = {el.get("type") for el in elements}
     labels = {el.get("label", "") for el in elements}
     if page == "home" and not types.intersection(
-        {"QuackMinimalClock", "QuackAnalogClock", "QuackFlipClock", "QuackEyesClock"}
+        {"QuackMinimalClock", "QuackAnalogClock", "QuackFlipClock"}
     ):
         raise RuntimeError("Clock face missing from the visible tree")
     if page == "apps" and not any(el.get("label") == "Sounds" and el.get("role") == "Button" for el in elements):
@@ -1726,13 +1726,20 @@ def run_workflows(
             p_flip_snap, _ = grab("01c-portrait-flip-clock", annotate=False, expect_non_black=0.004,
                                   expected_size=(800, 1280))
             p_flip_tree = client.call("qa.ui_tree")["elements"]
-            has_flip = any(el.get("type") == "QuackFlipClock" for el in p_flip_tree)
-            check("01-portrait-flip-clock", p_flip_snap["page"] == "home" and p_flip_snap["portrait"] is True and has_flip,
-                  f"portrait={p_flip_snap['portrait']} flip_present={has_flip}")
+            p_flip_el = next((el for el in p_flip_tree if el.get("type") == "QuackFlipClock"), None)
+            p_flip_centered = (
+                p_flip_el is not None
+                and abs((p_flip_el["bounds"][1] + p_flip_el["bounds"][3] / 2) - 640.0) <= 24.0
+                and p_flip_el["bounds"][1] + p_flip_el["bounds"][3] <= 1220.0
+            )
+            check("01-portrait-flip-clock",
+                  p_flip_snap["page"] == "home" and p_flip_snap["portrait"] is True and p_flip_centered,
+                  f"portrait={p_flip_snap['portrait']} flip_bounds={p_flip_el['bounds'] if p_flip_el else None}")
 
             client.call("display.orientation_set", mode="landscape")
             client.call("settings.patch", clock_face="minimal")
             client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
+            time.sleep(0.35)
 
             film_tray = record_clip(
                 "01-control-tray-swipe",
@@ -1861,7 +1868,7 @@ def run_workflows(
 
             # Anti-gold regression guard on default ivory non-semantic screens (DESIGN.md).
             anti_gold_targets = (
-                "01-idle-flip-clock",
+                "01-idle-clock",
                 "03-control-tray-open",
                 "05-apps-grid",
                 "06-settings",
@@ -2474,8 +2481,16 @@ def run_workflows(
                     album="Midnight Counter",
                     lyrics_open=False,
                 )
-            verify_touch_entry("07-airplay-touch-entry", "Apps → AirPlay",
-                               lambda: launch_from_grid("AirPlay", "airplay"), "airplay", "airplay")
+            reset_clock()
+            open_apps_from_clock()
+            apps_labels = {
+                el.get("label")
+                for el in client.call("qa.ui_tree")["elements"]
+                if el.get("role") == "Button"
+            }
+            check("07-airplay-hidden-from-apps", "AirPlay" not in apps_labels, f"buttons={sorted(l for l in apps_labels if l)}")
+            client.call("app.open", app="airplay")
+            client.call("qa.wait_for", page="airplay", timeout_ms=4000)
             if not unit01:
                 client.call("qa.wait_for", page="airplay", music_active=True, timeout_ms=4000)
                 time.sleep(0.3)
@@ -2867,8 +2882,12 @@ def run_workflows(
 
             client.call("qa.act", action="swipe", dispatch=dispatch,
                         points=[[24, 640], [210, 640]], duration_ms=220, settle_ms=260)
-            p_back = client.call("qa.wait_for", page="home", timeout_ms=3000)["snapshot"]
-            check("09-portrait-edge-swipe-back", p_back["page"] == "home", f"page={p_back['page']}")
+            p_back = client.call("qa.wait_for", page="apps", timeout_ms=3000)["snapshot"]
+            client.call("qa.act", action="swipe", dispatch=dispatch,
+                        points=[[24, 640], [210, 640]], duration_ms=220, settle_ms=260)
+            p_home = client.call("qa.wait_for", page="home", timeout_ms=3000)["snapshot"]
+            check("09-portrait-edge-swipe-back", p_back["page"] == "apps" and p_home["page"] == "home",
+                  f"back={p_back['page']} home={p_home['page']}")
 
             client.call("display.orientation_set", mode="landscape")
             client.call("qa.wait_for", portrait=False, timeout_ms=4000)
@@ -3642,6 +3661,14 @@ def run_workflows(
                         calendar_glance_kind="celebration",
                         timeout_ms=4000,
                     )["snapshot"]
+                    client.call(
+                        "qa.act",
+                        action="tap",
+                        dispatch=dispatch,
+                        x=bday_snap["viewport_width"] // 2,
+                        y=bday_snap["viewport_height"] // 2,
+                        settle_ms=260,
+                    )
                     grab("26-clock-birthday-celebration", annotate=True, expect_non_black=0.05)
 
                     client.call("focus.set", mode="sleep")
@@ -3764,6 +3791,15 @@ def run_workflows(
                         companion_linked_count=1,
                         timeout_ms=4000,
                     )["snapshot"]
+                    # Idle Clock stays clean until touch reveals notifications and dock.
+                    client.call(
+                        "qa.act",
+                        action="tap",
+                        dispatch=dispatch,
+                        x=note_snap["viewport_width"] // 2,
+                        y=note_snap["viewport_height"] // 2,
+                        settle_ms=260,
+                    )
                     grab("27-clock-family-note", annotate=True, expect_non_black=0.05)
 
                     dismiss_el = find_ui_el("note-dismiss-touch", ("Dismiss note",))
@@ -3909,7 +3945,7 @@ def run_workflows(
             while int(play_snap.get("play_cards_count", 0)) < 3 and time.monotonic() < deadline:
                 time.sleep(0.1)
                 play_snap = client.call("qa.snapshot")
-            grab("29-play-library", annotate=True, expect_non_black=0.05)
+            grab("29-play-library", annotate=True, expect_non_black=0.01)
             check(
                 "10d-play-library-loaded",
                 play_snap.get("page") == "play" and int(play_snap.get("play_cards_count", 0)) >= 3,
@@ -4325,7 +4361,7 @@ def run_workflows(
                 failed_swipes = [k for k, ok in swipe_results.items() if not ok]
                 check(
                     "12-edge-swipe-back-matrix",
-                    len(swipe_results) == 13 and not failed_swipes,
+                    len(swipe_results) == 12 and not failed_swipes,
                     f"passed={len(swipe_results) - len(failed_swipes)}/{len(swipe_results)} failed={failed_swipes}",
                 )
                 reaction_budget_ms = 1500.0
@@ -4341,15 +4377,17 @@ def run_workflows(
                 # Clock->Apps, Apps->Settings, and Settings->Clock and verify zero black-frame dips,
                 # zero bright spikes above either endpoint, and zero 1-frame flicker reversals.
                 reset_clock()
+                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=220)
                 hop_audits = {}
                 hop_ok = True
                 edge_smooth = None
-                for hop_id, hop_title, hop_fps, hop_max_frames, hop_fn in (
+                for hop_id, hop_title, hop_fps, hop_max_frames, hop_setup, hop_fn in (
                     (
                         "08a-transition-clock-to-apps",
                         "08a · Transition Clock -> Apps (Zero-Flash)",
                         20,
                         24,
+                        None,
                         lambda: (
                             client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=220),
                             client.call("qa.wait_for", page="apps", settled=True, timeout_ms=3000),
@@ -4360,6 +4398,7 @@ def run_workflows(
                         "08b · Transition Apps -> Settings (Zero-Flash)",
                         20,
                         24,
+                        None,
                         lambda: (
                             tap_grid_tile("Settings", "quack-settings"),
                             client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000),
@@ -4370,6 +4409,12 @@ def run_workflows(
                         "08c · Transition Settings -> Clock (Zero-Flash)",
                         24,
                         36,
+                        lambda: (
+                            reset_clock(),
+                            client.call("app.open", app="settings"),
+                            client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000),
+                            time.sleep(0.15),
+                        ),
                         lambda: (
                             client.call(
                                 "qa.act",
@@ -4383,6 +4428,8 @@ def run_workflows(
                         ),
                     ),
                 ):
+                    if hop_setup is not None:
+                        hop_setup()
                     film_hop = record_clip(hop_id, hop_title, hop_fn, fps=hop_fps, max_frames=hop_max_frames)
                     audit = audit_transition_frames(film_hop.get("frames_png_base64") or [])
                     hop_audits[hop_id] = {

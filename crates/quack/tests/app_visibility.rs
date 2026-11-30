@@ -197,11 +197,11 @@ fn home_rows_leave_clock_and_return_at_the_same_scroll() {
             assert_eq!(screen.get_page(), "home-app");
             settle(&screen, "QuackMintHomeApp");
             assert_eq!(items(&screen, "MintDeviceTile").len(), expected);
-            tap_element(&screen, ElementHandle::find_by_accessible_label(&screen, "Family Room")
-                .next().expect("Family Room filter"));
-            assert_eq!(screen.get_home_room(), "family-room");
         };
         open();
+        tap_element(&screen, ElementHandle::find_by_accessible_label(&screen, "Family Room")
+            .next().expect("Family Room filter"));
+        assert_eq!(screen.get_home_room(), "family-room");
         let before = first_row_y(&screen, "MintDeviceTile");
         // The portrait Home page fits its eight tiles without scrolling.
         if width > height {
@@ -222,6 +222,7 @@ fn home_rows_leave_clock_and_return_at_the_same_scroll() {
             retained.push((width, height, count));
         }
         open();
+        assert_eq!(screen.get_home_room(), "family-room");
         assert!((first_row_y(&screen, "MintDeviceTile") - after).abs() < 1.0, "Home lost scroll");
         touch(&screen, &[(50.0, 50.0)]);
         assert_eq!(screen.get_page(), "home");

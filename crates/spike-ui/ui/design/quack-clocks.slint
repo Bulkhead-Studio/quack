@@ -480,15 +480,6 @@ export component QuackFlipClock inherits Rectangle {
     width: root.stacked ? self.tile-w : self.tile-w * 2 + self.gap;
     height: root.stacked ? self.tile-h * 2 + self.gap : self.tile-h;
 
-    animate width {
-        duration: root.still ? 0ms : 260ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate height {
-        duration: root.still ? 0ms : 260ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-
     QuackFlipTile {
         x: 0;
         y: 0;
@@ -768,46 +759,6 @@ export component QuackMinimalClock inherits Rectangle {
     }
 }
 
-// The eyes lift on approach. Between blinks the face does no animation work.
-export component QuackEyesClock inherits Rectangle {
-    in property <string> time;
-    in property <bool> attentive;
-    in property <bool> still;
-    property <bool> blinking: false;
-    Timer {
-        interval: 5400ms;
-        running: root.visible && !root.still;
-        triggered => { root.blinking = true; }
-    }
-    Timer {
-        interval: 110ms;
-        running: root.blinking;
-        triggered => { root.blinking = false; }
-    }
-    for side in 2: Rectangle {
-        width: root.width * 0.144;
-        height: root.blinking ? self.width * 0.18
-            : self.width * (root.attentive ? 1.33 : (side == 0 ? 0.86 : 0.94));
-        x: root.width * (side == 0 ? 0.32 : 0.68) - self.width / 2;
-        y: root.height * (root.attentive ? 0.36 : 0.41) - self.height / 2;
-        border-radius: min(self.height, self.width) / 2;
-        background: Theme.text;
-        animate height { duration: root.still ? 0ms : root.blinking ? 65ms : 190ms; easing: ease-out; }
-        animate y { duration: root.still ? 0ms : 180ms; easing: ease-out; }
-    }
-    Text {
-        y: root.height * 0.74;
-        width: parent.width;
-        height: root.height * 0.24;
-        text: root.time;
-        color: Theme.text-2;
-        font-family: "Inter Tnum";
-        font-size: min(64px, root.height * 0.17);
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
 // Visual Clock Face Gallery & Editor overlay (opened by long-pressing the Clock or Settings -> Clock Face).
 // Swipe horizontally across Minimal, Flip, Analog, and Night with live preview + simple household toggles.
 export component QuackClockEditorOverlay inherits Rectangle {
@@ -828,7 +779,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
 
     property <int> selected-index: root.clock-face == "flip" ? 1
         : root.clock-face == "analog" ? 2
-        : root.clock-face == "night" ? 3 : root.clock-face == "eyes" ? 4 : 0;
+        : root.clock-face == "night" ? 3 : 0;
     property <length> drag-x: 0px;
     property <bool> dragging: false;
 
@@ -849,10 +800,8 @@ export component QuackClockEditorOverlay inherits Rectangle {
             root.clock-face = "flip";
         } else if (idx == 2) {
             root.clock-face = "analog";
-        } else if (idx == 3) {
-            root.clock-face = "night";
         } else {
-            root.clock-face = "eyes";
+            root.clock-face = "night";
         }
         root.clock-face-changed(root.clock-face);
     }
@@ -873,7 +822,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 root.drag-x = 0px;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                 if (root.dragging) {
-                    if (root.drag-x < -64px && root.selected-index < 4) {
+                    if (root.drag-x < -64px && root.selected-index < 3) {
                         Feedback.tap();
                         root.select-face(root.selected-index + 1);
                     } else if (root.drag-x > 64px && root.selected-index > 0) {
@@ -885,7 +834,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                     if (self.mouse-x < (parent.width - root.gallery-card-w) / 2 && root.selected-index > 0) {
                         Feedback.tap();
                         root.select-face(root.selected-index - 1);
-                    } else if (self.mouse-x > (parent.width + root.gallery-card-w) / 2 && root.selected-index < 4) {
+                    } else if (self.mouse-x > (parent.width + root.gallery-card-w) / 2 && root.selected-index < 3) {
                         Feedback.tap();
                         root.select-face(root.selected-index + 1);
                     }
@@ -973,7 +922,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
-        for face-idx in 5: Rectangle {
+        for face-idx in 4: Rectangle {
             property <int> rel: face-idx - root.selected-index;
             property <bool> is-center: self.rel == 0;
             property <length> card-w: min(660px, parent.width - 140px);
@@ -1052,16 +1001,6 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 horizontal-alignment: center;
             }
 
-            if face-idx == 4: QuackEyesClock {
-                width: 376px;
-                height: 206px;
-                x: (parent.width - self.width) / 2;
-                y: 44px;
-                time: root.disp-clock;
-                attentive: true;
-                still: root.still || !root.open || root.selected-index != 4;
-            }
-
             // Optional date line in preview (not shown on dim Night face).
             if root.show-date && face-idx != 3: Text {
                 x: 24px;
@@ -1081,7 +1020,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 width: parent.width - 48px;
                 text: face-idx == 0 ? "Minimal"
                     : face-idx == 1 ? "Flip"
-                    : face-idx == 2 ? "Analog" : face-idx == 3 ? "Night" : "Eyes";
+                    : face-idx == 2 ? "Analog" : "Night";
                 font-size: 24px;
                 font-weight: 500;
                 color: face-idx == root.selected-index ? Theme.text : Theme.text-2;
@@ -1094,7 +1033,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 text: face-idx == 0 ? "Quiet Inter light numerals"
                     : face-idx == 1 ? "Obsidian split-flap tiles"
                     : face-idx == 2 ? "Precision analog dial"
-                    : face-idx == 3 ? "Dim and still for bedtime" : "Eyes that lift on approach";
+                    : "Dim and still for bedtime";
                 font-size: 16px;
                 color: Theme.text-3;
                 horizontal-alignment: center;
@@ -1110,7 +1049,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
         height: 48px;
         spacing: 2px;
 
-        for dot-idx in 5: Rectangle {
+        for dot-idx in 4: Rectangle {
             width: root.selected-index == dot-idx ? 48px : 36px;
             height: 48px;
             animate width {
