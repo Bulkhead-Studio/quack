@@ -452,6 +452,7 @@ export component CompanionWindow inherits Window {
     in property <bool> quack-canvas-rtl: false;
     in property <bool> quack-canvas-has-wpe-frame: false;
     in property <image> quack-canvas-wpe-frame;
+    in property <image> quack-canvas-story-illustration;
     in property <[CanvasOptionItem]> quack-canvas-options: [];
     callback quack-canvas-close();
     callback quack-canvas-save-pack();
@@ -2428,6 +2429,7 @@ export component CompanionWindow inherits Window {
         still: root.is-night || root.still;
         has-wpe-frame: root.quack-canvas-has-wpe-frame;
         wpe-frame: root.quack-canvas-wpe-frame;
+        story-illustration: root.quack-canvas-story-illustration;
         options: root.quack-canvas-options;
         close => { root.quack-canvas-close(); }
         save-pack => { root.quack-canvas-save-pack(); }

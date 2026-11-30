@@ -307,7 +307,8 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "brief": { "type": "string", "description": "Topic/brief." },
                     "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"] },
-                    "pack_id": { "type": "string", "description": "Saved pack ID." },
+                    "pack_id": { "type": "string", "description": "Built-in or saved pack ID. Use builtin-duck-story for an invited character cameo." },
+                    "cameo_character_id": { "type": "string", "description": "Enabled Character Pack ID, only when the user invites that character into builtin-duck-story. Keep the current narrator." },
                     "lang": { "type": "string", "description": "Lang tag." },
                     "update_current": { "type": "boolean", "description": "Update in place." },
                     "save_title": { "type": "string", "description": "Save title." }

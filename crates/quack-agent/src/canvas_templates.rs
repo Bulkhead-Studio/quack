@@ -171,6 +171,37 @@ pub struct StoryScene {
     pub choices: Vec<StoryChoice>,
 }
 
+/// The locally installed guest and artwork selected for a single story session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryCameo {
+    pub id: String,
+    pub name: String,
+    pub image_uri: String,
+}
+
+impl StoryCameo {
+    /// Give the guest a part in the opening and in either of the child's choices.
+    pub(crate) fn illustrate(&self, story: &mut SpotlightStoryPack) {
+        let name = &self.name;
+        for scene in &mut story.scenes {
+            let line = match (story.lang.as_str(), scene.id.as_str()) {
+                ("he", "start") => format!("ליד הקנים, {name} מחכה לברווזון כדי לצאת איתו להרפתקה. לאן ילכו יחד?"),
+                ("he", "pond") => format!("{name} מראה לברווזון איך לקפוץ מעל המים מעלֶה לעלה, בקצב של הצפרדע."),
+                ("he", "meadow") => format!("{name} מצביע על פרפר כחול, שמוביל את הברווזון אל ראש הגבעה."),
+                ("ru", "start") => format!("{name} ждёт утёнка у камышей, чтобы отправиться в поход вместе. Куда они пойдут?"),
+                ("ru", "pond") => format!("{name} показывает утёнку дорогу по кувшинкам, а лягушка отбивает весёлый ритм."),
+                ("ru", "meadow") => format!("{name} замечает синюю бабочку, и она ведёт утёнка на вершину холма."),
+                (_, "start") => format!("{name} meets the little duck by the reeds, ready to explore together. Where should they go?"),
+                (_, "pond") => format!("{name} shows the little duck how to hop from leaf to leaf while a frog taps out a playful rhythm."),
+                (_, "meadow") => format!("{name} spots a bright blue butterfly that leads the little duck up the hill."),
+                _ => continue,
+            };
+            scene.body = line;
+            scene.image_uri = Some(self.image_uri.clone());
+        }
+    }
+}
+
 /// Structured payload for `spotlight-story.html`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpotlightStoryPack {

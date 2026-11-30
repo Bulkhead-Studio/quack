@@ -836,6 +836,7 @@ impl QuackRuntime {
             Arc::clone(&pack_index),
             Arc::clone(&jobs),
         ));
+        canvas.set_story_cast(Arc::clone(&characters), Arc::clone(&settings));
         canvas.set_generator(Arc::new(System2CanvasGenerator {
             router: Arc::clone(&system2),
             fallback: FixtureCanvasGenerator,

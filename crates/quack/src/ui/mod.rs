@@ -476,6 +476,7 @@ pub struct CanvasStageView {
     pub rtl: bool,
     pub has_wpe_frame: bool,
     pub wpe_frame: Image,
+    pub story_illustration: Image,
     pub options: Vec<CanvasOptionItemView>,
 }
 
@@ -3201,6 +3202,7 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_canvas_rtl(self, stage.rtl);
                 $m::CompanionWindow::set_quack_canvas_has_wpe_frame(self, stage.has_wpe_frame);
                 $m::CompanionWindow::set_quack_canvas_wpe_frame(self, stage.wpe_frame.clone());
+                $m::CompanionWindow::set_quack_canvas_story_illustration(self, stage.story_illustration.clone());
                 let rows: Vec<$m::CanvasOptionItem> = stage
                     .options
                     .iter()
