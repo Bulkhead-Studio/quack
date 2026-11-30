@@ -67,21 +67,25 @@ fn render_and_verify<S: Screen>(w: &S) {
         "expected visible rendered text across English/Hebrew/Russian/BiDi rows, got {bright_in_rows} bright pixels"
     );
 
-    // The gold Talk ring must be centered on the physical panel, not the old desk.
-    let mut gold_x = Vec::new();
-    for y in 640..736usize {
+    // The warm ivory Talk disc must be centered on the physical panel.
+    let mut left = stride;
+    let mut right = 0;
+    for y in 654..720usize {
         for x in 0..stride {
             let p = pixels[y * stride + x];
-            if p.r > 150 && p.g > 100 && p.g < 200 && p.b < 130 {
-                gold_x.push(x);
+            if p.r >= 220 && p.g >= 215 && p.b >= 205 && p.r >= p.g && p.g >= p.b {
+                left = left.min(x);
+                right = right.max(x);
             }
         }
     }
-    let left = *gold_x.iter().min().expect("visible Talk ring");
-    let right = *gold_x.iter().max().unwrap();
+    assert!(
+        right.saturating_sub(left) >= 88,
+        "expected a visible 96 px Talk disc, got bounds {left}..{right}"
+    );
     assert!(
         (left + right).abs_diff(1280) <= 2,
-        "Talk ring must center at x=640, got bounds {left}..{right}"
+        "Talk disc must center at x=640, got bounds {left}..{right}"
     );
 
     let out_path = std::env::var_os("QUACK_BIDI_SCREENSHOT")
