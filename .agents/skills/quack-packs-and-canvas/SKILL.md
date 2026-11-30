@@ -36,6 +36,11 @@ description: >-
 
 ## 4. Sound Pack v2 Pipeline (`tools/quack-pack-builder`)
 
-- **Authoritative code:** `packs/packs-catalog.toml` and `tools/quack-pack-builder/build_packs.py`.
-- **Rule:** Never commit generated binary images or audio to Git (default output goes to `/tmp/quack-sound-packs-v2/`).
-- **Verify catalog:** `./tools/quack-pack-builder/build_packs.py --validate-catalog`
+- **Authoritative code:** `packs/packs-catalog.toml`, `tools/quack-pack-builder/build_packs.py`, `tools/quack-pack-builder/audit_packs.py`, and `tools/quack-pack-builder/eval_sounds_agent.py`.
+- **Rule:** Never commit generated binary images or audio to Git (default output goes to `/tmp/quack-sound-packs-v2/`). Keep all QA strictly `0 dB` silent and prefer rich photorealistic scenes (dual-orientation center-safe framing for generated visuals, zero engravings/diagrams/white cutouts).
+- **Verify catalog & multimodal QA:**
+  ```sh
+  ./tools/quack-pack-builder/build_packs.py --validate-catalog
+  ./tools/quack-pack-builder/audit_packs.py --packs-dir /tmp/quack-sound-packs-v2 --out /tmp/sounds-audit.json
+  ./tools/quack-pack-builder/eval_sounds_agent.py --out /tmp/sounds-voice-eval.json
+  ```

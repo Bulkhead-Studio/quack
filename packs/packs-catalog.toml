@@ -14,8 +14,8 @@
 #   `"siren"` on emergency vehicles, never bare `"truck"` on `"dump_truck"`).
 
 schema_version = 2
-default_photos_per_pack = 3
-default_takes_per_pack = 3
+default_photos_per_pack = 4
+default_takes_per_pack = 4
 photo_width = 1280
 photo_height = 800
 thumb_width = 360
@@ -39,7 +39,7 @@ allowed_licenses = [
 ]
 
 # =============================================================================
-# 1. PETS (9)
+# 1. PETS (10)
 # =============================================================================
 
 [[packs]]
@@ -149,6 +149,17 @@ aliases = { en = ["canary", "canary bird"], he = ["קנרית", "קנרי"], ru 
 photo_queries = ["yellow canary bird", "Serinus canaria"]
 audio_queries = ["canary singing", "canary bird song"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "chinchilla"
+category = "pets"
+starter = false
+scientific_name = "Chinchilla lanigera"
+titles = { en = "Chinchilla", he = "צ'ינצ'ילה", ru = "Шиншилла" }
+aliases = { en = ["chinchilla"], he = ["צ'ינצ'ילה", "צינצילה"], ru = ["шиншилла"] }
+photo_queries = ["chinchilla lanigera portrait", "grey fluffy chinchilla", "chinchilla sitting wood", "pet chinchilla close up"]
+audio_queries = ["chinchilla squeak", "chinchilla chirping sound", "chinchilla vocalization"]
+preferred_photo_sources = ["wikimedia", "openverse"]
 
 # =============================================================================
 # 2. FARM (19)
@@ -385,7 +396,7 @@ audio_queries = ["water buffalo sound", "buffalo grunt"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 # =============================================================================
-# 3. WILD / SAFARI (32)
+# 3. WILD / SAFARI (35)
 # =============================================================================
 
 [[packs]]
@@ -793,8 +804,41 @@ photo_queries = ["impala antelope savanna", "springbok antelope africa"]
 audio_queries = ["impala snort", "antelope call"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
+[[packs]]
+canonical_id = "anteater"
+category = "safari"
+starter = false
+scientific_name = "Myrmecophaga tridactyla"
+titles = { en = "Anteater", he = "דוב נמלים", ru = "Муравьед" }
+aliases = { en = ["anteater", "giant anteater"], he = ["דוב נמלים", "דב נמלים"], ru = ["муравьед", "гигантский муравьед"] }
+photo_queries = ["giant anteater grassland", "Myrmecophaga tridactyla wildlife", "anteater walking savanna", "tamandua anteater branch"]
+audio_queries = ["giant anteater sound", "anteater sniff grunt", "anteater vocalization"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "armadillo"
+category = "safari"
+starter = false
+scientific_name = "Dasypus novemcinctus"
+titles = { en = "Armadillo", he = "ארמדילו", ru = "Броненосец" }
+aliases = { en = ["armadillo", "nine-banded armadillo"], he = ["ארמדילו", "ארמדיל"], ru = ["броненосец"] }
+photo_queries = ["nine banded armadillo grass", "Dasypus novemcinctus wildlife", "armadillo walking dirt", "three banded armadillo close up"]
+audio_queries = ["armadillo grunt", "armadillo digging snort", "armadillo sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "capybara"
+category = "safari"
+starter = false
+scientific_name = "Hydrochoerus hydrochaeris"
+titles = { en = "Capybara", he = "קפיברה", ru = "Капибара" }
+aliases = { en = ["capybara"], he = ["קפיברה"], ru = ["капибара", "водосвинка"] }
+photo_queries = ["capybara riverbank grass", "Hydrochoerus hydrochaeris water", "capybara wildlife pantanal", "capybara swimming pond"]
+audio_queries = ["capybara chirp", "capybara whistle bark", "capybara vocalization"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
 # =============================================================================
-# 4. BIRDS (22)
+# 4. BIRDS (29)
 # =============================================================================
 
 [[packs]]
@@ -1083,8 +1127,85 @@ photo_queries = ["laughing kookaburra branch", "Dacelo novaeguineae"]
 audio_queries = ["laughing kookaburra call", "kookaburra laughing"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
+[[packs]]
+canonical_id = "dove"
+category = "birds"
+starter = false
+scientific_name = "Zenaida macroura"
+titles = { en = "Dove", he = "תור", ru = "Горлица" }
+aliases = { en = ["dove", "turtle dove", "mourning dove", "white dove"], he = ["תור", "יונת שלום", "יונה לבנה"], ru = ["горлица", "белый голубь", "голубка"] }
+photo_queries = ["mourning dove perched branch", "white dove flying sky", "turtle dove garden", "collared dove bird branch"]
+audio_queries = ["mourning dove coo", "dove cooing sound", "turtle dove call"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "cardinal"
+category = "birds"
+starter = false
+scientific_name = "Cardinalis cardinalis"
+titles = { en = "Cardinal", he = "קרדינל", ru = "Красный кардинал" }
+aliases = { en = ["cardinal", "northern cardinal", "red cardinal"], he = ["קרדינל", "קרדינל צפוני"], ru = ["красный кардинал", "виргинский кардинал", "птица кардинал"] }
+photo_queries = ["northern cardinal red bird branch", "Cardinalis cardinalis male", "red cardinal winter snow", "cardinal songbird portrait"]
+audio_queries = ["northern cardinal song", "cardinal bird whistle", "cardinal chirping"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "blue_jay"
+category = "birds"
+starter = false
+scientific_name = "Cyanocitta cristata"
+titles = { en = "Blue Jay", he = "עורבני כחול", ru = "Голубая сойка" }
+aliases = { en = ["blue jay", "bluejay", "jay"], he = ["עורבני כחול", "עורבני"], ru = ["голубая сойка", "синяя сойка", "сойка"] }
+photo_queries = ["blue jay bird branch", "Cyanocitta cristata perched", "blue jay forest tree", "blue jay plumage portrait"]
+audio_queries = ["blue jay call", "Cyanocitta cristata squawk", "blue jay bird sound"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "hummingbird"
+category = "birds"
+starter = false
+scientific_name = "Archilochus colubris"
+titles = { en = "Hummingbird", he = "יונק דבש", ru = "Колибри" }
+aliases = { en = ["hummingbird", "hummer"], he = ["יונק דבש", "קוליברי"], ru = ["колибри"] }
+photo_queries = ["ruby throated hummingbird flower", "hummingbird hovering wings", "anna hummingbird perched", "hummingbird nectar blossom"]
+audio_queries = ["hummingbird wing buzz", "hummingbird chirping", "hummingbird flight hum"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "robin"
+category = "birds"
+starter = false
+scientific_name = "Turdus migratorius"
+titles = { en = "Robin", he = "אדום חזה", ru = "Малиновка" }
+aliases = { en = ["robin", "american robin", "european robin"], he = ["אדום חזה", "אדום-חזה"], ru = ["малиновка", "зарянка"] }
+photo_queries = ["american robin bird grass", "Turdus migratorius branch", "european robin redbreast branch", "robin songbird garden"]
+audio_queries = ["american robin song", "european robin singing", "robin bird chirp"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "toucan"
+category = "birds"
+starter = false
+scientific_name = "Ramphastos toco"
+titles = { en = "Toucan", he = "טוקן", ru = "Тукан" }
+aliases = { en = ["toucan", "toco toucan"], he = ["טוקן", "תוקן"], ru = ["тукан"] }
+photo_queries = ["toco toucan rainforest branch", "Ramphastos toco beak", "keel billed toucan tree", "toucan tropical bird"]
+audio_queries = ["toucan croak call", "toco toucan vocalization", "toucan rainforest bird"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "pelican"
+category = "birds"
+starter = false
+scientific_name = "Pelecanus occidentalis"
+titles = { en = "Pelican", he = "שקנאי", ru = "Пеликан" }
+aliases = { en = ["pelican", "brown pelican", "white pelican"], he = ["שקנאי"], ru = ["пеликан"] }
+photo_queries = ["brown pelican coast water", "Pelecanus occidentalis flying", "white pelican swimming lake", "pelican standing pier"]
+audio_queries = ["pelican grunt call", "pelican flock sound", "pelican wing splash"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
 # =============================================================================
-# 5. OCEAN / AQUATIC (10)
+# 5. OCEAN / AQUATIC (11)
 # =============================================================================
 
 [[packs]]
@@ -1215,8 +1336,19 @@ photo_queries = ["great white shark underwater", "reef shark swimming ocean"]
 audio_queries = ["underwater ocean bubbles", "shark water splash"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
+[[packs]]
+canonical_id = "manatee"
+category = "ocean"
+starter = false
+scientific_name = "Trichechus manatus"
+titles = { en = "Manatee", he = "תחש נהרות", ru = "Ламантин" }
+aliases = { en = ["manatee", "sea cow"], he = ["תחש נהרות", "פרת ים", "מנטי"], ru = ["ламантин", "морская корова"] }
+photo_queries = ["west indian manatee underwater", "Trichechus manatus swimming", "florida manatee spring water", "manatee underwater clear water"]
+audio_queries = ["manatee squeak chirp", "manatee underwater call", "manatee vocalization"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
 # =============================================================================
-# 6. FOREST / WOODLAND (16)
+# 6. FOREST / WOODLAND (19)
 # =============================================================================
 
 [[packs]]
@@ -1426,8 +1558,41 @@ photo_queries = ["fruit bat flying fox", "brown bat night"]
 audio_queries = ["bat echolocation", "bats squeaking cave"]
 preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
+[[packs]]
+canonical_id = "skunk"
+category = "forest"
+starter = false
+scientific_name = "Mephitis mephitis"
+titles = { en = "Skunk", he = "בואש", ru = "Скунс" }
+aliases = { en = ["skunk", "striped skunk"], he = ["בואש"], ru = ["скунс"] }
+photo_queries = ["striped skunk grass wildlife", "Mephitis mephitis forest", "skunk walking meadow", "skunk tail black white"]
+audio_queries = ["skunk chatter", "skunk stomp hiss", "skunk vocalization"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "opossum"
+category = "forest"
+starter = false
+scientific_name = "Didelphis virginiana"
+titles = { en = "Opossum", he = "אופוסום", ru = "Опоссум" }
+aliases = { en = ["opossum", "possum"], he = ["אופוסום"], ru = ["опоссум"] }
+photo_queries = ["virginia opossum branch", "Didelphis virginiana wildlife", "opossum walking grass", "opossum tree bark"]
+audio_queries = ["opossum hiss", "opossum clicking sound", "opossum growl"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "porcupine"
+category = "forest"
+starter = false
+scientific_name = "Erethizon dorsatum"
+titles = { en = "Porcupine", he = "דרבן", ru = "Дикобраз" }
+aliases = { en = ["porcupine"], he = ["דרבן", "דורבן"], ru = ["дикобраз"] }
+photo_queries = ["north american porcupine tree", "Erethizon dorsatum forest", "crested porcupine quills", "porcupine walking grass"]
+audio_queries = ["porcupine chatter", "porcupine squeak", "porcupine vocalization"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
 # =============================================================================
-# 7. INSECTS / REPTILES / AMPHIBIANS (13)
+# 7. INSECTS / REPTILES / AMPHIBIANS (18)
 # =============================================================================
 
 [[packs]]
@@ -1541,9 +1706,9 @@ scientific_name = "Vespula vulgaris"
 inat_taxon_id = 233560
 wikidata_qid = "Q217121"
 titles = { en = "Wasp", he = "צרעה", ru = "Оса" }
-aliases = { en = ["wasp", "yellowjacket", "hornet"], he = ["צרעה", "דבור"], ru = ["оса", "шершень"] }
+aliases = { en = ["wasp", "yellowjacket"], he = ["צרעה"], ru = ["оса"] }
 photo_queries = ["yellowjacket wasp flower", "Vespula vulgaris macro"]
-audio_queries = ["wasp buzzing", "hornet buzz"]
+audio_queries = ["wasp buzzing", "yellowjacket wasp buzz"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1593,6 +1758,61 @@ titles = { en = "Grasshopper", he = "חגב", ru = "Кузнечик" }
 aliases = { en = ["grasshopper", "locust"], he = ["חגב", "ארבה"], ru = ["кузнечик", "саранча"] }
 photo_queries = ["green grasshopper leaf macro", "meadow grasshopper"]
 audio_queries = ["grasshopper chirping", "grasshopper stridulation"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "toad"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Bufo bufo"
+titles = { en = "Toad", he = "קרפדה", ru = "Жаба" }
+aliases = { en = ["toad", "common toad", "american toad"], he = ["קרפדה"], ru = ["жаба", "жабёнок"] }
+photo_queries = ["common toad forest floor", "Bufo bufo close up", "american toad garden soil", "toad amphibian moss"]
+audio_queries = ["toad croaking night", "common toad call", "toad trill pond"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "fly"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Musca domestica"
+titles = { en = "Fly", he = "זבוב", ru = "Муха" }
+aliases = { en = ["fly", "housefly", "house fly", "buzzing fly"], he = ["זבוב", "זבוב הבית"], ru = ["муха", "комнатная муха"] }
+photo_queries = ["housefly macro leaf", "Musca domestica close up", "bluebottle fly flower", "diptera fly green leaf"]
+audio_queries = ["housefly buzzing", "fly buzzing sound", "buzzing fly wing"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "hornet"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Vespa crabro"
+titles = { en = "Hornet", he = "דבור", ru = "Шершень" }
+aliases = { en = ["hornet", "european hornet", "asian hornet"], he = ["דבור", "צרעה מזרחית"], ru = ["шершень", "обыкновенный шершень"] }
+photo_queries = ["european hornet tree bark", "Vespa crabro macro", "hornet insect flower", "asian hornet close up"]
+audio_queries = ["hornet buzzing loud", "Vespa crabro flight buzz", "hornet wing buzz"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "dragonfly"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Anax imperator"
+titles = { en = "Dragonfly", he = "שפירית", ru = "Стрекоза" }
+aliases = { en = ["dragonfly", "damselfly"], he = ["שפירית"], ru = ["стрекоза"] }
+photo_queries = ["emperor dragonfly pond reed", "Anax imperator macro", "blue dragonfly perched stem", "dragonfly wings sunlight"]
+audio_queries = ["dragonfly wing flutter", "dragonfly flying pond", "insect wings buzz nature"]
+preferred_photo_sources = ["inat", "wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "beetle"
+category = "reptiles_insects"
+starter = false
+scientific_name = "Cetonia aurata"
+titles = { en = "Beetle", he = "חיפושית", ru = "Жук" }
+aliases = { en = ["beetle", "scarab beetle", "stag beetle"], he = ["חיפושית"], ru = ["жук", "жучок"] }
+photo_queries = ["green rose chafer beetle flower", "Cetonia aurata macro", "stag beetle tree bark", "scarab beetle leaf"]
+audio_queries = ["beetle flying buzz", "june beetle wing buzz", "beetle crawling leaves"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 # =============================================================================
@@ -1666,7 +1886,7 @@ audio_queries = ["mammoth trumpet", "elephant deep trumpet"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 # =============================================================================
-# 9. VEHICLES & CONSTRUCTION (22)
+# 9. VEHICLES & CONSTRUCTION (32)
 # =============================================================================
 
 [[packs]]
@@ -1829,9 +2049,9 @@ category = "vehicles"
 starter = false
 wikidata_qid = "Q1420"
 titles = { en = "Car", he = "מכונית", ru = "Машина" }
-aliases = { en = ["car", "automobile", "sedan", "car horn", "car engine"], he = ["מכונית", "אוטו", "רכב", "צופר רכב"], ru = ["машина", "машинка", "автомобиль", "легковушка", "бибика"] }
+aliases = { en = ["car", "automobile", "sedan", "car engine"], he = ["מכונית", "אוטו", "רכב"], ru = ["машина", "машинка", "автомобиль", "легковушка", "бибика"] }
 photo_queries = ["red sedan car scenic road", "automobile driving highway"]
-audio_queries = ["car horn honk", "car engine start"]
+audio_queries = ["car engine start", "car driving road"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -1851,8 +2071,8 @@ category = "vehicles"
 starter = false
 wikidata_qid = "Q5638"
 titles = { en = "Bus", he = "אוטובוס", ru = "Автобус" }
-aliases = { en = ["bus", "city bus", "school bus", "double-decker bus"], he = ["אוטובוס", "אוטובוס בית ספר"], ru = ["автобус", "школьный автобус"] }
-photo_queries = ["yellow school bus road", "red double decker bus street"]
+aliases = { en = ["bus", "city bus", "double-decker bus"], he = ["אוטובוס", "אוטובוס עירוני"], ru = ["автобус", "городской автобус"] }
+photo_queries = ["city transit bus street", "red double decker bus street"]
 audio_queries = ["city bus engine air brakes", "bus passing street"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -1862,8 +2082,8 @@ category = "vehicles"
 starter = false
 wikidata_qid = "Q35872"
 titles = { en = "Boat", he = "סירה", ru = "Лодка" }
-aliases = { en = ["boat", "motorboat", "speedboat", "sailboat", "rowboat"], he = ["סירה", "סירת מנוע", "סירת מפרש"], ru = ["лодка", "моторная лодка", "катер", "парусник"] }
-photo_queries = ["motorboat ocean waves", "sailboat lake sunny"]
+aliases = { en = ["boat", "motorboat", "speedboat", "rowboat"], he = ["סירה", "סירת מנוע", "סירת משוטים"], ru = ["лодка", "моторная лодка", "катер"] }
+photo_queries = ["motorboat ocean waves", "wooden rowboat lake sunny"]
 audio_queries = ["motorboat engine water", "boat outboard motor"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -1873,9 +2093,9 @@ category = "vehicles"
 starter = false
 wikidata_qid = "Q11446"
 titles = { en = "Ship", he = "אונייה", ru = "Корабль" }
-aliases = { en = ["ship", "foghorn", "fog horn", "cruise ship", "cargo ship", "ferry", "steamboat"], he = ["אונייה", "אוניה", "ספינה", "צופר ערפל", "צופר אונייה", "מעבורת"], ru = ["корабль", "пароход", "судно", "туманный горн", "гудок корабля", "паром"] }
+aliases = { en = ["ship", "cruise ship", "cargo ship", "ferry", "steamboat"], he = ["אונייה", "אוניה", "ספינה", "צופר אונייה", "מעבורת"], ru = ["корабль", "пароход", "судно", "гудок корабля", "паром"] }
 photo_queries = ["cruise ship ocean harbor", "container ship sea"]
-audio_queries = ["ship foghorn", "cruise ship horn harbor"]
+audio_queries = ["cruise ship horn harbor", "ferry ship engine"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -1884,7 +2104,7 @@ category = "vehicles"
 starter = false
 wikidata_qid = "Q41291"
 titles = { en = "Rocket", he = "טיל", ru = "Ракета" }
-aliases = { en = ["rocket", "space rocket", "rocket launch", "spaceship", "space shuttle", "blast off"], he = ["טיל", "רקטה", "חללית", "שיגור טיל", "מעבורת חלל"], ru = ["ракета", "космическая ракета", "запуск ракеты", "космический корабль"] }
+aliases = { en = ["rocket", "space rocket", "rocket launch", "space shuttle", "blast off"], he = ["טיל", "רקטה", "שיגור טיל", "מעבורת חלל"], ru = ["ракета", "космическая ракета", "запуск ракеты"] }
 photo_queries = ["space rocket launch pad fire", "nasa rocket liftoff"]
 audio_queries = ["rocket launch liftoff", "space shuttle launch sound"]
 preferred_photo_sources = ["wikimedia", "openverse"]
@@ -1911,8 +2131,108 @@ photo_queries = ["submarine surfaced ocean", "naval submarine sea"]
 audio_queries = ["submarine sonar ping", "sonar ping underwater"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
+[[packs]]
+canonical_id = "school_bus"
+category = "vehicles"
+starter = false
+titles = { en = "School Bus", he = "אוטובוס בית ספר", ru = "Школьный автобус" }
+aliases = { en = ["school bus", "yellow school bus", "yellow bus"], he = ["אוטובוס בית ספר", "אוטובוס הסעות"], ru = ["школьный автобус", "жёлтый автобус"] }
+photo_queries = ["yellow school bus road", "school bus parked street", "american yellow school bus", "school bus driving suburban"]
+audio_queries = ["school bus air brake", "school bus door opening", "school bus engine passing"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "subway"
+category = "vehicles"
+starter = false
+titles = { en = "Subway", he = "רכבת תחתית", ru = "Метро" }
+aliases = { en = ["subway", "metro", "underground train", "subway train"], he = ["רכבת תחתית", "מטרו", "תחתית"], ru = ["метро", "поезд метро", "метрополитен"] }
+photo_queries = ["subway train station platform", "metro train underground tunnel", "city subway train arriving", "underground metro station train"]
+audio_queries = ["subway train arriving station", "metro train passing tunnel", "subway door chime"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "tram"
+category = "vehicles"
+starter = false
+titles = { en = "Tram", he = "חשמלית", ru = "Трамвай" }
+aliases = { en = ["tram", "streetcar", "trolley", "tramway"], he = ["חשמלית", "טראם", "רכבת קלה"], ru = ["трамвай", "трамвайчик"] }
+photo_queries = ["yellow streetcar tram city", "electric tram tracks street", "european city tram", "vintage trolley streetcar"]
+audio_queries = ["tram bell ding", "streetcar passing rails", "tramway chime city"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "tugboat"
+category = "vehicles"
+starter = false
+titles = { en = "Tugboat", he = "גוררת", ru = "Буксир" }
+aliases = { en = ["tugboat", "tug boat", "harbor tug"], he = ["גוררת", "ספינת גרר"], ru = ["буксир", "буксирное судно"] }
+photo_queries = ["harbor tugboat water", "red tugboat port", "tugboat pushing ship sea", "tugboat bow ocean"]
+audio_queries = ["tugboat horn harbor", "tugboat diesel engine", "harbor tug whistle"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "sailboat"
+category = "vehicles"
+starter = false
+titles = { en = "Sailboat", he = "סירת מפרש", ru = "Парусник" }
+aliases = { en = ["sailboat", "sailing boat", "yacht", "sailing yacht"], he = ["סירת מפרש", "מפרשית", "יאכטה"], ru = ["парусник", "парусная лодка", "яхта"] }
+photo_queries = ["white sailboat ocean wind", "sailboat lake sunny", "sailing yacht sea horizon", "wooden sailboat harbor"]
+audio_queries = ["sailboat rigging wind", "sailing boat waves hull", "sailboat mast halyard"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "spaceship"
+category = "vehicles"
+starter = false
+titles = { en = "Spaceship", he = "חללית", ru = "Космический корабль" }
+aliases = { en = ["spaceship", "spacecraft", "starship", "ufo", "flying saucer"], he = ["חללית", "עב\"ם", "צלחת מעופפת"], ru = ["космический корабль", "звездолёт", "нло", "летающая тарелка"] }
+photo_queries = ["spacecraft orbit earth nasa", "apollo spacecraft capsule", "space station module orbit", "deep space probe spacecraft"]
+audio_queries = ["spaceship sci fi hum", "ufo flying saucer sound", "spacecraft engine drone"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "foghorn"
+category = "vehicles"
+starter = false
+titles = { en = "Foghorn", he = "צופר ערפל", ru = "Туманный горн" }
+aliases = { en = ["foghorn", "fog horn", "lighthouse horn"], he = ["צופר ערפל", "צופר מגדלור"], ru = ["туманный горн", "туманная сирена"] }
+photo_queries = ["coastal lighthouse fog sea", "lighthouse horn station coast", "misty harbor lighthouse", "red lighthouse ocean fog"]
+audio_queries = ["ship foghorn blast", "lighthouse foghorn ocean", "deep fog horn"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "car_horn"
+category = "vehicles"
+starter = false
+titles = { en = "Car Horn", he = "צופר רכב", ru = "Автомобильный гудок" }
+aliases = { en = ["car horn", "auto horn", "honk", "honking", "beeping horn"], he = ["צופר רכב", "צפירה", "צופר מכונית"], ru = ["автомобильный гудок", "клаксон", "гудок машины", "сигнал автомобиля"] }
+photo_queries = ["vintage car steering wheel horn", "classic automobile brass horn", "city traffic cars street", "car front bumper headlights"]
+audio_queries = ["car horn honk beep", "double car horn", "automobile klaxon honk"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "snowmobile"
+category = "vehicles"
+starter = false
+titles = { en = "Snowmobile", he = "אופנוע שלג", ru = "Снегоход" }
+aliases = { en = ["snowmobile", "snow machine", "sled mobile"], he = ["אופנוע שלג"], ru = ["снегоход", "буран"] }
+photo_queries = ["snowmobile winter snow trail", "snowmobile mountain powder", "red snowmobile arctic", "snowmobile parked snow"]
+audio_queries = ["snowmobile engine revving", "snowmobile passing snow", "snowmobile two stroke"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "hot_air_balloon"
+category = "vehicles"
+starter = false
+titles = { en = "Hot Air Balloon", he = "כדור פורח", ru = "Воздушный шар" }
+aliases = { en = ["hot air balloon", "air balloon", "balloon flight"], he = ["כדור פורח", "בלון פורח"], ru = ["воздушный шар", "аэростат"] }
+photo_queries = ["colorful hot air balloon sky", "hot air balloons valley sunrise", "hot air balloon burner flame", "hot air balloon floating clouds"]
+audio_queries = ["hot air balloon burner flame", "balloon gas burner whoosh", "hot air balloon fire"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
 # =============================================================================
-# 10. MUSICAL INSTRUMENTS (18)
+# 10. MUSICAL INSTRUMENTS (46)
 # =============================================================================
 
 [[packs]]
@@ -1922,7 +2242,7 @@ starter = true
 wikidata_qid = "Q5994"
 titles = { en = "Piano", he = "פסנתר", ru = "Пианино" }
 aliases = { en = ["piano", "grand piano", "upright piano", "electric piano"], he = ["פסנתר", "פסנתר כנף", "פסנתר חשמלי"], ru = ["пианино", "фортепиано", "рояль"] }
-photo_queries = ["grand piano keyboard", "Steinway grand piano", "piano keys"]
+photo_queries = ["black grand piano concert stage", "acoustic grand piano instrument", "wooden upright piano keyboard", "grand piano full side view"]
 audio_queries = ["piano chord melody", "grand piano notes", "acoustic piano riff"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -1933,7 +2253,7 @@ starter = true
 wikidata_qid = "Q6607"
 titles = { en = "Guitar", he = "גיטרה", ru = "Гитара" }
 aliases = { en = ["guitar"], he = ["גיטרה"], ru = ["гитара"] }
-photo_queries = ["acoustic wooden guitar close up", "classical guitar strings photo", "musician playing acoustic guitar"]
+photo_queries = ["acoustic wooden guitar close up", "classical guitar strings photo", "acoustic guitar body wood", "classical guitar full view"]
 audio_queries = ["acoustic guitar strum", "guitar chord riff", "classical guitar arpeggio"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -1944,7 +2264,7 @@ starter = false
 wikidata_qid = "Q31561"
 titles = { en = "Acoustic Guitar", he = "גיטרה אקוסטית", ru = "Акустическая гитара" }
 aliases = { en = ["acoustic guitar", "classical guitar", "nylon guitar"], he = ["גיטרה אקוסטית", "גיטרה קלאסית"], ru = ["акустическая гитара", "классическая гитара"] }
-photo_queries = ["acoustic guitar wood body", "classical nylon guitar"]
+photo_queries = ["acoustic guitar wood body", "classical nylon guitar", "steel string acoustic guitar", "wooden acoustic guitar stand"]
 audio_queries = ["acoustic guitar strumming", "nylon guitar chord"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -1955,7 +2275,7 @@ starter = false
 wikidata_qid = "Q78987"
 titles = { en = "Electric Guitar", he = "גיטרה חשמלית", ru = "Электрогитара" }
 aliases = { en = ["electric guitar", "rock guitar"], he = ["גיטרה חשמלית"], ru = ["электрогитара", "электрическая гитара"] }
-photo_queries = ["electric guitar stage concert", "stratocaster electric guitar"]
+photo_queries = ["electric guitar body close up", "sunburst electric guitar", "solid body electric guitar", "red electric guitar instrument"]
 audio_queries = ["electric guitar riff", "rock guitar chord"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -1966,7 +2286,7 @@ starter = true
 wikidata_qid = "Q8355"
 titles = { en = "Violin", he = "כינור", ru = "Скрипка" }
 aliases = { en = ["violin", "fiddle"], he = ["כינור"], ru = ["скрипка", "скрипочка"] }
-photo_queries = ["Stradivarius violin", "violinist playing violin", "wooden violin bow"]
+photo_queries = ["wooden violin bow", "classical acoustic violin instrument", "violin bridge strings close up", "varnished wooden violin"]
 audio_queries = ["violin solo melody", "violin bow note", "classical violin phrase"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -1976,9 +2296,9 @@ category = "instruments"
 starter = true
 wikidata_qid = "Q11404"
 titles = { en = "Drums", he = "תופים", ru = "Барабаны" }
-aliases = { en = ["drums", "drum", "drum kit", "drum set", "snare drum", "kick drum"], he = ["תופים", "תוף", "מערכת תופים"], ru = ["барабаны", "барабан", "ударные", "барабанная установка"] }
-photo_queries = ["drum kit stage cymbals", "acoustic drum set concert", "drummer playing snare drum"]
-audio_queries = ["drum beat groove", "drum kit fill", "snare drum roll"]
+aliases = { en = ["drums", "drum", "drum kit", "drum set", "kick drum"], he = ["תופים", "תוף", "מערכת תופים"], ru = ["барабаны", "барабан", "ударные", "барабанная установка"] }
+photo_queries = ["acoustic drum kit stage", "drum set cymbals tom", "acoustic drum set close up", "wooden drum kit studio"]
+audio_queries = ["drum beat groove", "drum kit fill", "acoustic drum beat"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -1988,7 +2308,7 @@ starter = true
 wikidata_qid = "Q8338"
 titles = { en = "Trumpet", he = "חצוצרה", ru = "Труба" }
 aliases = { en = ["trumpet", "bugle", "cornet"], he = ["חצוצרה"], ru = ["труба", "музыкальная труба", "горн"] }
-photo_queries = ["brass trumpet instrument", "trumpet player jazz", "golden trumpet valves"]
+photo_queries = ["brass trumpet instrument", "golden trumpet valves", "brass trumpet bell close up", "polished trumpet instrument"]
 audio_queries = ["trumpet fanfare", "brass trumpet melody", "jazz trumpet note"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -1999,7 +2319,7 @@ starter = false
 wikidata_qid = "Q9798"
 titles = { en = "Saxophone", he = "סקסופון", ru = "Саксофон" }
 aliases = { en = ["saxophone", "sax", "tenor saxophone", "alto saxophone", "baritone saxophone"], he = ["סקסופון", "סקס"], ru = ["саксофон", "сакс"] }
-photo_queries = ["brass saxophone jazz stage", "alto saxophone close up"]
+photo_queries = ["brass alto saxophone", "alto saxophone close up", "golden tenor saxophone keys", "brass saxophone instrument"]
 audio_queries = ["saxophone jazz lick", "alto saxophone solo"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2010,7 +2330,7 @@ starter = false
 wikidata_qid = "Q11405"
 titles = { en = "Flute", he = "חליל", ru = "Флейта" }
 aliases = { en = ["flute", "concert flute", "piccolo"], he = ["חליל", "חליל צד"], ru = ["флейта", "поперечная флейта"] }
-photo_queries = ["silver concert flute musician", "transverse flute close up"]
+photo_queries = ["silver concert flute instrument", "transverse flute close up", "silver flute keys mechanism", "metal concert flute"]
 audio_queries = ["flute melody", "concert flute solo"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2021,7 +2341,7 @@ starter = false
 wikidata_qid = "Q47369"
 titles = { en = "Harp", he = "נבל", ru = "Арфа" }
 aliases = { en = ["harp", "concert harp", "autoharp"], he = ["נבל"], ru = ["арфа"] }
-photo_queries = ["concert harp strings orchestra", "golden pedal harp"]
+photo_queries = ["concert pedal harp", "golden pedal harp", "wooden harp strings close up", "classical concert harp instrument"]
 audio_queries = ["harp glissando", "harp arpeggio"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2032,7 +2352,7 @@ starter = false
 wikidata_qid = "Q165666"
 titles = { en = "Xylophone", he = "קסילופון", ru = "Ксилофон" }
 aliases = { en = ["xylophone"], he = ["קסילופון"], ru = ["ксилофон"] }
-photo_queries = ["wooden xylophone mallets", "concert xylophone percussion"]
+photo_queries = ["wooden xylophone mallets", "concert xylophone percussion", "rosewood xylophone bars", "percussion xylophone instrument"]
 audio_queries = ["xylophone melody", "xylophone scale notes"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2043,7 +2363,7 @@ starter = false
 wikidata_qid = "Q79838"
 titles = { en = "Accordion", he = "אקורדיון", ru = "Аккордеон" }
 aliases = { en = ["accordion", "concertina"], he = ["אקורדיון"], ru = ["аккордеон", "баян"] }
-photo_queries = ["piano accordion instrument", "musician playing accordion"]
+photo_queries = ["piano accordion instrument", "red piano accordion bellows", "accordion keyboard buttons", "vintage accordion instrument"]
 audio_queries = ["accordion chord melody", "accordion folk riff"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2054,7 +2374,7 @@ starter = false
 wikidata_qid = "Q8371"
 titles = { en = "Cello", he = "צ'לו", ru = "Виолончель" }
 aliases = { en = ["cello", "violoncello"], he = ["צ'לו", "צלו"], ru = ["виолончель"] }
-photo_queries = ["cellist playing cello concert", "wooden cello bow"]
+photo_queries = ["wooden cello bow", "classical cello instrument", "varnished cello strings bridge", "acoustic cello upright"]
 audio_queries = ["cello solo note", "cello bow melody"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2065,7 +2385,7 @@ starter = false
 wikidata_qid = "Q8343"
 titles = { en = "Clarinet", he = "קלרינט", ru = "Кларнет" }
 aliases = { en = ["clarinet"], he = ["קלרינט"], ru = ["кларнет"] }
-photo_queries = ["black clarinet keys orchestra", "musician playing clarinet"]
+photo_queries = ["black clarinet keys", "wooden clarinet silver keys", "clarinet mouthpiece reed", "classical soprano clarinet"]
 audio_queries = ["clarinet melody", "clarinet jazz note"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2076,7 +2396,7 @@ starter = false
 wikidata_qid = "Q51290"
 titles = { en = "Harmonica", he = "מפוחית", ru = "Губная гармоника" }
 aliases = { en = ["harmonica", "mouth organ", "blues harp"], he = ["מפוחית", "מפוחית פה"], ru = ["губная гармоника", "губная гармошка"] }
-photo_queries = ["blues harmonica wood table", "diatonic harmonica close up"]
+photo_queries = ["blues harmonica wood table", "diatonic harmonica close up", "metal harmonica comb holes", "silver harmonica instrument"]
 audio_queries = ["blues harmonica riff", "harmonica chord"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2087,7 +2407,7 @@ starter = false
 wikidata_qid = "Q193762"
 titles = { en = "Tambourine", he = "תוף מרים", ru = "Бубен" }
 aliases = { en = ["tambourine"], he = ["תוף מרים", "טמבורין"], ru = ["бубен", "тамбурин"] }
-photo_queries = ["wooden tambourine percussion", "tambourine jingles photo"]
+photo_queries = ["wooden tambourine percussion", "tambourine jingles photo", "hand tambourine drumhead", "percussion tambourine instrument"]
 audio_queries = ["tambourine shake rhythm", "tambourine hit"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2098,7 +2418,7 @@ starter = false
 wikidata_qid = "Q1444"
 titles = { en = "Organ", he = "עוגב", ru = "Орган" }
 aliases = { en = ["organ", "pipe organ", "church organ", "hammond organ"], he = ["עוגב", "אורגן", "אורגן כנסייה"], ru = ["орган", "церковный орган", "электроорган"] }
-photo_queries = ["pipe organ cathedral pipes", "church pipe organ console"]
+photo_queries = ["pipe organ cathedral pipes", "church pipe organ console", "pipe organ metal pipes", "organ keyboard manuals stops"]
 audio_queries = ["pipe organ chord", "church organ melody"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2109,12 +2429,292 @@ starter = false
 wikidata_qid = "Q258896"
 titles = { en = "Banjo", he = "בנג'ו", ru = "Банджо" }
 aliases = { en = ["banjo"], he = ["בנג'ו", "בנגו"], ru = ["банджо"] }
-photo_queries = ["five string banjo instrument", "musician playing banjo"]
+photo_queries = ["five string banjo instrument", "wooden resonator banjo", "open back banjo strings", "banjo drumhead fretboard"]
 audio_queries = ["banjo picking riff", "bluegrass banjo"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
+[[packs]]
+canonical_id = "trombone"
+category = "instruments"
+starter = false
+titles = { en = "Trombone", he = "טרומבון", ru = "Тромбон" }
+aliases = { en = ["trombone", "slide trombone", "tenor trombone"], he = ["טרומבון"], ru = ["тромбон"] }
+photo_queries = ["brass slide trombone instrument", "golden tenor trombone bell", "trombone brass slide close up", "orchestral trombone stand"]
+audio_queries = ["trombone brass note", "slide trombone glissando", "jazz trombone solo"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "tuba"
+category = "instruments"
+starter = false
+titles = { en = "Tuba", he = "טובה", ru = "Туба" }
+aliases = { en = ["tuba", "bass tuba", "sousaphone"], he = ["טובה"], ru = ["туба"] }
+photo_queries = ["brass tuba instrument", "concert tuba valves bell", "polished golden tuba stand", "orchestral bass tuba"]
+audio_queries = ["tuba bass note", "tuba oompah brass", "orchestral tuba low note"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "french_horn"
+category = "instruments"
+starter = false
+titles = { en = "French Horn", he = "קרן יער", ru = "Валторна" }
+aliases = { en = ["french horn", "horn", "orchestral horn"], he = ["קרן יער"], ru = ["валторна", "французский рожок"] }
+photo_queries = ["brass french horn instrument", "double french horn rotary valves", "golden french horn bell", "orchestral french horn stand"]
+audio_queries = ["french horn melody", "french horn fanfare brass", "orchestral horn note"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "ukulele"
+category = "instruments"
+starter = false
+titles = { en = "Ukulele", he = "יוקולילי", ru = "Укулеле" }
+aliases = { en = ["ukulele", "uke"], he = ["יוקולילי", "אוקוללה", "יוקללה"], ru = ["укулеле", "гавайская гитара"] }
+photo_queries = ["wooden soprano ukulele instrument", "ukulele fretboard strings wood", "mahogany ukulele close up", "acoustic concert ukulele"]
+audio_queries = ["ukulele strumming chord", "ukulele melody", "soprano ukulele riff"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "mandolin"
+category = "instruments"
+starter = false
+titles = { en = "Mandolin", he = "מנדולינה", ru = "Мандолина" }
+aliases = { en = ["mandolin"], he = ["מנדולינה"], ru = ["мандолина"] }
+photo_queries = ["wooden acoustic mandolin instrument", "neapolitan bowlback mandolin", "sunburst mandolin f holes", "mandolin strings bridge close up"]
+audio_queries = ["mandolin tremolo melody", "folk mandolin picking", "acoustic mandolin chord"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "double_bass"
+category = "instruments"
+starter = false
+titles = { en = "Double Bass", he = "קונטרבס", ru = "Контрабас" }
+aliases = { en = ["double bass", "upright bass", "contrabass", "string bass"], he = ["קונטרבס"], ru = ["контрабас"] }
+photo_queries = ["wooden upright double bass", "classical contrabass scroll bridge", "acoustic double bass instrument", "jazz upright bass wood"]
+audio_queries = ["double bass pizzicato", "upright bass walking jazz", "contrabass bow note"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bass_guitar"
+category = "instruments"
+starter = false
+titles = { en = "Bass Guitar", he = "גיטרה בס", ru = "Бас-гитара" }
+aliases = { en = ["bass guitar", "electric bass", "bass"], he = ["גיטרה בס", "בס"], ru = ["бас-гитара", "бас гитара", "электробас"] }
+photo_queries = ["electric bass guitar body", "four string bass guitar wood", "sunburst electric bass instrument", "bass guitar pickups frets"]
+audio_queries = ["electric bass guitar groove", "bass guitar slap riff", "bass guitar fingerstyle line"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "viola"
+category = "instruments"
+starter = false
+titles = { en = "Viola", he = "ויולה", ru = "Альт" }
+aliases = { en = ["viola"], he = ["ויולה"], ru = ["альт", "струнный альт"] }
+photo_queries = ["classical wooden viola bow", "acoustic viola instrument wood", "viola strings bridge close up", "varnished viola case"]
+audio_queries = ["viola solo bow note", "classical viola melody", "viola warm tone phrase"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "sitar"
+category = "instruments"
+starter = false
+titles = { en = "Sitar", he = "סיטאר", ru = "Ситар" }
+aliases = { en = ["sitar"], he = ["סיטאר"], ru = ["ситар"] }
+photo_queries = ["indian sitar wooden instrument", "decorated sitar gourd resonator", "sitar frets strings close up", "classical sitar instrument"]
+audio_queries = ["indian sitar melody", "sitar raga plucking", "sitar resonant note"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "didgeridoo"
+category = "instruments"
+starter = false
+titles = { en = "Didgeridoo", he = "דידג'רידו", ru = "Диджериду" }
+aliases = { en = ["didgeridoo", "didjeridu", "yidaki"], he = ["דידג'רידו", "דיג'רידו"], ru = ["диджериду"] }
+photo_queries = ["wooden didgeridoo wind instrument", "painted eucalyptus didgeridoo", "australian didgeridoo wood", "didgeridoo mouthpiece close up"]
+audio_queries = ["didgeridoo drone rhythm", "didgeridoo circular breathing", "australian didgeridoo sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bagpipes"
+category = "instruments"
+starter = false
+titles = { en = "Bagpipes", he = "חמת חלילים", ru = "Волынка" }
+aliases = { en = ["bagpipes", "bagpipe", "great highland bagpipe"], he = ["חמת חלילים"], ru = ["волынка", "шотландская волынка"] }
+photo_queries = ["scottish highland bagpipes tartan", "wooden bagpipes chanter drones", "tartan bagpipes instrument", "traditional bagpipes close up"]
+audio_queries = ["scottish bagpipes melody", "bagpipes drone tune", "great highland bagpipes"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "marimba"
+category = "instruments"
+starter = false
+titles = { en = "Marimba", he = "מרימבה", ru = "Маримба" }
+aliases = { en = ["marimba"], he = ["מרימבה"], ru = ["маримба"] }
+photo_queries = ["concert wooden marimba bars", "marimba percussion resonator tubes", "rosewood marimba mallets", "orchestral marimba instrument"]
+audio_queries = ["marimba wooden melody", "marimba mallet arpeggio", "concert marimba solo"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "vibraphone"
+category = "instruments"
+starter = false
+titles = { en = "Vibraphone", he = "ויברפון", ru = "Вибрафон" }
+aliases = { en = ["vibraphone", "vibes", "vibraharp"], he = ["ויברפון", "ויבראפון"], ru = ["вибрафон"] }
+photo_queries = ["silver vibraphone metal bars", "jazz vibraphone instrument mallets", "vibraphone resonator tubes", "concert vibraphone percussion"]
+audio_queries = ["vibraphone jazz chord", "vibraphone sustain shimmer", "vibraphone mallet solo"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "glockenspiel"
+category = "instruments"
+starter = false
+titles = { en = "Glockenspiel", he = "גלוקנשפיל", ru = "Колокольчики" }
+aliases = { en = ["glockenspiel", "orchestral bells"], he = ["גלוקנשפיל", "מטלופון"], ru = ["глокеншпиль", "оркестровые колокольчики"] }
+photo_queries = ["concert glockenspiel metal bars", "glockenspiel percussion mallets", "steel bar glockenspiel instrument", "orchestral bells glockenspiel"]
+audio_queries = ["glockenspiel bright melody", "glockenspiel bell chime", "orchestral glockenspiel notes"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bongo"
+category = "instruments"
+starter = false
+titles = { en = "Bongo", he = "בונגו", ru = "Бонго" }
+aliases = { en = ["bongo", "bongos", "bongo drum", "bongo drums"], he = ["בונגו", "תופי בונגו"], ru = ["бонго", "барабан бонго"] }
+photo_queries = ["wooden bongo drums percussion", "pair of bongo drums", "bongo drum skin wood", "latin bongo drums close up"]
+audio_queries = ["bongo drum rhythm", "bongos hand percussion", "latin bongo pattern"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "conga"
+category = "instruments"
+starter = false
+titles = { en = "Conga", he = "קונגה", ru = "Конга" }
+aliases = { en = ["conga", "conga drum", "congas", "tumbadora"], he = ["קונגה", "תוף קונגה"], ru = ["конга", "барабан конга", "тумбадора"] }
+photo_queries = ["wooden conga drums pair", "tall conga drum percussion", "latin conga drumhead", "acoustic conga drums studio"]
+audio_queries = ["conga drum groove", "conga hand percussion rhythm", "latin conga beat"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "timpani"
+category = "instruments"
+starter = false
+titles = { en = "Timpani", he = "טימפני", ru = "Литавры" }
+aliases = { en = ["timpani", "kettle drum", "kettledrum", "kettledrums"], he = ["טימפני", "תופי דוד"], ru = ["литавры", "литавра"] }
+photo_queries = ["copper timpani orchestra drums", "concert timpani kettledrum mallets", "symphonic timpani set", "timpani copper bowl drumhead"]
+audio_queries = ["timpani drum roll", "orchestral timpani hit", "kettledrum timpani boom"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "snare_drum"
+category = "instruments"
+starter = false
+titles = { en = "Snare Drum", he = "תוף סנר", ru = "Малый барабан" }
+aliases = { en = ["snare drum", "snare", "side drum", "marching snare"], he = ["תוף סנר", "תוף צד"], ru = ["малый барабан", "рабочий барабан"] }
+photo_queries = ["chrome snare drum drumsticks", "wooden snare drum stand", "concert snare drum close up", "marching snare drum percussion"]
+audio_queries = ["snare drum roll", "snare drum rimshot", "marching snare cadence"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "gong"
+category = "instruments"
+starter = false
+titles = { en = "Gong", he = "גונג", ru = "Гонг" }
+aliases = { en = ["gong", "tam-tam", "tamtam"], he = ["גונג"], ru = ["гонг", "там-там"] }
+photo_queries = ["bronze orchestral gong stand", "chinese brass gong mallet", "large tam tam gong", "hanging bronze gong"]
+audio_queries = ["gong strike resonance", "orchestral tam tam gong", "bronze gong shimmer"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "cymbal"
+category = "instruments"
+starter = false
+titles = { en = "Cymbal", he = "מצילה", ru = "Тарелка" }
+aliases = { en = ["cymbal", "cymbals", "crash cymbal", "hi-hat"], he = ["מצילה", "מצילות"], ru = ["тарелка", "тарелки", "ударная тарелка"] }
+photo_queries = ["bronze crash cymbal stand", "orchestral pair brass cymbals", "ride cymbal drum kit close up", "hammered bronze cymbal"]
+audio_queries = ["crash cymbal hit", "orchestral cymbal swell", "brass cymbal ring"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "triangle"
+category = "instruments"
+starter = false
+titles = { en = "Triangle", he = "משולש", ru = "Треугольник" }
+aliases = { en = ["triangle", "musical triangle", "percussion triangle"], he = ["משולש", "משולש מוסיקלי", "משולש מוזיקלי"], ru = ["треугольник", "музыкальный треугольник"] }
+photo_queries = ["steel musical triangle beater", "orchestral percussion triangle", "metal triangle instrument hanging", "percussion triangle close up"]
+audio_queries = ["musical triangle ring", "percussion triangle chime", "orchestral triangle ding"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "cowbell"
+category = "instruments"
+starter = false
+titles = { en = "Cowbell", he = "פעמון פרה", ru = "Коубелл" }
+aliases = { en = ["cowbell", "cow bell", "percussion cowbell"], he = ["פעמון פרה", "קאובל"], ru = ["коубелл", "колокольчик коубелл"] }
+photo_queries = ["metal percussion cowbell drumstick", "latin cowbell instrument", "alpine brass cowbell strap", "mounted drum cowbell"]
+audio_queries = ["percussion cowbell hit", "latin cowbell rhythm", "cowbell clank"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "wind_chimes"
+category = "instruments"
+starter = false
+titles = { en = "Wind Chimes", he = "פעמוני רוח", ru = "Музыка ветра" }
+aliases = { en = ["wind chimes", "wind chime", "garden chimes", "bamboo chimes"], he = ["פעמוני רוח", "פעמון רוח"], ru = ["музыка ветра", "китайские колокольчики", "подвесные колокольчики"] }
+photo_queries = ["metal wind chimes garden", "bamboo wind chimes hanging", "aluminum tube wind chimes", "porch wind chimes sunlight"]
+audio_queries = ["metal wind chimes breeze", "bamboo wind chimes", "gentle wind chimes outdoor"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "recorder"
+category = "instruments"
+starter = false
+titles = { en = "Recorder", he = "חלילית", ru = "Блокфлейта" }
+aliases = { en = ["recorder", "recorder flute", "wooden recorder", "soprano recorder"], he = ["חלילית"], ru = ["блокфлейта", "блок-флейта"] }
+photo_queries = ["wooden soprano recorder instrument", "baroque wooden recorder flute", "maple wood recorder holes", "alto wooden recorder"]
+audio_queries = ["wooden recorder melody", "soprano recorder note", "baroque recorder flute"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "synthesizer"
+category = "instruments"
+starter = false
+titles = { en = "Synthesizer", he = "סינתיסייזר", ru = "Синтезатор" }
+aliases = { en = ["synthesizer", "synth", "keyboard synthesizer", "analog synth"], he = ["סינתיסייזר", "קלידים"], ru = ["синтезатор", "клавишные"] }
+photo_queries = ["analog synthesizer keyboard knobs", "vintage synthesizer studio", "modular synthesizer patch cables", "electronic keyboard synthesizer"]
+audio_queries = ["analog synthesizer chord", "synth arpeggio melody", "synthesizer pad sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "steel_drum"
+category = "instruments"
+starter = false
+titles = { en = "Steel Drum", he = "תוף פלדה", ru = "Стальной барабан" }
+aliases = { en = ["steel drum", "steelpan", "steel pan", "pan drum"], he = ["תוף פלדה", "סטיל פאן"], ru = ["стальной барабан", "стилпан"] }
+photo_queries = ["caribbean steelpan steel drum", "chrome steel drum instrument", "steel pan percussion notes", "trinidad steel drum"]
+audio_queries = ["steel drum calypso melody", "steelpan island music", "steel drum note"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "castanets"
+category = "instruments"
+starter = false
+titles = { en = "Castanets", he = "קסטנייטות", ru = "Кастаньеты" }
+aliases = { en = ["castanets", "castanet", "clackers"], he = ["קסטנייטות", "קסטנייטה"], ru = ["кастаньеты", "кастаньета"] }
+photo_queries = ["wooden spanish castanets pair", "ebony castanets percussion", "handled orchestral castanets", "traditional wooden castanets"]
+audio_queries = ["spanish castanets clack", "flamenco castanets rhythm", "orchestral castanets"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "kalimba"
+category = "instruments"
+starter = false
+titles = { en = "Kalimba", he = "קלימבה", ru = "Калимба" }
+aliases = { en = ["kalimba", "thumb piano", "mbira"], he = ["קלימבה", "פסנתר אגודל", "מבירה"], ru = ["калимба", "мбира"] }
+photo_queries = ["wooden kalimba thumb piano", "mbira metal tines instrument", "kalimba acoustic wood", "thumb piano kalimba close up"]
+audio_queries = ["kalimba thumb piano melody", "kalimba gentle notes", "mbira kalimba pluck"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
 # =============================================================================
-# 11. NATURE & WEATHER (8)
+# 11. NATURE & WEATHER (19)
 # =============================================================================
 
 [[packs]]
@@ -2134,9 +2734,9 @@ category = "nature"
 starter = true
 wikidata_qid = "Q7925"
 titles = { en = "Rain", he = "גשם", ru = "Дождь" }
-aliases = { en = ["rain", "rainfall", "raindrops", "rainstorm", "heavy rain", "city rain"], he = ["גשם", "טיפות גשם", "מטר", "גשם חזק"], ru = ["дождь", "ливень", "дождик", "шум дождя", "капли дождя"] }
+aliases = { en = ["rain", "rainfall", "raindrops", "rainstorm", "city rain"], he = ["גשם", "טיפות גשם", "מטר"], ru = ["дождь", "дождик", "шум дождя", "капли дождя"] }
 photo_queries = ["raindrops puddle", "rain drops leaf", "raindrops window"]
-audio_queries = ["heavy rain falling", "rain sound ambience", "raindrops on roof"]
+audio_queries = ["rain falling gentle", "rain sound ambience", "raindrops on roof"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2167,9 +2767,9 @@ category = "nature"
 starter = false
 wikidata_qid = "Q4022"
 titles = { en = "River", he = "נהר", ru = "Река" }
-aliases = { en = ["river", "stream", "babbling brook", "brook", "creek", "flowing stream"], he = ["נהר", "נחל", "פלג מים", "נחל מפכה", "מים זורמים"], ru = ["река", "ручей", "речка", "журчание ручья", "поток воды"] }
-photo_queries = ["mountain river stream forest", "babbling brook rocks nature"]
-audio_queries = ["babbling brook stream", "flowing river water"]
+aliases = { en = ["river", "stream", "creek", "flowing stream"], he = ["נהר", "נחל", "פלג מים", "מים זורמים"], ru = ["река", "ручей", "речка", "поток воды"] }
+photo_queries = ["mountain river stream forest", "flowing river canyon nature"]
+audio_queries = ["flowing river water", "wide river rapids"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2205,8 +2805,118 @@ photo_queries = ["volcano lava eruption night", "glowing lava volcano crater"]
 audio_queries = ["volcano eruption rumble", "lava bubbling rumble"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
+[[packs]]
+canonical_id = "forest"
+category = "nature"
+starter = false
+titles = { en = "Forest", he = "יער", ru = "Лес" }
+aliases = { en = ["forest", "woods", "woodland", "forest sounds", "forest ambience"], he = ["יער", "חורשה", "קולות יער"], ru = ["лес", "лесная чаща", "шум леса", "звуки леса"] }
+photo_queries = ["sunlit green forest trees", "temperate woodland trail moss", "misty pine forest morning", "autumn deciduous forest canopy"]
+audio_queries = ["forest ambience birds wind", "woodland nature sounds", "rustling leaves forest breeze"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "country_night"
+category = "nature"
+starter = false
+titles = { en = "Country Night", he = "לילה בטבע", ru = "Ночная природа" }
+aliases = { en = ["country night", "night sounds", "nighttime ambience", "summer night"], he = ["לילה בטבע", "לילה בכפר", "קולות לילה"], ru = ["ночь за городом", "ночная природа", "звуки ночи", "летняя ночь"] }
+photo_queries = ["starry night countryside field", "milky way rural meadow", "moonlit forest night sky", "countryside meadow twilight"]
+audio_queries = ["country night crickets frogs", "summer night field ambience", "nighttime insects nature"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "babbling_brook"
+category = "nature"
+starter = false
+titles = { en = "Babbling Brook", he = "נחל מפכה", ru = "Журчание ручья" }
+aliases = { en = ["babbling brook", "brook", "forest brook", "gurgling brook"], he = ["נחל מפכה", "פלג מפכה"], ru = ["журчание ручья", "лесной ручей"] }
+photo_queries = ["babbling brook rocks forest", "clear forest brook moss", "small mountain brook stones", "woodland brook trickling water"]
+audio_queries = ["babbling brook gentle stream", "brook water over rocks", "woodland brook ambience"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "white_noise"
+category = "nature"
+starter = false
+titles = { en = "White Noise", he = "רעש לבן", ru = "Белый шум" }
+aliases = { en = ["white noise", "static noise", "sleep white noise"], he = ["רעש לבן", "רעש לשינה"], ru = ["белый шум", "шум для сна"] }
+photo_queries = ["white clouds soft sky", "misty fog white morning", "white ocean foam shoreline", "snowy white landscape calm"]
+audio_queries = ["white noise sleep sound", "smooth white noise ambience", "steady static white noise"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "pink_noise"
+category = "nature"
+starter = false
+titles = { en = "Pink Noise", he = "רעש ורוד", ru = "Розовый шум" }
+aliases = { en = ["pink noise", "soft sleep noise"], he = ["רעש ורוד"], ru = ["розовый шум"] }
+photo_queries = ["pink sunset clouds sky", "pastel pink dawn horizon", "pink cherry blossom soft", "pink twilight sky clouds"]
+audio_queries = ["pink noise sleep ambience", "soft pink noise sound", "warm pink noise loop"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "brown_noise"
+category = "nature"
+starter = false
+titles = { en = "Brown Noise", he = "רעש חום", ru = "Коричневый шум" }
+aliases = { en = ["brown noise", "brownian noise", "red noise", "deep noise"], he = ["רעש חום", "רעש עמוק"], ru = ["коричневый шум", "броуновский шум"] }
+photo_queries = ["brown autumn leaves forest", "warm wooden cabin interior", "deep canyon sandstone brown", "dark stormy ocean swell"]
+audio_queries = ["brown noise deep rumble", "brownian noise sleep sound", "low frequency brown noise"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "oscillating_fan"
+category = "nature"
+starter = false
+titles = { en = "Oscillating Fan", he = "מאוורר", ru = "Вентилятор" }
+aliases = { en = ["oscillating fan", "fan", "electric fan", "box fan", "desk fan"], he = ["מאוורר", "מאוורר מסתובב", "רעש מאוורר"], ru = ["вентилятор", "шум вентилятора"] }
+photo_queries = ["metal desk electric fan", "standing oscillating fan room", "vintage table electric fan", "white electric fan blades"]
+audio_queries = ["oscillating fan sleep sound", "box fan humming noise", "electric desk fan whirring"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "baby_shusher"
+category = "nature"
+starter = false
+titles = { en = "Baby Shusher", he = "מרגיע תינוקות", ru = "Шипение для сна" }
+aliases = { en = ["baby shusher", "shusher", "shushing", "shh"], he = ["מרגיע תינוקות", "ששש"], ru = ["шипение для сна", "тсс", "успокаивающее шипение"] }
+photo_queries = ["baby crib cozy nursery", "sleeping baby blanket cradle", "wooden baby crib bedroom", "soft nursery nightlight crib"]
+audio_queries = ["soft shushing sound sleep", "rhythmic shh sleep ambience", "gentle white hiss calm"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "lullaby"
+category = "nature"
+starter = false
+titles = { en = "Lullaby", he = "שיר ערש", ru = "Колыбельная" }
+aliases = { en = ["lullaby", "music box", "bedtime song", "cradle song"], he = ["שיר ערש", "תיבת נגינה", "מנגינת שינה"], ru = ["колыбельная", "музыкальная шкатулка", "песня перед сном"] }
+photo_queries = ["wooden wind up music box", "crescent moon starry night", "antique mechanical music box", "calm night stars moon sky"]
+audio_queries = ["music box lullaby melody", "gentle bedtime lullaby", "soft chimes lullaby"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "heavy_rain"
+category = "nature"
+starter = false
+titles = { en = "Heavy Rain", he = "גשם חזק", ru = "Ливень" }
+aliases = { en = ["heavy rain", "downpour", "pouring rain", "torrential rain"], he = ["גשם חזק", "מבול", "גשם זלעפות"], ru = ["ливень", "сильный дождь", "проливной дождь"] }
+photo_queries = ["heavy rain downpour street", "pouring rain water splashes", "monsoon heavy rainfall trees", "rainstorm puddle ripples"]
+audio_queries = ["heavy rain downpour", "pouring rain storm roof", "torrential rain sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "blizzard"
+category = "nature"
+starter = false
+titles = { en = "Blizzard", he = "סופת שלגים", ru = "Метель" }
+aliases = { en = ["blizzard", "snowstorm", "snow storm", "winter storm"], he = ["סופת שלגים", "סערת שלג"], ru = ["метель", "вьюга", "пурга", "снежная буря"] }
+photo_queries = ["winter blizzard blowing snow", "heavy snowstorm pine forest", "arctic blizzard snow wind", "snowstorm mountain pass"]
+audio_queries = ["blizzard howling wind snow", "winter snowstorm wind", "arctic wind blizzard"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
 # =============================================================================
-# 12. HOUSEHOLD, TOOLS & EVERYDAY OBJECTS (19)
+# 12. HOUSEHOLD, TOOLS & EVERYDAY OBJECTS (31)
 # =============================================================================
 
 [[packs]]
@@ -2226,7 +2936,7 @@ category = "household"
 starter = false
 wikidata_qid = "Q52154"
 titles = { en = "Saw", he = "מסור", ru = "Пила" }
-aliases = { en = ["saw", "hand saw", "wood saw", "sawing wood", "chainsaw"], he = ["מסור", "ניסור", "מסור עץ", "מסור חשמלי"], ru = ["пила", "ножовка", "пиление", "бензопила"] }
+aliases = { en = ["saw", "hand saw", "wood saw", "sawing wood"], he = ["מסור", "ניסור", "מסור עץ"], ru = ["пила", "ножовка", "пиление"] }
 photo_queries = ["carpenter hand saw cutting wood", "woodworking saw sawdust bench"]
 audio_queries = ["hand saw cutting wood", "sawing wood sound"]
 preferred_photo_sources = ["wikimedia", "openverse"]
@@ -2347,9 +3057,9 @@ category = "household"
 starter = false
 wikidata_qid = "Q101401"
 titles = { en = "Bell", he = "פעמון", ru = "Колокол" }
-aliases = { en = ["bell", "hand bell", "school bell", "church bell", "ringing bell", "desk bell"], he = ["פעמון", "פעמון יד", "פעמון בית ספר", "פעמון כנסייה", "צלצול פעמון"], ru = ["колокол", "колокольчик", "звон колокола", "школьный звонок", "ручной колокольчик"] }
-photo_queries = ["bronze church bell tower", "brass hand bell wood"]
-audio_queries = ["church bell ringing", "brass hand bell chime"]
+aliases = { en = ["bell", "hand bell", "school bell", "ringing bell", "desk bell"], he = ["פעמון", "פעמון יד", "פעמון בית ספר", "צלצול פעמון"], ru = ["колокол", "колокольчик", "звон колокола", "школьный звонок", "ручной колокольчик"] }
+photo_queries = ["brass hand bell wood", "metal service desk bell"]
+audio_queries = ["brass hand bell chime", "desk bell ding"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2416,4 +3126,198 @@ titles = { en = "Snoring", he = "נחירות", ru = "Храп" }
 aliases = { en = ["snoring", "snore", "snort"], he = ["נחירות", "נחירה", "לנחור"], ru = ["храп", "храпеть", "всхрап"] }
 photo_queries = ["sleeping dog cozy bed", "cozy pillow bedroom morning"]
 audio_queries = ["snoring sleeping sound", "loud snore"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "chainsaw"
+category = "household"
+starter = false
+titles = { en = "Chainsaw", he = "מסור חשמלי", ru = "Бензопила" }
+aliases = { en = ["chainsaw", "chain saw", "power saw"], he = ["מסור חשמלי", "מסור שרשרת"], ru = ["бензопила", "цепная пила"] }
+photo_queries = ["orange chainsaw cutting log", "chainsaw bar chain wood", "forestry chainsaw timber", "gas chainsaw close up"]
+audio_queries = ["chainsaw revving cutting wood", "chainsaw engine idle", "chainsaw sawing tree"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "lawnmower"
+category = "household"
+starter = false
+titles = { en = "Lawnmower", he = "מכסחת דשא", ru = "Газонокосилка" }
+aliases = { en = ["lawnmower", "lawn mower", "grass mower", "mower"], he = ["מכסחת דשא", "מכסחה"], ru = ["газонокосилка", "косилка"] }
+photo_queries = ["red lawn mower green grass", "push lawnmower garden lawn", "gas lawn mower yard", "electric lawnmower grass"]
+audio_queries = ["lawnmower engine cutting grass", "gas lawn mower running", "push lawnmower sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "washing_machine"
+category = "household"
+starter = false
+titles = { en = "Washing Machine", he = "מכונת כביסה", ru = "Стиральная машина" }
+aliases = { en = ["washing machine", "washer", "laundry machine", "spin cycle"], he = ["מכונת כביסה"], ru = ["стиральная машина", "стиралка"] }
+photo_queries = ["front load washing machine laundry", "washing machine glass drum", "laundry room washing machine", "stainless washing machine home"]
+audio_queries = ["washing machine spin cycle", "laundry washer tumbling", "washing machine water drain"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "kettle"
+category = "household"
+starter = false
+titles = { en = "Kettle", he = "קומקום", ru = "Чайник" }
+aliases = { en = ["kettle", "tea kettle", "whistling kettle", "boiling kettle"], he = ["קומקום", "קומקום שורק"], ru = ["чайник", "свистящий чайник", "кипящий чайник"] }
+photo_queries = ["whistling tea kettle stove", "stainless steel tea kettle", "boiling kettle steam kitchen", "copper stovetop kettle"]
+audio_queries = ["tea kettle whistling boil", "whistling kettle steam", "water kettle boiling sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "coffee_maker"
+category = "household"
+starter = false
+titles = { en = "Coffee Maker", he = "מכונת קפה", ru = "Кофеварка" }
+aliases = { en = ["coffee maker", "espresso machine", "coffee machine", "percolator"], he = ["מכונת קפה", "מכונת אספרסו", "פרקולטור"], ru = ["кофеварка", "кофемашина", "эспрессо-машина"] }
+photo_queries = ["espresso coffee machine steaming", "drip coffee maker glass pot", "stainless espresso maker cup", "kitchen coffee maker brew"]
+audio_queries = ["coffee maker brewing drip", "espresso machine steam hiss", "coffee percolator bubbling"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "typewriter"
+category = "household"
+starter = false
+titles = { en = "Typewriter", he = "מכונת כתיבה", ru = "Печатная машинка" }
+aliases = { en = ["typewriter", "manual typewriter", "typing machine"], he = ["מכונת כתיבה"], ru = ["печатная машинка", "пишущая машинка"] }
+photo_queries = ["vintage manual typewriter keys", "antique mechanical typewriter desk", "classic typewriter ribbon paper", "retro typewriter keyboard"]
+audio_queries = ["manual typewriter typing ding", "vintage typewriter keys clack", "typewriter carriage return"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "church_bell"
+category = "household"
+starter = false
+titles = { en = "Church Bell", he = "פעמון כנסייה", ru = "Церковный колокол" }
+aliases = { en = ["church bell", "cathedral bell", "bell tower", "church bells"], he = ["פעמון כנסייה", "פעמוני כנסייה"], ru = ["церковный колокол", "колокольный звон", "церковные колокола"] }
+photo_queries = ["bronze church bell tower", "cathedral belfry bronze bells", "large church bell wooden beam", "historic church bell steeple"]
+audio_queries = ["church bell ringing", "cathedral bells tolling", "church bell chime hour"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "sleigh_bells"
+category = "household"
+starter = false
+titles = { en = "Sleigh Bells", he = "פעמוני מזחלת", ru = "Бубенцы" }
+aliases = { en = ["sleigh bells", "jingle bells", "sleigh bell", "jingle bell"], he = ["פעמוני מזחלת", "פעמוני ג'ינגל"], ru = ["бубенцы", "колокольчики саней", "бубенчики"] }
+photo_queries = ["brass sleigh bells leather strap", "metal jingle bells winter", "traditional horse sleigh bells", "silver jingle bells pine"]
+audio_queries = ["sleigh bells jingling", "jingle bells shaking", "christmas sleigh bells rhythm"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "party_horn"
+category = "household"
+starter = false
+titles = { en = "Party Horn", he = "צופר מסיבה", ru = "Дудка для праздника" }
+aliases = { en = ["party horn", "party blower", "noisemaker", "party whistle"], he = ["צופר מסיבה", "חצוצרת מסיבה", "משרוקית מסיבה"], ru = ["дудка для праздника", "праздничный гудок", "язычок-гудок"] }
+photo_queries = ["colorful party horn blower confetti", "birthday party noisemaker blower", "festive party horn balloons", "paper party horn celebration"]
+audio_queries = ["party horn blower toot", "birthday party noisemaker", "party whistle horn sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "bubble_pop"
+category = "household"
+starter = false
+titles = { en = "Bubble Pop", he = "פיצוץ בועות", ru = "Лопающиеся пузыри" }
+aliases = { en = ["bubble pop", "soap bubbles", "bubbles popping", "popping bubbles"], he = ["פיצוץ בועות", "בועות סבון", "פופ בועות"], ru = ["лопающиеся пузыри", "мыльные пузыри", "пузырьки"] }
+photo_queries = ["iridescent soap bubbles sunlight", "floating soap bubble outdoor", "colorful soap bubbles air", "water bubbles surface macro"]
+audio_queries = ["bubble pop sound effect", "water bubbles popping", "soap bubble pop"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "heartbeat"
+category = "household"
+starter = false
+titles = { en = "Heartbeat", he = "דפיקות לב", ru = "Сердцебиение" }
+aliases = { en = ["heartbeat", "heart beat", "pulse", "heartthrob"], he = ["דפיקות לב", "פעימות לב", "דופק"], ru = ["сердцебиение", "стук сердца", "пульс"] }
+photo_queries = ["medical stethoscope wooden table", "stethoscope heart monitor", "classic doctor stethoscope", "cardiology stethoscope closeup"]
+audio_queries = ["human heartbeat lub dub", "steady heartbeat pulse", "stethoscope heartbeat sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "cuckoo_clock"
+category = "household"
+starter = false
+titles = { en = "Cuckoo Clock", he = "שעון קוקייה", ru = "Часы с кукушкой" }
+aliases = { en = ["cuckoo clock", "wooden cuckoo clock"], he = ["שעון קוקייה", "שעון קוקיה"], ru = ["часы с кукушкой"] }
+photo_queries = ["carved wooden cuckoo clock", "black forest cuckoo clock", "traditional cuckoo clock weights", "antique wooden cuckoo clock"]
+audio_queries = ["cuckoo clock chime", "cuckoo clock twelve oclock", "wooden cuckoo clock bird"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+# =============================================================================
+# 13. MYTHICAL & PLAYFUL (7)
+# =============================================================================
+
+[[packs]]
+canonical_id = "yeti"
+category = "mythical"
+starter = false
+titles = { en = "Yeti", he = "יטי", ru = "Йети" }
+aliases = { en = ["yeti", "abominable snowman", "bigfoot", "sasquatch"], he = ["יטי", "איש השלג", "ביגפוט"], ru = ["йети", "снежный человек", "бигфут"] }
+photo_queries = ["snowy himalayan mountain peak", "snow covered alpine forest winter", "himalayan glacier snow ridge", "deep winter snow pine trail"]
+audio_queries = ["yeti monster snow roar", "abominable snowman growl", "deep creature howl winter"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "ghost"
+category = "mythical"
+starter = false
+titles = { en = "Ghost", he = "רוח רפאים", ru = "Привидение" }
+aliases = { en = ["ghost", "spooky ghost", "phantom", "specter"], he = ["רוח רפאים", "שדון רפאים", "פנטום"], ru = ["привидение", "призрак"] }
+photo_queries = ["misty haunted forest fog", "spooky fog abandoned castle", "eerie mist graveyard night", "foggy autumn woodland twilight"]
+audio_queries = ["spooky ghost wail boo", "eerie ghost wind moan", "halloween ghost sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "alien"
+category = "mythical"
+starter = false
+titles = { en = "Alien", he = "חייזר", ru = "Инопланетянин" }
+aliases = { en = ["alien", "extraterrestrial", "space alien", "martian"], he = ["חייזר", "חיזר"], ru = ["инопланетянин", "пришелец", "марсианин"] }
+photo_queries = ["radio telescope array night stars", "nebula deep space cosmos", "observatory dome milky way", "mars red desert landscape"]
+audio_queries = ["sci fi alien voice chatter", "extraterrestrial transmission beep", "space alien synthesizer"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "dragon"
+category = "mythical"
+starter = false
+titles = { en = "Dragon", he = "דרקון", ru = "Дракон" }
+aliases = { en = ["dragon", "fire dragon"], he = ["דרקון"], ru = ["дракон", "дракончик"] }
+photo_queries = ["komodo dragon reptile wild", "medieval stone castle mountain", "bearded dragon lizard branch", "volcanic fire sparks night"]
+audio_queries = ["dragon roar fire breath", "fantasy dragon wing flap", "giant dragon growl"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "unicorn"
+category = "mythical"
+starter = false
+titles = { en = "Unicorn", he = "חד קרן", ru = "Единорог" }
+aliases = { en = ["unicorn", "magic unicorn"], he = ["חד קרן", "חד-קרן"], ru = ["единорог"] }
+photo_queries = ["white horse sunlit meadow", "rainbow sky misty forest", "white arabian horse gallop", "magical sunlit forest mist"]
+audio_queries = ["magical sparkle chime harp", "fantasy fairy twinkle sound", "unicorn chime shimmer"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "robot"
+category = "mythical"
+starter = false
+titles = { en = "Robot", he = "רובוט", ru = "Робот" }
+aliases = { en = ["robot", "android", "bot", "mechanical robot"], he = ["רובוט"], ru = ["робот", "андроид"] }
+photo_queries = ["humanoid robot laboratory", "mechanical robot arm gears", "electronic robot electronics", "autonomous rover robot"]
+audio_queries = ["robot beep boop sound", "robotic servo motor whirr", "sci fi robot voice"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "monster"
+category = "mythical"
+starter = false
+titles = { en = "Monster", he = "מפלצת", ru = "Монстр" }
+aliases = { en = ["monster", "scary monster", "bogeyman", "beast"], he = ["מפלצת"], ru = ["монстр", "чудовище"] }
+photo_queries = ["dark cave entrance shadows", "foggy swamp gnarled trees", "stormy dark forest night", "deep cave stalactites"]
+audio_queries = ["monster growl roar", "playful monster grumble", "creature roar deep"]
 preferred_photo_sources = ["wikimedia", "openverse"]

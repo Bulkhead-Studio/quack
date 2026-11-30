@@ -174,6 +174,34 @@ BAD_IMAGE_KEYWORDS = (
     "123rf",
     "dreamstime",
     "wikimedia logo",
+    "disassembled",
+    "exploded",
+    "spare parts",
+    "repair",
+    "maintenance",
+    "injured",
+    "quills",
+    "veterinary",
+    "player",
+    "musician",
+    "pianist",
+    "trumpeter",
+    "violinist",
+    "drummer",
+    "guitarist",
+    "singer",
+    "performing",
+    "concert crowd",
+    "mower",
+    "lawnmower",
+    "riding mower",
+    "towel",
+    "instrument case",
+    "stanchion",
+    "dog show",
+    "fairground",
+    "brand name",
+    "decal",
 )
 
 BAD_AUDIO_KEYWORDS = (
@@ -214,6 +242,21 @@ BAD_AUDIO_KEYWORDS = (
     "karaoke",
     "test tone",
     "sine wave",
+    "imitation",
+    "impression",
+    "human",
+    "vocal",
+    "mouth",
+    "voice",
+    "gibberish",
+    "throat singing",
+    "hunting call",
+    "duck call",
+    "synthesizer",
+    "chiptune",
+    "8-bit",
+    "talking",
+    "laughing",
 )
 
 FORBIDDEN_BARE_ALIASES = {
@@ -1359,6 +1402,107 @@ def toml_str_list(items: list[str]) -> str:
     return "[" + ", ".join(f'"{toml_escape(x)}"' for x in items) + "]"
 
 
+def _load_audit_module():
+    import importlib.util
+
+    audit_path = Path(__file__).resolve().parent / "audit_packs.py"
+    spec = importlib.util.spec_from_file_location("quack_audit_packs", audit_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load audit_packs.py from {audit_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+GEN_SCENE_VARIATIONS_BY_CAT: dict[str, tuple[str, ...]] = {
+    "instruments": (
+        "in a warm sunlit wooden concert hall with soft bokeh background",
+        "in a cozy sunlit music room with rich wooden floors and natural window light",
+        "on a warm acoustic recital stage with soft golden spotlighting",
+        "in an intimate classical music studio with natural afternoon sunlight",
+    ),
+    "household": (
+        "on a warm sunlit wooden workbench in a real home workshop",
+        "in a cozy warmly lit real home interior with soft natural window light",
+        "on a natural oak table in soft afternoon daylight with blurred room background",
+        "in a clean lived-in sunlit craft room with warm realistic textures",
+    ),
+    "vehicles": (
+        "on a scenic sunlit road or open field with warm natural daylight",
+        "in golden-hour outdoor light from a dynamic three-quarter front angle",
+        "in crisp daylight in its real working environment with clear open sky",
+        "in warm late-afternoon sunlight with clean uncluttered landscape background",
+    ),
+}
+
+GEN_SCENE_VARIATIONS = (
+    "in warm golden-hour sunlight in its natural habitat with soft depth-of-field bokeh",
+    "in a calm softly lit natural setting from a slightly angled three-quarter view",
+    "in crisp outdoor daylight in its real natural environment with rich authentic textures",
+    "in warm late-afternoon editorial light with clean uncluttered atmospheric background",
+)
+
+
+def _generate_gemini_dual_orientation_photo(
+    subject_en: str,
+    category: str,
+    slot_idx: int,
+    api_key: str,
+    cache_dir: Path | None = None,
+    model: str = "gemini-2.5-flash-image",
+) -> bytes:
+    import base64
+
+    choices = GEN_SCENE_VARIATIONS_BY_CAT.get(category, GEN_SCENE_VARIATIONS)
+    variation = choices[slot_idx % len(choices)]
+    prompt = (
+        f"Edge-to-edge full-bleed photorealistic National-Geographic-grade widescreen 16:10 photograph "
+        f"with NO black letterbox bars or borders of ONE whole intact {subject_en} ({category}) {variation}. "
+        f"Dual-orientation center-safe composition: frame the entire intact {subject_en} filling ~65% "
+        f"of frame height cleanly inside the central 36% horizontal safe zone (32%-68% of image width) "
+        f"with generous continuous natural background extending across the left and right wings so both "
+        f"16:10 landscape and 10:16 center-cropped portrait keep the whole subject completely intact "
+        f"without cropping. Kid-recognizable at a single glance, family-safe, NO people/players, "
+        f"NO disassembled parts, NEVER a drawing, cartoon, black-and-white engraving, labeled "
+        f"diagram, sterile white studio cutout, text, or watermark."
+    )
+    cache_path = None
+    if cache_dir is not None:
+        h = hashlib.sha256(f"{model}:{prompt}".encode("utf-8")).hexdigest()
+        cache_path = cache_dir / "gen-img" / h[:2] / f"{h}.bin"
+        if cache_path.is_file() and cache_path.stat().st_size > 1000:
+            return cache_path.read_bytes()
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseModalities": ["IMAGE"],
+            "imageConfig": {"aspectRatio": "16:9"},
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    parts = ((raw.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+    for p in parts:
+        inline = p.get("inlineData") or p.get("inline_data")
+        if inline and inline.get("data"):
+            img_bytes = base64.b64decode(inline["data"])
+            if cache_path is not None:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache_path.with_suffix(".tmp")
+                tmp.write_bytes(img_bytes)
+                tmp.replace(cache_path)
+            return img_bytes
+    raise RuntimeError(f"Gemini image generation returned no image for {subject_en}")
+
+
 def build_single_pack(
     pack: dict[str, Any],
     out_root: Path,
@@ -1373,12 +1517,18 @@ def build_single_pack(
     thumb_w: int,
     thumb_h: int,
     force: bool = False,
+    ai_qa: bool = False,
+    qa_api_key: str | None = None,
+    qa_model: str = "gemini-flash-latest",
+    repair_entry: dict[str, Any] | None = None,
+    source_packs_dir: Path | None = None,
+    gen_fallback: bool = False,
 ) -> dict[str, Any]:
     cid = pack["canonical_id"]
     pack_dir = out_root / cid
     manifest_path = pack_dir / "pack.toml"
 
-    if manifest_path.is_file() and not force:
+    if manifest_path.is_file() and not force and repair_entry is None:
         try:
             existing = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
             if (
@@ -1402,136 +1552,461 @@ def build_single_pack(
     (stage_dir / "photos").mkdir(parents=True, exist_ok=True)
     (stage_dir / "takes").mkdir(parents=True, exist_ok=True)
 
-    # 1. Gather photo candidates according to preferred source order (respecting source priority!).
-    sources = list(pack.get("preferred_photo_sources") or ["wikimedia", "openverse"])
-    photo_candidates: list[MediaCandidate] = []
-    for src_idx, src in enumerate(sources):
-        src_bonus = (len(sources) - src_idx) * 1.2
-        batch: list[MediaCandidate] = []
-        if src == "inat":
-            batch = fetch_inat_photo_candidates(pack, cache_dir)
-        elif src == "wikimedia":
-            batch = fetch_wikimedia_photo_candidates(pack, cache_dir)
-        elif src == "openverse":
-            batch = fetch_openverse_photo_candidates(pack, cache_dir)
-        for c in batch:
-            c.score += src_bonus
-        photo_candidates.extend(batch)
-    photo_candidates.sort(key=lambda c: c.score, reverse=True)
-
-    accepted_photos: list[dict[str, Any]] = []
+    kept_photos: list[dict[str, Any]] = []
+    kept_takes: list[dict[str, Any]] = []
     accepted_dhashes: list[int] = []
+    blocked_photo_dhashes: list[int] = []
     seen_photo_urls: set[str] = set()
-
-    for cand in photo_candidates:
-        if len(accepted_photos) >= target_photos:
-            break
-        if cand.url in seen_photo_urls:
-            continue
-        seen_photo_urls.add(cand.url)
-        try:
-            raw = http_get_bytes(cand.url, cache_dir=cache_dir, timeout=20, max_bytes=18 * 1024 * 1024)
-            with Image.open(io.BytesIO(raw)) as im:
-                im = ImageOps.exif_transpose(im)
-                ok, _reason = inspect_real_photo_quality(im, cid)
-                if not ok:
-                    continue
-                cropped = smart_crop_16_10(im, photo_w, photo_h)
-                dh = compute_dhash(cropped)
-                if any(hamming_distance(dh, prev) <= 10 for prev in accepted_dhashes):
-                    continue
-                idx = len(accepted_photos) + 1
-                rel_path = f"photos/photo_{idx}.webp"
-                dest = stage_dir / rel_path
-                cropped.save(dest, format="WEBP", quality=78, method=5)
-                file_bytes = dest.read_bytes()
-                if idx == 1:
-                    thumb = cropped.resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
-                    thumb.save(stage_dir / "thumb.webp", format="WEBP", quality=76, method=5)
-                accepted_dhashes.append(dh)
-                accepted_photos.append(
-                    {
-                        "file": rel_path,
-                        "width": photo_w,
-                        "height": photo_h,
-                        "bytes": len(file_bytes),
-                        "sha256": hashlib.sha256(file_bytes).hexdigest(),
-                        "dhash": f"{dh:016x}",
-                        "source": cand.source,
-                        "source_url": cand.source_page,
-                        "author": cand.author,
-                        "license": cand.license,
-                        "title": cand.title,
-                    }
-                )
-        except Exception:
-            continue
-
-    # 2. Gather audio candidates across Freesound (if key set), Openverse, Wikimedia Commons.
-    audio_candidates: list[MediaCandidate] = []
-    audio_candidates.extend(fetch_freesound_audio_candidates(pack, cache_dir))
-    audio_candidates.extend(fetch_openverse_audio_candidates(pack, cache_dir))
-    audio_candidates.extend(fetch_wikimedia_audio_candidates(pack, cache_dir))
-    audio_candidates.sort(key=lambda c: c.score, reverse=True)
-
-    accepted_takes: list[dict[str, Any]] = []
-    accepted_envs: list[list[float]] = []
     seen_audio_urls: set[str] = set()
 
-    with tempfile.TemporaryDirectory(prefix=f"quack-audio-{cid}-") as td:
-        tmp_path = Path(td)
-        for cand in audio_candidates:
-            if len(accepted_takes) >= target_takes:
+    # 0. Repair mode: carry forward already-passing photos & takes (stamping focal/portrait QA),
+    #    and record rejected/warned URLs + dHashes so replacements never re-select them.
+    if repair_entry is not None:
+        src_root = source_packs_dir or out_root
+        src_pack_dir = src_root / cid
+        src_manifest_path = src_pack_dir / "pack.toml"
+        if src_manifest_path.is_file():
+            src_manifest = tomllib.loads(src_manifest_path.read_text(encoding="utf-8"))
+            audit_photos_by_file = {
+                str(p.get("file", "")): p for p in repair_entry.get("photos", [])
+            }
+            for ph in src_manifest.get("photos", []):
+                rel = str(ph.get("file", ""))
+                surl = str(ph.get("source_url", ""))
+                if surl:
+                    seen_photo_urls.add(surl)
+                ap = audit_photos_by_file.get(rel, {})
+                src_file = src_pack_dir / rel
+                if not src_file.is_file():
+                    continue
+                try:
+                    dh_val = int(str(ph.get("dhash", "0")), 16)
+                except ValueError:
+                    with Image.open(src_file) as im:
+                        dh_val = compute_dhash(im.convert("RGB"))
+                if ap.get("verdict") == "pass":
+                    tmp_name = f"photos/kept_{len(kept_photos) + 1}.webp"
+                    shutil.copy2(src_file, stage_dir / tmp_name)
+                    accepted_dhashes.append(dh_val)
+                    kept_photos.append(
+                        {
+                            "tmp_file": tmp_name,
+                            "width": int(ph.get("width", photo_w)),
+                            "height": int(ph.get("height", photo_h)),
+                            "bytes": (stage_dir / tmp_name).stat().st_size,
+                            "sha256": str(ph.get("sha256", "")),
+                            "dhash": f"{dh_val:016x}",
+                            "source": str(ph.get("source", "")),
+                            "source_url": surl,
+                            "author": str(ph.get("author", "")),
+                            "license": str(ph.get("license", "")),
+                            "title": str(ph.get("title", "")),
+                            "focal_x": round(float(ap.get("focal_x", 0.5)), 3),
+                            "focal_y": round(float(ap.get("focal_y", 0.5)), 3),
+                            "portrait_mode": str(ap.get("portrait_mode", "cover")),
+                            "variant_label": str(ap.get("variant_label", ph.get("variant_label", ""))).strip(),
+                            "caption": str(ap.get("caption", "")),
+                            "qa_score": int(ap.get("subject_match") or 4)
+                            + int(ap.get("cleanliness") or 4)
+                            + int(ap.get("aesthetic_quality") or 4),
+                            "qa_best": False,
+                        }
+                    )
+                else:
+                    blocked_photo_dhashes.append(dh_val)
+
+            audit_takes_by_file = {
+                str(t.get("file", "")): t for t in repair_entry.get("takes", [])
+            }
+            for tk in src_manifest.get("takes", []):
+                rel = str(tk.get("file", ""))
+                surl = str(tk.get("source_url", ""))
+                if surl:
+                    seen_audio_urls.add(surl)
+                at = audit_takes_by_file.get(rel, {})
+                src_file = src_pack_dir / rel
+                if not src_file.is_file():
+                    continue
+                if at.get("verdict") == "pass" and at.get("dsp_ok", True):
+                    ext = src_file.suffix or ".ogg"
+                    tmp_name = f"takes/kept_{len(kept_takes) + 1}{ext}"
+                    shutil.copy2(src_file, stage_dir / tmp_name)
+                    kept_takes.append(
+                        {
+                            "tmp_file": tmp_name,
+                            "ext": ext,
+                            "format": str(tk.get("format", "opus")),
+                            "sample_rate": int(tk.get("sample_rate", 48000)),
+                            "channels": int(tk.get("channels", 1)),
+                            "duration_ms": int(tk.get("duration_ms", 0)),
+                            "first_2ms_peak_counts": int(tk.get("first_2ms_peak_counts", 0)),
+                            "peak_counts": int(tk.get("peak_counts", 0)),
+                            "rms_dbfs": float(tk.get("rms_dbfs", -18.0)),
+                            "bytes": (stage_dir / tmp_name).stat().st_size,
+                            "sha256": str(tk.get("sha256", "")),
+                            "source": str(tk.get("source", "")),
+                            "source_url": surl,
+                            "author": str(tk.get("author", "")),
+                            "license": str(tk.get("license", "")),
+                            "title": str(tk.get("title", "")),
+                            "variation_note": str(at.get("variation_note", "")),
+                            "qa_score": int(at.get("subject_match") or 4)
+                            + int(at.get("cleanliness") or 4),
+                            "qa_distinct": bool(at.get("distinct", True)),
+                        }
+                    )
+
+    audit_mod = _load_audit_module() if (ai_qa and qa_api_key) else None
+    need_photos = max(0, target_photos - len(kept_photos))
+    need_takes = max(0, target_takes - len(kept_takes))
+
+    # 1. Gather photo candidates according to preferred source order (respecting source priority!).
+    new_photo_pool: list[dict[str, Any]] = []
+    if need_photos > 0:
+        sources = list(pack.get("preferred_photo_sources") or ["wikimedia", "openverse"])
+        photo_candidates: list[MediaCandidate] = []
+        for src_idx, src in enumerate(sources):
+            src_bonus = (len(sources) - src_idx) * 1.2
+            batch: list[MediaCandidate] = []
+            if src == "inat":
+                batch = fetch_inat_photo_candidates(pack, cache_dir)
+            elif src == "wikimedia":
+                batch = fetch_wikimedia_photo_candidates(pack, cache_dir)
+            elif src == "openverse":
+                batch = fetch_openverse_photo_candidates(pack, cache_dir)
+            for c in batch:
+                c.score += src_bonus
+            photo_candidates.extend(batch)
+        photo_candidates.sort(key=lambda c: c.score, reverse=True)
+
+        pool_limit = max(need_photos * 3, 10) if audit_mod is not None else need_photos
+        for cand in photo_candidates:
+            if len(new_photo_pool) >= pool_limit:
                 break
-            if cand.url in seen_audio_urls:
+            if cand.url in seen_photo_urls or cand.source_page in seen_photo_urls:
                 continue
-            seen_audio_urls.add(cand.url)
+            seen_photo_urls.add(cand.url)
+            if cand.source_page:
+                seen_photo_urls.add(cand.source_page)
             try:
-                raw = http_get_bytes(cand.url, cache_dir=cache_dir, timeout=25, max_bytes=20 * 1024 * 1024)
-                idx = len(accepted_takes) + 1
-                out_base = stage_dir / "takes" / f"take_{idx}"
-                ok, stats, _reason = master_audio_take(raw, out_base, audio_format, tmp_path)
-                if not ok:
-                    for ext in (".ogg", ".wav"):
-                        p = out_base.with_suffix(ext)
-                        if p.exists():
-                            p.unlink()
-                    continue
-                env = stats.get("envelope", [])
-                # Deduplicate nearly identical takes via L1 envelope distance.
-                if env and any(
-                    sum(abs(a - b) for a, b in zip(env, prev)) / len(env) < 0.04
-                    for prev in accepted_envs
-                ):
-                    for p in stats.get("all_paths", []):
-                        if p.exists():
-                            p.unlink()
-                    continue
-                primary_path: Path = stats["primary_path"]
-                file_bytes = primary_path.read_bytes()
-                accepted_envs.append(env)
-                accepted_takes.append(
-                    {
-                        "id": f"{cid}-take-{idx}",
-                        "file": f"takes/{primary_path.name}",
-                        "format": stats["primary_format"],
-                        "sample_rate": 48000,
-                        "channels": 1,
-                        "duration_ms": stats["duration_ms"],
-                        "first_2ms_peak_counts": stats["first_2ms_peak"],
-                        "peak_counts": stats["peak"],
-                        "rms_dbfs": round(stats["rms_dbfs"], 2),
-                        "bytes": len(file_bytes),
-                        "sha256": hashlib.sha256(file_bytes).hexdigest(),
-                        "source": cand.source,
-                        "source_url": cand.source_page,
-                        "author": cand.author,
-                        "license": cand.license,
-                        "title": cand.title,
-                    }
-                )
+                raw = http_get_bytes(cand.url, cache_dir=cache_dir, timeout=20, max_bytes=18 * 1024 * 1024)
+                with Image.open(io.BytesIO(raw)) as im:
+                    im = ImageOps.exif_transpose(im)
+                    ok, _reason = inspect_real_photo_quality(im, cid)
+                    if not ok:
+                        continue
+                    cropped = smart_crop_16_10(im, photo_w, photo_h)
+                    dh = compute_dhash(cropped)
+                    if any(hamming_distance(dh, prev) <= 10 for prev in accepted_dhashes):
+                        continue
+                    if any(hamming_distance(dh, bad) <= 8 for bad in blocked_photo_dhashes):
+                        continue
+                    cidx = len(new_photo_pool) + 1
+                    tmp_rel = f"photos/cand_{cidx}.webp"
+                    dest = stage_dir / tmp_rel
+                    cropped.save(dest, format="WEBP", quality=78, method=5)
+                    file_bytes = dest.read_bytes()
+                    accepted_dhashes.append(dh)
+                    new_photo_pool.append(
+                        {
+                            "tmp_file": tmp_rel,
+                            "width": photo_w,
+                            "height": photo_h,
+                            "bytes": len(file_bytes),
+                            "sha256": hashlib.sha256(file_bytes).hexdigest(),
+                            "dhash": f"{dh:016x}",
+                            "source": cand.source,
+                            "source_url": cand.source_page,
+                            "author": cand.author,
+                            "license": cand.license,
+                            "title": cand.title,
+                            "focal_x": 0.5,
+                            "focal_y": 0.5,
+                            "portrait_mode": "cover",
+                            "caption": "",
+                            "qa_score": 0,
+                            "qa_best": False,
+                        }
+                    )
             except Exception:
                 continue
+
+        if audit_mod is not None and new_photo_pool:
+            cand_paths = [stage_dir / p["tmp_file"] for p in new_photo_pool]
+            vres = audit_mod.judge_pack_photos(
+                subject_en=pack["titles"]["en"],
+                category=pack.get("category", "general"),
+                photo_paths=cand_paths,
+                api_key=qa_api_key,
+                model=qa_model,
+                cache_dir=cache_dir,
+            )
+            best_idx = int(vres.get("best_photo_index") or 0)
+            v_by_idx = {int(v["index"]): v for v in vres.get("photos", [])}
+            passed: list[dict[str, Any]] = []
+            warned: list[dict[str, Any]] = []
+            for idx_1, item in enumerate(new_photo_pool, start=1):
+                v = v_by_idx.get(idx_1)
+                if not v:
+                    continue
+                item["focal_x"] = round(float(v.get("focal_x", 0.5)), 3)
+                item["focal_y"] = round(float(v.get("focal_y", 0.5)), 3)
+                item["portrait_mode"] = str(v.get("portrait_mode", "cover"))
+                item["variant_label"] = str(v.get("variant_label", "")).strip()
+                item["caption"] = str(v.get("caption", ""))
+                item["qa_score"] = (
+                    int(v.get("subject_match") or 0)
+                    + int(v.get("cleanliness") or 0)
+                    + int(v.get("aesthetic_quality") or 0)
+                )
+                item["qa_best"] = idx_1 == best_idx
+                if v.get("verdict") == "pass":
+                    passed.append(item)
+                elif v.get("verdict") == "warn":
+                    warned.append(item)
+            passed.sort(key=lambda x: (x["qa_best"], x["qa_score"]), reverse=True)
+            warned.sort(key=lambda x: x["qa_score"], reverse=True)
+            chosen_new = passed[:need_photos]
+            if not gen_fallback and len(kept_photos) + len(chosen_new) < min_photos and warned:
+                chosen_new.extend(warned[: max(0, min_photos - len(kept_photos) - len(chosen_new))])
+            new_photo_pool = chosen_new
+        else:
+            new_photo_pool = new_photo_pool[:need_photos]
+
+        # Optional photorealistic dual-orientation fallback when open-licensed stock cannot fill slots.
+        still_need = max(0, need_photos - len(new_photo_pool))
+        if gen_fallback and qa_api_key and still_need > 0:
+            gen_pool: list[dict[str, Any]] = []
+            for gi in range(still_need):
+                try:
+                    raw_gen = _generate_gemini_dual_orientation_photo(
+                        subject_en=pack["titles"]["en"],
+                        category=pack.get("category", "general"),
+                        slot_idx=len(kept_photos) + len(new_photo_pool) + gi,
+                        api_key=qa_api_key,
+                        cache_dir=cache_dir,
+                    )
+                    with Image.open(io.BytesIO(raw_gen)) as gim:
+                        gim = ImageOps.exif_transpose(gim).convert("RGB")
+                        cropped = smart_crop_16_10(gim, photo_w, photo_h)
+                        dh = compute_dhash(cropped)
+                        if any(hamming_distance(dh, prev) <= 8 for prev in accepted_dhashes):
+                            continue
+                        tmp_rel = f"photos/cand_gen_{gi + 1}.webp"
+                        dest = stage_dir / tmp_rel
+                        cropped.save(dest, format="WEBP", quality=82, method=5)
+                        file_bytes = dest.read_bytes()
+                        accepted_dhashes.append(dh)
+                        gen_pool.append(
+                            {
+                                "tmp_file": tmp_rel,
+                                "width": photo_w,
+                                "height": photo_h,
+                                "bytes": len(file_bytes),
+                                "sha256": hashlib.sha256(file_bytes).hexdigest(),
+                                "dhash": f"{dh:016x}",
+                                "source": "gemini-2.5-flash-image",
+                                "source_url": "generated:gemini-2.5-flash-image",
+                                "author": "Project Quack AI Pack Builder",
+                                "license": "CC0-1.0",
+                                "title": f"{pack['titles']['en']} photorealistic dual-orientation",
+                                "focal_x": 0.5,
+                                "focal_y": 0.5,
+                                "portrait_mode": "cover",
+                                "caption": "",
+                                "qa_score": 12,
+                                "qa_best": False,
+                            }
+                        )
+                except Exception:
+                    continue
+            if audit_mod is not None and gen_pool:
+                gres = audit_mod.judge_pack_photos(
+                    subject_en=pack["titles"]["en"],
+                    category=pack.get("category", "general"),
+                    photo_paths=[stage_dir / p["tmp_file"] for p in gen_pool],
+                    api_key=qa_api_key,
+                    model=qa_model,
+                    cache_dir=cache_dir,
+                )
+                g_by_idx = {int(v["index"]): v for v in gres.get("photos", [])}
+                for idx_1, item in enumerate(gen_pool, start=1):
+                    v = g_by_idx.get(idx_1)
+                    if not v or v.get("verdict") != "pass":
+                        continue
+                    item["focal_x"] = round(float(v.get("focal_x", 0.5)), 3)
+                    item["focal_y"] = round(float(v.get("focal_y", 0.5)), 3)
+                    item["portrait_mode"] = str(v.get("portrait_mode", "cover"))
+                    item["variant_label"] = str(v.get("variant_label", "")).strip()
+                    item["caption"] = str(v.get("caption", ""))
+                    item["qa_score"] = (
+                        int(v.get("subject_match") or 0)
+                        + int(v.get("cleanliness") or 0)
+                        + int(v.get("aesthetic_quality") or 0)
+                    )
+                    new_photo_pool.append(item)
+            else:
+                new_photo_pool.extend(gen_pool)
+
+    combined_photos = kept_photos + new_photo_pool
+    combined_photos.sort(key=lambda x: (x.get("qa_best", False), x.get("qa_score", 0)), reverse=True)
+    combined_photos = combined_photos[:target_photos]
+
+    accepted_photos: list[dict[str, Any]] = []
+    for idx, ph in enumerate(combined_photos, start=1):
+        rel_path = f"photos/photo_{idx}.webp"
+        src_p = stage_dir / ph["tmp_file"]
+        dst_p = stage_dir / rel_path
+        src_p.replace(dst_p)
+        file_bytes = dst_p.read_bytes()
+        if idx == 1:
+            with Image.open(dst_p) as im1:
+                thumb = im1.convert("RGB").resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
+                thumb.save(stage_dir / "thumb.webp", format="WEBP", quality=76, method=5)
+        ph_out = dict(ph)
+        ph_out["file"] = rel_path
+        ph_out["bytes"] = len(file_bytes)
+        ph_out["sha256"] = hashlib.sha256(file_bytes).hexdigest()
+        accepted_photos.append(ph_out)
+    # Clean any unchosen temporary candidate photos.
+    for leftover in (stage_dir / "photos").glob("cand_*.webp"):
+        leftover.unlink(missing_ok=True)
+    for leftover in (stage_dir / "photos").glob("kept_*.webp"):
+        leftover.unlink(missing_ok=True)
+
+    # 2. Gather audio candidates across Freesound (if key set), Openverse, Wikimedia Commons.
+    new_take_pool: list[dict[str, Any]] = []
+    if need_takes > 0:
+        audio_candidates: list[MediaCandidate] = []
+        audio_candidates.extend(fetch_freesound_audio_candidates(pack, cache_dir))
+        audio_candidates.extend(fetch_openverse_audio_candidates(pack, cache_dir))
+        audio_candidates.extend(fetch_wikimedia_audio_candidates(pack, cache_dir))
+        audio_candidates.sort(key=lambda c: c.score, reverse=True)
+
+        accepted_envs: list[list[float]] = []
+        pool_limit = max(need_takes * 3, 10) if audit_mod is not None else need_takes
+
+        with tempfile.TemporaryDirectory(prefix=f"quack-audio-{cid}-") as td:
+            tmp_path = Path(td)
+            for cand in audio_candidates:
+                if len(new_take_pool) >= pool_limit:
+                    break
+                if cand.url in seen_audio_urls or cand.source_page in seen_audio_urls:
+                    continue
+                seen_audio_urls.add(cand.url)
+                if cand.source_page:
+                    seen_audio_urls.add(cand.source_page)
+                try:
+                    raw = http_get_bytes(cand.url, cache_dir=cache_dir, timeout=25, max_bytes=20 * 1024 * 1024)
+                    cidx = len(new_take_pool) + 1
+                    out_base = stage_dir / "takes" / f"cand_{cidx}"
+                    ok, stats, _reason = master_audio_take(raw, out_base, audio_format, tmp_path)
+                    if not ok:
+                        for ext in (".ogg", ".wav"):
+                            p = out_base.with_suffix(ext)
+                            if p.exists():
+                                p.unlink()
+                        continue
+                    env = stats.get("envelope", [])
+                    # Deduplicate nearly identical takes via L1 envelope distance.
+                    if env and any(
+                        sum(abs(a - b) for a, b in zip(env, prev)) / len(env) < 0.04
+                        for prev in accepted_envs
+                    ):
+                        for p in stats.get("all_paths", []):
+                            if p.exists():
+                                p.unlink()
+                        continue
+                    primary_path: Path = stats["primary_path"]
+                    file_bytes = primary_path.read_bytes()
+                    accepted_envs.append(env)
+                    new_take_pool.append(
+                        {
+                            "tmp_file": f"takes/{primary_path.name}",
+                            "ext": primary_path.suffix,
+                            "format": stats["primary_format"],
+                            "sample_rate": 48000,
+                            "channels": 1,
+                            "duration_ms": stats["duration_ms"],
+                            "first_2ms_peak_counts": stats["first_2ms_peak"],
+                            "peak_counts": stats["peak"],
+                            "rms_dbfs": round(stats["rms_dbfs"], 2),
+                            "bytes": len(file_bytes),
+                            "sha256": hashlib.sha256(file_bytes).hexdigest(),
+                            "source": cand.source,
+                            "source_url": cand.source_page,
+                            "author": cand.author,
+                            "license": cand.license,
+                            "title": cand.title,
+                            "variation_note": "",
+                            "qa_score": 0,
+                            "qa_distinct": True,
+                            "qa_best": False,
+                        }
+                    )
+                except Exception:
+                    continue
+
+        if audit_mod is not None and new_take_pool:
+            cand_paths = [stage_dir / t["tmp_file"] for t in new_take_pool]
+            ares = audit_mod.judge_pack_audio(
+                subject_en=pack["titles"]["en"],
+                category=pack.get("category", "general"),
+                audio_paths=cand_paths,
+                api_key=qa_api_key,
+                model=qa_model,
+                cache_dir=cache_dir,
+            )
+            best_idx = int(ares.get("best_take_index") or 0)
+            a_by_idx = {int(a["index"]): a for a in ares.get("takes", [])}
+            passed_t: list[dict[str, Any]] = []
+            warned_t: list[dict[str, Any]] = []
+            for idx_1, item in enumerate(new_take_pool, start=1):
+                a = a_by_idx.get(idx_1)
+                if not a:
+                    continue
+                item["variation_note"] = str(a.get("variation_note", ""))
+                item["qa_distinct"] = bool(a.get("distinct", True))
+                item["qa_score"] = int(a.get("subject_match") or 0) + int(a.get("cleanliness") or 0)
+                item["qa_best"] = idx_1 == best_idx
+                if a.get("verdict") == "pass":
+                    passed_t.append(item)
+                elif a.get("verdict") == "warn":
+                    warned_t.append(item)
+            passed_t.sort(key=lambda x: (x["qa_best"], x["qa_distinct"], x["qa_score"]), reverse=True)
+            warned_t.sort(key=lambda x: (x["qa_distinct"], x["qa_score"]), reverse=True)
+            chosen_t = passed_t[:need_takes]
+            if len(kept_takes) + len(chosen_t) < min_takes and warned_t:
+                chosen_t.extend(warned_t[: max(0, min_takes - len(kept_takes) - len(chosen_t))])
+            new_take_pool = chosen_t
+        else:
+            new_take_pool = new_take_pool[:need_takes]
+
+    combined_takes = kept_takes + new_take_pool
+    combined_takes.sort(
+        key=lambda x: (x.get("qa_best", False), x.get("qa_distinct", True), x.get("qa_score", 0)),
+        reverse=True,
+    )
+    combined_takes = combined_takes[:target_takes]
+
+    accepted_takes: list[dict[str, Any]] = []
+    for idx, tk in enumerate(combined_takes, start=1):
+        ext = tk.get("ext") or ".ogg"
+        rel_path = f"takes/take_{idx}{ext}"
+        src_p = stage_dir / tk["tmp_file"]
+        dst_p = stage_dir / rel_path
+        src_p.replace(dst_p)
+        file_bytes = dst_p.read_bytes()
+        tk_out = dict(tk)
+        tk_out["id"] = f"{cid}-take-{idx}"
+        tk_out["file"] = rel_path
+        tk_out["bytes"] = len(file_bytes)
+        tk_out["sha256"] = hashlib.sha256(file_bytes).hexdigest()
+        accepted_takes.append(tk_out)
+    for leftover in (stage_dir / "takes").glob("cand_*"):
+        leftover.unlink(missing_ok=True)
+    for leftover in (stage_dir / "takes").glob("kept_*"):
+        leftover.unlink(missing_ok=True)
 
     if len(accepted_photos) < min_photos or len(accepted_takes) < min_takes:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -1574,13 +2049,20 @@ def build_single_pack(
                 f'bytes = {ph["bytes"]}',
                 f'sha256 = "{ph["sha256"]}"',
                 f'dhash = "{ph["dhash"]}"',
+                f'focal_x = {float(ph.get("focal_x", 0.5)):.3f}',
+                f'focal_y = {float(ph.get("focal_y", 0.5)):.3f}',
+                f'portrait_mode = "{toml_escape(str(ph.get("portrait_mode", "cover")))}"',
                 f'source = "{toml_escape(ph["source"])}"',
                 f'source_url = "{toml_escape(ph["source_url"])}"',
                 f'author = "{toml_escape(ph["author"])}"',
                 f'license = "{toml_escape(ph["license"])}"',
-                "",
             ]
         )
+        if ph.get("variant_label"):
+            lines.append(f'variant_label = "{toml_escape(str(ph["variant_label"]))}"')
+        if ph.get("caption"):
+            lines.append(f'caption = "{toml_escape(str(ph["caption"]))}"')
+        lines.append("")
     for tk in accepted_takes:
         lines.extend(
             [
@@ -1600,9 +2082,11 @@ def build_single_pack(
                 f'source_url = "{toml_escape(tk["source_url"])}"',
                 f'author = "{toml_escape(tk["author"])}"',
                 f'license = "{toml_escape(tk["license"])}"',
-                "",
             ]
         )
+        if tk.get("variation_note"):
+            lines.append(f'labels = {{ en = "{toml_escape(str(tk["variation_note"]))}" }}')
+        lines.append("")
     (stage_dir / "pack.toml").write_text("\n".join(lines), encoding="utf-8")
 
     # 4. Write `ATTRIBUTION.md`.
@@ -1652,10 +2136,10 @@ def generate_contact_sheet(out_root: Path, sheet_path: Path) -> int:
     if not pack_dirs:
         return 0
 
-    cell_w, cell_h = 240, 150
+    cell_w, cell_h = 220, 138
     label_h = 30
     pad = 8
-    cols = 3  # show up to 3 photos per pack on one row, 2 packs per wide row -> 6 cells wide!
+    cols = 4  # show up to 4 photos per pack on one row, 2 packs per wide row -> 8 cells wide!
     packs_per_row = 2
     row_w = packs_per_row * (cols * (cell_w + pad) + pad * 2)
     num_rows = math.ceil(len(pack_dirs) / packs_per_row)
@@ -1709,7 +2193,7 @@ def generate_contact_sheet(out_root: Path, sheet_path: Path) -> int:
                     draw.rectangle([px, py, px + cell_w, py + cell_h], fill=(90, 20, 20))
             else:
                 draw.rectangle([px, py, px + cell_w, py + cell_h], fill=(16, 18, 26), outline=(36, 40, 52))
-                draw.text((px + 70, py + 68), "(no photo 3)", fill=(90, 96, 110), font=font)
+                draw.text((px + 60, py + 62), f"(no photo {pi + 1})", fill=(90, 96, 110), font=font)
 
     canvas.save(sheet_path, format="PNG", optimize=True)
     return len(pack_dirs)
@@ -1810,12 +2294,50 @@ def main() -> int:
     parser.add_argument("--all", action="store_true", help="Build every pack in the catalog")
     parser.add_argument("--ids", type=str, default="", help="Comma-separated canonical_ids to build")
     parser.add_argument("--format", choices=("opus", "wav", "both"), default="opus", help="Audio take format")
-    parser.add_argument("--photos", type=int, default=3, help="Target photos per pack (default 3)")
-    parser.add_argument("--takes", type=int, default=3, help="Target audio takes per pack (default 3)")
+    parser.add_argument(
+        "--photos",
+        type=int,
+        default=0,
+        help="Target photos per pack (0 = read default_photos_per_pack from catalog, usually 4)",
+    )
+    parser.add_argument(
+        "--takes",
+        type=int,
+        default=0,
+        help="Target audio takes per pack (0 = read default_takes_per_pack from catalog, usually 4)",
+    )
     parser.add_argument("--min-photos", type=int, default=2, help="Minimum required photos per pack")
     parser.add_argument("--min-takes", type=int, default=2, help="Minimum required takes per pack")
     parser.add_argument("--workers", type=int, default=4, help="Parallel worker threads")
     parser.add_argument("--force", action="store_true", help="Rebuild packs even if already built")
+    parser.add_argument(
+        "--ai-qa",
+        action="store_true",
+        help="Run 0 dB Gemini Vision + Audio QA during candidate selection and stamp focal/portrait metadata",
+    )
+    parser.add_argument(
+        "--qa-model",
+        type=str,
+        default=os.environ.get("QUACK_MEDIA_QA_MODEL", "gemini-flash-latest"),
+        help="Gemini model for --ai-qa",
+    )
+    parser.add_argument(
+        "--repair-from-audit",
+        type=Path,
+        default=None,
+        help="Path to audit_packs.py JSON report; keeps passing assets and replaces rejected/warned slots",
+    )
+    parser.add_argument(
+        "--source-packs",
+        type=Path,
+        default=None,
+        help="Source packs directory when using --repair-from-audit (defaults to --out)",
+    )
+    parser.add_argument(
+        "--gen-fallback",
+        action="store_true",
+        help="Generate photorealistic dual-orientation fallback photos via gemini-2.5-flash-image when stock photos fail --ai-qa",
+    )
     parser.add_argument("--contact-sheet", action="store_true", help="Generate packs-contact-sheet.png")
     parser.add_argument("--qa-report", action="store_true", help="Run full decoded PCM & WebP QA audit")
     args = parser.parse_args()
@@ -1832,6 +2354,22 @@ def main() -> int:
     if args.validate_catalog:
         return 0
 
+    target_photos = args.photos if args.photos > 0 else int(catalog.get("default_photos_per_pack", 4))
+    target_takes = args.takes if args.takes > 0 else int(catalog.get("default_takes_per_pack", 4))
+
+    repair_by_id: dict[str, dict[str, Any]] = {}
+    if args.repair_from_audit is not None:
+        audit_doc = json.loads(args.repair_from_audit.read_text(encoding="utf-8"))
+        for rep in audit_doc.get("packs", []):
+            cid_rep = str(rep.get("canonical_id", ""))
+            if cid_rep:
+                repair_by_id[cid_rep] = rep
+
+    qa_api_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
+    if args.ai_qa and not qa_api_key:
+        print("ERROR: --ai-qa requires GEMINI_API_KEY in environment", file=sys.stderr)
+        return 2
+
     selected = []
     if args.ids:
         want = [x.strip() for x in args.ids.split(",") if x.strip()]
@@ -1841,6 +2379,17 @@ def main() -> int:
                 print(f"Unknown canonical_id: {cid}", file=sys.stderr)
                 return 1
             selected.append(by_id[cid])
+    elif args.repair_from_audit is not None:
+        by_id = {p["canonical_id"]: p for p in packs_all}
+        for cid_rep, rep in sorted(repair_by_id.items()):
+            if cid_rep not in by_id:
+                continue
+            bad_p = any(p.get("verdict") != "pass" for p in rep.get("photos", []))
+            bad_t = any(t.get("verdict") != "pass" for t in rep.get("takes", []))
+            short_p = len(rep.get("photos", [])) < target_photos
+            short_t = len(rep.get("takes", [])) < target_takes
+            if bad_p or bad_t or short_p or short_t or args.force:
+                selected.append(by_id[cid_rep])
     elif args.all:
         selected = list(packs_all)
     elif args.starter:
@@ -1858,7 +2407,8 @@ def main() -> int:
     if selected:
         print(
             f"Building {len(selected)} pack(s) -> {args.out} "
-            f"(format={args.format}, photos={args.photos}, takes={args.takes}, workers={args.workers})..."
+            f"(format={args.format}, photos={target_photos}, takes={target_takes}, "
+            f"ai_qa={args.ai_qa}, repair={args.repair_from_audit is not None}, workers={args.workers})..."
         )
         incomplete = []
         with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
@@ -1868,8 +2418,8 @@ def main() -> int:
                     p,
                     args.out,
                     cache_dir,
-                    args.photos,
-                    args.takes,
+                    target_photos,
+                    target_takes,
                     args.min_photos,
                     args.min_takes,
                     args.format,
@@ -1878,6 +2428,12 @@ def main() -> int:
                     thumb_w,
                     thumb_h,
                     args.force,
+                    args.ai_qa,
+                    qa_api_key,
+                    args.qa_model,
+                    repair_by_id.get(p["canonical_id"]),
+                    args.source_packs,
+                    args.gen_fallback,
                 ): p["canonical_id"]
                 for p in selected
             }

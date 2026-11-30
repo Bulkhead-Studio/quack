@@ -341,13 +341,26 @@ impl QuackApplianceController {
                         &locale.spoken_languages,
                         &active_sound.subtitle,
                     );
+                    let active_create_toast = ctx
+                        .jobs
+                        .list(None, Some("sounds.create"))
+                        .jobs
+                        .into_iter()
+                        .find(|job| matches!(job.status, JobStatus::Queued | JobStatus::Running))
+                        .map(|job| localize_create_toast(&job.label, &locale.ui_language))
+                        .unwrap_or_default();
                     screen.set_sounds_pinned(ctx.sounds.is_pack_pinned(&active_sound.pack_id));
+                    screen.set_sounds_framing(
+                        active_sound.focal_x,
+                        active_sound.focal_y,
+                        &active_sound.portrait_mode,
+                    );
                     screen.set_sounds_fullbleed(
                         &active_sound.title,
                         &overlay_subtitle,
                         image,
                         active_sound.generated,
-                        "",
+                        &active_create_toast,
                     );
                 } else {
                     screen.clear_sounds_fullbleed();
@@ -405,6 +418,32 @@ pub(super) fn clock_face_to_ui(face: ClockFace) -> &'static str {
         ClockFace::MintLight => "minimal",
         ClockFace::Analog => "analog",
         ClockFace::Night => "night",
+    }
+}
+
+pub(super) fn localize_create_toast(job_label: &str, ui_language: &str) -> String {
+    let clean = job_label.replace('"', "");
+    let trimmed = clean.trim();
+    let lang = quack_agent::state::normalize_lang_tag(ui_language);
+    let localized = if let Some(subject) = trimmed.strip_prefix("Creating ") {
+        match lang.as_str() {
+            "he" => format!("יוצר {subject}"),
+            "ru" => format!("Создаю {subject}"),
+            _ => trimmed.to_string(),
+        }
+    } else if let Some(subject) = trimmed.strip_prefix("Adding new take for ") {
+        match lang.as_str() {
+            "he" => format!("מוסיף גרסה ל{subject}"),
+            "ru" => format!("Добавляю вариант: {subject}"),
+            _ => trimmed.to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    };
+    if localized.ends_with('…') || localized.ends_with("...") {
+        localized
+    } else {
+        format!("{localized}…")
     }
 }
 

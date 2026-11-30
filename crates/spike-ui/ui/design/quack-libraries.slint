@@ -21,6 +21,9 @@ export component QuackSoundsOverlay inherits Rectangle {
     in property <bool> generated: false;
     in property <bool> pinned: false;
     in property <string> toast;
+    in property <float> focal-x: 0.5;
+    in property <float> focal-y: 0.5;
+    in property <string> portrait-mode: "cover";
     in-out property <bool> controls-visible: false;
     in property <bool> still: false;
     callback again();
@@ -28,6 +31,19 @@ export component QuackSoundsOverlay inherits Rectangle {
     callback pin-toggled();
     callback stop();
     callback back();
+
+    property <bool> is-portrait: root.width < root.height;
+    property <bool> use-matte: root.is-portrait && root.portrait-mode == "matte";
+    property <float> img-aspect: root.image.width > 0 && root.image.height > 0
+        ? (root.image.width / root.image.height) : 1.6;
+    property <length> cover-w: max(root.width, root.height * root.img-aspect);
+    property <length> focal-cover-x: clamp(
+        root.width / 2 - root.cover-w * clamp(root.focal-x, 0.0, 1.0),
+        root.width - root.cover-w,
+        0px
+    );
+    property <length> matte-hero-h: min(root.height * 0.52, root.width / max(root.img-aspect, 0.6));
+    property <length> matte-hero-y: (root.height - root.matte-hero-h) / 2 - 42px;
 
     property <bool> show-subtitle: root.subtitle != ""
         && root.subtitle != "take-1"
@@ -48,11 +64,68 @@ export component QuackSoundsOverlay inherits Rectangle {
         }
     }
 
-    Image {
-        width: parent.width;
+    // Landscape OR portrait focal-point cover (zero extra GPU passes, zero offscreen FBOs).
+    if !root.use-matte: Image {
+        x: root.is-portrait ? root.focal-cover-x : 0px;
+        y: 0px;
+        width: root.is-portrait ? root.cover-w : parent.width;
         height: parent.height;
         source: root.image;
         image-fit: cover;
+    }
+
+    // Portrait ambient-matte mode for wide panoramic subjects (e.g. piano, airplane, train, whale):
+    // preserves 100% of the subject width over a calm dimmed backdrop with zero FBO allocations.
+    if root.use-matte: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+
+        Image {
+            x: root.focal-cover-x;
+            y: 0px;
+            width: root.cover-w;
+            height: parent.height;
+            source: root.image;
+            image-fit: cover;
+            opacity: 0.24;
+        }
+
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            background: @linear-gradient(180deg, #000000dc 0%, #00000072 28%, #00000060 55%, #000000ee 100%);
+        }
+
+        Image {
+            x: 0;
+            y: root.matte-hero-y;
+            width: parent.width;
+            height: root.matte-hero-h;
+            source: root.image;
+            image-fit: contain;
+        }
+
+        // Soft top/bottom feather so the wide hero blends calmly into the obsidian stage.
+        Rectangle {
+            x: 0;
+            y: root.matte-hero-y;
+            width: parent.width;
+            height: 36px;
+            background: @linear-gradient(180deg, #000000b8 0%, #00000000 100%);
+        }
+
+        Rectangle {
+            x: 0;
+            y: root.matte-hero-y + root.matte-hero-h - 44px;
+            width: parent.width;
+            height: 44px;
+            background: @linear-gradient(180deg, #00000000 0%, #000000c8 100%);
+        }
     }
 
     // Subtle top vignette so top-corner icons remain legible over bright skies/water.
