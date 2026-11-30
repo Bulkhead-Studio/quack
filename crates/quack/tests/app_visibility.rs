@@ -32,6 +32,15 @@ fn first_card_y(screen: &CompanionWindow) -> f32 {
     card.map_to_window(card.geometry().origin).y
 }
 
+fn screen_with_back_route() -> CompanionWindow {
+    let screen = CompanionWindow::new().unwrap();
+    // The item-tree fixture omits the runtime history owner.
+    screen.on_shell_history(|_, direction, _| {
+        if direction == -1 { "home".into() } else { "".into() }
+    });
+    screen
+}
+
 fn tick(ms: u64) {
     mock_elapsed_time(Duration::from_millis(ms));
 }
@@ -56,7 +65,7 @@ fn touch(screen: &CompanionWindow, points: &[(f32, f32)]) {
 #[test]
 fn hidden_page_contents_unmount_and_return_with_their_state() {
     init_no_event_loop();
-    let screen = CompanionWindow::new().unwrap();
+    let screen = screen_with_back_route();
     screen.window().set_size(PhysicalSize::new(1280, 800));
     screen.set_page("home".into());
     screen.set_sounds_library_packs(ModelRc::from(Rc::new(VecModel::from(
@@ -152,7 +161,7 @@ fn home_rows_leave_clock_and_return_at_the_same_scroll() {
     init_no_event_loop();
     let mut retained = Vec::new();
     for (width, height) in [(1280, 800), (800, 1280)] {
-        let screen = CompanionWindow::new().unwrap();
+        let screen = screen_with_back_route();
         screen.window().set_size(PhysicalSize::new(width, height));
         screen.set_page("home".into());
         screen.set_apps_layout("grid".into());
