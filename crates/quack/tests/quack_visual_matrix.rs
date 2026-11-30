@@ -20,7 +20,7 @@ const TRANSITION: Duration = Duration::from_millis(420);
 
 fn assert_legacy_cast_keeps_clock_pixels(app: &mut Appliance) {
     app.ui.screen.set_still(true);
-    app.ui.screen.set_clock("07:24");
+    Screen::set_clock(&app.ui.screen, "07:24");
     let before = app.ui.screen.window().take_snapshot().unwrap();
     let settings = app
         .controller
@@ -38,7 +38,7 @@ fn assert_legacy_cast_keeps_clock_pixels(app: &mut Appliance) {
     assert_eq!(settings.custom_family_group, ["alex", "sam"]);
     app.controller.mark_ui_dirty();
     app.settle(TRANSITION);
-    app.ui.screen.set_clock("07:24");
+    Screen::set_clock(&app.ui.screen, "07:24");
     let after = app.ui.screen.window().take_snapshot().unwrap();
     assert!(before.as_bytes() == after.as_bytes(), "legacy settings changed Clock pixels");
     app.ui.screen.set_still(false);

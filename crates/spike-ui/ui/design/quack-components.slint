@@ -526,12 +526,11 @@ export component QuackSegmentedBar inherits Rectangle {
     in property <string> opt1;
     in property <string> opt2: "";
     in property <string> opt3: "";
-    in property <string> opt4: "";
     in property <int> selected: 0;
     in property <bool> still: false;
     callback picked(int);
 
-    property <int> count: root.opt4 != "" ? 5 : root.opt3 != "" ? 4 : root.opt2 != "" ? 3 : 2;
+    property <int> count: root.opt3 != "" ? 4 : root.opt2 != "" ? 3 : 2;
     property <length> seg-w: (root.width - 6px - (root.count - 1) * 4px) / root.count;
 
     height: 44px;
@@ -539,8 +538,7 @@ export component QuackSegmentedBar inherits Rectangle {
     background: Theme.surface-2;
     border-width: 0px;
 
-    for item[i] in (root.opt4 != "" ? [root.opt0, root.opt1, root.opt2, root.opt3, root.opt4]
-        : root.opt3 != "" ? [root.opt0, root.opt1, root.opt2, root.opt3]
+    for item[i] in (root.opt3 != "" ? [root.opt0, root.opt1, root.opt2, root.opt3]
         : root.opt2 != "" ? [root.opt0, root.opt1, root.opt2]
         : [root.opt0, root.opt1]): Rectangle {
         x: 3px + i * (root.seg-w + 4px);

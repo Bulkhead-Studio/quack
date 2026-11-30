@@ -333,6 +333,7 @@ impl QuackUiDriver {
                     .settings
                     .set_active_app("weather");
                 self.last_active_app = "weather".into();
+                self.last_app_open_seq = self.controller.runtime.ctx.settings.app_open_seq();
                 screen.set_page("weather");
                 self.sync_weather_ui(screen);
             }

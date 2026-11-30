@@ -279,7 +279,7 @@ impl QuackApplianceController {
                 // Keep the previous decoded frame visible while the next take's image decodes on
                 // the background thread so tapping "Different" (dice) never flashes back to the
                 // Sounds Library before showing the next photo.
-                let image = if async_switch {
+                let image = if live_driver {
                     sound_image
                         .filter(|(path, img)| *path == active_sound.visual_path && img.size().width > 0)
                         .or_else(|| sound_image.filter(|(_, img)| img.size().width > 0))
@@ -364,7 +364,6 @@ pub(super) fn clock_face_to_ui(face: ClockFace) -> &'static str {
         ClockFace::MintLight => "minimal",
         ClockFace::Analog => "analog",
         ClockFace::Night => "night",
-        ClockFace::Eyes => "eyes",
     }
 }
 

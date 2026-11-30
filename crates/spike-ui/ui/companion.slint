@@ -35,7 +35,7 @@ import {
     QuackVoiceToolPill, QuackCalendarGlanceCard
 } from "design/quack-components.slint";
 import {
-    QuackEyesClock, QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackClockEditorOverlay
+    QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackClockEditorOverlay
 } from "design/quack-clocks.slint";
 import {
     QuackSoundsOverlay, QuackAppsLauncher,
@@ -1034,14 +1034,14 @@ export component CompanionWindow inherits Window {
             root.camera-action("back", 0, "");
             return;
         }
-        root.move-shell-history(direction);
+        root.move-shell-history(direction, true);
     }
 
     public function camera-wall-closed() {
-        root.move-shell-history(-1);
+        root.move-shell-history(-1, false);
     }
 
-    function move-shell-history(direction: int) {
+    function move-shell-history(direction: int, notify-app: bool) {
         let target = root.shell-history(root.page, direction, true);
         if (target != "") {
             Feedback.back();
@@ -1049,11 +1049,13 @@ export component CompanionWindow inherits Window {
                 root.quack-weather-back();
             }
             root.page = target;
-            if (target == "home") {
-                // A direct sound request uses the active app for its return surface.
-                root.app-opened("clock");
-            } else if (target == "cameras") {
-                root.app-opened("cameras");
+            if (notify-app) {
+                if (root.page == "home") {
+                    // A direct sound request uses the active app for its return surface.
+                    root.app-opened("clock");
+                } else if (root.page == "cameras") {
+                    root.app-opened("cameras");
+                }
             }
         }
     }
@@ -1278,7 +1280,7 @@ export component CompanionWindow inherits Window {
         property <float> boot-eyebrow-raw: clamp((root.startup-t - 1.14) / 0.30, 0.0, 1.0);
         property <float> boot-eyebrow: self.boot-anim
             ? (1.0 - (1.0 - self.boot-eyebrow-raw) * (1.0 - self.boot-eyebrow-raw) * (1.0 - self.boot-eyebrow-raw)) : 1.0;
-        property <float> boot-clock-raw: clamp((root.startup-t - 1.19) / 0.34, 0.0, 1.0);
+        property <float> boot-clock-raw: clamp((root.startup-t - 1.19) / 0.44, 0.0, 1.0);
         property <float> boot-clock: self.boot-anim
             ? (1.0 - (1.0 - self.boot-clock-raw) * (1.0 - self.boot-clock-raw) * (1.0 - self.boot-clock-raw)) : 1.0;
         property <float> boot-dock-raw: clamp((root.startup-t - 1.275) / 0.36, 0.0, 1.0);
@@ -1331,11 +1333,14 @@ export component CompanionWindow inherits Window {
             } : { left: 0px, top: 0px, right: 0px, bottom: 0px };
         }
 
+        property <length> face-top: root.clock-controls-shown && root.clock-face != "flip"
+            && (root.clock-show-date || root.weather-shown) ? 76px : 0px;
         property <length> face-bottom: root.clock-controls-shown
             ? root.home-dock-y - 40px - home-view.preview-rows * 100px : root.height;
+        property <length> face-h: max(120px, self.face-bottom - self.face-top);
         if root.clock-face == "minimal" || root.clock-face == "night": QuackMinimalClock {
             x: (root.width - self.width) / 2;
-            y: (home-view.face-bottom - self.height) / 2;
+            y: home-view.face-top + (home-view.face-h - self.height) / 2;
             opacity: home-view.boot-clock;
             hours: root.display-hours;
             minutes: root.clock-minutes;
@@ -1347,20 +1352,11 @@ export component CompanionWindow inherits Window {
         }
         if root.clock-face == "analog": QuackAnalogClock {
             x: (root.width - self.width) / 2;
-            y: (home-view.face-bottom - self.height) / 2;
-            dial-size: min(root.width * 0.78, home-view.face-bottom * 0.79);
+            y: home-view.face-top + (home-view.face-h - self.height) / 2;
+            dial-size: min(root.width * 0.78, home-view.face-h * (root.clock-controls-shown ? 0.88 : 0.79));
             hours: root.clock-hours;
             minutes: root.clock-minutes;
             still: root.still;
-        }
-        if root.clock-face == "eyes": QuackEyesClock {
-            x: (root.width - self.width) / 2;
-            y: (home-view.face-bottom - self.height) / 2;
-            width: min(root.width * 0.72, home-view.face-bottom * 1.2);
-            height: self.width * 0.49;
-            time: root.display-clock;
-            attentive: root.clock-controls-shown;
-            still: root.still || !home-view.home-active || root.control-open || root.clock-editor-open;
         }
         property <length> eyebrow-y: 24px;
         if root.clock-controls-shown && root.clock-face != "flip" && (root.clock-show-date || root.weather-shown): HorizontalLayout {
@@ -4837,14 +4833,14 @@ export component CompanionWindow inherits Window {
                         && self.last-distance > self.last-cross * 1.15));
                 let stationary = !self.moved-away && abs(self.mouse-x - self.pressed-x) <= 12px
                     && abs(self.mouse-y - self.pressed-y) <= 12px;
-                let back-button = direction == -1 && !root.has-back-overlay
-                    && root.norm-page != "home" && self.pressed-y + self.y < 88px
-                    && stationary;
-                if (ev.kind == PointerEventKind.up && (commit || back-button)) {
+                if (ev.kind == PointerEventKind.up && commit) {
                     root.move-shell(direction);
-                } else if (ev.kind == PointerEventKind.up && stationary && root.norm-page == "home"
-                    && !root.has-back-overlay && self.pressed-y + self.y >= 88px) {
-                    root.reveal-clock-controls();
+                } else if (ev.kind == PointerEventKind.up && stationary) {
+                    if (root.norm-page == "home" && !root.has-back-overlay && root.sounds-title == "") {
+                        root.reveal-clock-controls();
+                    } else if (direction == -1 && self.pressed-y + self.y < 88px) {
+                        root.move-shell(-1);
+                    }
                 }
                 root.back-dragging = false;
                 root.back-drag-x = 0px;

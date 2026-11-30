@@ -50,6 +50,7 @@ pub struct QuackUiDriver {
     pub(super) last_volume: Option<u8>,
     pub(super) last_brightness: Option<u8>,
     pub(super) last_active_app: String,
+    pub(super) last_app_open_seq: u64,
     pub(super) last_phase: crate::core::Phase,
     pub(super) last_portrait: bool,
     pub(super) initialized: bool,
@@ -94,6 +95,7 @@ impl QuackUiDriver {
         core_tx: std::sync::mpsc::Sender<CoreEvent>,
     ) -> Self {
         let initial_app = controller.runtime().ctx.settings.get().active_app;
+        let initial_app_open_seq = controller.runtime().ctx.settings.app_open_seq();
         let ready_events = controller.runtime.ctx.sounds_pipeline.subscribe_ready();
         let companion = Arc::new(Mutex::new(crate::companion_ui::CompanionUiState::new(
             controller.companion_handle(),
@@ -166,6 +168,7 @@ impl QuackUiDriver {
             last_volume: None,
             last_brightness: None,
             last_active_app: initial_app,
+            last_app_open_seq: initial_app_open_seq,
             last_phase: crate::core::Phase::Home,
             last_portrait: false,
             initialized: false,
@@ -334,6 +337,9 @@ impl QuackUiDriver {
             .wake_enroll_controller()
             .is_some_and(|e| e.snapshot().open);
         let dirty = self.controller.take_ui_dirty();
+        let app_open_changed =
+            self.controller.runtime.ctx.settings.app_open_seq() != self.last_app_open_seq
+                || settings.active_app != self.last_active_app;
         let revision_changed =
             self.projected_settings.as_ref().map(|s| s.revision) != Some(settings.revision);
         let volume_only = revision_changed
@@ -341,6 +347,7 @@ impl QuackUiDriver {
                 .is_some_and(|previous| settings_changed_only_volume(previous, &settings));
         if ready
             || dirty
+            || app_open_changed
             || visible_state_changed
             || enroll_active
             || self.projected_focus != Some(settings.focus_mode)
@@ -380,6 +387,7 @@ impl QuackUiDriver {
                 .settings
                 .set_active_app("clock");
             self.last_active_app = "clock".into();
+            self.last_app_open_seq = self.controller.runtime.ctx.settings.app_open_seq();
             screen.set_page("home");
         }
         self.sync_weather_ui(screen);
@@ -430,7 +438,9 @@ impl QuackUiDriver {
         }
 
         let settings = self.controller.runtime().ctx.settings.get();
-        let app_changed = settings.active_app != self.last_active_app;
+        let app_open_seq = self.controller.runtime().ctx.settings.app_open_seq();
+        let app_changed =
+            app_open_seq != self.last_app_open_seq || settings.active_app != self.last_active_app;
         if app_changed {
             if let Some(page) = quack_app_to_slint_page(&settings.active_app) {
                 if is_sound_library_page(page) {
@@ -440,6 +450,7 @@ impl QuackUiDriver {
                 screen.set_page(page);
             }
             self.last_active_app = settings.active_app.clone();
+            self.last_app_open_seq = app_open_seq;
         }
         if self.controller.take_photos_setup_requested()
             || (app_changed

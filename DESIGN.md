@@ -43,7 +43,7 @@ Quack's mark is a **single unbroken, flat monochrome duck silhouette** construct
 - **Device Type Scale (`crates/spike-ui/ui/design/tokens.slint`):**
   - Primary family: **`Inter`** (`Inter Tnum` for tabular digits on clocks, timers, and countdowns).
   - Multilingual parity: bundle **Noto Sans** + **Noto Sans Hebrew** (full RTL layout support) + **Noto Sans Cyrillic** across Slint and WPE Canvas so English, Hebrew, and Russian render seamlessly without missing glyphs.
-  - The chosen face fills the idle Clock. A tap, wake, or approach reveals household controls and current notifications. Eyes can acknowledge attention with a lift or blink. Sleep Focus keeps the display dim and still.
+  - The chosen face fills the idle Clock. A tap, wake, or approach reveals household controls and current notifications. Sleep Focus keeps the display dim and still.
   - See the [Clock and navigation decision](DECISIONS.md#clock-navigation-and-invited-characters) for the gesture model.
   - Characters belong inside a creative activity the household invites. Installed art can illustrate that activity while Quack keeps its speaking voice and restores the originating screen on dismissal.
   - **Settings restraint:** Strict 2-size typography (`28 px` label, `20 px` hint), tray-only volume/brightness sliders, zero protocol toggles.

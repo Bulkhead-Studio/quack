@@ -70,9 +70,8 @@ class TouchJourney:
         self.call("qa.act", action=action, dispatch="slint", x=point[0], y=point[1], settle_ms=325, **options)
 
     def rotate(self, portrait):
-        self.open_page("settings", "quack-settings")
         orientation = "Portrait" if portrait else "Landscape"
-        self.tap(orientation, label=orientation)
+        self.call("display.orientation_set", mode="portrait" if portrait else "landscape")
         self.wait(portrait=portrait, settled=True)
         self.trace.append({"orientation": orientation})
 

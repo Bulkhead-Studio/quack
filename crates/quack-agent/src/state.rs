@@ -24,7 +24,6 @@ pub enum ClockFace {
     MintLight,
     Analog,
     Night,
-    Eyes,
 }
 
 impl ClockFace {
@@ -34,7 +33,6 @@ impl ClockFace {
             Self::MintLight => "mint_light",
             Self::Analog => "analog",
             Self::Night => "night",
-            Self::Eyes => "eyes",
         }
     }
 
@@ -44,7 +42,6 @@ impl ClockFace {
             "mint_light" | "mint" | "minimal" => Some(Self::MintLight),
             "analog" => Some(Self::Analog),
             "night" => Some(Self::Night),
-            "eyes" => Some(Self::Eyes),
             _ => None,
         }
     }
@@ -730,6 +727,7 @@ pub struct SettingsStore {
     inner: Mutex<PersistedSettings>,
     writes: Mutex<()>,
     staged_preview: Mutex<Option<(String, LayoutProposal)>>,
+    app_open_seq: AtomicU64,
 }
 
 fn migrate_focus(settings: &mut Value) {
@@ -806,6 +804,7 @@ impl SettingsStore {
             inner: Mutex::new(persisted),
             writes: Mutex::new(()),
             staged_preview: Mutex::new(None),
+            app_open_seq: AtomicU64::new(0),
         };
         store.persist(&store.inner.lock().unwrap())?;
         Ok(store)
@@ -1195,14 +1194,20 @@ impl SettingsStore {
         })
     }
 
+    pub fn app_open_seq(&self) -> u64 {
+        self.app_open_seq.load(Ordering::Acquire)
+    }
+
     pub fn set_active_app(&self, app: &str) -> Result<DeviceSettings, String> {
         if retired_character_app(app) {
             return Err("the character library has been retired".into());
         }
-        self.update(|g| {
+        let settings = self.update(|g| {
             g.current.active_app = app.to_string();
             Ok(())
-        })
+        })?;
+        self.app_open_seq.fetch_add(1, Ordering::Release);
+        Ok(settings)
     }
 
     pub fn undo(&self) -> Result<DeviceSettings, String> {

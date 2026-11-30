@@ -6,7 +6,7 @@
 #[path = "support/appliance_harness.rs"]
 mod appliance_harness;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use appliance_harness::Appliance;
 use quack::core::{CoreEvent, UiCommand, UiEvent};
@@ -301,6 +301,34 @@ fn test_shell_gestures_follow_the_opening_route() {
     app.settle(ANIMATE);
     assert_eq!(app.snap()["page"], "home");
     assert_eq!(app.snap()["sounds_title"], "");
+
+    // Top-left corner swipe-back (y=48) and stationary Back button taps (48, 50)
+    // must both work cleanly without blocking each other.
+    app.app("apps");
+    app.settle(ANIMATE);
+    app.gesture(&[[30.0, 48.0], [110.0, 48.0], [230.0, 48.0]]);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "home");
+
+    app.call("sounds.play", json!({"subject": "duck", "auto_create": false}));
+    assert!(app.wait(Duration::from_secs(3), |a| a.snap()["sounds_image_ready"] == true));
+    app.gesture(&[[48.0, 50.0]]);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "home");
+    assert_eq!(app.snap()["sounds_title"], "");
+
+    // Touch-navigating back to Apps and immediately reopening Settings via app.open
+    // must still project even when Settings was the previous active_app.
+    app.app("apps");
+    app.settle(ANIMATE);
+    app.app("settings");
+    app.settle(ANIMATE);
+    app.gesture(&back);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "apps");
+    app.app("settings");
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "quack-settings");
 }
 
 #[test]

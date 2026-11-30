@@ -1149,6 +1149,8 @@ impl QuackUiDriver {
                                 .settings
                                 .set_active_app(&moment.app);
                             self.last_active_app = moment.app.clone();
+                            self.last_app_open_seq =
+                                self.controller.runtime.ctx.settings.app_open_seq();
                             screen.set_page(target_page);
                         }
                         self.sync_weather_ui(screen);
@@ -1236,15 +1238,7 @@ impl QuackUiDriver {
                 .and_then(|r| self.qa.refs.get(r).copied());
             r.ok_or_else(|| format!("no visible element matching id '{want_id}'"))?
         } else if let Some(want_label) = args["label"].as_str() {
-            let needle = want_label.to_ascii_lowercase();
-            let found = self.qa.elements.iter().find(|el| {
-                el["label"]
-                    .as_str()
-                    .is_some_and(|l| l.to_ascii_lowercase().contains(&needle))
-                    || el["value"]
-                        .as_str()
-                        .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
-            });
+            let found = find_element_by_label(&self.qa.elements, want_label);
             let r = found
                 .and_then(|el| el["ref"].as_str())
                 .and_then(|r| self.qa.refs.get(r).copied());
@@ -1658,4 +1652,58 @@ pub(super) fn utc_now_from_system_time<T: serde::de::DeserializeOwned>() -> T {
         .unwrap_or(0);
     let rfc3339 = utc_rfc3339_from_unix(secs);
     serde_json::from_value(Value::String(rfc3339)).expect("valid RFC3339 UTC timestamp")
+}
+
+#[cfg(feature = "qa")]
+fn find_element_by_label<'a>(elements: &'a [Value], want_label: &str) -> Option<&'a Value> {
+    let needle = want_label.to_ascii_lowercase();
+    let rank = |el: &Value| -> Option<u8> {
+        let label = el["label"].as_str().map(str::to_ascii_lowercase);
+        let value = el["value"].as_str().map(str::to_ascii_lowercase);
+        let exact = label.as_deref() == Some(needle.as_str())
+            || value.as_deref() == Some(needle.as_str());
+        let contains = exact
+            || label.as_deref().is_some_and(|l| l.contains(&needle))
+            || value.as_deref().is_some_and(|v| v.contains(&needle));
+        if !contains {
+            return None;
+        }
+        let interactive = el["role"].as_str().is_some_and(|r| {
+            matches!(
+                r,
+                "Button" | "Checkbox" | "Switch" | "Slider" | "Spinbox" | "Tab" | "ListItem"
+            )
+        }) || el["type"].as_str() == Some("TouchArea");
+        Some(match (exact, interactive) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        })
+    };
+    elements
+        .iter()
+        .filter_map(|el| rank(el).map(|r| (r, el)))
+        .min_by_key(|(r, _)| *r)
+        .map(|(_, el)| el)
+}
+
+#[cfg(all(test, feature = "qa"))]
+mod qa_label_tests {
+    use super::find_element_by_label;
+    use serde_json::json;
+
+    #[test]
+    fn label_lookup_prefers_exact_interactive_control_over_earlier_status_text() {
+        let elements = vec![
+            json!({"ref": "@e1", "role": "Text", "label": "Focus · Do Not Disturb"}),
+            json!({"ref": "@e2", "role": "Button", "label": "Focus"}),
+            json!({"ref": "@e3", "role": "Text", "label": "Focus"}),
+        ];
+        assert_eq!(find_element_by_label(&elements, "Focus").unwrap()["ref"], "@e2");
+        assert_eq!(
+            find_element_by_label(&elements, "Do Not Disturb").unwrap()["ref"],
+            "@e1"
+        );
+    }
 }

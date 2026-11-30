@@ -1343,59 +1343,62 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
 
 #[test]
 fn render_first_live_flip_rollover_in_both_orientations() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
     for (width, height) in [(1280, 800), (800, 1280)] {
-        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
         prepared
             .fb_window()
             .expect("software window")
             .set_size(slint::PhysicalSize::new(width, height));
-        let w = &prepared.screen;
-        let sample = || {
+        check_first_live_flip_rollover(&prepared.screen, width, height);
+    }
+}
+
+fn check_first_live_flip_rollover(w: &impl Screen, width: u32, height: u32) {
+    let sample = || {
+        slint::platform::update_timers_and_animations();
+        w.window().take_snapshot().expect("live Flip frame")
+    };
+    let sample_after = |start: Instant, elapsed| {
+        while start.elapsed() < Duration::from_millis(elapsed) {
             slint::platform::update_timers_and_animations();
-            w.window().take_snapshot().expect("live Flip frame")
-        };
-        let sample_after = |start: Instant, elapsed| {
-            while start.elapsed() < Duration::from_millis(elapsed) {
-                slint::platform::update_timers_and_animations();
-                std::thread::sleep(Duration::from_millis(6));
-            }
-            sample()
-        };
-        w.set_still(false);
-        w.set_page("home");
-        w.set_state("home");
-        w.set_clock("07:24");
-        w.set_clock_face("flip");
-        let _ = sample();
-        let mut before = sample_after(Instant::now(), 500);
-        assert_eq!((before.width(), before.height()), (width, height));
-
-        for minute in ["07:25", "07:26"] {
-            w.set_clock(minute);
-            let start = Instant::now();
-            let mut frames: Vec<_> = [0, 40, 100, 180, 260, 340, 520]
-                .into_iter()
-                .map(|elapsed| sample_after(start, elapsed))
-                .collect();
-
-            let settled = frames.pop().unwrap();
-            assert!(
-                before.as_bytes() != settled.as_bytes(),
-                "{width}×{height} clock did not update to {minute}"
-            );
-            let intermediates: Vec<_> = frames
-                .iter()
-                .filter(|frame| {
-                    frame.as_bytes() != before.as_bytes()
-                        && frame.as_bytes() != settled.as_bytes()
-                })
-                .collect();
-            assert!(
-                intermediates.windows(2).any(|pair| pair[0].as_bytes() != pair[1].as_bytes()),
-                "{width}×{height} rollover to {minute} must produce distinct live flip frames"
-            );
-            before = settled;
+            std::thread::sleep(Duration::from_millis(6));
         }
+        sample()
+    };
+    w.set_still(false);
+    w.set_page("home");
+    w.set_state("home");
+    w.set_clock("07:24");
+    w.set_clock_face("flip");
+    let _ = sample();
+    let mut before = sample_after(Instant::now(), 500);
+    assert_eq!((before.width(), before.height()), (width, height));
+
+    for minute in ["07:25", "07:26"] {
+        w.set_clock(minute);
+        let start = Instant::now();
+        let mut frames: Vec<_> = [0, 40, 100, 180, 260, 340, 520]
+            .into_iter()
+            .map(|elapsed| sample_after(start, elapsed))
+            .collect();
+
+        let settled = frames.pop().unwrap();
+        assert!(
+            before.as_bytes() != settled.as_bytes(),
+            "{width}×{height} clock did not update to {minute}"
+        );
+        let intermediates: Vec<_> = frames
+            .iter()
+            .filter(|frame| {
+                frame.as_bytes() != before.as_bytes()
+                    && frame.as_bytes() != settled.as_bytes()
+            })
+            .collect();
+        assert!(
+            intermediates.windows(2).any(|pair| pair[0].as_bytes() != pair[1].as_bytes()),
+            "{width}×{height} rollover to {minute} must produce distinct live flip frames"
+        );
+        before = settled;
     }
 }
 
