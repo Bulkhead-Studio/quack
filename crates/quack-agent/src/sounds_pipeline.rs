@@ -39,8 +39,9 @@ use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
 use crate::session::SessionManager;
 use crate::state::{
     SoundImage, SoundPackEntry, SoundPackTomlManifest, SoundTake, SoundsCatalog,
-    normalize_lang_tag, normalize_subject,
+    normalize_focal_coord, normalize_lang_tag, normalize_portrait_mode, normalize_subject,
 };
+use crate::system2::{System2Request, System2Role, System2Router};
 
 pub const TOTAL_BUDGET_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const STAGING_CAP_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
@@ -89,6 +90,39 @@ pub struct AudioAsset {
     pub provenance: String,
 }
 
+/// Structured media fetch plan produced by System 2 (`System2Role::SoundAuthor`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SoundAuthorPlan {
+    #[serde(default)]
+    pub canonical_id: String,
+    #[serde(default)]
+    pub is_fictional: bool,
+    #[serde(default)]
+    pub visual_query: String,
+    #[serde(default)]
+    pub visual_prompt: String,
+    #[serde(default)]
+    pub audio_query: String,
+    #[serde(default)]
+    pub audio_prompt: String,
+    #[serde(default)]
+    pub portrait_mode: String,
+    #[serde(default)]
+    pub variant_label: String,
+    #[serde(default)]
+    pub titles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub aliases: BTreeMap<String, Vec<String>>,
+}
+
+/// Optional fetch guidance supplied by System 2 Sound Author to media providers.
+#[derive(Debug, Clone, Default)]
+pub struct MediaFetchHint {
+    pub search_query: Option<String>,
+    pub generation_prompt: Option<String>,
+    pub prefer_generated: bool,
+}
+
 /// Pluggable async visual provider (licensed photos or cloud image generation).
 #[async_trait]
 pub trait VisualProvider: Send + Sync {
@@ -109,6 +143,17 @@ pub trait VisualProvider: Send + Sync {
             return Err("cancelled".into());
         }
         self.fetch_visual(subject, qualifier).await
+    }
+
+    /// System 2 planned fetch hook (search query, generation prompt, real-vs-fictional preference).
+    async fn fetch_visual_planned(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        _hint: &MediaFetchHint,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<VisualAsset, String> {
+        self.fetch_visual_for_job(subject, qualifier, cancelled).await
     }
 }
 
@@ -132,6 +177,17 @@ pub trait AudioProvider: Send + Sync {
             return Err("cancelled".into());
         }
         self.fetch_audio(subject, qualifier).await
+    }
+
+    /// System 2 planned fetch hook (search query, generation prompt, real-vs-fictional preference).
+    async fn fetch_audio_planned(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        _hint: &MediaFetchHint,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<AudioAsset, String> {
+        self.fetch_audio_for_job(subject, qualifier, cancelled).await
     }
 }
 
@@ -465,6 +521,7 @@ pub struct CreatePackMetadata {
     pub titles: BTreeMap<String, String>,
     pub aliases: BTreeMap<String, Vec<String>>,
     pub lang: Option<String>,
+    pub spoken_languages: Vec<String>,
     pub add_take: bool,
     pub ready_preference: ReadyPreference,
 }
@@ -477,6 +534,7 @@ pub struct SoundsPipeline {
     visual_provider: Arc<dyn VisualProvider>,
     audio_provider: Arc<dyn AudioProvider>,
     decisions: Option<Arc<DecisionSelector>>,
+    system2: Option<Arc<System2Router>>,
     catalog: Arc<SoundsCatalog>,
     pack_index: Arc<PackIndex>,
     sessions: Arc<SessionManager>,
@@ -516,6 +574,7 @@ impl SoundsPipeline {
             visual_provider,
             audio_provider,
             decisions: None,
+            system2: None,
             catalog,
             pack_index,
             sessions,
@@ -533,6 +592,107 @@ impl SoundsPipeline {
     pub fn with_decisions(mut self, decisions: Option<Arc<DecisionSelector>>) -> Self {
         self.decisions = decisions;
         self
+    }
+
+    pub fn with_system2(mut self, system2: Option<Arc<System2Router>>) -> Self {
+        self.system2 = system2;
+        self
+    }
+
+    async fn plan_with_system2(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        lang: Option<&str>,
+        spoken_languages: &[String],
+    ) -> Option<SoundAuthorPlan> {
+        let router = self.system2.as_ref()?;
+        let mut langs: Vec<String> = vec!["en".into(), "he".into(), "ru".into()];
+        for raw in spoken_languages {
+            let tag = normalize_lang_tag(raw);
+            if !tag.is_empty() && !langs.contains(&tag) {
+                langs.push(tag);
+            }
+        }
+        if let Some(tag) = lang.map(normalize_lang_tag).filter(|s| !s.is_empty())
+            && !langs.contains(&tag)
+        {
+            langs.push(tag);
+        }
+        let langs_csv = langs.join(", ");
+        let qual_line = qualifier
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("\nQualifier: {q}"))
+            .unwrap_or_default();
+        let prompt = format!(
+            "Plan a family-friendly Sound Pack for a smart countertop display (1280x800 landscape AND 800x1280 portrait).\n\
+             Subject: {subject}{qual_line}\n\
+             (The subject may be in any language.)\n\
+             Return strictly valid JSON with:\n\
+             - canonical_id: concise lowercase English ASCII snake_case id (e.g. 'tuba', 'capybara', 'dragon')\n\
+             - is_fictional: true if mythical/sci-fi/fictional/impossible scene, false if real-world animal/instrument/vehicle/nature\n\
+             - visual_query: ALWAYS IN ENGLISH, clean 3-5 word Wikimedia/photo search query of ONE whole intact standalone subject (NO people/players/disassembled parts/diagrams/engravings/logos/drawings/white background)\n\
+             - visual_prompt: ALWAYS IN ENGLISH, single unbroken edge-to-edge full-bleed photorealistic National-Geographic-grade widescreen 16:10 photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines (even for mythical subjects, realistic cinematic wildlife photography — NEVER cartoon, illustration, sketch, black-and-white engraving, labeled diagram, or white studio cutout). Centered dual-orientation composition: frame ONE whole intact healthy subject in its natural upright orientation (musical instruments standing upright naturally with bell/keys clearly visible, never upside-down) centered in the middle of the frame with generous continuous seamless real-world background extending smoothly across both the left and right sides (indoor concert hall/room for instruments, workshop/home for household tools, natural habitat for animals) with warm natural lighting and shallow depth of field, so both landscape and center-cropped portrait keep the whole subject intact without chopping. Never mention numeric pixel percentages or crop zones in the prompt. Kid-recognizable at a single glance, no people/players, no disassembled parts, no text or watermarks.\n\
+             - audio_query: ALWAYS IN ENGLISH, clean 2-4 word authentic field-recording search query (no speech, no human voice imitation, no music unless musical instrument)\n\
+             - audio_prompt: ALWAYS IN ENGLISH, concise realistic close-up foreground sound-effect generation prompt describing the concrete unmistakable physical acoustic sound (for subtle animals, specify exact non-human chirps, clicks, whistles, purrs, or calls — never human speech, human voice, or throat imitation) with minimal background noise\n\
+             - portrait_mode: 'cover' when the subject fits cleanly in the center of the frame for both landscape and portrait (default for generated centered shots and animals/upright instruments), or 'matte' only for ultra-wide side-profile scenes (full side-view airplane, train, grand piano, whale)\n\
+             - variant_label: short 1-3 word English breed, species, or specific subtype ONLY when more specific than the general subject (e.g. 'Golden Retriever', 'Barn Owl', 'Grand Piano', 'Highland Bagpipes'), or empty string '' if generic\n\
+             - titles: localized display titles for {langs_csv}\n\
+             - aliases: exact-subject spoken aliases for {langs_csv} (never generic cross-species terms)"
+        );
+        let mut title_props = serde_json::Map::new();
+        let mut alias_props = serde_json::Map::new();
+        for l in &langs {
+            title_props.insert(l.clone(), serde_json::json!({ "type": "STRING" }));
+            alias_props.insert(
+                l.clone(),
+                serde_json::json!({ "type": "ARRAY", "items": { "type": "STRING" } }),
+            );
+        }
+        let schema = serde_json::json!({
+            "type": "OBJECT",
+            "properties": {
+                "canonical_id": { "type": "STRING" },
+                "is_fictional": { "type": "BOOLEAN" },
+                "visual_query": { "type": "STRING" },
+                "visual_prompt": { "type": "STRING" },
+                "audio_query": { "type": "STRING" },
+                "audio_prompt": { "type": "STRING" },
+                "portrait_mode": { "type": "STRING", "enum": ["cover", "matte"] },
+                "variant_label": { "type": "STRING" },
+                "titles": {
+                    "type": "OBJECT",
+                    "properties": title_props
+                },
+                "aliases": {
+                    "type": "OBJECT",
+                    "properties": alias_props
+                }
+            },
+            "required": [
+                "canonical_id",
+                "is_fictional",
+                "visual_query",
+                "visual_prompt",
+                "audio_query",
+                "audio_prompt",
+                "portrait_mode",
+                "titles",
+                "aliases"
+            ]
+        });
+        let mut req = System2Request::new(System2Role::SoundAuthor, prompt)
+            .with_system_prompt("You are Quack's System-2 Sound Pack Author. Output strictly valid JSON matching the schema.")
+            .with_json_schema(schema);
+        if let Some(l) = lang.filter(|s| !s.trim().is_empty()) {
+            req = req.with_lang(l);
+        }
+        let resp = router.generate(&req).await.ok()?;
+        let val = resp
+            .json
+            .or_else(|| serde_json::from_str::<serde_json::Value>(&resp.text).ok())?;
+        serde_json::from_value::<SoundAuthorPlan>(val).ok()
     }
 
     /// Subscribe to live `PackReadyEvent` notifications emitted as background packs finish.
@@ -733,7 +893,7 @@ impl SoundsPipeline {
         metadata: CreatePackMetadata,
     ) -> Result<CreateJobRecord, String> {
         let (rec, _) = self.enqueue_create_with_metadata(subject, qualifier, pinned, metadata)?;
-        for _ in 0..500 {
+        for _ in 0..9000 {
             if let Some(cur) = self.job_status(&rec.job_id)
                 && !matches!(cur.state, CreateJobState::Pending)
             {
@@ -1066,6 +1226,52 @@ impl SoundsPipeline {
             return Err("cancelled".into());
         }
 
+        // 0. Optional System 2 SoundAuthor planning (real vs fictional, multilingual metadata,
+        //    clean English search queries, generative prompts, portrait framing hint).
+        let plan = if self.system2.is_some() {
+            self.job_registry.update_stage(
+                job_id,
+                JobStatus::Running,
+                "Planning visual & sound…",
+                0.15,
+            );
+            self.plan_with_system2(
+                subject,
+                qualifier,
+                metadata.lang.as_deref(),
+                &metadata.spoken_languages,
+            )
+            .await
+        } else {
+            None
+        };
+        if self.is_cancelled(job_id) {
+            return Err("cancelled".into());
+        }
+
+        // For live on-demand System 2 creation, prefer photorealistic dual-orientation generated
+        // visuals (gemini-image) and click-free 4s generated SFX (fal-ai-sfx / elevenlabs) when
+        // credentials are configured, avoiding unverified stock mismatches (wrong places, diagrams,
+        // or clicking/overlong clips) while keeping Wikimedia/iNaturalist/Openverse as keyless fallback.
+        let visual_hint = plan
+            .as_ref()
+            .map(|p| MediaFetchHint {
+                search_query: (!p.visual_query.trim().is_empty()).then(|| p.visual_query.trim().to_string()),
+                generation_prompt: (!p.visual_prompt.trim().is_empty())
+                    .then(|| p.visual_prompt.trim().to_string()),
+                prefer_generated: true,
+            })
+            .unwrap_or_default();
+        let audio_hint = plan
+            .as_ref()
+            .map(|p| MediaFetchHint {
+                search_query: (!p.audio_query.trim().is_empty()).then(|| p.audio_query.trim().to_string()),
+                generation_prompt: (!p.audio_prompt.trim().is_empty())
+                    .then(|| p.audio_prompt.trim().to_string()),
+                prefer_generated: true,
+            })
+            .unwrap_or_default();
+
         // 1. Fetch/generate visual + audio in parallel.
         self.job_registry.update_stage(
             job_id,
@@ -1075,8 +1281,10 @@ impl SoundsPipeline {
         );
         let cancelled = || self.is_cancelled(job_id);
         let (visual, audio) = tokio::try_join!(
-            self.visual_provider.fetch_visual_for_job(subject, qualifier, &cancelled),
-            self.audio_provider.fetch_audio_for_job(subject, qualifier, &cancelled),
+            self.visual_provider
+                .fetch_visual_planned(subject, qualifier, &visual_hint, &cancelled),
+            self.audio_provider
+                .fetch_audio_planned(subject, qualifier, &audio_hint, &cancelled),
         )?;
 
         if self.is_cancelled(job_id) {
@@ -1084,12 +1292,17 @@ impl SoundsPipeline {
         }
 
         // 2. Validate decoded image dimensions (MUST be landscape >= 1280x800 & 16:10-compatible),
-        //    compact visual to compressed JPEG (q82) unless already WebP/JPEG, AND generate a
-        //    compact 320x200 JPEG thumbnail (`thumb.jpg`, ~10-25 KB) for the Grid Library.
+        //    compact visual to compressed JPEG (q82) unless already WebP/JPEG, estimate saliency
+        //    focal point for portrait framing, AND generate a compact 320x200 JPEG thumbnail.
         self.job_registry
             .update_stage(job_id, JobStatus::Running, "Validating…", 0.80);
         let (width, height, compact_visual_bytes, visual_ext, visual_format, thumb_bytes_vec) =
             validate_and_compact_visual_with_thumb(&visual.bytes)?;
+        let (focal_x, focal_y) = estimate_focal_point_from_bytes(&compact_visual_bytes);
+        let portrait_mode = plan
+            .as_ref()
+            .map(|p| normalize_portrait_mode(&p.portrait_mode))
+            .unwrap_or_else(|| "cover".to_string());
         let thumb_bytes = thumb_bytes_vec.len() as u64;
 
         // 3. Validate audio (supports both Ogg/Opus compact container and RIFF/WAVE PCM16).
@@ -1118,13 +1331,30 @@ impl SoundsPipeline {
         let thumb_sha256 = sha256_hex(&thumb_bytes_vec);
         let audio_sha256 = sha256_hex(&audio.bytes);
 
-        let pack_id = match qualifier.map(normalize_subject).filter(|q| !q.is_empty()) {
-            Some(q) => format!("{}-{}", normalize_subject(subject), q),
-            None => normalize_subject(subject),
+        let raw_slug = normalize_subject(subject);
+        let base_slug = if raw_slug.is_ascii() && !raw_slug.is_empty() {
+            raw_slug
+        } else {
+            plan.as_ref()
+                .map(|p| normalize_subject(&p.canonical_id))
+                .filter(|s| !s.is_empty() && s.is_ascii())
+                .unwrap_or(raw_slug)
         };
+        let pack_id = match qualifier.map(normalize_subject).filter(|q| !q.is_empty()) {
+            Some(q) => format!("{base_slug}-{q}"),
+            None => base_slug,
+        };
+        let plan_en_title = plan
+            .as_ref()
+            .and_then(|p| p.titles.get("en"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let base_title = plan_en_title
+            .map(String::from)
+            .unwrap_or_else(|| title_case(subject));
         let title = match qualifier.filter(|q| !q.trim().is_empty()) {
-            Some(q) => format!("{} ({})", title_case(subject), q.trim()),
-            None => title_case(subject),
+            Some(q) => format!("{base_title} ({})", q.trim()),
+            None => base_title,
         };
 
         let existing_dest = self.installed_dir().join(&pack_id);
@@ -1173,6 +1403,26 @@ impl SoundsPipeline {
             }
         }
 
+        if let Some(ref p) = plan {
+            for (k, v) in &p.titles {
+                let tag = normalize_lang_tag(k);
+                if !tag.is_empty() && !v.trim().is_empty() {
+                    titles.entry(tag).or_insert_with(|| v.trim().to_string());
+                }
+            }
+            for (k, list) in &p.aliases {
+                let tag = normalize_lang_tag(k);
+                if !tag.is_empty() {
+                    let entry = aliases_map.entry(tag).or_default();
+                    for item in list {
+                        let clean = item.trim().to_string();
+                        if !clean.is_empty() && !entry.contains(&clean) {
+                            entry.push(clean);
+                        }
+                    }
+                }
+            }
+        }
         for (k, v) in &metadata.titles {
             let tag = normalize_lang_tag(k);
             if !tag.is_empty() && !v.trim().is_empty() {
@@ -1203,6 +1453,21 @@ impl SoundsPipeline {
                         entry.push(clean);
                     }
                 }
+            }
+        }
+        // Always include the user's exact spoken subject term in the pack's alias map so
+        // non-ASCII requests (e.g. Hebrew/Russian) hit exact lookup immediately after install.
+        let req_lang = metadata
+            .lang
+            .as_deref()
+            .map(normalize_lang_tag)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "en".to_string());
+        let trimmed_subject = subject.trim().to_string();
+        if !trimmed_subject.is_empty() {
+            let entry = aliases_map.entry(req_lang).or_default();
+            if !entry.iter().any(|s| s.eq_ignore_ascii_case(&trimmed_subject)) {
+                entry.push(trimmed_subject);
             }
         }
 
@@ -1239,14 +1504,23 @@ impl SoundsPipeline {
                 .map_err(|e| format!("write staged primary audio: {e}"))?;
         }
 
+        let variant_label = plan
+            .as_ref()
+            .map(|p| p.variant_label.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(subject.trim()))
+            .map(String::from);
         let new_img_id = format!("{pack_id}-img-{new_img_idx}");
         toml_images.push(SoundImage {
             id: new_img_id.clone(),
             path: staged_visual_name.clone(),
             thumb_path: Some(thumb_file.clone()),
             caption: None,
+            variant_label,
             generated: visual.generated,
             provenance: Some(visual.provenance.clone()),
+            focal_x: normalize_focal_coord(focal_x),
+            focal_y: normalize_focal_coord(focal_y),
+            portrait_mode,
         });
         toml_takes.push(SoundTake {
             id: format!("{pack_id}-take-{new_take_idx}"),
@@ -1722,6 +1996,40 @@ pub fn validate_and_compact_visual_with_thumb(
             Ok((w, h, out, "jpg".into(), "jpeg".into(), thumb_out))
         }
     }
+}
+
+/// Fast deterministic edge-saliency focal point estimator (`0.0..=1.0`) for portrait framing.
+pub fn estimate_focal_point_from_bytes(bytes: &[u8]) -> (f32, f32) {
+    let Ok(img) = image::load_from_memory(bytes) else {
+        return (0.5, 0.5);
+    };
+    let gray = img.resize_exact(64, 40, FilterType::Triangle).to_luma8();
+    let (w, h) = gray.dimensions();
+    let mut sum_w = 0.0f64;
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    for y in 1..(h - 1) {
+        let ny = y as f64 / (h - 1) as f64;
+        // Mild upper-center prior so faces/eyes stay framed naturally.
+        let y_prior = 1.0 + 0.25 * (-((ny - 0.44).powi(2)) / 0.14).exp();
+        for x in 1..(w - 1) {
+            let nx = x as f64 / (w - 1) as f64;
+            let gx = (gray.get_pixel(x + 1, y)[0] as i32 - gray.get_pixel(x - 1, y)[0] as i32).abs();
+            let gy = (gray.get_pixel(x, y + 1)[0] as i32 - gray.get_pixel(x, y - 1)[0] as i32).abs();
+            let grad = (gx + gy) as f64;
+            let x_prior = 1.0 + 0.15 * (-((nx - 0.50).powi(2)) / 0.18).exp();
+            let weight = grad * x_prior * y_prior;
+            sum_w += weight;
+            sum_x += weight * nx;
+            sum_y += weight * ny;
+        }
+    }
+    if sum_w <= 1e-6 {
+        return (0.5, 0.5);
+    }
+    let fx = (sum_x / sum_w).clamp(0.15, 0.85) as f32;
+    let fy = (sum_y / sum_w).clamp(0.15, 0.85) as f32;
+    (fx, fy)
 }
 
 /// Validate visual dimensions and compact PNGs into JPEG (q82) while keeping WebP/JPEG compact.
@@ -2435,6 +2743,258 @@ mod tests {
             err.contains("exceed safe bounds"),
             "expected pre-decode dimension rejection, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn system2_sound_author_plans_fictional_vs_wide_portrait_framing() {
+        let dir = tempdir().unwrap();
+        let catalog = Arc::new(SoundsCatalog::empty());
+        let index = Arc::new(PackIndex::open_in_memory().unwrap());
+        let sessions = Arc::new(SessionManager::default());
+        let jobs = Arc::new(JobRegistry::new());
+        let system2 = Arc::new(System2Router::with_providers(
+            vec![Arc::new(crate::system2::FixtureSystem2Provider::with_id_and_roles(
+                "fixture-sound-author",
+                vec![System2Role::SoundAuthor],
+            ))],
+            2,
+            10,
+        ));
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                dir.path().join("packs"),
+                None,
+                PackBudget::default(),
+                Arc::new(FixtureVisualProvider::default()),
+                Arc::new(FixtureAudioProvider::default()),
+                catalog.clone(),
+                index.clone(),
+                sessions,
+                jobs,
+            )
+            .unwrap()
+            .with_system2(Some(system2)),
+        );
+
+        let rec = pipeline
+            .create_and_wait("grand piano", None, false)
+            .await
+            .unwrap();
+        assert!(matches!(rec.state, CreateJobState::Installed), "{rec:?}");
+        let pack_id = rec.pack_id.unwrap();
+        let entry = catalog.get_pack(&pack_id).unwrap();
+        assert_eq!(entry.images[0].portrait_mode, "matte");
+        assert!((0.0..=1.0).contains(&entry.images[0].focal_x));
+        assert!((0.0..=1.0).contains(&entry.images[0].focal_y));
+
+        // Verify pack.toml persisted portrait_mode & focal coordinates cleanly on disk.
+        let reloaded = SoundPackEntry::from_pack_dir(&dir.path().join("packs").join(&pack_id)).unwrap();
+        assert_eq!(reloaded.images[0].portrait_mode, "matte");
+        let pres = catalog.play_pack_entry(99, reloaded);
+        assert_eq!(pres.portrait_mode, "matte");
+
+        // Verify per-photo `variant_label` sub-naming round-trips across play and `different`.
+        let mut dog_pack = SoundPackEntry {
+            id: "dog".into(),
+            subject: "dog".into(),
+            title: "Dog".into(),
+            titles: BTreeMap::from([("en".into(), "Dog".into()), ("he".into(), "כלב".into())]),
+            qualifier: None,
+            generated: false,
+            pinned: true,
+            visual_path: "packs/dog/photo_1.webp".into(),
+            images: vec![
+                SoundImage {
+                    variant_label: Some("Golden Retriever".into()),
+                    ..SoundImage::new("dog-img-1", "packs/dog/photo_1.webp")
+                },
+                SoundImage {
+                    variant_label: Some("Border Collie".into()),
+                    ..SoundImage::new("dog-img-2", "packs/dog/photo_2.webp")
+                },
+            ],
+            takes: vec![
+                SoundTake::new("dog-take-1", "packs/dog/take_1.ogg"),
+                SoundTake::new("dog-take-2", "packs/dog/take_2.ogg"),
+            ],
+        };
+        dog_pack.images[0].normalize_framing();
+        catalog.register_pack(dog_pack.clone());
+        let p1 = catalog.play_pack_entry(100, dog_pack);
+        assert_eq!(p1.variant_label.as_deref(), Some("Golden Retriever"));
+        let (p2, needs_create) = catalog.different(101).unwrap();
+        assert!(!needs_create);
+        assert_eq!(p2.variant_label.as_deref(), Some("Border Collie"));
+    }
+
+    #[tokio::test]
+    async fn system2_sound_author_handles_hebrew_subject_with_ascii_canonical_id_and_spoken_languages() {
+        let dir = tempdir().unwrap();
+        let catalog = Arc::new(SoundsCatalog::empty());
+        let index = Arc::new(PackIndex::open_in_memory().unwrap());
+        let sessions = Arc::new(SessionManager::default());
+        let jobs = Arc::new(JobRegistry::new());
+        let system2 = Arc::new(System2Router::with_providers(
+            vec![Arc::new(crate::system2::FixtureSystem2Provider::with_id_and_roles(
+                "fixture-sound-author",
+                vec![System2Role::SoundAuthor],
+            ))],
+            2,
+            10,
+        ));
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                dir.path().join("packs"),
+                None,
+                PackBudget::default(),
+                Arc::new(FixtureVisualProvider::default()),
+                Arc::new(FixtureAudioProvider::default()),
+                catalog.clone(),
+                index.clone(),
+                sessions,
+                jobs,
+            )
+            .unwrap()
+            .with_system2(Some(system2)),
+        );
+
+        let rec = pipeline
+            .create_and_wait_with_metadata(
+                "טובה",
+                None,
+                false,
+                CreatePackMetadata {
+                    lang: Some("he".into()),
+                    spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(rec.state, CreateJobState::Installed), "{rec:?}");
+        assert_eq!(rec.pack_id.as_deref(), Some("tuba"));
+        // Exact FTS5 lookup works immediately in Hebrew, Russian, and English!
+        assert_eq!(index.resolve_for_play("טובה", None).unwrap().unwrap().canonical_id, "tuba");
+        assert_eq!(index.resolve_for_play("туба", None).unwrap().unwrap().canonical_id, "tuba");
+        assert_eq!(index.resolve_for_play("tuba", None).unwrap().unwrap().canonical_id, "tuba");
+        let ready = pipeline.pop_ready_event().unwrap();
+        assert_eq!(ready.announcement("he"), "היי, הצליל של טובה מוכן!");
+        assert_eq!(ready.announcement("ru"), "Эй, звук «Туба» готов!");
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live Gemini + Wikimedia/Openverse/Fal cloud APIs when GEMINI_API_KEY is set"]
+    async fn live_system2_sound_author_creates_real_packs_when_env_configured() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let gemini_key = std::env::var("GEMINI_API_KEY")
+            .expect("GEMINI_API_KEY must be set for live System 2 eval");
+        assert!(!gemini_key.trim().is_empty());
+        let model = std::env::var("QUACK_SYSTEM2_GEMINI_MODEL")
+            .unwrap_or_else(|_| "gemini-3.5-flash-lite".into());
+        let out_dir = PathBuf::from(
+            std::env::var("QUACK_LIVE_SOUNDS_EVAL_OUT")
+                .unwrap_or_else(|_| "/tmp/quack-sounds-audit/live-s2-packs".into()),
+        );
+        if out_dir.exists() {
+            std::fs::remove_dir_all(&out_dir).unwrap();
+        }
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let cfg = crate::system2::System2Config {
+            enabled: true,
+            max_concurrent_jobs: 2,
+            default_timeout_secs: 30,
+            sources: vec![crate::system2::System2SourceConfig {
+                id: "gemini-live-sound-author".into(),
+                kind: "gemini".into(),
+                model,
+                base_url: None,
+                api_key_env: Some("GEMINI_API_KEY".into()),
+                roles: vec![System2Role::SoundAuthor, System2Role::Reasoning],
+                priority: 1,
+                timeout_secs: Some(30),
+                enabled: true,
+                allow_loopback: false,
+            }],
+        };
+        let system2 = Arc::new(System2Router::from_config(&cfg).unwrap());
+        let visual = Arc::new(crate::cloud_media::ChainedVisualProvider::from_env().unwrap());
+        let audio = Arc::new(crate::cloud_media::ChainedAudioProvider::from_env().unwrap());
+        let catalog = Arc::new(SoundsCatalog::empty());
+        let index = Arc::new(PackIndex::open_in_memory().unwrap());
+        let sessions = Arc::new(SessionManager::default());
+        let jobs = Arc::new(JobRegistry::new());
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                out_dir.clone(),
+                None,
+                PackBudget::default(),
+                visual,
+                audio,
+                catalog.clone(),
+                index.clone(),
+                sessions,
+                jobs,
+            )
+            .unwrap()
+            .with_system2(Some(system2)),
+        );
+
+        let raw_list = std::env::var("QUACK_LIVE_SOUNDS_EVAL_SUBJECTS")
+            .unwrap_or_else(|_| "capybara:en,tuba:en,bagpipes:en,dragon:en,טובה:he".into());
+        let mut results = Vec::new();
+        for item in raw_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (subj, lang) = match item.split_once(':') {
+                Some((s, l)) => (s.trim(), l.trim()),
+                None => (item, "en"),
+            };
+            let t0 = std::time::Instant::now();
+            let rec = pipeline
+                .create_and_wait_with_metadata(
+                    subj,
+                    None,
+                    false,
+                    CreatePackMetadata {
+                        lang: Some(lang.into()),
+                        spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let elapsed_ms = t0.elapsed().as_millis();
+            assert!(
+                matches!(rec.state, CreateJobState::Installed),
+                "live System 2 failed for {subj} ({lang}): {rec:?}"
+            );
+            let pack_id = rec.pack_id.clone().unwrap();
+            let entry = catalog.get_pack(&pack_id).unwrap();
+            let exact_hit = index.resolve_for_play(subj, None).unwrap().is_some();
+            assert!(exact_hit, "exact lookup missed for newly created '{subj}' ({pack_id})");
+            let summary = serde_json::json!({
+                "request_subject": subj,
+                "lang": lang,
+                "pack_id": pack_id,
+                "elapsed_ms": elapsed_ms,
+                "titles": entry.titles,
+                "portrait_mode": entry.images[0].portrait_mode,
+                "focal_x": entry.images[0].focal_x,
+                "focal_y": entry.images[0].focal_y,
+                "visual_generated": entry.images[0].generated,
+                "visual_provenance": entry.images[0].provenance,
+                "audio_generated": entry.takes[0].generated,
+                "audio_provenance": entry.takes[0].provenance,
+                "audio_duration_ms": entry.takes[0].duration_ms,
+                "exact_hit_after_install": exact_hit,
+            });
+            println!("LIVE_S2_PACK_JSON: {}", summary);
+            results.push(summary);
+        }
+        std::fs::write(
+            out_dir.join("live-s2-summary.json"),
+            serde_json::to_vec_pretty(&results).unwrap(),
+        )
+        .unwrap();
     }
 }
 

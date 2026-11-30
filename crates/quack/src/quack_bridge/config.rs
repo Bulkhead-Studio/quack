@@ -157,6 +157,38 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
     ));
     rt_cfg.decisions = decisions;
     rt_cfg.system2_config = cfg.quack.system2.clone();
+    if rt_cfg.system2_config.enabled
+        && rt_cfg.system2_config.sources.is_empty()
+        && std::env::var("GEMINI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        let model = std::env::var("QUACK_SYSTEM2_GEMINI_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
+        rt_cfg.system2_config.sources.push(
+            quack_agent::system2::System2SourceConfig {
+                id: "gemini-env-default".into(),
+                kind: "gemini".into(),
+                model,
+                base_url: None,
+                api_key_env: Some("GEMINI_API_KEY".into()),
+                roles: vec![
+                    quack_agent::system2::System2Role::SoundAuthor,
+                    quack_agent::system2::System2Role::FastTemplate,
+                    quack_agent::system2::System2Role::CreativeCanvas,
+                    quack_agent::system2::System2Role::Repair,
+                    quack_agent::system2::System2Role::Reasoning,
+                ],
+                priority: 100,
+                timeout_secs: Some(25),
+                enabled: true,
+                allow_loopback: false,
+            },
+        );
+    }
     rt_cfg.canvas_dir = Some(cfg.state_dir().join("canvas"));
     rt_cfg.archive_dir =
         (!cfg.quack.archive_dir.trim().is_empty()).then(|| PathBuf::from(&cfg.quack.archive_dir));

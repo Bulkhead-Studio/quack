@@ -1493,8 +1493,36 @@ impl TimerStore {
     }
 }
 
+/// Default normalized focal coordinate (`0.5` = center).
+pub fn default_focal_coord() -> f32 {
+    0.5
+}
+
+/// Default portrait framing mode (`"cover"` = full-bleed focal pan; `"matte"` = full-width hero over ambient backdrop).
+pub fn default_portrait_mode() -> String {
+    "cover".to_string()
+}
+
+/// Normalize a portrait framing mode tag (`"matte"` or `"cover"`).
+pub fn normalize_portrait_mode(mode: &str) -> String {
+    if mode.trim().eq_ignore_ascii_case("matte") {
+        "matte".to_string()
+    } else {
+        "cover".to_string()
+    }
+}
+
+/// Clamp a normalized focal coordinate to `[0.0, 1.0]`, falling back to `0.5` for NaN/Inf.
+pub fn normalize_focal_coord(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
 /// One visual image asset belonging to a Sound Pack (multi-photo support).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoundImage {
     #[serde(default)]
     pub id: String,
@@ -1504,10 +1532,20 @@ pub struct SoundImage {
     pub thumb_path: Option<String>,
     #[serde(default)]
     pub caption: Option<String>,
+    /// Optional short 1–3 word specific breed/species/subtype name for this photo when more
+    /// specific than the pack subject (e.g. `"Golden Retriever"`, `"Barn Owl"`, `"Grand Piano"`).
+    #[serde(default)]
+    pub variant_label: Option<String>,
     #[serde(default)]
     pub generated: bool,
     #[serde(default)]
     pub provenance: Option<String>,
+    #[serde(default = "default_focal_coord")]
+    pub focal_x: f32,
+    #[serde(default = "default_focal_coord")]
+    pub focal_y: f32,
+    #[serde(default = "default_portrait_mode")]
+    pub portrait_mode: String,
 }
 
 impl SoundImage {
@@ -1517,9 +1555,19 @@ impl SoundImage {
             path: path.into(),
             thumb_path: None,
             caption: None,
+            variant_label: None,
             generated: false,
             provenance: None,
+            focal_x: 0.5,
+            focal_y: 0.5,
+            portrait_mode: default_portrait_mode(),
         }
+    }
+
+    pub fn normalize_framing(&mut self) {
+        self.focal_x = normalize_focal_coord(self.focal_x);
+        self.focal_y = normalize_focal_coord(self.focal_y);
+        self.portrait_mode = normalize_portrait_mode(&self.portrait_mode);
     }
 }
 
@@ -1789,6 +1837,7 @@ impl SoundPackEntry {
                         .thumb_path
                         .and_then(|tp| resolve_rel(&tp))
                         .or_else(|| (idx == 0).then(|| top_thumb.clone()).flatten());
+                    img.normalize_framing();
                     Some(img)
                 })
                 .collect();
@@ -2113,6 +2162,9 @@ pub struct ActiveSoundPresentation {
     /// NEVER raw `take_id` like `"duck-take-1"` or `"lion-take-1"`).
     #[serde(default)]
     pub subtitle: String,
+    /// Optional specific breed/species/subtype for the active photo (e.g. `"Labrador"`, `"Barn Owl"`).
+    #[serde(default)]
+    pub variant_label: Option<String>,
     pub take_id: String,
     pub take_index: usize,
     #[serde(default)]
@@ -2120,6 +2172,12 @@ pub struct ActiveSoundPresentation {
     #[serde(default)]
     pub audio_path: String,
     pub visual_path: String,
+    #[serde(default = "default_focal_coord")]
+    pub focal_x: f32,
+    #[serde(default = "default_focal_coord")]
+    pub focal_y: f32,
+    #[serde(default = "default_portrait_mode")]
+    pub portrait_mode: String,
     #[serde(default)]
     pub image_index: usize,
     #[serde(default)]
@@ -2432,6 +2490,23 @@ impl SoundsCatalog {
             parent_surface.trim().to_string()
         };
 
+        let (focal_x, focal_y, portrait_mode, variant_label) = pack
+            .images
+            .first()
+            .map(|img| {
+                (
+                    normalize_focal_coord(img.focal_x),
+                    normalize_focal_coord(img.focal_y),
+                    normalize_portrait_mode(&img.portrait_mode),
+                    img.variant_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                )
+            })
+            .unwrap_or_else(|| (0.5, 0.5, default_portrait_mode(), None));
+
         let pres = ActiveSoundPresentation {
             presentation_id,
             pack_id: pack.id,
@@ -2439,11 +2514,15 @@ impl SoundsCatalog {
             title,
             titles: pack.titles,
             subtitle,
+            variant_label,
             take_id,
             take_index: 0,
             take_count,
             audio_path,
             visual_path: visual_path_str,
+            focal_x,
+            focal_y,
+            portrait_mode,
             image_index: 0,
             image_count,
             parent_surface: parent,
@@ -2540,6 +2619,17 @@ impl SoundsCatalog {
         }
         pres.take_count = pack.takes.len().max(1);
         pres.image_count = pack.images.len().max(1);
+        if let Some(img) = pack.images.get(pres.image_index) {
+            pres.focal_x = normalize_focal_coord(img.focal_x);
+            pres.focal_y = normalize_focal_coord(img.focal_y);
+            pres.portrait_mode = normalize_portrait_mode(&img.portrait_mode);
+            pres.variant_label = img
+                .variant_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+        }
         pres.title = pack.title_for_lang(lang);
         pres.titles = pack.titles.clone();
         pres.presentation_id = next_presentation_id(pres.presentation_id, presentation_id);

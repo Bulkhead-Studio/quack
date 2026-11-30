@@ -723,6 +723,9 @@ export component CompanionWindow inherits Window {
     in property <bool> sounds-generated: false;
     in property <bool> sounds-pinned: false;
     in property <string> sounds-toast: "";
+    in property <float> sounds-focal-x: 0.5;
+    in property <float> sounds-focal-y: 0.5;
+    in property <string> sounds-portrait-mode: "cover";
     in-out property <bool> sounds-controls-visible: false;
     callback sounds-again();
     callback sounds-different();
@@ -4030,6 +4033,9 @@ export component CompanionWindow inherits Window {
         generated: root.sounds-generated;
         pinned: root.sounds-pinned;
         toast: root.sounds-toast;
+        focal-x: root.sounds-focal-x;
+        focal-y: root.sounds-focal-y;
+        portrait-mode: root.sounds-portrait-mode;
         controls-visible <=> root.sounds-controls-visible;
         still: root.is-night || root.still;
         again => {

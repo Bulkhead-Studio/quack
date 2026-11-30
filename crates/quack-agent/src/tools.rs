@@ -760,6 +760,10 @@ impl QuackRuntime {
         let audio_provider = cfg
             .audio_provider
             .unwrap_or_else(|| Arc::new(FixtureAudioProvider::default()));
+        let system2 = Arc::new(
+            System2Router::from_config(&cfg.system2_config)
+                .unwrap_or_else(|_| System2Router::with_providers(Vec::new(), 2, 25)),
+        );
         let sounds_pipeline = Arc::new(
             SoundsPipeline::new(
                 packs_root.clone(),
@@ -772,7 +776,8 @@ impl QuackRuntime {
                 sessions.clone(),
                 jobs.clone(),
             )?
-            .with_decisions(cfg.decisions),
+            .with_decisions(cfg.decisions)
+            .with_system2(Some(Arc::clone(&system2))),
         );
         if cfg.strict_disk_packs {
             let _ = pack_index.sync_disk_packs(&packs_root, &sounds);
@@ -842,10 +847,6 @@ impl QuackRuntime {
 
         let plugins = build_policy_manager(safety.clone(), traces.clone());
         let camera_aggregator = Arc::new(std::sync::RwLock::new(None));
-        let system2 = Arc::new(
-            System2Router::from_config(&cfg.system2_config)
-                .unwrap_or_else(|_| System2Router::with_providers(Vec::new(), 2, 25)),
-        );
         let voice_inbox = Arc::new(VoiceInbox::new());
         let canvas_packs_dir = cfg
             .canvas_dir
@@ -2655,6 +2656,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 false,
                                 CreatePackMetadata {
                                     lang: Some(lang),
+                                    spoken_languages: c.locale().spoken_languages,
                                     ..Default::default()
                                 },
                             )
@@ -2664,10 +2666,21 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         None
                     };
 
+                    // Pure LLM-first similarity: supply authoritative installed pack IDs (zero engineered similarity algorithm).
+                    let mut available_packs: Vec<String> = c
+                        .sounds
+                        .list_packs()
+                        .into_iter()
+                        .map(|p| p.id)
+                        .collect();
+                    available_packs.sort();
+                    available_packs.dedup();
+                    available_packs.truncate(300);
+
                     let hint = if create_job.is_some() {
-                        "The generation job is already queued. Acknowledge it once."
+                        "Exact subject not installed; background creation is already queued in create_job. Review available_packs: if one is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain why that installed pack is similar, and call sounds(action=\"play\") for it; otherwise say sit tight while you create it and you'll tell them when it's done."
                     } else {
-                        "Call sounds.create with localized titles and aliases before acknowledging generation."
+                        "Exact subject not installed. Call sounds.create before acknowledging generation; optionally pick a genuinely similar pack from available_packs and explain why."
                     };
                     Ok(json!({
                         "status": "cache_miss",
@@ -2678,6 +2691,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "qualifier": qualifier,
                         "presentation_id": presentation_id,
                         "create_job": create_job,
+                        "available_packs": available_packs,
                         "hint": hint
                     }))
                 }
@@ -3287,6 +3301,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         titles,
                         aliases,
                         lang,
+                        spoken_languages: c.locale().spoken_languages,
                         add_take,
                         ready_preference,
                     };
@@ -8708,5 +8723,33 @@ mod tests {
         assert!(rt.ctx.weather.home_override().is_none());
         assert!(rt.ctx.settings.get().weather_latitude.is_none());
         assert_eq!(rt.ctx.weather.active_view_snapshot().unwrap().location, "Home");
+    }
+
+    #[tokio::test]
+    async fn sounds_play_cache_miss_exposes_available_packs_for_llm_judgment_without_substitution() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds",
+                json!({ "action": "play", "subject": "capybara", "lang": "he" }),
+            )
+            .await;
+        assert!(res.ok, "{:?}", res.output);
+        assert_eq!(res.output["status"], "cache_miss");
+        assert!(res.output["create_job"].is_object());
+        let avail: Vec<&str> = res.output["available_packs"]
+            .as_array()
+            .expect("available_packs array on cache_miss")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(avail.contains(&"duck"), "expected duck in {avail:?}");
+        assert!(avail.contains(&"lion"), "expected lion in {avail:?}");
+        assert!(
+            rt.ctx.sounds.active().is_none(),
+            "cache_miss must never silently substitute an active sound"
+        );
     }
 }

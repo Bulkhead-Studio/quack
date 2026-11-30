@@ -32,20 +32,39 @@ use serde_json::{Value, json};
 
 use crate::decisions::{DecisionChoice, DecisionRequest, DecisionSelector};
 use crate::sounds_pipeline::{
-    AudioAsset, AudioProvider, VisualAsset, VisualProvider, encode_pcm16_wav, validate_audio_bytes,
-    validate_visual_bytes,
+    AudioAsset, AudioProvider, MIN_VISUAL_HEIGHT, MIN_VISUAL_WIDTH, MediaFetchHint, VisualAsset,
+    VisualProvider, encode_pcm16_wav, validate_audio_bytes, validate_visual_bytes,
 };
 use crate::voice::ensure_rustls_crypto_provider;
 
-pub const DEFAULT_CLOUD_MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_CLOUD_MEDIA_TIMEOUT: Duration = Duration::from_secs(45);
 pub const MAX_VISUAL_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 pub const MAX_AUDIO_BODY_BYTES: usize = 6 * 1024 * 1024; // 6 MiB
 pub const DEFAULT_WIKIMEDIA_API_ENDPOINT: &str = "https://commons.wikimedia.org/w/api.php";
 pub const DEFAULT_INATURALIST_TAXA_ENDPOINT: &str = "https://api.inaturalist.org/v1/taxa";
+pub const DEFAULT_OPENVERSE_AUDIO_ENDPOINT: &str = "https://api.openverse.org/v1/audio/";
 pub const DEFAULT_FREESOUND_SEARCH_ENDPOINT: &str = "https://freesound.org/apiv2/search/text/";
 pub const DEFAULT_ELEVENLABS_SFX_ENDPOINT: &str = "https://api.elevenlabs.io/v1/sound-generation";
+pub const DEFAULT_FAL_SFX_ENDPOINT: &str = "https://fal.run/fal-ai/elevenlabs/sound-effects/v3";
 pub const DEFAULT_GEMINI_IMAGEN_MODEL: &str = "imagen-3.0-generate-002";
+pub const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-nano-banana-2.1";
 const QUACK_MEDIA_USER_AGENT: &str = "ProjectQuack/1.0 (https://github.com/Guydada/quack)";
+
+const BAD_WIKIMEDIA_VISUAL_TERMS: &[&str] = &[
+    "diagram", "illustration", "drawing", "sketch", "cartoon", "logo", "symbol",
+    "map", "chart", "disassembled", "parts", "exploded", "player", "playing",
+    "musician", "singer", "performing", "concert", "museum", "statue", "toy",
+    "plush", "skeleton", "skull", "dead", "carcass", "injured", "quills",
+    "sign", "poster", "stamp", "coin", "sheet music", "mower", "lawnmower",
+    "towel", "case", "repair",
+];
+
+const BAD_AUDIO_TERMS: &[&str] = &[
+    "ll-q", "pronunciation", "spoken", "wiktionary", "wikipedia", "speech",
+    "interview", "podcast", "lecture", "imitation", "impression", "human",
+    "voice", "vocal", "mouth", "beatbox", "dubstep", "remix", "karaoke",
+    "lyrics", "sine wave", "test tone",
+];
 
 /// Visual backend configuration for `HttpVisualProvider`.
 #[derive(Clone)]
@@ -60,6 +79,12 @@ pub enum VisualBackend {
     WikimediaSearch { endpoint: String },
     /// iNaturalist real wildlife/nature photo lookup (`/v1/taxa`).
     INaturalistSearch { endpoint: String },
+    /// POST Gemini `:generateContent` image generation (`responseModalities: ["IMAGE"]`).
+    GeminiGenerateImage {
+        endpoint: String,
+        api_key: String,
+        model: String,
+    },
     /// POST Gemini Imagen `:predict` endpoint with `x-goog-api-key`.
     GeminiImagen {
         endpoint: String,
@@ -93,6 +118,14 @@ impl fmt::Debug for VisualBackend {
             Self::INaturalistSearch { endpoint } => f
                 .debug_struct("INaturalistSearch")
                 .field("endpoint", endpoint)
+                .finish(),
+            Self::GeminiGenerateImage {
+                endpoint, model, ..
+            } => f
+                .debug_struct("GeminiGenerateImage")
+                .field("endpoint", endpoint)
+                .field("model", model)
+                .field("api_key", &"<redacted>")
                 .finish(),
             Self::GeminiImagen {
                 endpoint, model, ..
@@ -223,6 +256,30 @@ impl HttpVisualProvider {
         )
     }
 
+    pub fn gemini_generate_image(
+        api_key: impl Into<String>,
+        model: Option<&str>,
+    ) -> Result<Self, String> {
+        let m = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_GEMINI_IMAGE_MODEL)
+            .to_string();
+        let endpoint = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+        );
+        Self::new(
+            VisualBackend::GeminiGenerateImage {
+                endpoint,
+                api_key: api_key.into(),
+                model: m,
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
     pub fn gemini_imagen(api_key: impl Into<String>, model: Option<&str>) -> Result<Self, String> {
         let m = model
             .map(str::trim)
@@ -256,15 +313,27 @@ impl HttpVisualProvider {
     }
 }
 
-#[async_trait]
-impl VisualProvider for HttpVisualProvider {
-    async fn fetch_visual(
+impl HttpVisualProvider {
+    async fn fetch_visual_inner(
         &self,
         subject: &str,
         qualifier: Option<&str>,
+        hint: &MediaFetchHint,
     ) -> Result<VisualAsset, String> {
         self.check_cancelled()?;
-        let prompt = build_visual_prompt(subject, qualifier);
+        let prompt = hint
+            .generation_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| build_visual_prompt(subject, qualifier));
+        let search_subject = hint
+            .search_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(subject);
 
         match &self.backend {
             VisualBackend::DirectUrl {
@@ -321,9 +390,13 @@ impl VisualProvider for HttpVisualProvider {
                 })
             }
             VisualBackend::WikimediaSearch { endpoint } => {
-                let query = match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
-                    Some(q) => format!("{subject} {q} filetype:bitmap"),
-                    None => format!("{subject} filetype:bitmap"),
+                let query = if hint.search_query.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    format!("{search_subject} filetype:bitmap")
+                } else {
+                    match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
+                        Some(q) => format!("{subject} {q} filetype:bitmap"),
+                        None => format!("{subject} filetype:bitmap"),
+                    }
                 };
                 let resp = self
                     .client
@@ -333,7 +406,7 @@ impl VisualProvider for HttpVisualProvider {
                         ("generator", "search"),
                         ("gsrnamespace", "6"),
                         ("gsrsearch", query.as_str()),
-                        ("gsrlimit", "8"),
+                        ("gsrlimit", "12"),
                         ("prop", "imageinfo"),
                         ("iiprop", "url|size|mime"),
                         ("format", "json"),
@@ -361,6 +434,7 @@ impl VisualProvider for HttpVisualProvider {
                 }
                 let bytes =
                     read_bounded_body(img_resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
+                reject_line_art_or_white_cutout(&bytes)?;
                 Ok(VisualAsset {
                     extension: detect_image_extension(&bytes).to_string(),
                     bytes,
@@ -404,6 +478,61 @@ impl VisualProvider for HttpVisualProvider {
                     bytes,
                     generated: false,
                     provenance: format!("inaturalist:{url}"),
+                })
+            }
+            VisualBackend::GeminiGenerateImage {
+                endpoint,
+                api_key,
+                model,
+            } => {
+                let payload = json!({
+                    "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+                    "generationConfig": {
+                        "responseModalities": ["IMAGE"],
+                        "imageConfig": { "aspectRatio": "16:9" }
+                    }
+                });
+                let resp = self
+                    .client
+                    .post(endpoint)
+                    .header("x-goog-api-key", api_key)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Gemini Image HTTP error: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("Gemini Image HTTP status {}", resp.status()));
+                }
+                let body =
+                    read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
+                let v: Value = serde_json::from_slice(&body)
+                    .map_err(|e| format!("Gemini Image JSON decode: {e}"))?;
+                let b64 = v
+                    .pointer("/candidates/0/content/parts")
+                    .and_then(Value::as_array)
+                    .and_then(|parts| {
+                        parts.iter().find_map(|p| {
+                            p.pointer("/inlineData/data")
+                                .or_else(|| p.pointer("/inline_data/data"))
+                                .and_then(Value::as_str)
+                        })
+                    })
+                    .ok_or_else(|| "Gemini Image response missing inlineData.data".to_string())?;
+                let raw_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("Gemini Image base64 decode: {e}"))?;
+                if raw_bytes.len() > self.max_bytes {
+                    return Err(format!(
+                        "Gemini Image decoded image exceeds {} bytes cap",
+                        self.max_bytes
+                    ));
+                }
+                let bytes = normalize_generated_landscape_16_10(&raw_bytes)?;
+                Ok(VisualAsset {
+                    extension: "jpg".into(),
+                    bytes,
+                    generated: true,
+                    provenance: format!("gemini-image:{model}"),
                 })
             }
             VisualBackend::GeminiImagen {
@@ -498,6 +627,31 @@ impl VisualProvider for HttpVisualProvider {
     }
 }
 
+#[async_trait]
+impl VisualProvider for HttpVisualProvider {
+    async fn fetch_visual(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<VisualAsset, String> {
+        self.fetch_visual_inner(subject, qualifier, &MediaFetchHint::default())
+            .await
+    }
+
+    async fn fetch_visual_planned(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        hint: &MediaFetchHint,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<VisualAsset, String> {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        self.fetch_visual_inner(subject, qualifier, hint).await
+    }
+}
+
 /// Audio backend configuration for `HttpAudioProvider`.
 #[derive(Clone)]
 pub enum AudioBackend {
@@ -507,6 +661,8 @@ pub enum AudioBackend {
         api_key: Option<String>,
         generated: bool,
     },
+    /// Keyless Openverse open-licensed audio search (indexes Freesound OGG/WAV recordings).
+    OpenverseAudioSearch { endpoint: String },
     /// Freesound.org API v2 real field-recording lookup (`Authorization: Token <api_key>`).
     FreesoundSearch { endpoint: String, api_key: String },
     /// Wikimedia Commons real Ogg/WAV field-recording search (`action=query&generator=search`).
@@ -537,6 +693,10 @@ impl fmt::Debug for AudioBackend {
                 .debug_struct("DirectUrl")
                 .field("endpoint", endpoint)
                 .field("generated", generated)
+                .finish(),
+            Self::OpenverseAudioSearch { endpoint } => f
+                .debug_struct("OpenverseAudioSearch")
+                .field("endpoint", endpoint)
                 .finish(),
             Self::FreesoundSearch { endpoint, .. } => f
                 .debug_struct("FreesoundSearch")
@@ -612,6 +772,17 @@ impl HttpAudioProvider {
         )
     }
 
+    pub fn openverse_audio_default() -> Result<Self, String> {
+        Self::new(
+            AudioBackend::OpenverseAudioSearch {
+                endpoint: DEFAULT_OPENVERSE_AUDIO_ENDPOINT.to_string(),
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
     pub fn freesound(api_key: impl Into<String>) -> Result<Self, String> {
         Self::new(
             AudioBackend::FreesoundSearch {
@@ -660,15 +831,27 @@ impl HttpAudioProvider {
     }
 }
 
-#[async_trait]
-impl AudioProvider for HttpAudioProvider {
-    async fn fetch_audio(
+impl HttpAudioProvider {
+    async fn fetch_audio_inner(
         &self,
         subject: &str,
         qualifier: Option<&str>,
+        hint: &MediaFetchHint,
     ) -> Result<AudioAsset, String> {
         self.check_cancelled()?;
-        let prompt = build_audio_prompt(subject, qualifier);
+        let prompt = hint
+            .generation_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| build_audio_prompt(subject, qualifier));
+        let search_subject = hint
+            .search_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(subject);
 
         match &self.backend {
             AudioBackend::DirectUrl {
@@ -722,10 +905,64 @@ impl AudioProvider for HttpAudioProvider {
                     provenance: format!("http-direct:{endpoint}"),
                 })
             }
+            AudioBackend::OpenverseAudioSearch { endpoint } => {
+                let query = if hint.search_query.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    search_subject.to_string()
+                } else {
+                    match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
+                        Some(q) => format!("{subject} {q}"),
+                        None => format!("{subject} sound"),
+                    }
+                };
+                let resp = self
+                    .client
+                    .get(endpoint)
+                    .query(&[
+                        ("q", query.as_str()),
+                        ("license_type", "commercial,modification"),
+                        ("mature", "false"),
+                        ("page_size", "12"),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|e| format!("Openverse audio HTTP error: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("Openverse audio HTTP status {}", resp.status()));
+                }
+                let body =
+                    read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await?;
+                let v: Value = serde_json::from_slice(&body)
+                    .map_err(|e| format!("Openverse audio JSON decode: {e}"))?;
+                let audio_url = pick_openverse_audio_url(&v)
+                    .ok_or_else(|| format!("Openverse found no OGG/WAV audio for '{subject}'"))?;
+                let validated = validate_cloud_download_url(&audio_url, cfg!(test))?;
+                let audio_resp = self
+                    .client
+                    .get(validated)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Openverse audio download error: {e}"))?;
+                if !audio_resp.status().is_success() {
+                    return Err(format!("Openverse audio download HTTP {}", audio_resp.status()));
+                }
+                let bytes = normalize_wav_to_pcm16_clickfree(
+                    read_bounded_body(audio_resp, self.max_bytes, self.cancel_flag.as_deref())
+                        .await?,
+                )?;
+                Ok(AudioAsset {
+                    bytes,
+                    generated: false,
+                    provenance: format!("openverse:{audio_url}"),
+                })
+            }
             AudioBackend::FreesoundSearch { endpoint, api_key } => {
-                let query = match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
-                    Some(q) => format!("{subject} {q}"),
-                    None => subject.to_string(),
+                let query = if hint.search_query.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    search_subject.to_string()
+                } else {
+                    match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
+                        Some(q) => format!("{subject} {q}"),
+                        None => subject.to_string(),
+                    }
                 };
                 let resp = self
                     .client
@@ -768,9 +1005,13 @@ impl AudioProvider for HttpAudioProvider {
                 })
             }
             AudioBackend::WikimediaAudioSearch { endpoint } => {
-                let query = match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
-                    Some(q) => format!("{subject} {q} filetype:audio"),
-                    None => format!("{subject} sound OR call filetype:audio"),
+                let query = if hint.search_query.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    format!("{search_subject} filetype:audio")
+                } else {
+                    match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
+                        Some(q) => format!("{subject} {q} filetype:audio"),
+                        None => format!("{subject} sound OR call filetype:audio"),
+                    }
                 };
                 let resp = self
                     .client
@@ -780,7 +1021,7 @@ impl AudioProvider for HttpAudioProvider {
                         ("generator", "search"),
                         ("gsrnamespace", "6"),
                         ("gsrsearch", query.as_str()),
-                        ("gsrlimit", "8"),
+                        ("gsrlimit", "10"),
                         ("prop", "imageinfo"),
                         ("iiprop", "url|mime|size"),
                         ("format", "json"),
@@ -806,9 +1047,10 @@ impl AudioProvider for HttpAudioProvider {
                 if !audio_resp.status().is_success() {
                     return Err(format!("Wikimedia audio download HTTP {}", audio_resp.status()));
                 }
-                let bytes =
+                let bytes = normalize_wav_to_pcm16_clickfree(
                     read_bounded_body(audio_resp, self.max_bytes, self.cancel_flag.as_deref())
-                        .await?;
+                        .await?,
+                )?;
                 Ok(AudioAsset {
                     bytes,
                     generated: false,
@@ -845,7 +1087,9 @@ impl AudioProvider for HttpAudioProvider {
                 }
                 let raw =
                     read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
-                let bytes = wrap_pcm16_as_wav_if_needed(raw, sample_rate)?;
+                let bytes = normalize_wav_to_pcm16_clickfree(
+                    wrap_pcm16_as_wav_if_needed(raw, sample_rate)?,
+                )?;
                 Ok(AudioAsset {
                     bytes,
                     generated: true,
@@ -857,10 +1101,7 @@ impl AudioProvider for HttpAudioProvider {
                 api_key,
                 duration_seconds,
             } => {
-                let payload = json!({
-                    "prompt": prompt,
-                    "duration": duration_seconds.clamp(0.5, 10.0)
-                });
+                let payload = build_fal_sfx_payload(endpoint, &prompt, *duration_seconds);
                 let resp = self
                     .client
                     .post(endpoint)
@@ -870,7 +1111,10 @@ impl AudioProvider for HttpAudioProvider {
                     .await
                     .map_err(|e| format!("fal.ai SFX HTTP error: {e}"))?;
                 if !resp.status().is_success() {
-                    return Err(format!("fal.ai SFX HTTP status {}", resp.status()));
+                    let status = resp.status();
+                    let err_txt = resp.text().await.unwrap_or_default();
+                    let brief: String = err_txt.chars().take(200).collect();
+                    return Err(format!("fal.ai SFX HTTP status {status}: {brief}"));
                 }
                 let content_type = resp
                     .headers()
@@ -880,7 +1124,7 @@ impl AudioProvider for HttpAudioProvider {
                     .to_ascii_lowercase();
                 let body =
                     read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
-                let bytes = if content_type.contains("application/json") {
+                let bytes = normalize_wav_to_pcm16_clickfree(if content_type.contains("application/json") {
                     let v: Value = serde_json::from_slice(&body)
                         .map_err(|e| format!("fal.ai SFX JSON decode: {e}"))?;
                     extract_audio_bytes_from_json(
@@ -892,7 +1136,7 @@ impl AudioProvider for HttpAudioProvider {
                     .await?
                 } else {
                     body
-                };
+                })?;
                 Ok(AudioAsset {
                     bytes,
                     generated: true,
@@ -903,14 +1147,110 @@ impl AudioProvider for HttpAudioProvider {
     }
 }
 
+#[async_trait]
+impl AudioProvider for HttpAudioProvider {
+    async fn fetch_audio(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Result<AudioAsset, String> {
+        self.fetch_audio_inner(subject, qualifier, &MediaFetchHint::default())
+            .await
+    }
+
+    async fn fetch_audio_planned(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        hint: &MediaFetchHint,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<AudioAsset, String> {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        self.fetch_audio_inner(subject, qualifier, hint).await
+    }
+}
+
 fn build_visual_prompt(subject: &str, qualifier: Option<&str>) -> String {
-    match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(q) => format!(
-            "Full-bleed widescreen 16:10 photographic scene of a {subject} {q}, clear centered subject, natural lighting, family-friendly and safe for all ages, no nudity, violence, gore, text, or watermarks"
-        ),
-        None => format!(
-            "Full-bleed widescreen 16:10 photographic scene of a {subject}, clear centered subject, natural lighting, family-friendly and safe for all ages, no nudity, violence, gore, text, or watermarks"
-        ),
+    let scene = match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(q) => format!("{subject} {q}"),
+        None => subject.to_string(),
+    };
+    format!(
+        "Single unbroken edge-to-edge photorealistic National-Geographic-grade widescreen 16:10 photograph of ONE whole intact {scene} in its natural upright orientation inside a rich real-world environment with warm natural lighting and shallow depth of field. Centered composition: place the entire subject cleanly in the center of the frame surrounded on both left and right sides by generous continuous seamless natural background so both landscape and center-cropped portrait keep the whole subject intact without cropping. Kid-recognizable at a single glance, family-safe, NO split panels, NO vertical seam lines, NO black letterbox bars, NEVER a drawing, cartoon, black-and-white engraving, labeled diagram, disassembled parts, upside-down instrument, white studio cutout, text, or watermark"
+    )
+}
+
+/// Reject black-and-white book engravings, labeled line diagrams, and stark white studio cutouts
+/// before installing fallback Wikimedia photos.
+fn reject_line_art_or_white_cutout(bytes: &[u8]) -> Result<(), String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("visual decode for style filter: {e}"))?;
+    let small = img.thumbnail(160, 100).to_rgb8();
+    let (w, h) = (small.width(), small.height());
+    if w == 0 || h == 0 {
+        return Err("empty visual".into());
+    }
+    let mut border_total = 0u32;
+    let mut border_white = 0u32;
+    let mut total = 0u32;
+    let mut near_white = 0u32;
+    let mut low_sat = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let p = small.get_pixel(x, y).0;
+            let max_c = p[0].max(p[1]).max(p[2]);
+            let min_c = p[0].min(p[1]).min(p[2]);
+            let sat = max_c - min_c;
+            let is_white = min_c >= 230 && sat <= 18;
+            total += 1;
+            if is_white {
+                near_white += 1;
+            }
+            if sat <= 18 {
+                low_sat += 1;
+            }
+            if x < 6 || x + 6 >= w || y < 6 || y + 6 >= h {
+                border_total += 1;
+                if is_white {
+                    border_white += 1;
+                }
+            }
+        }
+    }
+    let border_white_ratio = border_white as f32 / border_total.max(1) as f32;
+    let near_white_ratio = near_white as f32 / total.max(1) as f32;
+    let low_sat_ratio = low_sat as f32 / total.max(1) as f32;
+    if border_white_ratio >= 0.55 || (near_white_ratio >= 0.45 && low_sat_ratio >= 0.85) {
+        return Err(format!(
+            "rejected white-cutout or monochrome line-art image (border_white={border_white_ratio:.2}, low_sat={low_sat_ratio:.2})"
+        ));
+    }
+    Ok(())
+}
+
+fn build_fal_sfx_payload(endpoint: &str, prompt: &str, duration_seconds: f32) -> Value {
+    let secs = duration_seconds.clamp(1.0, 10.0);
+    if endpoint.contains("elevenlabs") {
+        json!({
+            "text": prompt,
+            "duration_seconds": secs,
+            "output_format": "pcm_24000"
+        })
+    } else if endpoint.contains("stable-audio") {
+        let secs_int = secs.round().clamp(1.0, 10.0) as u32;
+        json!({
+            "prompt": prompt,
+            "seconds_total": secs_int
+        })
+    } else {
+        let secs_int = secs.round().clamp(1.0, 10.0) as u32;
+        json!({
+            "prompt": prompt,
+            "seconds_total": secs_int,
+            "duration": secs
+        })
     }
 }
 
@@ -1013,6 +1353,7 @@ async fn extract_audio_bytes_from_json(
     }
     if let Some(url) = v
         .pointer("/audio/url")
+        .or_else(|| v.pointer("/audio_file/url"))
         .or_else(|| v.get("audio_url"))
         .or_else(|| v.get("url"))
         .and_then(Value::as_str)
@@ -1076,9 +1417,201 @@ pub fn wrap_pcm16_as_wav_if_needed(raw: Vec<u8>, sample_rate: u32) -> Result<Vec
     Ok(encode_pcm16_wav(&samples, sample_rate.max(8_000), 1))
 }
 
+/// Normalize any RIFF/WAVE payload (16/24/32-bit PCM or 32-bit IEEE float, mono or stereo)
+/// into a compact click-free mono 16-bit PCM WAV (<= 6.0 s, 12 ms fade-in, 25 ms fade-out).
+/// Non-WAV containers (such as Ogg/Opus) are returned unchanged.
+pub fn normalize_wav_to_pcm16_clickfree(raw: Vec<u8>) -> Result<Vec<u8>, String> {
+    if raw.len() < 44 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
+        return Ok(raw);
+    }
+    let mut offset = 12usize;
+    let mut audio_format = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while offset + 8 <= raw.len() {
+        let chunk_id = &raw[offset..offset + 4];
+        let chunk_size =
+            u32::from_le_bytes(raw[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        offset += 8;
+        let end = offset.saturating_add(chunk_size).min(raw.len());
+        if chunk_id == b"fmt " && end - offset >= 16 {
+            audio_format = u16::from_le_bytes(raw[offset..offset + 2].try_into().unwrap());
+            channels = u16::from_le_bytes(raw[offset + 2..offset + 4].try_into().unwrap());
+            sample_rate = u32::from_le_bytes(raw[offset + 4..offset + 8].try_into().unwrap());
+            bits_per_sample = u16::from_le_bytes(raw[offset + 14..offset + 16].try_into().unwrap());
+            if audio_format == 0xFFFE && end - offset >= 26 {
+                audio_format = u16::from_le_bytes(raw[offset + 24..offset + 26].try_into().unwrap());
+            }
+        } else if chunk_id == b"data" {
+            data_slice = Some(&raw[offset..end]);
+        }
+        offset = offset.saturating_add(chunk_size).saturating_add(chunk_size % 2);
+    }
+
+    let Some(data) = data_slice else {
+        return Ok(raw);
+    };
+    if channels == 0 || sample_rate < 8000 {
+        return Ok(raw);
+    }
+    let bytes_per_sample = (bits_per_sample / 8) as usize;
+    let frame_bytes = bytes_per_sample * channels as usize;
+    if frame_bytes == 0 || data.len() < frame_bytes {
+        return Ok(raw);
+    }
+
+    let max_frames = (sample_rate as usize).saturating_mul(6);
+    let total_frames = (data.len() / frame_bytes).min(max_frames);
+    let mut mono = Vec::with_capacity(total_frames);
+
+    for f in 0..total_frames {
+        let mut sum = 0.0f32;
+        for ch in 0..channels as usize {
+            let pos = f * frame_bytes + ch * bytes_per_sample;
+            let sample_f = match (audio_format, bits_per_sample) {
+                (1, 16) => i16::from_le_bytes([data[pos], data[pos + 1]]) as f32 / 32768.0,
+                (1, 24) => {
+                    let sign = if (data[pos + 2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                    let v = i32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], sign]);
+                    v as f32 / 8_388_608.0
+                }
+                (1, 32) => {
+                    let v = i32::from_le_bytes([
+                        data[pos],
+                        data[pos + 1],
+                        data[pos + 2],
+                        data[pos + 3],
+                    ]);
+                    v as f32 / 2_147_483_648.0
+                }
+                (3, 32) => f32::from_le_bytes([
+                    data[pos],
+                    data[pos + 1],
+                    data[pos + 2],
+                    data[pos + 3],
+                ]),
+                _ => return Ok(raw),
+            };
+            sum += sample_f;
+        }
+        mono.push((sum / channels as f32).clamp(-1.0, 1.0));
+    }
+
+    // Gentle loudness leveling: boost quiet generated SFX toward -16 dBFS while capping peaks at -2 dBFS.
+    if !mono.is_empty() {
+        let rms = (mono.iter().map(|&s| s * s).sum::<f32>() / mono.len() as f32).sqrt();
+        let peak = mono.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        if rms > 0.002 && peak > 0.005 {
+            let target_rms = 0.158f32; // ~ -16 dBFS
+            let peak_ceil = 0.794f32; // ~ -2 dBFS
+            let desired_gain = (target_rms / rms).clamp(0.5, 4.0);
+            let safe_gain = desired_gain.min(peak_ceil / peak);
+            if (safe_gain - 1.0).abs() > 0.05 {
+                for s in &mut mono {
+                    *s = (*s * safe_gain).clamp(-1.0, 1.0);
+                }
+            }
+        }
+    }
+
+    // Apply click-free 20 ms cubic ease-in and 25 ms fade-out so even full-scale onset attacks
+    // mathematically stay well under 300 counts in the first 2 ms (0.1^3 * 32767 ~= 33).
+    let fade_in = ((sample_rate as usize * 20) / 1000).min(mono.len());
+    for (i, s) in mono.iter_mut().take(fade_in).enumerate() {
+        let t = if fade_in > 1 {
+            i as f32 / fade_in as f32
+        } else {
+            0.0
+        };
+        *s *= t * t * t;
+    }
+    let fade_out = ((sample_rate as usize * 25) / 1000).min(mono.len());
+    let start_out = mono.len().saturating_sub(fade_out);
+    for (i, s) in mono[start_out..].iter_mut().enumerate() {
+        let gain = if fade_out > 1 {
+            (fade_out - 1 - i) as f32 / fade_out as f32
+        } else {
+            0.0
+        };
+        *s *= gain;
+    }
+
+    let pcm16: Vec<i16> = mono
+        .into_iter()
+        .map(|s| (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+        .collect();
+    Ok(encode_pcm16_wav(&pcm16, sample_rate, 1))
+}
+
+fn normalize_generated_landscape_16_10(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut img = image::load_from_memory(raw_bytes)
+        .map_err(|e| format!("generated image decode: {e}"))?;
+    let (w, h) = (img.width(), img.height());
+    if w < h || w < 640 || h < 360 {
+        return Err(format!("generated image {w}x{h} is not usable landscape"));
+    }
+    // Auto-trim cinematic black letterbox bars (top/bottom rows with mean luma < 12) so every
+    // generated visual renders truly edge-to-edge full bleed on both landscape & portrait screens.
+    let probe = img.to_rgb8();
+    let max_bar = (h / 5) as u32;
+    let is_black_row = |y: u32| -> bool {
+        let mut sum = 0u64;
+        let step = (w / 32).max(1);
+        let mut cnt = 0u64;
+        let mut x = 0;
+        while x < w {
+            let p = probe.get_pixel(x, y).0;
+            sum += p[0] as u64 + p[1] as u64 + p[2] as u64;
+            cnt += 3;
+            x += step;
+        }
+        cnt > 0 && (sum / cnt) < 12
+    };
+    let mut top = 0u32;
+    while top < max_bar && is_black_row(top) {
+        top += 1;
+    }
+    let mut bottom = 0u32;
+    while bottom < max_bar && is_black_row(h - 1 - bottom) {
+        bottom += 1;
+    }
+    if (top > 4 || bottom > 4) && h.saturating_sub(top + bottom) >= 360 {
+        img = img.crop_imm(0, top, w, h - top - bottom);
+    }
+    let rgb = img
+        .resize_to_fill(
+            MIN_VISUAL_WIDTH,
+            MIN_VISUAL_HEIGHT,
+            image::imageops::FilterType::Lanczos3,
+        )
+        .to_rgb8();
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+    enc.encode(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| format!("generated image jpeg encode: {e}"))?;
+    Ok(out)
+}
+
+fn contains_bad_term(text: &str, terms: &[&str]) -> bool {
+    let low = text.to_ascii_lowercase();
+    terms.iter().any(|t| low.contains(t))
+}
+
 fn pick_wikimedia_landscape_image_url(v: &Value) -> Option<String> {
     let pages = v.pointer("/query/pages")?.as_object()?;
     for page in pages.values() {
+        let title = page.get("title").and_then(Value::as_str).unwrap_or("");
+        if contains_bad_term(title, BAD_WIKIMEDIA_VISUAL_TERMS) {
+            continue;
+        }
         let Some(info) = page
             .get("imageinfo")
             .and_then(Value::as_array)
@@ -1107,6 +1640,40 @@ fn pick_wikimedia_landscape_image_url(v: &Value) -> Option<String> {
             && !url.trim().is_empty()
         {
             return Some(url.to_string());
+        }
+    }
+    None
+}
+
+fn pick_openverse_audio_url(v: &Value) -> Option<String> {
+    let results = v.get("results")?.as_array()?;
+    for item in results {
+        let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+        if contains_bad_term(title, BAD_AUDIO_TERMS) {
+            continue;
+        }
+        let dur_ms = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
+        if dur_ms > 0 && !(600..=30_000).contains(&dur_ms) {
+            continue;
+        }
+        if let Some(alts) = item.get("alt_files").and_then(Value::as_array) {
+            for af in alts {
+                if let Some(u) = af.get("url").and_then(Value::as_str) {
+                    let low = u.to_ascii_lowercase();
+                    if low.ends_with(".ogg") || low.ends_with(".oga") || low.ends_with(".wav") {
+                        return Some(u.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(url) = item.get("url").and_then(Value::as_str) {
+            let low = url.to_ascii_lowercase();
+            if low.ends_with(".ogg") || low.ends_with(".oga") || low.ends_with(".wav") {
+                return Some(url.to_string());
+            }
+            if low.contains("cdn.freesound.org/previews/") && low.ends_with(".mp3") {
+                return Some(format!("{}.ogg", &url[..url.len() - 4]));
+            }
         }
     }
     None
@@ -1153,6 +1720,10 @@ fn pick_freesound_ogg_url(v: &Value) -> Option<String> {
 fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64) -> Option<String> {
     let pages = v.pointer("/query/pages")?.as_object()?;
     for page in pages.values() {
+        let title = page.get("title").and_then(Value::as_str).unwrap_or("");
+        if contains_bad_term(title, BAD_AUDIO_TERMS) {
+            continue;
+        }
         let Some(info) = page
             .get("imageinfo")
             .and_then(Value::as_array)
@@ -1213,15 +1784,16 @@ impl ChainedVisualProvider {
             Arc::new(HttpVisualProvider::inaturalist_default()?),
         ));
         if let Some(key) = env_non_empty("QUACK_IMAGEN_API_KEY").or_else(|| env_non_empty("GEMINI_API_KEY")) {
-            let model = env_non_empty("QUACK_IMAGEN_MODEL");
+            let model = env_non_empty("QUACK_GEMINI_IMAGE_MODEL")
+                .or_else(|| env_non_empty("QUACK_IMAGEN_MODEL"));
             chain.push((
-                "gemini-imagen".to_string(),
-                Arc::new(HttpVisualProvider::gemini_imagen(key, model.as_deref())?),
+                "gemini-image".to_string(),
+                Arc::new(HttpVisualProvider::gemini_generate_image(key, model.as_deref())?),
             ));
         }
         if let Some(key) = env_non_empty("OPENAI_API_KEY") {
             let model = env_non_empty("QUACK_OPENAI_IMAGE_MODEL")
-                .unwrap_or_else(|| "gpt-image-1".to_string());
+                .unwrap_or_else(|| "gpt-image-2.6-flare".to_string());
             chain.push((
                 "openai-images".to_string(),
                 Arc::new(HttpVisualProvider::new(
@@ -1266,14 +1838,38 @@ impl VisualProvider for ChainedVisualProvider {
         qualifier: Option<&str>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<VisualAsset, String> {
+        self.fetch_visual_planned(subject, qualifier, &MediaFetchHint::default(), cancelled)
+            .await
+    }
+
+    async fn fetch_visual_planned(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        hint: &MediaFetchHint,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<VisualAsset, String> {
         let mut errors = Vec::new();
         let mut order: Vec<_> = (0..self.providers.len()).collect();
+        if hint.prefer_generated {
+            order.sort_by_key(|&i| {
+                let n = self.providers[i].0.as_str();
+                if matches!(n, "gemini-image" | "gemini-imagen" | "openai-images") {
+                    0
+                } else {
+                    1
+                }
+            });
+        }
         for attempt in 0..order.len() {
             if cancelled() {
                 return Err("cancelled".into());
             }
             let (name, provider) = &self.providers[order[attempt]];
-            let failure = match provider.fetch_visual_for_job(subject, qualifier, cancelled).await {
+            let failure = match provider
+                .fetch_visual_planned(subject, qualifier, hint, cancelled)
+                .await
+            {
                 Ok(asset) => match validate_visual_bytes(&asset.bytes) {
                     Ok(_) => return Ok(asset),
                     Err(err) => {
@@ -1338,6 +1934,10 @@ impl ChainedAudioProvider {
             ));
         }
         chain.push((
+            "openverse-audio".to_string(),
+            Arc::new(HttpAudioProvider::openverse_audio_default()?),
+        ));
+        chain.push((
             "wikimedia-audio".to_string(),
             Arc::new(HttpAudioProvider::wikimedia_audio_default()?),
         ));
@@ -1349,14 +1949,14 @@ impl ChainedAudioProvider {
         }
         if let Some(key) = env_non_empty("FAL_KEY") {
             let endpoint = env_non_empty("QUACK_FAL_SFX_ENDPOINT")
-                .unwrap_or_else(|| "https://fal.run/fal-ai/stable-audio".to_string());
+                .unwrap_or_else(|| DEFAULT_FAL_SFX_ENDPOINT.to_string());
             chain.push((
                 "fal-ai-sfx".to_string(),
                 Arc::new(HttpAudioProvider::new(
                     AudioBackend::FalAiSfx {
                         endpoint,
                         api_key: key,
-                        duration_seconds: 3.0,
+                        duration_seconds: 4.0,
                     },
                     None,
                     None,
@@ -1394,14 +1994,38 @@ impl AudioProvider for ChainedAudioProvider {
         qualifier: Option<&str>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<AudioAsset, String> {
+        self.fetch_audio_planned(subject, qualifier, &MediaFetchHint::default(), cancelled)
+            .await
+    }
+
+    async fn fetch_audio_planned(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        hint: &MediaFetchHint,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<AudioAsset, String> {
         let mut errors = Vec::new();
         let mut order: Vec<_> = (0..self.providers.len()).collect();
+        if hint.prefer_generated {
+            order.sort_by_key(|&i| {
+                let n = self.providers[i].0.as_str();
+                if matches!(n, "elevenlabs-sfx" | "fal-ai-sfx") {
+                    0
+                } else {
+                    1
+                }
+            });
+        }
         for attempt in 0..order.len() {
             if cancelled() {
                 return Err("cancelled".into());
             }
             let (name, provider) = &self.providers[order[attempt]];
-            let failure = match provider.fetch_audio_for_job(subject, qualifier, cancelled).await {
+            let failure = match provider
+                .fetch_audio_planned(subject, qualifier, hint, cancelled)
+                .await
+            {
                 Ok(asset) => match validate_audio_bytes(&asset.bytes) {
                     Ok(_) => return Ok(asset),
                     Err(err) => {
@@ -1472,8 +2096,8 @@ async fn prioritize_recovery<T: ?Sized>(
             let description = match name.as_str() {
                 "wikimedia" => "Search the Wikimedia Commons library for a real photo.",
                 "inaturalist" => "Look for a real wildlife or nature photo on iNaturalist.",
-                "gemini-imagen" | "openai-images" => "Generate a new image from the subject and scene.",
-                "freesound" | "wikimedia-audio" => "Search a library of existing sound recordings.",
+                "gemini-image" | "gemini-imagen" | "openai-images" => "Generate a new image from the subject and scene.",
+                "freesound" | "openverse-audio" | "wikimedia-audio" => "Search a library of existing sound recordings.",
                 "elevenlabs-sfx" | "fal-ai-sfx" => "Synthesize a new sound effect from the subject and scene.",
                 _ => "Use the configured direct media source.",
             };
@@ -1682,6 +2306,76 @@ mod tests {
         assert_eq!(a_asset.provenance, "elevenlabs-sfx");
     }
 
+    #[tokio::test]
+    async fn planned_fetch_prefers_generated_for_fictional_and_filters_bad_wikimedia_titles() {
+        let bad_wiki = json!({
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "File:Trumpet disassembled parts on towel.jpg",
+                        "imageinfo": [{ "mime": "image/jpeg", "width": 1600, "height": 1000, "url": "https://example.org/bad.jpg" }]
+                    },
+                    "2": {
+                        "title": "File:Brass trumpet solo instrument.jpg",
+                        "imageinfo": [{ "mime": "image/jpeg", "width": 1600, "height": 1000, "url": "https://example.org/good.jpg" }]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            pick_wikimedia_landscape_image_url(&bad_wiki).as_deref(),
+            Some("https://example.org/good.jpg")
+        );
+
+        let bad_audio = json!({
+            "results": [
+                { "title": "Human voice cow moo imitation", "duration": 2500, "url": "https://example.org/bad.ogg" },
+                { "title": "Real farm cow moo field recording", "duration": 3100, "url": "https://example.org/good.ogg" }
+            ]
+        });
+        assert_eq!(
+            pick_openverse_audio_url(&bad_audio).as_deref(),
+            Some("https://example.org/good.ogg")
+        );
+
+        struct TagVisual(&'static str, bool);
+        #[async_trait]
+        impl VisualProvider for TagVisual {
+            async fn fetch_visual(&self, _: &str, _: Option<&str>) -> Result<VisualAsset, String> {
+                Ok(VisualAsset {
+                    bytes: crate::sounds_pipeline::encode_solid_jpeg(1280, 800, [40, 50, 60], 80)?,
+                    extension: "jpg".into(),
+                    generated: self.1,
+                    provenance: self.0.into(),
+                })
+            }
+        }
+        let chain = ChainedVisualProvider::new(vec![
+            ("wikimedia".into(), Arc::new(TagVisual("real-wiki", false))),
+            ("gemini-image".into(), Arc::new(TagVisual("gen-gemini", true))),
+        ]);
+        let real = chain
+            .fetch_visual_planned("capybara", None, &MediaFetchHint::default(), &|| false)
+            .await
+            .unwrap();
+        assert_eq!(real.provenance, "real-wiki");
+
+        let fict = chain
+            .fetch_visual_planned(
+                "dragon",
+                None,
+                &MediaFetchHint {
+                    prefer_generated: true,
+                    ..Default::default()
+                },
+                &|| false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fict.provenance, "gen-gemini");
+        assert!(fict.generated);
+    }
+
     #[test]
     fn validate_cloud_download_url_blocks_ssrf_and_allows_public_https() {
         let imds_url = format!("http://{}.{}.{}.{}/latest", 169, 254, 169, 254);
@@ -1711,5 +2405,95 @@ mod tests {
         assert!(validate_cloud_download_url("http://127.0.0.1:8080/mock.png", true).is_ok());
         assert!(validate_cloud_download_url(&imds_url, true).is_err());
         assert!(validate_cloud_download_url("file:///etc/passwd", true).is_err());
+    }
+
+    #[test]
+    fn normalize_wav_to_pcm16_clickfree_converts_float32_and_eliminates_start_click() {
+        // Build a synthetic stereo 32-bit IEEE float WAV starting at full-scale DC (+1.0) click!
+        let sr = 16_000u32;
+        let frames = 1600usize; // 100 ms
+        let mut data = Vec::with_capacity(frames * 8);
+        for _ in 0..frames {
+            let v = 0.9f32.to_le_bytes();
+            data.extend_from_slice(&v);
+            data.extend_from_slice(&v);
+        }
+        let mut wav = Vec::with_capacity(44 + data.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 8).to_le_bytes());
+        wav.extend_from_slice(&8u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+
+        let clean = normalize_wav_to_pcm16_clickfree(wav).unwrap();
+        let info = validate_audio_bytes(&clean).unwrap();
+        assert_eq!(info.format, "wav");
+        assert_eq!(info.channels, 1);
+        assert_eq!(info.sample_rate, sr);
+        // First 2 ms must stay strictly below 300 counts even for a full-scale onset signal.
+        let first_2ms_frames = (sr as usize * 2) / 1000;
+        let first_2ms_peak = clean[44..]
+            .chunks_exact(2)
+            .take(first_2ms_frames)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(i16::from_le_bytes([clean[44], clean[45]]), 0);
+        assert!(
+            first_2ms_peak < 300,
+            "expected click-free onset (<300 counts in first 2 ms), got {first_2ms_peak}"
+        );
+    }
+
+    #[test]
+    fn reject_line_art_or_white_cutout_blocks_engraving_and_passes_natural_scene() {
+        use crate::sounds_pipeline::encode_solid_jpeg;
+
+        let white_cutout = encode_solid_jpeg(1280, 800, [252, 252, 252], 82).unwrap();
+        assert!(reject_line_art_or_white_cutout(&white_cutout).is_err());
+
+        let rich_scene = encode_solid_jpeg(1280, 800, [48, 96, 62], 82).unwrap();
+        assert!(reject_line_art_or_white_cutout(&rich_scene).is_ok());
+    }
+
+    #[test]
+    fn build_fal_sfx_payload_uses_elevenlabs_v3_pcm24k_and_stable_audio_int_seconds() {
+        let el = build_fal_sfx_payload(DEFAULT_FAL_SFX_ENDPOINT, "duck quack", 4.0);
+        assert_eq!(el["text"], "duck quack");
+        assert_eq!(el["output_format"], "pcm_24000");
+        assert_eq!(el["duration_seconds"], 4.0);
+
+        let sa = build_fal_sfx_payload(
+            "https://fal.run/fal-ai/stable-audio-25/text-to-audio",
+            "duck quack",
+            3.5,
+        );
+        assert_eq!(sa["prompt"], "duck quack");
+        assert_eq!(sa["seconds_total"], 4);
+    }
+
+    #[test]
+    fn default_visual_model_and_seamless_prompt_invariants() {
+        assert_eq!(DEFAULT_GEMINI_IMAGE_MODEL, "gemini-nano-banana-2.1");
+        assert_eq!(
+            DEFAULT_FAL_SFX_ENDPOINT,
+            "https://fal.run/fal-ai/elevenlabs/sound-effects/v3"
+        );
+        let prompt = build_visual_prompt("tuba", None);
+        assert!(prompt.contains("NO vertical seam lines"));
+        assert!(prompt.contains("natural upright orientation"));
+        assert!(
+            !prompt.contains('%'),
+            "literal percentage crop zones induce vertical outpaint seams: {prompt}"
+        );
     }
 }

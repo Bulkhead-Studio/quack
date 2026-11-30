@@ -40,6 +40,7 @@ pub enum System2Role {
     Reasoning,
     RigAuthor,
     HomeAutomation,
+    SoundAuthor,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1149,6 +1150,68 @@ impl System2Provider for FixtureSystem2Provider {
                 });
                 (payload.to_string(), Some(payload))
             }
+            System2Role::SoundAuthor => {
+                let raw_subject = req
+                    .prompt
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Subject:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("sound");
+                let low = raw_subject.to_ascii_lowercase();
+                let canonical_id = if raw_subject == "טובה" {
+                    "tuba".to_string()
+                } else {
+                    crate::state::normalize_subject(raw_subject)
+                };
+                let is_fictional = [
+                    "alien", "dragon", "unicorn", "yeti", "ghost", "monster", "spaceship",
+                    "lightsaber", "robot", "dinosaur", "t-rex", "t rex",
+                ]
+                .iter()
+                .any(|kw| low.contains(kw));
+                let portrait_mode = if [
+                    "piano", "airplane", "jet", "train", "whale", "bus", "truck", "ship",
+                    "boat", "helicopter", "tractor", "tuba", "טובה",
+                ]
+                .iter()
+                .any(|kw| low.contains(kw))
+                {
+                    "matte"
+                } else {
+                    "cover"
+                };
+                let payload = if raw_subject == "טובה" {
+                    json!({
+                        "canonical_id": canonical_id,
+                        "is_fictional": false,
+                        "visual_query": "brass tuba musical instrument standalone photograph",
+                        "visual_prompt": "Clean crisp editorial photograph of one whole intact brass tuba on an uncluttered warm stage, centered hero composition, no text or watermarks",
+                        "audio_query": "tuba brass instrument note",
+                        "audio_prompt": "Clear authentic deep brass tuba musical note, no human speech",
+                        "portrait_mode": "matte",
+                        "titles": { "en": "Tuba", "he": "טובה", "ru": "Туба" },
+                        "aliases": { "en": ["tuba"], "he": ["טובה"], "ru": ["туба"] }
+                    })
+                } else {
+                    json!({
+                        "canonical_id": canonical_id,
+                        "is_fictional": is_fictional,
+                        "visual_query": format!("{raw_subject} clean standalone photograph"),
+                        "visual_prompt": if is_fictional {
+                            format!("Clean family-friendly storybook illustration of {raw_subject}, centered hero composition, natural warm lighting, no text or watermarks")
+                        } else {
+                            format!("Clean crisp editorial photograph of {raw_subject} alone in its natural setting, centered hero composition, natural lighting, no people, no text or watermarks")
+                        },
+                        "audio_query": format!("{raw_subject} realistic sound"),
+                        "audio_prompt": format!("Clear authentic standalone sound effect of {raw_subject}, no human speech or narration"),
+                        "portrait_mode": portrait_mode,
+                        "titles": { "en": raw_subject },
+                        "aliases": { "en": [low] }
+                    })
+                };
+                (payload.to_string(), Some(payload))
+            }
         };
 
         Ok(System2Response {
@@ -1217,6 +1280,7 @@ impl System2Router {
                     System2Role::FastTemplate,
                     System2Role::CreativeCanvas,
                     System2Role::Repair,
+                    System2Role::SoundAuthor,
                 ]
             } else {
                 src.roles.clone()
@@ -1360,11 +1424,21 @@ impl System2Router {
             )));
         }
 
-        let matching: Vec<&ProviderSlot> = self
+        let mut matching: Vec<&ProviderSlot> = self
             .slots
             .iter()
             .filter(|s| s.provider.roles().contains(&req.role))
             .collect();
+        if matching.is_empty() && req.role == System2Role::SoundAuthor {
+            matching = self
+                .slots
+                .iter()
+                .filter(|s| {
+                    let r = s.provider.roles();
+                    r.contains(&System2Role::Reasoning) || r.contains(&System2Role::FastTemplate)
+                })
+                .collect();
+        }
         if matching.is_empty() {
             return Err(System2Error::NoProviderForRole(req.role));
         }

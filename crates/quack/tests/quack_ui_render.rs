@@ -453,6 +453,123 @@ fn render_refined_minimal_portrait(w: &impl Screen, out_dir: &Path) {
     clear_legacy_cast(w);
 }
 
+#[test]
+fn render_sounds_portrait_hybrid_framing_and_toast_800x1280() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    }
+    render_sounds_portrait_hybrid_framing(&prepared.screen, &out_dir);
+}
+
+fn render_sounds_portrait_hybrid_framing(w: &impl Screen, out_dir: &Path) {
+    w.set_still(true);
+    w.set_night(false, "", false);
+    w.set_character_visible(false);
+    w.set_page("home");
+    w.set_state("home");
+
+    // Build a 1280x800 landscape image with distinct horizontal regions:
+    // left third = warm coral (235, 95, 70), center third = warm gold (220, 190, 95),
+    // right third = bright teal (60, 195, 225).
+    let mut pix = SharedPixelBuffer::<Rgba8Pixel>::new(1280, 800);
+    for y in 0..800usize {
+        for x in 0..1280usize {
+            let (r, g, b) = if x < 426 {
+                (235, 95, 70)
+            } else if x < 854 {
+                (220, 190, 95)
+            } else {
+                (60, 195, 225)
+            };
+            pix.make_mut_slice()[y * 1280 + x] = Rgba8Pixel::new(r, g, b, 255);
+        }
+    }
+    let wide_img = Image::from_rgba8(pix);
+
+    // 1. Portrait "cover" with focal_x = 0.15 -> crops the left warm-coral zone.
+    w.set_sounds_controls_visible(false);
+    w.set_sounds_framing(0.15, 0.5, "cover");
+    w.set_sounds_fullbleed("Grand Piano", "פסנתר · Пианино", wide_img.clone(), false, "");
+    let cover_left = render_and_save_at_size(
+        w,
+        out_dir,
+        "sounds-portrait-cover-left.png",
+        (800, 1280),
+    );
+    let left_px = pixel_at(&cover_left, 400, 560);
+    assert!(
+        left_px.r > 180 && left_px.b < 110,
+        "focal_x=0.15 cover should frame left coral zone, got {:?}",
+        left_px
+    );
+
+    // 2. Portrait "cover" with focal_x = 0.85 -> pans smoothly to the right teal zone.
+    w.set_sounds_framing(0.85, 0.5, "cover");
+    let cover_right = render_and_save_at_size(
+        w,
+        out_dir,
+        "sounds-portrait-cover-right.png",
+        (800, 1280),
+    );
+    let right_px = pixel_at(&cover_right, 400, 560);
+    assert!(
+        right_px.b > 170 && right_px.r < 110,
+        "focal_x=0.85 cover should frame right teal zone, got {:?}",
+        right_px
+    );
+
+    // 3. Portrait "matte" with active creation toast -> full-width hero shows left, center & right
+    //    without horizontal chopping, top ambient matte stays dimly veiled, and toast pill is visible.
+    w.set_sounds_framing(0.5, 0.5, "matte");
+    w.set_sounds_fullbleed(
+        "Grand Piano",
+        "פסנתר · Пианино",
+        wide_img,
+        false,
+        "Creating Tuba…",
+    );
+    let matte = render_and_save_at_size(
+        w,
+        out_dir,
+        "sounds-portrait-matte-toast.png",
+        (800, 1280),
+    );
+    let hero_left = pixel_at(&matte, 100, 620);
+    let hero_mid = pixel_at(&matte, 400, 620);
+    let hero_right = pixel_at(&matte, 700, 620);
+    assert!(
+        hero_left.r > 180 && hero_left.b < 110,
+        "matte hero must preserve left edge of wide subject, got {:?}",
+        hero_left
+    );
+    assert!(
+        hero_mid.r > 170 && hero_mid.g > 150 && hero_mid.b < 130,
+        "matte hero must preserve center of wide subject, got {:?}",
+        hero_mid
+    );
+    assert!(
+        hero_right.b > 170 && hero_right.r < 110,
+        "matte hero must preserve right edge of wide subject, got {:?}",
+        hero_right
+    );
+    let ambient_top = pixel_at(&matte, 100, 180);
+    assert!(
+        ambient_top.r < 95 && ambient_top.g < 95 && ambient_top.b < 95,
+        "ambient matte above hero must stay dimly veiled, got {:?}",
+        ambient_top
+    );
+    assert!(
+        count_bright_pixels(&matte, 44, 1200, 320, 1248, 150) > 120,
+        "lower-left Creating toast pill must render visibly in portrait matte mode"
+    );
+    w.clear_sounds_fullbleed();
+}
+
 fn load_thumb_320x200(path: &Path) -> Image {
     let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
