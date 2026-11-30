@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
+# SPDX-FileCopyrightText: 2026 Guy Dahan
 [Unit]
 Description=Project Quack camera capture and H.264 RTSP publisher
 After=mediamtx.service quack-camera-gate.service
@@ -7,11 +8,13 @@ Requires=mediamtx.service
 
 [Service]
 Type=simple
-Nice=10
-CPUQuota=200%
+Nice=15
+CPUWeight=20
+CPUQuota=140%
 IOSchedulingClass=best-effort
-IOSchedulingPriority=6
+IOSchedulingPriority=7
 ExecStart=/usr/local/bin/quack-camera-publisher
+ExecStopPost=-/bin/rm -f /run/quack-camera/active-streams
 KillMode=control-group
 TimeoutStopSec=5
 Restart=no
@@ -19,6 +22,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+ReadWritePaths=-/run/quack-camera
 Environment=XDG_CACHE_HOME=/tmp
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

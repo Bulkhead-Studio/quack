@@ -229,6 +229,23 @@ install -D -m 0644 "$REPO_ROOT/packaging/quack.service" \
     "$ROOTFS/usr/share/quack/os/quack.service"
 install -D -m 0644 "$REPO_ROOT/packaging/quack-web.service" \
     "$ROOTFS/usr/share/quack/os/quack-web.service"
+install -D -m 0644 "$REPO_ROOT/packaging/quack.nft" \
+    "$ROOTFS/usr/share/quack/os/quack.nft"
+install -D -m 0755 "$REPO_ROOT/packaging/quack-camera-publisher" \
+    "$ROOTFS/usr/share/quack/os/quack-camera-publisher"
+install -D -m 0755 "$REPO_ROOT/packaging/quack-camera-demand" \
+    "$ROOTFS/usr/share/quack/os/quack-camera-demand"
+install -D -m 0644 "$REPO_ROOT/packaging/quack-camera-publisher.service" \
+    "$ROOTFS/usr/share/quack/os/quack-camera-publisher.service"
+mkdir -p "$ROOTFS/etc/tmpfiles.d" "$ROOTFS/usr/share/quack/os"
+cat > "$ROOTFS/etc/tmpfiles.d/quack-camera.conf" <<'EOF'
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+d /run/quack-camera 0775 root quack -
+EOF
+chmod 0644 "$ROOTFS/etc/tmpfiles.d/quack-camera.conf"
+install -D -m 0644 "$ROOTFS/etc/tmpfiles.d/quack-camera.conf" \
+    "$ROOTFS/usr/share/quack/os/quack-camera.tmpfiles.conf"
 
 # 3. Write QuackOS identity & board metadata
 mkdir -p "$ROOTFS/etc"
@@ -360,6 +377,12 @@ required_files=(
     "$ROOTFS/usr/share/quack/os/quack.service.d/10-quack-turbo.conf"
     "$ROOTFS/usr/share/quack/os/quack.service"
     "$ROOTFS/usr/share/quack/os/quack-web.service"
+    "$ROOTFS/usr/share/quack/os/quack.nft"
+    "$ROOTFS/usr/share/quack/os/quack-camera-publisher"
+    "$ROOTFS/usr/share/quack/os/quack-camera-demand"
+    "$ROOTFS/usr/share/quack/os/quack-camera-publisher.service"
+    "$ROOTFS/etc/tmpfiles.d/quack-camera.conf"
+    "$ROOTFS/usr/share/quack/os/quack-camera.tmpfiles.conf"
     "$ROOTFS/usr/share/quack/os/60-quack-hw-perms.rules"
     "$ROOTFS/usr/share/quack/os/99-quack-wifi-lowlatency.rules"
     "$ROOTFS/usr/share/quack/os/90-quack-usb-nosuspend.conf"

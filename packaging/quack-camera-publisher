@@ -1,19 +1,54 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
+# SPDX-FileCopyrightText: 2026 Guy Dahan
 set -euo pipefail
+
+PRINT_PLAN=0
+for arg in "$@"; do
+  case "$arg" in
+    --print-plan) PRINT_PLAN=1 ;;
+    -h|--help)
+      echo "Usage: quack-camera-publisher [--print-plan]"
+      exit 0
+      ;;
+    *)
+      echo "quack-camera-publisher: unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
 
 SHUTTER_FILE="/run/quack-camera/shutter"
 ORIENTATION_FILE="/run/quack-camera/orientation"
+REFDIR="/run/quack-camera/refs"
+ACTIVE_STREAMS_FILE="/run/quack-camera/active-streams"
 POLICY_FILE="/etc/quack/camera-orientation-policy"
-if [ ! -r "$POLICY_FILE" ] && [ -r /etc/home-companion/camera-orientation-policy ]; then
-  POLICY_FILE="/etc/home-companion/camera-orientation-policy"
+LEGACY_POLICY_FILE="/etc/home-companion/camera-orientation-policy"
+DISABLED_FILE="/var/lib/quack/camera-disabled"
+LEGACY_DISABLED_FILE="/var/lib/home-companion/camera-disabled"
+SKIP_PID_CHECK=0
+
+if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+  SHUTTER_FILE="${QUACK_CAMERA_SHUTTER_FILE:-$SHUTTER_FILE}"
+  ORIENTATION_FILE="${QUACK_CAMERA_ORIENTATION_FILE:-$ORIENTATION_FILE}"
+  REFDIR="${QUACK_CAMERA_REF_DIR:-$REFDIR}"
+  ACTIVE_STREAMS_FILE="${QUACK_CAMERA_ACTIVE_STREAMS_FILE:-$ACTIVE_STREAMS_FILE}"
+  POLICY_FILE="${QUACK_CAMERA_POLICY_FILE:-$POLICY_FILE}"
+  LEGACY_POLICY_FILE="${QUACK_CAMERA_LEGACY_POLICY_FILE:-$LEGACY_POLICY_FILE}"
+  DISABLED_FILE="${QUACK_CAMERA_DISABLED_FILE:-$DISABLED_FILE}"
+  LEGACY_DISABLED_FILE="${QUACK_CAMERA_LEGACY_DISABLED_FILE:-$LEGACY_DISABLED_FILE}"
+  SKIP_PID_CHECK="${QUACK_CAMERA_SKIP_PID_CHECK:-0}"
 fi
-if [ -e /var/lib/quack/camera-disabled ] || [ -e /var/lib/home-companion/camera-disabled ]; then
+
+if [ ! -r "$POLICY_FILE" ] && [ -r "$LEGACY_POLICY_FILE" ]; then
+  POLICY_FILE="$LEGACY_POLICY_FILE"
+fi
+if [ -e "$DISABLED_FILE" ] || [ -e "$LEGACY_DISABLED_FILE" ]; then
   echo "quack-camera-publisher: camera is disabled in Settings" >&2
   exit 1
 fi
-if [ "$(cat "$SHUTTER_FILE" 2>/dev/null)" != open ]; then
+if [ ! -r "$SHUTTER_FILE" ] || [ "$(tr -d '[:space:]' < "$SHUTTER_FILE" 2>/dev/null || true)" != "open" ]; then
   echo "quack-camera-publisher: privacy shutter is not confirmed open" >&2
   exit 1
 fi
@@ -23,24 +58,130 @@ if [ -r "$POLICY_FILE" ]; then
   file_policy=$(tr -d '[:space:]' < "$POLICY_FILE" 2>/dev/null || true)
   [ -n "$file_policy" ] && PORTRAIT_POLICY="$file_policy"
 fi
-STANCE=$(tr -d '[:space:]' < "$ORIENTATION_FILE" 2>/dev/null || echo landscape)
-
-# Capture 1280x960 RGBA via GPU SoftISP (Adreno 506) and publish dual
-# Scrypted/HKSV-friendly H.264 streams (Constrained Baseline, repeat SPS/PPS on
-# every 1s IDR keyframe, zero B-frames). In portrait stance with policy=auto
-# (the default), transpose 90° CCW so the stream is upright (960x1280 / 480x640).
-if [ "$STANCE" = "portrait" ] && [ "$PORTRAIT_POLICY" = "auto" ]; then
-  FILTER_GRAPH='[0:v]transpose=2,split=2[vmain][vsub];[vmain]format=yuv420p[m];[vsub]fps=15,scale=480:640,format=yuv420p[s]'
-else
-  FILTER_GRAPH='[0:v]split=2[vmain][vsub];[vmain]format=yuv420p[m];[vsub]fps=15,scale=640:480,format=yuv420p[s]'
+STANCE="landscape"
+if [ -r "$ORIENTATION_FILE" ]; then
+  file_stance=$(tr -d '[:space:]' < "$ORIENTATION_FILE" 2>/dev/null || true)
+  [ -n "$file_stance" ] && STANCE="$file_stance"
 fi
-export FILTER_GRAPH
-exec bash -c '
-  set -o pipefail
-  gst-launch-1.0 -q libcamerasrc ! video/x-raw,width=1280,height=960,format=RGBA ! fdsink fd=1 2>/dev/null | \
-  ffmpeg -hide_banner -loglevel warning \
-    -f rawvideo -pix_fmt rgba -s 1280x960 -r 20 -i pipe:0 \
-    -filter_complex "$FILTER_GRAPH" \
-    -map "[m]" -c:v libx264 -threads 3 -preset ultrafast -tune zerolatency -profile:v baseline -b:v 1500k -maxrate 2000k -bufsize 3000k -g 20 -x264-params "keyint=20:min-keyint=20:scenecut=0:repeat-headers=1" -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/main \
-    -map "[s]" -c:v libx264 -threads 3 -preset ultrafast -tune zerolatency -profile:v baseline -b:v 500k -maxrate 700k -bufsize 1000k -g 15 -x264-params "keyint=15:min-keyint=15:scenecut=0:repeat-headers=1" -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/sub
-'
+
+has_live_ref() {
+  local prefix="$1"
+  local ref pid
+  [ -d "$REFDIR" ] || return 1
+  shopt -s nullglob
+  for ref in "$REFDIR"/"${prefix}".*; do
+    [ -e "$ref" ] || continue
+    pid="${ref##*.}"
+    if [ "$SKIP_PID_CHECK" != "1" ] && [[ "$pid" =~ ^[0-9]+$ ]]; then
+      if ! kill -0 "$pid" 2>/dev/null; then
+        rm -f "$ref" 2>/dev/null || true
+        continue
+      fi
+    fi
+    shopt -u nullglob
+    return 0
+  done
+  shopt -u nullglob
+  return 1
+}
+
+HAS_MAIN=0
+HAS_SUB=0
+has_live_ref main && HAS_MAIN=1 || true
+has_live_ref sub && HAS_SUB=1 || true
+
+# Encode only the stream(s) actually demanded by active MediaMTX readers so
+# continuous Scrypted /main streaming does not burn a second libx264 encoder for
+# an idle /sub path. Default to main-only if invoked manually with zero refs.
+if [ "$HAS_MAIN" -eq 1 ] && [ "$HAS_SUB" -eq 1 ]; then
+  STREAM_MODE="both"
+elif [ "$HAS_SUB" -eq 1 ]; then
+  STREAM_MODE="sub"
+else
+  STREAM_MODE="main"
+fi
+
+# Capture 1280x960 RGBA via GPU SoftISP (Adreno 506) and publish Scrypted/HKSV-friendly
+# H.264 stream(s) (Constrained Baseline, repeat SPS/PPS on every 1s IDR keyframe,
+# zero B-frames). In portrait stance with policy=auto (the default), transpose 90° CCW
+# so the stream is upright (960x1280 / 480x640).
+ROTATE_PORTRAIT=0
+if [ "$STANCE" = "portrait" ] && [ "$PORTRAIT_POLICY" = "auto" ]; then
+  ROTATE_PORTRAIT=1
+fi
+
+MAIN_OUTPUT_ARGS=(
+  -map "[m]" -c:v libx264 -threads 2 -preset ultrafast -tune zerolatency
+  -profile:v baseline -b:v 1500k -maxrate 2000k -bufsize 3000k -g 20
+  -x264-params "keyint=20:min-keyint=20:scenecut=0:repeat-headers=1"
+  -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/main
+)
+
+SUB_THREADS=2
+if [ "$STREAM_MODE" = "both" ]; then
+  SUB_THREADS=1
+fi
+SUB_OUTPUT_ARGS=(
+  -map "[s]" -c:v libx264 -threads "$SUB_THREADS" -preset ultrafast -tune zerolatency
+  -profile:v baseline -b:v 500k -maxrate 700k -bufsize 1000k -g 15
+  -x264-params "keyint=15:min-keyint=15:scenecut=0:repeat-headers=1"
+  -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/sub
+)
+
+OUTPUT_ARGS=()
+case "$STREAM_MODE" in
+  main)
+    if [ "$ROTATE_PORTRAIT" -eq 1 ]; then
+      FILTER_GRAPH='[0:v]transpose=2,format=yuv420p[m]'
+    else
+      FILTER_GRAPH='[0:v]format=yuv420p[m]'
+    fi
+    OUTPUT_ARGS=("${MAIN_OUTPUT_ARGS[@]}")
+    ;;
+  sub)
+    if [ "$ROTATE_PORTRAIT" -eq 1 ]; then
+      FILTER_GRAPH='[0:v]transpose=2,fps=15,scale=480:640,format=yuv420p[s]'
+    else
+      FILTER_GRAPH='[0:v]fps=15,scale=640:480,format=yuv420p[s]'
+    fi
+    OUTPUT_ARGS=("${SUB_OUTPUT_ARGS[@]}")
+    ;;
+  both)
+    if [ "$ROTATE_PORTRAIT" -eq 1 ]; then
+      FILTER_GRAPH='[0:v]transpose=2,split=2[vmain][vsub];[vmain]format=yuv420p[m];[vsub]fps=15,scale=480:640,format=yuv420p[s]'
+    else
+      FILTER_GRAPH='[0:v]split=2[vmain][vsub];[vmain]format=yuv420p[m];[vsub]fps=15,scale=640:480,format=yuv420p[s]'
+    fi
+    OUTPUT_ARGS=("${MAIN_OUTPUT_ARGS[@]}" "${SUB_OUTPUT_ARGS[@]}")
+    ;;
+esac
+
+FFMPEG_ARGS=(
+  -hide_banner -loglevel warning
+  -f rawvideo -pix_fmt rgba -s 1280x960 -r 20 -i pipe:0
+  -filter_complex "$FILTER_GRAPH"
+  "${OUTPUT_ARGS[@]}"
+)
+
+if [ "$PRINT_PLAN" -eq 1 ]; then
+  printf 'STREAM_MODE=%s\n' "$STREAM_MODE"
+  printf 'STANCE=%s\n' "$STANCE"
+  printf 'PORTRAIT_POLICY=%s\n' "$PORTRAIT_POLICY"
+  printf 'FILTER_GRAPH=%s\n' "$FILTER_GRAPH"
+  printf 'FFMPEG_ARGS='
+  printf '%q ' "${FFMPEG_ARGS[@]}"
+  printf '\n'
+  exit 0
+fi
+
+# Record active stream set atomically so quack-camera-demand can detect mode transitions.
+active_dir="$(dirname "$ACTIVE_STREAMS_FILE")"
+if [ -d "$active_dir" ] && [ -w "$active_dir" ]; then
+  tmp_active="${ACTIVE_STREAMS_FILE}.tmp.$$"
+  if printf '%s\n' "$STREAM_MODE" > "$tmp_active" 2>/dev/null; then
+    mv -f "$tmp_active" "$ACTIVE_STREAMS_FILE" 2>/dev/null || rm -f "$tmp_active"
+  fi
+fi
+
+gst-launch-1.0 -q libcamerasrc ! video/x-raw,width=1280,height=960,format=RGBA ! fdsink fd=1 2>/dev/null | \
+  ffmpeg "${FFMPEG_ARGS[@]}"

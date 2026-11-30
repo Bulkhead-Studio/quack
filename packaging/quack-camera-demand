@@ -1,8 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
+# SPDX-FileCopyrightText: 2026 Guy Dahan
 set -euo pipefail
 umask 022
+
 STREAM="${1:-main}"
 case "$STREAM" in
   main|sub) ;;
@@ -11,36 +13,116 @@ case "$STREAM" in
     exit 1
     ;;
 esac
+
 REFDIR="/run/quack-camera/refs"
 SHUTTER_FILE="/run/quack-camera/shutter"
-if [ -e /var/lib/quack/camera-disabled ] || [ -e /var/lib/home-companion/camera-disabled ]; then
+ACTIVE_STREAMS_FILE="/run/quack-camera/active-streams"
+DISABLED_FILE="/var/lib/quack/camera-disabled"
+LEGACY_DISABLED_FILE="/var/lib/home-companion/camera-disabled"
+SYSTEMCTL_BIN="systemctl"
+SKIP_PID_CHECK=0
+ONCE_MODE=0
+
+if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+  REFDIR="${QUACK_CAMERA_REF_DIR:-$REFDIR}"
+  SHUTTER_FILE="${QUACK_CAMERA_SHUTTER_FILE:-$SHUTTER_FILE}"
+  ACTIVE_STREAMS_FILE="${QUACK_CAMERA_ACTIVE_STREAMS_FILE:-$ACTIVE_STREAMS_FILE}"
+  DISABLED_FILE="${QUACK_CAMERA_DISABLED_FILE:-$DISABLED_FILE}"
+  LEGACY_DISABLED_FILE="${QUACK_CAMERA_LEGACY_DISABLED_FILE:-$LEGACY_DISABLED_FILE}"
+  SYSTEMCTL_BIN="${QUACK_CAMERA_SYSTEMCTL:-$SYSTEMCTL_BIN}"
+  SKIP_PID_CHECK="${QUACK_CAMERA_SKIP_PID_CHECK:-0}"
+  ONCE_MODE="${QUACK_CAMERA_DEMAND_ONCE:-0}"
+fi
+
+if [ -e "$DISABLED_FILE" ] || [ -e "$LEGACY_DISABLED_FILE" ]; then
   exit 0
 fi
 
 install -d -m 0755 "$REFDIR"
 
-if [ "$(cat "$SHUTTER_FILE" 2>/dev/null || true)" != "open" ]; then
+if [ ! -r "$SHUTTER_FILE" ] || [ "$(tr -d '[:space:]' < "$SHUTTER_FILE" 2>/dev/null || true)" != "open" ]; then
   echo "quack-camera-demand: privacy shutter is not confirmed open" >&2
   exit 1
 fi
 
+has_live_ref() {
+  local prefix="$1"
+  local ref pid
+  [ -d "$REFDIR" ] || return 1
+  shopt -s nullglob
+  for ref in "$REFDIR"/"${prefix}".*; do
+    [ -e "$ref" ] || continue
+    pid="${ref##*.}"
+    if [ "$SKIP_PID_CHECK" != "1" ] && [[ "$pid" =~ ^[0-9]+$ ]]; then
+      if ! kill -0 "$pid" 2>/dev/null; then
+        rm -f "$ref" 2>/dev/null || true
+        continue
+      fi
+    fi
+    shopt -u nullglob
+    return 0
+  done
+  shopt -u nullglob
+  return 1
+}
+
+desired_mode() {
+  local has_main=0 has_sub=0
+  has_live_ref main && has_main=1 || true
+  has_live_ref sub && has_sub=1 || true
+  if [ "$has_main" -eq 1 ] && [ "$has_sub" -eq 1 ]; then
+    echo "both"
+  elif [ "$has_main" -eq 1 ]; then
+    echo "main"
+  elif [ "$has_sub" -eq 1 ]; then
+    echo "sub"
+  else
+    echo "none"
+  fi
+}
+
+active_mode() {
+  if [ -r "$ACTIVE_STREAMS_FILE" ]; then
+    tr -d '[:space:]' < "$ACTIVE_STREAMS_FILE" 2>/dev/null || true
+  fi
+}
+
 REF="$REFDIR/${STREAM}.$$"
 touch "$REF"
+
 cleanup() {
   rm -f "$REF"
-  if [ -z "$(ls -A "$REFDIR" 2>/dev/null)" ]; then
-    systemctl stop --no-block quack-camera-publisher.service || true
+  local remaining active
+  remaining="$(desired_mode)"
+  if [ "$remaining" = "none" ]; then
+    "$SYSTEMCTL_BIN" stop --no-block quack-camera-publisher.service || true
+  else
+    active="$(active_mode)"
+    if [ -n "$active" ] && [ "$active" != "$remaining" ]; then
+      "$SYSTEMCTL_BIN" restart --no-block quack-camera-publisher.service || true
+    fi
   fi
 }
 trap cleanup EXIT INT TERM
 
-systemctl start quack-camera-publisher.service
+DESIRED="$(desired_mode)"
+ACTIVE="$(active_mode)"
+if "$SYSTEMCTL_BIN" -q is-active quack-camera-publisher.service 2>/dev/null \
+    && [ -n "$ACTIVE" ] && [ "$ACTIVE" != "$DESIRED" ]; then
+  "$SYSTEMCTL_BIN" restart quack-camera-publisher.service
+else
+  "$SYSTEMCTL_BIN" start quack-camera-publisher.service
+fi
+
+if [ "$ONCE_MODE" = "1" ]; then
+  exit 0
+fi
 
 while true; do
-  if [ -e /var/lib/quack/camera-disabled ] || [ -e /var/lib/home-companion/camera-disabled ]; then
+  if [ -e "$DISABLED_FILE" ] || [ -e "$LEGACY_DISABLED_FILE" ]; then
     exit 0
   fi
-  if [ "$(cat "$SHUTTER_FILE" 2>/dev/null || true)" != "open" ]; then
+  if [ ! -r "$SHUTTER_FILE" ] || [ "$(tr -d '[:space:]' < "$SHUTTER_FILE" 2>/dev/null || true)" != "open" ]; then
     exit 0
   fi
   sleep 1

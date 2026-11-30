@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+#
+# Offline regression tests for:
+#   1. os/migrations/0011-sync-quack-firewall-and-units.sh (firewall TCP 8080, tmpfiles,
+#      20-quack-camera-orientation.conf ReadWritePaths=-, user@.service.d [Service], idempotency)
+#   2. packaging/quack-camera-publisher filter graphs & single-stream-on-demand encoding
+#   3. packaging/quack-camera-demand start/restart/stop transitions & privacy shutter gating
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quack-lane-e-test.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+assert_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local label="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    fail "$label: expected to contain '$needle', got:\n$haystack"
+  fi
+}
+
+assert_not_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local label="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    fail "$label: expected NOT to contain '$needle', got:\n$haystack"
+  fi
+}
+
+# ---- 0. Zero CRLF check on owned scripts/units ---------------------------------
+for f in \
+  "$REPO_ROOT/os/migrations/0011-sync-quack-firewall-and-units.sh" \
+  "$REPO_ROOT/packaging/quack-camera-publisher" \
+  "$REPO_ROOT/packaging/quack-camera-publisher.service" \
+  "$REPO_ROOT/packaging/quack-camera-demand" \
+  "$REPO_ROOT/packaging/quack.service" \
+  "$REPO_ROOT/packaging/quack.nft" \
+  "$REPO_ROOT/os/common/systemd/user@.service.d/10-quack-shutdown.conf"; do
+  if LC_ALL=C grep -q $'\r' "$f"; then
+    fail "CRLF detected in $f"
+  fi
+done
+
+# ---- 1. Migration 0011 offline replay & idempotency ----------------------------
+ROOT="$TMP_DIR/root-0011"
+mkdir -p \
+  "$ROOT/etc/nftables.d" \
+  "$ROOT/etc/systemd/system/quack.service.d" \
+  "$ROOT/etc/systemd/system/user@.service.d" \
+  "$ROOT/usr/local/bin" \
+  "$ROOT/usr/share/quack/os/user@.service.d"
+
+# Seed stale pre-fix Unit 01 state:
+# - Old quack.nft missing port 8080 + stale home-companion.nft
+cat > "$ROOT/etc/nftables.d/quack.nft" <<'EOF'
+ip saddr $LAN_V4 tcp dport 8124 accept comment "quack: link"
+EOF
+cat > "$ROOT/etc/nftables.d/home-companion.nft" <<'EOF'
+ip saddr $LAN_V4 tcp dport 8124 accept comment "legacy"
+EOF
+# - Broken 20-quack-camera-orientation.conf without '-' prefix (caused 226/NAMESPACE)
+cat > "$ROOT/etc/systemd/system/quack.service.d/20-quack-camera-orientation.conf" <<'EOF'
+[Service]
+ReadWritePaths=/run/quack-camera
+EOF
+# - Broken user@.service.d/10-quack-shutdown.conf with invalid [Manager] section
+cat > "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf" <<'EOF'
+[Manager]
+DefaultTimeoutStopSec=5s
+EOF
+# - Existing camera publisher/demand/service + staged updated versions in /usr/share/quack/os
+echo "#!/bin/bash" > "$ROOT/usr/local/bin/quack-camera-publisher"
+echo "#!/bin/bash" > "$ROOT/usr/local/bin/quack-camera-demand"
+echo "[Service]" > "$ROOT/etc/systemd/system/quack-camera-publisher.service"
+cp "$REPO_ROOT/packaging/quack.nft" "$ROOT/usr/share/quack/os/quack.nft"
+cp "$REPO_ROOT/packaging/quack-camera-publisher" "$ROOT/usr/share/quack/os/quack-camera-publisher"
+cp "$REPO_ROOT/packaging/quack-camera-demand" "$ROOT/usr/share/quack/os/quack-camera-demand"
+cp "$REPO_ROOT/packaging/quack-camera-publisher.service" "$ROOT/usr/share/quack/os/quack-camera-publisher.service"
+cp "$REPO_ROOT/os/common/systemd/user@.service.d/10-quack-shutdown.conf" \
+   "$ROOT/usr/share/quack/os/user@.service.d/10-quack-shutdown.conf"
+
+QUACK_TARGET_ROOT="$ROOT" bash -euo pipefail "$REPO_ROOT/os/migrations/0011-sync-quack-firewall-and-units.sh"
+
+# Verify firewall synced with TCP 8080 & legacy nft removed
+cmp -s "$REPO_ROOT/packaging/quack.nft" "$ROOT/etc/nftables.d/quack.nft" \
+  || fail "0011 did not sync canonical packaging/quack.nft"
+grep -q 'tcp dport 8080 accept' "$ROOT/etc/nftables.d/quack.nft" \
+  || fail "0011 quack.nft missing TCP 8080"
+[ ! -e "$ROOT/etc/nftables.d/home-companion.nft" ] \
+  || fail "0011 did not remove stale home-companion.nft"
+
+# Verify tmpfiles.d installed
+[ -f "$ROOT/etc/tmpfiles.d/quack-camera.conf" ] \
+  || fail "0011 missing /etc/tmpfiles.d/quack-camera.conf"
+grep -qx 'd /run/quack-camera 0775 root quack -' "$ROOT/etc/tmpfiles.d/quack-camera.conf" \
+  || fail "0011 tmpfiles entry mismatch"
+
+# Verify 20-quack-camera-orientation.conf now uses ReadWritePaths=-/run/quack-camera
+grep -qx 'ReadWritePaths=-/run/quack-camera' \
+  "$ROOT/etc/systemd/system/quack.service.d/20-quack-camera-orientation.conf" \
+  || fail "0011 did not add '-' prefix to ReadWritePaths=/run/quack-camera"
+
+# Verify user@.service.d/10-quack-shutdown.conf uses [Service] + TimeoutStopSec=5s
+grep -qx '\[Service\]' "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf" \
+  || fail "0011 user@.service.d missing [Service]"
+grep -qx 'TimeoutStopSec=5s' "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf" \
+  || fail "0011 user@.service.d missing TimeoutStopSec=5s"
+! grep -q '\[Manager\]' "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf" \
+  || fail "0011 user@.service.d still contains [Manager]"
+
+# Verify existing camera binaries/unit were refreshed
+cmp -s "$REPO_ROOT/packaging/quack-camera-publisher" "$ROOT/usr/local/bin/quack-camera-publisher" \
+  || fail "0011 did not refresh quack-camera-publisher"
+cmp -s "$REPO_ROOT/packaging/quack-camera-demand" "$ROOT/usr/local/bin/quack-camera-demand" \
+  || fail "0011 did not refresh quack-camera-demand"
+cmp -s "$REPO_ROOT/packaging/quack-camera-publisher.service" "$ROOT/etc/systemd/system/quack-camera-publisher.service" \
+  || fail "0011 did not refresh quack-camera-publisher.service"
+
+# Second run must be 100% idempotent (inodes unchanged)
+ino_nft="$(stat -c '%i' "$ROOT/etc/nftables.d/quack.nft")"
+ino_dropin="$(stat -c '%i' "$ROOT/etc/systemd/system/quack.service.d/20-quack-camera-orientation.conf")"
+ino_shutdown="$(stat -c '%i' "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf")"
+QUACK_TARGET_ROOT="$ROOT" bash -euo pipefail "$REPO_ROOT/os/migrations/0011-sync-quack-firewall-and-units.sh"
+[ "$(stat -c '%i' "$ROOT/etc/nftables.d/quack.nft")" = "$ino_nft" ] || fail "0011 rewrote quack.nft on 2nd run"
+[ "$(stat -c '%i' "$ROOT/etc/systemd/system/quack.service.d/20-quack-camera-orientation.conf")" = "$ino_dropin" ] \
+  || fail "0011 rewrote 20-quack-camera-orientation.conf on 2nd run"
+[ "$(stat -c '%i' "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf")" = "$ino_shutdown" ] \
+  || fail "0011 rewrote 10-quack-shutdown.conf on 2nd run"
+
+echo "PASS: migration 0011 offline replay + idempotency"
+
+# ---- 2. quack-camera-publisher filter-graph & demand-mode tests ----------------
+CAM="$TMP_DIR/cam"
+mkdir -p "$CAM/refs"
+echo "open" > "$CAM/shutter"
+echo "landscape" > "$CAM/orientation"
+POLICY_MISSING="$CAM/no-policy"
+DISABLED_MISSING="$CAM/no-disabled"
+
+run_pub_plan() {
+  QUACK_CAMERA_REF_DIR="$CAM/refs" \
+  QUACK_CAMERA_SHUTTER_FILE="$CAM/shutter" \
+  QUACK_CAMERA_ORIENTATION_FILE="$CAM/orientation" \
+  QUACK_CAMERA_POLICY_FILE="$POLICY_MISSING" \
+  QUACK_CAMERA_LEGACY_POLICY_FILE="$POLICY_MISSING" \
+  QUACK_CAMERA_DISABLED_FILE="$DISABLED_MISSING" \
+  QUACK_CAMERA_LEGACY_DISABLED_FILE="$DISABLED_MISSING" \
+  QUACK_CAMERA_SKIP_PID_CHECK=1 \
+  "$REPO_ROOT/packaging/quack-camera-publisher" --print-plan
+}
+
+# 2a. Main-only landscape (Scrypted 24/7 case: ZERO /sub encoder!)
+rm -f "$CAM/refs"/*
+touch "$CAM/refs/main.1001"
+plan="$(run_pub_plan)"
+assert_contains "$plan" "STREAM_MODE=main" "main-only landscape mode"
+assert_contains "$plan" "FILTER_GRAPH=[0:v]format=yuv420p[m]" "main-only landscape filter"
+assert_contains "$plan" "-threads 2" "main-only threads"
+assert_contains "$plan" "repeat-headers=1" "main-only repeat-headers"
+assert_contains "$plan" "rtsp://127.0.0.1:8554/main" "main-only rtsp URL"
+assert_not_contains "$plan" "rtsp://127.0.0.1:8554/sub" "main-only must not encode /sub"
+assert_not_contains "$plan" "split=2" "main-only must not split"
+
+# 2b. Main-only portrait (policy=auto -> transpose=2, still ZERO /sub encoder!)
+echo "portrait" > "$CAM/orientation"
+plan="$(run_pub_plan)"
+assert_contains "$plan" "STREAM_MODE=main" "main-only portrait mode"
+assert_contains "$plan" "FILTER_GRAPH=[0:v]transpose=2,format=yuv420p[m]" "main-only portrait filter"
+assert_not_contains "$plan" "rtsp://127.0.0.1:8554/sub" "main-only portrait must not encode /sub"
+
+# 2c. Main-only portrait with lock_landscape policy -> no transpose
+plan="$(QUACK_CAMERA_PORTRAIT_POLICY=lock_landscape run_pub_plan)"
+assert_contains "$plan" "FILTER_GRAPH=[0:v]format=yuv420p[m]" "lock_landscape suppresses transpose"
+
+# 2d. Main + Sub portrait -> dual encode with 480:640 sub and -threads 1 for sub
+touch "$CAM/refs/sub.2002"
+plan="$(run_pub_plan)"
+assert_contains "$plan" "STREAM_MODE=both" "both portrait mode"
+assert_contains "$plan" "FILTER_GRAPH=[0:v]transpose=2,split=2[vmain][vsub];[vmain]format=yuv420p[m];[vsub]fps=15,scale=480:640,format=yuv420p[s]" "both portrait filter"
+assert_contains "$plan" "rtsp://127.0.0.1:8554/main" "both has /main"
+assert_contains "$plan" "rtsp://127.0.0.1:8554/sub" "both has /sub"
+assert_contains "$plan" "-threads 1" "both caps sub to 1 thread"
+
+# 2e. Main + Sub landscape -> dual encode with 640:480 sub
+echo "landscape" > "$CAM/orientation"
+plan="$(run_pub_plan)"
+assert_contains "$plan" "STREAM_MODE=both" "both landscape mode"
+assert_contains "$plan" "FILTER_GRAPH=[0:v]split=2[vmain][vsub];[vmain]format=yuv420p[m];[vsub]fps=15,scale=640:480,format=yuv420p[s]" "both landscape filter"
+
+# 2f. Sub-only landscape -> zero /main encoder!
+rm -f "$CAM/refs/main.1001"
+plan="$(run_pub_plan)"
+assert_contains "$plan" "STREAM_MODE=sub" "sub-only landscape mode"
+assert_contains "$plan" "FILTER_GRAPH=[0:v]fps=15,scale=640:480,format=yuv420p[s]" "sub-only landscape filter"
+assert_not_contains "$plan" "rtsp://127.0.0.1:8554/main" "sub-only must not encode /main"
+
+# 2g. Dead PID ref pruning (when PID check enabled, stale sub.999999 is pruned -> falls back to main-only!)
+rm -f "$CAM/refs"/*
+touch "$CAM/refs/main.$$"
+touch "$CAM/refs/sub.999999"
+plan="$(
+  QUACK_CAMERA_REF_DIR="$CAM/refs" \
+  QUACK_CAMERA_SHUTTER_FILE="$CAM/shutter" \
+  QUACK_CAMERA_ORIENTATION_FILE="$CAM/orientation" \
+  QUACK_CAMERA_POLICY_FILE="$POLICY_MISSING" \
+  QUACK_CAMERA_LEGACY_POLICY_FILE="$POLICY_MISSING" \
+  QUACK_CAMERA_DISABLED_FILE="$DISABLED_MISSING" \
+  QUACK_CAMERA_LEGACY_DISABLED_FILE="$DISABLED_MISSING" \
+  "$REPO_ROOT/packaging/quack-camera-publisher" --print-plan
+)"
+assert_contains "$plan" "STREAM_MODE=main" "stale dead sub PID pruned"
+[ ! -e "$CAM/refs/sub.999999" ] || fail "stale dead ref file was not removed"
+
+# 2h. Privacy shutter closed fails closed
+echo "closed" > "$CAM/shutter"
+if run_pub_plan >/dev/null 2>&1; then
+  fail "quack-camera-publisher must fail closed when shutter is closed"
+fi
+echo "open" > "$CAM/shutter"
+
+# 2i. Service unit scheduling bounds
+grep -qx 'Nice=15' "$REPO_ROOT/packaging/quack-camera-publisher.service" || fail "missing Nice=15"
+grep -qx 'CPUWeight=20' "$REPO_ROOT/packaging/quack-camera-publisher.service" || fail "missing CPUWeight=20"
+grep -qx 'CPUQuota=140%' "$REPO_ROOT/packaging/quack-camera-publisher.service" || fail "missing CPUQuota=140%"
+grep -qx 'ReadWritePaths=-/run/quack-camera' "$REPO_ROOT/packaging/quack-camera-publisher.service" \
+  || fail "missing ReadWritePaths=-/run/quack-camera"
+
+echo "PASS: quack-camera-publisher filter-graph & scheduling checks"
+
+# ---- 3. quack-camera-demand start/restart/stop transition tests ----------------
+DEM="$TMP_DIR/demand"
+mkdir -p "$DEM/refs"
+echo "open" > "$DEM/shutter"
+STUB_LOG="$DEM/systemctl.log"
+STUB_STATE="$DEM/active"
+STUB_CTL="$DEM/systemctl-stub"
+cat > "$STUB_CTL" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "-q" ] && [ "\${2:-}" = "is-active" ]; then
+  [ -f "$STUB_STATE" ]
+  exit \$?
+fi
+printf '%s\n' "\$*" >> "$STUB_LOG"
+case "\${1:-}" in
+  start|restart) touch "$STUB_STATE" ;;
+  stop) rm -f "$STUB_STATE" ;;
+esac
+EOF
+chmod +x "$STUB_CTL"
+
+# Scenario A: main is already active (active-streams=main), sub connects -> must RESTART to add /sub,
+# and when sub exits (ONCE_MODE=1 cleanup), active-streams=both -> must RESTART --no-block to drop /sub!
+touch "$DEM/refs/main.1001"
+touch "$STUB_STATE"
+echo "main" > "$DEM/active-streams"
+: > "$STUB_LOG"
+QUACK_CAMERA_REF_DIR="$DEM/refs" \
+QUACK_CAMERA_SHUTTER_FILE="$DEM/shutter" \
+QUACK_CAMERA_ACTIVE_STREAMS_FILE="$DEM/active-streams" \
+QUACK_CAMERA_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_LEGACY_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_SYSTEMCTL="$STUB_CTL" \
+QUACK_CAMERA_SKIP_PID_CHECK=1 \
+QUACK_CAMERA_DEMAND_ONCE=1 \
+  "$REPO_ROOT/packaging/quack-camera-demand" sub
+log_out="$(cat "$STUB_LOG")"
+assert_contains "$log_out" "restart quack-camera-publisher.service" "adding /sub while main active must restart publisher"
+
+# Now simulate publisher having recorded active-streams=both, then sub disconnects while main remains
+echo "both" > "$DEM/active-streams"
+: > "$STUB_LOG"
+QUACK_CAMERA_REF_DIR="$DEM/refs" \
+QUACK_CAMERA_SHUTTER_FILE="$DEM/shutter" \
+QUACK_CAMERA_ACTIVE_STREAMS_FILE="$DEM/active-streams" \
+QUACK_CAMERA_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_LEGACY_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_SYSTEMCTL="$STUB_CTL" \
+QUACK_CAMERA_SKIP_PID_CHECK=1 \
+QUACK_CAMERA_DEMAND_ONCE=1 \
+  "$REPO_ROOT/packaging/quack-camera-demand" sub
+log_out="$(cat "$STUB_LOG")"
+assert_contains "$log_out" "restart --no-block quack-camera-publisher.service" \
+  "dropping /sub while main stays active must restart publisher to reclaim CPU"
+
+# Scenario B: last reader exits -> must stop publisher
+rm -f "$DEM/refs"/* "$STUB_STATE" "$DEM/active-streams"
+: > "$STUB_LOG"
+QUACK_CAMERA_REF_DIR="$DEM/refs" \
+QUACK_CAMERA_SHUTTER_FILE="$DEM/shutter" \
+QUACK_CAMERA_ACTIVE_STREAMS_FILE="$DEM/active-streams" \
+QUACK_CAMERA_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_LEGACY_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_SYSTEMCTL="$STUB_CTL" \
+QUACK_CAMERA_SKIP_PID_CHECK=1 \
+QUACK_CAMERA_DEMAND_ONCE=1 \
+  "$REPO_ROOT/packaging/quack-camera-demand" main
+log_out="$(cat "$STUB_LOG")"
+assert_contains "$log_out" "start quack-camera-publisher.service" "first reader starts publisher"
+assert_contains "$log_out" "stop --no-block quack-camera-publisher.service" "last reader stops publisher"
+
+echo "PASS: quack-camera-demand start/restart/stop transitions"
+echo "ALL LANE E OFFLINE CAMERA & MIGRATION 0011 CHECKS PASSED"

@@ -78,13 +78,67 @@ pub(super) fn decode_startup_chime() -> Option<(Arc<Clip>, Arc<[f32]>)> {
         .clone()
 }
 
+pub(super) fn startup_audio_silenced_from(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 pub(super) fn startup_audio_silenced() -> bool {
-    std::env::var_os("QUACK_SILENT_STARTUP").is_some_and(|v| !v.is_empty() && v != "0")
+    startup_audio_silenced_from(std::env::var_os("QUACK_SILENT_STARTUP").as_deref())
+}
+
+pub(super) fn should_play_startup_chime(
+    focus_mode: FocusMode,
+    volume: u8,
+    muted: bool,
+    silenced: bool,
+) -> bool {
+    focus_mode == FocusMode::Off && volume > 0 && !muted && !silenced
+}
+
+pub(super) fn schedule_startup_chime(
+    player: &audio::Player,
+    focus_mode: FocusMode,
+    volume: u8,
+    muted: bool,
+    silenced: bool,
+) -> (Arc<[f32]>, Option<SourceId>) {
+    match decode_startup_chime() {
+        Some((clip, rms_bins)) => {
+            let source = if should_play_startup_chime(focus_mode, volume, muted, silenced) {
+                Some(player.play(&clip))
+            } else {
+                log::info!(
+                    event = "startup_chime_silent",
+                    focus_mode = focus_mode.as_str(),
+                    volume = volume,
+                    muted = muted,
+                    env_silenced = silenced;
+                    "startup welcome running silently (focus={}, volume={}, muted={}, QUACK_SILENT_STARTUP={})",
+                    focus_mode.as_str(),
+                    volume,
+                    muted,
+                    silenced
+                );
+                None
+            };
+            (rms_bins, source)
+        }
+        None => (Arc::from([]), None),
+    }
 }
 
 impl QuackUiDriver {
     /// Starts the chime-only Pure Monolith Duck startup welcome + staggered home entrance (`DESIGN.md`).
     pub fn begin_startup_welcome(&mut self, screen: &impl Screen, allow_animation: bool) -> bool {
+        self.begin_startup_welcome_with_silence(screen, allow_animation, startup_audio_silenced())
+    }
+
+    pub(super) fn begin_startup_welcome_with_silence(
+        &mut self,
+        screen: &impl Screen,
+        allow_animation: bool,
+        silenced: bool,
+    ) -> bool {
         let settings = self.controller.runtime.ctx.settings.get();
         if !allow_animation
             || screen.get_still()
@@ -96,20 +150,13 @@ impl QuackUiDriver {
             return false;
         }
 
-        let (rms_bins, source) = match decode_startup_chime() {
-            Some((clip, rms_bins)) => {
-                let source = if settings.focus_mode == FocusMode::Off
-                    && settings.volume > 0
-                    && !startup_audio_silenced()
-                {
-                    Some(self.player.play(&clip))
-                } else {
-                    None
-                };
-                (rms_bins, source)
-            }
-            None => (Arc::from([]), None),
-        };
+        let (rms_bins, source) = schedule_startup_chime(
+            &self.player,
+            settings.focus_mode,
+            settings.volume,
+            settings.muted,
+            silenced,
+        );
 
         self.startup_dismissed.store(false, Ordering::Release);
         self.startup_welcome = Some(StartupWelcomeState {
@@ -157,5 +204,106 @@ impl QuackUiDriver {
             let rms = state.rms_bins.get(idx).copied().unwrap_or(0.0);
             screen.set_startup_welcome(elapsed, rms);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn startup_chime_policy_gates_silence_focus_volume_and_mute() {
+        assert!(!startup_audio_silenced_from(None));
+        assert!(!startup_audio_silenced_from(Some(OsStr::new(""))));
+        assert!(!startup_audio_silenced_from(Some(OsStr::new("0"))));
+        assert!(startup_audio_silenced_from(Some(OsStr::new("1"))));
+        assert!(startup_audio_silenced_from(Some(OsStr::new("true"))));
+
+        assert!(should_play_startup_chime(FocusMode::Off, 60, false, false));
+        assert!(!should_play_startup_chime(FocusMode::Off, 60, false, true));
+        assert!(!should_play_startup_chime(FocusMode::Off, 0, false, false));
+        assert!(!should_play_startup_chime(FocusMode::Off, 60, true, false));
+        assert!(!should_play_startup_chime(
+            FocusMode::DoNotDisturb,
+            60,
+            false,
+            false
+        ));
+        assert!(!should_play_startup_chime(
+            FocusMode::Sleep,
+            60,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn startup_welcome_chime_reaches_0db_audio_tap_and_stays_silent_when_gated() {
+        let mut config = crate::config::Config::default();
+        config.audio.backend = "null".into();
+
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let player = audio.player();
+        // Enforce 0 dB silent verification gate throughout.
+        player.set_silent_tap(true, audio::OUTPUT_RATE as usize * 5);
+        player.set_volume(0.6);
+
+        // 1. FocusMode::Off + volume > 0 + !QUACK_SILENT_STARTUP submits non-zero chime PCM frames to Player.
+        player.clear_tap();
+        let (rms_bins, source) = schedule_startup_chime(&player, FocusMode::Off, 60, false, false);
+        assert!(rms_bins.len() >= 60, "expected >= 60 RMS envelope bins");
+        let src = source
+            .expect("FocusMode::Off + volume>0 + unsilenced must schedule chime playback");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while player.tap_snapshot().nonzero_frames == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let tap = player.tap_snapshot();
+        assert!(tap.silent_gate_active, "AudioTap must remain 0 dB silent");
+        assert!(
+            tap.nonzero_frames > 0,
+            "decoded startup chime WAV must produce non-zero PCM frames in AudioTap: {tap:?}"
+        );
+        player.stop(src);
+        std::thread::sleep(Duration::from_millis(40));
+
+        // 2. QUACK_SILENT_STARTUP=1 keeps chime silent (source is None, zero AudioTap frames).
+        player.clear_tap();
+        let (_, source_silenced) = schedule_startup_chime(&player, FocusMode::Off, 60, false, true);
+        assert!(source_silenced.is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        let tap_silenced = player.tap_snapshot();
+        assert!(tap_silenced.silent_gate_active);
+        assert_eq!(
+            tap_silenced.nonzero_frames, 0,
+            "QUACK_SILENT_STARTUP=1 must emit zero chime frames"
+        );
+
+        // 3. FocusMode::Sleep emits zero chime frames.
+        player.clear_tap();
+        let (_, source_sleep) = schedule_startup_chime(&player, FocusMode::Sleep, 60, false, false);
+        assert!(source_sleep.is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        let tap_sleep = player.tap_snapshot();
+        assert!(tap_sleep.silent_gate_active);
+        assert_eq!(
+            tap_sleep.nonzero_frames, 0,
+            "FocusMode::Sleep must emit zero chime frames"
+        );
+
+        // 4. FocusMode::DoNotDisturb runs visual welcome silently (zero chime frames).
+        player.clear_tap();
+        let (_, source_dnd) =
+            schedule_startup_chime(&player, FocusMode::DoNotDisturb, 60, false, false);
+        assert!(source_dnd.is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        let tap_dnd = player.tap_snapshot();
+        assert!(tap_dnd.silent_gate_active);
+        assert_eq!(
+            tap_dnd.nonzero_frames, 0,
+            "FocusMode::DoNotDisturb must emit zero chime frames"
+        );
     }
 }
