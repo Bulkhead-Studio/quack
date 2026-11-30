@@ -307,6 +307,25 @@ export component CompanionWindow inherits Window {
     callback quack-volume-changed(int);
     callback quack-brightness-changed(int);
     callback quack-settings-undo();
+    callback quack-restart-confirmed();
+    callback request-quack-restart();
+    property <bool> restart-confirmation-open: false;
+    property <bool> restart-confirmation-blocked: root.starting || root.ringing || root.noticing;
+    changed restart-confirmation-blocked => {
+        if (root.restart-confirmation-blocked) {
+            root.restart-confirmation-open = false;
+        }
+    }
+    request-quack-restart => {
+        if (!root.restart-confirmation-blocked) {
+            root.restart-confirmation-open = true;
+        }
+    }
+    Timer {
+        interval: 30s;
+        running: root.restart-confirmation-open;
+        triggered => { root.restart-confirmation-open = false; }
+    }
     in-out property <string> clock-face: "minimal";
     in property <string> clock-hours: "07";
     in property <string> clock-minutes: "24";
@@ -563,6 +582,8 @@ export component CompanionWindow inherits Window {
         conversations: "Conversations", music: "Music", timers-alarms: "Timers and alarms",
         new-timer: "New timer", new-alarm: "New alarm",
         start: "Start", save: "Save", cancel: "Cancel", close: "Close", retry: "Retry",
+        restart-quack: "Restart Quack", restart: "Restart",
+        restart-question: "Restart Quack?", restart-text: "Quack will be briefly unavailable.",
         later: "Later", start-over: "Start over", clear: "Clear",
         clear-question: "Clear the conversations?",
         clear-text: "What you said to Quack and its answers go away from this device.",
@@ -905,6 +926,7 @@ export component CompanionWindow inherits Window {
         root.state-changed(root.state);
     }
     changed page => {
+        root.restart-confirmation-open = false;
         if (root.page != "mirror") {
             root.page-under = root.page;
         }
@@ -2262,6 +2284,8 @@ export component CompanionWindow inherits Window {
                 root.quack-screensaver-setup-open = true;
                 root.quack-screensaver-open-setup();
             }
+            restart-label: root.t.restart-quack;
+            restart-requested => { root.request-quack-restart(); }
             companion-paired-count: root.quack-companion-paired-count;
             companion-pending-approval: root.quack-companion-pending-open;
             open-companion => {
@@ -5404,6 +5428,23 @@ export component CompanionWindow inherits Window {
         x: root.portrait ? (root.width - 24px - self.width) : (Grid.col-x + Grid.col-width - self.width);
         y: 16px;
         level: root.volume;
+    }
+
+    // The alarm and reminder surfaces take priority over an unconfirmed restart.
+    if root.restart-confirmation-open && !root.restart-confirmation-blocked: Dialog {
+        centre-x: root.width / 2;
+        box-width: min(560px, root.width - 48px);
+        border: Theme.line;
+        title: root.t.restart-question;
+        text: root.t.restart-text;
+        cancel: root.t.cancel;
+        confirm: root.t.restart;
+        answered(yes) => {
+            root.restart-confirmation-open = false;
+            if (yes) {
+                root.quack-restart-confirmed();
+            }
+        }
     }
 
     // ---- The microphone's switch moved: a big card in the middle, over everything.

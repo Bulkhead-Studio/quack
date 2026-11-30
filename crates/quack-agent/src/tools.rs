@@ -58,7 +58,7 @@ use crate::state::{
 };
 use crate::system2::{System2Config, System2Error, System2Request, System2Role, System2Router};
 use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
-use crate::voice_facade::resolve_voice_facade_call;
+use crate::voice_facade::{REQUEST_RESTART_TOOL, resolve_voice_facade_call};
 use crate::voice_inbox::VoiceInbox;
 use crate::weather::{WeatherConfig, WeatherService};
 
@@ -904,6 +904,9 @@ impl QuackRuntime {
         self.tools
             .values()
             .filter(|t| {
+                if t.name() == REQUEST_RESTART_TOOL && principal != CallerPrincipal::FamilyVoice {
+                    return false;
+                }
                 if t.name().starts_with("home.") && !self.home_configured() {
                     return false;
                 }
@@ -1287,6 +1290,19 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
     let mut add = |tool: SchemaFunctionTool| {
         tools.insert(tool.name().to_string(), Arc::new(tool));
     };
+
+    add(FunctionTool::new(
+        REQUEST_RESTART_TOOL,
+        "Ask for a touchscreen confirmation to restart Quack.",
+        |_tctx, _args| async {
+            Ok(json!({
+                "status": "touch_confirmation_required",
+                "message": "Ask the user to tap Restart on the device. Quack has not restarted.",
+            }))
+        },
+    )
+    .with_read_only(true)
+    .with_parameters_schema_value(json!({"type": "object", "properties": {}})));
 
     // 1. device.status
     {

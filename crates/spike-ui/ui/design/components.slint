@@ -1382,6 +1382,8 @@ export component Dialog inherits Rectangle {
                 vertical-alignment: center;
             }
             cancel-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: root.cancel;
                 clicked => {
                     Feedback.tap();
                     root.answered(false);
@@ -1420,6 +1422,8 @@ export component Dialog inherits Rectangle {
                 }
             }
             confirm-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: root.confirm;
                 clicked => {
                     Feedback.tap();
                     root.answered(true);

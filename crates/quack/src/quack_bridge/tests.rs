@@ -1248,6 +1248,47 @@ mod voice_canvas_tests {
 
     #[cfg(feature = "qa")]
     #[test]
+    fn live_voice_restart_requests_one_touch_confirmation() {
+        let dir = TestDir::new("live-restart");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        session.push(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, None)
+            .unwrap();
+
+        for call_id in ["restart-first", "restart-duplicate"] {
+            session.push(VoiceEvent::ToolCall {
+                call_id: call_id.into(),
+                name: "device_control".into(),
+                arguments: json!({"action": "request_restart", "confirmed": true}),
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.tool_responses().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.push(VoiceEvent::TurnComplete);
+        session.close_stream();
+
+        let responses = session.tool_responses();
+        assert_eq!(responses.len(), 2, "{responses:?}");
+        assert!(responses.iter().all(|(_, _, output)|
+            output["status"] == "touch_confirmation_required"));
+        assert_eq!(
+            ui_rx.try_iter().filter(|command|
+                matches!(command, UiCommand::QuackRestartRequested)).count(),
+            1
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
     fn live_voice_turn_delivers_voice_inbox_when_idle_and_suppresses_in_sleep() {
         let dir = TestDir::new("live-inbox");
         let cfg = test_config(&dir.0);

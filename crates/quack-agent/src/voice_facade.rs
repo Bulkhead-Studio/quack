@@ -226,11 +226,11 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("device_control")
-            .with_description("Adjust volume, brightness, Focus, orientation, status, or undo.")
+            .with_description("Device settings. For an explicit restart request, show a touch confirmation.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["volume", "brightness", "focus", "orientation", "status", "undo"] },
+                    "action": { "type": "string", "enum": ["volume", "brightness", "focus", "orientation", "status", "undo", "request_restart"] },
                     "level": { "type": "integer", "description": "Level 0..100." },
                     "mode": { "type": "string", "description": "off, do_not_disturb, sleep." },
                     "orientation": { "type": "string", "enum": ["auto", "landscape", "portrait"] }
@@ -417,6 +417,9 @@ fn parse_f64_value(val: &Value) -> Option<f64> {
         .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
         .filter(|n| n.is_finite())
 }
+
+/// The live appliance may turn this result into a native confirmation prompt.
+pub const REQUEST_RESTART_TOOL: &str = "device.request_restart";
 
 /// Resolve a consolidated Voice Facade tool call `(name, args)` into the canonical
 /// `(canonical_tool_name, canonical_args)` pair expected by `QuackRuntime::invoke`.
@@ -749,6 +752,7 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                 }
                 "status" => Ok(("device.status".into(), json!({}))),
                 "undo" => Ok(("settings.undo".into(), json!({}))),
+                "request_restart" => Ok((REQUEST_RESTART_TOOL.into(), json!({}))),
                 other => Err(format!("unsupported device_control action '{other}'")),
             }
         }
@@ -1139,6 +1143,34 @@ mod tests {
             resolve_voice_facade_call("sounds.play", json!({ "subject": "duck" })).unwrap();
         assert_eq!(pt_name, "sounds.play");
         assert_eq!(pt_args, json!({ "subject": "duck" }));
+    }
+
+    #[tokio::test]
+    async fn restart_voice_action_requires_touch_and_is_unavailable_to_other_principals() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().to_path_buf())).unwrap();
+        let args = json!({"action": "request_restart", "confirmed": true});
+        assert_eq!(
+            resolve_voice_facade_call("device_control", args.clone()).unwrap(),
+            (REQUEST_RESTART_TOOL.into(), json!({}))
+        );
+        let request = rt.invoke(CallerPrincipal::FamilyVoice, "device_control", args).await;
+        assert!(request.ok, "{:?}", request.output);
+        assert_eq!(request.output["status"], "touch_confirmation_required");
+
+        for principal in [
+            CallerPrincipal::TouchUi,
+            CallerPrincipal::MaintainerCli,
+            CallerPrincipal::ExternalMcp,
+            CallerPrincipal::FamilyPeer,
+        ] {
+            assert!(!rt.list_tools(principal).iter().any(|tool| tool.name() == REQUEST_RESTART_TOOL));
+            for tool in [REQUEST_RESTART_TOOL, "device_request_restart"] {
+                let denial = rt.invoke(principal, tool, json!({"confirmed": true})).await;
+                assert!(!denial.ok, "{principal:?} could use {tool}");
+                assert_eq!(denial.output["code"], "quack.policy.principal_denied");
+            }
+        }
     }
 
     #[tokio::test]

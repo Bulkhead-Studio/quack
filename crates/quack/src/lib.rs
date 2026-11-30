@@ -45,8 +45,7 @@ pub mod signals {
     pub static STOP: AtomicBool = AtomicBool::new(false);
     pub static WAKE: AtomicBool = AtomicBool::new(false);
     pub static SHOT: AtomicBool = AtomicBool::new(false);
-    /// Set with STOP: after the normal shutdown the program executes itself again (the
-    /// first start picked Home Assistant: what needs its address is wired only at start).
+    /// Set alongside STOP to request a relaunch after normal shutdown.
     pub static RESTART: AtomicBool = AtomicBool::new(false);
 
     /// A clean stop, then the same program again with the same arguments (main.rs).
@@ -109,9 +108,7 @@ pub mod exit {
     pub const SUBSYSTEM: u8 = 2;
     pub const RENDERER: u8 = 3;
     pub const DATA: u8 = 4;
-    /// Not an error: the first start saved Home Assistant's address and the body must start
-    /// again (under systemd, `Restart=on-failure` does it and pulls in the units it wants, the
-    /// web helper among them; elsewhere the program executes itself).
+    /// Intentional shutdown that asks systemd to relaunch Quack.
     pub const RESTART: u8 = 5;
 }
 

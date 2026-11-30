@@ -126,19 +126,16 @@ fn main() -> ExitCode {
     }
 }
 
-/// Starts again after a clean shutdown (the first start saved Home Assistant's address: the
-/// satellite, the link, the setup and the view are wired only at start). Under systemd the
-/// exit code [`exit::RESTART`] lets `Restart=on-failure` start the unit again, which also pulls
-/// in the units that want it (home-companion-web, skipped while there was no address); run by
-/// hand, the program executes itself with the same arguments.
+/// Relaunches after a clean shutdown. Under systemd, [`exit::RESTART`] triggers
+/// `Restart=on-failure`. Outside systemd, re-execute with the same arguments.
 fn restart() -> ExitCode {
     use std::os::unix::process::CommandExt;
     if std::env::var_os("INVOCATION_ID").is_some() {
-        log::info!(event = "restart"; "Home Assistant's address saved: exit {} for systemd to start the body again", exit::RESTART);
+        log::info!(event = "restart"; "Restart requested: exit {} for systemd to relaunch Quack", exit::RESTART);
         log::logger().flush();
         return ExitCode::from(exit::RESTART);
     }
-    log::info!(event = "restart"; "Home Assistant's address saved: starting again");
+    log::info!(event = "restart"; "Restart requested: relaunching Quack");
     log::logger().flush();
     let err = match std::env::current_exe() {
         Ok(exe) => std::process::Command::new(exe)

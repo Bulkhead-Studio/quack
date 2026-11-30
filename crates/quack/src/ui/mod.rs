@@ -498,6 +498,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn qa_open_control(&self);
     fn get_dialog(&self) -> String;
     fn set_dialog(&self, s: &str);
+    fn request_quack_restart(&self);
+    fn on_quack_restart_confirmed(&self, f: impl Fn() + 'static);
     fn set_pose(&self, i: Image);
     fn set_sounds_view(&self, title: &str, background: Color, pose: Image, rect: [f32; 4]);
     fn set_sounds_gesture(&self, image: Image);
@@ -1320,6 +1322,12 @@ macro_rules! impl_screen {
             fn set_dialog(&self, s: &str) {
                 $m::CompanionWindow::set_dialog(self, s.into())
             }
+            fn request_quack_restart(&self) {
+                self.invoke_request_quack_restart();
+            }
+            fn on_quack_restart_confirmed(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_restart_confirmed(self, f)
+            }
             fn set_pose(&self, i: Image) {
                 $m::CompanionWindow::set_pose(self, i)
             }
@@ -1402,6 +1410,10 @@ macro_rules! impl_screen {
                     start,
                     save,
                     cancel,
+                    restart_quack,
+                    restart,
+                    restart_question,
+                    restart_text,
                     close,
                     retry,
                     later,
