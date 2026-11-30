@@ -10,53 +10,12 @@ impl QuackUiDriver {
     #[cfg(feature = "qa")]
     pub fn qa_snapshot(&self, screen: &impl Screen) -> Value {
         let mut value = screen.qa_snapshot();
-        value["character_state"] = json!(self.switcher.as_ref()
-            .and_then(CharacterSwitcher::qa_pose_state)
-            .map(|state| format!("{state:?}")));
-        value["character_loaded_id"] = json!(self.switcher.as_ref().and_then(CharacterSwitcher::active_id));
-        let mut prepared_idle_ids = Vec::new();
-        if let Some(switcher) = self.switcher.as_ref() {
-            let roster = self.controller.roster.lock().unwrap();
-            for pack in switcher.packs() {
-                let stage_prepared = self.gathering_loader.as_ref()
-                    .zip(roster.as_ref().and_then(|roster| roster.installed_member(&pack.id)))
-                    .is_some_and(|(loader, member)| loader.qa_has_idle_work(member));
-                if stage_prepared || switcher.qa_has_idle_work(&pack.id) {
-                    prepared_idle_ids.push(pack.id.as_str());
-                }
-            }
-        }
-        value["character_prepared_idle_ids"] = json!(prepared_idle_ids);
         #[cfg(all(target_os = "linux", feature = "gpu"))]
         {
             let stats = i_slint_backend_linuxkms::quack_qa_frame_cpu::snapshot();
             value["kms_submitted_frames"] = json!(stats.submitted_frames);
             value["kms_submitted_rotation"] = json!(stats.submitted_rotation);
-            if let Some(projection) = &self.qa.kms_stage_projection
-                && let Some(submitted_at) = i_slint_backend_linuxkms::quack_qa_frame_cpu::first_probed_submission_at()
-                && stats.submitted_frames > projection.before_frame
-            {
-                value["kms_stage_character_id"] = json!(projection.id);
-                let decode = projection.decode;
-                let millis = |elapsed: Duration| elapsed.as_secs_f64() * 1000.0;
-                value["stage_character_timing"] = json!({
-                    "character_stage_queue_ms": millis(decode.started_at.saturating_duration_since(decode.queued_at)),
-                    "character_stage_decode_ms": millis(decode.finished_at.saturating_duration_since(decode.started_at)),
-                    "character_stage_projection_ms": millis(projection.published_at.saturating_duration_since(decode.finished_at)),
-                    "character_stage_to_kms_ms": millis(submitted_at.saturating_duration_since(projection.published_at)),
-                });
-            } else {
-                value["kms_stage_character_id"] = Value::Null;
-            }
         }
-        value["stage_mood"] = json!(self.stage_mood.as_str());
-        value["stage_pose"] = json!(format!("{:?}", self.stage_pose));
-        value["stage_order"] = json!(self.stage_members.iter().map(|member| &member.slug).collect::<Vec<_>>());
-        value["stage_sprites"] = json!(self.family_sprites.iter().filter(|sprite| !sprite.leaving)
-            .map(|sprite| json!({"id": sprite.id, "bounds": [sprite.slot.x, sprite.slot.y, sprite.slot.width, sprite.slot.height]}))
-            .collect::<Vec<_>>());
-        value["stage_solo"] = json!(self.stage_director.as_ref().and_then(|director| director.active_solo())
-            .map(|(id, action, _, _)| json!({"id": id, "action": action})));
         value["sound_playing"] = json!(self.active_sound_source.is_some_and(|id| self.player.is_active(id)));
         value["silent_lease_active"] = json!(self.qa.lease.as_ref().is_some_and(|l| !l.audible));
         value["audio_tap"] = serde_json::to_value(self.player.tap_snapshot()).unwrap_or_else(|_| json!({}));
@@ -186,13 +145,6 @@ impl QuackUiDriver {
         self.prepare_sound();
         screen.clear_sounds_fullbleed();
         let s = &lease.saved_settings;
-        self.invoke_qa_restore(
-            "character.set",
-            json!({
-                "id": s.active_character_id,
-                "visible": s.character_visible,
-            }),
-        );
         let current = self.controller.runtime.ctx.settings.get();
         let mut heights = current.character_heights_cm.keys()
             .map(|id| (id.clone(), None))
@@ -744,21 +696,10 @@ impl QuackUiDriver {
                     if !self.qa.lease.as_ref().is_some_and(|lease| !lease.audible) {
                         return Err("requires a silent QA lease".to_string());
                     }
-                    if let Some(bool_value) = args["music"].as_bool() {
-                        let music = bool_value.then(|| MusicView {
-                            title: "Stage rehearsal".into(),
-                            artist: "Simulator".into(),
-                            ..Default::default()
-                        });
-                        screen.set_music(music.as_ref());
-                        screen.set_music_cover(None, false);
-                        self.controller.mark_ui_dirty();
-                    } else {
-                        let id = args["id"].as_str().ok_or("missing fixture ID")?;
-                        let home = args["home"].as_bool().ok_or("missing home flag")?;
-                        fixture.set_stage_presence(id, home)?;
-                        self.controller.runtime.ctx.home_refresh.notify_one();
-                    }
+                    let id = args["id"].as_str().ok_or("missing fixture ID")?;
+                    let home = args["home"].as_bool().ok_or("missing home flag")?;
+                    fixture.set_stage_presence(id, home)?;
+                    self.controller.runtime.ctx.home_refresh.notify_one();
                     Ok(json!({"ok": true}))
                 })();
                 let _ = reply.send(result);
@@ -1569,16 +1510,6 @@ pub(super) struct QaDriverState {
     pub(super) recording: Option<QaRecording>,
     pub(super) last_touch: Option<crate::quack_qa::TouchMark>,
     pub(super) last_ui_tick_ms: f64,
-    #[cfg(all(target_os = "linux", feature = "gpu"))]
-    pub(super) kms_stage_projection: Option<QaKmsStageProjection>,
-}
-
-#[cfg(all(feature = "qa", target_os = "linux", feature = "gpu"))]
-pub(super) struct QaKmsStageProjection {
-    pub(super) id: String,
-    pub(super) before_frame: u64,
-    pub(super) published_at: Instant,
-    pub(super) decode: presence::SpriteDecodeTiming,
 }
 
 #[cfg(feature = "qa")]

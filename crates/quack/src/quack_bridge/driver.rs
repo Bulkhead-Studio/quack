@@ -8,16 +8,12 @@ use super::*;
 
 /// UI-thread live Project Quack driver run inside `renderer::run`'s 20 ms tick loop.
 ///
-/// Owns the dynamic `CharacterSwitcher`, caches compact library thumbnails so repeated syncs
-/// never re-decode PNGs, synchronizes `QuackRuntime` changes (from touch, voice, `quackctl`,
-/// or MCP) onto the Slint screen, drives real Sounds Pack WAV playback through `audio::Player`,
+/// Synchronizes runtime changes onto the Slint screen, drives Sounds playback,
 /// and forwards volume updates to the device amplifier.
 pub struct QuackUiDriver {
     pub(super) controller: Arc<QuackApplianceController>,
-    pub(super) switcher: Option<CharacterSwitcher>,
     pub(super) player: Player,
     pub(super) core_tx: std::sync::mpsc::Sender<CoreEvent>,
-    pub(super) char_thumbs: HashMap<String, Image>,
     pub(super) sound_thumbs: HashMap<String, Image>,
     pub(super) sound_library_projection: Option<(u64, LocaleConfig)>,
     pub(super) sound_assets_revision: Option<u64>,
@@ -29,7 +25,7 @@ pub struct QuackUiDriver {
     pub(super) sound_clip_rx: Option<tokio::sync::oneshot::Receiver<Option<Arc<Clip>>>>,
     pub(super) pending_sound: Option<Arc<Clip>>,
     pub(super) sound_quiet_at: Option<Instant>,
-    pub(super) asset_rx: Option<tokio::sync::oneshot::Receiver<LibraryAssets>>,
+    pub(super) asset_rx: Option<tokio::sync::oneshot::Receiver<Vec<(String, DecodedRgba)>>>,
     pub(super) last_library_page: String,
     pub(super) home_projection: Option<HomeProjection>,
     pub(super) camera_wall_open: bool,
@@ -44,15 +40,6 @@ pub struct QuackUiDriver {
     pub(super) music_cover_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
     pub(super) music_cover_dirty: bool,
     pub(super) last_lyrics_track: Option<(String, String)>,
-    pub(super) gathering_loader: Option<GatheringSpriteLoader>,
-    pub(super) family_sprites: Vec<crate::ui::FamilySpriteView>,
-    pub(super) gathering_exit: Option<Instant>,
-    pub(super) stage_members: Vec<presence::GatheringMember>,
-    pub(super) stage_pose: character::State,
-    pub(super) stage_mood: StageMood,
-    pub(super) stage_director: Option<StageDirector>,
-    pub(super) stage_motion_revision: Option<u64>,
-    pub(super) stage_visible: bool,
     pub(super) active_sound_source: Option<SourceId>,
     pub(super) active_sound_in_voice: bool,
     pub(super) ready_events: tokio::sync::broadcast::Receiver<quack_agent::sounds_pipeline::PackReadyEvent>,
@@ -62,9 +49,7 @@ pub struct QuackUiDriver {
     pub(super) projected_wake_key: Option<(Vec<String>, String)>,
     pub(super) last_volume: Option<u8>,
     pub(super) last_brightness: Option<u8>,
-    pub(super) last_night: bool,
     pub(super) last_active_app: String,
-    pub(super) last_state: character::State,
     pub(super) last_phase: crate::core::Phase,
     pub(super) last_portrait: bool,
     pub(super) initialized: bool,
@@ -98,7 +83,6 @@ pub struct QuackUiDriver {
     pub(super) startup_dismissed: Arc<AtomicBool>,
     pub(super) boot_at: Instant,
     pub(super) thumb_prewarm_started: bool,
-    pub(super) thumb_prewarm_rx: Option<tokio::sync::oneshot::Receiver<ThumbPrewarmResult>>,
     #[cfg(feature = "qa")]
     pub(super) qa: QaDriverState,
 }
@@ -109,18 +93,8 @@ impl QuackUiDriver {
         player: Player,
         core_tx: std::sync::mpsc::Sender<CoreEvent>,
     ) -> Self {
-        let switcher = CharacterSwitcher::new_with_discovered(
-            vec![controller.characters_dir().to_path_buf()],
-            controller.discovered_character_packs(),
-        )
-        .map_err(|e| log::warn!("CharacterSwitcher init failed: {e}"))
-        .ok();
         let initial_app = controller.runtime().ctx.settings.get().active_app;
         let ready_events = controller.runtime.ctx.sounds_pipeline.subscribe_ready();
-        let (min, max) = controller.presence_config.heartbeat_window_secs();
-        let stage_director = controller.stage_animations
-            .then(|| StageDirector::new(min, max))
-            .and_then(|result| result.map_err(|err| log::warn!("stage director: {err}")).ok());
         let companion = Arc::new(Mutex::new(crate::companion_ui::CompanionUiState::new(
             controller.companion_handle(),
             controller.take_companion_avahi(),
@@ -154,10 +128,8 @@ impl QuackUiDriver {
             };
         Self {
             controller,
-            switcher,
             player,
             core_tx,
-            char_thumbs: HashMap::new(),
             sound_thumbs: HashMap::new(),
             sound_library_projection: None,
             sound_assets_revision: None,
@@ -184,17 +156,6 @@ impl QuackUiDriver {
             music_cover_rx: None,
             music_cover_dirty: false,
             last_lyrics_track: None,
-            gathering_loader: GatheringSpriteLoader::new(presence::SPRITE_CACHE_BUDGET_BYTES)
-                .map_err(|err| log::warn!("gathering sprites: {err}"))
-                .ok(),
-            family_sprites: Vec::new(),
-            gathering_exit: None,
-            stage_members: Vec::new(),
-            stage_pose: character::State::Idle,
-            stage_mood: StageMood::Idle,
-            stage_director,
-            stage_motion_revision: None,
-            stage_visible: false,
             active_sound_source: None,
             active_sound_in_voice: false,
             ready_events,
@@ -204,9 +165,7 @@ impl QuackUiDriver {
             projected_wake_key: None,
             last_volume: None,
             last_brightness: None,
-            last_night: false,
             last_active_app: initial_app,
-            last_state: character::State::Idle,
             last_phase: crate::core::Phase::Home,
             last_portrait: false,
             initialized: false,
@@ -240,7 +199,6 @@ impl QuackUiDriver {
             startup_dismissed: Arc::new(AtomicBool::new(false)),
             boot_at: Instant::now(),
             thumb_prewarm_started: false,
-            thumb_prewarm_rx: None,
             #[cfg(feature = "qa")]
             qa: QaDriverState::default(),
         }
@@ -303,60 +261,21 @@ impl QuackUiDriver {
     pub fn poll(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
         #[cfg(feature = "qa")]
         let poll_started = Instant::now();
+        let visible_state_changed = phase != self.last_phase;
         self.last_phase = phase;
         let size = screen.window().size();
         let portrait = size.width > 0 && size.height > 0 && size.width < size.height;
         if portrait != self.last_portrait {
             self.last_portrait = portrait;
-            // Re-layout pre-decoded gathering sprites for the new viewport with zero disk I/O.
-            self.stage_motion_revision = None;
-            if let Some(director) = self.stage_director.as_mut() {
-                director.clear();
-            }
             self.controller.mark_ui_dirty();
         }
         let settings = self.controller.runtime.ctx.settings.get();
         let night = settings.focus_mode.is_sleep();
         self.poll_startup_welcome(screen, night, phase);
-        let state = if night && !phase.in_conversation() {
-            character::State::Sleeping
-        } else {
-            phase_to_character_state(phase)
-        };
-        let visible_state_changed = state != self.last_state;
         let mut ready = false;
-        let voice_rig_active = self.stage_members.is_empty()
-            && settings.character_visible
-            && !night
-            && self.controller.stage_animations
-            && matches!(
-                state,
-                character::State::Listening
-                    | character::State::Thinking
-                    | character::State::Speaking
-                    | character::State::Error
-            );
-        let rig_still = !voice_rig_active || screen.get_still();
-        let rig_rms = screen.wave_rms();
-        if let Some(ref mut switcher) = self.switcher {
-            ready = switcher.poll(screen, state).is_some();
-            if (state != self.last_state || ready) && switcher.active_id().is_some() {
-                if night != self.last_night && matches!(state, character::State::Idle | character::State::Sleeping) {
-                    switcher.set_sleeping(screen, night);
-                } else {
-                    switcher.set_active_state_pose(screen, state);
-                }
-            }
-            ready |= switcher.tick_voice_rig(screen, state, rig_still, rig_rms);
-        }
-        self.last_night = night;
-        self.last_state = state;
         self.project_cameras(screen, phase);
         let page = screen.get_page();
         if page != self.last_library_page {
-            if page == "character-library" {
-                self.load_library_assets(&page);
-            }
             if is_sound_library_page(&self.last_library_page) {
                 // Retry missing thumbnail files on the next visit.
                 self.sound_assets_revision = None;
@@ -371,47 +290,15 @@ impl QuackUiDriver {
             }
             _ => None,
         };
-        if let Some(assets) = assets {
+        if let Some(thumbnails) = assets {
             self.asset_rx = None;
             ready = true;
-            if let Some(packs) = assets.character_packs
-                && let Some(switcher) = &mut self.switcher
-            {
-                switcher.replace_packs(packs);
-                self.controller.runtime.ctx.home_refresh.notify_one();
-            }
-            if !assets.characters && !assets.thumbnails.is_empty() {
+            if !thumbnails.is_empty() {
                 self.sound_library_projection = None;
             }
-            for (id, image) in assets.thumbnails {
-                if assets.characters {
-                    self.char_thumbs.insert(id, image.into_image());
-                } else {
-                    self.sound_thumbs.insert(id, image.into_image());
-                }
+            for (id, image) in thumbnails {
+                self.sound_thumbs.insert(id, image.into_image());
             }
-        }
-        let prewarm = match self.thumb_prewarm_rx.as_mut().map(|rx| rx.try_recv()) {
-            Some(Ok(prewarm)) => Some(prewarm),
-            Some(Err(tokio::sync::oneshot::error::TryRecvError::Closed)) => {
-                self.thumb_prewarm_rx = None;
-                None
-            }
-            _ => None,
-        };
-        if let Some(prewarm) = prewarm {
-            self.thumb_prewarm_rx = None;
-            for (id, image) in prewarm.char_thumbnails {
-                self.char_thumbs.entry(id).or_insert_with(|| image.into_image());
-            }
-            if !prewarm.sound_thumbnails.is_empty() {
-                for (id, image) in prewarm.sound_thumbnails {
-                    self.sound_thumbs.entry(id).or_insert_with(|| image.into_image());
-                }
-                self.sound_library_projection = None;
-                self.sound_assets_revision = Some(prewarm.sound_revision);
-            }
-            ready = true;
         }
         self.maybe_start_thumb_prewarm(night, phase);
         if is_sound_library_page(&page) {
@@ -442,10 +329,6 @@ impl QuackUiDriver {
             self.music_cover_dirty = true;
             ready = true;
         }
-        ready |= self
-            .gathering_loader
-            .as_mut()
-            .is_some_and(GatheringSpriteLoader::poll);
         let enroll_active = self
             .controller
             .wake_enroll_controller()
@@ -500,7 +383,6 @@ impl QuackUiDriver {
             screen.set_page("home");
         }
         self.sync_weather_ui(screen);
-        self.poll_stage_motion(screen);
         self.play_sound_when_quiet();
         // The queue also holds notifications emitted before the driver subscribed.
         while !matches!(self.ready_events.try_recv(),
@@ -534,16 +416,13 @@ impl QuackUiDriver {
         self.projected_settings = Some(self.controller.runtime.ctx.settings.get());
         self.prepare_sound();
         self.project_music(screen);
-        self.controller.sync_runtime_to_screen_with_thumbs(
+        self.controller.project_runtime_to_screen(
             screen,
-            self.switcher.as_mut(),
-            &self.char_thumbs,
             self.sound_image
                 .as_ref()
                 .map(|(path, image)| (path.as_str(), image)),
             true,
         );
-        self.project_gathering(screen);
         self.project_youtube(screen);
         self.project_home_if_changed(screen);
         if let Some(camera) = &self.controller.camera {
