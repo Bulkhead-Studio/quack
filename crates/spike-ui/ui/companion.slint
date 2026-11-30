@@ -68,7 +68,7 @@ import { ScrollFade, MusicBar, CornerClock,
     Icon, BareButton, PrimaryButton, PillButton, InfoCard, TimerCard, NowPlayingCard, PageHeader, Toggle,
     Tile, SectionTitle, Row, Group, TimerLine, AlarmLine, ChatUser, ChatCharacter, ChatSeparator,
     Step, Stepper, Chip, Dialog, Separator, VolumeHud, GlyphButton, ControlTile, LevelBar, Feedback,
-    DoneCard, Status
+    DoneCard, RingButton, Status
 } from "design/components.slint";
 import { CasaScreen, CasaBridge } from "casa.slint";
 export { CasaBridge, CasaMenuRow } from "casa.slint";
@@ -106,6 +106,116 @@ component VoiceAction inherits Rectangle {
         clicked => {
             Feedback.tap();
             root.clicked();
+        }
+    }
+}
+
+// HLS is rendered here, so its controls use the receiver's timeline.
+component MirrorTransport inherits Rectangle {
+    in property <string> session;
+    in property <bool> seekable;
+    in property <bool> playing;
+    in property <float> progress;
+    in property <string> elapsed;
+    in property <string> duration;
+    out property <bool> scrubbing: seek-touch.pressed;
+    callback poked();
+    callback action(string, int, float);
+
+    height: 132px;
+
+    HorizontalLayout {
+        x: (parent.width - self.width) / 2;
+        width: self.preferred-width;
+        height: 64px;
+        spacing: 12px;
+
+        if root.seekable: PillButton {
+            width: 80px;
+            label: "−10";
+            accessible-role: button;
+            accessible-label: "Back 10 seconds";
+            clicked => { root.action(root.session, -10, 0); }
+        }
+        RingButton {
+            icon: root.playing ? Icons.pause-28 : Icons.play-28;
+            accessible-role: button;
+            accessible-label: root.playing ? "Pause video" : "Play video";
+            clicked => { root.action(root.session, 0, 0); }
+        }
+        if root.seekable: PillButton {
+            width: 80px;
+            label: "+10";
+            accessible-role: button;
+            accessible-label: "Forward 10 seconds";
+            clicked => { root.action(root.session, 10, 0); }
+        }
+    }
+    Text {
+        x: 0;
+        y: 70px;
+        text: root.elapsed;
+        font-family: "Inter Tnum";
+        font-size: 19px;
+        color: Theme.text-2;
+    }
+    Text {
+        x: parent.width - self.width;
+        y: 70px;
+        text: root.duration;
+        font-family: "Inter Tnum";
+        font-size: 19px;
+        color: Theme.text-2;
+    }
+    seek-bar := Rectangle {
+        visible: root.seekable;
+        property <string> gesture-session;
+        y: 92px;
+        width: 100%;
+        height: 40px;
+        accessible-role: slider;
+        accessible-label: "Video position";
+        accessible-value: root.elapsed + " / " + root.duration;
+        property <float> fraction: seek-touch.pressed
+            ? clamp(seek-touch.mouse-x / self.width, 0, 1)
+            : clamp(root.progress, 0, 1);
+
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: parent.width;
+            height: 6px;
+            border-radius: 3px;
+            background: Theme.line;
+            Rectangle {
+                x: 0;
+                width: parent.width * seek-bar.fraction;
+                height: parent.height;
+                border-radius: 3px;
+                background: Theme.accent;
+            }
+        }
+        Rectangle {
+            x: clamp(parent.width * seek-bar.fraction - self.width / 2, 0px, parent.width - self.width);
+            y: (parent.height - self.height) / 2;
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            background: Theme.accent;
+        }
+        seek-touch := TouchArea {
+            enabled: root.seekable;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down {
+                    seek-bar.gesture-session = root.session;
+                    root.poked();
+                } else if e.kind == PointerEventKind.up {
+                    root.action(seek-bar.gesture-session, 1, clamp(self.mouse-x / self.width, 0, 1));
+                    seek-bar.gesture-session = "";
+                }
+            }
+            moved => {
+                if self.pressed { root.poked(); }
+            }
         }
     }
 }
@@ -232,11 +342,9 @@ export component CompanionWindow inherits Window {
     // v0 YouTube App (browse grid + lean playback shell paired with WPE viewer on-device).
     in property <[YouTubeVideoRow]> youtube-videos: [];
     in-out property <string> youtube-category: "All";
-    in property <string> youtube-link-status: "";
-    in property <image> youtube-link-qr;
-    in property <string> youtube-link-url: "";
-    in-out property <bool> youtube-link-overlay-open: false;
-    in property <bool> youtube-linked: false;
+    in property <bool> youtube-receiver-available;
+    in property <bool> youtube-discoverable;
+    in property <bool> youtube-receiver-active;
     in-out property <bool> youtube-playing: false;
     in property <image> youtube-frame;
     in property <string> youtube-current-title: "";
@@ -247,11 +355,9 @@ export component CompanionWindow inherits Window {
     in-out property <bool> youtube-paused: false;
     callback youtube-video-clicked(string);
     callback youtube-category-changed(string);
-    callback youtube-link-clicked();
     callback youtube-toggle-play();
     callback youtube-seek(int);
     callback youtube-stop();
-    callback youtube-back();
     // v0 AirPlay / Music App (reuses music-* state directly; adds hero cover + synced lyrics).
     in property <string> airplay-device-name: "Quack Display";
     in property <bool> airplay-hls-enabled: true;
@@ -260,6 +366,8 @@ export component CompanionWindow inherits Window {
     in property <string> music-lyric-current: "";
     in property <string> music-lyric-next: "";
     in property <string> music-lyric-next2: "";
+    in property <string> music-control-target: "airplay";
+    property <bool> music-remote-controls: root.music-control-target != "";
     callback airplay-stop();
     // v0 Quack Settings (revisioned settings + atomic Undo).
     in-out property <string> quack-speech-pace: "normal";
@@ -312,7 +420,6 @@ export component CompanionWindow inherits Window {
     callback wake-enroll-save-clicked();
     callback wake-enroll-cancel-clicked();
     in property <string> quack-ha-status: "Connected";
-    in property <string> quack-youtube-status: "TV code";
     in property <string> quack-calendar-status: "Linked";
     in property <string> quack-airplay-status: "HLS ready";
     in property <int> quack-settings-revision: 4;
@@ -509,7 +616,6 @@ export component CompanionWindow inherits Window {
     in property <bool> camera-allow: false;
     in property <string> camera-privacy-status: "";
     callback camera-allow-changed(bool);
-    callback youtube-link-cancelled();
     callback youtube-viewer-clicked();
     in property <string> youtube-dial-name: "Quack";
     private property <string> pack-ready-message: "";
@@ -723,6 +829,12 @@ export component CompanionWindow inherits Window {
     // the sender rotates). The page is `page == "mirror"`.
     in property <bool> mirror-active: false;
     in property <string> mirror-source;
+    in property <string> mirror-session;
+    in property <bool> mirror-seekable;
+    in property <bool> mirror-playing;
+    in property <float> mirror-progress;
+    in property <string> mirror-elapsed;
+    in property <string> mirror-duration;
     in property <image> mirror-frame;
     in property <length> mirror-frame-width: 368px;
     in property <length> mirror-frame-height: 800px;
@@ -862,6 +974,7 @@ export component CompanionWindow inherits Window {
     callback music-toggle();
     // A touch on the mirroring page: its controls come up (or stay) for a while.
     callback mirror-poked();
+    callback mirror-action(string, int, float);
     callback music-next();
     callback mirror-stop();
     callback ready-dismissed();
@@ -1557,14 +1670,15 @@ export component CompanionWindow inherits Window {
                     title: c.title;
                     detail: c.text;
                     playing: !c.paused;
+                    show-toggle: root.music-remote-controls;
                     tapped => {
-                        root.page = "music";
+                        root.page = "airplay";
                     }
                     play-pause => {
                         root.music-toggle();
                     }
-                    next => {
-                        root.music-next();
+                    close => {
+                        root.airplay-stop();
                     }
                 }
                 if c.kind != "timer" && c.kind != "music": InfoCard {
@@ -1579,6 +1693,7 @@ export component CompanionWindow inherits Window {
                         : c.kind == "upcoming" ? Icons.calendar-clock-32
                         : c.kind == "alarm" ? Icons.alarm-32
                         : c.kind == "mirror" ? Icons.cast-connected-32
+                        : c.kind == "youtube" ? QuackIcons.youtube-play
                         : c.kind == "ready" ? Icons.check-circle-32
                         : c.kind == "hc-alert" ? Icons.alert-circle-32
                         : c.kind == "hc-check" ? Icons.check-circle-32
@@ -1596,7 +1711,10 @@ export component CompanionWindow inherits Window {
                     text: c.text;
                     action: c.kind == "done-undo" ? root.t.undo
                         : c.kind == "message" || c.kind == "reminder" || c.kind.starts-with("hc-") ? root.t.ok : "";
-                    closable: c.kind == "mirror" || c.kind == "ready";
+                    closable: c.kind == "mirror" || c.kind == "youtube" || c.kind == "ready";
+                    close-label: c.kind == "youtube" ? "Stop YouTube"
+                        : c.kind == "mirror" ? "Stop AirPlay video"
+                        : "Close";
                     action-clicked => {
                         if (c.kind == "done-undo") {
                             root.done-undo-clicked();
@@ -1607,6 +1725,8 @@ export component CompanionWindow inherits Window {
                     close-clicked => {
                         if (c.kind == "ready") {
                             root.ready-dismissed();
+                        } else if (c.kind == "youtube") {
+                            root.youtube-stop();
                         } else {
                             root.mirror-stop();
                         }
@@ -1620,6 +1740,9 @@ export component CompanionWindow inherits Window {
                             root.page = "timers";
                         } else if (c.kind == "mirror") {
                             root.page = "mirror";
+                        } else if (c.kind == "youtube") {
+                            root.page = "youtube";
+                            root.youtube-viewer-clicked();
                         } else if (c.kind == "ready") {
                             root.ready-dismissed();
                             root.home-assistant-clicked();
@@ -1807,12 +1930,10 @@ export component CompanionWindow inherits Window {
             dial-name: root.youtube-dial-name;
             videos: root.youtube-videos;
             category <=> root.youtube-category;
-            link-status: root.youtube-link-status;
-            link-qr: root.youtube-link-qr;
-            link-url: root.youtube-link-url;
-            link-overlay-open <=> root.youtube-link-overlay-open;
-            linked: root.youtube-linked;
-            playing <=> root.youtube-playing;
+            receiver-available: root.youtube-receiver-available;
+            discoverable: root.youtube-discoverable;
+            receiver-active: root.youtube-receiver-active;
+            playing: root.youtube-playing && root.youtube-frame.width > 0;
             frame: root.youtube-frame;
             current-title: root.youtube-current-title;
             current-channel: root.youtube-current-channel;
@@ -1828,33 +1949,18 @@ export component CompanionWindow inherits Window {
             category-changed(cat) => {
                 root.youtube-category-changed(cat);
             }
-            link-clicked => {
-                root.youtube-link-clicked();
-            }
-            link-cancelled => { root.youtube-link-cancelled(); }
-            viewer-clicked => {
-                root.youtube-link-overlay-open = false;
-                root.youtube-viewer-clicked();
-            }
+            viewer-clicked => { root.youtube-viewer-clicked(); }
             toggle-play => {
-                root.youtube-paused = !root.youtube-paused;
                 root.youtube-toggle-play();
             }
             seek(delta) => {
                 root.youtube-seek(delta);
             }
             stop => {
-                root.youtube-playing = false;
                 root.youtube-stop();
             }
             back => {
-                if (root.youtube-playing) {
-                    root.youtube-playing = false;
-                    root.youtube-stop();
-                } else {
-                    root.youtube-back();
-                    root.page = "home";
-                }
+                root.move-shell(-1);
             }
             talk-clicked => {
                 root.talk-clicked();
@@ -1888,6 +1994,7 @@ export component CompanionWindow inherits Window {
             paused: root.music-paused;
             device-name: root.airplay-device-name;
             hls-enabled: root.airplay-hls-enabled;
+            remote-controls: root.music-remote-controls;
             lyrics-open <=> root.music-lyrics-open;
             lyric-prev: root.music-lyric-prev;
             lyric-current: root.music-lyric-current;
@@ -1908,7 +2015,7 @@ export component CompanionWindow inherits Window {
                 root.airplay-stop();
             }
             back => {
-                root.page = "home";
+                root.move-shell(-1);
             }
             talk-clicked => {
                 root.talk-clicked();
@@ -1950,7 +2057,6 @@ export component CompanionWindow inherits Window {
             conversations-label: root.t.conversations;
             open-conversations => { root.page = "chat"; }
             ha-status: root.quack-ha-status;
-            youtube-status: root.quack-youtube-status;
             calendar-status: root.quack-calendar-status;
             airplay-status: root.quack-airplay-status;
             open-presence-setup => {
@@ -3396,11 +3502,7 @@ export component CompanionWindow inherits Window {
         background: #000000.with-alpha(0.35 * root.covered);
     }
 
-    // ---- Screen mirroring: the sender's screen centred on the character's background, as large
-    // as it fits (no plate around his pose). With wide bands at the sides (a portrait sender) the character keeps a stage in the left one
-    // (his state, small, while the wake word is answered) and the controls stay in the right
-    // one; over a video that fills the screen nothing is on top at rest, a tap brings up a bar
-    // of controls at the bottom for 4 s and a conversation comes as Home Assistant's bar.
+    // Fit the sender's frame to the screen. Wide side bands hold controls outside the video.
     if root.mirror-t > 0.001: Rectangle {
         // It moves the way the swipe that closes it goes, as Home Assistant's view: in from the
         // side away from the home button's edge, out towards it (edge right: out to the left).
@@ -3523,7 +3625,7 @@ export component CompanionWindow inherits Window {
                 vertical-alignment: center;
                 overflow: elide;
             }
-            // Who mirrors, at the bottom, level with "Okay Alfred" (it is stopped from the home's card).
+            // Name of the sender.
             HorizontalLayout {
                 x: (parent.width - self.width) / 2;
                 y: Grid.band-y + 12px;
@@ -3550,30 +3652,18 @@ export component CompanionWindow inherits Window {
                     overflow: elide;
                 }
             }
-            GlyphButton {
-                x: parent.cx - 144px;
-                y: 344px;
-                icon: Icons.skip-previous-36;
-                clicked => {
-                    root.music-previous();
-                }
-            }
-            PrimaryButton {
-                x: parent.cx - self.width / 2;
+            if root.mirror-session != "": MirrorTransport {
+                x: 32px;
                 y: 328px;
-                icon: root.music-paused ? Icons.play-44 : Icons.pause-44;
-                label: "";
-                clicked => {
-                    root.music-toggle();
-                }
-            }
-            GlyphButton {
-                x: parent.cx + 80px;
-                y: 344px;
-                icon: Icons.skip-next-36;
-                clicked => {
-                    root.music-next();
-                }
+                width: parent.width - 64px;
+                session: root.mirror-session;
+                seekable: root.mirror-seekable;
+                playing: root.mirror-playing;
+                progress: root.mirror-progress;
+                elapsed: root.mirror-elapsed;
+                duration: root.mirror-duration;
+                poked => { root.mirror-poked(); }
+                action(session, action, fraction) => { root.mirror-action(session, action, fraction); }
             }
             LevelBar {
                 x: 32px;
@@ -3623,34 +3713,51 @@ export component CompanionWindow inherits Window {
 
         // -- Over a video that fills the screen: the bar of controls, up from the bottom edge
         // on a tap (in the bottom band of a sideways phone), away 4 s after the last touch.
-        if !root.mirror-sides: MusicBar {
+        if !root.mirror-sides: Rectangle {
             x: (parent.width - self.width) / 2;
-            // Centred in the band below the video when it has room (a sideways phone), else
-            // 16 px off the bottom edge, over the picture.
+            width: min(parent.width - 32px, root.mirror-session == "" ? 420px : 640px);
+            height: root.mirror-session == "" ? 56px : 156px;
             property <length> vband: (root.height - root.mirror-h) / 2;
-            y: !root.mirror-chrome ? parent.height + 8px
+            y: !root.mirror-chrome && !overlay-transport.scrubbing ? parent.height + 8px
                 : self.vband >= self.height + 8px ? parent.height - self.vband + (self.vband - self.height) / 2
                 : parent.height - 16px - self.height;
             animate y {
                 duration: 180ms;
                 easing: ease-out;
             }
-            source: root.mirror-source;
-            paused: root.music-paused;
-            poked => {
-                root.mirror-poked();
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: 28px;
+
+            if root.mirror-session == "": Text {
+                x: 24px;
+                width: parent.width - 48px;
+                height: parent.height;
+                text: root.mirror-source;
+                color: Theme.text-2;
+                font-size: 22px;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+                overflow: elide;
             }
-            previous => {
-                root.mirror-poked();
-                root.music-previous();
-            }
-            toggle => {
-                root.mirror-poked();
-                root.music-toggle();
-            }
-            next => {
-                root.mirror-poked();
-                root.music-next();
+            overlay-transport := MirrorTransport {
+                visible: root.mirror-session != "";
+                opacity: root.mirror-session != "" ? 1 : 0;
+                x: 24px;
+                y: 12px;
+                width: parent.width - 48px;
+                session: root.mirror-session;
+                seekable: root.mirror-seekable;
+                playing: root.mirror-playing;
+                progress: root.mirror-progress;
+                elapsed: root.mirror-elapsed;
+                duration: root.mirror-duration;
+                poked => { root.mirror-poked(); }
+                action(session, action, fraction) => {
+                    root.mirror-poked();
+                    root.mirror-action(session, action, fraction);
+                }
             }
         }
     }
@@ -4005,7 +4112,8 @@ export component CompanionWindow inherits Window {
         property <int> last-row: floor(max(0, self.total-tiles - 1) / 3);
         property <int> last-row-count: max(1, self.total-tiles - self.last-row * 3);
         property <length> tile-w: (self.content-w - 2 * 24px) / 3;
-        property <length> content-end: 24px + self.tile-rows * 112px + 184px + ((root.music-playing || root.cards.length > 0) ? 116px : 0px);
+        property <bool> has-player: root.music-playing || root.mirror-active || root.youtube-receiver-active || root.sounds-title != "";
+        property <length> content-end: 24px + self.tile-rows * 112px + 184px + ((self.has-player || root.cards.length > 0) ? 116px : 0px);
         x: (root.width - self.width) / 2;
         y: root.control-dragging ? clamp(root.control-drag-y, -self.height, 0px) : (root.control-open ? 0px : -self.height);
         width: self.content-w + 48px;
@@ -4118,7 +4226,18 @@ export component CompanionWindow inherits Window {
                 root.control-brightness-auto();
             }
         }
-        if root.music-playing: Rectangle {
+        if control.has-player: media-card := Rectangle {
+            property <bool> video: root.mirror-active || root.youtube-receiver-active;
+            property <bool> sound: !self.video && root.sounds-title != "";
+            property <string> title: root.mirror-active ? "AirPlay video"
+                : root.youtube-receiver-active ? "YouTube on TV"
+                : self.sound ? root.sounds-title
+                : root.music-title;
+            property <string> subtitle: root.mirror-active ? root.mirror-source
+                : root.youtube-receiver-active ? root.youtube-dial-name
+                : self.sound ? (root.sounds-subtitle != "" ? root.sounds-subtitle : "Sounds")
+                : (root.music-artist != "" ? root.music-artist + " · " + root.music-source : root.music-source);
+            property <bool> show-toggle: !self.video && !self.sound && root.music-remote-controls;
             x: 24px;
             y: 24px + control.tile-rows * 112px + 16px + 168px;
             width: control.content-w;
@@ -4126,6 +4245,23 @@ export component CompanionWindow inherits Window {
             border-radius: Grid.tile-radius;
             background: Theme.surface;
             border-width: 0px;
+            TouchArea {
+                accessible-role: button;
+                accessible-label: "Open Now Playing";
+                clicked => {
+                    root.control-open = false;
+                    if root.mirror-active {
+                        root.page = "mirror";
+                    } else if root.youtube-receiver-active {
+                        root.page = "youtube";
+                        root.youtube-viewer-clicked();
+                    } else if root.sounds-title != "" {
+                        // Active sound overlay sits directly beneath the tray.
+                    } else {
+                        root.page = "airplay";
+                    }
+                }
+            }
             Rectangle {
                 x: 16px;
                 y: 16px;
@@ -4134,10 +4270,10 @@ export component CompanionWindow inherits Window {
                 border-radius: 12px;
                 clip: true;
                 background: Theme.surface-2;
-                Image {
+                if !media-card.video: Image {
                     width: parent.width;
                     height: parent.height;
-                    source: root.music-cover;
+                    source: media-card.sound ? root.sounds-image : root.music-cover;
                     image-fit: ImageFit.cover;
                 }
                 // No cover art for this track: a note, never the previous track's picture.
@@ -4146,16 +4282,18 @@ export component CompanionWindow inherits Window {
                     y: (parent.height - self.height) / 2;
                     width: 32px;
                     height: 32px;
-                    source: Icons.music-note-32;
+                    source: root.youtube-receiver-active ? QuackIcons.youtube-play
+                        : media-card.video ? Icons.cast-audio-32
+                        : Icons.music-note-32;
                     color: Theme.text-3;
-                    visible: root.music-cover.width == 0;
+                    visible: media-card.video || (media-card.sound ? root.sounds-image.width == 0 : root.music-cover.width == 0);
                 }
             }
             Text {
                 x: 108px;
                 y: 18px;
-                width: parent.width - 108px - 96px;
-                text: root.music-title;
+                width: parent.width - 108px - (parent.show-toggle ? 160px : 88px);
+                text: parent.title;
                 font-size: 28px;
                 color: Theme.text;
                 overflow: elide;
@@ -4163,24 +4301,45 @@ export component CompanionWindow inherits Window {
             Text {
                 x: 108px;
                 y: 56px;
-                width: parent.width - 108px - 96px;
-                text: root.music-artist + " · " + root.music-source;
+                width: parent.width - 108px - (parent.show-toggle ? 160px : 88px);
+                text: parent.subtitle;
                 font-size: 24px;
                 color: Theme.text-2;
                 overflow: elide;
             }
-            GlyphButton {
-                x: parent.width - 80px;
+            if media-card.show-toggle: GlyphButton {
+                x: parent.width - 148px;
                 y: 20px;
                 icon: root.music-paused ? Icons.play-28 : Icons.pause-28;
                 icon-color: Theme.accent;
+                accessible-role: button;
+                accessible-label: root.music-paused ? "Play music" : "Pause music";
                 clicked => {
                     root.music-toggle();
                 }
             }
+            GlyphButton {
+                x: parent.width - 76px;
+                y: 20px;
+                icon: Icons.close-36;
+                icon-color: Theme.text-2;
+                accessible-role: button;
+                accessible-label: "Stop media";
+                clicked => {
+                    if root.mirror-active {
+                        root.mirror-stop();
+                    } else if root.youtube-receiver-active {
+                        root.youtube-stop();
+                    } else if root.sounds-title != "" {
+                        root.sounds-stop();
+                    } else {
+                        root.airplay-stop();
+                    }
+                }
+            }
         }
         // Notification glance strip in the Control & Notification Tray (when music is not occupying the slot).
-        if !root.music-playing && root.cards.length > 0: Rectangle {
+        if !control.has-player && root.cards.length > 0: Rectangle {
             x: 24px;
             y: 24px + control.tile-rows * 112px + 16px + 168px;
             width: control.content-w;

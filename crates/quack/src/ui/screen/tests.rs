@@ -541,3 +541,97 @@ fn isolated_memory_closure_forgets_finalized_and_partial_text() {
     assert!(dialogue.rows().is_empty());
     assert_eq!(dialogue.caption(), ("", ""));
 }
+
+#[test]
+fn home_music_card_requires_audio_session_and_tracks_pause() {
+    use slint::Model as _;
+
+    let dir = std::env::temp_dir().join(format!("quack-home-music-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        std::path::Path::new(""),
+        0,
+    )
+    .unwrap();
+    let character = std::rc::Rc::new(
+        character::load(&character::repo_characters().join("alfred")).unwrap(),
+    );
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: "en".into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            animations: false,
+            ..Default::default()
+        },
+        state_dir: Some(dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: crate::settings::FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        quack_managed_character: true,
+    };
+    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    ui.show(Phase::Home);
+
+    let mut session = crate::airplay::NowPlaying::default();
+    session.source = "Sender".into();
+    ui.apply(UiCommand::Music(Some(session.clone())));
+    assert!(
+        ui.screen
+            .get_cards()
+            .iter()
+            .all(|card| card.kind.as_str() != "music"),
+        "connection metadata without audio must not flash a Home music card"
+    );
+
+    session.title = "Night Drive".into();
+    session.artist = "Quack Quartet".into();
+    ui.apply(UiCommand::Music(Some(session.clone())));
+    let paused_card = ui
+        .screen
+        .get_cards()
+        .iter()
+        .find(|card| card.kind.as_str() == "music")
+        .expect("paused audio session should keep a Home music card");
+    assert!(paused_card.paused);
+
+    session.set_playing(true);
+    ui.apply(UiCommand::Music(Some(session)));
+    let playing_card = ui
+        .screen
+        .get_cards()
+        .iter()
+        .find(|card| card.kind.as_str() == "music")
+        .expect("playing audio session should show a Home music card");
+    assert!(!playing_card.paused);
+
+    ui.screen.set_youtube_receiver_active(true);
+    ui.poll();
+    assert!(
+        ui.screen
+            .get_cards()
+            .iter()
+            .any(|card| card.kind.as_str() == "youtube"),
+        "active YouTube TV receiver should show a Home card"
+    );
+    ui.screen.set_youtube_receiver_active(false);
+    ui.poll();
+    assert!(
+        ui.screen
+            .get_cards()
+            .iter()
+            .all(|card| card.kind.as_str() != "youtube"),
+        "stopped YouTube TV receiver should clear the Home card"
+    );
+
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&dir);
+}

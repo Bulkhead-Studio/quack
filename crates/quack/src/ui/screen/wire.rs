@@ -277,14 +277,25 @@ impl<S: Screen> Ui<S> {
                 ui.poke_mirror();
             }
         });
-        let tx = self.core.clone();
-        self.screen.on_music_toggle(move || {
-            let _ = tx.send(CoreEvent::Ui(UiEvent::MusicToggle));
-        });
-        let tx = self.core.clone();
-        self.screen.on_music_next(move || {
-            let _ = tx.send(CoreEvent::Ui(UiEvent::MusicNext));
-        });
+        use quack_agent::music::MusicTransportAction;
+        let music = |action| {
+            let ui = Rc::downgrade(self);
+            move || {
+                if let Some(ui) = ui.upgrade() {
+                    let target = ui.screen.get_music_control_target();
+                    let _ = ui
+                        .core
+                        .send(CoreEvent::Ui(UiEvent::MusicTransport { target, action }));
+                }
+            }
+        };
+        self.screen
+            .on_music_toggle(music(MusicTransportAction::Toggle));
+        self.screen.on_music_next(music(MusicTransportAction::Next));
+        self.screen
+            .on_music_previous(music(MusicTransportAction::Previous));
+        self.screen
+            .on_airplay_stop(music(MusicTransportAction::Stop));
         let ui = Rc::downgrade(self);
         self.screen.on_ready_dismissed(move || {
             if let Some(ui) = ui.upgrade() {
@@ -297,8 +308,8 @@ impl<S: Screen> Ui<S> {
             let _ = tx.send(CoreEvent::Ui(UiEvent::MirrorStop));
         });
         let tx = self.core.clone();
-        self.screen.on_music_previous(move || {
-            let _ = tx.send(CoreEvent::Ui(UiEvent::MusicPrevious));
+        self.screen.on_mirror_action(move |session, action| {
+            let _ = tx.send(CoreEvent::Ui(UiEvent::MirrorAction(session, action)));
         });
         let tx = self.core.clone();
         self.screen.on_tap(move || {

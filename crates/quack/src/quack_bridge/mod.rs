@@ -42,7 +42,7 @@ use quack_agent::voice::{
     voice_tool_definitions,
 };
 use quack_agent::youtube::{
-    FixtureYouTubeProvider, YouTubeDeviceFlowConfig, YouTubeLinkState, YouTubeService,
+    FixtureYouTubeProvider, YouTubeDeviceFlowConfig, YouTubeService,
     YouTubeStatus, YouTubeViewerBackend,
 };
 use serde_json::{Value, json};
@@ -178,6 +178,7 @@ pub struct QuackApplianceController {
     ui_dirty: UiDirtyWake,
     mcp_server: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
     active_lyrics: Mutex<Option<ActiveLyricsState>>,
+    airplay_music: Mutex<Option<crate::airplay::NowPlaying>>,
     voice_speaking: Arc<AtomicBool>,
     live_turns: Arc<Mutex<usize>>,
     camera: Option<CameraPrivacyMonitor>,
@@ -197,7 +198,6 @@ pub struct QuackApplianceController {
     wake_models: Arc<Mutex<Vec<crate::wake_models::WakeWordModelInfo>>>,
     wake_enroll: Arc<Mutex<Option<Arc<WakeEnrollController>>>>,
     wake_toast: Arc<Mutex<Option<(String, Instant)>>>,
-    youtube_pairing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     screensaver_sync_notify: Arc<tokio::sync::Notify>,
     screensaver_syncing: Arc<AtomicBool>,
     photos_setup_requested: Arc<AtomicBool>,
@@ -333,7 +333,6 @@ impl QuackApplianceController {
                 && cfg.airplay.hls != crate::airplay::HlsMode::Off,
             ui_dirty,
             touch_tx,
-            youtube_pairing: Mutex::new(None),
             screensaver_sync_notify: Arc::new(tokio::sync::Notify::new()),
             screensaver_syncing: Arc::new(AtomicBool::new(false)),
             photos_setup_requested,
@@ -347,6 +346,7 @@ impl QuackApplianceController {
             presence_hardware: Mutex::new(None),
             mcp_server: Mutex::new(None),
             active_lyrics: Mutex::new(None),
+            airplay_music: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
             presence_config: cfg.quack.presence.clone(),
             focus_config: cfg.quack.focus.clone(),
@@ -517,7 +517,6 @@ impl QuackApplianceController {
         }
         let name = self.airplay_device_name.clone();
         let state_dir = cfg.state_dir();
-        let ctx = Arc::clone(&self.runtime.ctx);
         let dirty = self.ui_dirty.clone();
         let dial = Arc::downgrade(&self.dial);
         self.tokio_rt.spawn(async move {
@@ -532,7 +531,7 @@ impl QuackApplianceController {
                     return;
                 }
             };
-            let (server, mut events) = match crate::dial::DialServer::start(config).await {
+            let (server, mut events) = match crate::dial::DialServer::start(config, crate::ui::webview::youtube_availability()).await {
                 Ok(started) => started,
                 Err(err) => {
                     log::warn!("DIAL unavailable: {err}");
@@ -545,45 +544,17 @@ impl QuackApplianceController {
                 return;
             }
             while let Some(event) = events.recv().await {
+                let Some(owner) = dial.upgrade() else { break };
+                let owner = owner.lock().unwrap();
+                let Some(server) = owner.as_ref() else { break };
+                if !server.event_is_current(&event) {
+                    continue;
+                }
                 match event {
-                    crate::dial::DialEvent::LaunchYouTube { url } => {
-                        if let Err(err) = ctx.settings.set_active_app("youtube") {
-                            log::warn!("DIAL could not open YouTube: {err}");
-                            if let Some(owner) = dial.upgrade() && let Some(server) = owner.lock().unwrap().as_ref() {
-                                server.mark_youtube_stopped();
-                            }
-                            continue;
-                        }
-                        ctx.youtube.open_dial(url);
-                    }
-                    crate::dial::DialEvent::LaunchYouTubeMusic { url } => {
-                        if let Err(err) = ctx.settings.set_active_app("youtube") {
-                            log::warn!("DIAL could not open YouTube Music: {err}");
-                            if let Some(owner) = dial.upgrade() && let Some(server) = owner.lock().unwrap().as_ref() {
-                                server.mark_youtube_stopped();
-                            }
-                            continue;
-                        }
-                        ctx.music.ingest_receiver_state(
-                            "youtube_music",
-                            quack_agent::music::MusicProviderKind::YouTubeMusic,
-                            "YouTube Music",
-                            "YouTube Music Cast",
-                            "Connected via DIAL",
-                            None,
-                            None,
-                            true,
-                            0,
-                            None,
-                            150,
-                            quack_agent::music::ClockConfidence::Estimated,
-                            None,
-                        );
-                        ctx.youtube.open_dial(url);
+                    crate::dial::DialEvent::LaunchYouTube(url) => {
+                        crate::ui::webview::request_youtube(url);
                     }
                     crate::dial::DialEvent::StopYouTube => {
-                        ctx.youtube.stop();
-                        ctx.music.stop_local();
                         crate::ui::webview::request_close_youtube();
                     }
                 }
@@ -829,12 +800,12 @@ impl QuackApplianceController {
         }
     }
 
-    fn cancel_youtube_pairing(&self) {
-        if let Some(task) = self.youtube_pairing.lock().unwrap().take() {
-            task.abort();
+    fn stop_youtube_receiver(&self) {
+        let dial = self.dial.lock().unwrap();
+        if let Some(server) = dial.as_ref() {
+            server.mark_youtube_stopped();
         }
-        self.runtime.ctx.youtube.cancel_pairing();
-        self.mark_ui_dirty();
+        crate::ui::webview::request_close_youtube();
     }
 
     /// Update the active synced lyrics state projected onto the Music Lyrics 4-line window.

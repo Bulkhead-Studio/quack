@@ -725,6 +725,20 @@ impl QuackUiDriver {
                             "socket_path": socket_path,
                         })));
                     }
+                    "video-state" => {
+                        let state = args["state"].as_str().unwrap_or_default();
+                        let Some(crate::airplay::Event::MirrorTransport(transport)) =
+                            crate::airplay::parse_video_state(state)
+                        else {
+                            let _ = reply.send(Err("qa.mirror requires a valid UxPlay video-state payload".into()));
+                            return;
+                        };
+                        self.ensure_silent_qa_lease(120);
+                        let _ = self.core_tx.send(CoreEvent::Music(
+                            crate::airplay::MusicEvent::MirrorTransport(transport),
+                        ));
+                        let _ = reply.send(Ok(json!({ "seekable": transport.is_some_and(|v| v.seekable) })));
+                    }
                     "disconnect" => {
                         let _ = self.core_tx.send(CoreEvent::QaMirror(None));
                         let _ = reply.send(Ok(json!({ "connected": false })));
@@ -737,12 +751,13 @@ impl QuackUiDriver {
             "qa.music_sim" => {
                 let action = args["action"].as_str().unwrap_or("play");
                 match action {
-                    "play" => {
+                    "play" | "update" => {
                         self.ensure_silent_qa_lease(120);
                         let title = args["title"].as_str().unwrap_or("Golden Hour").to_string();
                         let artist = args["artist"].as_str().unwrap_or("Quack Quartet").to_string();
                         let album = args["album"].as_str().unwrap_or("Midnight Counter").to_string();
                         let position_ms = args["position_ms"].as_u64().unwrap_or(14_000);
+                        let playing = !args["paused"].as_bool().unwrap_or(false);
                         let lyrics_open = args["lyrics_open"].as_bool().unwrap_or(true);
 
                         let cover_dir = &self.controller.state_dir;
@@ -782,26 +797,46 @@ impl QuackUiDriver {
                         };
 
                         let ctx = &self.controller.runtime.ctx;
+                        let remote_controls = args["remote_controls"].as_bool().unwrap_or(false);
+                        let (provider_id, provider_kind, source_label) = if remote_controls {
+                            (
+                                "http_qa",
+                                quack_agent::music::MusicProviderKind::HttpPlugin,
+                                "AirPlay",
+                            )
+                        } else {
+                            (
+                                "spotify_qa",
+                                quack_agent::music::MusicProviderKind::Spotify,
+                                "Spotify",
+                            )
+                        };
                         ctx.music.ingest_receiver_state(
-                            "spotify_qa",
-                            quack_agent::music::MusicProviderKind::Spotify,
-                            "Spotify",
+                            provider_id,
+                            provider_kind,
+                            source_label,
                             &title,
                             &artist,
                             Some(album.clone()),
                             None,
-                            true,
+                            playing,
                             position_ms,
                             Some(210_000),
                             0,
                             quack_agent::music::ClockConfidence::Exact,
                             None,
                         );
-                        self.last_music_cover_url = None;
+                        self.last_music_artwork = None;
                         self.music_cover_rx = None;
                         self.music_cover = Some(cover_img);
                         self.music_cover_dirty = true;
-                        self.last_lyrics_track = Some((title.clone(), artist.clone()));
+                        self.music_lyrics_rx = None;
+                        self.last_lyrics_track = Some(super::media::LyricsTrack {
+                            owner: format!("provider:{provider_id}"),
+                            title: title.clone(),
+                            artist: artist.clone(),
+                            album: album.clone(),
+                        });
                         *self.controller.active_lyrics.lock().unwrap() = Some(ActiveLyricsState {
                             lyrics: SyncedLyrics {
                                 synced: true,
@@ -826,17 +861,21 @@ impl QuackUiDriver {
                             },
                             position_ms,
                         });
-                        screen.set_page("music");
+                        if action == "play" {
+                            screen.set_page("music");
+                        }
                         screen.set_music_lyrics_open(lyrics_open);
                         let clip = Clip::tones(
                             &[(261.63, 450), (329.63, 450), (392.0, 450), (523.25, 500)],
                             50,
                             0.25,
                         );
-                        let _ = self.player.play(&clip);
+                        if playing {
+                            let _ = self.player.play(&clip);
+                        }
                         self.project(screen);
                         let _ = reply.send(Ok(json!({
-                            "playing": true,
+                            "playing": playing,
                             "title": title,
                             "artist": artist,
                             "album": album,
@@ -849,7 +888,8 @@ impl QuackUiDriver {
                         self.controller.runtime.ctx.music.stop_local();
                         *self.controller.active_lyrics.lock().unwrap() = None;
                         self.last_lyrics_track = None;
-                        self.last_music_cover_url = None;
+                        self.music_lyrics_rx = None;
+                        self.last_music_artwork = None;
                         self.music_cover = None;
                         self.music_cover_rx = None;
                         self.last_music_key = None;
@@ -859,10 +899,30 @@ impl QuackUiDriver {
                         screen.set_music(None);
                         screen.set_music_cover(None, false);
                         screen.set_music_lyrics("", "", "", "");
+                        self.project(screen);
                         let _ = reply.send(Ok(json!({ "playing": false })));
                     }
                     other => {
                         let _ = reply.send(Err(format!("unknown qa.music_sim action '{other}'")));
+                    }
+                }
+            }
+            "qa.youtube_sim" => {
+                let action = args["action"].as_str().unwrap_or("start");
+                match action {
+                    "start" => {
+                        self.ensure_silent_qa_lease(120);
+                        crate::ui::webview::qa_set_youtube_active(true);
+                        self.project(screen);
+                        let _ = reply.send(Ok(json!({ "active": true })));
+                    }
+                    "stop" => {
+                        self.controller.stop_youtube_receiver();
+                        self.project(screen);
+                        let _ = reply.send(Ok(json!({ "active": false })));
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.youtube_sim action '{other}'")));
                     }
                 }
             }

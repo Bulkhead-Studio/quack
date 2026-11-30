@@ -611,7 +611,15 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         let mut applied_deg = shared_orientation.rotation_deg();
         let drain_interval = if quack_driver.is_some() { 16 } else { 20 };
         drain.start(TimerMode::Repeated, Duration::from_millis(drain_interval), move || {
-            let core_running = drain_commands(&commands, |cmd| ui.apply(cmd));
+            let core_running = drain_commands(&commands, |cmd| {
+                if matches!(
+                    &cmd,
+                    UiCommand::MirrorVideo(Some(_)) | UiCommand::Music(Some(_))
+                ) {
+                    booster.pulse(Duration::from_millis(2500));
+                }
+                ui.apply(cmd);
+            });
             ui.poll_mirror();
             drain_touch();
             if let Some(w) = &wake {

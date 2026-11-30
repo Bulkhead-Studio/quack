@@ -75,15 +75,16 @@ pub enum UiEvent {
     AlarmDelete(u32),
     /// A tile of the control center: "airplay" or "mic" (the others are the screen's own).
     ControlTile(String),
-    /// The control center's pause/play of AirPlay (a local mute: the sender keeps playing).
-    MusicToggle,
-    /// The screen's next / previous track.
-    MusicNext,
+    /// Transport for the source displayed in Now Playing when the user tapped.
+    MusicTransport {
+        target: String,
+        action: quack_agent::music::MusicTransportAction,
+    },
     /// "Interrompi" on the mirroring page.
     MirrorStop,
+    MirrorAction(u64, crate::airplay::VideoAction),
     /// The control center's do-not-disturb expiration, or None to clear it.
     DoNotDisturb(Option<u64>),
-    MusicPrevious,
 }
 
 pub enum CoreEvent {
@@ -265,6 +266,7 @@ pub enum UiCommand {
     MirrorVideo(Option<(String, std::path::PathBuf)>),
     /// The mirrored picture's aspect ratio (the frames' padding is cropped).
     MirrorAspect(f32),
+    MirrorTransport(Option<crate::airplay::VideoTransport>),
     /// What the control center's tiles of the core show: AirPlay (None = off or not installed,
     /// Some(None) = on and waiting, Some(Some(sender)) = playing) and the microphone.
     Control {
@@ -1270,14 +1272,20 @@ impl Core {
                 self.d.mic.set_wake_sensitivity(s);
             }
             UiEvent::ControlTile(k) => self.on_control_tile(&k),
-            UiEvent::MusicToggle => self.on_music_toggle(),
-            UiEvent::MusicNext => self.music_remote(crate::airplay::Remote::Next),
+            UiEvent::MusicTransport { target, action } => self.on_music_action(target, action),
+            UiEvent::MirrorAction(session, action) => {
+                if let Some(m) = &self.d.music {
+                    m.video_action(session, action);
+                }
+            }
             UiEvent::MirrorStop => {
                 if let Some(m) = &self.d.music {
                     m.drop_session();
+                } else {
+                    self.ui(UiCommand::MirrorVideo(None));
+                    self.ui(UiCommand::Mirror(None));
                 }
             }
-            UiEvent::MusicPrevious => self.music_remote(crate::airplay::Remote::Previous),
             UiEvent::DoNotDisturb(until) => {
                 log::info!(event = "dnd", on = until.is_some(), by = "control"; "do not disturb {}", if until.is_some() { "on" } else { "off" });
                 self.set_dnd(until);
@@ -1517,8 +1525,7 @@ impl Core {
                     s.save_airplay_on(self.airplay_on);
                 }
                 if !self.airplay_on {
-                    self.now_playing = None;
-                    self.ui(UiCommand::Music(None));
+                    self.set_airplay_now_playing(None);
                 }
             }
             _ => return,
@@ -1526,10 +1533,42 @@ impl Core {
         self.send_control();
     }
 
-    fn music_remote(&mut self, cmd: crate::airplay::Remote) {
-        if let Some(m) = &self.d.music {
-            m.remote(cmd);
+    fn on_music_action(
+        &mut self,
+        target: String,
+        action: quack_agent::music::MusicTransportAction,
+    ) {
+        use crate::airplay::Remote;
+        use quack_agent::music::MusicTransportAction;
+
+        let airplay = self.d.music.as_ref().filter(|airplay| {
+            self.now_playing
+                .as_ref()
+                .is_some_and(crate::airplay::NowPlaying::is_audio_session)
+                && !airplay.is_mirroring()
+        });
+        if target == "airplay" {
+            let Some(airplay) = airplay else { return };
+            match action {
+                MusicTransportAction::Toggle => self.on_music_toggle(),
+                MusicTransportAction::Next => airplay.remote(Remote::Next),
+                MusicTransportAction::Previous => airplay.remote(Remote::Previous),
+                MusicTransportAction::Stop => airplay.drop_session(),
+                _ => (),
+            }
+        } else if airplay.is_none()
+            && let Some(id) = target.strip_prefix("provider:")
+        {
+            self.quack.touch_music_provider(id.into(), action);
+        } else if airplay.is_none() && action == MusicTransportAction::Stop {
+            self.quack.stop_local_music();
         }
+    }
+
+    fn set_airplay_now_playing(&mut self, now_playing: Option<crate::airplay::NowPlaying>) {
+        self.now_playing = now_playing.clone();
+        self.quack.set_airplay_music(now_playing.clone());
+        self.ui(UiCommand::Music(now_playing));
     }
 
     /// Pause/play: the sender's own (the track stops there too, the screen follows its
@@ -1547,10 +1586,8 @@ impl Core {
         let Some(m) = &self.d.music else { return };
         let muted = m.toggle_mute();
         if let Some(n) = &mut self.now_playing {
-            n.playing = !muted;
-        }
-        if let Some(n) = self.now_playing.clone() {
-            self.ui(UiCommand::Music(Some(n)));
+            n.set_playing(!muted);
+            self.set_airplay_now_playing(self.now_playing.clone());
         }
         self.send_control();
     }
@@ -1559,10 +1596,9 @@ impl Core {
         match e.clone() {
             crate::airplay::MusicEvent::Now(mut n) => {
                 if self.d.music.as_ref().is_some_and(|m| m.muted()) {
-                    n.playing = false;
+                    n.set_playing(false);
                 }
-                self.now_playing = Some(n.clone());
-                self.ui(UiCommand::Music(Some(n.clone())));
+                self.set_airplay_now_playing(Some(n.clone()));
                 log::info!(event = "airplay_now", playing = n.playing, title = n.title.as_str(), artist = n.artist.as_str(), source = n.source.as_str(); "AirPlay: {} \"{}\" {} ({})", if n.playing { "playing" } else { "paused" }, n.title, n.artist, n.source)
             }
             crate::airplay::MusicEvent::Spectrum(b, p) => {
@@ -1585,6 +1621,10 @@ impl Core {
                 }
                 return;
             }
+            crate::airplay::MusicEvent::MirrorTransport(v) => {
+                self.ui(UiCommand::MirrorTransport(v));
+                return;
+            }
             crate::airplay::MusicEvent::MirrorAspect(a) => {
                 self.ui(UiCommand::MirrorAspect(a));
                 return;
@@ -1595,8 +1635,7 @@ impl Core {
                 return;
             }
             crate::airplay::MusicEvent::Gone => {
-                self.now_playing = None;
-                self.ui(UiCommand::Music(None));
+                self.set_airplay_now_playing(None);
                 log::info!(event = "airplay_now", playing = false; "AirPlay: session over")
             }
         }

@@ -137,11 +137,9 @@ export component QuackYouTubeApp inherits Rectangle {
     in property <string> dial-name: "Quack";
     in property <[YouTubeVideoRow]> videos: [];
     in-out property <string> category: "All";
-    in property <string> link-status: "";
-    in property <image> link-qr;
-    in property <string> link-url: "";
-    in-out property <bool> link-overlay-open: false;
-    in property <bool> linked: false;
+    in property <bool> receiver-available;
+    in property <bool> discoverable;
+    in property <bool> receiver-active;
     in-out property <bool> playing: false;
     in property <image> frame;
     in property <string> current-title: "";
@@ -154,8 +152,6 @@ export component QuackYouTubeApp inherits Rectangle {
     in property <string> talk-label: "Talk";
     callback video-clicked(string);
     callback category-changed(string);
-    callback link-clicked();
-    callback link-cancelled();
     callback viewer-clicked();
     callback toggle-play();
     callback seek(int);
@@ -186,57 +182,17 @@ export component QuackYouTubeApp inherits Rectangle {
             still: root.still;
             back => { root.back(); }
 
-            // Single header Link TV button ONLY when videos are present (avoids double Link TV on empty screen).
-            if root.videos.length > 0: Rectangle {
-                width: link-row.preferred-width;
-                height: 44px;
-                border-radius: 10px;
-                transform-scale: link-touch.pressed ? 0.96 : 1.0;
-                background: link-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-                border-width: 0px;
-
-                animate transform-scale {
-                    duration: root.still ? 0ms : 140ms;
-                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-                }
-
-                link-row := HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 16px;
-                    spacing: 8px;
-                    alignment: center;
-
-                    Rectangle {
-                        width: 8px;
-                        height: 44px;
-                        Rectangle {
-                            x: 0;
-                            y: 18px;
-                            width: 8px;
-                            height: 8px;
-                            border-radius: 4px;
-                            background: root.linked ? Theme.ok : Theme.accent;
-                        }
-                    }
-
-                    Text {
-                        text: root.link-status != "" ? root.link-status
-                            : (root.linked ? "Linked" : "Link TV");
-                        font-family: "Inter Tnum";
-                        font-size: 17px;
-                        font-weight: 500;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                    }
-                }
-
-                link-touch := TouchArea {
-                    clicked => {
-                        Feedback.tap();
-                        root.link-overlay-open = true;
-                        root.link-clicked();
-                    }
-                }
+            if root.receiver-active && root.videos.length > 0: GlassActionButton {
+                icon: QuackIcons.stop-square;
+                accessible-role: button;
+                accessible-label: "Stop YouTube";
+                clicked => { root.stop(); }
+            }
+            if root.receiver-available && root.videos.length > 0: GlassActionButton {
+                icon: QuackIcons.youtube-play;
+                accessible-role: button;
+                accessible-label: "Open YouTube on TV";
+                clicked => { root.viewer-clicked(); }
             }
         }
 
@@ -255,7 +211,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 alignment: center;
                 spacing: 18px;
                 Text {
-                    text: "Cast from YouTube on your phone";
+                    text: root.receiver-active ? "YouTube on TV" : root.discoverable ? "Cast from YouTube" : root.receiver-available ? "Link your phone" : "YouTube receiver unavailable";
                     font-size: 32px;
                     font-weight: 600;
                     color: Theme.text;
@@ -263,15 +219,19 @@ export component QuackYouTubeApp inherits Rectangle {
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "Choose " + root.dial-name + " in the Cast menu, or link with TV code";
+                    text: root.discoverable
+                        ? "On the same Wi-Fi, open YouTube on your phone, tap Cast and choose " + root.dial-name + "."
+                        : root.receiver-available ? "In YouTube on TV, open Settings and choose Link with TV code."
+                        : "The TV receiver must be running to connect a phone.";
                     font-size: 21px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
-                HorizontalLayout {
+                if root.receiver-available: HorizontalLayout {
                     alignment: center;
                     padding-top: 8px;
+                    spacing: 14px;
                     Rectangle {
                         width: max(156px, empty-link-txt.preferred-width + 44px);
                         height: 48px;
@@ -281,7 +241,7 @@ export component QuackYouTubeApp inherits Rectangle {
                         empty-link-txt := Text {
                             width: parent.width;
                             height: parent.height;
-                            text: root.linked ? "YouTube Linked" : "Link TV";
+                            text: root.receiver-active ? "Return to YouTube" : "Open YouTube on TV";
                             font-size: 20px;
                             font-weight: 600;
                             color: Theme.on-accent;
@@ -291,13 +251,19 @@ export component QuackYouTubeApp inherits Rectangle {
 
                         empty-link-touch := TouchArea {
                             accessible-role: button;
-                            accessible-label: root.linked ? "YouTube Linked" : "Link TV";
+                            accessible-label: root.receiver-active ? "Return to YouTube" : "Open YouTube on TV";
                             clicked => {
                                 Feedback.tap();
-                                root.link-overlay-open = true;
-                                root.link-clicked();
+                                root.viewer-clicked();
                             }
                         }
+                    }
+                    if root.receiver-active: GlassActionButton {
+                        icon: QuackIcons.stop-square;
+                        diameter: 48px;
+                        accessible-role: button;
+                        accessible-label: "Stop YouTube";
+                        clicked => { root.stop(); }
                     }
                 }
             }
@@ -376,154 +342,6 @@ export component QuackYouTubeApp inherits Rectangle {
             }
         }
 
-        // Clean QR Pairing Overlay Card (fed by Wave 2 qrcodegen image via `link-qr`).
-        Rectangle {
-            x: 0;
-            y: 0;
-            width: parent.width;
-            height: parent.height;
-            background: Theme.scrim;
-            opacity: root.link-overlay-open ? 1.0 : 0.0;
-            visible: self.opacity > 0.01;
-            animate opacity {
-                duration: root.still ? 0ms : 220ms;
-                easing: ease-out;
-            }
-
-            TouchArea {
-                enabled: root.link-overlay-open;
-                clicked => {
-                    Feedback.back();
-                    root.link-overlay-open = false;
-                    root.link-cancelled();
-                }
-            }
-
-            Rectangle {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: min(560px, parent.width - 48px);
-                height: 488px;
-                border-radius: 20px;
-                background: Theme.surface;
-                border-width: 1px;
-                border-color: root.linked ? Theme.ok.with-alpha(0.6) : Theme.line;
-                transform-scale: root.link-overlay-open ? 1.0 : 0.94;
-                animate transform-scale {
-                    duration: root.still ? 0ms : 260ms;
-                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-                }
-
-                TouchArea { }
-
-                Text {
-                    x: 32px;
-                    y: 26px;
-                    width: parent.width - 96px;
-                    text: root.linked ? "YouTube Linked" : "Link YouTube";
-                    font-size: 28px;
-                    font-weight: 600;
-                    color: Theme.text;
-                }
-
-                // Quiet close button.
-                Rectangle {
-                    x: parent.width - 68px;
-                    y: 16px;
-                    width: 52px;
-                    height: 52px;
-                    Rectangle {
-                        x: 4px;
-                        y: 4px;
-                        width: 44px;
-                        height: 44px;
-                        border-radius: 10px;
-                        transform-scale: qr-close-touch.pressed ? 0.96 : 1.0;
-                        background: qr-close-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-                        border-width: 0px;
-                        animate transform-scale { duration: root.still ? 0ms : 140ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-                        Icon {
-                            x: 11px;
-                            y: 11px;
-                            width: 22px;
-                            height: 22px;
-                            source: Icons.close-36;
-                            color: Theme.text-2;
-                        }
-                    }
-                    qr-close-touch := TouchArea {
-                        enabled: root.link-overlay-open;
-                        clicked => {
-                            Feedback.back();
-                            root.link-overlay-open = false;
-                            root.link-cancelled();
-                        }
-                    }
-                }
-
-                // Crisp QR code plate (white quiet zone when QR image is supplied).
-                Rectangle {
-                    x: (parent.width - 232px) / 2;
-                    y: 96px;
-                    width: 232px;
-                    height: 232px;
-                    border-radius: 16px;
-                    background: root.link-qr.width > 0 ? #ffffff : Theme.surface-2;
-                    border-width: 1px;
-                    border-color: Theme.line;
-                    clip: true;
-
-                    if root.link-qr.width > 0: Image {
-                        x: 14px;
-                        y: 14px;
-                        width: 204px;
-                        height: 204px;
-                        source: root.link-qr;
-                        image-fit: contain;
-                    }
-
-                    if root.link-qr.width == 0: Icon {
-                        x: 84px;
-                        y: 84px;
-                        width: 64px;
-                        height: 64px;
-                        source: QuackIcons.youtube-play;
-                        color: root.linked ? Theme.ok : Theme.accent;
-                    }
-                }
-
-                // Live pairing code / status line.
-                Text {
-                    x: 32px;
-                    y: 350px;
-                    width: parent.width - 64px;
-                    text: root.linked
-                        ? "Connected and ready to cast"
-                        : (root.link-status != "" && root.link-status != "Link TV" && root.link-status != "TV code"
-                            ? root.link-status
-                            : "Open YouTube on your phone");
-                    font-family: "Inter Tnum";
-                    font-size: 24px;
-                    font-weight: 500;
-                    color: root.linked ? Theme.ok : Theme.text;
-                    horizontal-alignment: center;
-                    overflow: elide;
-                }
-
-                Text {
-                    x: 36px;
-                    y: 392px;
-                    width: parent.width - 72px;
-                    text: root.link-status != "" && root.link-status != "Link TV" && root.link-status != "TV code"
-                        ? (root.link-url != "" ? root.link-url : "Enter this code on your phone")
-                        : ("Scan to open YouTube, then tap Cast → " + root.dial-name);
-                    font-size: 18px;
-                    color: Theme.text-2;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-            }
-        }
     }
 
     // ---- Playback stage (16:9 dark video stage + subtle top/bottom scrim + glass transport) ----
@@ -698,6 +516,7 @@ export component QuackAirPlayApp inherits Rectangle {
     in property <string> source: "";
     in property <image> cover;
     in property <bool> paused: false;
+    in property <bool> remote-controls: true;
     in property <string> device-name: "Quack Display";
     in property <bool> hls-enabled: true;
     in-out property <bool> lyrics-open: false;
@@ -978,15 +797,15 @@ export component QuackAirPlayApp inherits Rectangle {
 
                 if root.lyric-current == "" && root.lyric-prev == "" && root.lyric-next == "": Text {
                     width: parent.width;
-                    text: "Instrumental · No synced lyrics";
+                    text: "No synced lyrics available";
                     font-size: 26px;
                     color: Theme.text-3;
                 }
             }
         }
 
-        // Sleek centered circular transport controls above the ~48px bottom safe-area margin.
-        Rectangle {
+        // Transport commands target the session shown above.
+        if root.remote-controls: Rectangle {
             x: (parent.width - 332px) / 2;
             y: parent.height - 128px;
             width: 332px;

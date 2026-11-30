@@ -255,7 +255,6 @@ pub struct QuackSettingsView {
     pub orientation_mode: quack_agent::state::OrientationMode,
     pub orientation_sensor_available: bool,
     pub ha_status: String,
-    pub youtube_status: String,
     pub calendar_status: String,
     pub airplay_status: String,
     pub revision: i32,
@@ -547,6 +546,13 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     /// The link page: its QR code (None = leave it), a status line, linked.
     fn set_setup_link(&self, qr: Option<Image>, status: &str, linked: bool);
     fn set_music(&self, m: Option<&MusicView>);
+    fn get_music_active(&self) -> bool;
+    fn get_music_title(&self) -> String;
+    fn get_music_artist(&self) -> String;
+    fn get_music_source(&self) -> String;
+    fn get_music_paused(&self) -> bool;
+    fn get_music_control_target(&self) -> String;
+    fn set_music_control_target(&self, target: &str);
     /// The control center: open or not, its tiles, the brightness (percent) and "Auto".
     fn set_control(
         &self,
@@ -597,6 +603,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_mirror_freeze(&self, t: f32);
     /// The controls over a mirrored screen that fills the panel are shown.
     fn set_mirror_chrome(&self, shown: bool);
+    fn set_mirror_transport(&self, transport: Option<crate::airplay::VideoTransport>);
+    fn on_mirror_action(&self, f: impl Fn(u64, crate::airplay::VideoAction) + 'static);
     /// A touch on the mirroring page (its controls stay a while longer).
     fn on_mirror_poked(&self, f: impl Fn() + 'static);
     /// The character's face (the conversation bar over the mirrored video).
@@ -763,7 +771,10 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_home_presence(&self, roster: Option<&crate::presence::PresenceRoster>, connection: &str);
     fn set_home_rooms(&self, rooms: &[String]);
     fn set_home_guest_available(&self, available: bool);
-    fn set_youtube_link_status(&self, status: &str, linked: bool);
+    fn set_youtube_receiver_available(&self, available: bool, discoverable: bool);
+    fn set_youtube_receiver_active(&self, active: bool);
+    fn get_youtube_receiver_active(&self) -> bool;
+    fn get_youtube_dial_name(&self) -> String;
     fn home_room(&self) -> String;
     fn on_home_room_selected(&self, f: impl Fn() + 'static);
     fn on_home_level_changed(&self, f: impl Fn(String, i32) + 'static);
@@ -773,9 +784,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_camera_allow_changed(&self, f: impl Fn(bool) + 'static);
     fn camera_allow(&self) -> bool;
     fn on_youtube_viewer_clicked(&self, f: impl Fn() + 'static);
-    fn set_youtube_link(&self, url: &str, qr: Image);
-    fn youtube_link_open(&self) -> bool;
-    fn on_youtube_link_cancelled(&self, f: impl Fn() + 'static);
     fn set_home_tiles(&self, tiles: &[HomeTileView]);
     fn set_home_scenes(&self, scenes: &[HomeSceneView]);
     fn set_home_control_sheet(&self, sheet: &HomeControlSheetView);
@@ -788,8 +796,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
         &self,
         videos: &[YouTubeVideoView],
         category: &str,
-        link_status: &str,
-        linked: bool,
     );
     fn set_youtube_playback(
         &self,
@@ -804,11 +810,9 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     );
     fn on_youtube_video_clicked(&self, f: impl Fn(String) + 'static);
     fn on_youtube_category_changed(&self, f: impl Fn(String) + 'static);
-    fn on_youtube_link_clicked(&self, f: impl Fn() + 'static);
     fn on_youtube_toggle_play(&self, f: impl Fn() + 'static);
     fn on_youtube_seek(&self, f: impl Fn(i32) + 'static);
     fn on_youtube_stop(&self, f: impl Fn() + 'static);
-    fn on_youtube_back(&self, f: impl Fn() + 'static);
     fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool);
     fn on_airplay_stop(&self, f: impl Fn() + 'static);
     fn set_music_lyrics_open(&self, open: bool);
@@ -840,6 +844,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn get_control_dragging(&self) -> bool;
     fn get_clock_editor_open(&self) -> bool;
     fn get_mirror_active(&self) -> bool;
+    fn get_mirror_source(&self) -> String;
     fn set_screensaver_active(&self, active: bool);
     fn get_quack_screensaver_active(&self) -> bool;
     fn set_screensaver_paused(&self, paused: bool);
@@ -1198,7 +1203,8 @@ macro_rules! impl_screen {
                     "sounds_image_ready": self.get_sounds_image().size().width > 0,
                     "youtube_title": self.get_youtube_current_title().as_str(),
                     "youtube_subtitle": self.get_youtube_current_channel().as_str(),
-                    "youtube_link_status": self.get_youtube_link_status().as_str(),
+                    "youtube_receiver_available": self.get_youtube_receiver_available(),
+                    "youtube_receiver_active": self.get_youtube_receiver_active(),
                     "apps_layout": self.get_apps_layout().as_str(),
                 });
                 if let Some(obj) = snap.as_object_mut() {
@@ -1216,6 +1222,7 @@ macro_rules! impl_screen {
                     obj.insert("home_tiles".into(), serde_json::Value::Array(home_tiles));
                     obj.insert("cameras_available".into(), serde_json::json!(self.get_cameras_available()));
                     obj.insert("camera_streaming".into(), serde_json::json!(self.get_camera_streaming()));
+                    obj.insert("music_paused".into(), serde_json::json!(self.get_music_paused()));
                     obj.insert("music_lyrics_open".into(), serde_json::json!(self.get_music_lyrics_open()));
                     obj.insert("music_lyric_current".into(), serde_json::json!(self.get_music_lyric_current().as_str()));
                     obj.insert("timer_count".into(), serde_json::json!(
@@ -1521,6 +1528,21 @@ macro_rules! impl_screen {
                 }
             }
             fn set_cards(&self, cards: &[CardView]) {
+                let existing = $m::CompanionWindow::get_cards(self);
+                if existing.row_count() == cards.len()
+                    && cards.iter().enumerate().all(|(i, c)| {
+                        existing.row_data(i).is_some_and(|row| {
+                            row.kind.as_str() == c.kind
+                                && row.title.as_str() == c.title
+                                && row.text.as_str() == c.text
+                                && row.left.as_str() == c.left
+                                && (row.remaining - c.remaining).abs() < f32::EPSILON
+                                && row.paused == c.paused
+                        })
+                    })
+                {
+                    return;
+                }
                 let v: Vec<$m::CardRow> = cards
                     .iter()
                     .map(|c| $m::CardRow {
@@ -1664,6 +1686,27 @@ macro_rules! impl_screen {
                 }
                 $m::CompanionWindow::set_setup_status(self, status.into());
                 $m::CompanionWindow::set_setup_linked(self, linked);
+            }
+            fn get_music_active(&self) -> bool {
+                $m::CompanionWindow::get_music_playing(self)
+            }
+            fn get_music_title(&self) -> String {
+                $m::CompanionWindow::get_music_title(self).into()
+            }
+            fn get_music_artist(&self) -> String {
+                $m::CompanionWindow::get_music_artist(self).into()
+            }
+            fn get_music_source(&self) -> String {
+                $m::CompanionWindow::get_music_source(self).into()
+            }
+            fn get_music_paused(&self) -> bool {
+                $m::CompanionWindow::get_music_paused(self)
+            }
+            fn get_music_control_target(&self) -> String {
+                $m::CompanionWindow::get_music_control_target(self).into()
+            }
+            fn set_music_control_target(&self, target: &str) {
+                $m::CompanionWindow::set_music_control_target(self, target.into())
             }
             fn set_music(&self, m: Option<&MusicView>) {
                 $m::CompanionWindow::set_music_playing(self, m.is_some());
@@ -1857,6 +1900,35 @@ macro_rules! impl_screen {
             }
             fn set_mirror_chrome(&self, shown: bool) {
                 $m::CompanionWindow::set_mirror_chrome(self, shown)
+            }
+            fn set_mirror_transport(&self, transport: Option<crate::airplay::VideoTransport>) {
+                let Some(v) = transport else {
+                    $m::CompanionWindow::set_mirror_session(self, "".into());
+                    $m::CompanionWindow::set_mirror_seekable(self, false);
+                    return;
+                };
+                $m::CompanionWindow::set_mirror_session(self, v.session.to_string().into());
+                $m::CompanionWindow::set_mirror_seekable(self, v.seekable);
+                $m::CompanionWindow::set_mirror_playing(self, v.playing);
+                $m::CompanionWindow::set_mirror_progress(self, v.position / v.duration);
+                $m::CompanionWindow::set_mirror_elapsed(self, mirror::format_time(v.position).into());
+                $m::CompanionWindow::set_mirror_duration(self, mirror::format_time(v.duration).into());
+            }
+            fn on_mirror_action(&self, f: impl Fn(u64, crate::airplay::VideoAction) + 'static) {
+                use crate::airplay::VideoAction;
+                $m::CompanionWindow::on_mirror_action(self, move |session, action, fraction| {
+                    let Ok(session) = session.parse() else { return };
+                    let action = match action {
+                        0 => VideoAction::Toggle,
+                        -10 => VideoAction::BackTen,
+                        10 => VideoAction::ForwardTen,
+                        1 if fraction.is_finite() && (0.0..=1.0).contains(&fraction) => {
+                            VideoAction::Seek((fraction * 10_000.0).round() as u16)
+                        }
+                        _ => return,
+                    };
+                    f(session, action);
+                });
             }
             fn on_mirror_poked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_mirror_poked(self, f)
@@ -2428,9 +2500,18 @@ macro_rules! impl_screen {
             fn set_home_guest_available(&self, available: bool) {
                 $m::CompanionWindow::set_home_guest_available(self, available);
             }
-            fn set_youtube_link_status(&self, status: &str, linked: bool) {
-                $m::CompanionWindow::set_youtube_link_status(self, status.into());
-                $m::CompanionWindow::set_youtube_linked(self, linked);
+            fn set_youtube_receiver_available(&self, available: bool, discoverable: bool) {
+                $m::CompanionWindow::set_youtube_receiver_available(self, available);
+                $m::CompanionWindow::set_youtube_discoverable(self, discoverable);
+            }
+            fn set_youtube_receiver_active(&self, active: bool) {
+                $m::CompanionWindow::set_youtube_receiver_active(self, active);
+            }
+            fn get_youtube_receiver_active(&self) -> bool {
+                $m::CompanionWindow::get_youtube_receiver_active(self)
+            }
+            fn get_youtube_dial_name(&self) -> String {
+                $m::CompanionWindow::get_youtube_dial_name(self).into()
             }
             fn home_room(&self) -> String {
                 $m::CompanionWindow::get_home_room(self).into()
@@ -2462,16 +2543,6 @@ macro_rules! impl_screen {
             }
             fn on_youtube_viewer_clicked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_youtube_viewer_clicked(self, f)
-            }
-            fn set_youtube_link(&self, url: &str, qr: Image) {
-                $m::CompanionWindow::set_youtube_link_url(self, url.into());
-                $m::CompanionWindow::set_youtube_link_qr(self, qr);
-            }
-            fn youtube_link_open(&self) -> bool {
-                $m::CompanionWindow::get_youtube_link_overlay_open(self)
-            }
-            fn on_youtube_link_cancelled(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_youtube_link_cancelled(self, f)
             }
             fn set_home_tiles(&self, tiles: &[HomeTileView]) {
                 use slint::Model;
@@ -2586,8 +2657,6 @@ macro_rules! impl_screen {
                 &self,
                 videos: &[YouTubeVideoView],
                 category: &str,
-                link_status: &str,
-                linked: bool,
             ) {
                 let rows: Vec<$m::YouTubeVideoRow> = videos
                     .iter()
@@ -2601,8 +2670,6 @@ macro_rules! impl_screen {
                     .collect();
                 $m::CompanionWindow::set_youtube_videos(self, model!(rows));
                 $m::CompanionWindow::set_youtube_category(self, category.into());
-                $m::CompanionWindow::set_youtube_link_status(self, link_status.into());
-                $m::CompanionWindow::set_youtube_linked(self, linked);
             }
             fn set_youtube_playback(
                 &self,
@@ -2630,9 +2697,6 @@ macro_rules! impl_screen {
             fn on_youtube_category_changed(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_youtube_category_changed(self, move |c| f(c.into()))
             }
-            fn on_youtube_link_clicked(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_youtube_link_clicked(self, f)
-            }
             fn on_youtube_toggle_play(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_youtube_toggle_play(self, f)
             }
@@ -2641,9 +2705,6 @@ macro_rules! impl_screen {
             }
             fn on_youtube_stop(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_youtube_stop(self, f)
-            }
-            fn on_youtube_back(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_youtube_back(self, f)
             }
             fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool) {
                 $m::CompanionWindow::set_airplay_device_name(self, device_name.into());
@@ -2678,7 +2739,6 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_orientation_mode(self, v.orientation_mode.as_str().into());
                 $m::CompanionWindow::set_orientation_sensor_available(self, v.orientation_sensor_available);
                 $m::CompanionWindow::set_quack_ha_status(self, v.ha_status.as_str().into());
-                $m::CompanionWindow::set_quack_youtube_status(self, v.youtube_status.as_str().into());
                 $m::CompanionWindow::set_quack_calendar_status(self, v.calendar_status.as_str().into());
                 $m::CompanionWindow::set_quack_airplay_status(self, v.airplay_status.as_str().into());
                 $m::CompanionWindow::set_quack_settings_revision(self, v.revision);
@@ -2817,6 +2877,9 @@ macro_rules! impl_screen {
             }
             fn get_mirror_active(&self) -> bool {
                 $m::CompanionWindow::get_mirror_active(self)
+            }
+            fn get_mirror_source(&self) -> String {
+                $m::CompanionWindow::get_mirror_source(self).into()
             }
             fn set_screensaver_active(&self, active: bool) {
                 $m::CompanionWindow::set_quack_screensaver_active(self, active)

@@ -29,7 +29,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -181,6 +181,54 @@ pub struct NowPlaying {
     /// When the cover arrived: a sender may send it just before the new track's title.
     pub cover_at: Option<Instant>,
     pub playing: bool,
+    audio_started: bool,
+    timeline: Option<TrackTimeline>,
+    progress_track: Option<u32>,
+    metadata_progress_track: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TrackTimeline {
+    position_ms: u64,
+    duration_ms: u64,
+    anchored_at: Instant,
+}
+
+impl NowPlaying {
+    pub fn is_audio_session(&self) -> bool {
+        self.audio_started || !self.title.is_empty()
+    }
+
+    pub fn position_ms(&self) -> Option<u64> {
+        self.position_at(Instant::now())
+    }
+
+    fn position_at(&self, now: Instant) -> Option<u64> {
+        let timeline = self.timeline.as_ref()?;
+        if self.metadata_progress_track != self.progress_track {
+            return None;
+        }
+        let elapsed_ms = if self.playing {
+            now.saturating_duration_since(timeline.anchored_at).as_millis() as u64
+        } else {
+            0
+        };
+        Some((timeline.position_ms + elapsed_ms).min(timeline.duration_ms))
+    }
+
+    pub fn set_playing(&mut self, playing: bool) {
+        if self.playing == playing {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(position_ms) = self.position_at(now)
+            && let Some(timeline) = self.timeline.as_mut()
+        {
+            timeline.position_ms = position_ms;
+            timeline.anchored_at = now;
+        }
+        self.playing = playing;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -195,11 +243,74 @@ pub enum MusicEvent {
     Mirror(Option<(String, PathBuf)>),
     /// The mirrored picture's aspect ratio (the frames may be padded to whole macroblocks).
     MirrorAspect(f32),
+    MirrorTransport(Option<VideoTransport>),
     /// The sender moved its volume slider: the companion's volume, in percent (0 = the bottom
     /// or muted; the volume's own lowest step applies).
     Volume(u8),
     /// The music page's spectrum (crate::spectrum): band levels and peaks, 0..1.
     Spectrum([f32; crate::spectrum::BANDS], [f32; crate::spectrum::BANDS]),
+}
+
+/// The current direct-video renderer timeline, in seconds. Pixel mirroring has no timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoTransport {
+    pub session: u64,
+    pub position: f32,
+    pub duration: f32,
+    pub seekable: bool,
+    pub playing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoAction {
+    Toggle,
+    BackTen,
+    ForwardTen,
+    /// Fraction of the timeline in ten-thousandths.
+    Seek(u16),
+}
+
+impl VideoTransport {
+    fn parse(input: &str) -> Option<Self> {
+        let [session, position, duration, start, span, playing] =
+            input.split_whitespace().collect::<Vec<_>>().try_into().ok()?;
+        let session = session.parse().ok()?;
+        let position: f32 = position.parse().ok()?;
+        let duration: f32 = duration.parse().ok()?;
+        let start: f32 = start.parse().ok()?;
+        let span: f32 = span.parse().ok()?;
+        let playing = match playing {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        if session == 0 || ![position, duration, start, span].iter().all(|v| v.is_finite())
+            || position < 0.0 || duration <= 0.0 || start < 0.0 || span < 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            session,
+            position: position.min(duration),
+            duration,
+            seekable: span > 0.0 && start < duration,
+            playing,
+        })
+    }
+
+    fn command(self, session: u64, action: VideoAction) -> Option<String> {
+        if session != self.session {
+            return None;
+        }
+        let (action, fraction) = match action {
+            VideoAction::Toggle => (0, 0),
+            VideoAction::BackTen if self.seekable => (-10, 0),
+            VideoAction::ForwardTen if self.seekable => (10, 0),
+            VideoAction::Seek(f) if self.seekable && f <= 10_000 => (1, f),
+            _ => return None,
+        };
+        Some(format!("{session} {action} {fraction}\n"))
+    }
 }
 
 /// What the screen's buttons and the Vol± keys ask the sender.
@@ -251,6 +362,7 @@ struct State {
     session: bool,
     /// The sender mirrors its screen.
     mirroring: bool,
+    video_transport: Option<VideoTransport>,
     dacp: Option<Dacp>,
     /// The levels of the audio on its way to the mixer, for the music page.
     spectrum: crate::spectrum::Spectrum,
@@ -263,6 +375,8 @@ struct Inner {
     dir: PathBuf,
     state: Mutex<State>,
     child: Mutex<Option<Child>>,
+    transport_key: Mutex<Option<String>>,
+    drop_ack: AtomicU64,
     stop: AtomicBool,
     /// The child was stopped on purpose (drop_session): start it again without waiting.
     quick: AtomicBool,
@@ -305,10 +419,13 @@ impl Music {
                 now: NowPlaying::default(),
                 session: false,
                 mirroring: false,
+                video_transport: None,
                 dacp: None,
                 spectrum: crate::spectrum::Spectrum::new(PCM.rate),
             }),
             child: Mutex::new(None),
+            transport_key: Mutex::new(None),
+            drop_ack: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             quick: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
@@ -406,13 +523,18 @@ impl Music {
         lock(&self.0.state).session
     }
 
+    pub fn is_mirroring(&self) -> bool {
+        lock(&self.0.state).mirroring
+    }
+
     /// Playing ⇄ paused on the screen now (only during a session); true if it changed.
     fn flip_playing(&self) -> bool {
         let mut st = lock(&self.0.state);
         if !st.session {
             return false;
         }
-        st.now.playing = !st.now.playing;
+        let playing = !st.now.playing;
+        st.now.set_playing(playing);
         (self.0.events)(MusicEvent::Now(st.now.clone()));
         true
     }
@@ -451,14 +573,58 @@ impl Music {
         }
     }
 
-    /// Closes the sender's session (screen mirroring or music) from here: UxPlay is stopped and
-    /// started again at once; the sender sees the end of the session, as if it had stopped.
+    /// Commands go only to the opted-in child that reported the current direct-video timeline.
+    pub fn video_action(&self, session: u64, action: VideoAction) {
+        let st = lock(&self.0.state);
+        let Some(command) = st.video_transport.and_then(|v| v.command(session, action)) else {
+            return;
+        };
+        if let Some(stdin) = lock(&self.0.child).as_mut().and_then(|child| child.stdin.as_mut()) {
+            // The pipe is nonblocking and the entire line is below PIPE_BUF.
+            if let Err(error) = stdin.write_all(command.as_bytes()) {
+                log::debug!("AirPlay video control pipe: {error}");
+            }
+        }
+    }
+
+    /// Closes the sender's session (screen mirroring or music) from here. Sends an in-process
+    /// drop over UxPlay's control pipe so Avahi mDNS stays registered and GStreamer stays warm;
+    /// falls back to restarting UxPlay only if the pipe is unavailable or fails to acknowledge.
     pub fn drop_session(&self) {
         log::info!(event = "airplay_session", state = "dropped"; "AirPlay: session closed from the device");
-        self.0.quick.store(true, Ordering::Relaxed);
-        // UxPlay goes without a word: the mirroring is over now (the home's card goes too).
         self.set_mirroring(false);
-        self.kill_child();
+        self.flush_stream();
+        self.end_session();
+        let key = lock(&self.0.transport_key).clone();
+        let sent = key.and_then(|key| {
+            let ack_before = self.0.drop_ack.load(Ordering::Acquire);
+            let mut child = lock(&self.0.child);
+            let stdin = child.as_mut()?.stdin.as_mut()?;
+            stdin.write_all(format!("drop {key}\n").as_bytes()).ok()?;
+            Some(ack_before)
+        });
+        if let Some(ack_before) = sent {
+            let m = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("airplay-drop-watchdog".into())
+                .spawn(move || {
+                    let deadline = Instant::now() + Duration::from_millis(1500);
+                    while Instant::now() < deadline {
+                        if m.0.stop.load(Ordering::Relaxed)
+                            || m.0.drop_ack.load(Ordering::Acquire) != ack_before
+                        {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    log::warn!(event = "airplay_drop_timeout"; "AirPlay: clean drop timed out, restarting uxplay");
+                    m.0.quick.store(true, Ordering::Relaxed);
+                    m.kill_child();
+                });
+        } else {
+            self.0.quick.store(true, Ordering::Relaxed);
+            self.kill_child();
+        }
     }
 
     fn kill_child(&self) {
@@ -513,9 +679,10 @@ impl Music {
             }
             let started = Instant::now();
             match self.spawn_uxplay() {
-                Ok((mut c, pcm)) => {
+                Ok((mut c, pcm, transport_key)) => {
                     let out = c.stdout.take();
                     let err = c.stderr.take();
+                    *lock(&self.0.transport_key) = Some(transport_key.clone());
                     *lock(&self.0.child) = Some(c);
                     if let Some(err) = err {
                         std::thread::spawn(move || {
@@ -532,7 +699,7 @@ impl Music {
                     };
                     if let Some(out) = out {
                         for line in BufReader::new(out).lines().map_while(Result::ok) {
-                            self.on_line(&line);
+                            self.on_line(&line, &transport_key);
                         }
                     }
                     if let Ok(r) = reader {
@@ -542,6 +709,7 @@ impl Music {
                 Err(e) => log::warn!(event = "airplay_error"; "AirPlay: uxplay: {e}"),
             }
             // UxPlay's stdout closed: it died (or we are stopping).
+            *lock(&self.0.transport_key) = None;
             let code = lock(&self.0.child)
                 .take()
                 .map(|mut c| {
@@ -571,8 +739,11 @@ impl Music {
         }
     }
 
-    /// UxPlay with its audio on a pipe (its fd 3); returns the child and the pipe's read end.
-    fn spawn_uxplay(&self) -> std::io::Result<(Child, OwnedFd)> {
+    /// UxPlay with audio on fd 3 and a per-child key for timeline records.
+    fn spawn_uxplay(&self) -> std::io::Result<(Child, OwnedFd, String)> {
+        let mut random = [0u8; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        let transport_key = format!("{:032x}", u128::from_ne_bytes(random));
         let mut fds = [0; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             return Err(std::io::Error::last_os_error());
@@ -581,7 +752,11 @@ impl Music {
         // unixfdsink binds the video socket when UxPlay starts and never removes it: one left
         // by the previous run makes the bind (and UxPlay) fail.
         let _ = std::fs::remove_file(video_socket(&self.0.dir));
-        let args = uxplay_args(&self.0.name, self.0.cfg.port, &self.0.dir, self.0.cfg.hls);
+        let mut args = uxplay_args(&self.0.name, self.0.cfg.port, &self.0.dir, self.0.cfg.hls);
+        if std::env::var_os("QUACK_UXPLAY_DEBUG").is_some_and(|v| v == "1") {
+            args.push("-d".into());
+            args.push("1".into());
+        }
         let mut c = Command::new(&self.0.cfg.uxplay);
         c.args(&args)
             // GStreamer's warnings and errors on stderr (the RAM debug log), without colours.
@@ -591,7 +766,8 @@ impl Music {
             // wedges the Venus DSP with -110 ETIMEDOUT on VP9 HLS streams); software decoders feed
             // NV12 shm frames into mirror_video.rs's GPU YUV->RGBA shader reliably across boards.
             .env("GST_PLUGIN_FEATURE_RANK", UXPLAY_GST_PLUGIN_FEATURE_RANK)
-            .stdin(Stdio::null())
+            .env("QUACK_UXPLAY_HLS_KEY", &transport_key)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let w = wr.as_raw_fd();
@@ -609,9 +785,16 @@ impl Music {
                 Ok(())
             });
         }
-        let child = c.spawn()?;
+        let mut child = c.spawn()?;
+        let stdin = child.stdin.as_ref().expect("piped UxPlay stdin").as_raw_fd();
+        if unsafe { libc::fcntl(stdin, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            let error = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         drop(wr); // only the child writes: its end closing ends our reads
-        Ok((child, rd))
+        Ok((child, rd, transport_key))
     }
 
     fn read_pcm(&self, out: &mut impl Read) {
@@ -643,7 +826,8 @@ impl Music {
             st.stream = Some(s);
             st.opened = Some(now);
             st.session = true;
-            st.now.playing = true;
+            st.now.audio_started = true;
+            st.now.set_playing(true);
             (self.0.events)(MusicEvent::Now(st.now.clone()));
         }
         let queued = st.stream.as_ref().expect("opened above").queued();
@@ -681,7 +865,7 @@ impl Music {
             }
             log::info!(event = "airplay_audio", state = "stop"; "AirPlay: no audio");
             if st.session && st.now.playing {
-                st.now.playing = false;
+                st.now.set_playing(false);
                 (self.0.events)(MusicEvent::Now(st.now.clone()));
             }
         }
@@ -695,7 +879,7 @@ impl Music {
             s.abort();
             log::info!(event = "airplay_audio", state = "flush"; "AirPlay: flushed (pause or jump)");
             if st.session && st.now.playing {
-                st.now.playing = false;
+                st.now.set_playing(false);
                 (self.0.events)(MusicEvent::Now(st.now.clone()));
             }
         }
@@ -707,6 +891,9 @@ impl Music {
             return;
         }
         st.mirroring = on;
+        if !on && st.video_transport.take().is_some() {
+            (self.0.events)(MusicEvent::MirrorTransport(None));
+        }
         log::info!(event = "airplay_mirror", on = on; "AirPlay: screen mirroring {}", if on { "on" } else { "off" });
         let ev = on.then(|| (st.now.source.clone(), video_socket(&self.0.dir)));
         (self.0.events)(MusicEvent::Mirror(ev));
@@ -735,19 +922,52 @@ impl Music {
     }
 
     /// One line of UxPlay's stdout: an `@hc` event, or its own log.
-    fn on_line(&self, line: &str) {
-        let Some(ev) = parse_event(line) else {
+    fn on_line(&self, line: &str, transport_key: &str) {
+        if let Some(dropped) = line.strip_prefix("@hc dropped ") {
+            if is_drop_ack(dropped, transport_key) {
+                self.0.drop_ack.fetch_add(1, Ordering::Release);
+            }
+            return;
+        }
+        let transport = line.strip_prefix("@hc video-state ");
+        let ev = if let Some(transport) = transport {
+            // UxPlay debug logs share this pipe and can include strings supplied by a sender.
+            // Only records from this child's HLS bridge can grant transport capability.
+            parse_video_record(transport, transport_key)
+        } else {
+            parse_event(line)
+        };
+        let Some(ev) = ev else {
+            if transport.is_some() {
+                return;
+            }
             log_uxplay(line);
             return;
         };
         match ev {
+            Event::Cover(Some(ref path)) if path != &self.0.dir.join("cover.jpg")
+                && path != &self.0.dir.join("cover.png") => {}
             Event::Dacp { id, active_remote } => {
                 log::info!(event = "airplay_dacp"; "AirPlay: the sender has a remote");
+                let resolve_id = id.clone();
                 lock(&self.0.state).dacp = Some(Dacp {
                     id,
                     active_remote,
                     addr: None,
                 });
+                let m = self.clone();
+                let _ = std::thread::Builder::new()
+                    .name("airplay-dacp-resolve".into())
+                    .spawn(move || {
+                        if let Ok(addr) = resolve_dacp(&resolve_id)
+                            && let Some(d) = lock(&m.0.state)
+                                .dacp
+                                .as_mut()
+                                .filter(|d| d.id == resolve_id)
+                        {
+                            d.addr = Some(addr);
+                        }
+                    });
             }
             Event::End => {
                 log::info!(event = "airplay_session", state = "end"; "AirPlay: session over");
@@ -756,6 +976,13 @@ impl Music {
                 self.end_session();
             }
             Event::Mirror(on) => self.set_mirroring(on),
+            Event::MirrorTransport(v) => {
+                let mut st = lock(&self.0.state);
+                if st.mirroring && st.video_transport != v {
+                    st.video_transport = v;
+                    (self.0.events)(MusicEvent::MirrorTransport(v));
+                }
+            }
             Event::Flush | Event::Stop => self.flush_stream(),
             ev => {
                 let mut st = lock(&self.0.state);
@@ -897,8 +1124,6 @@ pub fn uxplay_args(name: &str, port: u16, dir: &Path, hls: HlsMode) -> Vec<Strin
         "-nohold".into(),
         "-key".into(),
         format!("{d}/uxplay.pem"),
-        "-d".into(),
-        "1".into(),
         "-hc".into(),
         d,
     ];
@@ -922,6 +1147,8 @@ pub enum Event {
     Album(String),
     /// The end of a metadata bundle.
     MetaEnd,
+    /// Sender timeline in 44.1 kHz RTP samples, relative to the track start.
+    Progress { start: u32, position: u32, duration: u32 },
     /// The cover art's file, or none.
     Cover(Option<PathBuf>),
     /// The sender paused or jumped: what is queued must not be heard.
@@ -932,8 +1159,29 @@ pub enum Event {
     Mirror(bool),
     /// The sender's real picture's aspect ratio (width / height): the frames may be padded.
     MirrorAspect(f32),
+    MirrorTransport(Option<VideoTransport>),
     /// The last connection closed.
     End,
+}
+
+fn is_drop_ack(line: &str, key: &str) -> bool {
+    !key.is_empty() && line.trim() == key
+}
+
+fn parse_video_record(line: &str, key: &str) -> Option<Event> {
+    let (actual_key, record) = line.split_once(' ')?;
+    if actual_key != key {
+        return None;
+    }
+    parse_video_state(record)
+}
+
+pub(crate) fn parse_video_state(record: &str) -> Option<Event> {
+    if record == "off" {
+        Some(Event::MirrorTransport(None))
+    } else {
+        Some(Event::MirrorTransport(Some(VideoTransport::parse(record)?)))
+    }
 }
 
 pub fn parse_event(line: &str) -> Option<Event> {
@@ -960,6 +1208,16 @@ pub fn parse_event(line: &str) -> Option<Event> {
             }
         }
         "meta-end" => Event::MetaEnd,
+        "progress" => {
+            let mut values = arg.split_whitespace();
+            let start = values.next()?.parse().ok()?;
+            let position = values.next()?.parse().ok()?;
+            let duration = values.next()?.parse().ok()?;
+            if duration == 0 || position > duration || values.next().is_some() {
+                return None;
+            }
+            Event::Progress { start, position, duration }
+        }
         "cover" if arg.trim().is_empty() => Event::Cover(None),
         "cover" => Event::Cover(Some(PathBuf::from(arg.trim()))),
         "flush" => Event::Flush,
@@ -998,6 +1256,12 @@ pub fn apply(now: &mut NowPlaying, ev: &Event) -> Option<MusicEvent> {
             if *title != now.title && !fresh {
                 now.cover = None;
             }
+            if *title != now.title {
+                if !now.title.is_empty() && now.metadata_progress_track == now.progress_track {
+                    now.timeline = None;
+                }
+                now.metadata_progress_track = now.progress_track;
+            }
             now.title = title.clone();
         }
         Event::Artist(a) => now.artist = a.clone(),
@@ -1007,6 +1271,21 @@ pub fn apply(now: &mut NowPlaying, ev: &Event) -> Option<MusicEvent> {
             return Some(MusicEvent::Now(now.clone()));
         }
         Event::MetaEnd => return Some(MusicEvent::Now(now.clone())),
+        Event::Progress { start, position, duration } => {
+            if now.timeline.is_none() && now.progress_track == Some(*start) {
+                return None;
+            }
+            now.progress_track = Some(*start);
+            if now.timeline.is_none() && !now.title.is_empty() {
+                now.metadata_progress_track = Some(*start);
+            }
+            now.timeline = Some(TrackTimeline {
+                position_ms: u64::from(*position) * 1000 / 44_100,
+                duration_ms: u64::from(*duration) * 1000 / 44_100,
+                anchored_at: Instant::now(),
+            });
+            return Some(MusicEvent::Now(now.clone()));
+        }
         Event::Cover(path) => {
             now.cover = path.clone();
             now.cover_at = Some(Instant::now());
@@ -1014,7 +1293,12 @@ pub fn apply(now: &mut NowPlaying, ev: &Event) -> Option<MusicEvent> {
         }
         Event::Volume(db) => return Some(MusicEvent::Volume(volume_percent(*db))),
         Event::MirrorAspect(a) => return Some(MusicEvent::MirrorAspect(*a)),
-        Event::Dacp { .. } | Event::Flush | Event::Stop | Event::End | Event::Mirror(_) => {}
+        Event::Dacp { .. }
+        | Event::Flush
+        | Event::Stop
+        | Event::End
+        | Event::Mirror(_)
+        | Event::MirrorTransport(_) => {}
     }
     None
 }
@@ -1079,6 +1363,7 @@ pub fn parse_resolved(json: &str) -> Option<SocketAddr> {
 fn dacp_get(addr: SocketAddr, cmd: &str, active_remote: &str) -> Result<u16, String> {
     let mut s =
         TcpStream::connect_timeout(&addr, DACP_TIMEOUT).map_err(|e| format!("{addr}: {e}"))?;
+    let _ = s.set_nodelay(true);
     let _ = s.set_read_timeout(Some(DACP_TIMEOUT));
     let _ = s.set_write_timeout(Some(DACP_TIMEOUT));
     s.write_all(dacp_request(addr, cmd, active_remote).as_bytes())
@@ -1105,6 +1390,41 @@ pub fn http_status(head: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hls_transport_requires_capability_and_the_current_session() {
+        let Some(Event::MirrorTransport(Some(video))) =
+            parse_video_record("key 1000 34.0 180.0 0.0 180.0 1", "key")
+        else {
+            panic!("valid HLS state");
+        };
+        assert_eq!(video.position, 34.0);
+        assert_eq!(video.duration, 180.0);
+        assert!(video.playing && video.seekable);
+        assert_eq!(video.command(1000, VideoAction::BackTen).as_deref(), Some("1000 -10 0\n"));
+        assert_eq!(video.command(1000, VideoAction::ForwardTen).as_deref(), Some("1000 10 0\n"));
+        assert_eq!(video.command(1000, VideoAction::Seek(7500)).as_deref(), Some("1000 1 7500\n"));
+        assert_eq!(video.command(999, VideoAction::Toggle), None);
+        assert_eq!(video.command(1000, VideoAction::Seek(10_001)), None);
+
+        let live = VideoTransport::parse("1000 34 180 0 0 0").unwrap();
+        assert!(!live.playing && !live.seekable);
+        assert_eq!(live.command(1000, VideoAction::Seek(5000)), None);
+        assert_eq!(live.command(1000, VideoAction::Toggle).as_deref(), Some("1000 0 0\n"));
+        for invalid in [
+            "1000 NaN 180 0 180 1",
+            "1000 34 0 0 180 1",
+            "1000 -1 180 0 180 1",
+            "1000 34 180 0 180 2",
+            "0 34 180 0 180 1",
+        ] {
+            assert!(VideoTransport::parse(invalid).is_none(), "{invalid}");
+        }
+        assert_eq!(parse_video_record("key off", "key"), Some(Event::MirrorTransport(None)));
+        assert_eq!(parse_video_record("forged 1000 34 180 0 180 1", "key"), None);
+        assert_eq!(parse_event("@hc video-state 1000 34 180 0 180 1"), None);
+        assert_eq!(parse_event("@hc mirror start"), Some(Event::Mirror(true)));
+    }
 
     #[test]
     fn the_patchs_lines() {
@@ -1193,6 +1513,41 @@ mod tests {
     }
 
     #[test]
+    fn track_timeline_preserves_pause_and_rejects_previous_track_progress() {
+        let mut now = NowPlaying::default();
+        let progress = |start, position, duration| Event::Progress {
+            start,
+            position,
+            duration,
+        };
+        apply(&mut now, &Event::Title("First".into()));
+        apply(&mut now, &progress(100, 44_100, 441_000));
+        let anchor = now.timeline.as_ref().unwrap().anchored_at;
+        assert_eq!(now.position_at(anchor + Duration::from_secs(2)), Some(1000));
+        now.set_playing(true);
+        let anchor = now.timeline.as_ref().unwrap().anchored_at;
+        assert_eq!(now.position_at(anchor + Duration::from_secs(2)), Some(3000));
+
+        apply(&mut now, &Event::Title("Second".into()));
+        assert_eq!(now.position_ms(), None);
+        assert_eq!(apply(&mut now, &progress(100, 88_200, 441_000)), None);
+        apply(&mut now, &progress(200, 0, 441_000));
+        let anchor = now.timeline.as_ref().unwrap().anchored_at;
+        assert_eq!(now.position_at(anchor), Some(0));
+
+        // A sender can also announce the RTP clock before it announces the title.
+        apply(&mut now, &progress(300, 44_100, 441_000));
+        assert_eq!(now.position_ms(), None);
+        apply(&mut now, &Event::Title("Third".into()));
+        let anchor = now.timeline.as_ref().unwrap().anchored_at;
+        assert_eq!(now.position_at(anchor), Some(1000));
+
+        assert_eq!(parse_event("@hc progress 1 2 3"), Some(progress(1, 2, 3)));
+        assert_eq!(parse_event("@hc progress 1 3 2"), None);
+        assert_eq!(parse_event("@hc progress 1 0 0"), None);
+    }
+
+    #[test]
     fn the_senders_slider_is_a_percentage() {
         assert_eq!(volume_percent(-30.0), 0);
         assert_eq!(volume_percent(-15.0), 50);
@@ -1263,6 +1618,13 @@ mod tests {
             a.contains(&"-async".to_string()),
             "packets played at their own time"
         );
+        assert!(
+            !a.contains(&"-d".to_string()),
+            "debug packet/plist dump must stay off by default so handshakes stay fast"
+        );
+        assert!(is_drop_ack("secret-key\r\n", "secret-key"));
+        assert!(!is_drop_ack("wrong-key", "secret-key"));
+        assert!(!is_drop_ack("", ""));
         assert_eq!(a.last().map(String::as_str), Some("-hls"));
         assert_eq!(a.iter().filter(|arg| *arg == "-hls").count(), 1);
 

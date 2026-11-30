@@ -81,3 +81,9 @@ A forecast day opens a full-screen Weather view. Selecting another day updates t
 The idle Clock uses the whole display. Touch, wake, or approach reveals current notifications and household controls. Sleep Focus stays dim during an approach. We retired the ambient character stage because its arrivals and controls competed with the Clock and changed how the household navigated, and we rejected an Eyes clock face as unsettling and inconsistent with Quiet Hardware calm (keeping Minimal, large Flip, Analog, and Night). Installed art can illustrate an explicitly requested creative activity while the chosen face and speaking voice stay independent.
 
 A right swipe retraces the actual route. A left swipe revisits a forward route when available. A downward swipe from the top opens controls. An upward swipe from the bottom dismisses the frontmost layer or returns to Clock. Field use exposed why a fixed Back destination fails when the same app can open from Apps, Clock, or a media card. *(2026-11-30)*
+
+## Media sessions and transport controls
+
+- The playing session owns the full player and remains reachable from Now Playing while another screen is open. Each transport supplies its own controls. We rejected deriving seek from incoming mirror frames because a mirrored display has no media timeline.
+- The YouTube TV app owns phone pairing and playback. A generic pairing link gave the phone no receiver identity. Quack keeps the TV session alive until Stop and routes its audio through the household mixer so mute and quiet QA apply to video too. *(2026-11-30)*
+- Keep UxPlay with synchronized audio-video delivery and remove avoidable startup, buffering, socket-polling, and session-teardown latency surgically. We rejected rewriting an AirPlay 2 receiver in Rust (high protocol/crypto maintenance surface with no need once UxPlay stalls are fixed) and rejected disabling sync (drifts multiroom and A/V playback). *(2026-11-30)*

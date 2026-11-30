@@ -364,6 +364,7 @@ export component InfoCard inherits Card {
     in property <string> action;
     // A cross on the right that ends what the card shows (the screen mirroring).
     in property <bool> closable: false;
+    in property <string> close-label: "Close";
     callback action-clicked();
     callback close-clicked();
     // The pill as wide as its word plus 24 px each side ("Annulla" no tighter than "OK"), 112 at
@@ -404,6 +405,8 @@ export component InfoCard inherits Card {
         x: parent.width - 8px - 64px;
         y: (parent.height - 64px) / 2;
         icon: Icons.close-36;
+        accessible-role: button;
+        accessible-label: root.close-label;
         clicked => {
             root.close-clicked();
         }
@@ -442,15 +445,16 @@ export component TimerCard inherits Card {
     }
 }
 
-// What is playing (AirPlay, Music Assistant…): the cover, title, artist and source, play/pause
-// and next.
+// What is playing (AirPlay, Music Assistant…): cover, title, artist/source, play/pause and stop.
 export component NowPlayingCard inherits Card {
     in property <image> cover;
     in property <string> title;
     in property <string> detail;
     in property <bool> playing: true;
+    in property <bool> show-toggle: true;
     callback play-pause();
     callback next();
+    callback close();
     Rectangle {
         x: 12px;
         y: 12px;
@@ -478,27 +482,30 @@ export component NowPlayingCard inherits Card {
     }
     CardText {
         x: 92px;
-        width: parent.width - 92px - 176px;
+        width: parent.width - 92px - (root.show-toggle ? 160px : 88px);
         height: parent.height;
         title: root.title;
         detail: root.detail;
     }
-    RingButton {
-        x: parent.width - 168px;
+    if root.show-toggle: RingButton {
+        x: parent.width - 148px;
         y: 12px;
         icon: root.playing ? Icons.pause-28 : Icons.play-28;
+        accessible-role: button;
+        accessible-label: root.playing ? "Pause music" : "Play music";
         clicked => {
             Feedback.tap();
             root.play-pause();
         }
     }
     GlyphButton {
-        x: parent.width - 80px;
+        x: parent.width - 76px;
         y: 12px;
-        icon: Icons.skip-next-36;
+        icon: Icons.close-36;
+        accessible-role: button;
+        accessible-label: "Stop music";
         clicked => {
-            Feedback.tap();
-            root.next();
+            root.close();
         }
     }
 }

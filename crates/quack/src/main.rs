@@ -765,6 +765,15 @@ fn go<S: Screen>(
                 state_dir: cfg.state_dir(),
                 gpu: false,
                 page,
+                audio: std::env::var_os("QUACK_WEB_AUDIO_SOCKET").and_then(|path| {
+                    match quack::ui::webview::WebAudio::start(Path::new(&path), ui_player.clone()) {
+                        Ok(audio) => Some(audio),
+                        Err(err) => {
+                            log::warn!("YouTube TV audio unavailable: {err}");
+                            None
+                        }
+                    }
+                }),
             })
     } else {
         None

@@ -12,7 +12,8 @@
 # aarch64-linux-gnu-gcc, like the device builds. Environment:
 #   WEB_HELPER=<file>  the web helper quack-web (web/, C) already built for arm64: it needs
 #                      libwpewebkit-2.0-dev 2.54, which an amd64 cross setup does not have; built here with
-#                      `make -C web/quack-web` when its pkg-config file is found
+#                      `make -C web/quack-web` when its pkg-config files are found. The prebuilt
+#                      libgstquackaudio.so must be beside it, or set WEB_AUDIO_PLUGIN to its path.
 #   SPEAKER_BUNDLE=<dir>  verified prebuilt ARM64 worker bundle from packaging/speaker/build-bundle.sh
 #                         (required when cross-building from a non-ARM64 host)
 #   UXPLAY=<file>      UxPlay already built by tools/airplay/build-uxplay.sh (else it is built now)
@@ -54,19 +55,23 @@ mkdir -p "$STAGE/opt/airplay" "$STAGE/packaging" "$STAGE/licenses" "$STAGE/sourc
 $STRIP -o "$STAGE/opt/quack" "$REL/quack"
 
 echo "== web helper"
+mkdir -p "$STAGE/opt/web-gstreamer"
 if [ -n "${WEB_HELPER:-}" ]; then
     install -m 0755 "$WEB_HELPER" "$STAGE/opt/quack-web"
+    install -m 0644 "${WEB_AUDIO_PLUGIN:-$(dirname "$WEB_HELPER")/libgstquackaudio.so}" "$STAGE/opt/web-gstreamer/libgstquackaudio.so"
     WEB_FROM="prebuilt ($(basename "$WEB_HELPER"), sha256 $(sha256sum "$WEB_HELPER" | cut -c1-16))"
 elif PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --exists wpe-webkit-2.0; then
     make -C web/quack-web CC=aarch64-linux-gnu-gcc \
         PKG_CONFIG="env PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config" >/dev/null
     $STRIP -o "$STAGE/opt/quack-web" web/quack-web/quack-web
+    $STRIP -o "$STAGE/opt/web-gstreamer/libgstquackaudio.so" web/quack-web/libgstquackaudio.so
     WEB_FROM="built from web/quack-web"
 else
     echo "no libwpewebkit-2.0-dev for arm64 here: set WEB_HELPER=<prebuilt quack-web>" >&2
     exit 1
 fi
 file "$STAGE/opt/quack-web" | grep -q 'ARM aarch64' || { echo "$WEB_HELPER: not an arm64 binary" >&2; exit 1; }
+file "$STAGE/opt/web-gstreamer/libgstquackaudio.so" | grep -q 'ARM aarch64' || { echo "quack audio sink: not an arm64 library" >&2; exit 1; }
 
 echo "== UxPlay"
 if [ -n "${UXPLAY:-}" ]; then
@@ -116,7 +121,8 @@ cp /usr/share/common-licenses/Apache-2.0 "$STAGE/licenses/Apache-2.0.txt"
 cp third_party/femtovg/LICENSE-MIT "$STAGE/licenses/femtovg-LICENSE-MIT"
 cp crates/wakeword/THIRD_PARTY.md "$STAGE/licenses/wakeword-THIRD_PARTY.md"
 cp third_party/femtovg/femtovg-0.27.0-rotation.patch "$STAGE/source/" 2>/dev/null || cp third_party/femtovg-0.27.0-rotation.patch "$STAGE/source/"
-cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/build-uxplay.sh "$STAGE/source/"
+cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/uxplay-1.73.7-transport.patch \
+    tools/airplay/build-uxplay.sh "$STAGE/source/"
 {
     echo "# Third-party software in quack $VERSION"
     echo
@@ -128,7 +134,7 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/build-uxplay.s
     echo "- opt/wakewords/okay_nabu.tflite: ESPHome micro-wake-word-models, Apache-2.0 (opt/wakewords/LICENSE-okay-nabu)."
     echo "- opt/stopwords/stop.tflite: Kevin Ahrendt's Stop beta (https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop), Apache-2.0 (opt/stopwords/LICENSE-stop)."
     echo "- opt/airplay/uxplay: UxPlay 1.73.7 (https://github.com/FDH2/UxPlay, tag v1.73.7), GPL-3.0 (LICENSE), with"
-    echo "  source/uxplay-1.73.7-home-companion.patch, built by source/build-uxplay.sh."
+    echo "  source/uxplay-1.73.7-home-companion.patch and source/uxplay-1.73.7-transport.patch, built by source/build-uxplay.sh."
     echo "- TensorFlow Lite Micro, microfrontend, FlatBuffers (Apache-2.0) and KISS FFT (BSD-3-Clause) in
   opt/quack (the wake word): licenses/wakeword-THIRD_PARTY.md.
 - femtovg 0.27.0 (in opt/quack): MIT OR Apache-2.0, with source/femtovg-0.27.0-rotation.patch."

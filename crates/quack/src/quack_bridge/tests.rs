@@ -345,6 +345,31 @@ mod tests {
             "Spotify · family_user"
         );
 
+        let mut airplay = crate::airplay::NowPlaying::default();
+        airplay.source = "Sender".into();
+        controller.set_airplay_music(Some(airplay.clone()));
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert_eq!(prepared.screen.get_music_title().as_str(), "Instant Crush");
+
+        airplay.title = "Sender track".into();
+        controller.set_airplay_music(Some(airplay.clone()));
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(prepared.screen.get_music_playing());
+        assert!(prepared.screen.get_music_paused());
+        assert_eq!(prepared.screen.get_music_title().as_str(), "Sender track");
+
+        airplay.title = "Sender next track".into();
+        airplay.set_playing(true);
+        controller.set_airplay_music(Some(airplay));
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(prepared.screen.get_music_playing());
+        assert!(!prepared.screen.get_music_paused());
+        assert_eq!(prepared.screen.get_music_title().as_str(), "Sender next track");
+
+        controller.set_airplay_music(None);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert_eq!(prepared.screen.get_music_title().as_str(), "Instant Crush");
+
         controller.runtime.ctx.music.stop_local();
         controller.mark_ui_dirty();
         driver.poll(&prepared.screen, crate::core::Phase::Home);
@@ -2374,5 +2399,68 @@ mod wave2_bridge_tests {
         let (clip_b, rms_b) = decode_startup_chime().expect("cached decode succeeds");
         assert!(Arc::ptr_eq(&clip_a, &clip_b));
         assert!(Arc::ptr_eq(&rms_a, &rms_b));
+    }
+
+    #[test]
+    fn home_cards_preserve_active_media_across_sync_ticks() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use crate::ui::{MusicView, Screen};
+        use slint::Model;
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-home-media-cards-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        let controller = QuackApplianceController::from_config(&cfg).unwrap();
+        let prepared = prepare_fb(Kind::Headless, std::path::Path::new(""), 0).unwrap();
+        let screen = prepared.screen;
+
+        Screen::set_page(&screen, "home");
+        Screen::set_music(
+            &screen,
+            Some(&MusicView {
+                title: "Golden Hour".into(),
+                artist: "Quack Quartet".into(),
+                album: "Midnight".into(),
+                source: "AirPlay · iPhone".into(),
+            }),
+        );
+        Screen::set_music_cover(&screen, None, true);
+        Screen::set_youtube_receiver_active(&screen, true);
+        Screen::set_mirror(&screen, true, "QA iPhone", 1280, 720);
+
+        controller.project_runtime_to_screen(&screen, None, true);
+        let kinds: Vec<String> = screen
+            .get_cards()
+            .iter()
+            .map(|c| c.kind.to_string())
+            .collect();
+        assert_eq!(kinds, vec!["mirror", "youtube"]);
+
+        Screen::set_mirror(&screen, false, "", 0, 0);
+        controller.project_runtime_to_screen(&screen, None, true);
+        let cards_before = screen.get_cards();
+        let cards: Vec<(String, String, bool)> = cards_before
+            .iter()
+            .map(|c| (c.kind.to_string(), c.title.to_string(), c.paused))
+            .collect();
+        assert_eq!(
+            cards,
+            vec![
+                ("youtube".to_string(), "YouTube on TV".to_string(), false),
+                ("music".to_string(), "Golden Hour".to_string(), true),
+            ]
+        );
+        // Unchanged sync tick must keep the existing ModelRc so Slint does not recreate
+        // Home card TouchAreas mid-tap (ModelRc::eq compares underlying Rc pointers).
+        controller.project_runtime_to_screen(&screen, None, true);
+        let cards_after = screen.get_cards();
+        assert_eq!(cards_before, cards_after);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

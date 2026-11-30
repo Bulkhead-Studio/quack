@@ -39,6 +39,7 @@ pub struct Demo {
     pub mirror: Option<(u32, u32)>,
     /// `--state mirror-opening-NN`: the page's opening frozen at NN % (animation frames).
     pub mirror_at: Option<f32>,
+    pub mirror_hls: bool,
     /// `--state ha-home`: v0.2's Home Assistant card on sample data.
     pub v02: &'static str,
     /// v0.2 `--state house-done*` / `house-ask*`: the brain's "done" card (1) or question (2).
@@ -62,7 +63,7 @@ pub struct Demo {
 }
 
 /// The screens `--state` knows, for the golden screenshots (tools/shoot-golden.sh).
-pub const DEMO_STATES: [&str; 58] = [
+pub const DEMO_STATES: [&str; 60] = [
     "home",
     "cards",
     "cards-setup",
@@ -92,6 +93,8 @@ pub const DEMO_STATES: [&str; 58] = [
     "control-music",
     "mirror-portrait",
     "mirror-landscape",
+    "mirror-hls-landscape",
+    "mirror-hls-portrait",
     "mirror-ipad",
     "mirror-listening",
     "home-mirroring",
@@ -157,12 +160,14 @@ impl Demo {
                 cards: true,
                 ..home.clone()
             },
-            "mirror-portrait" => Demo {
+            "mirror-portrait" | "mirror-hls-portrait" => Demo {
                 mirror: Some((368, 800)),
+                mirror_hls: s == "mirror-hls-portrait",
                 ..page("mirror")
             },
-            "mirror-landscape" => Demo {
+            "mirror-landscape" | "mirror-hls-landscape" => Demo {
                 mirror: Some((1280, 592)),
+                mirror_hls: s == "mirror-hls-landscape",
                 ..page("mirror")
             },
             "mirror-ipad" => Demo {
@@ -517,6 +522,13 @@ impl<S: Screen> Ui<S> {
                 height: h,
             };
             self.screen.set_mirror(true, &info.source, w, h);
+            self.screen.set_mirror_transport(d.mirror_hls.then_some(crate::airplay::VideoTransport {
+                session: 42,
+                position: 34.0,
+                duration: 180.0,
+                seekable: true,
+                playing: true,
+            }));
             self.screen
                 .set_mirror_frame(crate::ui::mirror::placeholder(w, h));
             self.screen.set_mirror_freeze(d.mirror_at.unwrap_or(-1.0));

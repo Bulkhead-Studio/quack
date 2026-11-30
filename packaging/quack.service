@@ -11,6 +11,7 @@ After=thinksmart-audio.service sound.target
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=524288
 Environment=XDG_CACHE_HOME=/var/cache/quack
+Environment=QUACK_WEB_AUDIO_SOCKET=/run/quack/web-audio/pcm.sock
 Environment=MESA_SHADER_CACHE_DIR=/var/cache/quack/mesa_shader_cache
 Environment=MESA_SHADER_CACHE_MAX_SIZE=32M
 Environment=MESA_NO_ERROR=1
@@ -37,6 +38,8 @@ ExecStartPre=-+/bin/sh -c '\
         p=$${p%%/*}; p=$${p%%/*}; \
         case "$${p##*/}" in i2c-*) b=/dev/$${p##*/}; chgrp quack "$$b" && chmod g+rw "$$b";; esac; \
         break; done'
+# The helper can write to the mixer socket but cannot replace it.
+ExecStartPre=+/usr/bin/install -d -o quack -g quack-web -m 2750 /run/quack/web-audio
 ExecStart=/opt/quack/quack --config /etc/quack/quack.toml
 # give the console back to text mode if quack died while drawing
 ExecStopPost=-/opt/quack/quack --reset-console

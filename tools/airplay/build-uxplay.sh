@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
-# UxPlay 1.73.7 with our patch (uxplay-1.73.7-home-companion.patch: option -hc, see crates/quack/src/airplay.rs) for
+# UxPlay 1.73.7 with the Quack bridge patches (option -hc, see crates/quack/src/airplay.rs) for
 # arm64 Debian 13. Output: <out>/uxplay, stripped, to install as /opt/quack/airplay/uxplay.
 #
 #   tools/airplay/build-uxplay.sh [out]          # out defaults to ./out/uxplay
@@ -36,6 +36,7 @@ trap 'rm -rf "$WORK"' EXIT
 git -c advice.detachedHead=false clone -q --depth 1 -b "$VERSION" https://github.com/FDH2/UxPlay.git "$WORK/src"
 cd "$WORK/src"
 git apply "$PATCH"
+git apply "$HERE/uxplay-1.73.7-transport.patch"
 # D-Bus is optional upstream but picked up whenever its headers exist: never needed here.
 sed -i 's/^\(\s*\)pkg_check_modules(DBUS dbus-1>=1.4.12)/\1set(DBUS_FOUND OFF)/' CMakeLists.txt
 grep -q 'set(DBUS_FOUND OFF)' CMakeLists.txt

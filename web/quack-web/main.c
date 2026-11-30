@@ -49,6 +49,7 @@ typedef struct {
     int memory_limit_mb;
     char *socket_path;
     gboolean canvas_mode;
+    gboolean youtube_mode;
     char *asset_sounds_dir;
     char *asset_characters_dir;
     char *asset_canvas_dir;
@@ -394,6 +395,8 @@ static void add_guard_path(const char *path, uint32_t len, void *data)
     g_free(p);
 }
 
+static char *origin_of(const char *url);
+
 // `guard` from the body: the list goes into a user script (kept across reloads) and into the page now.
 static void on_guard(const struct hcw_guard *m)
 {
@@ -414,11 +417,20 @@ static void on_guard(const struct hcw_guard *m)
         webkit_user_content_manager_remove_script(app.ucm, app.guard_list_script);
         g_clear_pointer(&app.guard_list_script, webkit_user_script_unref);
     }
-    char *js = g_strdup_printf("window.__hcGuard && window.__hcGuard.set(%s);", app.guard_list_js);
+    g_autofree char *origin = origin_of(app.url);
+    if (!origin)
+        return;
+    g_autofree char *js_origin = js_string(origin);
+    char *js = g_strdup_printf("if (location.origin === %s && window.__hcGuard) window.__hcGuard.set(%s);",
+                               js_origin, app.guard_list_js);
+    g_autoptr(GUri) uri = g_uri_parse(app.url, G_URI_FLAGS_NONE, NULL);
+    g_autofree char *pattern = g_strdup_printf("%s://%s/*", g_uri_get_scheme(uri), g_uri_get_host(uri));
+    const char *allow[] = {pattern, NULL};
     app.guard_list_script = webkit_user_script_new(js, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-                                                   WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+                                                   WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, allow, NULL);
     webkit_user_content_manager_add_script(app.ucm, app.guard_list_script);
-    run_main_world(js);
+    if (!app.youtube_mode)
+        run_main_world(js);
     g_free(js);
 }
 
@@ -426,6 +438,8 @@ static void on_guard_message(WebKitUserContentManager *manager, JSCValue *value,
 {
     (void)manager;
     (void)data;
+    if (app.youtube_mode)
+        return;
     char *path = jsc_value_to_string(value);
     if (!body_connected()) {
         say("guarded view %s: no body to ask, not opened", path);
@@ -733,6 +747,42 @@ static char *wrap_canvas_html(const char *raw_html)
                            hcw_canvas_csp_meta, hcw_canvas_base_css, raw_html);
 }
 
+static gboolean is_youtube_tv_url(const char *url)
+{
+    if (!url)
+        return FALSE;
+    // Exact origin and TV entry point. Never give an unrelated page the TV policy.
+    GUri *uri = g_uri_parse(url, G_URI_FLAGS_ENCODED, NULL);
+    if (!uri)
+        return FALSE;
+    const char *path = g_uri_get_path(uri);
+    gboolean matches = g_strcmp0(g_uri_get_scheme(uri), "https") == 0
+        && g_strcmp0(g_uri_get_host(uri), "www.youtube.com") == 0
+        && g_uri_get_userinfo(uri) == NULL && g_uri_get_port(uri) == -1
+        && (g_strcmp0(path, "/tv") == 0 || g_strcmp0(path, "/tv/") == 0);
+    g_uri_unref(uri);
+    return matches;
+}
+
+static gboolean on_youtube_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision,
+                                         WebKitPolicyDecisionType type, gpointer data)
+{
+    if (!app.youtube_mode || type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION)
+        return FALSE;
+
+    WebKitNavigationPolicyDecision *nav = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+    WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav);
+    WebKitURIRequest *request = action ? webkit_navigation_action_get_request(action) : NULL;
+    if (!request || !is_youtube_tv_url(webkit_uri_request_get_uri(request)))
+        return FALSE;
+
+    WebKitWebsitePolicies *policies =
+        webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_ALLOW, NULL);
+    webkit_policy_decision_use_with_policies(decision, policies);
+    g_object_unref(policies);
+    return TRUE;
+}
+
 static gboolean on_canvas_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision,
                                         WebKitPolicyDecisionType type, gpointer data)
 {
@@ -917,6 +967,10 @@ static void on_script_message(WebKitUserContentManager *manager, JSCValue *value
     (void)manager;
     (void)data;
     char *text = jsc_value_to_string(value);
+    if (app.youtube_mode) {
+        g_free(text);
+        return;
+    }
     if (g_str_has_prefix(text, "ready")) {
         app.ready = TRUE;
         app.drawn_logged = FALSE;
@@ -934,9 +988,20 @@ static void on_script_message(WebKitUserContentManager *manager, JSCValue *value
 
 static void load(const char *url)
 {
-    app.ready = FALSE;
-    app.drawn_logged = FALSE;
-    say("load %s", url);
+    if (!g_str_has_prefix(url, "javascript:")) {
+        app.ready = FALSE;
+        app.drawn_logged = FALSE;
+        g_clear_handle_id(&app.retry_source, g_source_remove);
+        app.retry_delay_s = 0;
+        app.youtube_mode = is_youtube_tv_url(url);
+        // The receiver needs the smart-TV entry point. Keep this profile scoped to the TV page.
+        const char *tv_user_agent = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) "
+            "AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
+        webkit_settings_set_user_agent(webkit_web_view_get_settings(app.web_view),
+                                        app.youtube_mode ? tv_user_agent : NULL);
+        // The DIAL launch URL can contain a phone's pairing parameters.
+        say("load %s", app.youtube_mode ? "YouTube TV" : url);
+    }
     webkit_web_view_load_uri(app.web_view, url);
 }
 
@@ -960,7 +1025,10 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpoi
     }
     if (event == WEBKIT_LOAD_FINISHED) {
         app.retry_delay_s = 0;
-        if (app.canvas_mode) {
+        if (app.youtube_mode && app.load_state != HCW_STATE_ERROR
+            && !is_youtube_tv_url(webkit_web_view_get_uri(web_view))) {
+            set_state(HCW_STATE_ERROR, 0, "YouTube TV receiver was redirected");
+        } else if (app.canvas_mode || (app.youtube_mode && app.load_state != HCW_STATE_ERROR)) {
             app.ready = TRUE;
             app.drawn_logged = FALSE;
             set_state(HCW_STATE_READY, 1000, NULL);
@@ -997,8 +1065,13 @@ static gboolean on_load_failed(WebKitWebView *web_view, WebKitLoadEvent event, c
     if (g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED))
         return FALSE;
     app.retry_delay_s = app.retry_delay_s ? MIN(app.retry_delay_s * 2, 60) : 2;
-    say("load failed (%s): %s; retry in %u s", uri, error->message, app.retry_delay_s);
-    set_state(HCW_STATE_ERROR, 0, error->message);
+    if (app.youtube_mode) {
+        say("YouTube TV load failed; retry in %u s", app.retry_delay_s);
+        set_state(HCW_STATE_ERROR, 0, "YouTube TV receiver unavailable");
+    } else {
+        say("load failed (%s): %s; retry in %u s", uri, error->message, app.retry_delay_s);
+        set_state(HCW_STATE_ERROR, 0, error->message);
+    }
     if (!app.retry_source)
         app.retry_source = g_timeout_add_seconds(app.retry_delay_s, retry_cb, NULL);
     return FALSE;
@@ -1601,6 +1674,10 @@ static void body_disconnect(const char *why)
         menu_forget();
     }
     touch_cancel_all((guint32)(g_get_monotonic_time() / 1000));
+    if (app.youtube_mode) {
+        load(is_youtube_tv_url(app.url) ? "about:blank" : app.url);
+        set_visible(FALSE);
+    }
     app.pending_seq = 0;
     if (hc_view_has_pending_frame(app.view))
         schedule_local_frame_done();
@@ -1708,7 +1785,7 @@ static gboolean create_web_view(GError **error)
         webkit_user_content_manager_add_script(ucm, bridge);
         webkit_user_script_unref(bridge);
         app.ucm = ucm;
-    } else {
+    } else if (!is_youtube_tv_url(app.url)) {
         char *origin = origin_of(app.url);
         if (!origin) {
             g_object_unref(ucm);
@@ -1758,6 +1835,16 @@ static gboolean create_web_view(GError **error)
         webkit_memory_pressure_settings_free(pressure);
     } else
         context = webkit_web_context_new();
+
+    const char *audio_socket = g_getenv("QUACK_WEB_AUDIO_SOCKET");
+    const char *audio_plugin_dir = g_getenv("GST_PLUGIN_PATH_1_0");
+    if (!app.canvas_mode && audio_socket && g_path_is_absolute(audio_socket)
+        && audio_plugin_dir && g_path_is_absolute(audio_plugin_dir)) {
+        char *audio_dir = g_path_get_dirname(audio_socket);
+        webkit_web_context_add_path_to_sandbox(context, audio_dir, TRUE);
+        webkit_web_context_add_path_to_sandbox(context, audio_plugin_dir, TRUE);
+        g_free(audio_dir);
+    }
 
     if (app.canvas_mode) {
         webkit_web_context_register_uri_scheme(context, "quack-asset", on_quack_asset_scheme, NULL, NULL);
@@ -1810,8 +1897,9 @@ static gboolean create_web_view(GError **error)
     g_signal_connect(app.web_view, "notify::estimated-load-progress", G_CALLBACK(on_progress), NULL);
     g_signal_connect(app.web_view, "notify::title", G_CALLBACK(on_title), NULL);
     g_signal_connect(app.web_view, "show-option-menu", G_CALLBACK(on_show_option_menu), NULL);
-    if (app.canvas_mode)
-        g_signal_connect(app.web_view, "decide-policy", G_CALLBACK(on_canvas_decide_policy), NULL);
+    g_signal_connect(app.web_view, "decide-policy",
+                     app.canvas_mode ? G_CALLBACK(on_canvas_decide_policy) : G_CALLBACK(on_youtube_decide_policy),
+                     NULL);
     say("web view %dx%d logical at scale %.2f (%dx%d pixels)%s%s", wpe_view_get_width(wpe_view),
         wpe_view_get_height(wpe_view), wpe_view_get_scale(wpe_view), app.width, app.height,
         app.start_hidden ? ", hidden" : "", app.canvas_mode ? ", canvas-mode" : "");
@@ -1836,7 +1924,7 @@ static void start(void)
     if (app.canvas_mode)
         webkit_web_view_load_uri(app.web_view, app.url ? app.url : "about:blank");
     else
-        load(app.url);
+        load(is_youtube_tv_url(app.url) ? "about:blank" : app.url);
     read_next_line();
 }
 
