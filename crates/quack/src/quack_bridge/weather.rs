@@ -106,6 +106,17 @@ pub(super) fn weather_day_label(idx: usize, date: &str) -> String {
     WEEKDAYS[(days + 4).rem_euclid(7) as usize].to_string()
 }
 
+fn forecast_detail(condition: &str, probability: Option<u8>, amount: Option<f64>) -> String {
+    let mut parts = vec![weather_condition_label(condition).to_string()];
+    if let Some(probability) = probability {
+        parts.push(format!("{probability}% chance of precipitation"));
+    }
+    if let Some(amount) = amount {
+        parts.push(format!("{amount:.1} mm"));
+    }
+    parts.join(" · ")
+}
+
 pub(super) fn build_quack_weather_view(
     snap: &quack_agent::WeatherSnapshot,
     active_moment: Option<&quack_agent::AmbientMoment>,
@@ -158,6 +169,7 @@ pub(super) fn build_quack_weather_view(
         .iter()
         .take(12)
         .map(|h| QuackWeatherHourView {
+            detail: forecast_detail(&h.condition, h.precipitation_probability, None),
             time: h.time_label.clone(),
             kind: h.condition.clone(),
             temp: format!("{}°", h.temperature.round() as i64),
@@ -203,6 +215,7 @@ pub(super) fn build_quack_weather_view(
                 0.0
             };
             QuackWeatherDayView {
+                detail: forecast_detail(&d.condition, d.precipitation_probability, d.precipitation_mm),
                 day: weather_day_label(idx, &d.date),
                 kind: d.condition.clone(),
                 precip: d

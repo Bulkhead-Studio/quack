@@ -37,8 +37,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use crate::security::{constant_time_eq_str, is_loopback_host, sha256_hex};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 use crate::policy::sanitize_text;
@@ -58,8 +56,10 @@ pub const MAX_ASSET_BYTES: usize = 10 * 1024 * 1024;
 pub const ASSET_BATCH_CHUNK: usize = 32;
 pub const MANIFEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ASSET_TIMEOUT: Duration = Duration::from_secs(20);
-pub const QR_LINK_TTL_SECONDS: i64 = 300;
-pub const QR_LINK_MAX_BODY_BYTES: usize = 8 * 1024;
+const QR_LINK_TTL_SECONDS: u64 = 300;
+const QR_IMPORT_TIMEOUT: Duration = Duration::from_secs(35);
+pub(crate) const QR_LINK_PATH: &str = "/screensaver/link";
+pub(crate) const QR_LINK_MAX_BODY_BYTES: usize = 8 * 1024;
 pub const DEFAULT_SHAREDSTREAMS_HOST: &str = "p01-sharedstreams.icloud.com";
 const SHOWN_FLUSH_BATCH: usize = 30;
 const ESTIMATED_CACHED_PHOTO_BYTES: u64 = 140 * 1024;
@@ -3701,18 +3701,23 @@ pub struct AlbumSummary {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct QrLinkSession {
     pub session_id: String,
-    pub port: u16,
     pub url: String,
-    pub expires_at_epoch: i64,
-    pub active: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QrImportState {
+    Pending,
+    Committing,
+    Linked,
 }
 
 struct QrSessionHandle {
     info: QrLinkSession,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    deadline: std::time::Instant,
+    import: QrImportState,
 }
 
 const MAX_LAST_HIDDEN_BATCHES: usize = 20;
@@ -3741,6 +3746,7 @@ pub struct ScreensaverService {
     demo_sources: Vec<ScreensaverSourceConfig>,
     playback: Mutex<PlaybackState>,
     qr_session: Mutex<Option<QrSessionHandle>>,
+    qr_import: tokio::sync::Mutex<()>,
     mock_overrides: Mutex<HashMap<String, String>>,
     dirty_shown: Mutex<HashMap<(String, String), i64>>,
     cache_budget_bytes_override: Mutex<Option<u64>>,
@@ -3889,6 +3895,7 @@ impl ScreensaverService {
                 last_hidden_stack: Vec::new(),
             }),
             qr_session: Mutex::new(None),
+            qr_import: tokio::sync::Mutex::new(()),
             mock_overrides: Mutex::new(HashMap::new()),
             dirty_shown: Mutex::new(HashMap::new()),
             cache_budget_bytes_override: Mutex::new(None),
@@ -4050,7 +4057,10 @@ impl ScreensaverService {
                 priority,
                 ..
             } => {
-                let mock = self.mock_overrides.lock().unwrap().get(id).cloned();
+                let overrides = self.mock_overrides.lock().unwrap();
+                let mock = overrides.get(id).cloned();
+                #[cfg(test)]
+                let mock = mock.or_else(|| overrides.get(token).cloned());
                 Ok(Arc::new(IcloudSharedAlbumProvider::new(
                     id.clone(),
                     label.clone(),
@@ -4768,6 +4778,20 @@ impl ScreensaverService {
         url_or_token: &str,
         kind: Option<&str>,
     ) -> Result<AlbumSummary, ScreensaverError> {
+        let source = Self::album_source(label, url_or_token, kind)?;
+        let id = source.id().to_string();
+        self.persist_album(source)?;
+        self.list_albums()?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or(ScreensaverError::AlbumNotFound(id))
+    }
+
+    fn album_source(
+        label: &str,
+        url_or_token: &str,
+        kind: Option<&str>,
+    ) -> Result<ScreensaverSourceConfig, ScreensaverError> {
         let clean_label = sanitize_text(label, 64).trim().to_string();
         if clean_label.is_empty() {
             return Err(ScreensaverError::InvalidSource(
@@ -4777,7 +4801,7 @@ impl ScreensaverService {
         let kind_str = infer_album_kind(url_or_token, kind);
 
         let id = make_album_id(&clean_label);
-        let source = match kind_str.as_str() {
+        Ok(match kind_str.as_str() {
             "icloud" | "icloud_shared_album" => {
                 let token = parse_icloud_shared_album_token(url_or_token)?;
                 ScreensaverSourceConfig::IcloudSharedAlbum {
@@ -4834,20 +4858,19 @@ impl ScreensaverService {
                     "unsupported album kind '{other}'"
                 )));
             }
-        };
+        })
+    }
 
+    fn persist_album(&self, source: ScreensaverSourceConfig) -> Result<(), ScreensaverError> {
         {
             let mut dyn_albs = self.dynamic_albums.lock().unwrap();
-            dyn_albs.retain(|a| a.id() != source.id());
-            dyn_albs.push(source.clone());
-            save_dynamic_albums(&self.albums_file, &dyn_albs)?;
+            let mut updated = dyn_albs.clone();
+            updated.retain(|a| a.id() != source.id());
+            updated.push(source);
+            save_dynamic_albums(&self.albums_file, &updated)?;
+            *dyn_albs = updated;
         }
-        self.sync_album_metadata_rows()?;
-
-        self.list_albums()?
-            .into_iter()
-            .find(|a| a.id == id)
-            .ok_or(ScreensaverError::AlbumNotFound(id))
+        self.sync_album_metadata_rows()
     }
 
     pub(crate) fn ensure_companion_local_album(
@@ -5954,12 +5977,6 @@ impl ScreensaverService {
         let cache_bytes = self.cache_bytes();
         let hidden_count = self.hidden_count();
         let hidden_people = self.hidden_people_list();
-        let qr_info = self
-            .qr_session
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|q| q.info.clone());
         let pb = self.playback.lock().unwrap();
         let current_slide = pb.scheduler.current_presentation().cloned();
         let effective_style = pb
@@ -5992,7 +6009,6 @@ impl ScreensaverService {
             "scheduler_pool_count": pb.scheduler.pool_len(),
             "hidden_count": hidden_count,
             "hidden_people": hidden_people,
-            "qr_link": qr_info,
         })
     }
 
@@ -6022,80 +6038,119 @@ impl ScreensaverService {
         })
     }
 
-    /// Start an ephemeral LAN HTTP setup server (`0.0.0.0:0`, 128-bit hex nonce, 300s TTL)
-    /// returning the URL to encode in a QR code.
-    pub async fn start_qr_link_session(
-        self: &Arc<Self>,
-        lan_host: Option<&str>,
-    ) -> Result<QrLinkSession, ScreensaverError> {
-        self.stop_qr_link_session();
-
-        let listener = TcpListener::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| ScreensaverError::Network(format!("bind qr link listener: {e}")))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| ScreensaverError::Network(format!("read qr listener addr: {e}")))?
-            .port();
+    /// Issue a one-use link for the existing LAN Companion listener.
+    pub fn start_qr_link_session(&self, host: std::net::IpAddr, port: u16) -> QrLinkSession {
         let nonce = format!("{:032x}", Uuid::new_v4().as_u128());
-        let host = lan_host
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("127.0.0.1");
-        let url = format!("http://{host}:{port}/screensaver/link?s={nonce}");
-        let expires_at_epoch = now_epoch() + QR_LINK_TTL_SECONDS;
+        let authority = std::net::SocketAddr::new(host, port);
+        let ttl = Duration::from_secs(QR_LINK_TTL_SECONDS);
         let info = QrLinkSession {
             session_id: nonce.clone(),
-            port,
-            url,
-            expires_at_epoch,
-            active: true,
+            url: format!("http://{authority}{QR_LINK_PATH}?s={nonce}"),
         };
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
         *self.qr_session.lock().unwrap() = Some(QrSessionHandle {
             info: info.clone(),
-            shutdown: Some(tx),
+            deadline: std::time::Instant::now() + ttl,
+            import: QrImportState::Pending,
         });
-
-        let svc = Arc::clone(self);
-        tokio::spawn(async move {
-            let deadline = tokio::time::sleep(Duration::from_secs(QR_LINK_TTL_SECONDS as u64));
-            tokio::pin!(deadline);
-            loop {
-                tokio::select! {
-                    _ = &mut deadline => {
-                        break;
-                    }
-                    _ = &mut rx => {
-                        break;
-                    }
-                    accepted = listener.accept() => {
-                        let Ok((stream, _addr)) = accepted else {
-                            break;
-                        };
-                        let completed = handle_qr_http_connection(stream, &svc, &nonce).await;
-                        if completed {
-                            break;
-                        }
-                    }
-                }
-            }
-            let mut guard = svc.qr_session.lock().unwrap();
-            if guard.as_ref().is_some_and(|h| h.info.session_id == nonce) {
-                *guard = None;
-            }
-        });
-
-        Ok(info)
+        info
     }
 
     pub fn stop_qr_link_session(&self) {
-        let mut guard = self.qr_session.lock().unwrap();
-        if let Some(mut handle) = guard.take()
-            && let Some(tx) = handle.shutdown.take()
-        {
-            let _ = tx.send(());
+        *self.qr_session.lock().unwrap() = None;
+    }
+
+    #[doc(hidden)]
+    pub fn qr_fixture_url(&self) -> Option<String> {
+        // Used only by the silent simulator's browser journey.
+        if std::env::var_os("QUACK_QA_FIXTURES").is_none() {
+            return None;
         }
+        self.qr_session.lock().unwrap().as_ref()
+            .filter(|session| session.import == QrImportState::Pending && session.deadline > std::time::Instant::now())
+            .map(|session| session.info.url.clone())
+    }
+
+    /// None means the given session expired or was dismissed. Some(true) means it linked.
+    pub fn qr_link_result(&self, session_id: &str) -> Option<bool> {
+        self.qr_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|session| constant_time_eq_str(session_id, &session.info.session_id))
+            .filter(|session| session.import != QrImportState::Pending || session.deadline > std::time::Instant::now())
+            .map(|session| session.import == QrImportState::Linked)
+    }
+
+    async fn first_qr_photo(
+        &self,
+        source: &ScreensaverSourceConfig,
+    ) -> Result<(PhotoManifest, String, ProcessedPhoto), ScreensaverError> {
+        let provider = self.build_provider(source, None)?;
+        let mut manifest = provider.sync_manifest(None).await?;
+        // Limit setup work independently of album size. The normal sync can fetch the rest.
+        for asset in manifest.assets.iter().take(4) {
+            let Ok(bytes) = provider.fetch_asset(asset, MAX_ASSET_BYTES).await else {
+                continue;
+            };
+            let processed = tokio::task::spawn_blocking(move || {
+                process_and_strip_photo(&bytes, DEFAULT_MAX_LONG_EDGE)
+            })
+            .await
+            .map_err(|e| ScreensaverError::Storage(format!("image worker join: {e}")))?;
+            if let Ok(photo) = processed {
+                let guid = asset.guid.clone();
+                manifest.assets.retain(|asset| asset.guid == guid);
+                manifest.cursor = None;
+                return Ok((manifest, guid, photo));
+            }
+        }
+        Err(ScreensaverError::InvalidSource("no usable photos found".into()))
+    }
+
+    async fn import_qr_album(
+        &self,
+        nonce: &str,
+        source: ScreensaverSourceConfig,
+    ) -> Result<String, &'static str> {
+        let _import = self.qr_import.try_lock().map_err(|_| "An import is already running. Try again shortly.")?;
+        if self.qr_link_result(nonce) != Some(false) {
+            return Err("Open a new QR link on Quack.");
+        }
+        let (manifest, guid, photo) = tokio::time::timeout(QR_IMPORT_TIMEOUT, self.first_qr_photo(&source))
+            .await
+            .map_err(|_| "The photo provider took too long. Try again.")?
+            .map_err(|_| "No photo could be imported. Check the share link and try again.")?;
+
+        // Claim the commit before touching storage. Dismissal can revoke a pending
+        // session, and the UI never needs to wait for a claimed commit to finish.
+        {
+            let mut guard = self.qr_session.lock().unwrap();
+            let Some(session) = guard.as_mut().filter(|session| {
+                session.import == QrImportState::Pending
+                    && session.deadline > std::time::Instant::now()
+                    && constant_time_eq_str(nonce, &session.info.session_id)
+            }) else {
+                return Err("Open a new QR link on Quack.");
+            };
+            session.import = QrImportState::Committing;
+        }
+        let id = source.id().to_string();
+        let label = source.label().to_string();
+        let protect = guid.clone();
+        let saved = self.commit_manifest_and_assets(&manifest, vec![(guid, photo)])
+            .and_then(|_| self.enforce_cache_budget_protecting(&[(&id, &protect)]))
+            .and_then(|_| self.persist_album(source))
+            .and_then(|_| self.rebuild_scheduler(&self.config.album_mix));
+        if saved.is_err() && let Err(error) = self.remove_album(&id) {
+            tracing::warn!(%error, "failed to clean up incomplete QR photo import");
+        }
+        if let Some(session) = self.qr_session.lock().unwrap().as_mut()
+            .filter(|session| constant_time_eq_str(nonce, &session.info.session_id))
+        {
+            session.import = if saved.is_ok() { QrImportState::Linked } else { QrImportState::Pending };
+        }
+        saved.map_err(|_| "Quack could not save the album. Try again.")?;
+        Ok(label)
     }
 }
 
@@ -6197,10 +6252,6 @@ fn save_dynamic_albums(
     Ok(())
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    constant_time_eq_str(a, b)
-}
-
 fn url_decode_form(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -6240,26 +6291,6 @@ fn parse_form_urlencoded(body: &str) -> HashMap<String, String> {
         map.insert(url_decode_form(k), url_decode_form(v));
     }
     map
-}
-
-fn extract_query_param(target: &str, key: &str) -> Option<String> {
-    let (_, q) = target.split_once('?')?;
-    parse_form_urlencoded(q).remove(key)
-}
-
-async fn write_http_response(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    content_type: &str,
-    body: &str,
-) {
-    let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.shutdown().await;
 }
 
 fn qr_form_html(nonce: &str, error_msg: Option<&str>) -> String {
@@ -6328,7 +6359,7 @@ p{{margin:0;font-size:15px;color:#c9d1e0;line-height:1.5}}
 <body>
 <div class="card">
 <h1>Album Linked</h1>
-<p><strong>{escaped}</strong> is now saved and syncing to your Quack screensaver. You can close this page.</p>
+<p><strong>{escaped}</strong> is linked and the first photo is saved on Quack. You can close this page.</p>
 </div>
 </body>
 </html>"#
@@ -6343,111 +6374,32 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-async fn handle_qr_http_connection(
-    mut stream: TcpStream,
-    svc: &Arc<ScreensaverService>,
-    expected_nonce: &str,
-) -> bool {
-    const MAX_HEADER_BYTES: usize = 8 * 1024;
-    let mut buf = Vec::with_capacity(2048);
-    let mut tmp = [0u8; 1024];
-
-    let header_end = loop {
-        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp)).await {
-            Ok(Ok(0)) | Err(_) => return false,
-            Ok(Ok(n)) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos;
-                }
-                if buf.len() > MAX_HEADER_BYTES {
-                    write_http_response(&mut stream, 431, "Request Header Fields Too Large", "text/plain", "headers too large").await;
-                    return false;
-                }
-            }
-            Ok(Err(_)) => return false,
+pub(crate) async fn handle_qr_link(
+    svc: &ScreensaverService,
+    method: &str,
+    query: &str,
+    content_type: &str,
+    body: &[u8],
+) -> (&'static str, String) {
+    let query_nonce = parse_form_urlencoded(query).remove("s");
+    if method == "GET" {
+        if let Some(nonce) = query_nonce
+            && svc.qr_link_result(&nonce) == Some(false)
+        {
+            return ("200 OK", qr_form_html(&nonce, None));
         }
-    };
-
-    let header_str = String::from_utf8_lossy(&buf[..header_end]);
-    let mut lines = header_str.lines();
-    let Some(request_line) = lines.next() else {
-        write_http_response(&mut stream, 400, "Bad Request", "text/plain", "bad request").await;
-        return false;
-    };
-    let mut parts = request_line.split_whitespace();
-    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
-        write_http_response(&mut stream, 400, "Bad Request", "text/plain", "bad request").await;
-        return false;
-    };
-
-    let path = target.split('?').next().unwrap_or(target);
-    if path != "/screensaver/link" {
-        write_http_response(&mut stream, 404, "Not Found", "text/plain", "not found").await;
-        return false;
+        return ("403 Forbidden", "Open a new QR link on Quack.".into());
     }
 
-    let mut content_length: usize = 0;
-    let mut content_type = String::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            if kl == "content-length" {
-                let Ok(len) = v.trim().parse::<usize>() else {
-                    write_http_response(&mut stream, 400, "Bad Request", "text/plain", "invalid content-length").await;
-                    return false;
-                };
-                if len > QR_LINK_MAX_BODY_BYTES {
-                    write_http_response(&mut stream, 413, "Payload Too Large", "text/plain", "body exceeds 8 KiB limit").await;
-                    return false;
-                }
-                content_length = len;
-            } else if kl == "content-type" {
-                content_type = v.trim().to_ascii_lowercase();
-            }
-        }
-    }
-
-    let body_start = header_end + 4;
-    let mut body = buf[body_start..].to_vec();
-    if body.len() > QR_LINK_MAX_BODY_BYTES {
-        write_http_response(&mut stream, 413, "Payload Too Large", "text/plain", "body exceeds 8 KiB limit").await;
-        return false;
-    }
-    while body.len() < content_length {
-        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp)).await {
-            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
-            Ok(Ok(n)) => {
-                if body.len() + n > QR_LINK_MAX_BODY_BYTES {
-                    write_http_response(&mut stream, 413, "Payload Too Large", "text/plain", "body exceeds 8 KiB limit").await;
-                    return false;
-                }
-                body.extend_from_slice(&tmp[..n]);
-            }
-        }
-    }
-
-    let query_nonce = extract_query_param(target, "s");
-
-    if method.eq_ignore_ascii_case("GET") {
-        let valid = query_nonce
-            .as_deref()
-            .is_some_and(|n| constant_time_eq(n, expected_nonce));
-        if !valid {
-            write_http_response(&mut stream, 403, "Forbidden", "text/plain", "invalid session").await;
-            return false;
-        }
-        let html = qr_form_html(expected_nonce, None);
-        write_http_response(&mut stream, 200, "OK", "text/html; charset=utf-8", &html).await;
-        return false;
-    }
-
-    if method.eq_ignore_ascii_case("POST") {
-        let body_str = String::from_utf8_lossy(&body);
-        let (submitted_nonce, label, url_or_token, kind) = if content_type.contains("application/json") {
+    if method == "POST" {
+        let body_str = String::from_utf8_lossy(body);
+        let is_json = content_type
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"));
+        let (submitted_nonce, label, url_or_token, kind) = if is_json {
             let Ok(v) = serde_json::from_str::<Value>(&body_str) else {
-                write_http_response(&mut stream, 400, "Bad Request", "text/plain", "invalid json").await;
-                return false;
+                return ("400 Bad Request", "Invalid album request.".into());
             };
             (
                 v.get("s")
@@ -6482,64 +6434,40 @@ async fn handle_qr_http_connection(
             )
         };
 
-        let valid_nonce = submitted_nonce
-            .as_deref()
-            .is_some_and(|n| constant_time_eq(n, expected_nonce));
-        if !valid_nonce {
-            write_http_response(&mut stream, 403, "Forbidden", "text/plain", "invalid session").await;
-            return false;
-        }
-
-        // Security: LAN QR link form only allows remote online providers (never arbitrary local filesystem paths),
-        // and never permits http_plugin URLs pointing at loopback/link-local/unspecified targets.
-        let safe_kind = match kind.to_ascii_lowercase().as_str() {
-            "icloud" | "icloud_shared_album" => "icloud_shared_album",
-            "google_photos" | "google_photos_shared_album" => "google_photos_shared_album",
-            "http_plugin" | "plugin" => "http_plugin",
-            "auto" => "auto",
-            _ => {
-                let html = qr_form_html(expected_nonce, Some("Unsupported photo provider selected."));
-                write_http_response(&mut stream, 400, "Bad Request", "text/html; charset=utf-8", &html).await;
-                return false;
-            }
+        let Some(nonce) = submitted_nonce.filter(|nonce| svc.qr_link_result(nonce) == Some(false)) else {
+            return ("403 Forbidden", "Open a new QR link on Quack.".into());
         };
-        if infer_album_kind(&url_or_token, Some(safe_kind)) == "http_plugin" {
-            let parsed = Url::parse(url_or_token.trim())
-                .map_err(|_| ScreensaverError::InvalidSource("invalid endpoint url".into()));
-            if let Err(err) = parsed.and_then(|u| validate_plugin_url(&u, false)) {
-                let html = qr_form_html(expected_nonce, Some(&err.to_string()));
-                write_http_response(&mut stream, 400, "Bad Request", "text/html; charset=utf-8", &html).await;
-                return false;
-            }
-        }
 
-        match svc.add_album(&label, &url_or_token, Some(safe_kind)) {
-            Ok(summary) => {
-                let svc_bg = Arc::clone(svc);
-                let alb_id = summary.id.clone();
-                tokio::spawn(async move {
-                    let _ = svc_bg.sync_album(&alb_id).await;
-                });
-                let html = qr_success_html(&summary.label);
-                write_http_response(&mut stream, 200, "OK", "text/html; charset=utf-8", &html).await;
-                return true;
+        // The LAN form never authorizes local files or loopback/link-local feed endpoints.
+        let kind = infer_album_kind(&url_or_token, Some(&kind));
+        let source = match kind.as_str() {
+            "icloud" | "icloud_shared_album" | "google_photos" | "google_photos_shared_album" => {
+                ScreensaverService::album_source(&label, &url_or_token, Some(&kind))
             }
-            Err(err) => {
-                let html = qr_form_html(expected_nonce, Some(&err.to_string()));
-                write_http_response(&mut stream, 400, "Bad Request", "text/html; charset=utf-8", &html).await;
-                return false;
-            }
-        }
+            "http_plugin" | "plugin" => Url::parse(url_or_token.trim())
+                .map_err(|_| ScreensaverError::InvalidSource("invalid endpoint URL".into()))
+                .and_then(|url| validate_plugin_url(&url, false))
+                .and_then(|_| ScreensaverService::album_source(&label, &url_or_token, Some(&kind))),
+            _ => Err(ScreensaverError::InvalidSource("unsupported photo provider".into())),
+        };
+        let Ok(source) = source else {
+            return ("400 Bad Request", qr_form_html(&nonce, Some("Check the provider, album name, and share link, then try again.")));
+        };
+
+        return match svc.import_qr_album(&nonce, source).await {
+            Ok(label) => ("200 OK", qr_success_html(&label)),
+            Err(message) => ("422 Unprocessable Content", qr_form_html(&nonce, Some(message))),
+        };
     }
 
-    write_http_response(&mut stream, 405, "Method Not Allowed", "text/plain", "method not allowed").await;
-    false
+    ("405 Method Not Allowed", "Method not allowed.".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::StatusCode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
@@ -7029,78 +6957,6 @@ mod tests {
         assert_eq!(remaining_guids, vec!["guid-1".to_string()]);
 
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn qr_link_http_server_enforces_nonce_body_limit_and_persists_0600() {
-        let dir = tempdir().unwrap();
-        let svc = Arc::new(
-            ScreensaverService::new(
-                ScreensaverConfig::default(),
-                &dir.path().join("state"),
-                &dir.path().join("cache"),
-                false,
-            )
-            .unwrap(),
-        );
-        let session = svc.start_qr_link_session(Some("127.0.0.1")).await.unwrap();
-        let client = Client::new();
-
-        // 1. Bad nonce -> 403
-        let bad_get = client
-            .get(format!("http://127.0.0.1:{}/screensaver/link?s=deadbeef", session.port))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_get.status(), StatusCode::FORBIDDEN);
-
-        // 2. Valid GET -> 200 HTML form
-        let ok_get = client.get(&session.url).send().await.unwrap();
-        assert_eq!(ok_get.status(), StatusCode::OK);
-        let form_html = ok_get.text().await.unwrap();
-        assert!(form_html.contains("Add Photo Album"));
-        assert!(form_html.contains("name=\"kind\""));
-        assert!(form_html.contains("google_photos_shared_album"));
-        assert!(form_html.contains("http_plugin"));
-
-        // 3. Oversized (>8 KiB) POST -> 413 Payload Too Large
-        let big_body = "x".repeat(9000);
-        let too_big = client
-            .post(&session.url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(big_body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-        // 4. Valid POST -> 200 + persists album in 0600 file
-        let ok_post = client
-            .post(&session.url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(format!(
-                "s={}&label=Vacation+Photos&url_or_token=https%3A%2F%2Fwww.icloud.com%2Fsharedalbum%2F%23B0N59UlCqEPDuj",
-                session.session_id
-            ))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ok_post.status(), StatusCode::OK);
-        let albums = svc.list_albums().unwrap();
-        assert_eq!(albums.len(), 1);
-        assert_eq!(albums[0].label, "Vacation Photos");
-        assert_eq!(albums[0].kind, "icloud_shared_album");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join("state/screensaver-albums.json"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
-        }
     }
 
     fn make_textured_test_jpeg(width: u32, height: u32, variant: u32) -> Vec<u8> {

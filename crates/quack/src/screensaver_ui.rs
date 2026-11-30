@@ -107,7 +107,6 @@ pub struct ScreensaverUiState {
     last_projected_syncing: Option<bool>,
     last_service_poll: Instant,
     active_qr_session_id: Option<String>,
-    qr_album_count_at_start: usize,
     qr_stop_requested: Arc<AtomicBool>,
     style_changed_since_preview: Arc<AtomicBool>,
     manual_scrub_flag: Arc<AtomicBool>,
@@ -143,7 +142,6 @@ impl ScreensaverUiState {
             last_projected_syncing: None,
             last_service_poll: now - SERVICE_POLL_INTERVAL,
             active_qr_session_id: None,
-            qr_album_count_at_start: 0,
             qr_stop_requested: Arc::new(AtomicBool::new(false)),
             style_changed_since_preview: Arc::new(AtomicBool::new(false)),
             manual_scrub_flag: Arc::new(AtomicBool::new(false)),
@@ -332,12 +330,13 @@ impl ScreensaverUiState {
                     }
                 }
                 ScreensaverWorkerMsg::QrReady { session_id, qr } => {
+                    if !screen.get_quack_screensaver_qr_open()
+                        || controller.runtime().ctx.screensaver.qr_link_result(&session_id) != Some(false)
+                    {
+                        continue;
+                    }
                     self.qr_stop_requested.store(false, Ordering::Release);
                     self.active_qr_session_id = Some(session_id);
-                    self.qr_album_count_at_start = self
-                        .last_projected_albums
-                        .as_ref()
-                        .map_or(0, Vec::len);
                     screen.set_screensaver_qr(
                         true,
                         Some(Image::from_rgba8(qr)),
@@ -345,15 +344,15 @@ impl ScreensaverUiState {
                     );
                 }
                 ScreensaverWorkerMsg::QrFailed(err) => {
-                    self.active_qr_session_id = None;
-                    screen.set_screensaver_qr(true, None, &format!("QR link unavailable: {err}"));
+                    if screen.get_quack_screensaver_qr_open() {
+                        screen.set_screensaver_qr(true, None, &err);
+                    }
                 }
             }
         }
 
         // 2. Periodically (or when dirty) project ScreensaverService & settings to Slint.
-        let qr_watching = self.active_qr_session_id.is_some();
-        if dirty || qr_watching || self.last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL {
+        if dirty || self.last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL {
             self.last_service_poll = Instant::now();
             self.sync_from_service(
                 controller,
@@ -571,22 +570,20 @@ impl ScreensaverUiState {
             );
         }
 
-        // Watch active QR link session for completion from phone.
-        if let Some(ref _sid) = self.active_qr_session_id
-            && status["qr_link"].is_null()
-        {
-            self.active_qr_session_id = None;
-            if self.qr_stop_requested.swap(false, Ordering::AcqRel) {
-                // User manually dismissed QR sheet.
-            } else if albums.len() > self.qr_album_count_at_start {
-                screen.set_screensaver_qr(false, None, "Album linked!");
-                controller.trigger_screensaver_sync();
-            } else {
-                screen.set_screensaver_qr(
-                    screen.get_quack_screensaver_qr_open(),
-                    None,
-                    "QR link expired · Tap + Add Album to try again",
-                );
+        if let Some(id) = self.active_qr_session_id.as_deref() {
+            let result = controller.runtime().ctx.screensaver.qr_link_result(id);
+            if result != Some(false) {
+                self.active_qr_session_id = None;
+                if result == Some(true) {
+                    screen.set_screensaver_qr(false, None, "Album linked");
+                    controller.trigger_screensaver_sync();
+                } else if !self.qr_stop_requested.swap(false, Ordering::AcqRel) {
+                    screen.set_screensaver_qr(
+                        screen.get_quack_screensaver_qr_open(),
+                        None,
+                        "Link expired · Close and tap + Add Album again",
+                    );
+                }
             }
         }
 
@@ -896,38 +893,39 @@ pub fn wire_screensaver_callbacks(
     {
         let c = Arc::clone(&controller);
         let tx = worker_tx;
-        let stop_flag = Arc::clone(&qr_stop_flag);
         screen.on_quack_screensaver_start_qr_link(move || {
-            stop_flag.store(false, Ordering::Release);
             let svc = Arc::clone(&c.runtime().ctx.screensaver);
             let tx = tx.clone();
             let dirty = c.ui_dirty_flag();
-            c.tokio_handle().spawn(async move {
-                let ip = detect_lan_ipv4();
-                match svc.start_qr_link_session(Some(&ip)).await {
-                    Ok(session) => {
-                        let url = session.url.clone();
-                        let qr = tokio::task::spawn_blocking(move || {
-                            encode_qr_rgba(&url, QR_IMAGE_SIZE)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        if let Some(qr) = qr {
-                            let _ = tx.send(ScreensaverWorkerMsg::QrReady {
-                                session_id: session.session_id,
-                                qr,
-                            });
-                        } else {
-                            let _ = tx.send(ScreensaverWorkerMsg::QrFailed(
-                                "failed to encode QR bitmap".into(),
-                            ));
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.send(ScreensaverWorkerMsg::QrFailed(err.to_string()));
-                    }
+            // Reuse the listener already reachable from the household network.
+            let session = c.companion_handle().and_then(|handle| {
+                let addr = handle.local_addr();
+                let ip = if addr.ip().is_unspecified() {
+                    detect_lan_ipv4().parse::<std::net::IpAddr>().ok()?
+                } else {
+                    addr.ip()
+                };
+                if ip.is_loopback() && std::env::var_os("QUACK_QA_FIXTURES").is_none() {
+                    return None;
                 }
+                Some(svc.start_qr_link_session(ip, addr.port()))
+            });
+            c.tokio_handle().spawn_blocking(move || {
+                let message = match session {
+                    Some(session) => match encode_qr_rgba(&session.url, QR_IMAGE_SIZE) {
+                        Some(qr) => ScreensaverWorkerMsg::QrReady {
+                            session_id: session.session_id,
+                            qr,
+                        },
+                        None => ScreensaverWorkerMsg::QrFailed(
+                            "Could not create the QR. Close and try again.".into(),
+                        ),
+                    },
+                    None => ScreensaverWorkerMsg::QrFailed(
+                        "Phone Companion must be reachable on Wi-Fi.".into(),
+                    ),
+                };
+                let _ = tx.send(message);
                 dirty.store(true, Ordering::Release);
             });
         });

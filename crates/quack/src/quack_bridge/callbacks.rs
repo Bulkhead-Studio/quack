@@ -411,35 +411,15 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_home_level_changed(move |entity_id, level| {
-                let pct = level.clamp(0, 100);
-                if entity_id.starts_with("light.") {
-                    c.invoke_touch(
-                        "home.set",
-                        json!({
-                            "entity_id": entity_id, "action": "on",
-                            "brightness_pct": pct
-                        }),
-                    );
-                } else if entity_id.starts_with("cover.") {
-                    c.invoke_touch(
-                        "home.set",
-                        json!({
-                            "entity_id": entity_id, "action": "set_position",
-                            "position": pct
-                        }),
-                    );
-                } else if entity_id.starts_with("fan.") {
-                    if pct == 0 {
-                        c.invoke_touch("home.set", json!({ "entity_id": entity_id, "action": "off" }));
-                    } else {
-                        c.invoke_touch(
-                            "home.set",
-                            json!({
-                                "entity_id": entity_id, "action": "set_percentage",
-                                "percentage": pct
-                            }),
-                        );
-                    }
+                let action = match entity_id.split_once('.').map(|(domain, _)| domain) {
+                    Some("light") => "on_brightness",
+                    Some("cover") => "set_position",
+                    Some("fan") => "set_percentage",
+                    _ => return,
+                };
+                let value = level.clamp(0, 100).to_string();
+                if let Some(payload) = build_home_device_command_payload(&entity_id, action, &value) {
+                    c.invoke_touch("home.set", payload);
                 }
             });
         }
@@ -708,12 +688,9 @@ impl QuackUiDriver {
         }
         {
             let c = Arc::clone(&self.controller);
-            let s = screen.clone_handle();
             screen.on_quack_weather_back(move || {
                 c.runtime.ctx.weather.clear_presented_snapshot();
                 c.runtime.ctx.events.dismiss_moment();
-                c.invoke_touch("app.open", json!({ "app": "clock" }));
-                s.set_page("home");
                 c.mark_ui_dirty();
             });
         }

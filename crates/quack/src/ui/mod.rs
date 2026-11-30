@@ -309,6 +309,7 @@ pub struct QuackAutoPresenceView {
 /// One hourly forecast slot on the Apple Weather-grade `QuackWeatherApp` page.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuackWeatherHourView {
+    pub detail: String,
     pub time: String,
     pub kind: String,
     pub temp: String,
@@ -318,6 +319,7 @@ pub struct QuackWeatherHourView {
 /// One daily forecast row on `QuackWeatherApp` with normalized 7-day range-bar fractions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuackWeatherDayView {
+    pub detail: String,
     pub day: String,
     pub kind: String,
     pub precip: String,
@@ -1268,6 +1270,9 @@ macro_rules! impl_screen {
                     obj.insert("screensaver_album_count".into(), serde_json::json!(self.get_quack_screensaver_albums().row_count()));
                     obj.insert("screensaver_hidden_count".into(), serde_json::json!(self.get_quack_screensaver_hidden_count()));
                     obj.insert("screensaver_qr_open".into(), serde_json::json!(self.get_quack_screensaver_qr_open()));
+                    obj.insert("screensaver_qr_ready".into(), serde_json::json!(
+                        self.get_quack_screensaver_qr_open() && self.get_quack_screensaver_qr_image().size().width > 0
+                    ));
                     obj.insert("screensaver_summary".into(), serde_json::json!(self.get_quack_screensaver_summary().as_str()));
                     obj.insert("screensaver_on_this_day".into(), serde_json::json!(self.get_quack_screensaver_on_this_day()));
                     obj.insert("screensaver_toast".into(), serde_json::json!(self.get_quack_screensaver_toast().as_str()));
@@ -2549,10 +2554,13 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_home_guest_mode(self, roster.is_some_and(|roster| roster.guest_mode));
             }
             fn set_home_rooms(&self, rooms: &[String]) {
+                use slint::Model;
                 let rows = rooms.iter().map(|room| $m::MintRoom {
                     id: room.as_str().into(), name: room.as_str().into(),
                 }).collect::<Vec<_>>();
-                $m::CompanionWindow::set_home_rooms(self, model!(rows));
+                if !$m::CompanionWindow::get_home_rooms(self).iter().eq(rows.iter().cloned()) {
+                    $m::CompanionWindow::set_home_rooms(self, model!(rows));
+                }
             }
             fn set_home_guest_available(&self, available: bool) {
                 $m::CompanionWindow::set_home_guest_available(self, available);
@@ -2652,6 +2660,7 @@ macro_rules! impl_screen {
                 }
             }
             fn set_home_control_sheet(&self, sheet: &HomeControlSheetView) {
+                use slint::Model;
                 let mint = $m::MintControlSheet {
                     open: sheet.open,
                     id: sheet.id.as_str().into(),
@@ -2681,12 +2690,17 @@ macro_rules! impl_screen {
                 if $m::CompanionWindow::get_home_control_sheet(self) != mint {
                     $m::CompanionWindow::set_home_control_sheet(self, mint);
                 }
-                let hvac: Vec<slint::SharedString> = sheet.hvac_modes.iter().map(|s| s.as_str().into()).collect();
-                let fan: Vec<slint::SharedString> = sheet.fan_modes.iter().map(|s| s.as_str().into()).collect();
-                let swing: Vec<slint::SharedString> = sheet.swing_modes.iter().map(|s| s.as_str().into()).collect();
-                $m::CompanionWindow::set_home_sheet_hvac_modes(self, model!(hvac));
-                $m::CompanionWindow::set_home_sheet_fan_modes(self, model!(fan));
-                $m::CompanionWindow::set_home_sheet_swing_modes(self, model!(swing));
+                macro_rules! update_modes {
+                    ($get:ident, $set:ident, $modes:expr) => {{
+                        let modes = $modes.iter().map(|mode| slint::SharedString::from(mode.as_str()));
+                        if !$m::CompanionWindow::$get(self).iter().eq(modes.clone()) {
+                            $m::CompanionWindow::$set(self, model!(modes.collect::<Vec<_>>()));
+                        }
+                    }};
+                }
+                update_modes!(get_home_sheet_hvac_modes, set_home_sheet_hvac_modes, sheet.hvac_modes);
+                update_modes!(get_home_sheet_fan_modes, set_home_sheet_fan_modes, sheet.fan_modes);
+                update_modes!(get_home_sheet_swing_modes, set_home_sheet_swing_modes, sheet.swing_modes);
             }
             fn on_home_tile_toggled(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_home_tile_toggled(self, move |id| f(id.into()))
@@ -3043,9 +3057,7 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_screensaver_toast_undoable(self, undoable);
             }
             fn set_screensaver_qr(&self, open: bool, image: Option<Image>, status: &str) {
-                if let Some(img) = image {
-                    $m::CompanionWindow::set_quack_screensaver_qr_image(self, img);
-                }
+                $m::CompanionWindow::set_quack_screensaver_qr_image(self, image.unwrap_or_default());
                 $m::CompanionWindow::set_quack_screensaver_qr_status(self, status.into());
                 $m::CompanionWindow::set_quack_screensaver_qr_open(self, open);
             }
@@ -3301,6 +3313,7 @@ macro_rules! impl_screen {
                     .iter()
                     .map(|h| $m::QuackWeatherHour {
                         time: h.time.as_str().into(),
+                        detail: h.detail.as_str().into(),
                         kind: h.kind.as_str().into(),
                         temp: h.temp.as_str().into(),
                         precip: h.precip.as_str().into(),
@@ -3315,6 +3328,7 @@ macro_rules! impl_screen {
                     .iter()
                     .map(|d| $m::QuackWeatherDay {
                         day: d.day.as_str().into(),
+                        detail: d.detail.as_str().into(),
                         kind: d.kind.as_str().into(),
                         precip: d.precip.as_str().into(),
                         low: d.low.as_str().into(),

@@ -366,8 +366,8 @@ export component CompanionWindow inherits Window {
     in property <string> quack-screensaver-toast: "";
     in property <bool> quack-screensaver-toast-undoable: false;
     in-out property <bool> quack-screensaver-qr-open: false;
-    in property <image> quack-screensaver-qr-image;
-    in property <string> quack-screensaver-qr-status: "Waiting for link from phone…";
+    in-out property <image> quack-screensaver-qr-image;
+    in-out property <string> quack-screensaver-qr-status: "Waiting for link from phone…";
     callback quack-screensaver-exit();
     callback quack-screensaver-next();
     callback quack-screensaver-prev();
@@ -473,6 +473,7 @@ export component CompanionWindow inherits Window {
     in property <string> quack-weather-ambient-hint: "Good morning · Tap to explore";
     in property <[QuackWeatherHour]> quack-weather-hourly: [];
     in property <[QuackWeatherDay]> quack-weather-daily: [];
+    property <string> quack-weather-detail-kind;
     callback quack-weather-engaged();
     callback quack-weather-back();
     // Camera live streaming green dot (invisible when false) & 2-second shutter toast pill (Wave 2 camera_ui.rs).
@@ -929,6 +930,7 @@ export component CompanionWindow inherits Window {
     }
     changed page => {
         root.restart-confirmation-open = false;
+        root.quack-weather-detail-kind = "";
         if (root.page != "mirror") {
             root.page-under = root.page;
         }
@@ -1030,6 +1032,7 @@ export component CompanionWindow inherits Window {
             root.quack-presence-setup-closed();
         } else if (root.quack-screensaver-setup-open) {
             root.quack-screensaver-setup-open = false;
+            root.quack-screensaver-qr-open = false;
             root.quack-screensaver-setup-closed();
         } else if (root.jobs-sheet-open) {
             root.jobs-sheet-open = false;
@@ -1931,8 +1934,6 @@ export component CompanionWindow inherits Window {
                     root.page = "youtube";
                 } else if (id == "airplay") {
                     root.page = "airplay";
-                } else if (id == "photos") {
-                    root.page = "home";
                 } else if (id == "play") {
                     root.page = "play";
                 } else if (id == "weather") {
@@ -3285,6 +3286,7 @@ export component CompanionWindow inherits Window {
             sleep-mode: root.is-night;
             ambient-moment: root.quack-weather-ambient-moment;
             clock: root.clock;
+            detail-kind <=> root.quack-weather-detail-kind;
             location: root.quack-weather-location;
             condition-kind: root.quack-weather-condition-kind;
             condition-label: root.quack-weather-condition-label;
@@ -3303,6 +3305,8 @@ export component CompanionWindow inherits Window {
                 root.page = "home";
                 root.quack-weather-back();
             }
+            edit-location => { root.quack-companion-open-requested(); }
+            ask-location => { root.talk-clicked(); }
             engaged => {
                 root.quack-weather-engaged();
             }
@@ -4420,6 +4424,7 @@ export component CompanionWindow inherits Window {
         width: root.width;
         height: root.height;
         active: root.quack-screensaver-active && !root.is-night && root.desk;
+        exit-label: root.norm-page == "home" ? "Clock" : "Done";
         paused: root.quack-screensaver-paused;
         still: root.is-night || root.still;
         orient-snapping: root.orient-snapping;
@@ -5032,6 +5037,9 @@ export component CompanionWindow inherits Window {
             root.quack-screensaver-restore-hidden();
         }
         start-qr-link => {
+            root.quack-screensaver-qr-image = @image-url("");
+            root.quack-screensaver-qr-status = "Preparing the link…";
+            root.quack-screensaver-qr-open = true;
             root.quack-screensaver-start-qr-link();
         }
         stop-qr-link => {
@@ -5046,6 +5054,7 @@ export component CompanionWindow inherits Window {
         }
         close-clicked => {
             root.quack-screensaver-setup-open = false;
+            root.quack-screensaver-qr-open = false;
             root.quack-screensaver-setup-closed();
         }
     }

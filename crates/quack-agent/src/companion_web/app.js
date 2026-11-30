@@ -204,6 +204,7 @@
       b.classList.toggle("active", b.dataset.focus === focus);
     });
 
+    $("weather-city-current").textContent = settings.weather_location_name || "Automatic";
     const vol = settings.volume ?? 50;
     const bright = settings.brightness ?? 75;
     $("range-volume").value = vol;
@@ -1380,6 +1381,28 @@
       );
       await invokeTool("settings.patch", { muted: !curMuted });
       await loadAppState();
+    });
+
+    $("weather-city-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const city = $("weather-city");
+      const automatic = event.submitter?.name === "automatic";
+      const location = automatic ? "auto" : city.value.trim();
+      if (!location || form.getAttribute("aria-busy") === "true") return;
+      const status = $("weather-city-status");
+      form.setAttribute("aria-busy", "true");
+      status.textContent = "Updating location…";
+      try {
+        const result = await invokeTool("weather.set_location", { location });
+        city.value = "";
+        status.textContent = result.mode === "auto" ? "Using automatic location." : "Home city updated.";
+        await loadAppState();
+      } catch (error) {
+        status.textContent = error.message || "Could not update the home city. Try again.";
+      } finally {
+        form.removeAttribute("aria-busy");
+      }
     });
 
     document.querySelectorAll("[data-timer-secs]").forEach((btn) => {

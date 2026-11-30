@@ -626,7 +626,7 @@ path = "duck-2.wav"
             assert!(res.ok, "{}", res.output);
             assert_eq!(res.output["screensaver_started"], false);
             driver.poll(&prepared.screen, crate::core::Phase::Home);
-            assert_eq!(prepared.screen.get_page().as_str(), "home");
+            assert_eq!(prepared.screen.get_page().as_str(), "apps");
             assert!(prepared.screen.get_quack_screensaver_setup_open());
             assert!(!prepared.screen.get_quack_screensaver_active());
         }
@@ -666,7 +666,7 @@ path = "duck-2.wav"
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(prepared.screen.get_quack_screensaver_active());
-        assert_eq!(prepared.screen.get_page().as_str(), "home");
+        assert_eq!(prepared.screen.get_page().as_str(), "apps");
 
         let gen0 = prepared.screen.get_quack_screensaver_slide_gen();
         prepared.screen.invoke_quack_screensaver_next();

@@ -1298,7 +1298,13 @@ impl HomeAdapter for QaDemoHomeAdapter {
             }
             _ => {}
         }
-        Ok(entry.clone())
+        let mut observed = entry.clone();
+        // The service's single-entity readback omits area enrichment from the listing.
+        if let Some(attributes) = observed.attributes.as_object_mut() {
+            attributes.remove("area_id");
+            attributes.remove("area_name");
+        }
+        Ok(observed)
     }
 
     fn activate_scene(&self, id: &str) -> Result<HomeEntity, String> {

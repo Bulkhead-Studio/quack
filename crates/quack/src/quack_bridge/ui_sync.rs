@@ -473,7 +473,6 @@ pub(super) fn quack_app_to_slint_page(app: &str) -> Option<&'static str> {
         "airplay" => Some("airplay"),
         "music" => Some("music"),
         "play" | "quack-play" => Some("play"),
-        "photos" => Some("home"),
         "timers" => Some("timers"),
         "settings" | "quack-settings" => Some("quack-settings"),
         "wake-words" | "wake_words" | "wakewords" => Some("wake-words"),

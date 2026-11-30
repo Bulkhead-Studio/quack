@@ -31,6 +31,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -122,6 +124,49 @@ def run_volume_hud_checks(client, check, grab, record_clip):
             client.call("speaker.volume", action="mute")
         client.call("display.orientation_set", mode="landscape")
         client.call("qa.wait_for", portrait=False, volume_shown=False, timeout_ms=5000)
+
+
+def check_weather_details(client, dispatch, grab, portrait):
+    def elements():
+        return client.call("qa.ui_tree")["elements"]
+
+    def tap(prefix):
+        target = next(e for e in elements() if e.get("role") == "Button"
+                      and e.get("label", "").startswith(prefix))
+        client.call("qa.act", action="tap", dispatch=dispatch, ref=target["ref"], settle_ms=160)
+        return target["label"]
+
+    def visible(text):
+        return any(e.get("role") == "Text" and text in e.get("label", "") for e in elements())
+
+    size = (800, 1280) if portrait else (1280, 800)
+    orientation = "portrait" if portrait else "landscape"
+    for prefix in ("Hourly forecast, ", "Daily forecast, "):
+        rows = [e["label"][len(prefix):] for e in elements()
+                if e.get("role") == "Button" and e.get("label", "").startswith(prefix)]
+        if len(rows) < 2:
+            raise RuntimeError(f"Need two {prefix}entries for touch replay")
+        tap(prefix + rows[0])
+        assert visible(rows[0] + "   "), "First forecast detail did not open"
+        tap("Next")
+        assert visible(rows[1] + "   "), "Next forecast detail did not open"
+        grab(f"weather-{orientation}-{prefix.split()[0].lower()}", annotate=False, expected_size=size)
+        tap("Previous")
+        assert visible(rows[0] + "   "), "Previous forecast detail did not return"
+        if prefix.startswith("Daily"):
+            y = size[1] // 2
+            client.call("qa.act", action="swipe", dispatch=dispatch,
+                        points=[[16, y], [224, y]], duration_ms=240, settle_ms=300)
+            assert client.call("qa.snapshot")["page"] == "weather"
+            assert not visible(rows[0] + "   "), "Back left forecast detail open"
+        else:
+            tap("Done")
+    tap("Forecast location, ")
+    assert visible("set your home city on your phone.")
+    tap("Set home city")
+    client.call("qa.wait_for", companion_open=True, timeout_ms=4000)
+    tap("Done")
+    client.call("qa.wait_for", page="weather", companion_open=False, timeout_ms=3000)
 
 
 def build_unit01_ssh_base(unit_dir: Path) -> tuple[list[str], str]:
@@ -1977,6 +2022,46 @@ def run_workflows(
                         portrait = orientation == "portrait"
                         client.call("display.orientation_set", mode=orientation)
                         client.call("qa.wait_for", portrait=portrait, settled=True, timeout_ms=4000)
+                        client.call("qa.act", action="tap", dispatch=dispatch, label="Kitchen", settle_ms=260)
+                        kitchen_ids = [tile["id"] for tile in client.call("qa.snapshot")["home_tiles"]]
+                        island_id = "light.kitchen_island"
+                        neighbors = {
+                            eid: client.call("home.get", entity_id=eid)["entity"]
+                            for eid in kitchen_ids if eid != island_id
+                        }
+                        island = next(el for el in client.call("qa.ui_tree")["elements"]
+                                      if el.get("role") == "Button" and el.get("label") == "Kitchen Island")
+                        x, y, w, h = island["bounds"]
+                        target = 41 if not portrait else 63
+                        track_y = round(y + h - 22)
+                        client.call(
+                            "qa.act", action="drag", dispatch=dispatch, duration_ms=180, settle_ms=260,
+                            points=[[round(x + w / 2), track_y],
+                                    [round(x + 20 + (w - 40) * target / 100), track_y]],
+                        )
+                        level = client.call("home.get", entity_id=island_id)["entity"]["attributes"].get("brightness_pct")
+                        room_ids = [tile["id"] for tile in client.call("qa.snapshot")["home_tiles"]]
+                        client.call("qa.act", action="tap", dispatch=dispatch, settle_ms=260,
+                                    x=round(x + w * 0.75), y=round(y + h * 0.55))
+                        sheet = client.call("qa.snapshot")
+                        visible_level = any(el.get("label") == f"{level}%"
+                                            for el in client.call("qa.ui_tree")["elements"])
+                        check(
+                            f"04-gate3-room-dimmer-{orientation}",
+                            isinstance(level, int) and abs(level - target) <= 1
+                            and room_ids == kitchen_ids and visible_level
+                            and sheet.get("home_sheet_entity_id") == island_id
+                            and all(client.call("home.get", entity_id=eid)["entity"] == entity
+                                    for eid, entity in neighbors.items()),
+                            f"level={level} target={target} room_order={room_ids == kitchen_ids} "
+                            f"sheet={sheet.get('home_sheet_entity_id')} visible_level={visible_level}",
+                        )
+                        if sheet.get("home_sheet_open"):
+                            grab(f"09-dimmer-{orientation}", annotate=False,
+                                 expected_size=(800, 1280) if portrait else (1280, 800))
+                            client.call("qa.act", action="swipe", dispatch=dispatch,
+                                        points=[[25, 400], [230, 400]], duration_ms=200, settle_ms=260)
+                            client.call("qa.wait_for", home_sheet_open=False, timeout_ms=3000)
                         client.call("qa.act", action="tap", dispatch=dispatch, label="Living Room", settle_ms=320)
                         tree = client.call("qa.ui_tree")
                         thermostat = next((el for el in tree.get("elements", [])
@@ -2682,6 +2767,15 @@ def run_workflows(
             client.call("display.orientation_set", mode="landscape")
             client.call("qa.wait_for", portrait=False, timeout_ms=4000)
 
+        with collect_workflow("weather-forecast-details"):
+            for portrait in (False, True):
+                client.call("display.orientation_set", mode="portrait" if portrait else "landscape")
+                client.call("qa.wait_for", portrait=portrait, settled=True, timeout_ms=5000)
+                launch_from_grid("Weather", "weather")
+                check_weather_details(client, dispatch, grab, portrait)
+                check("weather-forecast-details", True,
+                      f"hour, day and location controls responded in portrait={portrait}")
+
         # ---- 10. Photo Screen Saver & Zero-Typing QR Setup -----------------------------
         with collect_workflow("screensaver-and-setup"):
             test_screensaver_active = True
@@ -2748,13 +2842,26 @@ def run_workflows(
                 raise RuntimeError("'+ Add Album' button not found in qa.ui_tree")
             client.call("qa.act", action="tap", dispatch=dispatch, ref=add_btn["ref"], settle_ms=300)
 
-            qr_snap = client.call("qa.wait_for", screensaver_qr_open=True, timeout_ms=3000)["snapshot"]
+            qr_snap = client.call("qa.wait_for", screensaver_qr_open=True, screensaver_qr_ready=True,
+                                  timeout_ms=3000)["snapshot"]
             grab("22-screensaver-qr-setup", annotate=True, expect_non_black=0.05)
             check(
                 "10-screensaver-qr-open",
                 qr_snap.get("screensaver_qr_open") is True,
                 f"qr_open={qr_snap.get('screensaver_qr_open')}",
             )
+
+            if not unit01:
+                qr_url = qr_snap.get("screensaver_qr_fixture_url")
+                qr_parts = urllib.parse.urlsplit(qr_url or "")
+                if qr_parts.port != qr_snap.get("companion_port"):
+                    raise AssertionError("Photo QR must use the reachable Companion listener")
+                with urllib.request.urlopen(qr_url, timeout=5) as browser:
+                    check(
+                        "10-screensaver-qr-browser",
+                        browser.status == 200 and b"Add Photo Album" in browser.read(),
+                        "Phone browser form opened on the Companion listener",
+                    )
 
             qr_tree = client.call("qa.ui_tree")
             done_btn = (
@@ -2778,6 +2885,14 @@ def run_workflows(
                 qr_closed.get("screensaver_qr_open") is False,
                 f"qr_open={qr_closed.get('screensaver_qr_open')}",
             )
+
+            if not unit01:
+                try:
+                    urllib.request.urlopen(qr_url, timeout=5).close()
+                except urllib.error.HTTPError as error:
+                    check("10-screensaver-qr-revoked", error.code == 403, "Dismissed QR rejected")
+                else:
+                    check("10-screensaver-qr-revoked", False, "Dismissed QR remained usable")
 
             if not unit01 or qr_closed.get("screensaver_album_count", 0) > 0:
                 setup_tree = client.call("qa.ui_tree")
@@ -2950,7 +3065,7 @@ def run_workflows(
                 photos_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=4000)["snapshot"]
                 check(
                     "10-photos-app-1tap-start",
-                    photos_snap.get("screensaver_active") is True,
+                    photos_snap.get("screensaver_active") is True and photos_snap["page"] == "apps",
                     f"active={photos_snap.get('screensaver_active')} page={photos_snap.get('page')}",
                 )
 
@@ -3046,12 +3161,34 @@ def run_workflows(
                 client.call("focus.set", mode="off")
                 client.call("display.orientation_set", mode="landscape")
                 client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
-                client.call("screensaver.stop")
+                def leave_photo_overlay():
+                    def exit_target():
+                        return next(
+                            (el for el in client.call("qa.ui_tree")["elements"]
+                             if "exit-touch" in el.get("id", "")),
+                            None,
+                        )
+
+                    photo_exit = exit_target()
+                    if photo_exit is None:
+                        client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
+                        photo_exit = exit_target()
+                    if photo_exit is None:
+                        raise AssertionError("Photos HUD has no exit control")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=photo_exit["ref"], settle_ms=300)
+                    return client.call("qa.wait_for", screensaver_active=False, timeout_ms=3000)["snapshot"]["page"]
+
+                page = leave_photo_overlay()
+                check("10-photos-return-to-apps", page == "apps", f"page={page}")
                 if not unit01:
                     client.call("screensaver.restore_hidden")
                     client.call("screensaver.set_albums", album_ids=[])
                 client.call("app.open", app="clock")
                 client.call("qa.wait_for", page="home", screensaver_active=False, timeout_ms=3000)
+                client.call("app.open", app="photos")
+                client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)
+                page = leave_photo_overlay()
+                check("10-photos-return-to-clock", page == "home", f"page={page}")
             else:
                 if qr_closed.get("screensaver_setup_open"):
                     client.call("qa.act", action="tap", dispatch=dispatch, x=50, y=46, settle_ms=260)
