@@ -32,7 +32,7 @@ import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
 import {
     QuackCornerButton, QuackPageHeader, QuackHomeDock, QuackStartupOverlay,
-    QuackVoiceToolPill, QuackCalendarGlanceCard, QuackApproachGlancePill
+    QuackVoiceToolPill, QuackCalendarGlanceCard, QuackApproachGlancePill, GlassActionButton
 } from "design/quack-components.slint";
 import {
     QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackClockEditorOverlay
@@ -93,57 +93,100 @@ component MirrorTransport inherits Rectangle {
     callback poked();
     callback action(string, int, float);
 
-    height: 132px;
+    height: 120px;
 
     HorizontalLayout {
         x: (parent.width - self.width) / 2;
+        y: 0px;
         width: self.preferred-width;
         height: 64px;
-        spacing: 12px;
+        spacing: 28px;
+        alignment: center;
 
-        if root.seekable: PillButton {
-            width: 80px;
-            label: "−10";
+        if root.seekable: Rectangle {
+            width: 56px;
+            height: 56px;
+            y: 4px;
+            border-radius: 28px;
+            background: back-touch.pressed ? Theme.text.with-alpha(0.16) : transparent;
+            transform-scale: back-touch.pressed ? 0.90 : 1.0;
+            animate transform-scale { duration: 120ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate background { duration: 120ms; }
             accessible-role: button;
             accessible-label: "Back 10 seconds";
-            clicked => { root.action(root.session, -10, 0); }
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 36px;
+                height: 36px;
+                source: QuackIcons.seek-back-10;
+                color: Theme.text;
+            }
+            back-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.action(root.session, -10, 0);
+                }
+            }
         }
-        RingButton {
-            icon: root.playing ? Icons.pause-28 : Icons.play-28;
+        Rectangle {
+            width: 64px;
+            height: 64px;
+            border-radius: 32px;
+            background: play-touch.pressed ? Theme.accent.darker(0.14) : Theme.accent;
+            transform-scale: play-touch.pressed ? 0.92 : 1.0;
+            animate transform-scale { duration: 120ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate background { duration: 120ms; }
             accessible-role: button;
             accessible-label: root.playing ? "Pause video" : "Play video";
-            clicked => { root.action(root.session, 0, 0); }
+            Icon {
+                x: (parent.width - self.width) / 2 + (root.playing ? 0px : 2px);
+                y: (parent.height - self.height) / 2;
+                width: 30px;
+                height: 30px;
+                source: root.playing ? Icons.pause-28 : Icons.play-28;
+                color: Theme.on-accent;
+            }
+            play-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.action(root.session, 0, 0);
+                }
+            }
         }
-        if root.seekable: PillButton {
-            width: 80px;
-            label: "+10";
+        if root.seekable: Rectangle {
+            width: 56px;
+            height: 56px;
+            y: 4px;
+            border-radius: 28px;
+            background: fwd-touch.pressed ? Theme.text.with-alpha(0.16) : transparent;
+            transform-scale: fwd-touch.pressed ? 0.90 : 1.0;
+            animate transform-scale { duration: 120ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate background { duration: 120ms; }
             accessible-role: button;
             accessible-label: "Forward 10 seconds";
-            clicked => { root.action(root.session, 10, 0); }
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 36px;
+                height: 36px;
+                source: QuackIcons.seek-fwd-10;
+                color: Theme.text;
+            }
+            fwd-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.action(root.session, 10, 0);
+                }
+            }
         }
-    }
-    Text {
-        x: 0;
-        y: 70px;
-        text: root.elapsed;
-        font-family: "Inter Tnum";
-        font-size: 19px;
-        color: Theme.text-2;
-    }
-    Text {
-        x: parent.width - self.width;
-        y: 70px;
-        text: root.duration;
-        font-family: "Inter Tnum";
-        font-size: 19px;
-        color: Theme.text-2;
     }
     seek-bar := Rectangle {
         visible: root.seekable;
         property <string> gesture-session;
-        y: 92px;
+        y: 68px;
         width: 100%;
-        height: 40px;
+        height: 32px;
         accessible-role: slider;
         accessible-label: "Video position";
         accessible-value: root.elapsed + " / " + root.duration;
@@ -154,24 +197,26 @@ component MirrorTransport inherits Rectangle {
         Rectangle {
             y: (parent.height - self.height) / 2;
             width: parent.width;
-            height: 6px;
-            border-radius: 3px;
-            background: Theme.line;
+            height: seek-touch.pressed ? 8px : 5px;
+            border-radius: self.height / 2;
+            background: Theme.text.with-alpha(0.22);
+            animate height { duration: 120ms; }
             Rectangle {
                 x: 0;
                 width: parent.width * seek-bar.fraction;
                 height: parent.height;
-                border-radius: 3px;
+                border-radius: self.height / 2;
                 background: Theme.accent;
             }
         }
         Rectangle {
+            width: seek-touch.pressed ? 18px : 14px;
+            height: self.width;
             x: clamp(parent.width * seek-bar.fraction - self.width / 2, 0px, parent.width - self.width);
             y: (parent.height - self.height) / 2;
-            width: 16px;
-            height: 16px;
-            border-radius: 8px;
+            border-radius: self.width / 2;
             background: Theme.accent;
+            animate width { duration: 120ms; }
         }
         seek-touch := TouchArea {
             enabled: root.seekable;
@@ -188,6 +233,26 @@ component MirrorTransport inherits Rectangle {
                 if self.pressed { root.poked(); }
             }
         }
+    }
+    Text {
+        visible: root.seekable;
+        x: 0;
+        y: 100px;
+        text: root.elapsed;
+        font-family: "Inter Tnum";
+        font-size: 14px;
+        font-weight: 500;
+        color: Theme.text.with-alpha(0.65);
+    }
+    Text {
+        visible: root.seekable;
+        x: parent.width - self.width;
+        y: 100px;
+        text: root.duration;
+        font-family: "Inter Tnum";
+        font-size: 14px;
+        font-weight: 500;
+        color: Theme.text.with-alpha(0.65);
     }
 }
 
@@ -4191,6 +4256,22 @@ export component CompanionWindow inherits Window {
                     root.page = "home";
                 }
             }
+            GlassActionButton {
+                x: 92px;
+                y: max(16px, (parent.height - self.height) / 2);
+                diameter: 56px;
+                icon-size: 24px;
+                icon: Icons.close-36;
+                fill-color: #101116c8;
+                ring-color: #efe9df24;
+                ring-width: 1px;
+                enabled-touch: mirror-top.opacity > 0.5;
+                accessible-role: button;
+                accessible-label: "Close AirPlay video";
+                clicked => {
+                    root.mirror-stop();
+                }
+            }
             Text {
                 x: parent.width - 24px - self.width;
                 y: (parent.height - self.height) / 2;
@@ -4201,12 +4282,12 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // -- Over a video that fills the screen: the bar of controls, up from the bottom edge
-        // on a tap (in the bottom band of a sideways phone), away 4 s after the last touch.
+        // -- Over a video that fills the screen: sleek frosted iOS-style floating transport pill,
+        // up from the bottom edge on a tap, away 4 s after the last touch.
         if !root.mirror-sides: Rectangle {
             x: (parent.width - self.width) / 2;
-            width: min(parent.width - 32px, root.mirror-session == "" ? 420px : 640px);
-            height: root.mirror-session == "" ? 56px : 156px;
+            width: min(parent.width - 32px, root.mirror-session == "" ? 360px : 540px);
+            height: root.mirror-session == "" ? 52px : 148px;
             property <length> vband: (root.height - root.mirror-h) / 2;
             y: !root.mirror-chrome && !overlay-transport.scrubbing ? parent.height + 8px
                 : self.vband >= self.height + 8px ? parent.height - self.vband + (self.vband - self.height) / 2
@@ -4215,10 +4296,10 @@ export component CompanionWindow inherits Window {
                 duration: 180ms;
                 easing: ease-out;
             }
-            background: Theme.surface;
+            background: #101116db;
             border-width: 1px;
-            border-color: Theme.line;
-            border-radius: 28px;
+            border-color: #efe9df1c;
+            border-radius: 26px;
 
             if root.mirror-session == "": Text {
                 x: 24px;
@@ -4226,7 +4307,7 @@ export component CompanionWindow inherits Window {
                 height: parent.height;
                 text: root.mirror-source;
                 color: Theme.text-2;
-                font-size: 22px;
+                font-size: 20px;
                 vertical-alignment: center;
                 horizontal-alignment: center;
                 overflow: elide;
@@ -4235,7 +4316,7 @@ export component CompanionWindow inherits Window {
                 visible: root.mirror-session != "";
                 opacity: root.mirror-session != "" ? 1 : 0;
                 x: 24px;
-                y: 12px;
+                y: 14px;
                 width: parent.width - 48px;
                 session: root.mirror-session;
                 seekable: root.mirror-seekable;
@@ -4523,6 +4604,79 @@ export component CompanionWindow inherits Window {
         open-setup => {
             root.quack-screensaver-setup-open = true;
             root.quack-screensaver-open-setup();
+        }
+    }
+
+    if root.sounds-title != "" && root.sounds-fullbleed && !root.ringing: QuackSoundsOverlay {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        image: root.sounds-image;
+        title: root.sounds-title;
+        subtitle: root.sounds-subtitle;
+        generated: root.sounds-generated;
+        pinned: root.sounds-pinned;
+        toast: root.sounds-toast;
+        controls-visible <=> root.sounds-controls-visible;
+        still: root.is-night || root.still;
+        again => {
+            root.sounds-again();
+        }
+        different => {
+            root.sounds-different();
+        }
+        pin-toggled => {
+            root.sounds-active-pin-toggled();
+        }
+        stop => {
+            root.sounds-stop();
+        }
+        back => {
+            root.sounds-back();
+        }
+    }
+
+    if root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing: Rectangle {
+        background: root.sounds-background;
+        width: parent.width;
+        height: parent.height;
+        TouchArea {}
+        Text {
+            y: 32px;
+            width: parent.width;
+            text: "Sounds";
+            horizontal-alignment: center;
+            color: #dbe7e4;
+            font-size: 27px;
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: 77px;
+            width: 620px;
+            height: 620px;
+            Image {
+                source: root.sounds-pose;
+                width: parent.width;
+                height: parent.height;
+                image-fit: contain;
+            }
+            Image {
+                source: root.sounds-frame;
+                x: root.sounds-x;
+                y: root.sounds-y;
+                width: root.sounds-width;
+                height: root.sounds-height;
+                image-fit: fill;
+            }
+        }
+        Text {
+            y: 697px;
+            width: parent.width;
+            text: root.sounds-title;
+            horizontal-alignment: center;
+            color: Theme.text;
+            font-size: 44px;
         }
     }
 
@@ -5237,79 +5391,6 @@ export component CompanionWindow inherits Window {
         }
         unpair-all => {
             root.quack-companion-unpair-all();
-        }
-    }
-
-    if root.sounds-title != "" && root.sounds-fullbleed && !root.ringing: QuackSoundsOverlay {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-        image: root.sounds-image;
-        title: root.sounds-title;
-        subtitle: root.sounds-subtitle;
-        generated: root.sounds-generated;
-        pinned: root.sounds-pinned;
-        toast: root.sounds-toast;
-        controls-visible <=> root.sounds-controls-visible;
-        still: root.is-night || root.still;
-        again => {
-            root.sounds-again();
-        }
-        different => {
-            root.sounds-different();
-        }
-        pin-toggled => {
-            root.sounds-active-pin-toggled();
-        }
-        stop => {
-            root.sounds-stop();
-        }
-        back => {
-            root.sounds-back();
-        }
-    }
-
-    if root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing: Rectangle {
-        background: root.sounds-background;
-        width: parent.width;
-        height: parent.height;
-        TouchArea {}
-        Text {
-            y: 32px;
-            width: parent.width;
-            text: "Sounds";
-            horizontal-alignment: center;
-            color: #dbe7e4;
-            font-size: 27px;
-        }
-        Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: 77px;
-            width: 620px;
-            height: 620px;
-            Image {
-                source: root.sounds-pose;
-                width: parent.width;
-                height: parent.height;
-                image-fit: contain;
-            }
-            Image {
-                source: root.sounds-frame;
-                x: root.sounds-x;
-                y: root.sounds-y;
-                width: root.sounds-width;
-                height: root.sounds-height;
-                image-fit: fill;
-            }
-        }
-        Text {
-            y: 697px;
-            width: parent.width;
-            text: root.sounds-title;
-            horizontal-alignment: center;
-            color: Theme.text;
-            font-size: 44px;
         }
     }
 
