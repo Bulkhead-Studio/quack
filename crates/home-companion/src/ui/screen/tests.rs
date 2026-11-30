@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Unit tests for `ui::screen`.
+
+use super::*;
+
+#[test]
+fn mirror_edge_swipe_only_handles_input_while_mirroring_is_visible() {
+    use super::super::renderer::{Kind, prepare_fb};
+    use super::super::webview::CasaScreen as _;
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let w = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap().screen;
+    w.set_still(true);
+    w.casa_set_edge("right");
+    w.set_mirror(true, "Phone", 1280, 800);
+    let swipe = || {
+        let start = LogicalPosition::new(1270.0, 400.0);
+        let end = LogicalPosition::new(1000.0, 400.0);
+        let button = PointerEventButton::Left;
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: start });
+        w.window().dispatch_event(WindowEvent::PointerPressed {
+            position: start,
+            button,
+        });
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: end });
+        w.window().dispatch_event(WindowEvent::PointerReleased {
+            position: end,
+            button,
+        });
+    };
+    for page in ["more", "settings"] {
+        w.set_page(page.into());
+        swipe();
+        assert_eq!(w.get_page(), page);
+    }
+    w.set_page("mirror".into());
+    // A ringing timer covers the mirror without changing the underlying page.
+    w.set_state("ringing".into());
+    swipe();
+    assert_eq!(w.get_page(), "mirror", "a hidden mirror received the swipe");
+    w.set_state("home".into());
+    swipe();
+    assert_eq!(w.get_page(), "home", "the visible mirror should go home");
+}
+
+#[test]
+fn quack_control_tray_uses_the_absent_bluetooth_slot_when_proxy_is_active() {
+    use slint::Model as _;
+
+    let dir = std::env::temp_dir().join(format!("quack-control-bt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        std::path::Path::new(""),
+        0,
+    )
+    .unwrap();
+    let character = std::rc::Rc::new(
+        character::load(&character::repo_characters().join("alfred")).unwrap(),
+    );
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: "en".into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            animations: false,
+            ..Default::default()
+        },
+        state_dir: Some(dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: crate::settings::FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        quack_managed_character: true,
+    };
+    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    ui.bt_cache
+        .finish_refresh(BtStatus::BtProxy { active: true }, Some(false));
+    ui.refresh_control();
+
+    let keys: Vec<_> = ui
+        .screen
+        .get_control_tiles()
+        .iter()
+        .map(|tile| tile.key.to_string())
+        .collect();
+    assert!(
+        !keys.iter().any(|key| key == "bluetooth"),
+        "Quack must not show the always-on proxy tile"
+    );
+    let ha = keys
+        .iter()
+        .position(|key| key == "ha")
+        .expect("Home Assistant tile");
+    assert_eq!(ha, 1, "Home Assistant keeps the Bluetooth slot");
+    assert_eq!(keys[2], "airplay", "remaining tile order stays unchanged");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// First-start routing and wake-sensitivity controls on a headless window.
+#[test]
+fn first_start_and_wake_controls_do_something() {
+    let dir = std::env::temp_dir().join(format!("home-companion-first-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        Path::new(""),
+        0,
+    )
+    .unwrap();
+    let character =
+        Rc::new(character::load(&character::repo_characters().join("alfred")).unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: locale::DEFAULT.into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            animations: false,
+            ..Default::default()
+        },
+        state_dir: Some(dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: true,
+        first_start: crate::settings::FirstStart {
+            language: true,
+            home_assistant: true,
+        },
+        link: None,
+        quack_managed_character: false,
+    };
+    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    let w = &ui.screen;
+    // Without a Home Assistant URL configured, boot cleanly straight to the clock.
+    assert_eq!(w.get_page(), "home");
+    // "Later" persists in settings.
+    let s = Settings::in_dir(&dir);
+    w.invoke_setup_later();
+    assert!(s.setup_later());
+    // Settings → wake sensitivity: normal at first, clamped at [-1, 1], sent to core.
+    assert_eq!(w.get_wake_step(), 0);
+    let _ = rx.try_iter().count();
+    w.invoke_wake_step_changed(1);
+    assert_eq!(w.get_wake_step(), 1);
+    w.invoke_wake_step_changed(5);
+    assert_eq!(w.get_wake_step(), 1, "clamped");
+    w.invoke_wake_step_changed(-1);
+    assert_eq!(w.get_wake_step(), -1);
+    let sent: Vec<WakeSensitivity> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            CoreEvent::Ui(UiEvent::WakeSensitivity(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            WakeSensitivity::More,
+            WakeSensitivity::More,
+            WakeSensitivity::Less
+        ]
+    );
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The OK on one of Home Assistant's cards fires `home_companion_card_ok` with the card's id:
+/// by day, with do not disturb on and with the night layout; never for a card without an id,
+/// one that Home Assistant takes away, or a second tap on a card that is gone.
+#[test]
+fn card_ok_tells_home_assistant() {
+    use crate::ha::events::{CardEvent, HaCard};
+    let dir =
+        std::env::temp_dir().join(format!("home-companion-cardok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        Path::new(""),
+        0,
+    )
+    .unwrap();
+    let character =
+        Rc::new(character::load(&character::repo_characters().join("alfred")).unwrap());
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: locale::DEFAULT.into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            animations: false,
+            ..Default::default()
+        },
+        state_dir: Some(dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: crate::settings::FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        quack_managed_character: false,
+    };
+    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    let (hub, fired) = std::sync::mpsc::channel();
+    ui.set_hub(hub);
+    let show = |id: Option<&str>| {
+        HubMsg::Card(CardEvent::Show(HaCard {
+            id: id.map(String::from),
+            title: Some("Task".into()),
+            text: "Text".into(),
+            icon: None,
+            seconds: None,
+        }))
+    };
+    // The OK of the first card of Home Assistant on the home, whatever else is shown.
+    let tap = |ui: &Ui<_>| {
+        let i = ui
+            .card_kinds
+            .borrow()
+            .iter()
+            .position(|k| cards::HA_KINDS.contains(k))
+            .expect("a card of Home Assistant on the home");
+        ui.ha_card_ok(i)
+    };
+    let ids = |rx: &std::sync::mpsc::Receiver<HubCmd>| -> Vec<(String, serde_json::Value)> {
+        rx.try_iter()
+            .filter_map(|c| match c {
+                HubCmd::Fire { event_type, data } => Some((event_type, data)),
+            })
+            .collect()
+    };
+    let ok = |id: &str| {
+        vec![(
+            "home_companion_card_ok".to_string(),
+            serde_json::json!({"id": id}),
+        )]
+    };
+
+    // By day: the tap takes the card away and tells Home Assistant its id.
+    ui.apply_hub(show(Some("a")));
+    assert!(tap(&ui));
+    assert_eq!(ids(&fired), ok("a"));
+    // Taken away by Home Assistant: nothing fired.
+    ui.apply_hub(show(Some("b")));
+    ui.apply_hub(HubMsg::Card(CardEvent::Dismiss("b".into())));
+    assert!(ids(&fired).is_empty());
+    // A card without an id: the tap works, no event.
+    ui.apply_hub(show(None));
+    assert!(tap(&ui));
+    assert!(ids(&fired).is_empty());
+    // Do not disturb: the tap is what counts.
+    ui.set_dnd(Some(now_unix() as u64 + 3600));
+    assert!(ui.dnd_on());
+    ui.apply_hub(show(Some("c")));
+    assert!(tap(&ui));
+    assert_eq!(ids(&fired), ok("c"));
+    ui.set_dnd(None);
+    // The night layout (dimmed): the same. A toggle: at night (the CI ran at 23:05) it is on
+    // already and one toggle would turn it off.
+    if !ui.desk.borrow().night_now {
+        ui.toggle_night();
+    }
+    assert!(ui.desk.borrow().night_now);
+    ui.apply_hub(show(Some("d")));
+    assert!(tap(&ui));
+    assert_eq!(ids(&fired), ok("d"));
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+mod wifi_tests {
+    #[test]
+    fn wifi_bars_from_iw_link() {
+        use super::parse_wifi_level as p;
+        assert_eq!(p("Not connected."), 0);
+        assert_eq!(
+            p("Connected to x (on wlan0)\n\tSSID: Casa\n\tsignal: -26 dBm\n"),
+            4
+        );
+        assert_eq!(p("\tsignal: -61 dBm"), 3);
+        assert_eq!(p("\tsignal: -70 dBm"), 2);
+        assert_eq!(p("\tsignal: -82 dBm"), 1);
+    }
+
+    #[test]
+    fn wifi_cache_coalesces_and_updates_without_blocking() {
+        let cache = super::WifiCache::new();
+        assert_eq!(cache.ssid(), None);
+        assert_eq!(cache.level(), -1);
+        assert_eq!(cache.revision(), 0);
+        assert!(cache.try_start_refresh());
+        assert!(!cache.try_start_refresh(), "concurrent probe must coalesce");
+        cache.finish_refresh(Some("QuackNet".into()), 4);
+        assert_eq!(cache.ssid().as_deref(), Some("QuackNet"));
+        assert_eq!(cache.level(), 4);
+        assert_eq!(cache.revision(), 1);
+        assert!(cache.try_start_refresh(), "refreshable again after finish");
+        cache.abort_refresh();
+        assert!(cache.try_start_refresh(), "refreshable again after abort");
+    }
+
+    #[test]
+    fn bt_proxy_cache_coalesces_and_tracks_shutter_without_blocking() {
+        let cache = super::BtProxyCache::new();
+        assert_eq!(cache.status(), super::BtStatus::Absent);
+        assert_eq!(cache.lens_covered(), None);
+        assert_eq!(cache.revision(), 0);
+        assert!(cache.try_start_refresh());
+        assert!(!cache.try_start_refresh(), "concurrent probe must coalesce");
+        cache.finish_refresh(super::BtStatus::BtProxy { active: true }, Some(false));
+        assert_eq!(cache.status(), super::BtStatus::BtProxy { active: true });
+        assert_eq!(cache.lens_covered(), Some(false));
+        assert_eq!(cache.revision(), 1);
+        assert!(cache.try_start_refresh());
+        cache.finish_refresh(super::BtStatus::BlueZ { active: false }, Some(true));
+        assert_eq!(cache.status(), super::BtStatus::BlueZ { active: false });
+        assert_eq!(cache.lens_covered(), Some(true));
+        assert_eq!(cache.revision(), 2);
+    }
+}
+
+#[test]
+fn immediate_brightness_writes_hardware_and_bypasses_night_clamp_and_night_toggles_immediately() {
+    let dir = std::env::temp_dir().join(format!(
+        "home-companion-bright-night-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bl_path = dir.join("brightness");
+    std::fs::write(&bl_path, "600").unwrap();
+    std::fs::write(dir.join("max_brightness"), "4095").unwrap();
+
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        Path::new(""),
+        0,
+    )
+    .unwrap();
+    let character =
+        Rc::new(character::load(&character::repo_characters().join("alfred")).unwrap());
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: "en".into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            backlight: dir.display().to_string(),
+            animations: false,
+            ..Default::default()
+        },
+        state_dir: Some(dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: crate::settings::FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        quack_managed_character: true,
+    };
+    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    ui.show(Phase::Home);
+    let seen_night = Rc::new(Cell::new(None));
+    let seen_clone = Rc::clone(&seen_night);
+    ui.on_night_override_changed(move |on| seen_clone.set(Some(on)));
+
+    // Open control tray, then toggle Night ON: tray closes & Night applies immediately.
+    ui.open_control();
+    assert!(ui.screen.get_control_open());
+    if ui.is_night_active() {
+        ui.toggle_night();
+        ui.open_control();
+    }
+    ui.toggle_night();
+    assert!(ui.is_night_active());
+    assert!(ui.desk.borrow().night_shown);
+    assert!(!ui.screen.get_control_open());
+    assert_eq!(seen_night.get(), Some(true));
+
+    // Explicit manual brightness drag writes hardware immediately (0 ms fade) and is NOT
+    // clamped by night_levels!
+    ui.set_brightness_immediate(90);
+    let written: u32 = std::fs::read_to_string(&bl_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        written > 3000,
+        "manual 90% brightness must write immediately without night clamp, got {written}"
+    );
+    ui.step();
+    let after_step: u32 = std::fs::read_to_string(&bl_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        after_step > 3000,
+        "step() must not clamp explicit manual brightness to night_levels, got {after_step}"
+    );
+
+    // Each video surface remains open and at its active level after the page idle
+    // deadline, including if the display was asleep when the surface appeared.
+    for page in ["cameras", "youtube", super::super::mirror::PAGE] {
+        if page == super::super::mirror::PAGE {
+            ui.set_mirror(Some(MirrorInfo { source: "Test sender".into(), width: 640, height: 480 }));
+        }
+        Screen::set_page(&ui.screen, page);
+        ui.desk.borrow_mut().touched = Some(Instant::now() - PAGE_IDLE - Duration::from_secs(1));
+        ui.motion.borrow_mut().awake.sleep(Instant::now());
+        ui.tick_clock();
+        assert_eq!(ui.screen.get_page(), page);
+        ui.sleep();
+        ui.screen_off();
+        assert!(!ui.motion.borrow().awake.is_asleep(), "{page}");
+        assert_eq!(ui.motion.borrow().backlight.current(), Some(after_step), "{page}");
+    }
+
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&dir);
+}
