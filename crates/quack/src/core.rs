@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audio::{AudioEvent, CaptureFrame, Player, SourceId};
+use quack_agent::tools::{SpeakerVolumeAction, SpeakerVolumeReply, SpeakerVolumeState};
 
 use crate::alarms::{Alarm, Alarms};
 use crate::cues::Cues;
@@ -97,8 +98,11 @@ pub enum CoreEvent {
     MicFrame(CaptureFrame),
     Audio(AudioEvent),
     Ui(UiEvent),
-    /// A volume key (the keys thread) or, later, Home Assistant (MQTT, M2b).
+    /// A volume key, AirPlay, or the screen's percentage slider.
     Volume(VolumeRequest),
+    /// Reconcile the latest saved percentage after a settings edit or undo.
+    QuackVolume,
+    SpeakerVolume(SpeakerVolumeAction, SpeakerVolumeReply),
     QuackBrightness(u8),
     QuackFocus(quack_agent::state::FocusMode),
     QuackWakeWord {
@@ -221,8 +225,12 @@ pub enum UiCommand {
     /// 72 bars, 0..1.
     Wave(Vec<f32>),
     Screenshot(PathBuf),
-    /// The volume as it is (at start): no bar.
-    VolumeNow(u8),
+    /// Published speaker state, with a temporary overlay for direct adjustments.
+    Volume {
+        percent: u8,
+        muted: bool,
+        reveal: bool,
+    },
     Brightness(u8),
     QuackFocus(quack_agent::state::FocusMode),
     QuackWakePhrase(String),
@@ -489,6 +497,7 @@ pub struct Core {
     /// sounds, no final ticks; timers and alarms still ring.
     dnd_until: Option<u64>,
     focus_mode: quack_agent::state::FocusMode,
+    qa_saved_speaker_mute: Option<bool>,
     /// Direct-voice controller and the return channel for voice events.
     quack: Arc<crate::quack_bridge::QuackApplianceController>,
     core_tx: ChanSender<CoreEvent>,
@@ -506,6 +515,20 @@ pub struct Core {
     quack_pending_ready: VecDeque<(String, String)>,
 }
 
+fn relative_volume(percent: u8, steps: i8) -> u8 {
+    let boundary = if steps < 0 {
+        percent.div_ceil(10)
+    } else {
+        percent / 10
+    };
+    let target = ((i16::from(boundary) + i16::from(steps)) * 10).clamp(10, 100) as u8;
+    match steps.cmp(&0) {
+        std::cmp::Ordering::Less => target.min(percent),
+        std::cmp::Ordering::Greater => target,
+        std::cmp::Ordering::Equal => percent,
+    }
+}
+
 fn level_to_bar(db: f32) -> f32 {
     ((db + 50.0) / 40.0).clamp(0.0, 1.0)
 }
@@ -518,6 +541,15 @@ impl Core {
         core_tx: ChanSender<CoreEvent>,
     ) -> Core {
         let cues = cfg.sounds_dir.as_deref().map_or_else(Cues::new, Cues::load);
+        let speaker_tx = core_tx.clone();
+        quack
+            .runtime()
+            .ctx
+            .set_speaker_volume_handler(move |action, reply| {
+                speaker_tx
+                    .send(CoreEvent::SpeakerVolume(action, reply))
+                    .map_err(|_| "speaker control is unavailable".to_string())
+            });
         Core {
             cfg,
             d,
@@ -542,6 +574,7 @@ impl Core {
             now_playing: None,
             dnd_until: None,
             focus_mode: Default::default(),
+            qa_saved_speaker_mute: None,
             quack,
             core_tx,
             quack_voice: None,
@@ -567,9 +600,7 @@ impl Core {
         self.mic_idle();
         self.send_control();
         self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
-        if let Some(v) = &self.d.volume {
-            self.ui(UiCommand::VolumeNow(v.percent()));
-        }
+        self.publish_volume(false);
         self.tick();
         let second = Duration::from_secs(1);
         let frame = Duration::from_secs_f64(1.0 / self.cfg.fps.max(1) as f64);
@@ -620,6 +651,17 @@ impl Core {
             CoreEvent::Audio(e) => self.on_audio(e),
             CoreEvent::Ui(e) => self.on_ui(e),
             CoreEvent::Volume(r) => self.on_volume(r),
+            CoreEvent::QuackVolume => {
+                let percent = self.quack.runtime().ctx.settings.get().volume;
+                if self.d.volume.as_ref().is_some_and(|v| v.percent() != percent) {
+                    self.on_volume(VolumeRequest::Set(percent));
+                }
+            }
+            CoreEvent::SpeakerVolume(action, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.on_speaker_volume(action));
+                }
+            }
             CoreEvent::QuackBrightness(p) => self.ui(UiCommand::Brightness(p)),
             CoreEvent::QuackFocus(mode) => {
                 self.focus_mode = mode;
@@ -649,13 +691,18 @@ impl Core {
                 self.ui(UiCommand::QuackWakePhrase(summary_phrase));
             }
             CoreEvent::QaSilence { mute, tap_frames } => {
+                if mute {
+                    self.qa_saved_speaker_mute
+                        .get_or_insert_with(|| self.d.player.is_speaker_muted());
+                } else if let Some(saved) = self.qa_saved_speaker_mute.take() {
+                    self.d.player.set_speaker_muted(saved);
+                }
                 self.d.player.set_silent_tap(mute, tap_frames);
-                let restored_pct = self.d.volume.as_mut().and_then(|v| {
+                if let Some(v) = &mut self.d.volume {
                     v.set_shadow_mute(mute);
-                    (!mute).then(|| v.percent())
-                });
-                if let Some(pct) = restored_pct {
-                    self.ui(UiCommand::VolumeNow(pct));
+                }
+                if !mute {
+                    self.publish_volume(false);
                 }
             }
             #[cfg(feature = "qa")]
@@ -1575,7 +1622,7 @@ impl Core {
         // changed, but the press is heard), never for Home Assistant's own changes.
         let fresh = matches!(r, VolumeRequest::Step { repeat: false, .. });
         let is_key = matches!(r, VolumeRequest::Step { .. });
-        self.ui(UiCommand::VolumeNow(percent));
+        self.publish_volume(is_key);
         // With AirPlay playing the keys also step the sender's slider, which sends its new
         // value back (`MusicEvent::Volume`): the phone and the device show the same volume.
         if let VolumeRequest::Step { dir, .. } = r {
@@ -1588,18 +1635,73 @@ impl Core {
             }
         }
         if changed && !matches!(r, VolumeRequest::Set(_)) {
-            let patch = quack_agent::state::SettingsPatch {
-                volume: Some(percent),
-                ..Default::default()
-            };
-            if let Err(err) = self.quack.runtime().ctx.settings.patch(patch) {
-                log::warn!("could not persist Quack volume: {err}");
-            }
-            self.quack.mark_ui_dirty();
+            self.persist_volume(percent);
         }
-        if is_key && (changed || fresh) && !self.speaker_busy() {
+        if is_key && (changed || fresh) && !self.speaker_busy() && !self.d.player.is_speaker_muted() {
             self.d.player.play_if_idle(&audio::cues::volume_tick());
         }
+    }
+
+    fn on_speaker_volume(
+        &mut self,
+        action: SpeakerVolumeAction,
+    ) -> Result<SpeakerVolumeState, String> {
+        let volume = self
+            .d
+            .volume
+            .as_mut()
+            .ok_or("speaker control is unavailable")?;
+        let percent = volume.percent();
+        let mut muted = self.d.player.is_speaker_muted();
+        let target = match action {
+            SpeakerVolumeAction::SetPercent(0) | SpeakerVolumeAction::Mute => {
+                muted = true;
+                None
+            }
+            SpeakerVolumeAction::Unmute => {
+                muted = false;
+                None
+            }
+            SpeakerVolumeAction::SetPercent(percent) => {
+                muted = false;
+                Some(percent)
+            }
+            SpeakerVolumeAction::AdjustLevels(steps) => Some(relative_volume(percent, steps)),
+            SpeakerVolumeAction::Status => return Ok(SpeakerVolumeState { percent, muted }),
+        };
+        let changed = match target {
+            Some(target) => volume.try_apply(VolumeRequest::Exact(target), Instant::now())?,
+            None => false,
+        };
+        let percent = volume.percent();
+        // Prepare the new gain before resuming audio.
+        self.d.player.set_speaker_muted(muted);
+        if changed {
+            self.persist_volume(percent);
+        }
+        self.publish_volume(true);
+        Ok(SpeakerVolumeState { percent, muted })
+    }
+
+    fn publish_volume(&self, reveal: bool) {
+        if let Some(volume) = &self.d.volume {
+            self.ui(UiCommand::Volume {
+                percent: volume.percent(),
+                muted: self.d.player.is_speaker_muted(),
+                reveal,
+            });
+        }
+    }
+
+    fn persist_volume(&self, percent: u8) {
+        let patch = quack_agent::state::SettingsPatch {
+            volume: Some(percent),
+            ..Default::default()
+        };
+        if let Err(err) = self.quack.runtime().ctx.settings.patch(patch) {
+            log::warn!("could not persist Quack volume: {err}");
+        }
+        self.quack.mark_ui_dirty();
     }
 
     /// Saves the volume a second after the last change (`quiet` = 0: now).
@@ -2194,18 +2296,13 @@ mod tests {
     }
 
     #[test]
-    fn volume_request_set_uses_volume_now_while_step_uses_volume_hud() {
-        assert!(matches!(
-            VolumeRequest::Step {
-                dir: 1,
-                repeat: false
-            },
-            VolumeRequest::Step { .. }
-        ));
-        assert!(!matches!(
-            VolumeRequest::Set(55),
-            VolumeRequest::Step { .. }
-        ));
-        assert_eq!(QUACK_FOLLOWUP_IDLE_TIMEOUT, Duration::from_secs(10));
+    fn relative_volume_moves_to_the_next_numbered_level_in_the_requested_direction() {
+        assert_eq!(relative_volume(70, -1), 60);
+        assert_eq!(relative_volume(65, -1), 60);
+        assert_eq!(relative_volume(65, 1), 70);
+        assert_eq!(relative_volume(65, 0), 65);
+        assert_eq!(relative_volume(5, -1), 5);
+        assert_eq!(relative_volume(5, 1), 10);
+        assert_eq!(relative_volume(95, 10), 100);
     }
 }

@@ -209,7 +209,7 @@ mod tests {
         assert!(screen.get_quack_settings_can_undo());
         assert!(jobs == screen.get_jobs(), "volume drag rebuilt job rows");
         assert!(core_rx.try_iter().any(|event| matches!(
-            event, CoreEvent::Volume(VolumeRequest::Set(52))
+            event, CoreEvent::QuackVolume
         )));
 
         // A simultaneous non-volume update must still run the full projection.

@@ -685,7 +685,9 @@ impl<S: Screen> Ui<S> {
             self.screen.set_dialog(d.dialog);
         }
         if let Some(v) = d.volume {
-            self.screen.set_volume(v, true);
+            self.screen.set_volume_level(v);
+            self.screen.set_volume_hud(v, false);
+            self.screen.set_volume_shown(true);
         }
         if d.dnd {
             self.screen.set_dnd(

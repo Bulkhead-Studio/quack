@@ -769,6 +769,7 @@ export component CompanionWindow inherits Window {
             : root.volume >= 67 ? 3 : root.volume >= 34 ? 2 : 1;
     }
 
+    in property <int> volume-hud-percent: 40;
     in property <bool> volume-hud-muted;
     in property <bool> volume-shown: false;
 
@@ -5403,7 +5404,7 @@ export component CompanionWindow inherits Window {
     VolumeHud {
         x: 0px;
         width: root.width;
-        level: root.volume;
+        level: root.volume-hud-percent;
         shown: root.volume-shown;
         muted: root.volume-hud-muted;
         still: root.still || root.is-night || root.quack-focus-mode == "sleep";

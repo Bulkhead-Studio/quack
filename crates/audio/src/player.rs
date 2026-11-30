@@ -283,6 +283,14 @@ impl Player {
         self.0.volume()
     }
 
+    pub fn set_speaker_muted(&self, muted: bool) {
+        self.0.set_speaker_muted(muted);
+    }
+
+    pub fn is_speaker_muted(&self) -> bool {
+        self.0.is_speaker_muted()
+    }
+
     /// True from `play` until its `Finished` or `Stopped`.
     pub fn is_active(&self, id: SourceId) -> bool {
         self.0.is_active(id)

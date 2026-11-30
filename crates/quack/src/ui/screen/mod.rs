@@ -1265,12 +1265,16 @@ impl<S: Screen> Ui<S> {
                 self.refresh_ringing();
             }
             UiCommand::Wave(bars) => self.screen.set_wave(&bars),
-            UiCommand::VolumeNow(p) => {
-                self.volume.set(p);
-                if self.opts.quack_managed_character {
-                    self.screen.set_volume_level(p);
-                } else {
-                    self.screen.set_volume(p, false);
+            UiCommand::Volume {
+                percent,
+                muted,
+                reveal,
+            } => {
+                self.volume.set(percent);
+                self.screen.set_volume_level(percent);
+                self.screen.set_volume_hud(percent, muted);
+                if reveal {
+                    self.show_volume();
                 }
             }
             UiCommand::Brightness(percent) => self.set_brightness_immediate(percent),

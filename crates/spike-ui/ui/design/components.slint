@@ -1469,8 +1469,8 @@ export component VolumeHud inherits Rectangle {
     in property <bool> muted;
     in property <bool> shown;
     in property <bool> still;
-    private property <int> stop: clamp(round(root.level / 10.0), 1, 10);
-    private property <float> target: root.muted ? 0 : root.stop;
+    private property <int> stop: clamp(ceil(root.level / 10.0), 1, 10);
+    private property <float> target: root.muted ? 0 : clamp(root.level, 0, 100) / 10.0;
     private property <float> fill: root.target;
     animate fill { duration: root.still || !root.shown ? 0ms : 130ms; easing: ease-out; }
 

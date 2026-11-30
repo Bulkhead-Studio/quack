@@ -234,7 +234,7 @@ impl Volume {
         let found = v.read();
         match (saved, found) {
             (Some(p), _) => {
-                v.percent = curve.snap(p);
+                v.percent = p.clamp(curve.lowest(), 100);
                 v.write();
                 v.log("restored");
             }
@@ -265,28 +265,31 @@ impl Volume {
     }
 
     fn write(&mut self) {
+        if let Err(e) = self.write_percent(self.percent) {
+            log::warn!("volume: {e}");
+        }
+    }
+
+    fn write_percent(&mut self, percent: u8) -> Result<(), String> {
         if self.shadow_mute_saved.is_some() {
             // Hardware amplifier stays pinned to minimum (0) while shadow-muted;
             // only in-memory test state tracks the simulated step.
             if let Output::Memory(v) = &mut self.out {
                 *v = 0;
             }
-            return;
+            return Ok(());
         }
-        let amp = self.curve.amp(self.percent);
+        let amp = self.curve.amp(percent);
         match &mut self.out {
             #[cfg(target_os = "linux")]
-            Output::Amp(a) => {
-                if let Err(e) = a.set(amp) {
-                    log::warn!("volume: {e}");
-                }
-            }
+            Output::Amp(a) => a.set(amp)?,
             Output::Gain { player, base } => {
                 let db = (amp - self.curve.max_amp) as f32;
                 player.set_volume(*base * 10f32.powf(db / 20.0));
             }
             Output::Memory(v) => *v = amp,
         }
+        Ok(())
     }
 
     /// Pin hardware amplifier / gain to minimum (`0`) during silent QA runs while letting UI
@@ -366,19 +369,26 @@ impl Volume {
 
     /// Applies a request; returns whether the level changed.
     pub fn apply(&mut self, req: VolumeRequest, now: Instant) -> bool {
+        self.try_apply(req, now).unwrap_or_else(|e| {
+            log::warn!("volume: {e}");
+            false
+        })
+    }
+
+    pub fn try_apply(&mut self, req: VolumeRequest, now: Instant) -> Result<bool, String> {
         let new = match req {
             VolumeRequest::Step { dir, .. } => self.curve.step_from(self.percent, dir),
             VolumeRequest::Set(p) => self.curve.snap(p),
             VolumeRequest::Exact(p) => p.clamp(self.curve.step.clamp(1, 100), 100),
         };
         if new == self.percent {
-            return false;
+            return Ok(false);
         }
+        self.write_percent(new)?;
         self.percent = new;
-        self.write();
         self.dirty_since = Some(now);
         log::debug!("volume {}% = {}", new, self.amp());
-        true
+        Ok(true)
     }
 
     /// The percentage to save, once `quiet` passed since the last change (or at once with

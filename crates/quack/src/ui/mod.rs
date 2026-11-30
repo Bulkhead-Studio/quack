@@ -627,7 +627,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_settings_open(&self, open: bool);
     fn set_notifications_hidden(&self, hidden: bool);
     /// The volume HUD: percentage and whether it is shown.
-    fn set_volume(&self, percent: u8, shown: bool);
+    fn set_volume_shown(&self, shown: bool);
+    fn set_volume_hud(&self, percent: u8, muted: bool);
     fn get_character_cx(&self) -> f32;
     fn get_character_top(&self) -> f32;
     fn get_character_height(&self) -> f32;
@@ -1202,6 +1203,8 @@ macro_rules! impl_screen {
                     "control_tiles": self.get_control_tiles().iter().map(|tile| tile.key.to_string()).collect::<Vec<_>>(),
                     "volume_shown": self.get_volume_shown(),
                     "volume": self.get_quack_volume(),
+                    "speaker_volume_percent": self.get_volume_hud_percent(),
+                    "speaker_muted": self.get_volume_hud_muted(),
                     "brightness": self.get_quack_brightness(),
                     "character_visible": self.get_character_visible(),
                     "character_ready": self.get_character_visible() && self.get_pose().size().width > 0,
@@ -1873,9 +1876,12 @@ macro_rules! impl_screen {
             fn on_music_previous(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_music_previous(self, f)
             }
-            fn set_volume(&self, percent: u8, shown: bool) {
-                $m::CompanionWindow::set_volume(self, percent as i32);
+            fn set_volume_shown(&self, shown: bool) {
                 $m::CompanionWindow::set_volume_shown(self, shown);
+            }
+            fn set_volume_hud(&self, percent: u8, muted: bool) {
+                $m::CompanionWindow::set_volume_hud_percent(self, i32::from(percent));
+                $m::CompanionWindow::set_volume_hud_muted(self, muted);
             }
             fn get_character_cx(&self) -> f32 {
                 $m::CompanionWindow::get_character_cx(self)

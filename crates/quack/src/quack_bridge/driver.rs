@@ -636,7 +636,8 @@ impl QuackUiDriver {
 
     pub(super) fn forward_volume(&mut self, volume: u8) {
         if self.initialized && self.last_volume != Some(volume) {
-            let _ = self.core_tx.send(CoreEvent::Volume(VolumeRequest::Set(volume)));
+            // The core reads the latest settings so a delayed projection cannot undo a voice action.
+            let _ = self.core_tx.send(CoreEvent::QuackVolume);
         }
         self.last_volume = Some(volume);
     }
