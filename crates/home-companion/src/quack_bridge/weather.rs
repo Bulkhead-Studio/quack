@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Weather view-model formatting and UI synchronization.
+
+use super::*;
+
+impl QuackUiDriver {
+    pub(super) fn sync_weather_ui(&mut self, screen: &impl Screen) {
+        let home_snap = self.controller.runtime.ctx.weather.snapshot();
+        let view_snap = self.controller.runtime.ctx.weather.active_view_snapshot();
+        let active_moment = self.controller.runtime.ctx.events.active_moment();
+        let view = match view_snap.as_ref() {
+            Some(snap) => build_quack_weather_view(snap, active_moment.as_ref()),
+            None => QuackWeatherView::default(),
+        };
+        if self.weather_last_view.as_ref() != Some(&view) {
+            match home_snap.as_ref() {
+                Some(home) => {
+                    let rounded = format!("{}°", home.temperature.round() as i64);
+                    let cond_label = weather_condition_label(&home.condition);
+                    screen.set_weather(Some((&home.condition, cond_label, &rounded)));
+                }
+                None => {
+                    if self
+                        .weather_last_view
+                        .as_ref()
+                        .is_some_and(|prev| prev.ready)
+                    {
+                        screen.set_weather(None);
+                    }
+                }
+            }
+            screen.set_quack_weather(&view);
+            self.weather_last_view = Some(view);
+        }
+    }
+}
+
+pub(super) fn local_clock_parts() -> (u8, u8, String) {
+    // SAFETY: time(NULL) and localtime_r only write into the zeroed stack `tm`.
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        let hour = tm.tm_hour.clamp(0, 23) as u8;
+        let minute = tm.tm_min.clamp(0, 59) as u8;
+        let date = format!(
+            "{:04}-{:02}-{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        );
+        (hour, minute, date)
+    }
+}
+
+pub(super) fn weather_condition_label(condition: &str) -> &'static str {
+    match condition.trim() {
+        "sunny" => "Sunny",
+        "clear-night" => "Clear night",
+        "partlycloudy" => "Partly cloudy",
+        "cloudy" => "Cloudy",
+        "rainy" => "Rainy",
+        "pouring" => "Heavy rain",
+        "snowy" => "Snowy",
+        "snowy-rainy" => "Sleet",
+        "fog" => "Foggy",
+        "hail" => "Hail",
+        "lightning" | "lightning-rainy" => "Thunderstorms",
+        "windy" | "windy-variant" => "Windy",
+        _ => "Fair",
+    }
+}
+
+pub(super) fn weather_day_label(idx: usize, date: &str) -> String {
+    if idx == 0 {
+        return "Today".to_string();
+    }
+    if idx == 1 {
+        return "Tomorrow".to_string();
+    }
+    let Some(ymd) = date.get(..10) else {
+        return date.to_string();
+    };
+    let mut parts = ymd.split('-');
+    let (Some(y), Some(m), Some(d)) = (
+        parts.next().and_then(|s| s.parse::<i64>().ok()),
+        parts.next().and_then(|s| s.parse::<i64>().ok()),
+        parts.next().and_then(|s| s.parse::<i64>().ok()),
+    ) else {
+        return date.to_string();
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return date.to_string();
+    }
+    // Howard Hinnant civil-from-days / days-from-civil; 1970-01-01 was Thursday (4).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    WEEKDAYS[(days + 4).rem_euclid(7) as usize].to_string()
+}
+
+pub(super) fn build_quack_weather_view(
+    snap: &quack_agent::WeatherSnapshot,
+    active_moment: Option<&quack_agent::AmbientMoment>,
+) -> QuackWeatherView {
+    let ambient_moment = active_moment.is_some_and(|m| m.app == "weather" && !m.engaged);
+    let condition_label = weather_condition_label(&snap.condition).to_string();
+    let temperature = format!("{}°", snap.temperature.round() as i64);
+    let high_low = match snap.daily.first() {
+        Some(today) => format!(
+            "H: {}°  L: {}°",
+            today.high.round() as i64,
+            today.low.round() as i64
+        ),
+        None => String::new(),
+    };
+    let summary = if snap.summary.trim().is_empty() {
+        snap.build_summary()
+    } else {
+        snap.summary.clone()
+    };
+    let feels_like = snap
+        .feels_like
+        .map_or_else(|| "—".to_string(), |f| format!("{}°", f.round() as i64));
+    let humidity = snap
+        .humidity
+        .map_or_else(|| "—".to_string(), |h| format!("{h}%"));
+    let wind = snap.wind_speed.map_or_else(
+        || "—".to_string(),
+        |w| format!("{} {}", w.round() as i64, snap.wind_unit),
+    );
+    let sun_time = if snap.is_day {
+        snap.sunset.as_deref().or(snap.sunrise.as_deref())
+    } else {
+        snap.sunrise.as_deref().or(snap.sunset.as_deref())
+    };
+    let uv_sun = match (snap.uv_index, sun_time) {
+        (Some(uv), Some(t)) => format!("UV {} · {t}", uv.round() as i64),
+        (Some(uv), None) => format!("UV {}", uv.round() as i64),
+        (None, Some(t)) => t.to_string(),
+        (None, None) => "—".to_string(),
+    };
+    let ambient_hint = if ambient_moment {
+        "Good morning · Tap to explore".to_string()
+    } else {
+        String::new()
+    };
+
+    let hourly = snap
+        .hourly
+        .iter()
+        .take(12)
+        .map(|h| QuackWeatherHourView {
+            time: h.time_label.clone(),
+            kind: h.condition.clone(),
+            temp: format!("{}°", h.temperature.round() as i64),
+            precip: h
+                .precipitation_probability
+                .filter(|&p| p >= 20)
+                .map_or_else(String::new, |p| format!("{p}%")),
+        })
+        .collect();
+
+    let daily_slice: Vec<&quack_agent::DailyForecast> = snap.daily.iter().take(7).collect();
+    let week_min = daily_slice
+        .iter()
+        .map(|d| d.low)
+        .fold(f64::INFINITY, f64::min);
+    let week_max = daily_slice
+        .iter()
+        .map(|d| d.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let span = if week_min.is_finite() && week_max.is_finite() {
+        (week_max - week_min).max(1.0)
+    } else {
+        1.0
+    };
+    let daily = daily_slice
+        .iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let low_frac = if week_min.is_finite() {
+                ((d.low - week_min) / span).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let high_frac = if week_min.is_finite() {
+                (((d.high - week_min) / span) as f32).clamp(low_frac, 1.0)
+            } else {
+                1.0
+            };
+            let show_current_dot = idx == 0 && week_min.is_finite();
+            let current_frac = if show_current_dot {
+                ((snap.temperature - week_min) / span).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            QuackWeatherDayView {
+                day: weather_day_label(idx, &d.date),
+                kind: d.condition.clone(),
+                precip: d
+                    .precipitation_probability
+                    .filter(|&p| p >= 20)
+                    .map_or_else(String::new, |p| format!("{p}%")),
+                low: format!("{}°", d.low.round() as i64),
+                high: format!("{}°", d.high.round() as i64),
+                low_frac,
+                high_frac,
+                show_current_dot,
+                current_frac,
+            }
+        })
+        .collect();
+
+    QuackWeatherView {
+        ready: true,
+        ambient_moment,
+        location: snap.location.clone(),
+        condition_kind: snap.condition.clone(),
+        condition_label,
+        is_day: snap.is_day,
+        temperature,
+        high_low,
+        summary,
+        feels_like,
+        humidity,
+        wind,
+        uv_sun,
+        ambient_hint,
+        hourly,
+        daily,
+    }
+}

@@ -1,0 +1,1819 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Unit and integration tests for `quack_bridge`.
+
+use super::*;
+
+#[cfg(all(test, feature = "fbdev"))]
+mod tests {
+    use super::*;
+    use crate::ui::renderer::{Kind, prepare_fb};
+    use quack_agent::state::HomeEntity;
+
+    struct SlowHome(std::sync::mpsc::SyncSender<()>);
+
+    impl HomeAdapter for SlowHome {
+        fn list_entities(&self) -> Vec<HomeEntity> {
+            let _ = self.0.try_send(());
+            std::thread::sleep(Duration::from_secs(2));
+            Vec::new()
+        }
+
+        fn get_entity(&self, _: &str) -> Option<HomeEntity> {
+            None
+        }
+
+        fn set_entity(&self, _: &str, _: &str, _: &Value) -> Result<HomeEntity, String> {
+            Err("read-only fixture".into())
+        }
+
+        fn activate_scene(&self, _: &str) -> Result<HomeEntity, String> {
+            Err("read-only fixture".into())
+        }
+    }
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(tag: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("quack-wave2-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn config(directory: &Path) -> Config {
+        let mut config = Config::default();
+        config.paths.state_dir = directory.display().to_string();
+        config.audio.backend = "null".into();
+        config
+    }
+
+    #[test]
+    fn sounds_library_projects_only_when_visible_and_changed() {
+        use quack_agent::state::{LocaleConfig, SoundPackEntry};
+        use slint::Model as _;
+
+        let temp = TestDirectory::new("sounds-library-visibility");
+        let config = config(&temp.0);
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let phase = crate::core::Phase::Home;
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+        let ctx = &controller.runtime.ctx;
+        let artwork = temp.0.join("owl.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([32, 64, 96, 255]))
+            .save(&artwork)
+            .unwrap();
+        let mut pack = SoundPackEntry {
+            id: "fixture-owl".into(),
+            subject: "owl".into(),
+            title: "Owl".into(),
+            titles: [("en".into(), "Owl".into()), ("es".into(), "Búho".into())].into(),
+            qualifier: None,
+            generated: false,
+            pinned: false,
+            visual_path: artwork.display().to_string(),
+            images: Vec::new(),
+            takes: Vec::new(),
+        };
+        ctx.sounds.register_pack(pack.clone());
+        let row = || screen.get_sounds_library_packs().iter().find(|r| r.id == "fixture-owl");
+        let open = |app: &str| {
+            let result = controller.invoke_sync(CallerPrincipal::TouchUi, "app.open", json!({"app": app}));
+            assert!(result.ok, "{}", result.output);
+        };
+
+        driver.sync_now(screen);
+        driver.last_sync = Instant::now() - Duration::from_secs(1);
+        driver.poll(screen, phase);
+        assert!(row().is_none(), "Clock refresh projected a hidden Sounds row");
+
+        open("sounds");
+        driver.poll(screen, phase);
+        assert_eq!(screen.get_page(), "sounds-library");
+        assert_eq!(row().unwrap().title, "Owl", "entry must expose the catalog in the same tick");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while row().unwrap().thumb.size().width == 0 && Instant::now() < deadline {
+            driver.poll(screen, phase);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(row().unwrap().thumb.size().width > 0, "decoded thumbnail was not published");
+
+        // A sentinel makes an otherwise invisible rebuild of unchanged rows observable.
+        let model = screen.get_sounds_library_packs();
+        let index = model.iter().position(|r| r.id == "fixture-owl").unwrap();
+        let mut sentinel = row().unwrap();
+        sentinel.title = "Model sentinel".into();
+        model.set_row_data(index, sentinel);
+        driver.last_sync = Instant::now() - Duration::from_secs(1);
+        driver.poll(screen, phase);
+        assert_eq!(row().unwrap().title, "Model sentinel");
+
+        ctx.set_locale(LocaleConfig {
+            ui_language: "es".into(),
+            spoken_languages: vec!["es".into(), "en".into()],
+            follow_spoken_language: true,
+        });
+        pack.pinned = true;
+        ctx.sounds.register_pack(pack.clone());
+        driver.poll(screen, phase);
+        let updated = row().unwrap();
+        assert_eq!(updated.title, "Búho");
+        assert!(updated.subtitle.contains("Owl"));
+        assert!(updated.pinned);
+        assert!(updated.thumb.size().width > 0);
+
+        ctx.sounds.remove_pack(&pack.id);
+        driver.poll(screen, phase);
+        assert!(row().is_none(), "visible removal was not projected");
+
+        open("clock");
+        driver.poll(screen, phase);
+        ctx.sounds.register_pack(pack);
+        driver.last_sync = Instant::now() - Duration::from_secs(1);
+        driver.poll(screen, phase);
+        assert!(row().is_none(), "a hidden install rebuilt the native catalog");
+        open("sounds");
+        driver.poll(screen, phase);
+        assert_eq!(screen.get_page(), "sounds-library");
+        assert_eq!(row().unwrap().title, "Búho");
+    }
+
+    #[test]
+    fn inbound_settings_revision_hides_the_stage_on_the_next_tick() {
+        let temp = TestDirectory::new("stage-revision");
+        let config = config(&temp.0);
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+        prepared.screen.set_character_visible(true);
+
+        // The HTTP endpoint invokes the registry directly, without invoke_sync's dirty flag.
+        controller.runtime.ctx.settings.patch(SettingsPatch {
+            character_visible: Some(false),
+            clock_scale: Some(1.1),
+            ..Default::default()
+        }).unwrap();
+        controller.take_ui_dirty();
+        driver.last_sync = Instant::now();
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(!prepared.screen.get_character_visible());
+    }
+
+    #[test]
+    fn volume_touch_updates_value_without_reprojecting_unrelated_models() {
+        let temp = TestDirectory::new("volume-projection");
+        let config = config(&temp.0);
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+        driver.wire_callbacks(screen);
+        driver.sync_now(screen);
+        controller.take_ui_dirty();
+        let jobs = screen.get_jobs();
+
+        screen.invoke_quack_volume_changed(52);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let settings = loop {
+            let settings = controller.runtime.ctx.settings.get();
+            if settings.volume == 52 {
+                break settings;
+            }
+            assert!(Instant::now() < deadline, "touch update never committed");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        driver.last_sync = Instant::now();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert_eq!(screen.get_volume(), 52);
+        assert_eq!(screen.get_quack_volume(), 52);
+        assert_eq!(screen.get_quack_settings_revision(), settings.revision as i32);
+        assert!(screen.get_quack_settings_can_undo());
+        assert!(jobs == screen.get_jobs(), "volume drag rebuilt job rows");
+        assert!(core_rx.try_iter().any(|event| matches!(
+            event, CoreEvent::Volume(VolumeRequest::Set(52))
+        )));
+
+        // A simultaneous non-volume update must still run the full projection.
+        controller.runtime.ctx.settings.patch(SettingsPatch {
+            volume: Some(53),
+            character_visible: Some(true),
+            ..Default::default()
+        }).unwrap();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert_eq!(screen.get_volume(), 53);
+        assert!(jobs != screen.get_jobs(), "non-volume settings were skipped");
+    }
+
+    #[test]
+    fn ui_tick_stays_under_16_ms_while_home_adapter_is_blocked() {
+        let temp = TestDirectory::new("home");
+        let config = config(&temp.0);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let mut runtime = QuackRuntimeConfig::new(temp.0.clone());
+        runtime.home_adapter = Some(Arc::new(SlowHome(started_tx)));
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(controller, audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        driver.controller.mark_ui_dirty();
+        let start = Instant::now();
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(16),
+            "UI tick took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn duck_visual_precedes_playback_until_voice_drains() {
+        let temp = TestDirectory::new("sound");
+        let config = config(&temp.0);
+        let pack = temp.0.join("packs/duck");
+        std::fs::create_dir_all(&pack).unwrap();
+        image::RgbaImage::from_pixel(32, 20, image::Rgba([255, 221, 55, 255]))
+            .save(pack.join("visual.png"))
+            .unwrap();
+        audio::wav::write_mono(&pack.join("duck-take-1.wav"), 24_000, &vec![0; 12_000])
+            .unwrap();
+
+        let runtime = QuackRuntimeConfig::new(temp.0.clone());
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        controller.voice_speaking.store(true, Ordering::Release);
+        driver.sync_now(&prepared.screen);
+        let result = controller.invoke_sync(
+            CallerPrincipal::FamilyVoice,
+            "sounds.play",
+            json!({ "subject": "duck" }),
+        );
+        assert!(result.ok, "{}", result.output);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (driver.pending_sound.is_none() || !prepared.screen.get_sounds_fullbleed())
+            && Instant::now() < deadline
+        {
+            driver.poll(&prepared.screen, crate::core::Phase::Speaking);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            prepared.screen.get_sounds_fullbleed(),
+            "duck visual is shown during voice"
+        );
+        assert!(driver.pending_sound.is_some());
+        assert!(driver.active_sound_source.is_none());
+
+        controller.voice_speaking.store(false, Ordering::Release);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(
+            driver.active_sound_source.is_none(),
+            "breath gap starts after drain"
+        );
+        driver.sound_quiet_at = Some(Instant::now() - Duration::from_millis(150));
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        let source = driver
+            .active_sound_source
+            .expect("WAV started after the gap");
+        assert!(driver.player.is_active(source));
+    }
+
+    #[test]
+    fn spotify_now_playing_projects_and_clears_without_blocking_ui_thread() {
+        let temp = TestDirectory::new("spotify-ui");
+        let config = config(&temp.0);
+        let runtime = QuackRuntimeConfig::new(temp.0.clone());
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+        assert!(!prepared.screen.get_music_playing());
+
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            quack_agent::music::MusicProviderKind::Spotify,
+            "Spotify",
+            "Instant Crush",
+            "Daft Punk",
+            Some("Random Access Memories".into()),
+            None,
+            true,
+            10_000,
+            Some(337_000),
+            100,
+            quack_agent::music::ClockConfidence::Exact,
+            Some("family_user"),
+        );
+        controller.mark_ui_dirty();
+        let start = Instant::now();
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(start.elapsed() < Duration::from_millis(16));
+        assert!(prepared.screen.get_music_playing());
+        assert_eq!(prepared.screen.get_music_title().as_str(), "Instant Crush");
+        assert_eq!(prepared.screen.get_music_artist().as_str(), "Daft Punk");
+        assert_eq!(
+            prepared.screen.get_music_source().as_str(),
+            "Spotify · family_user"
+        );
+
+        controller.runtime.ctx.music.stop_local();
+        controller.mark_ui_dirty();
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(!prepared.screen.get_music_playing());
+    }
+
+    #[test]
+    fn scene_icon_kind_maps_mdi_and_friendly_keywords() {
+        assert_eq!(scene_icon_kind(Some("mdi:weather-night"), "Anything"), "moon");
+        assert_eq!(scene_icon_kind(Some("mdi:television"), "Relax"), "tv");
+        assert_eq!(scene_icon_kind(None, "Goodnight"), "moon");
+        assert_eq!(scene_icon_kind(None, "Morning Coffee"), "sun");
+        assert_eq!(scene_icon_kind(None, "Movie Night"), "tv");
+        assert_eq!(scene_icon_kind(None, "Workout Lights"), "bulb");
+        assert_eq!(scene_icon_kind(None, "Cool Down AC"), "climate");
+        assert_eq!(scene_icon_kind(None, "Close Blinds"), "blinds");
+        assert_eq!(scene_icon_kind(None, "All Off"), "plug");
+        assert_eq!(scene_icon_kind(None, "Dinner"), "bulb");
+        assert_eq!(scene_icon_kind(None, "Welcome Home"), "sparkle");
+    }
+
+    #[test]
+    fn sound_artwork_preserves_aspect_ratio_with_bounded_pixels() {
+        let temp = TestDirectory::new("sounds-artwork-bounds");
+        let path = temp.0.join("art.png");
+        for (width, height, expected_width, expected_height) in [
+            (2560, 1600, 1280, 800),
+            (1600, 2560, 800, 1280),
+            (640, 400, 640, 400),
+        ] {
+            image::RgbaImage::from_pixel(width, height, image::Rgba([32, 64, 96, 255]))
+                .save(&path)
+                .unwrap();
+            let artwork = decode_pack_image(&path, SOUND_ARTWORK_BOUNDS).unwrap();
+            assert_eq!((artwork.width, artwork.height), (expected_width, expected_height));
+            assert_eq!(artwork.pixels.len(), (expected_width * expected_height * 4) as usize);
+            assert_eq!(&artwork.pixels[..4], &[32, 64, 96, 255]);
+        }
+    }
+
+    #[test]
+    fn sounds_different_keeps_fullbleed_active_without_exit_flash() {
+        let temp = TestDirectory::new("sounds-dice-no-flash");
+        let config = config(&temp.0);
+        let pack = temp.0.join("packs/duck");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(
+            pack.join("pack.toml"),
+            r#"
+schema_version = 2
+id = "duck"
+subject = "duck"
+[titles]
+en = "Duck"
+he = "ברווז"
+ru = "Утка"
+[[images]]
+id = "img-1"
+path = "duck-1.png"
+[[images]]
+id = "img-2"
+path = "duck-2.png"
+[[takes]]
+id = "take-1"
+path = "duck-1.wav"
+[[takes]]
+id = "take-2"
+path = "duck-2.wav"
+"#,
+        )
+        .unwrap();
+        let samples = vec![0; 12_000];
+        audio::wav::write_mono(&pack.join("duck-1.wav"), 24_000, &samples).unwrap();
+        audio::wav::write_mono(&pack.join("duck-2.wav"), 24_000, &samples).unwrap();
+        let make_png = |path: &Path, r: u8| {
+            let file = std::fs::File::create(path).unwrap();
+            let mut enc = png::Encoder::new(file, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut px = vec![0u8; 4 * 4 * 4];
+            for chunk in px.chunks_exact_mut(4) {
+                chunk[0] = r;
+                chunk[1] = 80;
+                chunk[2] = 160;
+                chunk[3] = 255;
+            }
+            writer.write_image_data(&px).unwrap();
+        };
+        make_png(&pack.join("duck-1.png"), 200);
+        make_png(&pack.join("duck-2.png"), 40);
+
+        let mut rt_cfg = QuackRuntimeConfig::new(temp.0.clone());
+        rt_cfg.locale = quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(rt_cfg)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+
+        let play = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "sounds.play",
+            json!({ "subject": "duck" }),
+        );
+        assert!(play.ok, "{}", play.output);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !prepared.screen.get_sounds_fullbleed() && Instant::now() < deadline {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(prepared.screen.get_sounds_fullbleed());
+        let first_path = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .unwrap()
+            .visual_path;
+        assert_eq!(
+            prepared.screen.get_sounds_subtitle().as_str(),
+            "ברווז · Утка"
+        );
+
+        let diff = controller.invoke_sync(CallerPrincipal::TouchUi, "sounds.different", json!({}));
+        assert!(diff.ok, "{}", diff.output);
+        let next_path = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .unwrap()
+            .visual_path;
+        assert_ne!(first_path, next_path);
+
+        // Poll immediately on every tick until the alternate image finishes decoding; full-bleed
+        // MUST stay true throughout (never flashing back to Sounds Library).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            assert!(
+                prepared.screen.get_sounds_fullbleed(),
+                "sounds.different cleared full-bleed overlay before alternate image decoded"
+            );
+            if driver
+                .sound_image
+                .as_ref()
+                .is_some_and(|(p, img)| p == &next_path && img.size().width > 0)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out decoding alternate take");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            prepared.screen.get_sounds_subtitle().as_str(),
+            "ברווז · Утка"
+        );
+    }
+
+    #[test]
+    fn screensaver_decodes_off_ui_thread_sets_frame0_and_suppresses_in_sleep() {
+        use slint::Model as _;
+        let temp = TestDirectory::new("screensaver-ui");
+        let config = config(&temp.0);
+        let mut runtime = QuackRuntimeConfig::new(temp.0.clone());
+        runtime.screensaver_demo_fixtures = true;
+        runtime.screensaver_cache_dir = Some(temp.0.join("photos-cache"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.wire_callbacks(&prepared.screen);
+        driver.sync_now(&prepared.screen);
+
+        assert!(!prepared.screen.get_quack_screensaver_active());
+        assert_eq!(prepared.screen.get_quack_screensaver_albums().row_count(), 2);
+
+        // Start screensaver via tool; Frame 0 must arrive with decoded pixels under <16ms tick.
+        let res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "screensaver.start",
+            json!({}),
+        );
+        assert!(res.ok, "{}", res.output);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !prepared.screen.get_quack_screensaver_active() && Instant::now() < deadline {
+            let tick_start = Instant::now();
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            let elapsed = tick_start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(16),
+                "UI poll exceeded 16 ms budget ({elapsed:?})"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(prepared.screen.get_quack_screensaver_active());
+        assert!(
+            prepared.screen.get_quack_screensaver_slot_a().image.size().width > 0,
+            "Frame 0 must already have decoded pixels on slot_a"
+        );
+
+        // Sleep Focus immediately suppresses and stops the screensaver.
+        let sleep_res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "sleep" }),
+        );
+        assert!(sleep_res.ok, "{}", sleep_res.output);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(!prepared.screen.get_quack_screensaver_active());
+
+        // Verify Setup overlay and Settings Screen Saver card are reachable in qa.ui_tree.
+        #[cfg(feature = "qa")]
+        {
+            let off_res = controller.invoke_sync(
+                CallerPrincipal::TouchUi,
+                "focus.set",
+                json!({ "mode": "off" }),
+            );
+            assert!(off_res.ok, "{}", off_res.output);
+            Screen::set_still(&prepared.screen, true);
+            Screen::set_page(&prepared.screen, "quack-settings");
+            let _ = prepared.screen.window().take_snapshot();
+            let (settings_tree, _) = prepared.screen.qa_ui_tree();
+            let has_card = settings_tree["elements"].as_array().unwrap().iter().any(|el| {
+                el["label"].as_str() == Some("SCREEN SAVER")
+                    || el["id"].as_str().is_some_and(|id| id.contains("screensaver-card-touch"))
+            });
+            assert!(has_card, "Settings Screen Saver card missing from qa.ui_tree: {settings_tree}");
+
+            prepared.screen.set_screensaver_setup_open(true);
+            let _ = prepared.screen.window().take_snapshot();
+            let (setup_tree, _) = prepared.screen.qa_ui_tree();
+            let has_preview = setup_tree["elements"].as_array().unwrap().iter().any(|el| {
+                el["id"].as_str().is_some_and(|id| id.contains("preview-touch"))
+            });
+            let has_add_icloud = setup_tree["elements"].as_array().unwrap().iter().any(|el| {
+                el["id"].as_str().is_some_and(|id| id.contains("add-touch"))
+            });
+            assert!(has_preview && has_add_icloud, "Setup overlay controls missing from qa.ui_tree: {setup_tree}");
+        }
+    }
+
+    #[test]
+    fn photos_app_open_manual_scrub_320ms_and_hide_undo_toast_work() {
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+
+        // 1. With 0 photos configured, app.open("photos") opens Setup overlay cleanly.
+        {
+            let temp = TestDirectory::new("photos-empty");
+            let config = config(&temp.0);
+            let mut runtime = QuackRuntimeConfig::new(temp.0.clone());
+            runtime.screensaver_demo_fixtures = false;
+            runtime.screensaver_cache_dir = Some(temp.0.join("photos-cache"));
+            let controller =
+                QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+            let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+            let (core_tx, _) = std::sync::mpsc::channel();
+            let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+            driver.wire_callbacks(&prepared.screen);
+            driver.sync_now(&prepared.screen);
+
+            Screen::set_page(&prepared.screen, "apps");
+            let res = controller.invoke_sync(
+                CallerPrincipal::TouchUi,
+                "app.open",
+                json!({ "app": "photos" }),
+            );
+            assert!(res.ok, "{}", res.output);
+            assert_eq!(res.output["screensaver_started"], false);
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            assert_eq!(prepared.screen.get_page().as_str(), "home");
+            assert!(prepared.screen.get_quack_screensaver_setup_open());
+            assert!(!prepared.screen.get_quack_screensaver_active());
+        }
+
+        // Reset shared Slint screen state before part 2.
+        prepared.screen.set_screensaver_setup_open(false);
+        prepared.screen.set_screensaver_active(false);
+        Screen::set_page(&prepared.screen, "home");
+
+        // 2. With demo photos, app.open("photos") starts screensaver, manual scrub uses 320ms,
+        //    and hide/undo-hide drives hidden_count + toast state.
+        let temp = TestDirectory::new("photos-active");
+        let config = config(&temp.0);
+        let mut runtime = QuackRuntimeConfig::new(temp.0.clone());
+        runtime.screensaver_demo_fixtures = true;
+        runtime.screensaver_cache_dir = Some(temp.0.join("photos-cache"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.wire_callbacks(&prepared.screen);
+        driver.sync_now(&prepared.screen);
+
+        Screen::set_page(&prepared.screen, "apps");
+        let res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "app.open",
+            json!({ "app": "photos" }),
+        );
+        assert!(res.ok, "{}", res.output);
+        assert_eq!(res.output["screensaver_started"], true);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !prepared.screen.get_quack_screensaver_active() && Instant::now() < deadline {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(prepared.screen.get_quack_screensaver_active());
+        assert_eq!(prepared.screen.get_page().as_str(), "home");
+
+        let gen0 = prepared.screen.get_quack_screensaver_slide_gen();
+        prepared.screen.invoke_quack_screensaver_next();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while prepared.screen.get_quack_screensaver_slide_gen() == gen0 && Instant::now() < deadline {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(prepared.screen.get_quack_screensaver_slide_gen() > gen0);
+        assert_eq!(prepared.screen.get_quack_screensaver_transition_ms(), 320);
+
+        let gen1 = prepared.screen.get_quack_screensaver_slide_gen();
+        prepared.screen.invoke_quack_screensaver_hide_current();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (prepared.screen.get_quack_screensaver_hidden_count() != 1
+            || prepared.screen.get_quack_screensaver_slide_gen() == gen1)
+            && Instant::now() < deadline
+        {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(prepared.screen.get_quack_screensaver_hidden_count(), 1);
+        assert_eq!(
+            prepared.screen.get_quack_screensaver_toast().as_str(),
+            "Photo hidden"
+        );
+        assert!(prepared.screen.get_quack_screensaver_toast_undoable());
+        assert_eq!(prepared.screen.get_quack_screensaver_transition_ms(), 320);
+
+        prepared.screen.invoke_quack_screensaver_undo_hide();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while prepared.screen.get_quack_screensaver_hidden_count() != 0 && Instant::now() < deadline
+        {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(prepared.screen.get_quack_screensaver_hidden_count(), 0);
+        assert_eq!(
+            prepared.screen.get_quack_screensaver_toast().as_str(),
+            "Photo restored"
+        );
+        assert!(!prepared.screen.get_quack_screensaver_toast_undoable());
+    }
+
+    #[test]
+    fn decode_image_bytes_rejects_oversized_png_ihdr_without_allocating() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let crc = crc32fast::hash(&ihdr);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc.to_be_bytes());
+        let idat = [b'I', b'D', b'A', b'T', 0x78, 0x9C];
+        let idat_crc = crc32fast::hash(&idat);
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&idat);
+        png.extend_from_slice(&idat_crc.to_be_bytes());
+        let iend_crc = crc32fast::hash(b"IEND");
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&iend_crc.to_be_bytes());
+
+        assert!(super::decode_image_bytes(&png, None).is_none());
+        assert!(super::decode_image_bytes(&png, Some((320, 320))).is_none());
+
+        // Valid small PNG still decodes cleanly.
+        let mut valid_png = Vec::new();
+        let small = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        {
+            use image::ImageEncoder;
+            image::codecs::png::PngEncoder::new(&mut valid_png)
+                .write_image(small.as_raw(), 2, 2, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+        let decoded = super::decode_image_bytes(&valid_png, None).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+    }
+
+    #[test]
+    fn family_link_clock_glance_note_dismiss_linked_count_and_sleep_suppression() {
+        use quack_agent::{AcceptInviteRequest, FamilyEventInput, FamilyEventKind, LinkScope};
+
+        assert_eq!(super::utc_rfc3339_from_unix(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            super::utc_rfc3339_from_unix(1_709_251_199),
+            "2024-02-29T23:59:59Z"
+        );
+
+        let temp = TestDirectory::new("family-link-glance");
+        let mut cfg = config(&temp.0);
+        cfg.quack.companion_name = "Kitchen".into();
+        let rt_cfg = super::build_runtime_config(&cfg, Path::new("")).unwrap();
+        assert_eq!(rt_cfg.unit_name.as_deref(), Some("Kitchen"));
+        assert_eq!(rt_cfg.allow_loopback_link_http, cfg!(feature = "qa"));
+
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.wire_callbacks(screen);
+
+        let fl = &controller.runtime.ctx.family_link;
+        assert_eq!(fl.unit_name(), "Kitchen");
+
+        // Link one peer unit and receive a calm note.
+        let invite = fl.create_invite(LinkScope::SameHome, Some(300), None).unwrap();
+        let accepted = fl
+            .accept_invite(AcceptInviteRequest {
+                code: invite.code,
+                peer_unit_id: "unit-living-room".into(),
+                peer_name: "Living Room".into(),
+                peer_url: None,
+                return_token: None,
+                scope: Some(LinkScope::SameHome),
+            })
+            .unwrap();
+        let peer = fl.authenticate_peer_token(&accepted.peer_token).unwrap();
+        fl.receive_peer_note(&peer, "Dinner at 7", None, Some(12))
+            .unwrap();
+
+        driver.sync_now(screen);
+        assert_eq!(screen.get_quack_companion_linked_count(), 1);
+        assert!(screen.get_calendar_glance_shown());
+        assert_eq!(screen.get_calendar_glance_kind().as_str(), "note");
+        assert_eq!(screen.get_calendar_glance_title().as_str(), "Dinner at 7");
+        assert_eq!(screen.get_calendar_glance_when().as_str(), "From Living Room");
+
+        #[cfg(feature = "qa")]
+        {
+            let snap = driver.qa_snapshot(screen);
+            assert_eq!(snap["calendar_glance_shown"], true);
+            assert_eq!(snap["calendar_glance_kind"], "note");
+            assert_eq!(snap["calendar_glance_title"], "Dinner at 7");
+            assert_eq!(snap["calendar_glance_when"], "From Living Room");
+            assert_eq!(snap["companion_linked_count"], 1);
+        }
+
+        // Tap-to-dismiss clears the note and refreshes UI on next poll.
+        screen.invoke_calendar_glance_dismissed();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(!screen.get_calendar_glance_shown());
+
+        // A celebration scheduled for today's UTC month/day renders with kind == "celebration",
+        // and FocusMode::Sleep suppresses it completely.
+        let rfc3339 = super::utc_rfc3339_from_unix(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64,
+        );
+        let month: u8 = rfc3339[5..7].parse().unwrap();
+        let day: u8 = rfc3339[8..10].parse().unwrap();
+        fl.add_or_update_event(FamilyEventInput {
+            id: Some("family-anniversary".into()),
+            title: "Family Anniversary".into(),
+            kind: FamilyEventKind::Anniversary,
+            month,
+            day,
+            year: Some(2020),
+            recurring_yearly: Some(true),
+            person: None,
+            share_with_linked: Some(false),
+        })
+        .unwrap();
+
+        controller.mark_ui_dirty();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(screen.get_calendar_glance_shown());
+        assert_eq!(screen.get_calendar_glance_kind().as_str(), "celebration");
+        assert_eq!(screen.get_calendar_glance_when().as_str(), "Today");
+
+        let res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "sleep" }),
+        );
+        assert!(res.ok, "{}", res.output);
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(!screen.get_calendar_glance_shown());
+    }
+
+    #[test]
+    fn canvas_ui_projects_play_library_choice_quiz_audiotap_and_sleep_suppression() {
+        use slint::Model as _;
+
+        let temp = TestDirectory::new("canvas-ui-stage");
+        let config = config(&temp.0);
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let player = audio.player();
+        player.set_silent_tap(true, 48_000 * 10);
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), player.clone(), core_tx);
+        driver.wire_callbacks(screen);
+        driver.sync_now(screen);
+
+        // 1. Navigate to Play Library and verify Tier-0 games are projected.
+        Screen::set_page(screen, "play");
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(
+            screen.get_quack_play_cards().row_count() >= 3,
+            "expected built-in Play Library cards, got {}",
+            screen.get_quack_play_cards().row_count()
+        );
+
+        // 2. Open built-in choice_quiz pack via Slint callback and verify CanvasStage projection.
+        screen.invoke_quack_play_open_pack("builtin-guess-sound".into());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !screen.get_quack_canvas_active() && Instant::now() < deadline {
+            driver.poll(screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(screen.get_quack_canvas_active());
+        assert_eq!(screen.get_quack_canvas_template_kind().as_str(), "choice_quiz");
+        assert!(!driver.canvas.wpe_active());
+
+        // 3. Touch-select the correct answer and verify score advance + silent AudioTap SFX.
+        player.clear_tap();
+        let snap0 = controller.runtime().ctx.canvas.snapshot();
+        let round0_id = snap0.round_id;
+        let correct_id = match snap0.payload.as_ref().unwrap() {
+            quack_agent::canvas_templates::FastPackPayload::ChoiceQuiz(q) => {
+                q.rounds[snap0.round_index as usize].correct_choice_id.clone()
+            }
+            _ => unreachable!(),
+        };
+        screen.invoke_quack_canvas_interact("select_answer".into(), correct_id.into());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (controller.runtime().ctx.canvas.snapshot().round_id == round0_id
+            || player.tap_snapshot().nonzero_frames == 0)
+            && Instant::now() < deadline
+        {
+            driver.poll(screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(screen.get_quack_canvas_score() >= 1);
+        let tap = player.tap_snapshot();
+        assert!(tap.silent_gate_active, "AudioTap must remain 0 dB silent");
+        assert!(tap.nonzero_frames > 0, "SFX must reach AudioTap: {tap:?}");
+
+        // 4. Engaging FocusMode::Sleep immediately closes Canvas and keeps WPE inactive.
+        let sleep_res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "sleep" }),
+        );
+        assert!(sleep_res.ok, "{}", sleep_res.output);
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(!screen.get_quack_canvas_active());
+        assert!(!controller.runtime().ctx.canvas.snapshot().active);
+        assert!(!driver.canvas.wpe_active());
+    }
+}
+
+#[cfg(test)]
+mod qa_path_tests {
+    use super::*;
+
+    struct ScratchDir(PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validate_qa_output_path_accepts_trusted_roots_and_rejects_escapes() {
+        let base = std::env::temp_dir().join(format!("quack-qa-path-test-{}", std::process::id()));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _guard = ScratchDir(base.clone());
+
+        let tap_wav = std::env::temp_dir().join("quack-qa-duck-tap.wav");
+        assert!(validate_qa_output_path(&tap_wav, &state_dir).is_ok());
+        if std::env::temp_dir() == Path::new("/tmp") {
+            assert!(validate_qa_output_path(Path::new("/tmp/quack-qa-duck-tap.wav"), &state_dir).is_ok());
+        }
+        assert!(validate_qa_output_path(&state_dir.join("shot.png"), &state_dir).is_ok());
+
+        assert!(validate_qa_output_path(Path::new("/etc/passwd"), &state_dir).is_err());
+        assert!(validate_qa_output_path(Path::new("/tmp/../etc/passwd"), &state_dir).is_err());
+        assert!(validate_qa_output_path(Path::new("relative.png"), &state_dir).is_err());
+        assert!(validate_qa_output_path(Path::new(""), &state_dir).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_in_tmp = base.join("etc-link");
+            std::os::unix::fs::symlink("/etc", &link_in_tmp).unwrap();
+            assert!(validate_qa_output_path(&link_in_tmp, &state_dir).is_err());
+            assert!(validate_qa_output_path(&link_in_tmp.join("passwd"), &state_dir).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod voice_canvas_tests {
+    use super::*;
+    use quack_agent::state::HomeEntity;
+    use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "quack-voice-canvas-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_config(dir: &Path) -> Config {
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        cfg
+    }
+
+    struct RecordingMockVoiceSession {
+        input: std::sync::Mutex<Option<mpsc::UnboundedSender<VoiceEvent>>>,
+        events: AsyncMutex<mpsc::UnboundedReceiver<VoiceEvent>>,
+        tool_responses: std::sync::Mutex<Vec<(String, String, Value)>>,
+        sent_texts: std::sync::Mutex<Vec<String>>,
+        sent_pcm_chunks: std::sync::Mutex<Vec<Vec<u8>>>,
+        closed: AtomicBool,
+    }
+
+    impl RecordingMockVoiceSession {
+        fn new() -> Self {
+            let (tx, rx) = mpsc::unbounded_channel();
+            Self {
+                input: std::sync::Mutex::new(Some(tx)),
+                events: AsyncMutex::new(rx),
+                tool_responses: std::sync::Mutex::default(),
+                sent_texts: std::sync::Mutex::default(),
+                sent_pcm_chunks: std::sync::Mutex::default(),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn push(&self, evt: VoiceEvent) {
+            if let Some(tx) = self.input.lock().unwrap().as_ref() {
+                let _ = tx.send(evt);
+            }
+        }
+
+        fn close_stream(&self) {
+            self.input.lock().unwrap().take();
+        }
+
+        fn tool_responses(&self) -> Vec<(String, String, Value)> {
+            self.tool_responses.lock().unwrap().clone()
+        }
+
+        fn sent_texts(&self) -> Vec<String> {
+            self.sent_texts.lock().unwrap().clone()
+        }
+
+        fn sent_pcm_chunks(&self) -> Vec<Vec<u8>> {
+            self.sent_pcm_chunks.lock().unwrap().clone()
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::Acquire)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VoiceSession for RecordingMockVoiceSession {
+        fn backend_name(&self) -> &'static str {
+            "recording-mock"
+        }
+        async fn send_pcm16_16k(&self, pcm: &[u8]) -> Result<(), String> {
+            self.sent_pcm_chunks.lock().unwrap().push(pcm.to_vec());
+            Ok(())
+        }
+        async fn commit_audio(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_text(&self, text: &str) -> Result<(), String> {
+            self.sent_texts.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        async fn send_tool_response(
+            &self,
+            call_id: &str,
+            name: &str,
+            response: Value,
+        ) -> Result<(), String> {
+            self.tool_responses
+                .lock()
+                .unwrap()
+                .push((call_id.to_string(), name.to_string(), response));
+            Ok(())
+        }
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+            let mut rx = self.events.lock().await;
+            Ok(tokio::time::timeout(timeout, rx.recv())
+                .await
+                .ok()
+                .flatten())
+        }
+        async fn close(&self) -> Result<(), String> {
+            self.closed.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    struct DelayedHomeAdapter {
+        started_tx: std::sync::mpsc::SyncSender<()>,
+        delay: Duration,
+    }
+
+    impl HomeAdapter for DelayedHomeAdapter {
+        fn list_entities(&self) -> Vec<HomeEntity> {
+            let _ = self.started_tx.try_send(());
+            std::thread::sleep(self.delay);
+            vec![HomeEntity {
+                entity_id: "light.kitchen".into(),
+                domain: "light".into(),
+                friendly_name: "Kitchen".into(),
+                device_class: String::new(),
+                state: "on".into(),
+                attributes: json!({}),
+            }]
+        }
+        fn get_entity(&self, _: &str) -> Option<HomeEntity> {
+            None
+        }
+        fn set_entity(&self, _: &str, _: &str, _: &Value) -> Result<HomeEntity, String> {
+            Err("unused".into())
+        }
+        fn activate_scene(&self, _: &str) -> Result<HomeEntity, String> {
+            Err("unused".into())
+        }
+    }
+
+    #[test]
+    fn direct_voice_turn_executes_canvas_show_and_home_control_via_facade() {
+        let dir = TestDir::new("direct-facade");
+        let cfg = test_config(&dir.0);
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.0.clone());
+        rt_cfg.home_adapter = Some(Arc::new(
+            quack_agent::state::MockHomeAdapter::sample_household(),
+        ));
+        let controller = QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let session = RecordingMockVoiceSession::new();
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-canvas".into(),
+            name: "canvas_show".into(),
+            arguments: json!({ "pack_id": "builtin-guess-sound" }),
+        });
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-home".into(),
+            name: "home_control".into(),
+            arguments: json!({
+                "action": "set",
+                "entity_id": "light.kitchen",
+                "command": "on",
+                "confirmed": true
+            }),
+        });
+        session.push(VoiceEvent::GoAway { time_left_ms: Some(1500) });
+        session.push(VoiceEvent::ToolCallCancelled(vec!["unused".into()]));
+        session.push(VoiceEvent::OutputTranscript("Opening Guess the Sound!".into()));
+        session.push(VoiceEvent::TurnComplete);
+
+        let outcome = controller
+            .run_direct_voice_turn(&session, "Play guess the sound", None)
+            .unwrap();
+        assert_eq!(outcome.tool_calls.len(), 2);
+        assert!(outcome.tool_calls[0].ok);
+        assert_eq!(outcome.tool_calls[0].tool, "canvas.show");
+        assert!(outcome.tool_calls[1].ok);
+        assert_eq!(outcome.tool_calls[1].tool, "home.set");
+        assert!(controller.runtime().ctx.canvas.snapshot().active);
+        assert_eq!(session.tool_responses().len(), 2);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_turn_facade_and_tool_call_cancelled_abort_without_stale_response() {
+        let dir = TestDir::new("live-cancel");
+        let cfg = test_config(&dir.0);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.0.clone());
+        rt_cfg.home_adapter = Some(Arc::new(DelayedHomeAdapter {
+            started_tx,
+            delay: Duration::from_millis(350),
+        }));
+        let controller = QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        session.push(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, None)
+            .unwrap();
+
+        // Dispatch slow home_control call, wait until it enters DelayedHomeAdapter, then cancel it.
+        session.push(VoiceEvent::ToolCall {
+            call_id: "cancel-me".into(),
+            name: "home_control".into(),
+            arguments: json!({ "action": "list" }),
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow home_control call never started");
+        session.push(VoiceEvent::ToolCallCancelled(vec!["cancel-me".into()]));
+
+        // Concurrently dispatch canvas_show via facade while the cancelled call finishes sleeping.
+        session.push(VoiceEvent::ToolCall {
+            call_id: "keep-canvas".into(),
+            name: "canvas_show".into(),
+            arguments: json!({ "pack_id": "builtin-guess-sound" }),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session
+            .tool_responses()
+            .iter()
+            .any(|(id, _, _)| id == "keep-canvas")
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Wait past DelayedHomeAdapter's sleep so any stale response bug would have surfaced.
+        std::thread::sleep(Duration::from_millis(420));
+        session.push(VoiceEvent::TurnComplete);
+        session.close_stream();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceDone { ok: true, .. })) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let responses = session.tool_responses();
+        assert!(
+            responses.iter().any(|(id, name, _)| id == "keep-canvas" && name == "canvas_show"),
+            "expected keep-canvas response, got: {responses:?}"
+        );
+        assert!(
+            !responses.iter().any(|(id, _, _)| id == "cancel-me"),
+            "cancelled tool call sent a stale response: {responses:?}"
+        );
+        assert!(controller.runtime().ctx.canvas.snapshot().active);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_turn_delivers_voice_inbox_when_idle_and_suppresses_in_sleep() {
+        let dir = TestDir::new("live-inbox");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::ResumeToken("resume-handle-42".into()));
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, None)
+            .unwrap();
+
+        let turn_id = controller.runtime().ctx.sessions.current_turn_id();
+
+        // Wait until live turn loop has subscribed to jobs and processed SessionReady/ResumeToken.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while controller.runtime().ctx.sessions.resume_token().as_deref() != Some("resume-handle-42")
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Enter active thinking state so WHEN_IDLE holds both updates until TurnComplete.
+        session.push(VoiceEvent::InputTranscriptComplete(Some("check".into())));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceThinking)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Emit a JobEvent::Ready -> job_inbox_task -> VoiceInbox -> held until TurnComplete.
+        let _cancel = controller.runtime().ctx.jobs.register(
+            "job-canvas-1",
+            "canvas.generate",
+            "Space Quiz",
+            "Building",
+            0.2,
+            turn_id,
+        );
+        controller
+            .runtime()
+            .ctx
+            .jobs
+            .mark_ready("job-canvas-1", "Space Quiz");
+
+        // Also queue a CanvasPrompt into VoiceInbox directly (wait >350ms debounce before TurnComplete).
+        controller.runtime().ctx.voice_inbox.push_canvas_prompt(
+            "sess-1",
+            2,
+            "Mars tapped",
+            json!({ "choice": "mars" }),
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            session.sent_texts().is_empty(),
+            "WHEN_IDLE must not interrupt an active turn: {:?}",
+            session.sent_texts()
+        );
+
+        session.push(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.sent_texts().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let texts = session.sent_texts();
+        assert_eq!(texts.len(), 1, "expected [System Update] injection: {texts:?}");
+        assert!(texts[0].contains("[System Update]"), "{texts:?}");
+        assert!(texts[0].contains("Space Quiz"), "{texts:?}");
+        assert!(texts[0].contains("Mars tapped"), "{texts:?}");
+
+        // Now engage FocusMode::Sleep and verify queued updates are suppressed & cleared.
+        let sleep_res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "sleep" }),
+        );
+        assert!(sleep_res.ok, "{}", sleep_res.output);
+        let _cancel2 = controller.runtime().ctx.jobs.register(
+            "job-canvas-2",
+            "canvas.generate",
+            "Quiet Story",
+            "Building",
+            0.2,
+            turn_id,
+        );
+        controller
+            .runtime()
+            .ctx
+            .jobs
+            .mark_ready("job-canvas-2", "Quiet Story");
+        std::thread::sleep(Duration::from_millis(80));
+        session.push(VoiceEvent::TurnComplete);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            session.sent_texts().len(),
+            1,
+            "Sleep focus must suppress VoiceInbox delivery"
+        );
+        assert_eq!(controller.runtime().ctx.voice_inbox.pending_count(), 0);
+
+        // Clean EOF preserves the session resume token for the next turn.
+        session.close_stream();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceDone { ok: true, .. })) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("resume-handle-42"),
+            "clean turn EOF must preserve resume token"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_turn_buffers_oneshot_until_session_ready_and_coalesces_backlog() {
+        let dir = TestDir::new("live-oneshot-burst");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        // Push 200 × 20 ms = 4.0 s of one-shot audio (well above the old 64-frame cap) BEFORE
+        // `SessionReady` arrives. Zero frames must be dropped and zero sent before setupComplete.
+        let frame = vec![42i16; audio::FRAME_SAMPLES];
+        for _ in 0..200 {
+            handle.push_pcm(&frame);
+        }
+        assert_eq!(handle.dropped_pcm_frames(), 0);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            session.sent_pcm_chunks().is_empty(),
+            "no realtimeInput audio may be sent before SessionReady"
+        );
+
+        // Now deliver SessionReady: backlog must flush in coalesced bursts with zero byte loss.
+        session.push(VoiceEvent::SessionReady);
+        let expected_bytes = 200 * audio::FRAME_SAMPLES * 2;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let total: usize = session.sent_pcm_chunks().iter().map(Vec::len).sum();
+            if total >= expected_bytes {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let chunks = session.sent_pcm_chunks();
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(total, expected_bytes, "every one-shot PCM byte must arrive");
+        assert!(
+            chunks.len() <= 20,
+            "200 queued frames must coalesce into <=20 bursts, got {}",
+            chunks.len()
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_turn_interrupted_flushes_audio_and_keeps_session_open_for_barge_in_reply() {
+        let dir = TestDir::new("live-barge-in-duplex");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::OutputTranscript("Let me tell you a long story...".into()));
+        session.push(VoiceEvent::AudioPcm24k(vec![0u8; 24_000 * 2]));
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, None)
+            .unwrap();
+
+        let turn_before = controller.runtime().ctx.sessions.current_turn_id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_speaking = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceSpeaking)) {
+                saw_speaking = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_speaking, "expected QuackVoiceSpeaking");
+
+        // User talks over Quack -> Gemini emits Interrupted. Session must stay open, advance
+        // turn fencing, resume listening, and cleanly serve the next reply on the same socket.
+        session.push(VoiceEvent::Interrupted);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_resume = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceResumeListening)) {
+                saw_resume = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_resume, "Interrupted must resume listening rather than closing the session");
+        assert!(!session.is_closed(), "session must stay alive after Interrupted");
+        assert!(controller.runtime().ctx.sessions.current_turn_id() > turn_before);
+
+        // Follow-up reply arrives on the same live WebSocket and finishes cleanly.
+        session.push(VoiceEvent::OutputTranscript("Timer set for 5 minutes.".into()));
+        session.push(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_followup_resume = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceResumeListening)) {
+                saw_followup_resume = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_followup_resume, "follow-up turn after barge-in must complete on same session");
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_finish_idle_and_go_away_preserve_resume_token_while_cancel_clears_it() {
+        let dir = TestDir::new("live-idle-resume");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+
+        // 1. Quiet idle timeout (`finish_idle`) preserves resume token.
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::ResumeToken("keep-me-idle".into()));
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while controller.runtime().ctx.sessions.resume_token().as_deref() != Some("keep-me-idle")
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        handle.finish_idle(&controller);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.is_closed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("keep-me-idle"),
+            "finish_idle must preserve resume token for follow-up wakes"
+        );
+
+        // 2. GoAway rotates cleanly at TurnComplete while preserving resume token.
+        let (core_tx2, core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(RecordingMockVoiceSession::new());
+        session2.push(VoiceEvent::SessionReady);
+        session2.push(VoiceEvent::ResumeToken("rotate-handle-99".into()));
+        session2.push(VoiceEvent::GoAway { time_left_ms: Some(15_000) });
+        session2.push(VoiceEvent::TurnComplete);
+        controller.inject_qa_voice(session2.clone());
+        let _handle2 = controller
+            .start_live_voice_turn(audio.player(), core_tx2, ui_tx2, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut done_ok = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx2.try_recv(), Ok(CoreEvent::QuackVoiceDone { ok: true, .. })) {
+                done_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done_ok, "GoAway must rotate cleanly at TurnComplete");
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("rotate-handle-99")
+        );
+
+        // 3. Explicit cancel clears resume token.
+        let (core_tx3, _core_rx3) = std::sync::mpsc::channel();
+        let (ui_tx3, _ui_rx3) = std::sync::mpsc::channel();
+        let session3 = Arc::new(RecordingMockVoiceSession::new());
+        session3.push(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session3.clone());
+        let handle3 = controller
+            .start_live_voice_turn(audio.player(), core_tx3, ui_tx3, None)
+            .unwrap();
+        handle3.cancel(&controller);
+        assert!(controller.runtime().ctx.sessions.resume_token().is_none());
+    }
+}
+
+#[cfg(test)]
+mod startup_welcome_tests {
+    use super::*;
+
+    #[test]
+    fn startup_chime_decodes_and_builds_normalized_60hz_rms_envelope() {
+        let (clip, rms_bins) =
+            decode_startup_chime().expect("embedded startup chime WAV must decode");
+        let duration_secs = clip.samples.len() as f32 / audio::OUTPUT_RATE as f32;
+        assert!(
+            (1.0..=2.5).contains(&duration_secs),
+            "unexpected chime duration: {duration_secs:.3} s"
+        );
+        assert!(
+            rms_bins.len() >= 60,
+            "expected >= 60 RMS bins at 60 Hz, got {}",
+            rms_bins.len()
+        );
+        let peak = rms_bins.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            peak > 0.7 && peak <= 1.0,
+            "expected normalized RMS peak in (0.7, 1.0], got {peak:.3}"
+        );
+        let tail = *rms_bins.last().expect("non-empty RMS bins");
+        assert!(
+            tail < 0.35,
+            "expected chime tail to decay below 0.35, got {tail:.3}"
+        );
+    }
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn startup_welcome_honors_allow_flag_sleep_focus_and_tap_dismiss() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+
+        let base = std::env::temp_dir().join(format!(
+            "quack-startup-welcome-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut config = Config::default();
+        config.paths.state_dir = base.display().to_string();
+        config.audio.backend = "null".into();
+
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let phase = crate::core::Phase::Home;
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+        driver.wire_callbacks(screen);
+        driver.sync_now(screen);
+
+        // 1. Disallowed animation returns false and leaves state empty.
+        assert!(!driver.begin_startup_welcome(screen, false));
+        assert!(driver.startup_welcome.is_none());
+
+        // 2. Allowed with FocusMode::Off starts welcome and plays chime (unless QUACK_SILENT_STARTUP is set).
+        let focus_off = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "off" }),
+        );
+        assert!(focus_off.ok, "{}", focus_off.output);
+        let vol_res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "settings.patch",
+            json!({ "volume": 60 }),
+        );
+        assert!(vol_res.ok, "{}", vol_res.output);
+        assert!(driver.begin_startup_welcome(screen, true));
+        assert!(driver.startup_welcome.is_some());
+        if !startup_audio_silenced() {
+            assert!(
+                driver
+                    .startup_welcome
+                    .as_ref()
+                    .and_then(|s| s.source)
+                    .is_some(),
+                "FocusMode::Off with volume > 0 must start chime playback"
+            );
+        }
+
+        driver.poll(screen, phase);
+        assert!(driver.startup_welcome.is_some());
+
+        // Simulating tap-dismiss clears startup_welcome on next poll.
+        driver.startup_dismissed.store(true, Ordering::Release);
+        driver.poll(screen, phase);
+        assert!(driver.startup_welcome.is_none());
+
+        // 3. FocusMode::Sleep suppresses startup welcome entirely.
+        let sleep_res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "sleep" }),
+        );
+        assert!(sleep_res.ok, "{}", sleep_res.output);
+        assert!(!driver.begin_startup_welcome(screen, true));
+        assert!(driver.startup_welcome.is_none());
+
+        // 4. FocusMode::DoNotDisturb runs visual welcome silently (source is None).
+        let dnd_res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "focus.set",
+            json!({ "mode": "dnd" }),
+        );
+        assert!(dnd_res.ok, "{}", dnd_res.output);
+        assert!(driver.begin_startup_welcome(screen, true));
+        assert!(driver.startup_welcome.is_some());
+        assert!(
+            driver
+                .startup_welcome
+                .as_ref()
+                .and_then(|s| s.source)
+                .is_none(),
+            "FocusMode::DoNotDisturb must keep startup chime silent"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod wave2_bridge_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn crafted_png_header(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn ui_dirty_wake_coalesces_until_drained() {
+        let base = std::env::temp_dir().join(format!(
+            "quack-ui-dirty-wake-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut config = Config::default();
+        config.paths.state_dir = base.display().to_string();
+        let runtime = QuackRuntimeConfig::new(base.clone());
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+
+        assert!(controller.take_ui_dirty());
+        assert!(!controller.take_ui_dirty());
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        controller.set_ui_wake_callback(Box::new(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+        assert_eq!(wakes.load(Ordering::Acquire), 0);
+
+        for _ in 0..10 {
+            controller.mark_ui_dirty();
+        }
+        assert_eq!(
+            wakes.load(Ordering::Acquire),
+            1,
+            "rapid mark_ui_dirty calls must coalesce into a single wake until drained"
+        );
+
+        assert!(controller.take_ui_dirty());
+        assert!(!controller.take_ui_dirty());
+
+        controller.mark_ui_dirty();
+        controller.mark_ui_dirty();
+        assert_eq!(
+            wakes.load(Ordering::Acquire),
+            2,
+            "take_ui_dirty must re-arm the wake coalescer"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decode_pack_image_reads_once_and_enforces_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "quack-decode-pack-image-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid image larger than target bounds is downscaled cleanly.
+        let valid_path = dir.join("valid.png");
+        image::RgbaImage::from_pixel(600, 400, image::Rgba([20, 40, 80, 255]))
+            .save(&valid_path)
+            .unwrap();
+        let decoded = decode_pack_image(&valid_path, (300, 188)).expect("valid image decodes");
+        assert!(decoded.width <= 300 && decoded.height <= 188);
+        assert_eq!(
+            decoded.pixels.len(),
+            decoded.width as usize * decoded.height as usize * 4
+        );
+
+        // 2. Single-dimension decompression bomb (> 12,000 px) is rejected before pixel decode.
+        let wide_path = dir.join("too-wide.png");
+        std::fs::write(&wide_path, crafted_png_header(MAX_DECODE_IMAGE_DIM + 1, 100)).unwrap();
+        assert!(decode_pack_image(&wide_path, (300, 188)).is_none());
+
+        // 3. Total pixel decompression bomb (> 64 MP) is rejected before pixel decode.
+        let mp_path = dir.join("too-many-pixels.png");
+        std::fs::write(&mp_path, crafted_png_header(9_000, 9_000)).unwrap();
+        assert!(decode_pack_image(&mp_path, (300, 188)).is_none());
+
+        // 4. File exceeding the 32 MiB byte cap is rejected without reading unbounded bytes.
+        let huge_path = dir.join("too-large.png");
+        {
+            let file = std::fs::File::create(&huge_path).unwrap();
+            file.set_len(MAX_PACK_IMAGE_FILE_BYTES + 1).unwrap();
+        }
+        assert!(decode_pack_image(&huge_path, (300, 188)).is_none());
+
+        // 5. Missing file returns None.
+        assert!(decode_pack_image(&dir.join("missing.png"), (300, 188)).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_chime_cache_reuses_shared_clip_and_envelope() {
+        let (clip_a, rms_a) = decode_startup_chime().expect("first decode succeeds");
+        let (clip_b, rms_b) = decode_startup_chime().expect("cached decode succeeds");
+        assert!(Arc::ptr_eq(&clip_a, &clip_b));
+        assert!(Arc::ptr_eq(&rms_a, &rms_b));
+    }
+}

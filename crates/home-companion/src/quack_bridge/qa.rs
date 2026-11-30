@@ -1,0 +1,1741 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Silent `0 dB` QA driver lease, snapshots, action execution, path validation, and waiters.
+
+use super::*;
+
+impl QuackUiDriver {
+    #[cfg(feature = "qa")]
+    pub fn qa_snapshot(&self, screen: &impl Screen) -> Value {
+        let mut value = screen.qa_snapshot();
+        value["character_state"] = json!(self.switcher.as_ref()
+            .and_then(CharacterSwitcher::qa_pose_state)
+            .map(|state| format!("{state:?}")));
+        value["character_loaded_id"] = json!(self.switcher.as_ref().and_then(CharacterSwitcher::active_id));
+        let mut prepared_idle_ids = Vec::new();
+        if let Some(switcher) = self.switcher.as_ref() {
+            let roster = self.controller.roster.lock().unwrap();
+            for pack in switcher.packs() {
+                let stage_prepared = self.gathering_loader.as_ref()
+                    .zip(roster.as_ref().and_then(|roster| roster.installed_member(&pack.id)))
+                    .is_some_and(|(loader, member)| loader.qa_has_idle_work(member));
+                if stage_prepared || switcher.qa_has_idle_work(&pack.id) {
+                    prepared_idle_ids.push(pack.id.as_str());
+                }
+            }
+        }
+        value["character_prepared_idle_ids"] = json!(prepared_idle_ids);
+        #[cfg(all(target_os = "linux", feature = "gpu"))]
+        {
+            let stats = i_slint_backend_linuxkms::quack_qa_frame_cpu::snapshot();
+            value["kms_submitted_frames"] = json!(stats.submitted_frames);
+            value["kms_submitted_rotation"] = json!(stats.submitted_rotation);
+            if let Some(projection) = &self.qa.kms_stage_projection
+                && let Some(submitted_at) = i_slint_backend_linuxkms::quack_qa_frame_cpu::first_probed_submission_at()
+                && stats.submitted_frames > projection.before_frame
+            {
+                value["kms_stage_character_id"] = json!(projection.id);
+                let decode = projection.decode;
+                let millis = |elapsed: Duration| elapsed.as_secs_f64() * 1000.0;
+                value["stage_character_timing"] = json!({
+                    "character_stage_queue_ms": millis(decode.started_at.saturating_duration_since(decode.queued_at)),
+                    "character_stage_decode_ms": millis(decode.finished_at.saturating_duration_since(decode.started_at)),
+                    "character_stage_projection_ms": millis(projection.published_at.saturating_duration_since(decode.finished_at)),
+                    "character_stage_to_kms_ms": millis(submitted_at.saturating_duration_since(projection.published_at)),
+                });
+            } else {
+                value["kms_stage_character_id"] = Value::Null;
+            }
+        }
+        value["stage_mood"] = json!(self.stage_mood.as_str());
+        value["stage_pose"] = json!(format!("{:?}", self.stage_pose));
+        value["stage_order"] = json!(self.stage_members.iter().map(|member| &member.slug).collect::<Vec<_>>());
+        value["stage_sprites"] = json!(self.family_sprites.iter().filter(|sprite| !sprite.leaving)
+            .map(|sprite| json!({"id": sprite.id, "bounds": [sprite.slot.x, sprite.slot.y, sprite.slot.width, sprite.slot.height]}))
+            .collect::<Vec<_>>());
+        value["stage_solo"] = json!(self.stage_director.as_ref().and_then(|director| director.active_solo())
+            .map(|(id, action, _, _)| json!({"id": id, "action": action})));
+        value["sound_playing"] = json!(self.active_sound_source.is_some_and(|id| self.player.is_active(id)));
+        value["silent_lease_active"] = json!(self.qa.lease.as_ref().is_some_and(|l| !l.audible));
+        value["audio_tap"] = serde_json::to_value(self.player.tap_snapshot()).unwrap_or_else(|_| json!({}));
+        value["camera_wall_open"] = json!(self.camera_wall_open);
+        {
+            let cam_state = self.controller.runtime.ctx.cameras.lock().unwrap();
+            value["camera_statuses"] = json!(
+                cam_state
+                    .cameras()
+                    .map(|cam| json!({
+                        "id": cam.id,
+                        "name": cam.name,
+                        "status": cam_state.status(&cam.id).as_str(),
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        value["music_active"] = json!(self.quack_music_active);
+        value["sounds_take_id"] = json!(self.controller.runtime.ctx.sounds.active().map(|s| s.take_id));
+        value["spoken_languages"] = json!(self.controller.runtime.ctx.locale().spoken_languages);
+        value["companion_port"] = json!(self.controller.companion_port().unwrap_or(0));
+        value["canvas_round_id"] = json!(self.controller.runtime.ctx.canvas.snapshot().round_id);
+        value["canvas_wpe_active"] = json!(self.canvas.wpe_active());
+        value["voice_inbox_pending"] = json!(self.controller.runtime.ctx.voice_inbox.pending_count());
+        let p_snap = self.auto_presence.snapshot();
+        value["screen_off"] = json!(self.is_presence_screen_off());
+        value["presence_dim_peek"] = json!(p_snap.dim_peek_active);
+        value["presence_vcnl_active"] = json!(p_snap.vcnl_active);
+        value["presence_ultrasonic_active"] = json!(p_snap.ultrasonic_active);
+        value["presence_dark_room"] = json!(p_snap.dark_room);
+        value["presence_distance_m"] = json!(p_snap.distance_m.or(self.qa_distance_override));
+        value["accent"] = json!(self.controller.runtime.ctx.settings.get().accent.as_str());
+        let ev_snap = self.controller.runtime.ctx.events.snapshot();
+        value["ambient_moment"] = json!(ev_snap.active_moment);
+        value["events_total"] = json!(ev_snap.total_published);
+        value["last_morning_weather_date"] = json!(ev_snap.last_morning_weather_date);
+        value
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn ensure_silent_qa_lease(&mut self, ttl_secs: u64) {
+        let ttl = Duration::from_secs(ttl_secs.clamp(10, 600));
+        if let Some(lease) = &mut self.qa.lease {
+            lease.expires_at = lease.expires_at.max(Instant::now() + ttl);
+            return;
+        }
+        let saved = self.controller.runtime.ctx.settings.get();
+        crate::signals::WAKE.store(true, Ordering::Relaxed);
+        self.player.set_silent_tap(true, 48_000 * 30);
+        let _ = self.core_tx.send(CoreEvent::QaSilence {
+            mute: true,
+            tap_frames: 48_000 * 30,
+        });
+        self.qa.lease = Some(QaLeaseState {
+            audible: false,
+            expires_at: Instant::now() + ttl,
+            saved_settings: saved,
+        });
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn invoke_qa_restore(&self, tool: &str, args: Value) {
+        let res = self
+            .controller
+            .invoke_sync(CallerPrincipal::ExternalMcp, tool, args);
+        if !res.ok {
+            log::warn!("qa.lease release {tool} failed: {}", res.output);
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn release_qa_lease(
+        &mut self,
+        screen: &impl Screen,
+        reply: Option<tokio::sync::oneshot::Sender<Result<Value, String>>>,
+    ) {
+        let Some(lease) = self.qa.lease.take() else {
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(json!({ "released": false, "active": false })));
+            }
+            return;
+        };
+        #[cfg(all(target_os = "linux", feature = "gpu"))]
+        i_slint_backend_linuxkms::quack_qa_frame_cpu::end_sample();
+        // A disconnected client can leave a partially recorded filmstrip.
+        self.qa.recording = None;
+        self.qa.refs = Default::default();
+        self.qa.elements = Vec::new();
+        if let Some(voice) = self.qa.voice.take() {
+            voice.push(VoiceEvent::TurnComplete);
+        }
+        if let Err(err) = self.core_tx.send(CoreEvent::Ui(UiEvent::Stop)) {
+            log::warn!("qa.lease release UiEvent::Stop send failed: {err}");
+        }
+        let _ = self.core_tx.send(CoreEvent::QaMirror(None));
+        self.invoke_qa_restore("media.stop", json!({}));
+        self.invoke_qa_restore("canvas.close", json!({}));
+        self.invoke_qa_restore("screensaver.stop", json!({}));
+        self.controller.runtime().ctx.screensaver.stop_qr_link_session();
+        screen.set_companion_open(false);
+        screen.set_quack_presence_setup_open(false);
+        self.startup_welcome = None;
+        screen.set_startup_welcome(-1.0, 0.0);
+        self.presence_ringing_override = None;
+        self.qa_distance_override = None;
+        {
+            let settings = self.controller.runtime.ctx.settings.get();
+            let policy = PresencePolicy::from_settings(&settings);
+            let ctx = self.presence_context(&settings, self.last_phase);
+            let mut emitted = self
+                .auto_presence
+                .feed(PresenceSignal::QaOverride(None), &policy, ctx);
+            emitted.extend(
+                self.auto_presence
+                    .feed(PresenceSignal::UserActivity, &policy, ctx),
+            );
+            let _ = self.apply_presence_actions(screen, emitted);
+            if let Some(f) = self.presence_ui_wake.borrow().as_ref() {
+                f();
+            } else {
+                crate::ui::backlight::set_screen_off(false);
+            }
+            let ctx_after = self.presence_context(&settings, self.last_phase);
+            self.sync_presence_ui(screen, &settings, ctx_after);
+        }
+        self.companion.lock().unwrap().clear_qr_pairing();
+        self.prepare_sound();
+        screen.clear_sounds_fullbleed();
+        let s = &lease.saved_settings;
+        self.invoke_qa_restore(
+            "character.set",
+            json!({
+                "id": s.active_character_id,
+                "visible": s.character_visible,
+            }),
+        );
+        let current = self.controller.runtime.ctx.settings.get();
+        let mut heights = current.character_heights_cm.keys()
+            .map(|id| (id.clone(), None))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        heights.extend(s.character_heights_cm.iter().map(|(id, &cm)| (id.clone(), Some(cm))));
+        let heights = heights
+            .into_iter()
+            .map(|(id, height)| match height {
+                Some(cm) => json!({ "id": id, "cm": cm }),
+                None => json!({ "id": id }),
+            })
+            .collect::<Vec<_>>();
+        self.invoke_qa_restore(
+            "settings.patch",
+            json!({
+                "focus_mode": s.focus_mode.as_str(),
+                "character_visible": s.character_visible,
+                "clock_face": s.clock_face,
+                "accent": s.accent.as_str(),
+                "presence_auto_sync": s.presence_auto_sync,
+                "custom_family_group": s.custom_family_group,
+                "character_order": s.character_order,
+                "character_heights_cm": heights,
+                "launcher": s.launcher,
+                "brightness": s.brightness,
+                "screensaver_enabled": s.screensaver_enabled,
+                "screensaver_idle_seconds": s.screensaver_idle_seconds,
+                "screensaver_slide_seconds": s.screensaver_slide_seconds,
+                "screensaver_style": s.screensaver_style,
+                "screensaver_album_mix": s.screensaver_album_mix,
+                "screensaver_show_clock": s.screensaver_show_clock,
+                "screensaver_show_caption": s.screensaver_show_caption,
+                "screensaver_on_this_day": s.screensaver_on_this_day,
+                "presence_auto_wake": s.presence_auto_wake,
+                "presence_dark_sleep": s.presence_dark_sleep,
+                "presence_wave_gestures": s.presence_wave_gestures,
+                "presence_ultrasonic": s.presence_ultrasonic,
+                "presence_ultrasonic_pet_pause": s.presence_ultrasonic_pet_pause,
+                "presence_empty_sleep_secs": s.presence_empty_sleep_secs,
+            }),
+        );
+        self.invoke_qa_restore(
+            "display.orientation_set",
+            json!({ "mode": s.orientation_mode.as_str() }),
+        );
+        self.invoke_qa_restore("app.open", json!({ "app": s.active_app }));
+        if let Err(err) = self.core_tx.send(CoreEvent::QaSilence {
+            mute: false,
+            tap_frames: 0,
+        }) {
+            log::warn!("qa.lease release QaSilence send failed: {err}");
+        }
+        self.controller.mark_ui_dirty();
+        let player = self.player.clone();
+        self.controller.tokio_handle().spawn_blocking(move || {
+            // Core frees the tap before unmuting. Give it a bounded chance to
+            // finish so glibc can return freed capture/audio pages together.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while player.is_silent_tap() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            crate::ui::screen::give_back_memory();
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(json!({ "released": true, "active": false })));
+            }
+        });
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn poll_qa(&mut self, screen: &impl Screen) {
+        // 1. Lease watchdog: auto-restore & silence-purge if test client disconnected.
+        if self
+            .qa
+            .lease
+            .as_ref()
+            .is_some_and(|l| Instant::now() >= l.expires_at)
+        {
+            log::warn!("qa.lease expired: restoring pre-QA state and releasing silence gate");
+            self.release_qa_lease(screen, None);
+        }
+
+        // 2. Step active non-blocking frame-paced Slint gesture (1 step per 20 ms tick).
+        if let Some(mut gesture) = self.qa.active_gesture.take() {
+            let finished = gesture.step(screen.window());
+            if finished {
+                self.qa.last_touch = Some(crate::quack_qa::TouchMark {
+                    start: gesture.start,
+                    end: gesture.end,
+                });
+                if let Some(reply) = gesture.reply.take() {
+                    let _ = reply.send(Ok(json!({
+                        "ok": true,
+                        "dispatch": "slint",
+                        "action": gesture.action,
+                        "start": gesture.start,
+                        "end": gesture.end,
+                        "snapshot": self.qa_snapshot(screen),
+                    })));
+                }
+            } else {
+                self.qa.active_gesture = Some(gesture);
+            }
+        }
+
+        // 3. Sample active filmstrip recording without encoding on the UI thread.
+        if let Some(rec) = &mut self.qa.recording
+            && rec.frames.len() < rec.max_frames
+            && rec.last_capture.elapsed() >= rec.interval
+        {
+            rec.last_capture = Instant::now();
+            if let Ok(buffer) = screen.window().take_snapshot() {
+                let snap = screen.qa_snapshot();
+                let sounds_fullbleed = snap["sounds_fullbleed"].as_bool().unwrap_or(false);
+                let home_on_states = snap["home_tiles"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| Some((t["id"].as_str()?.to_string(), t["on"].as_bool()?)))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                rec.frames.push(crate::quack_qa::RecordedFrame {
+                    elapsed_ms: rec.started.elapsed().as_millis() as u64,
+                    ui_tick_ms: self.qa.last_ui_tick_ms,
+                    page: screen.get_page(),
+                    state: screen.get_state(),
+                    rms_dbfs: self.player.output_level().rms_dbfs,
+                    sounds_fullbleed,
+                    home_on_states,
+                    buffer: crate::quack_qa::recording_thumbnail(buffer),
+                });
+            }
+        }
+
+        // 4. Evaluate non-blocking `qa.wait_for` waiters.
+        if !self.qa.waiters.is_empty() {
+            let snap = self.qa_snapshot(screen);
+            let settled = !screen.window().has_active_animations() && self.qa.active_gesture.is_none();
+            let now = Instant::now();
+            let mut remaining = Vec::with_capacity(self.qa.waiters.len());
+            for waiter in self.qa.waiters.drain(..) {
+                if waiter.reply.is_closed() {
+                    continue;
+                }
+                if waiter.matches(&snap, settled) {
+                    let _ = waiter.reply.send(Ok(json!({
+                        "matched": true,
+                        "elapsed_ms": waiter.started.elapsed().as_millis() as u64,
+                        "snapshot": snap,
+                    })));
+                } else if now >= waiter.deadline {
+                    let _ = waiter.reply.send(Err(format!(
+                        "qa.wait_for timed out after {} ms; last snapshot: {}",
+                        waiter.started.elapsed().as_millis(),
+                        snap
+                    )));
+                } else {
+                    remaining.push(waiter);
+                }
+            }
+            self.qa.waiters = remaining;
+        }
+
+        // 5. Drain incoming loopback QA tool requests.
+        loop {
+            let next_req = self.controller.qa_rx.lock().unwrap().try_recv();
+            let Ok(request) = next_req else { break };
+            if request.reply.is_closed() {
+                continue;
+            }
+            self.handle_qa_request(screen, request);
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn handle_qa_request(&mut self, screen: &impl Screen, request: crate::quack_qa::Request) {
+        let crate::quack_qa::Request { name, args, reply } = request;
+        match name.as_str() {
+            "qa.snapshot" => {
+                let _ = reply.send(Ok(self.qa_snapshot(screen)));
+            }
+            #[cfg(all(target_os = "linux", feature = "gpu"))]
+            "qa.frame_cpu" => {
+                use i_slint_backend_linuxkms::quack_qa_frame_cpu as sample;
+                let result = if self.qa.lease.is_none() {
+                    Err("qa.frame_cpu requires an active QA lease".into())
+                } else {
+                    match args["action"].as_str() {
+                        Some("start") => {
+                            sample::begin_sample();
+                            Ok(json!({"sampling": true}))
+                        }
+                        Some("stop") => {
+                            let stats = sample::end_sample();
+                            let phase_ms = |ns: [u64; sample::PHASE_NAMES.len()]| {
+                                sample::PHASE_NAMES.into_iter()
+                                    .zip(ns.map(|value| value as f64 / 1_000_000.0))
+                                    .collect::<std::collections::BTreeMap<_, _>>()
+                            };
+                            let result = json!({
+                                "rendered_frames": stats.measured_frames,
+                                "clock_failures": stats.clock_failures,
+                                "max_frame_cpu_ms": stats.max_cpu_ns as f64 / 1_000_000.0,
+                                "max_frame_number": stats.max_frame_number,
+                                "max_frame_cpu_by_phase_ms": phase_ms(stats.max_frame_cpu_by_phase_ns),
+                                "phase_maxima_ms": phase_ms(stats.max_cpu_by_phase_ns),
+                                "gbm_framebuffer_hits": stats.gbm_framebuffer_hits,
+                                "gbm_framebuffer_adds": stats.gbm_framebuffer_adds,
+                            });
+                            #[cfg(feature = "qa-render-detail")]
+                            let result = {
+                                let mut result = result;
+                                let project = |detail: sample::RenderDetail| {
+                                    let spans: std::collections::BTreeMap<_, _> = sample::RENDER_SPANS.into_iter()
+                                        .zip(detail.sample.ns.map(|ns| ns as f64 / 1_000_000.0))
+                                        .collect();
+                                    let counts: std::collections::BTreeMap<_, _> = sample::RENDER_COUNTERS.into_iter()
+                                        .zip(detail.sample.counts)
+                                        .collect();
+                                    let draw_cpu_by_cursor_callback_ms = detail.draw_cpu_by_cursor_callback_ns.map(|values| {
+                                        sample::DRAW_CALLBACK_NAMES.into_iter()
+                                            .zip(values.map(|ns| ns as f64 / 1_000_000.0))
+                                            .collect::<std::collections::BTreeMap<_, _>>()
+                                    });
+                                    json!({
+                                        "frame": detail.frame,
+                                        "submitted_monotonic_ns": detail.submitted_monotonic_ns,
+                                        "draw_cpu_ms": detail.draw_ns as f64 / 1_000_000.0,
+                                        "draw_cpu_by_cursor_callback_ms": draw_cpu_by_cursor_callback_ms,
+                                        "outside_gl_flush_cpu_ms": detail.draw_ns.saturating_sub(detail.sample.ns[0]) as f64 / 1_000_000.0,
+                                        "inclusive_cpu_ms": spans,
+                                        "counts": counts,
+                                        "clock_failures": detail.sample.clock_failures,
+                                    })
+                                };
+                                result["renderer_detail"] = json!({
+                                    "first": stats.first_render_details.into_iter().flatten().map(project).collect::<Vec<_>>(),
+                                    "peak": stats.peak_render_detail.map(project),
+                                    "first_evdev_down_frame": stats.pointer_down_frame,
+                                    "first_evdev_move_frame": stats.pointer_move_frame,
+                                });
+                                result
+                            };
+                            Ok(result)
+                        }
+                        _ => Err("qa.frame_cpu expects start or stop".into()),
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            "qa.lease" => {
+                let action = args["action"].as_str().unwrap_or("acquire");
+                let ttl = args["ttl_secs"].as_u64().unwrap_or(120).clamp(10, 600);
+                let result = match action {
+                    "acquire" | "renew" => {
+                        let want_audible = args["audible"].as_bool().unwrap_or(false);
+                        if want_audible {
+                            if let Err(e) = crate::quack_qa::check_audible_permission() {
+                                let _ = reply.send(Err(e));
+                                return;
+                            }
+                            let saved = self
+                                .qa
+                                .lease
+                                .take()
+                                .map(|l| l.saved_settings)
+                                .unwrap_or_else(|| self.controller.runtime.ctx.settings.get());
+                            crate::signals::WAKE.store(true, Ordering::Relaxed);
+                            let _ = self.core_tx.send(CoreEvent::QaSilence {
+                                mute: false,
+                                tap_frames: 48_000 * 30,
+                            });
+                            self.qa.lease = Some(QaLeaseState {
+                                audible: true,
+                                expires_at: Instant::now() + Duration::from_secs(ttl),
+                                saved_settings: saved,
+                            });
+                        } else {
+                            self.ensure_silent_qa_lease(ttl);
+                        }
+                        Ok(json!({
+                            "active": true,
+                            "silent_0db": !want_audible,
+                            "ttl_secs": ttl,
+                        }))
+                    }
+                    "release" => {
+                        self.release_qa_lease(screen, Some(reply));
+                        return;
+                    }
+                    "status" => Ok(json!({
+                        "active": self.qa.lease.is_some(),
+                        "silent_0db": self.qa.lease.as_ref().is_some_and(|l| !l.audible),
+                        "audio_tap": self.player.tap_snapshot(),
+                    })),
+                    other => Err(format!("unknown qa.lease action '{other}'")),
+                };
+                let _ = reply.send(result);
+            }
+            "qa.ui_tree" => {
+                let (mut tree, refs) = screen.qa_ui_tree();
+                self.qa.refs = refs;
+                self.qa.elements = tree["elements"].as_array().cloned().unwrap_or_default();
+                if let Some(obj) = tree.as_object_mut() {
+                    obj.insert("page".into(), json!(screen.get_page()));
+                    obj.insert("state".into(), json!(screen.get_state()));
+                    obj.insert(
+                        "screensaver_active".into(),
+                        json!(screen.get_quack_screensaver_active()),
+                    );
+                    obj.insert(
+                        "screensaver_setup_open".into(),
+                        json!(screen.get_quack_screensaver_setup_open()),
+                    );
+                    obj.insert(
+                        "screensaver_qr_open".into(),
+                        json!(screen.get_quack_screensaver_qr_open()),
+                    );
+                    obj.insert(
+                        "companion_open".into(),
+                        json!(screen.get_quack_companion_open()),
+                    );
+                    obj.insert(
+                        "companion_port".into(),
+                        json!(self.controller.companion_port().unwrap_or(0)),
+                    );
+                }
+                let _ = reply.send(Ok(tree));
+            }
+            "qa.open_control" => {
+                self.ensure_silent_qa_lease(120);
+                screen.qa_open_control();
+                let _ = reply.send(Ok(json!({})));
+            }
+            "qa.touch" => {
+                let res = serde_json::from_value::<Vec<[f32; 2]>>(args["points"].clone())
+                    .map_err(|err| err.to_string())
+                    .and_then(|points| {
+                        if let (Some(&s), Some(&e)) = (points.first(), points.last()) {
+                            self.qa.last_touch = Some(crate::quack_qa::TouchMark { start: s, end: e });
+                        }
+                        crate::quack_qa::touch(screen.window(), &points)
+                    })
+                    .map(|()| json!({}));
+                let _ = reply.send(res);
+            }
+            "qa.act" => {
+                self.ensure_silent_qa_lease(120);
+                self.handle_qa_act(screen, args, reply);
+            }
+            "qa.wait_for" => {
+                let started = Instant::now();
+                let deadline = started + qa_wait_duration(&args);
+                let waiter = QaWaiter {
+                    expected: args,
+                    started,
+                    deadline,
+                    reply,
+                };
+                let snap = self.qa_snapshot(screen);
+                let settled = !screen.window().has_active_animations() && self.qa.active_gesture.is_none();
+                if waiter.matches(&snap, settled) {
+                    let _ = waiter.reply.send(Ok(json!({
+                        "matched": true,
+                        "elapsed_ms": 0,
+                        "snapshot": snap,
+                    })));
+                } else {
+                    self.qa.waiters.push(waiter);
+                }
+            }
+            "qa.screenshot" => {
+                let buf = match screen.window().take_snapshot() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = reply.send(Err(format!("take_snapshot: {e}")));
+                        return;
+                    }
+                };
+                let snap = self.qa_snapshot(screen);
+                let annotate = args["annotate"].as_bool().unwrap_or(false);
+                let include_b64 = args["include_base64"].as_bool().unwrap_or(false);
+                let save_path = match args["path"].as_str() {
+                    Some(raw) => match validate_qa_output_path(Path::new(raw), &self.controller.state_dir) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                let mark = if annotate { self.qa.last_touch } else { None };
+                self.controller.tokio_rt.spawn_blocking(move || {
+                    let res = crate::quack_qa::encode_owned_png_with_stats(
+                        buf,
+                        mark,
+                        save_path.as_deref(),
+                    )
+                    .map(|(png_bytes, stats)| {
+                        let mut out = json!({
+                            "stats": stats,
+                            "snapshot": snap,
+                        });
+                        if let Some(p) = save_path {
+                            out["path"] = json!(p.display().to_string());
+                        }
+                        if include_b64 {
+                            out["png_base64"] = json!(crate::quack_qa::base64_encode(&png_bytes));
+                        }
+                        out
+                    });
+                    let _ = reply.send(res);
+                });
+            }
+            "qa.record" => {
+                let action = args["action"].as_str().unwrap_or("start");
+                match action {
+                    "start" => {
+                        self.ensure_silent_qa_lease(120);
+                        let fps = args["fps"].as_u64().unwrap_or(10).clamp(2, 30);
+                        let max_frames = args["max_frames"].as_u64().unwrap_or(36).clamp(4, 90) as usize;
+                        let interval = Duration::from_millis((1000 / fps).max(20));
+                        let mut frames = Vec::with_capacity(max_frames);
+                        if let Ok(buffer) = screen.window().take_snapshot() {
+                            let snap = screen.qa_snapshot();
+                            let sounds_fullbleed = snap["sounds_fullbleed"].as_bool().unwrap_or(false);
+                            let home_on_states = snap["home_tiles"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|t| Some((t["id"].as_str()?.to_string(), t["on"].as_bool()?)))
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            frames.push(crate::quack_qa::RecordedFrame {
+                                elapsed_ms: 0,
+                                ui_tick_ms: self.qa.last_ui_tick_ms,
+                                page: screen.get_page(),
+                                state: screen.get_state(),
+                                rms_dbfs: self.player.output_level().rms_dbfs,
+                                sounds_fullbleed,
+                                home_on_states,
+                                buffer: crate::quack_qa::recording_thumbnail(buffer),
+                            });
+                        }
+                        self.qa.recording = Some(QaRecording {
+                            started: Instant::now(),
+                            last_capture: Instant::now(),
+                            interval,
+                            max_frames,
+                            frames,
+                        });
+                        let _ = reply.send(Ok(json!({ "recording": true, "fps": fps, "max_frames": max_frames })));
+                    }
+                    "stop" => {
+                        let save_dir = match args["save_dir"].as_str() {
+                            Some(raw) => match validate_qa_output_path(Path::new(raw), &self.controller.state_dir) {
+                                Ok(p) => Some(p),
+                                Err(e) => {
+                                    let _ = reply.send(Err(e));
+                                    return;
+                                }
+                            },
+                            None => None,
+                        };
+                        let Some(rec) = self.qa.recording.take() else {
+                            let _ = reply.send(Err("no active qa.record session".into()));
+                            return;
+                        };
+                        let include_b64 = args["include_base64"].as_bool().unwrap_or(false);
+                        let include_frames_b64 = args["include_frames_base64"].as_bool().unwrap_or(false);
+                        let thumb_width = args["thumb_width"].as_u64().unwrap_or(320).clamp(160, 640) as u32;
+                        self.controller.tokio_rt.spawn_blocking(move || {
+                            let res = crate::quack_qa::encode_filmstrip_with_frames(
+                                &rec.frames,
+                                save_dir.as_deref(),
+                                include_frames_b64,
+                                thumb_width,
+                            )
+                            .map(|(png, mut meta)| {
+                                if include_b64 {
+                                    meta["filmstrip_png_base64"] = json!(crate::quack_qa::base64_encode(&png));
+                                }
+                                meta
+                            });
+                            let _ = reply.send(res);
+                        });
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.record action '{other}'")));
+                    }
+                }
+            }
+            "qa.audio_tap" => {
+                let action = args["action"].as_str().unwrap_or("status");
+                match action {
+                    "status" => {
+                        let _ = reply.send(Ok(serde_json::to_value(self.player.tap_snapshot()).unwrap()));
+                    }
+                    "clear" => {
+                        self.player.clear_tap();
+                        let _ = reply.send(Ok(serde_json::to_value(self.player.tap_snapshot()).unwrap()));
+                    }
+                    "save_wav" => {
+                        let Some(path_str) = args["path"].as_str() else {
+                            let _ = reply.send(Err("missing path for qa.audio_tap save_wav".into()));
+                            return;
+                        };
+                        let path = match validate_qa_output_path(
+                            Path::new(path_str),
+                            &self.controller.state_dir,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                                return;
+                            }
+                        };
+                        let max_frames = args["max_frames"].as_u64().unwrap_or(0) as usize;
+                        let include_b64 = args["include_base64"].as_bool().unwrap_or(false);
+                        let player = self.player.clone();
+                        self.controller.tokio_rt.spawn_blocking(move || {
+                            let res = player
+                                .save_tap_wav(&path, max_frames)
+                                .map_err(|e| e.to_string())
+                                .and_then(|stats| {
+                                    let mut out = json!({
+                                        "path": path.display().to_string(),
+                                        "stats": stats,
+                                    });
+                                    if include_b64 {
+                                        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                                        out["wav_base64"] = json!(crate::quack_qa::base64_encode(&bytes));
+                                    }
+                                    Ok(out)
+                                });
+                            let _ = reply.send(res);
+                        });
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.audio_tap action '{other}'")));
+                    }
+                }
+            }
+            "qa.stage_fixture" => {
+                let result = (|| {
+                    let fixture = self.controller.qa_home_fixture.as_ref().ok_or("requires simulator fixtures")?;
+                    if !self.qa.lease.as_ref().is_some_and(|lease| !lease.audible) {
+                        return Err("requires a silent QA lease".to_string());
+                    }
+                    if let Some(bool_value) = args["music"].as_bool() {
+                        let music = bool_value.then(|| MusicView {
+                            title: "Stage rehearsal".into(),
+                            artist: "Simulator".into(),
+                            ..Default::default()
+                        });
+                        screen.set_music(music.as_ref());
+                        screen.set_music_cover(None, false);
+                        self.controller.mark_ui_dirty();
+                    } else {
+                        let id = args["id"].as_str().ok_or("missing fixture ID")?;
+                        let home = args["home"].as_bool().ok_or("missing home flag")?;
+                        fixture.set_stage_presence(id, home)?;
+                        self.controller.runtime.ctx.home_refresh.notify_one();
+                    }
+                    Ok(json!({"ok": true}))
+                })();
+                let _ = reply.send(result);
+            }
+            "qa.voice" => {
+                self.ensure_silent_qa_lease(120);
+                let _ = reply.send(self.qa_voice_step(args["step"].as_str()));
+            }
+            "qa.voice_turn" => {
+                self.ensure_silent_qa_lease(120);
+                self.handle_qa_voice_turn(args, reply);
+            }
+            "qa.mirror" => {
+                let action = args["action"].as_str().unwrap_or("connect");
+                match action {
+                    "connect" => {
+                        let Some(socket_path) = args["socket_path"].as_str().filter(|s| !s.is_empty()) else {
+                            let _ = reply.send(Err("qa.mirror connect requires socket_path".into()));
+                            return;
+                        };
+                        let source = args["source"].as_str().unwrap_or("QA iPhone").to_string();
+                        self.ensure_silent_qa_lease(120);
+                        let _ = self.core_tx.send(CoreEvent::QaMirror(Some((
+                            source,
+                            PathBuf::from(socket_path),
+                        ))));
+                        let _ = reply.send(Ok(json!({
+                            "connected": true,
+                            "socket_path": socket_path,
+                        })));
+                    }
+                    "disconnect" => {
+                        let _ = self.core_tx.send(CoreEvent::QaMirror(None));
+                        let _ = reply.send(Ok(json!({ "connected": false })));
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.mirror action '{other}'")));
+                    }
+                }
+            }
+            "qa.music_sim" => {
+                let action = args["action"].as_str().unwrap_or("play");
+                match action {
+                    "play" => {
+                        self.ensure_silent_qa_lease(120);
+                        let title = args["title"].as_str().unwrap_or("Golden Hour").to_string();
+                        let artist = args["artist"].as_str().unwrap_or("Quack Quartet").to_string();
+                        let album = args["album"].as_str().unwrap_or("Midnight Counter").to_string();
+                        let position_ms = args["position_ms"].as_u64().unwrap_or(14_000);
+                        let lyrics_open = args["lyrics_open"].as_bool().unwrap_or(true);
+
+                        let cover_dir = &self.controller.state_dir;
+                        let _ = std::fs::create_dir_all(cover_dir);
+                        let cover_path = cover_dir.join("quack-qa-cover.png");
+                        let cover_img = {
+                            let (cw, ch) = (240u32, 240u32);
+                            let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(cw, ch);
+                            let pixels = buf.make_mut_slice();
+                            for y in 0..ch {
+                                for x in 0..cw {
+                                    let r = (24 + (x * 180 / cw)) as u8;
+                                    let g = (38 + (y * 140 / ch)) as u8;
+                                    let b = (72 + ((cw - x) * 90 / cw)) as u8;
+                                    pixels[(y * cw + x) as usize] = slint::Rgba8Pixel { r, g, b, a: 255 };
+                                }
+                            }
+                            if let Ok(file) = {
+                                let mut opts = std::fs::OpenOptions::new();
+                                opts.create(true).write(true).truncate(true);
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::OpenOptionsExt;
+                                    opts.mode(0o600);
+                                }
+                                opts.open(&cover_path)
+                            } {
+                                use image::ImageEncoder;
+                                let _ = image::codecs::png::PngEncoder::new(file).write_image(
+                                    buf.as_bytes(),
+                                    cw,
+                                    ch,
+                                    image::ExtendedColorType::Rgba8,
+                                );
+                            }
+                            Image::from_rgba8(buf)
+                        };
+
+                        let ctx = &self.controller.runtime.ctx;
+                        ctx.music.ingest_receiver_state(
+                            "spotify_qa",
+                            quack_agent::music::MusicProviderKind::Spotify,
+                            "Spotify",
+                            &title,
+                            &artist,
+                            Some(album.clone()),
+                            None,
+                            true,
+                            position_ms,
+                            Some(210_000),
+                            0,
+                            quack_agent::music::ClockConfidence::Exact,
+                            None,
+                        );
+                        self.last_music_cover_url = None;
+                        self.music_cover_rx = None;
+                        self.music_cover = Some(cover_img);
+                        self.music_cover_dirty = true;
+                        self.last_lyrics_track = Some((title.clone(), artist.clone()));
+                        *self.controller.active_lyrics.lock().unwrap() = Some(ActiveLyricsState {
+                            lyrics: SyncedLyrics {
+                                synced: true,
+                                lines: vec![
+                                    quack_agent::lyrics::LyricLine {
+                                        at_ms: 4_000,
+                                        text: "Soft amber glow on midnight glass".into(),
+                                    },
+                                    quack_agent::lyrics::LyricLine {
+                                        at_ms: 10_000,
+                                        text: "Counting the stars as shadows pass".into(),
+                                    },
+                                    quack_agent::lyrics::LyricLine {
+                                        at_ms: 18_000,
+                                        text: "Echoes of rain along the bay".into(),
+                                    },
+                                    quack_agent::lyrics::LyricLine {
+                                        at_ms: 24_000,
+                                        text: "Waiting for dawn to light the way".into(),
+                                    },
+                                ],
+                            },
+                            position_ms,
+                        });
+                        screen.set_page("music");
+                        screen.set_music_lyrics_open(lyrics_open);
+                        let clip = Clip::tones(
+                            &[(261.63, 450), (329.63, 450), (392.0, 450), (523.25, 500)],
+                            50,
+                            0.25,
+                        );
+                        let _ = self.player.play(&clip);
+                        self.project(screen);
+                        let _ = reply.send(Ok(json!({
+                            "playing": true,
+                            "title": title,
+                            "artist": artist,
+                            "album": album,
+                            "position_ms": position_ms,
+                            "lyrics_open": lyrics_open,
+                            "cover_path": cover_path.display().to_string(),
+                        })));
+                    }
+                    "stop" => {
+                        self.controller.runtime.ctx.music.stop_local();
+                        *self.controller.active_lyrics.lock().unwrap() = None;
+                        self.last_lyrics_track = None;
+                        self.last_music_cover_url = None;
+                        self.music_cover = None;
+                        self.music_cover_rx = None;
+                        self.last_music_key = None;
+                        self.music_cover_dirty = false;
+                        self.quack_music_active = false;
+                        screen.set_music_lyrics_open(false);
+                        screen.set_music(None);
+                        screen.set_music_cover(None, false);
+                        screen.set_music_lyrics("", "", "", "");
+                        let _ = reply.send(Ok(json!({ "playing": false })));
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.music_sim action '{other}'")));
+                    }
+                }
+            }
+            "qa.cameras_seed" => {
+                let Some(items) = args["cameras"].as_array() else {
+                    let _ = reply.send(Err("qa.cameras_seed requires cameras array".into()));
+                    return;
+                };
+                use quack_agent::cameras::{CameraDescriptor, CameraSourceKind, RtspTransport};
+                let mut descriptors = Vec::with_capacity(items.len());
+                let mut ids = Vec::with_capacity(items.len());
+                for (idx, item) in items.iter().enumerate() {
+                    let id = item["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("qa-cam-{}", idx + 1));
+                    let name = item["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&id)
+                        .to_string();
+                    let main_url = item["rtsp_url"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| item["hls_url"].as_str().filter(|s| !s.is_empty()))
+                        .unwrap_or("")
+                        .to_string();
+                    let snapshot_url = item["snapshot_url"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let source = if main_url.is_empty() && snapshot_url.is_some() {
+                        CameraSourceKind::HttpPlugin
+                    } else {
+                        CameraSourceKind::Go2Rtc
+                    };
+                    ids.push(id.clone());
+                    descriptors.push(CameraDescriptor {
+                        id,
+                        name,
+                        aliases: Vec::new(),
+                        main_url,
+                        sub_url: None,
+                        snapshot_url,
+                        rtsp_transport: RtspTransport::default(),
+                        has_audio: false,
+                        always_on: true,
+                        source,
+                        room: item["room"].as_str().filter(|s| !s.is_empty()).map(String::from),
+                        provider_id: None,
+                        external_id: None,
+                        source_badge: item["source_badge"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                        fallback_sources: Vec::new(),
+                    });
+                }
+                self.controller
+                    .runtime
+                    .ctx
+                    .cameras
+                    .lock()
+                    .unwrap()
+                    .replace_catalog(descriptors, Vec::new());
+                self.controller.mark_ui_dirty();
+                self.project_cameras(screen, crate::core::Phase::Home);
+                let _ = reply.send(Ok(json!({
+                    "seeded": ids.len(),
+                    "cameras": ids,
+                })));
+            }
+            "qa.presence" => {
+                self.ensure_silent_qa_lease(120);
+                let action = args["action"].as_str().unwrap_or("status");
+                let settings = self.controller.runtime.ctx.settings.get();
+                let policy = PresencePolicy::from_settings(&settings);
+                match action {
+                    "inject" => {
+                        if let Some(ringing) = args["ringing"].as_bool() {
+                            self.presence_ringing_override = Some(ringing);
+                        }
+                        let mut emitted = Vec::new();
+                        let ctx = self.presence_context(&settings, self.last_phase);
+                        if let Some(lux) = args["lux"].as_f64() {
+                            emitted.extend(self.auto_presence.feed(
+                                PresenceSignal::AmbientLux(lux as f32),
+                                &policy,
+                                ctx,
+                            ));
+                        }
+                        if let Some(zone_str) = args["zone"].as_str() {
+                            let Some(zone) = PresenceZone::parse(zone_str) else {
+                                let _ = reply.send(Err(format!("unknown presence zone '{zone_str}'")));
+                                return;
+                            };
+                            self.qa_distance_override = match zone {
+                                PresenceZone::Near | PresenceZone::Room => {
+                                    args["distance_m"].as_f64().map(|d| d as f32)
+                                }
+                                PresenceZone::Away | PresenceZone::Wave => None,
+                            };
+                            let ctx_z = self.presence_context(&settings, self.last_phase);
+                            emitted.extend(self.auto_presence.feed(
+                                PresenceSignal::QaOverride(Some(zone)),
+                                &policy,
+                                ctx_z,
+                            ));
+                        }
+                        let action_names = self.apply_presence_actions(screen, emitted);
+                        let ctx_after = self.presence_context(&settings, self.last_phase);
+                        self.sync_presence_ui(screen, &settings, ctx_after);
+                        let snap = self.qa_snapshot(screen);
+                        let _ = reply.send(Ok(json!({
+                            "ok": true,
+                            "actions": action_names,
+                            "snapshot": snap,
+                        })));
+                    }
+                    "reset" => {
+                        self.presence_ringing_override = None;
+                        self.qa_distance_override = None;
+                        let ctx = self.presence_context(&settings, self.last_phase);
+                        let mut emitted = self.auto_presence.feed(
+                            PresenceSignal::QaOverride(None),
+                            &policy,
+                            ctx,
+                        );
+                        emitted.extend(self.auto_presence.feed(
+                            PresenceSignal::UserActivity,
+                            &policy,
+                            ctx,
+                        ));
+                        let _ = self.apply_presence_actions(screen, emitted);
+                        if let Some(f) = self.presence_ui_wake.borrow().as_ref() {
+                            f();
+                        } else {
+                            crate::ui::backlight::set_screen_off(false);
+                        }
+                        let ctx_after = self.presence_context(&settings, self.last_phase);
+                        self.sync_presence_ui(screen, &settings, ctx_after);
+                        let snap = self.qa_snapshot(screen);
+                        let _ = reply.send(Ok(json!({
+                            "ok": true,
+                            "snapshot": snap,
+                        })));
+                    }
+                    "status" => {
+                        let snap = self.qa_snapshot(screen);
+                        let _ = reply.send(Ok(json!({
+                            "ok": true,
+                            "snapshot": snap,
+                            "screen_off": self.is_presence_screen_off(),
+                            "ultrasonic_capture_rate": self.presence_ultrasonic_rate,
+                        })));
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.presence action '{other}'")));
+                    }
+                }
+            }
+            "qa.startup_overlay" => {
+                let t = args["t"].as_f64().unwrap_or(0.65) as f32;
+                let rms = args["rms"].as_f64().unwrap_or(0.0) as f32;
+                self.startup_welcome = None;
+                screen.set_startup_welcome(t, rms);
+                let _ = reply.send(Ok(json!({
+                    "ok": true,
+                    "t": t,
+                    "rms": rms,
+                    "visible": (0.0..1.24).contains(&t),
+                })));
+            }
+            "qa.weather" => {
+                let action = args["action"].as_str().unwrap_or("status");
+                match action {
+                    "seed" => {
+                        self.ensure_silent_qa_lease(120);
+                        let condition = args["condition"].as_str().unwrap_or("partlycloudy");
+                        let is_day = args["is_day"].as_bool().unwrap_or(true);
+                        let mut snap =
+                            quack_agent::WeatherSnapshot::demo_for_condition(condition, is_day);
+                        if let Some(loc) = args["location"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            snap.location = loc.to_string();
+                        }
+                        self.controller
+                            .runtime
+                            .ctx
+                            .weather
+                            .set_snapshot(snap.clone());
+                        self.controller.runtime.ctx.events.publish(
+                            quack_agent::QuackEvent::WeatherUpdated {
+                                condition: snap.condition.clone(),
+                                temperature_c: snap.temperature,
+                                rain_soon: snap.rain_expected_soon(),
+                                location: snap.location.clone(),
+                            },
+                        );
+                        self.sync_weather_ui(screen);
+                        self.controller.mark_ui_dirty();
+                        let _ = reply.send(Ok(serde_json::to_value(&snap).unwrap_or_else(|_| json!({}))));
+                    }
+                    "status" => {
+                        let snap = self.controller.runtime.ctx.weather.snapshot();
+                        let _ = reply.send(Ok(serde_json::to_value(&snap).unwrap_or(Value::Null)));
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.weather action '{other}'")));
+                    }
+                }
+            }
+            "qa.events" => {
+                let action = args["action"].as_str().unwrap_or("status");
+                match action {
+                    "status" => {
+                        let ev_snap = self.controller.runtime.ctx.events.snapshot();
+                        let _ = reply.send(Ok(
+                            serde_json::to_value(&ev_snap).unwrap_or_else(|_| json!({})),
+                        ));
+                    }
+                    "reset_daily" => {
+                        self.ensure_silent_qa_lease(120);
+                        self.controller.runtime.ctx.events.reset_daily_history();
+                        self.sync_weather_ui(screen);
+                        self.controller.mark_ui_dirty();
+                        let ev_snap = self.controller.runtime.ctx.events.snapshot();
+                        let _ = reply.send(Ok(json!({
+                            "ok": true,
+                            "snapshot": ev_snap,
+                        })));
+                    }
+                    "simulate_presence" => {
+                        self.ensure_silent_qa_lease(120);
+                        let from = args["from"].as_str().unwrap_or("away").to_string();
+                        let to = args["to"].as_str().unwrap_or("room").to_string();
+                        let local_hour = args["local_hour"].as_u64().unwrap_or(7).min(23) as u8;
+                        let local_minute =
+                            args["local_minute"].as_u64().unwrap_or(30).min(59) as u8;
+                        let local_date = args["local_date"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("2026-11-29")
+                            .to_string();
+                        let settings = self.controller.runtime.ctx.settings.get();
+                        let policy = quack_agent::MomentPolicy {
+                            morning_weather_enabled: settings.morning_weather_enabled,
+                            morning_weather_start_hour: settings.morning_weather_start_hour,
+                            morning_weather_end_hour: settings.morning_weather_end_hour,
+                            morning_weather_dwell_secs: settings.morning_weather_dwell_secs,
+                            focus_mode_suppresses: matches!(
+                                settings.focus_mode,
+                                FocusMode::Sleep | FocusMode::DoNotDisturb
+                            ),
+                            on_home_screen: screen.get_page() == "home",
+                            weather_available: self
+                                .controller
+                                .runtime
+                                .ctx
+                                .weather
+                                .snapshot()
+                                .is_some(),
+                        };
+                        let (_env, triggered) =
+                            self.controller.runtime.ctx.events.publish_with_policy(
+                                quack_agent::QuackEvent::PresenceZoneChanged {
+                                    from,
+                                    to,
+                                    source: Some("qa".to_string()),
+                                    distance_m: args["distance_m"].as_f64().map(|d| d as f32),
+                                    local_hour,
+                                    local_minute,
+                                    local_date,
+                                },
+                                &policy,
+                                quack_agent::QuackEventBus::now_epoch_ms(),
+                            );
+                        if let Some(ref moment) = triggered {
+                            let target_page =
+                                quack_app_to_slint_page(&moment.app).unwrap_or(&moment.app);
+                            let _ = self
+                                .controller
+                                .runtime
+                                .ctx
+                                .settings
+                                .set_active_app(&moment.app);
+                            self.last_active_app = moment.app.clone();
+                            screen.set_page(target_page);
+                        }
+                        self.sync_weather_ui(screen);
+                        self.controller.mark_ui_dirty();
+                        let snap = self.qa_snapshot(screen);
+                        let _ = reply.send(Ok(json!({
+                            "triggered": triggered,
+                            "page": screen.get_page(),
+                            "snapshot": snap,
+                        })));
+                    }
+                    "engage" => {
+                        self.ensure_silent_qa_lease(120);
+                        let engaged = self.controller.runtime.ctx.events.engage_moment();
+                        self.sync_weather_ui(screen);
+                        self.controller.mark_ui_dirty();
+                        let _ = reply.send(Ok(json!({
+                            "engaged": engaged.is_some(),
+                            "moment": engaged,
+                            "snapshot": self.qa_snapshot(screen),
+                        })));
+                    }
+                    "dismiss" => {
+                        self.ensure_silent_qa_lease(120);
+                        let dismissed = self.controller.runtime.ctx.events.dismiss_moment();
+                        if screen.get_page() == "weather" {
+                            screen.set_page("home");
+                        }
+                        self.sync_weather_ui(screen);
+                        self.controller.mark_ui_dirty();
+                        let _ = reply.send(Ok(json!({
+                            "dismissed": dismissed,
+                            "page": screen.get_page(),
+                            "snapshot": self.qa_snapshot(screen),
+                        })));
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.events action '{other}'")));
+                    }
+                }
+            }
+            _ => {
+                let _ = reply.send(Err("unknown QA tool".to_string()));
+            }
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn resolve_qa_target(&mut self, screen: &impl Screen, args: &Value) -> Result<Vec<[f32; 2]>, String> {
+        if let Some(pts) = args.get("points") {
+            return serde_json::from_value::<Vec<[f32; 2]>>(pts.clone()).map_err(|e| e.to_string());
+        }
+        if let (Some(from), Some(to)) = (args.get("from"), args.get("to")) {
+            let f: [f32; 2] = serde_json::from_value(from.clone()).map_err(|e| e.to_string())?;
+            let t: [f32; 2] = serde_json::from_value(to.clone()).map_err(|e| e.to_string())?;
+            return Ok(vec![f, t]);
+        }
+        if let (Some(x), Some(y)) = (args["x"].as_f64(), args["y"].as_f64()) {
+            if let (Some(tx), Some(ty)) = (args["to_x"].as_f64(), args["to_y"].as_f64()) {
+                return Ok(vec![[x as f32, y as f32], [tx as f32, ty as f32]]);
+            }
+            return Ok(vec![[x as f32, y as f32]]);
+        }
+        // Refresh UI tree when looking up semantic `@ref`, `id`, or `label`.
+        if self.qa.refs.is_empty() || args.get("id").is_some() || args.get("label").is_some() {
+            let (tree, refs) = screen.qa_ui_tree();
+            self.qa.refs = refs;
+            self.qa.elements = tree["elements"].as_array().cloned().unwrap_or_default();
+        }
+        let rect = if let Some(r) = args["ref"].as_str() {
+            self.qa
+                .refs
+                .get(r)
+                .copied()
+                .ok_or_else(|| format!("unknown element ref '{r}'; call qa.ui_tree first"))?
+        } else if let Some(want_id) = args["id"].as_str() {
+            let needle = want_id.to_ascii_lowercase();
+            let found = self.qa.elements.iter().find(|el| {
+                el["id"]
+                    .as_str()
+                    .is_some_and(|id| id.to_ascii_lowercase().contains(&needle))
+            });
+            let r = found
+                .and_then(|el| el["ref"].as_str())
+                .and_then(|r| self.qa.refs.get(r).copied());
+            r.ok_or_else(|| format!("no visible element matching id '{want_id}'"))?
+        } else if let Some(want_label) = args["label"].as_str() {
+            let needle = want_label.to_ascii_lowercase();
+            let found = self.qa.elements.iter().find(|el| {
+                el["label"]
+                    .as_str()
+                    .is_some_and(|l| l.to_ascii_lowercase().contains(&needle))
+                    || el["value"]
+                        .as_str()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+            });
+            let r = found
+                .and_then(|el| el["ref"].as_str())
+                .and_then(|r| self.qa.refs.get(r).copied());
+            r.ok_or_else(|| format!("no visible element matching label '{want_label}'"))?
+        } else {
+            return Err("qa.act requires points, from/to, x/y, ref, id, or label".into());
+        };
+
+        let center = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
+        if let Some(to) = args.get("to") {
+            let t: [f32; 2] = serde_json::from_value(to.clone()).map_err(|e| e.to_string())?;
+            Ok(vec![center, t])
+        } else {
+            Ok(vec![center])
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn handle_qa_act(
+        &mut self,
+        screen: &impl Screen,
+        args: Value,
+        reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+    ) {
+        let action = args["action"].as_str().unwrap_or("tap").to_string();
+        if action == "key" {
+            let key = args["key"].as_str().unwrap_or("").to_string();
+            self.controller.tokio_rt.spawn_blocking(move || {
+                let res = crate::quack_qa::inject_evdev_key(&key)
+                    .map(|()| json!({ "ok": true, "dispatch": "evdev", "action": "key", "key": key }));
+                let _ = reply.send(res);
+            });
+            return;
+        }
+
+        let points = match self.resolve_qa_target(screen, &args) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let (vw, vh) = crate::quack_qa::logical_viewport(screen.window());
+        let duration_ms = args["duration_ms"].as_u64().unwrap_or(240).min(1_200);
+        let hold_ms = args["hold_ms"].as_u64().unwrap_or(550).min(3_000);
+        let settle_ms = args["settle_ms"].as_u64().unwrap_or(180).min(2_000);
+        let dispatch_pref = args["dispatch"].as_str().unwrap_or("slint");
+        let use_evdev = dispatch_pref == "evdev"
+            || (dispatch_pref == "auto" && crate::ui::touch::find_device().is_some());
+
+        if use_evdev {
+            let orient = self.controller.runtime.ctx.orientation_snapshot();
+            let rotation_deg = orient.rotation_deg as u32;
+            let start = points[0];
+            let end = *points.last().unwrap();
+            self.qa.last_touch = Some(crate::quack_qa::TouchMark { start, end });
+            self.controller.tokio_rt.spawn_blocking(move || {
+                let res = crate::quack_qa::inject_evdev_gesture(
+                    &action,
+                    &points,
+                    duration_ms,
+                    hold_ms,
+                    rotation_deg,
+                    vw,
+                    vh,
+                )
+                .map(|dev| {
+                    if settle_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(settle_ms));
+                    }
+                    json!({
+                        "ok": true,
+                        "dispatch": "evdev",
+                        "device": dev.display().to_string(),
+                        "rotation_deg": rotation_deg,
+                        "action": action,
+                        "start": start,
+                        "end": end,
+                    })
+                });
+                let _ = reply.send(res);
+            });
+        } else {
+            if self.qa.active_gesture.is_some() {
+                let _ = reply.send(Err("another paced Slint gesture is still in progress".into()));
+                return;
+            }
+            match crate::quack_qa::PacedGesture::build(
+                &action,
+                &points,
+                duration_ms,
+                hold_ms,
+                settle_ms,
+                vw,
+                vh,
+                reply,
+            ) {
+                Ok(gesture) => self.qa.active_gesture = Some(gesture),
+                Err(err) => log::warn!("qa.act rejected: {err}"),
+            }
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn handle_qa_voice_turn(
+        &mut self,
+        args: Value,
+        reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+    ) {
+        if self.controller.is_voice_speaking() {
+            let _ = reply.send(Err("voice session already active".into()));
+            return;
+        }
+        if args["clear_tap"].as_bool().unwrap_or(true) {
+            self.player.clear_tap();
+        }
+        let utterance = args["utterance"]
+            .as_str()
+            .unwrap_or("What time is it?")
+            .to_string();
+        let answer_text = args["reply"]
+            .as_str()
+            .unwrap_or("It is 8:45 PM.")
+            .to_string();
+        let speech_ms = args["speech_ms"].as_u64().unwrap_or(480).clamp(120, 3_500);
+        let end_conversation = args["end_conversation"].as_bool().unwrap_or(true);
+        let barge_in_stop = args["barge_in_stop"].as_bool().unwrap_or(false);
+        let tool_call = args.get("tool_call").cloned();
+
+        let session = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        session.push(VoiceEvent::SessionReady);
+        self.controller.inject_qa_voice(session.clone());
+        self.qa.voice = Some(session.clone());
+        if let Err(err) = self.core_tx.send(CoreEvent::Ui(UiEvent::Talk)) {
+            let _ = reply.send(Err(err.to_string()));
+            return;
+        }
+
+        let core_tx = self.core_tx.clone();
+        let player = self.player.clone();
+        self.controller.tokio_rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            session.push(VoiceEvent::InputTranscriptComplete(Some(utterance.clone())));
+            if let Some(tc) = tool_call
+                && let Some(tool_name) = tc["name"].as_str()
+            {
+                session.push(VoiceEvent::ToolCall {
+                    call_id: "qa-voice-tool-1".into(),
+                    name: tool_name.to_string(),
+                    arguments: tc.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                });
+                tokio::time::sleep(Duration::from_millis(90)).await;
+            }
+            session.push(VoiceEvent::OutputTranscript(answer_text.clone()));
+            session.push(VoiceEvent::AudioPcm24k(
+                crate::quack_qa::synthesize_speech_pcm24k(speech_ms),
+            ));
+
+            if barge_in_stop {
+                tokio::time::sleep(Duration::from_millis((speech_ms / 2).max(120))).await;
+                let _ = core_tx.send(CoreEvent::Ui(UiEvent::Stop));
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(speech_ms + 160)).await;
+                session.push(VoiceEvent::TurnComplete);
+                if end_conversation {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    session.push(VoiceEvent::ToolCall {
+                        call_id: "qa-voice-end".into(),
+                        name: "conversation_end".into(),
+                        arguments: json!({}),
+                    });
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+
+            let tap = player.tap_snapshot();
+            let _ = reply.send(Ok(json!({
+                "utterance": utterance,
+                "reply": answer_text,
+                "closed": session.closed(),
+                "tool_responses": session.responses(),
+                "audio_tap": tap,
+            })));
+        });
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn qa_voice_step(&mut self, step: Option<&str>) -> Result<Value, String> {
+        if step == Some("start") {
+            if self.controller.is_voice_speaking() {
+                return Err("voice session already active".into());
+            }
+            let session = Arc::new(crate::quack_qa::ScriptedVoice::default());
+            session.push(VoiceEvent::SessionReady);
+            self.controller.inject_qa_voice(session.clone());
+            self.qa.voice = Some(session);
+            self.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).map_err(|err| err.to_string())?;
+            return Ok(json!({}));
+        }
+        let voice = self.qa.voice.as_ref().ok_or("start the scripted session first")?;
+        if voice.closed() {
+            return Err("scripted voice session already closed".into());
+        }
+        match step {
+            Some("thinking") => voice.push(VoiceEvent::InputTranscriptComplete(Some("What is the time?".into()))),
+            Some("speaking") => {
+                voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
+                voice.push(VoiceEvent::AudioPcm24k(vec![0; 4800]));
+            }
+            Some("finish") => {
+                voice.push(VoiceEvent::TurnComplete);
+                let _ = self.core_tx.send(CoreEvent::Ui(UiEvent::Stop));
+            }
+            _ => return Err("unknown QA voice step".into()),
+        }
+        Ok(json!({}))
+    }
+}
+
+#[cfg(feature = "qa")]
+pub(super) fn qa_wait_duration(args: &Value) -> Duration {
+    Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(3_500).clamp(50, 12_000))
+}
+
+#[cfg(feature = "qa")]
+pub(super) fn qa_reply_timeout(name: &str, args: &Value) -> Duration {
+    // Allow the UI to receive work and publish a result after the command's own deadline.
+    let dispatch = Duration::from_secs(2);
+    match name {
+        "qa.wait_for" => qa_wait_duration(args) + dispatch,
+        "qa.record" if args["action"] == "stop" => Duration::from_secs(29),
+        "qa.screenshot" => Duration::from_secs(10),
+        "qa.audio_tap" if args["action"] == "save_wav" => Duration::from_secs(10),
+        // Evdev can hold for 3 seconds and settle for 2 seconds.
+        "qa.act" if args["action"] != "key" => Duration::from_secs(5) + dispatch,
+        "qa.voice_turn" => Duration::from_secs(5) + dispatch,
+        "qa.weather" | "qa.events" => dispatch,
+        _ => dispatch,
+    }
+}
+
+#[cfg(feature = "qa")]
+#[derive(Default)]
+pub(super) struct QaDriverState {
+    pub(super) voice: Option<Arc<crate::quack_qa::ScriptedVoice>>,
+    pub(super) lease: Option<QaLeaseState>,
+    pub(super) refs: HashMap<String, [f32; 4]>,
+    pub(super) elements: Vec<Value>,
+    pub(super) active_gesture: Option<crate::quack_qa::PacedGesture>,
+    pub(super) waiters: Vec<QaWaiter>,
+    pub(super) recording: Option<QaRecording>,
+    pub(super) last_touch: Option<crate::quack_qa::TouchMark>,
+    pub(super) last_ui_tick_ms: f64,
+    #[cfg(all(target_os = "linux", feature = "gpu"))]
+    pub(super) kms_stage_projection: Option<QaKmsStageProjection>,
+}
+
+#[cfg(all(feature = "qa", target_os = "linux", feature = "gpu"))]
+pub(super) struct QaKmsStageProjection {
+    pub(super) id: String,
+    pub(super) before_frame: u64,
+    pub(super) published_at: Instant,
+    pub(super) decode: presence::SpriteDecodeTiming,
+}
+
+#[cfg(feature = "qa")]
+pub(super) struct QaLeaseState {
+    pub(super) audible: bool,
+    pub(super) expires_at: Instant,
+    pub(super) saved_settings: quack_agent::state::DeviceSettings,
+}
+
+#[cfg(feature = "qa")]
+pub(super) struct QaRecording {
+    pub(super) started: Instant,
+    pub(super) last_capture: Instant,
+    pub(super) interval: Duration,
+    pub(super) max_frames: usize,
+    pub(super) frames: Vec<crate::quack_qa::RecordedFrame>,
+}
+
+#[cfg(feature = "qa")]
+pub(super) struct QaWaiter {
+    pub(super) expected: Value,
+    pub(super) started: Instant,
+    pub(super) deadline: Instant,
+    pub(super) reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+}
+
+#[cfg(feature = "qa")]
+impl QaWaiter {
+    pub(super) fn matches(&self, snap: &Value, settled: bool) -> bool {
+        let Some(obj) = self.expected.as_object() else {
+            return true;
+        };
+        for (k, v) in obj {
+            if k == "timeout_ms" {
+                continue;
+            }
+            if k == "settled" {
+                if v.as_bool() == Some(true) && !settled {
+                    return false;
+                }
+                continue;
+            }
+            if snap.get(k) != Some(v) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(any(test, feature = "qa"))]
+pub(super) fn validate_qa_output_path(path: &Path, state_dir: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("QA output path must not be empty".into());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "QA output path {} must not contain '..'",
+            path.display()
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(format!(
+            "QA output path {} must be absolute",
+            path.display()
+        ));
+    }
+    if path.is_symlink() {
+        return Err(format!(
+            "QA output path {} must not be a symlink",
+            path.display()
+        ));
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(canon) = std::fs::canonicalize(std::env::temp_dir()) {
+        allowed_roots.push(canon);
+    }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+        && let Ok(canon) = std::fs::canonicalize(PathBuf::from(runtime_dir))
+    {
+        allowed_roots.push(canon);
+    }
+    if let Ok(canon) = std::fs::canonicalize(state_dir) {
+        allowed_roots.push(canon);
+    }
+    if allowed_roots.is_empty() {
+        return Err("no valid QA output root directories exist".into());
+    }
+
+    let mut existing_ancestor: Option<&Path> = None;
+    for anc in path.ancestors() {
+        if std::fs::symlink_metadata(anc).is_ok() {
+            existing_ancestor = Some(anc);
+            break;
+        }
+    }
+    let Some(ancestor) = existing_ancestor else {
+        return Err(format!(
+            "QA output path {} has no existing ancestor",
+            path.display()
+        ));
+    };
+    let canon_ancestor = std::fs::canonicalize(ancestor).map_err(|e| {
+        format!(
+            "cannot resolve QA output path ancestor {}: {e}",
+            ancestor.display()
+        )
+    })?;
+    if !allowed_roots
+        .iter()
+        .any(|root| canon_ancestor.starts_with(root))
+    {
+        return Err(format!(
+            "QA output path {} is outside allowed scratch/state directories",
+            path.display()
+        ));
+    }
+
+    let suffix = path.strip_prefix(ancestor).map_err(|_| {
+        format!(
+            "QA output path {} failed ancestor prefix check",
+            path.display()
+        )
+    })?;
+    Ok(canon_ancestor.join(suffix))
+}
+
+pub(super) fn utc_rfc3339_from_unix(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+pub(super) fn utc_now_from_system_time<T: serde::de::DeserializeOwned>() -> T {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let rfc3339 = utc_rfc3339_from_unix(secs);
+    serde_json::from_value(Value::String(rfc3339)).expect("valid RFC3339 UTC timestamp")
+}

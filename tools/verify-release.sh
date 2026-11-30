@@ -68,9 +68,9 @@ check_private() {
     fi
 }
 
-check reject_pattern 'let _ = .*invoke_sync' crates/home-companion/src/quack_bridge.rs
+check reject_pattern 'let _ = .*invoke_sync' crates/home-companion/src/quack_bridge
 check reject_pattern 'TV code: 482-910' crates/spike-ui/ui/
-check reject_pattern 'satellite:[[:space:]]*true' crates/spike-ui/ui/design/quack-components.slint
+check reject_pattern 'satellite:[[:space:]]*true' crates/spike-ui/ui/design/
 check ./tools/check-spdx.sh
 check check_private
 

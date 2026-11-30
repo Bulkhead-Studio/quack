@@ -1,0 +1,1051 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Direct and live voice turn execution, audio draining, and VoiceFacade helpers.
+
+use super::*;
+
+/// 20 ms of 16 kHz mono 16-bit PCM = 320 samples = 640 bytes.
+pub(super) const VOICE_PCM16_CHUNK_BYTES: usize = 640;
+
+/// Default timeout while awaiting the next `VoiceEvent` during a direct voice turn.
+pub(super) const DIRECT_VOICE_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+
+/// Structured outcome of one direct voice turn (bypassing Wyoming and Vosk reflexes).
+#[derive(Debug, Clone)]
+pub struct DirectVoiceTurnOutcome {
+    pub turn_id: u64,
+    pub presentation_id: u64,
+    pub interrupted: bool,
+    pub input_transcript: String,
+    pub output_transcript: String,
+    pub text_deltas: Vec<String>,
+    pub audio_pcm24k_bytes: usize,
+    pub tool_calls: Vec<ToolInvocationResult>,
+    pub stale_events_dropped: usize,
+}
+
+pub(super) struct VoiceActivity {
+    pub(super) speaking: Arc<AtomicBool>,
+    pub(super) turns: Arc<Mutex<usize>>,
+}
+
+impl Drop for VoiceActivity {
+    fn drop(&mut self) {
+        let mut turns = self.turns.lock().unwrap();
+        *turns -= 1;
+        self.speaking.store(*turns > 0, Ordering::Release);
+    }
+}
+
+/// Bounded 20 ms PCM16 frame buffer between the capture/wake thread and the Gemini Live uplink.
+/// 256 frames = 5.12 s (~160 KiB peak), ensuring one-shot wake-word + continuous prompt audio
+/// never drops frames even during slow/cold TLS + WebSocket handshakes.
+pub const LIVE_VOICE_PCM_CHANNEL_CAPACITY: usize = 256;
+
+/// Maximum PCM16 bytes coalesced into a single uplink burst when draining queued connect backlog
+/// (16,000 B = 500 ms at 16 kHz mono PCM16). Steady-state live frames flush immediately at 40 ms.
+pub const LIVE_VOICE_MAX_BURST_BYTES: usize = 16_000;
+
+/// Active live direct-voice turn handle held by `Core` for streaming 16 kHz mic PCM16
+/// and instant (<1 ms) local Stop / barge-in cancellation.
+pub struct LiveVoiceTurnHandle {
+    pub(super) pcm_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    pub(super) cancel: Arc<AtomicBool>,
+    pub(super) preserve_resume: Arc<AtomicBool>,
+    pub(super) cancel_wake: Arc<tokio::sync::Notify>,
+    pub(super) voice_stream: Arc<Mutex<Option<Arc<Stream>>>>,
+    pub(super) dropped_pcm_frames: Arc<AtomicU64>,
+    pub(super) turn_id: u64,
+}
+
+impl LiveVoiceTurnHandle {
+    /// Non-blocking enqueue of a 20 ms 16 kHz mono capture frame into the Gemini Live uplink.
+    pub fn push_pcm(&self, samples: &[i16]) {
+        if self.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.pcm_tx.try_send(bytes) {
+            self.dropped_pcm_frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Number of capture frames dropped due to uplink channel saturation.
+    pub fn dropped_pcm_frames(&self) -> u64 {
+        self.dropped_pcm_frames.load(Ordering::Relaxed)
+    }
+
+    /// Immediately cancels the turn, bumps `turn_id` fencing, clears session resumption, and
+    /// flushes/aborts speaker audio.
+    pub fn cancel(&self, controller: &QuackApplianceController) {
+        self.preserve_resume.store(false, Ordering::Release);
+        self.cancel.store(true, Ordering::Release);
+        self.cancel_wake.notify_one();
+        controller.voice_sound_boundary.store(0, Ordering::Release);
+        controller.runtime().ctx.sessions.barge_in();
+        controller.runtime().ctx.clear_resume_token();
+        if let Some(stream) = self.voice_stream.lock().unwrap().take() {
+            let _ = stream.flush();
+            stream.abort();
+        }
+        controller.mark_ui_dirty();
+        log::info!(
+            event = "quack_voice_cancelled",
+            turn_id = self.turn_id,
+            dropped_pcm_frames = self.dropped_pcm_frames();
+            "Project Quack direct voice turn {} cancelled",
+            self.turn_id
+        );
+    }
+
+    /// Quietly closes an idle multi-turn session after follow-up timeout while preserving the
+    /// latest `ResumeToken` so a follow-up wake retains conversational context.
+    pub fn finish_idle(&self, controller: &QuackApplianceController) {
+        self.preserve_resume.store(true, Ordering::Release);
+        self.cancel.store(true, Ordering::Release);
+        self.cancel_wake.notify_one();
+        controller.voice_sound_boundary.store(0, Ordering::Release);
+        if let Some(stream) = self.voice_stream.lock().unwrap().take() {
+            let _ = stream.flush();
+            stream.abort();
+        }
+        controller.mark_ui_dirty();
+        log::info!(
+            event = "quack_voice_idle_closed",
+            turn_id = self.turn_id,
+            dropped_pcm_frames = self.dropped_pcm_frames();
+            "Project Quack direct voice turn {} closed quietly (resume token preserved)",
+            self.turn_id
+        );
+    }
+}
+
+impl QuackApplianceController {
+    /// Substitutes the transport for the next real Core-triggered voice turn.
+    #[cfg(feature = "qa")]
+    pub fn inject_qa_voice(&self, session: Arc<dyn VoiceSession>) {
+        *self.qa_next_voice.lock().unwrap() = Some(session);
+    }
+
+    /// Starts a live direct-voice turn on the shared Tokio runtime, streaming 16 kHz mic PCM16
+    /// straight into `adk-realtime` (`GeminiRealtimeModel` -> `TungsteniteGeminiLiveSession`
+    /// fallback) and playing returned 24 kHz audio through `audio::Player::open_voice_stream`.
+    pub fn start_live_voice_turn(
+        &self,
+        player: Player,
+        core_tx: std::sync::mpsc::Sender<CoreEvent>,
+        ui_tx: std::sync::mpsc::Sender<UiCommand>,
+        wake_language_hint: Option<String>,
+    ) -> Result<LiveVoiceTurnHandle, String> {
+        #[cfg(feature = "qa")]
+        let injected = self.qa_next_voice.lock().unwrap().take();
+        #[cfg(not(feature = "qa"))]
+        let injected: Option<Arc<dyn VoiceSession>> = None;
+        let api_key = if injected.is_some() {
+            String::new()
+        } else {
+            std::env::var(&self.api_key_env)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("missing voice API key in env {}", self.api_key_env))?
+        };
+
+        let (pcm_tx, mut pcm_rx) =
+            tokio::sync::mpsc::channel::<Vec<u8>>(LIVE_VOICE_PCM_CHANNEL_CAPACITY);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let preserve_resume = Arc::new(AtomicBool::new(false));
+        let cancel_wake = Arc::new(tokio::sync::Notify::new());
+        let wake_bg = Arc::clone(&cancel_wake);
+        let voice_stream: Arc<Mutex<Option<Arc<Stream>>>> = Arc::new(Mutex::new(None));
+        let dropped_pcm_frames = Arc::new(AtomicU64::new(0));
+
+        let runtime = Arc::clone(&self.runtime);
+        let initial_turn_id = runtime.ctx.sessions.begin_turn();
+        let presentation_id = runtime.ctx.sessions.current_presentation_id();
+        let model = self.model.clone();
+        let ui_dirty = self.ui_dirty.clone();
+        let sound_boundary = Arc::clone(&self.voice_sound_boundary);
+        let cancel_bg = Arc::clone(&cancel);
+        let preserve_resume_bg = Arc::clone(&preserve_resume);
+        let stream_bg = Arc::clone(&voice_stream);
+        let dropped_bg = Arc::clone(&dropped_pcm_frames);
+
+        let activity = VoiceActivity {
+            speaking: Arc::clone(&self.voice_speaking),
+            turns: Arc::clone(&self.live_turns),
+        };
+        {
+            let mut turns = activity.turns.lock().unwrap();
+            *turns += 1;
+            activity.speaking.store(true, Ordering::Release);
+        }
+        self.tokio_rt.spawn(async move {
+            struct CompletedToolCall {
+                call_id: String,
+                wire_name: String,
+                started_ms: u64,
+                arguments: Value,
+                res: ToolInvocationResult,
+            }
+            struct VoiceAudioFeeder {
+                tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+                task: tokio::task::JoinHandle<()>,
+            }
+            enum LoopAction {
+                Voice(Result<Option<VoiceEvent>, String>),
+                ToolDone(CompletedToolCall),
+                AudioDrained,
+                InboxWake,
+                Cancelled,
+            }
+
+            let mut turn_id = initial_turn_id;
+            let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
+            let lead_id = runtime
+                .ctx
+                .settings
+                .get()
+                .effective_lead_character_id()
+                .to_string();
+            let voice = runtime.ctx.characters.resolve_voice(
+                &lead_id,
+                quack_agent::voice::GEMINI_LIVE_VOICES,
+                quack_agent::voice::DEFAULT_GEMINI_LIVE_VOICE,
+            );
+            let system_instruction =
+                runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint.as_deref());
+            let tools = voice_tool_definitions(&runtime);
+            log::info!("quack voice turn {turn_id}: lead={lead_id} voice={voice}");
+            let cfg = VoiceSessionConfig {
+                model: model.clone(),
+                system_instruction,
+                voice,
+                tools,
+                manual_vad: false,
+            };
+
+            let opts = VoiceConnectOptions::default()
+                .with_resume_handle(runtime.ctx.sessions.resume_token());
+            let connection = if let Some(session) = injected {
+                Ok(session)
+            } else {
+                tokio::select! {
+                    result = connect_voice_session(&api_key, cfg, opts) => result.map(|c| c.session),
+                    _ = wake_bg.notified() => return,
+                }
+            };
+            let session = match connection {
+                Ok(session) => session,
+                Err(err) => {
+                    timer.trace.reply_summary = Some(err.clone());
+                    runtime.ctx.traces.push(timer.finish("error"));
+                    drop(activity);
+                    if runtime.ctx.sessions.is_turn_current(turn_id) {
+                        let _ = core_tx.send(CoreEvent::QuackVoiceDone {
+                            ok: false,
+                            error: Some(err),
+                        });
+                    }
+                    return;
+                }
+            };
+            timer.mark_ws_ready();
+            runtime.ctx.sessions.mark_connected();
+
+            // Gate audio uplink on `setupComplete` (`SessionReady` or first non-error server
+            // event for mocks), then coalesce queued one-shot connect backlog into bursts up to
+            // `LIVE_VOICE_MAX_BURST_BYTES` (500 ms) so opening words never drop or crawl.
+            let setup_ready = Arc::new(AtomicBool::new(false));
+            let setup_ready_notify = Arc::new(tokio::sync::Notify::new());
+            let uplink_session = Arc::clone(&session);
+            let uplink_cancel = Arc::clone(&cancel_bg);
+            let uplink_cancel_wake = Arc::clone(&wake_bg);
+            let uplink_ready = Arc::clone(&setup_ready);
+            let uplink_ready_notify = Arc::clone(&setup_ready_notify);
+            let uplink_task = tokio::spawn(async move {
+                while !uplink_ready.load(Ordering::Acquire) {
+                    if uplink_cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = uplink_ready_notify.notified() => {}
+                        _ = uplink_cancel_wake.notified() => return,
+                    }
+                }
+                while let Some(mut chunk) = pcm_rx.recv().await {
+                    if uplink_cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    while chunk.len() < LIVE_VOICE_MAX_BURST_BYTES {
+                        match pcm_rx.try_recv() {
+                            Ok(next) => chunk.extend_from_slice(&next),
+                            Err(_) => break,
+                        }
+                    }
+                    if uplink_session.send_pcm16_16k(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut job_rx = runtime.ctx.jobs.subscribe();
+            let job_inbox_runtime = Arc::clone(&runtime);
+            let job_inbox_task = tokio::spawn(async move {
+                loop {
+                    match job_rx.recv().await {
+                        Ok(ev) => job_inbox_runtime.ctx.voice_inbox.push_job_event(ev),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            let (tool_res_tx, mut tool_res_rx) =
+                tokio::sync::mpsc::unbounded_channel::<CompletedToolCall>();
+            let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+            let inbox_notify = runtime.ctx.voice_inbox.notify_handle();
+
+            let mut audio_feeder: Option<VoiceAudioFeeder> = None;
+            let mut audio_drain_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
+            let mut audio_drain_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut go_away_received = false;
+
+            let mut heard = String::new();
+            let mut answer = String::new();
+            let mut speaking_notified = false;
+            let mut thinking_notified = false;
+            let mut pending_sound = None;
+            let mut outcome_ok = true;
+            let mut outcome_err: Option<String> = None;
+
+            let mark_setup_ready = || {
+                if !setup_ready.swap(true, Ordering::AcqRel) {
+                    setup_ready_notify.notify_waiters();
+                }
+            };
+
+            loop {
+                if cancel_bg.load(Ordering::Acquire)
+                    || !runtime.ctx.sessions.is_turn_current(turn_id)
+                {
+                    break;
+                }
+                let turn_idle = !thinking_notified
+                    && !speaking_notified
+                    && audio_drain_rx.is_none()
+                    && in_flight_tools.is_empty();
+                let has_pending_inbox = runtime.ctx.voice_inbox.pending_count() > 0;
+                let action = tokio::select! {
+                    event = session.next_event(Duration::from_secs(25)) => LoopAction::Voice(event),
+                    Some(completed) = tool_res_rx.recv() => LoopAction::ToolDone(completed),
+                    _ = async {
+                        if let Some(rx) = audio_drain_rx.as_mut() {
+                            let _ = rx.await;
+                        }
+                    }, if audio_drain_rx.is_some() => LoopAction::AudioDrained,
+                    _ = inbox_notify.notified(), if turn_idle => LoopAction::InboxWake,
+                    _ = tokio::time::sleep(Duration::from_millis(80)), if turn_idle && has_pending_inbox => LoopAction::InboxWake,
+                    _ = wake_bg.notified() => LoopAction::Cancelled,
+                };
+                if cancel_bg.load(Ordering::Acquire) || !runtime.ctx.sessions.is_turn_current(turn_id) {
+                    break;
+                }
+                match action {
+                    LoopAction::Cancelled => break,
+                    LoopAction::AudioDrained => {
+                        audio_drain_rx = None;
+                        audio_drain_task = None;
+                        if cancel_bg.load(Ordering::Acquire)
+                            || !runtime.ctx.sessions.is_turn_current(turn_id)
+                        {
+                            break;
+                        }
+                        timer.trace.reply_summary = (!answer.is_empty()).then(|| answer.clone());
+                        runtime.ctx.traces.push(timer.finish("ok"));
+                        timer = ActiveTurnTimer::start(
+                            turn_id,
+                            runtime.ctx.sessions.current_presentation_id(),
+                        );
+                        timer.mark_ws_ready();
+                        heard.clear();
+                        answer.clear();
+                        thinking_notified = false;
+                        speaking_notified = false;
+                        if let Some(id) = pending_sound.take().filter(|id| {
+                            runtime.ctx.sounds.active().is_some_and(|sound| {
+                                sound.playing && sound.presentation_id == *id
+                            })
+                        }) {
+                            let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                            sound_boundary.store(id, Ordering::Release);
+                        } else if !go_away_received {
+                            let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                        }
+                        if go_away_received {
+                            log::info!(
+                                event = "quack_voice_go_away_rotate",
+                                turn_id = turn_id;
+                                "rotating Gemini Live session cleanly at idle boundary after GoAway"
+                            );
+                            break;
+                        }
+                        if in_flight_tools.is_empty()
+                            && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
+                                runtime.ctx.settings.get().focus_mode,
+                                Some(turn_id),
+                            )
+                        {
+                            let _ = session.send_text(&msg).await;
+                        }
+                    }
+                    LoopAction::InboxWake => {
+                        if !thinking_notified
+                            && !speaking_notified
+                            && audio_drain_rx.is_none()
+                            && in_flight_tools.is_empty()
+                            && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
+                                runtime.ctx.settings.get().focus_mode,
+                                Some(turn_id),
+                            )
+                        {
+                            let _ = session.send_text(&msg).await;
+                        }
+                    }
+                    LoopAction::ToolDone(completed) => {
+                        if in_flight_tools.remove(&completed.call_id).is_none() {
+                            continue;
+                        }
+                        timer.mark_tool_done();
+                        ui_dirty.mark();
+                        if completed.res.ok
+                            && matches!(
+                                completed.res.tool.as_str(),
+                                "sounds.play" | "sounds.replay" | "sounds.different"
+                            )
+                        {
+                            pending_sound = runtime
+                                .ctx
+                                .sounds
+                                .active()
+                                .filter(|s| s.playing)
+                                .map(|s| s.presentation_id);
+                            timer.mark_first_frame();
+                        }
+                        timer.trace.tools.push(ToolTraceEntry {
+                            tool: completed.res.tool.clone(),
+                            principal: CallerPrincipal::FamilyVoice.as_str().to_string(),
+                            started_ms: completed.started_ms,
+                            duration_ms: completed.res.duration_ms,
+                            ok: completed.res.ok,
+                            input_summary: completed.arguments,
+                            output_summary: completed.res.output.clone(),
+                        });
+                        if !cancel_bg.load(Ordering::Acquire)
+                            && runtime.ctx.sessions.is_turn_current(turn_id)
+                        {
+                            let _ = session
+                                .send_tool_response(
+                                    &completed.call_id,
+                                    &completed.wire_name,
+                                    completed.res.output,
+                                )
+                                .await;
+                        }
+                        if runtime.ctx.is_conversation_ended(turn_id) {
+                            break;
+                        }
+                    }
+                    LoopAction::Voice(event) => match event {
+                        Ok(Some(VoiceEvent::SessionReady)) => {
+                            timer.mark_ws_ready();
+                            mark_setup_ready();
+                        }
+                        Ok(Some(VoiceEvent::ResumeToken(tok))) => {
+                            mark_setup_ready();
+                            runtime.ctx.sessions.set_resume_token(tok);
+                        }
+                        Ok(Some(VoiceEvent::InputTranscript(delta))) => {
+                            mark_setup_ready();
+                            heard.push_str(&delta);
+                            timer.trace.utterance_summary = Some(heard.clone());
+                            let _ = ui_tx.send(UiCommand::Heard(heard.clone()));
+                        }
+                        Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
+                            mark_setup_ready();
+                            if let Some(transcript) = transcript {
+                                heard = transcript;
+                                timer.trace.utterance_summary = Some(heard.clone());
+                                let _ = ui_tx.send(UiCommand::Heard(heard.clone()));
+                            }
+                            if !thinking_notified && !speaking_notified {
+                                thinking_notified = true;
+                                timer.mark_end_of_speech();
+                                let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                            }
+                        }
+                        Ok(Some(event)) if event.spoken_caption_delta().is_some() => {
+                            mark_setup_ready();
+                            if !runtime.ctx.sessions.is_turn_current(turn_id) {
+                                continue;
+                            }
+                            if !thinking_notified && !speaking_notified {
+                                thinking_notified = true;
+                                timer.mark_end_of_speech();
+                                let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                            }
+                            answer.push_str(event.spoken_caption_delta().unwrap());
+                            let _ = ui_tx.send(UiCommand::Answer(answer.clone()));
+                        }
+                        Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
+                            mark_setup_ready();
+                            if cancel_bg.load(Ordering::Acquire)
+                                || !runtime.ctx.sessions.is_turn_current(turn_id)
+                            {
+                                runtime.ctx.traces.record_dropped_stale_audio(1);
+                                continue;
+                            }
+                            // If a previous reply's audio drain was still finishing when new
+                            // speech audio arrives, cancel the stale drain immediately.
+                            if let Some(handle) = audio_drain_task.take() {
+                                handle.abort();
+                            }
+                            audio_drain_rx = None;
+                            timer.mark_first_audio();
+                            if !speaking_notified {
+                                speaking_notified = true;
+                                let _ = core_tx.send(CoreEvent::QuackVoiceSpeaking);
+                            }
+                            if audio_feeder.is_none() {
+                                let st = Arc::new(player.open_voice_stream(StreamFormat {
+                                    rate: 24_000,
+                                    width: 2,
+                                    channels: 1,
+                                }));
+                                *stream_bg.lock().unwrap() = Some(Arc::clone(&st));
+                                let (tx, mut rx) =
+                                    tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                                let task = tokio::task::spawn_blocking(move || {
+                                    while let Some(chunk) = rx.blocking_recv() {
+                                        if st.push(&chunk).is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                audio_feeder = Some(VoiceAudioFeeder { tx: Some(tx), task });
+                            }
+                            if let Some(ref feeder) = audio_feeder
+                                && let Some(ref tx) = feeder.tx
+                            {
+                                let _ = tx.send(bytes);
+                            }
+                        }
+                        Ok(Some(VoiceEvent::ToolCall {
+                            call_id,
+                            name,
+                            mut arguments,
+                        })) => {
+                            mark_setup_ready();
+                            if cancel_bg.load(Ordering::Acquire)
+                                || !runtime.ctx.sessions.is_turn_current(turn_id)
+                            {
+                                continue;
+                            }
+                            if !thinking_notified && !speaking_notified {
+                                thinking_notified = true;
+                                timer.mark_end_of_speech();
+                                let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                            }
+                            timer.mark_tool_call();
+                            let started_ms = timer.elapsed_ms();
+                            let needs_sound_lang = matches!(
+                                name.as_str(),
+                                "sounds_play"
+                                    | "sounds.play"
+                                    | "sounds_create"
+                                    | "sounds.create"
+                                    | "sounds_different"
+                                    | "sounds.different"
+                            ) || (name == "sounds"
+                                && arguments
+                                    .get("action")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|a| matches!(a, "play" | "create" | "different")));
+                            if needs_sound_lang
+                                && let Some(args) = arguments.as_object_mut()
+                            {
+                                args.entry("lang").or_insert_with(|| {
+                                    json!(runtime.ctx.language_for_transcript_with_hint(
+                                        &heard,
+                                        wake_language_hint.as_deref()
+                                    ))
+                                });
+                            }
+                            remove_model_confirmation(&mut arguments);
+                            let rt_bg = Arc::clone(&runtime);
+                            let tx_bg = tool_res_tx.clone();
+                            let call_id_bg = call_id.clone();
+                            let wire_name_bg = name.clone();
+                            let args_bg = arguments.clone();
+                            let handle = tokio::spawn(async move {
+                                let res = rt_bg
+                                    .invoke(CallerPrincipal::FamilyVoice, &wire_name_bg, args_bg.clone())
+                                    .await;
+                                let _ = tx_bg.send(CompletedToolCall {
+                                    call_id: call_id_bg,
+                                    wire_name: wire_name_bg,
+                                    started_ms,
+                                    arguments: args_bg,
+                                    res,
+                                });
+                            });
+                            if let Some(prev) = in_flight_tools.insert(call_id, handle) {
+                                prev.abort();
+                            }
+                        }
+                        Ok(Some(VoiceEvent::ToolCallCancelled(ids))) => {
+                            for id in ids {
+                                if let Some(handle) = in_flight_tools.remove(&id) {
+                                    handle.abort();
+                                }
+                            }
+                        }
+                        Ok(Some(VoiceEvent::GoAway { time_left_ms })) => {
+                            go_away_received = true;
+                            log::warn!(
+                                event = "quack_voice_go_away",
+                                time_left_ms = time_left_ms;
+                                "Gemini Live GoAway received (time_left_ms={time_left_ms:?}); will rotate cleanly at next idle boundary"
+                            );
+                        }
+                        Ok(Some(VoiceEvent::Interrupted)) => {
+                            // Full-duplex server barge-in: abort tools and flush speaker audio in
+                            // <1 ms, advance monotonic turn fencing, and keep the live WebSocket
+                            // session open so Gemini answers the user's interruption seamlessly.
+                            timer.mark_barge_in();
+                            for (_, handle) in in_flight_tools.drain() {
+                                handle.abort();
+                            }
+                            if let Some(handle) = audio_drain_task.take() {
+                                handle.abort();
+                            }
+                            audio_drain_rx = None;
+                            if let Some(mut feeder) = audio_feeder.take() {
+                                feeder.tx.take();
+                                feeder.task.abort();
+                            }
+                            if let Some(st) = stream_bg.lock().unwrap().take() {
+                                let _ = st.flush();
+                                st.abort();
+                            }
+                            timer.trace.reply_summary = (!answer.is_empty()).then(|| answer.clone());
+                            runtime.ctx.traces.push(timer.finish("interrupted"));
+                            turn_id = runtime.ctx.sessions.barge_in();
+                            timer = ActiveTurnTimer::start(
+                                turn_id,
+                                runtime.ctx.sessions.current_presentation_id(),
+                            );
+                            timer.mark_ws_ready();
+                            heard.clear();
+                            answer.clear();
+                            thinking_notified = false;
+                            speaking_notified = false;
+                            pending_sound = None;
+                            let _ = ui_tx.send(UiCommand::Heard(String::new()));
+                            let _ = ui_tx.send(UiCommand::Answer(String::new()));
+                            let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                            ui_dirty.mark();
+                        }
+                        Ok(Some(VoiceEvent::TurnComplete)) => {
+                            mark_setup_ready();
+                            if audio_feeder.is_some() || stream_bg.lock().unwrap().is_some() {
+                                // Drain buffered playback asynchronously so `select!` stays 100%
+                                // responsive to barge-in (`Interrupted`) and `cancel` while the
+                                // tail of the spoken reply plays out.
+                                let feeder = audio_feeder.take();
+                                if let Some(prev) = audio_drain_task.take() {
+                                    prev.abort();
+                                }
+                                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                                let drain_stream = Arc::clone(&stream_bg);
+                                let drain_player = player.clone();
+                                let drain_cancel = Arc::clone(&cancel_bg);
+                                let handle = tokio::spawn(async move {
+                                    if let Some(mut f) = feeder {
+                                        f.tx.take();
+                                        let _ = f.task.await;
+                                    }
+                                    drain_voice_audio(&drain_stream, &drain_player, &drain_cancel)
+                                        .await;
+                                    let _ = done_tx.send(());
+                                });
+                                audio_drain_task = Some(handle);
+                                audio_drain_rx = Some(done_rx);
+                            } else {
+                                // Silent/tool-only turn: complete immediately on the hot path.
+                                if cancel_bg.load(Ordering::Acquire)
+                                    || !runtime.ctx.sessions.is_turn_current(turn_id)
+                                {
+                                    break;
+                                }
+                                timer.trace.reply_summary =
+                                    (!answer.is_empty()).then(|| answer.clone());
+                                runtime.ctx.traces.push(timer.finish("ok"));
+                                timer = ActiveTurnTimer::start(
+                                    turn_id,
+                                    runtime.ctx.sessions.current_presentation_id(),
+                                );
+                                timer.mark_ws_ready();
+                                heard.clear();
+                                answer.clear();
+                                thinking_notified = false;
+                                speaking_notified = false;
+                                if let Some(id) = pending_sound.take().filter(|id| {
+                                    runtime.ctx.sounds.active().is_some_and(|sound| {
+                                        sound.playing && sound.presentation_id == *id
+                                    })
+                                }) {
+                                    let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                                    sound_boundary.store(id, Ordering::Release);
+                                } else if !go_away_received {
+                                    let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                                }
+                                if go_away_received {
+                                    log::info!(
+                                        event = "quack_voice_go_away_rotate",
+                                        turn_id = turn_id;
+                                        "rotating Gemini Live session cleanly at idle boundary after GoAway"
+                                    );
+                                    break;
+                                }
+                                if in_flight_tools.is_empty()
+                                    && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
+                                        runtime.ctx.settings.get().focus_mode,
+                                        Some(turn_id),
+                                    )
+                                {
+                                    let _ = session.send_text(&msg).await;
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Ok(Some(VoiceEvent::Error(e))) => {
+                            outcome_ok = false;
+                            outcome_err = Some(e);
+                            break;
+                        }
+                        Ok(Some(_)) => {}
+                        Err(e) => {
+                            if !cancel_bg.load(Ordering::Acquire) {
+                                outcome_ok = false;
+                                outcome_err = Some(e);
+                            }
+                            break;
+                        }
+                    },
+                }
+            }
+
+            uplink_task.abort();
+            job_inbox_task.abort();
+            for (_, handle) in in_flight_tools.drain() {
+                handle.abort();
+            }
+            let preserve_idle = preserve_resume_bg.load(Ordering::Acquire);
+            if runtime.ctx.sessions.is_turn_current(turn_id) {
+                if !outcome_ok
+                    || (cancel_bg.load(Ordering::Acquire) && !preserve_idle)
+                    || runtime.ctx.is_conversation_ended(turn_id)
+                {
+                    runtime.ctx.clear_resume_token();
+                }
+                sound_boundary.store(0, Ordering::Release);
+            }
+            runtime.ctx.sessions.mark_closed();
+            let _ = session.close().await;
+
+            if cancel_bg.load(Ordering::Acquire) {
+                if let Some(handle) = audio_drain_task.take() {
+                    handle.abort();
+                }
+                if let Some(mut f) = audio_feeder.take() {
+                    f.tx.take();
+                    f.task.abort();
+                }
+                if let Some(st) = stream_bg.lock().unwrap().take() {
+                    let _ = st.flush();
+                    st.abort();
+                }
+            } else {
+                if let Some(handle) = audio_drain_task.take() {
+                    let _ = handle.await;
+                }
+                if let Some(mut f) = audio_feeder.take() {
+                    f.tx.take();
+                    let _ = f.task.await;
+                }
+                drain_voice_audio(&stream_bg, &player, &cancel_bg).await;
+            }
+
+            let dropped = dropped_bg.load(Ordering::Relaxed);
+            if dropped > 0 {
+                log::warn!(
+                    event = "quack_voice_pcm_dropped",
+                    turn_id = turn_id,
+                    dropped_frames = dropped;
+                    "Project Quack voice turn {turn_id} dropped {dropped} mic PCM frame(s)"
+                );
+            }
+
+            timer.trace.reply_summary = outcome_err
+                .clone()
+                .or_else(|| (!answer.is_empty()).then_some(answer));
+            let status = if cancel_bg.load(Ordering::Acquire) && !preserve_idle {
+                "interrupted"
+            } else if outcome_ok {
+                "ok"
+            } else {
+                "error"
+            };
+            runtime.ctx.traces.push(timer.finish(status));
+            ui_dirty.mark();
+            drop(activity);
+            if !cancel_bg.load(Ordering::Acquire) && runtime.ctx.sessions.is_turn_current(turn_id) {
+                let _ = core_tx.send(CoreEvent::QuackVoiceDone {
+                    ok: outcome_ok,
+                    error: outcome_err,
+                });
+            }
+        });
+
+        Ok(LiveVoiceTurnHandle {
+            pcm_tx,
+            cancel,
+            preserve_resume,
+            cancel_wake,
+            voice_stream,
+            dropped_pcm_frames,
+            turn_id: initial_turn_id,
+        })
+    }
+
+    /// Executes one direct voice turn.
+    ///
+    /// Streams optional 16 kHz PCM16 audio chunks and/or a text prompt directly to `session`,
+    /// dispatches any `VoiceEvent::ToolCall` against `QuackRuntime` (`CallerPrincipal::FamilyVoice`),
+    /// returns tool results back to `session`, enforces monotonic `turn_id` fencing on barge-in /
+    /// interrupt, and records the completed `TurnTrace` in `runtime.ctx.traces`.
+    pub fn run_direct_voice_turn(
+        &self,
+        session: &dyn VoiceSession,
+        user_input: &str,
+        pcm_fixture: Option<&[u8]>,
+    ) -> Result<DirectVoiceTurnOutcome, String> {
+        self.tokio_rt.block_on(async {
+            let sessions = &self.runtime.ctx.sessions;
+            let turn_id = sessions.begin_turn();
+            let presentation_id = sessions.current_presentation_id();
+            let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
+            if !user_input.trim().is_empty() {
+                timer.trace.utterance_summary = Some(user_input.to_string());
+            }
+
+            // Stream optional 16 kHz PCM16 audio fixture directly (zero Vosk reflex buffering).
+            if let Some(pcm) = pcm_fixture {
+                for chunk in pcm.chunks(VOICE_PCM16_CHUNK_BYTES) {
+                    session.send_pcm16_16k(chunk).await?;
+                }
+                session.commit_audio().await?;
+            }
+            if !user_input.trim().is_empty() {
+                session.send_text(user_input).await?;
+            }
+            timer.mark_end_of_speech();
+
+            let mut interrupted = false;
+            let mut input_transcript = String::new();
+            let mut output_transcript = String::new();
+            let mut text_deltas = Vec::new();
+            let mut audio_pcm24k_bytes = 0usize;
+            let mut tool_calls = Vec::new();
+            let mut stale_events_dropped = 0usize;
+
+            loop {
+                let maybe_evt = session.next_event(DIRECT_VOICE_EVENT_TIMEOUT).await?;
+                let Some(evt) = maybe_evt else {
+                    break;
+                };
+
+                match evt {
+                    VoiceEvent::SessionReady => {
+                        timer.mark_ws_ready();
+                    }
+                    VoiceEvent::ResumeToken(tok) => {
+                        sessions.set_resume_token(tok);
+                    }
+                    VoiceEvent::InputTranscript(s) => {
+                        input_transcript.push_str(&s);
+                        if timer.trace.utterance_summary.is_none() && !input_transcript.is_empty() {
+                            timer.trace.utterance_summary = Some(input_transcript.clone());
+                        }
+                    }
+                    VoiceEvent::InputTranscriptComplete(transcript) => {
+                        if let Some(transcript) = transcript {
+                            input_transcript = transcript;
+                            timer.trace.utterance_summary = Some(input_transcript.clone());
+                        }
+                    }
+                    VoiceEvent::OutputTranscript(s) => {
+                        if !sessions.is_turn_current(turn_id) {
+                            stale_events_dropped += 1;
+                            continue;
+                        }
+                        output_transcript.push_str(&s);
+                    }
+                    VoiceEvent::TextDelta(s) => {
+                        if !sessions.is_turn_current(turn_id) {
+                            stale_events_dropped += 1;
+                            continue;
+                        }
+                        text_deltas.push(s);
+                    }
+                    VoiceEvent::AudioPcm24k(bytes) => {
+                        if !sessions.is_turn_current(turn_id) {
+                            stale_events_dropped += 1;
+                            self.runtime.ctx.traces.record_dropped_stale_audio(1);
+                            continue;
+                        }
+                        timer.mark_first_audio();
+                        audio_pcm24k_bytes += bytes.len();
+                    }
+                    VoiceEvent::ToolCall {
+                        call_id,
+                        name,
+                        mut arguments,
+                    } => {
+                        if !sessions.is_turn_current(turn_id) {
+                            stale_events_dropped += 1;
+                            continue;
+                        }
+                        timer.mark_tool_call();
+                        let started_ms = timer.elapsed_ms();
+                        remove_model_confirmation(&mut arguments);
+                        let res = self
+                            .runtime
+                            .invoke(CallerPrincipal::FamilyVoice, &name, arguments.clone())
+                            .await;
+                        timer.mark_tool_done();
+                        if res.tool == "sounds.play" && res.ok {
+                            timer.mark_first_frame();
+                        }
+                        timer.trace.tools.push(ToolTraceEntry {
+                            tool: res.tool.clone(),
+                            principal: CallerPrincipal::FamilyVoice.as_str().to_string(),
+                            started_ms,
+                            duration_ms: res.duration_ms,
+                            ok: res.ok,
+                            input_summary: arguments,
+                            output_summary: res.output.clone(),
+                        });
+                        // Only deliver tool output back if this turn has not been superseded.
+                        if sessions.is_turn_current(turn_id) {
+                            session
+                                .send_tool_response(&call_id, &name, res.output.clone())
+                                .await?;
+                        } else {
+                            stale_events_dropped += 1;
+                        }
+                        tool_calls.push(res);
+                    }
+                    VoiceEvent::ToolCallCancelled(_) => {}
+                    VoiceEvent::GoAway { time_left_ms } => {
+                        log::warn!(
+                            event = "quack_direct_voice_go_away",
+                            time_left_ms = time_left_ms;
+                            "direct voice turn received GoAway (time_left_ms={time_left_ms:?})"
+                        );
+                    }
+                    VoiceEvent::Interrupted => {
+                        sessions.barge_in();
+                        timer.mark_barge_in();
+                        interrupted = true;
+                        break;
+                    }
+                    VoiceEvent::TurnComplete => {
+                        break;
+                    }
+                    VoiceEvent::Error(err_msg) => {
+                        timer.trace.reply_summary = Some(err_msg.clone());
+                        self.runtime.ctx.traces.push(timer.finish("error"));
+                        return Err(err_msg);
+                    }
+                }
+            }
+
+            let reply_summary = if !output_transcript.is_empty() {
+                Some(output_transcript.clone())
+            } else if !text_deltas.is_empty() {
+                Some(text_deltas.join(""))
+            } else {
+                None
+            };
+            timer.trace.reply_summary = reply_summary;
+            let status = if interrupted { "interrupted" } else { "ok" };
+            self.runtime.ctx.traces.push(timer.finish(status));
+
+            Ok(DirectVoiceTurnOutcome {
+                turn_id,
+                presentation_id,
+                interrupted,
+                input_transcript,
+                output_transcript,
+                text_deltas,
+                audio_pcm24k_bytes,
+                tool_calls,
+                stale_events_dropped,
+            })
+        })
+    }
+}
+
+pub(super) async fn drain_voice_audio(
+    stream: &Mutex<Option<Arc<Stream>>>,
+    player: &Player,
+    cancel: &AtomicBool,
+) {
+    let taken = stream.lock().unwrap().take();
+    if let Some(stream) = taken {
+        stream.finish();
+        let deadline = Instant::now() + stream.queued() + Duration::from_secs(2);
+        while player.is_active(stream.id()) {
+            if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                stream.abort();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+pub(super) fn speech_pace_label(pace: f32) -> &'static str {
+    if pace < 0.9 {
+        "calm"
+    } else if pace > 1.1 {
+        "brisk"
+    } else {
+        "normal"
+    }
+}
+
+pub(super) fn remove_model_confirmation(arguments: &mut Value) {
+    // A model-generated tool argument cannot attest to the user's confirmation.
+    if let Some(params) = arguments.as_object_mut() {
+        params.remove("confirmed");
+    }
+}
