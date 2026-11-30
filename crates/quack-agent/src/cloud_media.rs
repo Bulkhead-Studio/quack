@@ -1124,7 +1124,7 @@ impl HttpAudioProvider {
                     .to_ascii_lowercase();
                 let body =
                     read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
-                let bytes = normalize_wav_to_pcm16_clickfree(if content_type.contains("application/json") {
+                let raw_audio = if content_type.contains("application/json") {
                     let v: Value = serde_json::from_slice(&body)
                         .map_err(|e| format!("fal.ai SFX JSON decode: {e}"))?;
                     extract_audio_bytes_from_json(
@@ -1136,7 +1136,13 @@ impl HttpAudioProvider {
                     .await?
                 } else {
                     body
-                })?;
+                };
+                let wav_bytes = if endpoint.contains("elevenlabs") {
+                    wrap_pcm16_as_wav_if_needed(raw_audio, 24_000)?
+                } else {
+                    raw_audio
+                };
+                let bytes = normalize_wav_to_pcm16_clickfree(wav_bytes)?;
                 Ok(AudioAsset {
                     bytes,
                     generated: true,
@@ -1454,7 +1460,7 @@ pub fn normalize_wav_to_pcm16_clickfree(raw: Vec<u8>) -> Result<Vec<u8>, String>
     let Some(data) = data_slice else {
         return Ok(raw);
     };
-    if channels == 0 || sample_rate < 8000 {
+    if channels == 0 || !(8_000..=192_000).contains(&sample_rate) {
         return Ok(raw);
     }
     let bytes_per_sample = (bits_per_sample / 8) as usize;

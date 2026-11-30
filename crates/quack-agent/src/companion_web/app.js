@@ -829,14 +829,17 @@
       .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 48);
-    if (ascii) return ascii;
-    // Deterministic ASCII slug for Hebrew, Russian, emoji, or other non-Latin album names.
+    const hasNonAscii = /[^\x20-\x7e]/.test(trimmed);
+    if (ascii && !hasNonAscii) return ascii;
+    // Deterministic FNV-1a hash keeps non-Latin album names (Hebrew, Russian, emoji) distinct
+    // even when they share ASCII digits (e.g. "Отпуск 2024" vs "חופשה 2024").
     let hash = 2166136261;
     for (let i = 0; i < trimmed.length; i++) {
       hash ^= trimmed.charCodeAt(i);
       hash = Math.imul(hash, 16777619) >>> 0;
     }
-    return "album-" + hash.toString(16).padStart(8, "0");
+    const hex = hash.toString(16).padStart(8, "0");
+    return ascii ? (ascii.slice(0, 39) + "-" + hex) : ("album-" + hex);
   }
 
   async function decodeImageForCanvas(file) {

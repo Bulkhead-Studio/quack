@@ -536,10 +536,17 @@ impl QuackApplianceController {
                 manual_vad: false,
             };
 
-            // Preserve ResumeToken cleanly across normal household follow-ups even when voice
-            // memory recognition is enabled. Only turns that actually access personal/private
-            // memory (or explicit Stop / conversation.end / errors) clear the ResumeToken.
-            let resume_handle = runtime.ctx.sessions.resume_token();
+            // Strict speaker-isolation privacy fence: when personal voice recognition is enabled,
+            // never resume a prior provider session or store a ResumeToken across speakers
+            // (even if the memory tool was not invoked on the turn). In room-only household mode
+            // (`allows_shared_history() == true`), preserve ResumeToken cleanly across follow-ups.
+            let recognition_transport = !memory_request.allows_shared_history();
+            let resume_handle = if recognition_transport {
+                runtime.ctx.clear_resume_token();
+                None
+            } else {
+                runtime.ctx.sessions.resume_token()
+            };
             timer.trace.resumed = resume_handle.is_some();
             let opts = VoiceConnectOptions::default().with_resume_handle(resume_handle);
             let connection = if let Some(session) = injected {
@@ -827,10 +834,11 @@ impl QuackApplianceController {
                             } else {
                                 pending_sound = Some(id);
                                 // If Gemini already streamed a pre-tool spoken lead-in ("Here's a dog!")
-                                // for this sound turn, suppress any duplicate post-tool lead-in after
+                                // for this sole sound turn, suppress any duplicate post-tool lead-in after
                                 // toolResponse and pause mic uplink immediately so speaker echo never
-                                // re-triggers VAD before the Sound Pack plays.
-                                if timer.trace.audio_chunks_pre_tool > 0 {
+                                // re-triggers VAD before the Sound Pack plays. Never arm while other
+                                // tools are still in flight (compound requests like "play lion and turn off light").
+                                if timer.trace.audio_chunks_pre_tool > 0 && in_flight_tools.is_empty() {
                                     suppress_post_tool_sound_audio = true;
                                     let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
                                 }
@@ -839,6 +847,9 @@ impl QuackApplianceController {
                             if !late {
                                 timer.mark_first_frame();
                             }
+                        } else if !late {
+                            // A non-sound tool completed (e.g. compound request): allow confirmation/error speech.
+                            suppress_post_tool_sound_audio = false;
                         }
                         if !late {
                             tool_completed_in_turn = true;
@@ -894,7 +905,10 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::ResumeToken(tok))) => {
                             mark_setup_ready();
-                            if !memory_socket_used && !memory_request.used_memory() {
+                            if !recognition_transport
+                                && !memory_socket_used
+                                && !memory_request.used_memory()
+                            {
                                 runtime.ctx.sessions.set_resume_token(tok);
                             }
                         }
@@ -1096,6 +1110,8 @@ impl QuackApplianceController {
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                             }
                             timer.mark_tool_call();
+                            // Any subsequent tool call in a compound turn re-enables spoken responses.
+                            suppress_post_tool_sound_audio = false;
                             let started_ms = timer.elapsed_ms();
                             let needs_sound_lang = matches!(
                                 name.as_str(),
@@ -1426,6 +1442,7 @@ impl QuackApplianceController {
             let preserve_idle = preserve_resume_bg.load(Ordering::Acquire);
             if runtime.ctx.sessions.is_turn_current(turn_id) {
                 if !outcome_ok
+                    || recognition_transport
                     || memory_socket_used
                     || (cancel_bg.load(Ordering::Acquire) && !preserve_idle)
                     || runtime.ctx.is_conversation_ended(turn_id)

@@ -22,10 +22,34 @@ while [ ! -w "$FB_DEV" ] && [ "$i" -lt 50 ]; do
 done
 [ -w "$FB_DEV" ] || exit 0
 
+# Guard against writing 32-bpp BGRX into a 24-bpp simplefb (preserves inherited bootloader splash).
+FB_NAME=$(basename "$FB_DEV")
+if [ -r "/sys/class/graphics/$FB_NAME/bits_per_pixel" ]; then
+    BPP=$(tr -d ' \r\n' < "/sys/class/graphics/$FB_NAME/bits_per_pixel" 2>/dev/null || echo 32)
+    if [ "$BPP" != "32" ]; then
+        exit 0
+    fi
+fi
+
 # Silence console cursor on tty1 if present.
 if [ -w /sys/class/graphics/fbcon/cursor_blink ]; then
     printf '0' > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
 fi
+
+# Wait briefly (up to 500 ms) for late-probing IIO accelerometer before falling back to saved state.
+iio_wait=0
+while [ "$iio_wait" -lt 10 ]; do
+    found_iio=0
+    for dev in "$IIO_DIR"/iio:device*; do
+        if [ -r "$dev/in_accel_x_raw" ] && [ -r "$dev/in_accel_y_raw" ]; then
+            found_iio=1
+            break
+        fi
+    done
+    [ "$found_iio" -eq 1 ] && break
+    sleep 0.05
+    iio_wait=$((iio_wait + 1))
+done
 
 detect_orientation() {
     # Scan Linux IIO devices for an accelerometer exposing raw X and Y channels.

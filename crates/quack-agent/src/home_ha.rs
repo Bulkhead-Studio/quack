@@ -594,15 +594,51 @@ impl HaRestClient {
         let clean_id = validate_entity_id(entity_id)?;
         let domain = clean_id.split('.').next().unwrap_or("");
 
-        // Home Assistant's `climate` domain has no `climate/toggle` service (returns HTTP 400).
-        // Resolve "toggle" on climate by inspecting current state and mapping cleanly to "on" or "off".
+        // Home Assistant's `climate` domain has no `climate/toggle` service (returns HTTP 400),
+        // and some climate integrations do not implement `climate/turn_on` (feature bit 128).
+        // Resolve "toggle" on climate by inspecting current state and falling back to `set_hvac_mode`
+        // when `TURN_ON` is unsupported.
+        let mut effective_params = params.clone();
         let effective_action = if domain == "climate" && action.trim().eq_ignore_ascii_case("toggle") {
             let current = self
                 .get_entity(&clean_id)
                 .await?
                 .ok_or_else(|| format!("climate entity '{clean_id}' not found"))?;
             if current.state.trim().eq_ignore_ascii_case("off") {
-                "on"
+                let supported_features = current
+                    .attributes
+                    .get("supported_features")
+                    .and_then(Value::as_u64);
+                let supports_turn_on = supported_features.is_none_or(|bits| (bits & 128) != 0);
+                let fallback_mode = current
+                    .attributes
+                    .get("hvac_modes")
+                    .and_then(Value::as_array)
+                    .and_then(|modes| {
+                        let strs: Vec<&str> = modes
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|m| !m.eq_ignore_ascii_case("off"))
+                            .collect();
+                        for pref in ["heat_cool", "auto", "cool", "heat"] {
+                            if let Some(&m) = strs.iter().find(|m| m.eq_ignore_ascii_case(pref)) {
+                                return Some(m.to_string());
+                            }
+                        }
+                        strs.first().map(|s| (*s).to_string())
+                    });
+                if !supports_turn_on
+                    && let Some(mode) = fallback_mode
+                {
+                    if let Some(obj) = effective_params.as_object_mut() {
+                        obj.insert("hvac_mode".to_string(), Value::String(mode));
+                    } else {
+                        effective_params = json!({ "hvac_mode": mode });
+                    }
+                    "set_hvac_mode"
+                } else {
+                    "on"
+                }
             } else {
                 "off"
             }
@@ -610,7 +646,8 @@ impl HaRestClient {
             action
         };
 
-        let (service, payload) = build_ha_service_payload(domain, effective_action, &clean_id, params)?;
+        let (service, payload) =
+            build_ha_service_payload(domain, effective_action, &clean_id, &effective_params)?;
 
         let url = format!("{}/api/services/{}/{}", self.base_url, domain, service);
         let label = format!("POST /api/services/{domain}/{service}");

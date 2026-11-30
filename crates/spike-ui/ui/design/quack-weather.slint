@@ -818,16 +818,16 @@ export component QuackWeatherApp inherits Rectangle {
         background: #efe9df80;
     }
 
-    // ---- Top Bar (height: 68px) -------------------------------------------------------------
+    // ---- Top Bar (height: 84px, centered at y=44px below the 36px top tray strip) -----------
     if root.detail-kind != "daily": Rectangle {
         x: 0;
         y: 0;
         width: parent.width;
-        height: 68px;
+        height: 84px;
 
         Rectangle {
             x: 20px;
-            y: 10px;
+            y: 20px;
             width: 48px;
             height: 48px;
             border-radius: 24px;
@@ -854,7 +854,7 @@ export component QuackWeatherApp inherits Rectangle {
 
         Text {
             x: 96px;
-            y: 12px;
+            y: 22px;
             width: parent.width - 192px;
             height: 44px;
             text: root.location + "  ⌄";
@@ -868,7 +868,7 @@ export component QuackWeatherApp inherits Rectangle {
 
         TouchArea {
             x: 160px;
-            y: 12px;
+            y: 22px;
             width: parent.width - 320px;
             height: 44px;
             accessible-role: button;
@@ -878,9 +878,9 @@ export component QuackWeatherApp inherits Rectangle {
 
         Text {
             x: parent.width - 160px;
-            y: 0;
+            y: 22px;
             width: 136px;
-            height: parent.height;
+            height: 44px;
             text: root.clock;
             font-family: "Inter Tnum";
             font-size: 22px;

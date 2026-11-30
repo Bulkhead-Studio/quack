@@ -785,7 +785,8 @@ impl SoundsPipeline {
         fn builtin_alias(raw: &str) -> Option<&'static str> {
             match raw.trim().to_lowercase().as_str() {
                 "תרנגול" | "петух" | "rooster" | "cockerel" => Some("rooster"),
-                "תרנגולת" | "תרנגול הודו" | "курица" | "hen" | "chicken" => Some("chicken"),
+                "תרנגול הודו" | "индейка" | "индюк" | "turkey" => Some("turkey"),
+                "תרנגולת" | "курица" | "hen" | "chicken" => Some("chicken"),
                 "ברווז" | "утка" | "duck" => Some("duck"),
                 "כלב" | "собака" | "dog" => Some("dog"),
                 "חתול" | "חתולה" | "кошка" | "кот" | "cat" => Some("cat"),
@@ -878,6 +879,7 @@ impl SoundsPipeline {
         // suppress the notification of a job that is still pending.
         let mut pending = self.pending_by_key.lock().unwrap();
         if let Some(existing) = pending.get_mut(&dedupe_key)
+            && !self.is_cancelled(&existing.job_id)
             && let Some(rec) = self.jobs.lock().unwrap().get(&existing.job_id).cloned()
             && matches!(rec.state, CreateJobState::Pending)
         {
@@ -1276,14 +1278,13 @@ impl SoundsPipeline {
 
     fn queue_ready_event(&self, event: PackReadyEvent) {
         let norm_id = normalize_subject(&event.pack_id);
-        let norm_subj = normalize_subject(&event.subject);
         let mut queue = self.pending_ready.lock().unwrap();
-        // Dedupe by canonical pack_id or normalized subject so the same pack never emits
-        // duplicate ready notifications or cards.
-        let duplicate = queue.iter().any(|existing| {
-            (!norm_id.is_empty() && normalize_subject(&existing.pack_id) == norm_id)
-                || (!norm_subj.is_empty() && normalize_subject(&existing.subject) == norm_subj)
-        });
+        // Dedupe strictly by canonical pack_id so distinct qualified packs (e.g. `dog` vs `dog-puppy`)
+        // never drop each other while duplicate emissions for the same pack still coalesce.
+        let duplicate = !norm_id.is_empty()
+            && queue
+                .iter()
+                .any(|existing| normalize_subject(&existing.pack_id) == norm_id);
         if duplicate {
             return;
         }

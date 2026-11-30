@@ -1645,15 +1645,8 @@ mod voice_canvas_tests {
                 break;
             }
         }
-        // Ordinary non-memory turns preserve ResumeToken for cross-turn household memory,
-        // while explicit user Stop (`cancel`) clears it cleanly.
-        assert_eq!(sessions.resume_token().as_deref(), Some("new token"));
+        assert!(sessions.resume_token().is_none());
         handle.cancel(&controller);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while sessions.resume_token().is_some() {
-            assert!(Instant::now() < deadline, "cancel must clear ResumeToken");
-            std::thread::sleep(Duration::from_millis(10));
-        }
         assert!(!dir.0.join(quack_agent::voice_memory::NOTEBOOK_FILE).exists());
     }
 
@@ -2257,7 +2250,8 @@ mod voice_canvas_tests {
         }
         assert!(saw_pause_mic, "sound playback turn must immediately pause mic uplink");
 
-        // Verify persisted voice-traces.jsonl captured duplicate_leadin_suppressed == true.
+        // Flush async JSONL persistence and verify duplicate_leadin_suppressed == true.
+        controller.runtime().ctx.traces.flush_sync();
         let traces = quack_agent::trace::TraceStore::load_jsonl(
             &dir.0.join(quack_agent::trace::VOICE_TRACES_FILE),
             10,
@@ -2276,15 +2270,14 @@ mod voice_canvas_tests {
 
     #[cfg(feature = "qa")]
     #[test]
-    fn cross_turn_resume_token_retained_on_household_turn_and_cleared_on_private_memory() {
-        let dir = TestDir::new("cross-turn-resume-vs-memory");
-        write_consent_0600(&dir.0, b"enabled");
-        let cfg = test_config(&dir.0);
-        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
-        assert!(controller.runtime().ctx.voice_memory.enabled());
-        let sessions = &controller.runtime().ctx.sessions;
+    fn cross_turn_resume_token_retained_in_room_mode_and_isolated_when_recognition_enabled() {
+        // (a) Room-only household mode (no voice recognition) retains ResumeToken across idle timeout.
+        let room_dir = TestDir::new("cross-turn-resume-room-only");
+        let room_cfg = test_config(&room_dir.0);
+        let room_ctrl = QuackApplianceController::from_config_with_override(&room_cfg, None).unwrap();
+        assert!(!room_ctrl.runtime().ctx.voice_memory.enabled());
+        let room_sessions = &room_ctrl.runtime().ctx.sessions;
 
-        // (a) Ordinary household turn retains ResumeToken across idle timeout even when voice_memory is enabled.
         let (core_tx1, core_rx1) = std::sync::mpsc::channel();
         let (ui_tx1, _ui_rx1) = std::sync::mpsc::channel();
         let session1 = Arc::new(RecordingMockVoiceSession::new());
@@ -2293,57 +2286,61 @@ mod voice_canvas_tests {
         session1.push(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
         session1.push(VoiceEvent::OutputTranscript("It is noon.".into()));
         session1.push(VoiceEvent::TurnComplete);
-        controller.inject_qa_voice(session1.clone());
-        let handle1 = controller
+        room_ctrl.inject_qa_voice(session1.clone());
+        let handle1 = room_ctrl
             .start_live_voice_turn(audio::Player::headless(48_000), core_tx1, ui_tx1, None)
             .unwrap();
         while !matches!(
             core_rx1.recv_timeout(Duration::from_secs(2)).unwrap(),
             CoreEvent::QuackVoiceResumeListening
         ) {}
-        handle1.finish_idle(&controller);
+        handle1.finish_idle(&room_ctrl);
         let deadline = Instant::now() + Duration::from_secs(2);
         while !session1.is_closed() {
             assert!(Instant::now() < deadline, "session1 did not close on finish_idle");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
-            sessions.resume_token().as_deref(),
+            room_sessions.resume_token().as_deref(),
             Some("household-ctx-1"),
-            "ordinary household turn must retain ResumeToken across idle timeout"
+            "room-only household turn must retain ResumeToken across idle timeout"
         );
 
-        // (b) A turn that touches the private `memory` tool MUST clear ResumeToken immediately and on teardown.
-        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        // (b) When speaker voice recognition is enabled, ResumeToken MUST NOT persist across speakers
+        //     even when the memory tool was not invoked (prevents cross-speaker context leakage).
+        let dir = TestDir::new("cross-turn-resume-vs-memory");
+        write_consent_0600(&dir.0, b"enabled");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        assert!(controller.runtime().ctx.voice_memory.enabled());
+        let sessions = &controller.runtime().ctx.sessions;
+        sessions.set_resume_token("stale-prior-speaker");
+
+        let (core_tx2, core_rx2) = std::sync::mpsc::channel();
         let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
         let session2 = Arc::new(RecordingMockVoiceSession::new());
         session2.push(VoiceEvent::SessionReady);
-        session2.push(VoiceEvent::InputTranscriptComplete(Some("Read my private note".into())));
-        session2.push(VoiceEvent::ToolCall {
-            call_id: "mem-1".into(),
-            name: "memory".into(),
-            arguments: json!({ "action": "recent" }),
-        });
         session2.push(VoiceEvent::ResumeToken("must-not-persist".into()));
+        session2.push(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
+        session2.push(VoiceEvent::OutputTranscript("It is noon.".into()));
+        session2.push(VoiceEvent::TurnComplete);
         controller.inject_qa_voice(session2.clone());
-        let _handle2 = controller
+        let handle2 = controller
             .start_live_voice_turn(audio::Player::headless(48_000), core_tx2, ui_tx2, None)
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while session2.tool_responses().is_empty() {
-            assert!(Instant::now() < deadline, "memory tool response not delivered");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        session2.push(VoiceEvent::OutputTranscript("Done.".into()));
-        session2.push(VoiceEvent::TurnComplete);
+        while !matches!(
+            core_rx2.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CoreEvent::QuackVoiceResumeListening
+        ) {}
+        handle2.finish_idle(&controller);
         let deadline = Instant::now() + Duration::from_secs(2);
         while !session2.is_closed() {
-            assert!(Instant::now() < deadline, "private memory socket did not tear down");
+            assert!(Instant::now() < deadline, "session2 did not close on finish_idle");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
             sessions.resume_token().is_none(),
-            "turn accessing private memory must clear ResumeToken"
+            "voice recognition mode must strictly isolate ResumeToken across speakers"
         );
     }
 

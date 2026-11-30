@@ -1188,11 +1188,12 @@ pub fn detect_hw_h264_decoder_in(sysfs_v4l2_dir: &Path) -> bool {
             continue;
         };
         let lower = name.trim().to_ascii_lowercase();
+        // Match stateful V4L2 M2M H.264 decoders exposed as `v4l2h264dec` (not stateless
+        // `rkvdec`/`hantro` decoders which require `v4l2slh264dec`).
         let is_hw_dec = (lower.contains("venus") && lower.contains("dec"))
             || lower.contains("qcom-venus-decoder")
             || lower.contains("bcm2835-codec-decode")
-            || lower.contains("rkvdec")
-            || lower.contains("hantro-dec");
+            || lower.contains("s5p-mfc-dec");
         if is_hw_dec {
             return true;
         }

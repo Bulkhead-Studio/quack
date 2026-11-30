@@ -83,15 +83,17 @@ EOF
     fi
     rm -f "$TMP_NFT"
 
+    LEGACY_NFT_MOVED=0
     if [ -e "${NFT_DIR}/home-companion.nft" ]; then
-        rm -f "${NFT_DIR}/home-companion.nft"
+        mv -f "${NFT_DIR}/home-companion.nft" "${NFT_DIR}/home-companion.nft.prev"
+        LEGACY_NFT_MOVED=1
         NFT_CHANGED=1
     fi
 
     if [ -z "$TARGET_ROOT" ] && [ "$NFT_CHANGED" -eq 1 ]; then
         if command -v nft >/dev/null 2>&1 && [ -f /etc/nftables.conf ]; then
             if nft -c -f /etc/nftables.conf; then
-                rm -f "${NFT_FILE}.prev"
+                rm -f "${NFT_FILE}.prev" "${NFT_DIR}/home-companion.nft.prev"
                 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 \
                     && systemctl -q is-active nftables 2>/dev/null; then
                     systemctl reload nftables
@@ -102,14 +104,17 @@ EOF
                 else
                     rm -f "$NFT_FILE"
                 fi
-                echo "0011-sync-quack-firewall-and-units: nft validation failed; rolled back $NFT_FILE" >&2
+                if [ "$LEGACY_NFT_MOVED" -eq 1 ] && [ -e "${NFT_DIR}/home-companion.nft.prev" ]; then
+                    mv -f "${NFT_DIR}/home-companion.nft.prev" "${NFT_DIR}/home-companion.nft"
+                fi
+                echo "0011-sync-quack-firewall-and-units: nft validation failed; rolled back firewall rules" >&2
                 exit 1
             fi
         else
-            rm -f "${NFT_FILE}.prev"
+            rm -f "${NFT_FILE}.prev" "${NFT_DIR}/home-companion.nft.prev"
         fi
     else
-        rm -f "${NFT_FILE}.prev"
+        rm -f "${NFT_FILE}.prev" "${NFT_DIR}/home-companion.nft.prev"
     fi
 fi
 

@@ -1640,8 +1640,9 @@ impl Core {
             }
             crate::airplay::MusicEvent::Volume(p) => {
                 // The sender's slider is the volume: same steps, bar and saving as the keys.
+                // Never let a delayed AirPlay sender echo unmute a locally muted speaker.
                 log::info!(event = "airplay_volume", percent = p; "AirPlay: volume {p}% from the sender");
-                self.on_volume(VolumeRequest::Exact(p));
+                self.on_volume_inner(VolumeRequest::Exact(p), false);
                 return;
             }
             crate::airplay::MusicEvent::RemoteFailed(cmd) => {
@@ -1684,11 +1685,18 @@ impl Core {
     }
 
     fn on_volume(&mut self, r: VolumeRequest) {
+        self.on_volume_inner(r, true);
+    }
+
+    fn on_volume_inner(&mut self, r: VolumeRequest, allow_unmute: bool) {
         let Some(v) = &mut self.d.volume else {
             log::debug!("volume {r:?}: no volume control");
             return;
         };
         let was_muted = self.d.player.is_speaker_muted();
+        if was_muted && !allow_unmute && matches!(r, VolumeRequest::Exact(p) if p > 0) {
+            return;
+        }
         let changed = v.apply(r, Instant::now());
         let percent = v.percent();
         // A beep at the new level; also at a fresh press at the end of the range (nothing
@@ -1698,10 +1706,11 @@ impl Core {
         if percent == 0 {
             // Stepping all the way down or dragging the slider to 0 engages Mute.
             self.d.player.set_speaker_muted(true);
-        } else if matches!(r, VolumeRequest::Step { dir, .. } if dir > 0)
-            || matches!(r, VolumeRequest::Set(_) | VolumeRequest::Exact(_))
+        } else if allow_unmute
+            && (matches!(r, VolumeRequest::Step { dir, .. } if dir > 0)
+                || matches!(r, VolumeRequest::Set(_) | VolumeRequest::Exact(_)))
         {
-            // The physical Volume Up key or a non-zero slider/exact level recovers sound cleanly.
+            // The physical Volume Up key or a non-zero local slider/exact level recovers sound cleanly.
             self.d.player.set_speaker_muted(false);
         }
         let mute_changed = self.d.player.is_speaker_muted() != was_muted;
@@ -1717,7 +1726,8 @@ impl Core {
                 });
             }
         }
-        if (changed || mute_changed) && !matches!(r, VolumeRequest::Set(_)) {
+        // Never persist 0% as the boot volume so alarms and bells remain audible across reboots.
+        if (changed || mute_changed) && percent > 0 && !matches!(r, VolumeRequest::Set(_)) {
             self.persist_volume(percent);
         }
         if is_key && (changed || fresh) && !self.speaker_busy() && !self.d.player.is_speaker_muted() {
@@ -1750,10 +1760,13 @@ impl Core {
                 Some(percent)
             }
             SpeakerVolumeAction::AdjustLevels(steps) => {
+                let next = relative_volume(percent, steps);
                 if steps > 0 {
                     muted = false;
+                } else if next == 0 {
+                    muted = true;
                 }
-                Some(relative_volume(percent, steps))
+                Some(next)
             }
             SpeakerVolumeAction::Status => return Ok(SpeakerVolumeState { percent, muted }),
         };
@@ -1762,10 +1775,13 @@ impl Core {
             None => false,
         };
         let percent = volume.percent();
+        if percent == 0 {
+            muted = true;
+        }
         // Prepare the new gain before resuming audio.
         self.d.player.set_speaker_muted(muted);
         self.publish_volume(true);
-        if changed {
+        if changed && percent > 0 {
             self.persist_volume(percent);
         }
         Ok(SpeakerVolumeState { percent, muted })
@@ -1796,8 +1812,10 @@ impl Core {
     fn save_volume(&mut self, quiet: Duration) {
         let Some(v) = &mut self.d.volume else { return };
         if let Some(p) = v.take_unsaved(Instant::now(), quiet) {
-            if let Some(s) = &self.d.settings {
-                s.save_volume(p);
+            if p > 0 {
+                if let Some(s) = &self.d.settings {
+                    s.save_volume(p);
+                }
             }
         }
     }

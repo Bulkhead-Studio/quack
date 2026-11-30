@@ -230,11 +230,36 @@ impl ActiveTurnTimer {
     }
 }
 
+struct TracePersist {
+    ring: Mutex<VecDeque<TurnTrace>>,
+    persist_lock: Mutex<()>,
+    jsonl_path: Option<PathBuf>,
+}
+
+impl TracePersist {
+    fn flush_latest(&self) {
+        let Some(path) = self.jsonl_path.as_deref() else {
+            return;
+        };
+        let _io_guard = self.persist_lock.lock().unwrap();
+        let entries: Vec<TurnTrace> = {
+            let ring = self.ring.lock().unwrap();
+            ring.iter().cloned().collect()
+        };
+        if let Err(err) = write_jsonl_atomic_0600(path, &entries) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to persist bounded voice traces JSONL"
+            );
+        }
+    }
+}
+
 /// Bounded ring buffer storing recent per-turn traces (optionally persisted atomically to a `0600` JSONL file) and counters.
 pub struct TraceStore {
     capacity: usize,
-    ring: Mutex<VecDeque<TurnTrace>>,
-    jsonl_path: Option<PathBuf>,
+    persist: std::sync::Arc<TracePersist>,
     reconnect_count: AtomicU64,
     aec_active: AtomicBool,
     underrun_count: AtomicU64,
@@ -248,8 +273,11 @@ impl TraceStore {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
-            ring: Mutex::new(VecDeque::with_capacity(capacity.max(1))),
-            jsonl_path: None,
+            persist: std::sync::Arc::new(TracePersist {
+                ring: Mutex::new(VecDeque::with_capacity(capacity.max(1))),
+                persist_lock: Mutex::new(()),
+                jsonl_path: None,
+            }),
             reconnect_count: AtomicU64::new(0),
             aec_active: AtomicBool::new(true),
             underrun_count: AtomicU64::new(0),
@@ -277,8 +305,11 @@ impl TraceStore {
         let loaded_turns = ring.len() as u64;
         Self {
             capacity: cap,
-            ring: Mutex::new(ring),
-            jsonl_path: Some(path),
+            persist: std::sync::Arc::new(TracePersist {
+                ring: Mutex::new(ring),
+                persist_lock: Mutex::new(()),
+                jsonl_path: Some(path),
+            }),
             reconnect_count: AtomicU64::new(0),
             aec_active: AtomicBool::new(true),
             underrun_count: AtomicU64::new(0),
@@ -309,23 +340,30 @@ impl TraceStore {
     }
 
     pub fn jsonl_path(&self) -> Option<&Path> {
-        self.jsonl_path.as_deref()
+        self.persist.jsonl_path.as_deref()
+    }
+
+    /// Synchronously flush the latest bounded trace ring to disk (if configured).
+    pub fn flush_sync(&self) {
+        self.persist.flush_latest();
     }
 
     pub fn push(&self, trace: TurnTrace) {
         self.total_turns.fetch_add(1, Ordering::Relaxed);
-        let snapshot: Option<Vec<TurnTrace>> = {
-            let mut ring = self.ring.lock().unwrap();
+        {
+            let mut ring = self.persist.ring.lock().unwrap();
             if ring.len() >= self.capacity {
                 ring.pop_front();
             }
             ring.push_back(trace);
-            self.jsonl_path
-                .as_ref()
-                .map(|_| ring.iter().cloned().collect())
-        };
-        if let (Some(path), Some(entries)) = (self.jsonl_path.as_ref(), snapshot) {
-            let _ = write_jsonl_atomic_0600(path, &entries);
+        }
+        if self.persist.jsonl_path.is_some() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let persist = std::sync::Arc::clone(&self.persist);
+                handle.spawn_blocking(move || persist.flush_latest());
+            } else {
+                self.persist.flush_latest();
+            }
         }
     }
 
@@ -355,7 +393,7 @@ impl TraceStore {
     }
 
     pub fn recent(&self, limit: usize) -> Vec<TurnTrace> {
-        let ring = self.ring.lock().unwrap();
+        let ring = self.persist.ring.lock().unwrap();
         let take = limit.min(ring.len());
         ring.iter().rev().take(take).cloned().collect()
     }

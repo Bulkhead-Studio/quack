@@ -5207,8 +5207,7 @@ export component CompanionWindow inherits Window {
         property <length> last-cross: 0px;
         enabled: root.shell-gestures-enabled && !root.control-open;
         x: direction == -1 ? 0px : root.width - self.width;
-        // Start below the 88px header band so top-left back buttons never fight edge-swipe touches.
-        y: 88px;
+        y: direction == -1 ? 28px : 88px;
         width: 64px;
         height: root.height - self.y - 52px;
         pointer-event(ev) => {

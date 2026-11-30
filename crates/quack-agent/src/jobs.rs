@@ -331,11 +331,13 @@ impl JobRegistry {
     }
 
     pub fn is_cancelled(&self, job_id: &str) -> bool {
+        // Treat a dismissed/missing job entry as cancelled so background workers halt cleanly
+        // instead of continuing paid generation or installing artifacts after user dismissal.
         self.entries
             .lock()
             .unwrap()
             .get(job_id)
-            .is_some_and(|e| e.cancel_flag.load(Ordering::SeqCst))
+            .map_or(true, |e| e.cancel_flag.load(Ordering::SeqCst))
     }
 
     pub fn get(&self, job_id: &str) -> Option<JobRecord> {

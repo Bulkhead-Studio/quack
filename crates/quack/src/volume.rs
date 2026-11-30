@@ -241,7 +241,8 @@ impl Volume {
         let found = v.read();
         match (saved, found) {
             (Some(p), _) => {
-                v.percent = p.min(100);
+                // Never boot at silent 0% (alarms and bells must remain audible after reboot).
+                v.percent = p.clamp(v.curve.step.max(5), 100);
                 v.write();
                 v.log("restored");
             }

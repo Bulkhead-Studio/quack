@@ -2044,10 +2044,15 @@ async fn handle_post_tool(state: &Arc<CompanionState>, req: &ParsedRequest) -> H
         if let Some(slug) = remove_companion_slug {
             let _guard = state.photos_lock.lock().await;
             if let Ok(dir) = canonical_album_dir(&state.photos_root, &slug, false)
-                && dir.starts_with(&state.photos_root)
                 && dir.exists()
             {
-                let _ = std::fs::remove_dir_all(&dir);
+                if let Err(err) = std::fs::remove_dir_all(&dir) {
+                    tracing::warn!(
+                        album_dir = %dir.display(),
+                        error = %err,
+                        "failed to remove companion album directory"
+                    );
+                }
             }
         }
         state.mark_ui_dirty();

@@ -103,7 +103,8 @@ cleanup() {
     fi
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 0' INT TERM
 
 DESIRED="$(desired_mode)"
 ACTIVE="$(active_mode)"
