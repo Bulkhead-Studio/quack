@@ -116,9 +116,9 @@ def main():
         parser.error("invalid deployment gate threshold")
     worker = args.worker.resolve()
     controls = {
-        "too_short": bytes(95998),
+        "too_short": bytes(79998),
         "too_long": bytes(192002),
-        "odd_length": bytes(96001),
+        "odd_length": bytes(80001),
         "silence": bytes(PCM_SIZE),
         "clipping": b"\xff\x7f" * (PCM_SIZE // 2),
     }

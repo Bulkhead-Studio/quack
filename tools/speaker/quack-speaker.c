@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,8 +15,10 @@
 
 enum {
     SAMPLE_RATE = 16000,
-    MIN_SAMPLES = 3 * SAMPLE_RATE,
+    MIN_SAMPLES = 5 * SAMPLE_RATE / 2,
     MAX_SAMPLES = 6 * SAMPLE_RATE,
+    MAX_HALF_WINDOW = 2 * SAMPLE_RATE,
+    WORKER_THREADS = 2,
     FRAME_STRIDE = 270,
     FRAME_SIZE = 991,
     LEVEL_WINDOW = SAMPLE_RATE / 10,
@@ -28,10 +32,29 @@ static uint8_t pcm[2 * MAX_SAMPLES + 1];
 static float samples[MAX_SAMPLES];
 static float segment_samples[MAX_SAMPLES];
 
+static void wipe(void *memory, size_t bytes) {
+    volatile unsigned char *data = memory;
+    while (bytes--) {
+        *data++ = 0;
+    }
+}
+
 static int read_pcm(void) {
-    size_t bytes = fread(pcm, 1, sizeof(pcm), stdin);
-    if (ferror(stdin) || bytes % 2 || bytes < 2 * MIN_SAMPLES ||
-        bytes > 2 * MAX_SAMPLES) {
+    size_t bytes = 0;
+    while (bytes < sizeof(pcm)) {
+        ssize_t n = read(STDIN_FILENO, pcm + bytes, sizeof(pcm) - bytes);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return 0;
+        }
+        if (n == 0) {
+            break;
+        }
+        bytes += (size_t)n;
+    }
+    if (bytes % 2 || bytes < 2 * MIN_SAMPLES || bytes > 2 * MAX_SAMPLES) {
         return 0;
     }
     int clipped = 0;
@@ -54,7 +77,8 @@ static int single_voice(const float *log_prob, int count) {
     int overlap = 0;
     int overlap_run = 0;
     int weak_overlap_run = 0;
-    for (int frame = 0; frame * FRAME_STRIDE + FRAME_SIZE <= count; ++frame) {
+    const int total_frames = (count - FRAME_SIZE) / FRAME_STRIDE + 1;
+    for (int frame = 0; frame < total_frames; ++frame) {
         const float *row = log_prob + frame * CLASSES;
         int best = 0;
         for (int c = 0; c < CLASSES; ++c) {
@@ -87,7 +111,13 @@ static int single_voice(const float *log_prob, int count) {
         }
     }
     int other = singles[0] + singles[1] + singles[2] - singles[primary];
-    return singles[primary] >= 90 && other <= 10 ? 0 : INPUT_REJECTED;
+    int min_single = (total_frames * 45) / 100;
+    if (min_single < 55) {
+        min_single = 55;
+    } else if (min_single > 90) {
+        min_single = 90;
+    }
+    return singles[primary] >= min_single && other <= 10 ? 0 : INPUT_REJECTED;
 }
 
 // Make quiet speech in pauses more visible to the segmenter. Keep the
@@ -123,14 +153,44 @@ static int quieter_overlap(const float *log_prob, int frames) {
     return 0;
 }
 
-static int segmentation(const char *model, int count) {
-    const OrtApi *ort = OrtGetApiBase()->GetApi(ORT_API_VERSION);
-    if (!ort) {
-        return BACKEND_FAILURE;
-    }
-    OrtEnv *env = NULL;
+static int load_segmentation(const OrtApi *ort, const char *model,
+                             OrtEnv **env, OrtSession **session) {
     OrtSessionOptions *options = NULL;
-    OrtSession *session = NULL;
+    OrtStatus *error = NULL;
+    int ok = 0;
+
+#define ORT(call) do { error = ort->call; if (error) goto done; } while (0)
+    ORT(CreateEnv(ORT_LOGGING_LEVEL_ERROR, "quack-speaker", env));
+    ORT(CreateSessionOptions(&options));
+    ORT(SetIntraOpNumThreads(options, WORKER_THREADS));
+    ORT(SetInterOpNumThreads(options, 1));
+    ORT(DisableCpuMemArena(options));
+    ORT(DisableMemPattern(options));
+    ORT(CreateSession(*env, model, options, session));
+    ok = 1;
+
+done:
+    if (error) {
+        ort->ReleaseStatus(error);
+    }
+    if (options) {
+        ort->ReleaseSessionOptions(options);
+    }
+    if (!ok) {
+        if (*session) {
+            ort->ReleaseSession(*session);
+            *session = NULL;
+        }
+        if (*env) {
+            ort->ReleaseEnv(*env);
+            *env = NULL;
+        }
+    }
+    return ok;
+#undef ORT
+}
+
+static int segmentation(const OrtApi *ort, OrtSession *session, int count) {
     OrtMemoryInfo *memory = NULL;
     OrtValue *input = NULL;
     OrtValue *output = NULL;
@@ -139,10 +199,6 @@ static int segmentation(const char *model, int count) {
     int result = BACKEND_FAILURE;
 
 #define ORT(call) do { error = ort->call; if (error) goto done; } while (0)
-    ORT(CreateEnv(ORT_LOGGING_LEVEL_ERROR, "quack-speaker", &env));
-    ORT(CreateSessionOptions(&options));
-    ORT(SetIntraOpNumThreads(options, 1));
-    ORT(CreateSession(env, model, options, &session));
     ORT(CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memory));
     const int64_t shape[] = {1, 1, count};
     const size_t bytes = (size_t)count * sizeof(float);
@@ -189,13 +245,18 @@ done:
     if (error) {
         ort->ReleaseStatus(error);
     }
-    ort->ReleaseTensorTypeAndShapeInfo(shape_info);
-    ort->ReleaseValue(output);
-    ort->ReleaseValue(input);
-    ort->ReleaseMemoryInfo(memory);
-    ort->ReleaseSession(session);
-    ort->ReleaseSessionOptions(options);
-    ort->ReleaseEnv(env);
+    if (shape_info) {
+        ort->ReleaseTensorTypeAndShapeInfo(shape_info);
+    }
+    if (output) {
+        ort->ReleaseValue(output);
+    }
+    if (input) {
+        ort->ReleaseValue(input);
+    }
+    if (memory) {
+        ort->ReleaseMemoryInfo(memory);
+    }
     return result;
 #undef ORT
 }
@@ -239,43 +300,56 @@ done:
     return result;
 }
 
-static int extract(const char *model, int count, float *embedding) {
-    SherpaOnnxSpeakerEmbeddingExtractorConfig config = {
-        .model = model, .num_threads = 1, .provider = "cpu",
-    };
-    const SherpaOnnxSpeakerEmbeddingExtractor *extractor =
-        SherpaOnnxCreateSpeakerEmbeddingExtractor(&config);
-    if (!extractor) {
-        return BACKEND_FAILURE;
-    }
+static int extract(const SherpaOnnxSpeakerEmbeddingExtractor *extractor,
+                   int count, float *embedding) {
     int result = BACKEND_FAILURE;
+    float first[DIMENSIONS] = {0};
+    float last[DIMENSIONS] = {0};
     if (SherpaOnnxSpeakerEmbeddingExtractorDim(extractor) != DIMENSIONS) {
         goto done;
     }
     // A diarizer can assign the same segment label to successive voices.
-    // Require agreement from independent encodings of the two time halves.
-    const int midpoint = count / 2;
-    float first[DIMENSIONS], last[DIMENSIONS];
-    result = embed(extractor, samples, midpoint, first);
+    // After full-utterance segmentation confirms single speech, bound each
+    // half to 2.0 s at the clip's start and end so 6 s turns stay constant
+    // time, require half agreement, and emit their normalized mean.
+    const int half = count / 2;
+    const int window = half < MAX_HALF_WINDOW ? half : MAX_HALF_WINDOW;
+    result = embed(extractor, samples, window, first);
     if (result) {
         goto done;
     }
-    result = embed(extractor, samples + midpoint, count - midpoint, last);
+    result = embed(extractor, samples + (count - window), window, last);
     if (result) {
         goto done;
     }
     double similarity = 0;
+    double norm2 = 0;
     for (int i = 0; i < DIMENSIONS; ++i) {
         similarity += (double)first[i] * last[i];
+        double sum = (double)first[i] + (double)last[i];
+        norm2 += sum * sum;
+    }
+    if (!isfinite(similarity)) {
+        result = BACKEND_FAILURE;
+        goto done;
     }
     if (similarity < 0.40) {
         result = INPUT_REJECTED;
         goto done;
     }
-    result = embed(extractor, samples, count, embedding);
+    if (!isfinite(norm2) || norm2 <= 0) {
+        result = BACKEND_FAILURE;
+        goto done;
+    }
+    double norm = sqrt(norm2);
+    for (int i = 0; i < DIMENSIONS; ++i) {
+        embedding[i] = (float)(((double)first[i] + (double)last[i]) / norm);
+    }
+    result = 0;
 
 done:
-    SherpaOnnxDestroySpeakerEmbeddingExtractor(extractor);
+    wipe(first, sizeof(first));
+    wipe(last, sizeof(last));
     return result;
 }
 
@@ -288,9 +362,12 @@ int main(int argc, char **argv) {
     if (prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L) < 0) {
         return BACKEND_FAILURE;
     }
-    int count = read_pcm();
-    if (!count) {
-        return INPUT_REJECTED;
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        return BACKEND_FAILURE;
+    }
+    const OrtApi *ort = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+    if (!ort) {
+        return BACKEND_FAILURE;
     }
     char path[4096];
     ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
@@ -302,21 +379,69 @@ int main(int argc, char **argv) {
     if (!base || (size_t)(base - path) + sizeof("/segmentation.onnx") > sizeof(path)) {
         return BACKEND_FAILURE;
     }
+
+    OrtEnv *env = NULL;
+    OrtSession *seg_session = NULL;
+    const SherpaOnnxSpeakerEmbeddingExtractor *extractor = NULL;
+    float embedding[DIMENSIONS] = {0};
+    int result = BACKEND_FAILURE;
+
+    // Preload both models before reading stdin so callers can spawn at speech
+    // onset and pay only inference latency after end-of-speech.
     strcpy(base + 1, "segmentation.onnx");
-    int result = segmentation(path, count);
-    if (result) {
-        return result;
+    if (!load_segmentation(ort, path, &env, &seg_session)) {
+        goto done;
     }
     strcpy(base + 1, "campplus.onnx");
-    float embedding[DIMENSIONS];
-    result = extract(path, count, embedding);
+    SherpaOnnxSpeakerEmbeddingExtractorConfig config = {
+        .model = path,
+        .num_threads = WORKER_THREADS,
+        .provider = "cpu",
+    };
+    extractor = SherpaOnnxCreateSpeakerEmbeddingExtractor(&config);
+    if (!extractor || SherpaOnnxSpeakerEmbeddingExtractorDim(extractor) != DIMENSIONS) {
+        goto done;
+    }
+    fputs("ready\n", stderr);
+    fflush(stderr);
+
+    int count = read_pcm();
+    if (!count) {
+        result = INPUT_REJECTED;
+        goto done;
+    }
+    result = segmentation(ort, seg_session, count);
+    ort->ReleaseSession(seg_session);
+    seg_session = NULL;
     if (result) {
-        return result;
+        goto done;
+    }
+    result = extract(extractor, count, embedding);
+    if (result) {
+        goto done;
     }
     printf("{\"model\":\"3dspeaker-campplus-zh-en-v1\",\"embedding\":[");
     for (int i = 0; i < DIMENSIONS; ++i) {
         printf(i ? ",%.9g" : "%.9g", embedding[i]);
     }
     puts("]}");
-    return fflush(stdout) == EOF ? BACKEND_FAILURE : 0;
+    if (fflush(stdout) == EOF) {
+        result = BACKEND_FAILURE;
+    }
+
+done:
+    wipe(pcm, sizeof(pcm));
+    wipe(samples, sizeof(samples));
+    wipe(segment_samples, sizeof(segment_samples));
+    wipe(embedding, sizeof(embedding));
+    if (extractor) {
+        SherpaOnnxDestroySpeakerEmbeddingExtractor(extractor);
+    }
+    if (seg_session) {
+        ort->ReleaseSession(seg_session);
+    }
+    if (env) {
+        ort->ReleaseEnv(env);
+    }
+    return result;
 }
