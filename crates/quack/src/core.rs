@@ -1,0 +1,2211 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+//! The appliance state machine. Audio, wake-word detection and the screen send events to
+//! one core thread. The core drives local audio, timers, and live voice sessions.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender as ChanSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use audio::{AudioEvent, CaptureFrame, Player, SourceId};
+
+use crate::alarms::{Alarm, Alarms};
+use crate::cues::Cues;
+use crate::settings::{Settings, WakeSensitivity};
+use crate::timers::{TimerView, Timers, now_unix};
+use crate::volume::{Volume, VolumeRequest};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceTrigger {
+    Wake,
+    Talk,
+}
+
+impl VoiceTrigger {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Wake => "wake",
+            Self::Talk => "talk",
+        }
+    }
+}
+
+/// What the screen sends.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiEvent {
+    /// A control of the screen was pressed: the soft tap sound.
+    Tap,
+    /// A second of the camera's countdown: the tick (also with do not disturb: it was asked).
+    CountdownTick,
+    /// A reminder or message card appeared (by day): its soft sound.
+    Reminder,
+    /// Back home from Home Assistant's view, by the user: its own sound.
+    Home,
+    /// Something the user waited for worked (linked to Home Assistant): the "ok" sound.
+    Success,
+    Talk,
+    Stop,
+    /// "Falso allarme": Stop, and the wake word's audio kept as a mistake (to train it).
+    FalseWake,
+    MessageOk(usize),
+    Language(String),
+    HomeAssistant,
+    Screenshot,
+    /// Settings → how readily the character answers to his wake word: saved, and applied by the
+    /// wake word thread before its next frame.
+    WakeSensitivity(WakeSensitivity),
+    /// Timer e sveglie: a new timer of this many seconds (a local one).
+    /// Seconds and what it is for, when said.
+    TimerStart(u64, Option<String>),
+    /// Pause a running timer or resume a paused one.
+    TimerPause(String),
+    /// Cancel a timer (after the 5 s the screen gives to change one's mind).
+    TimerCancel(String),
+    /// A ringing timer or alarm: stop it and ring again in a minute.
+    Snooze,
+    /// A new alarm: hour, minute, days (bit 0 = Monday; 0 = once).
+    AlarmSave(u8, u8, u8),
+    AlarmToggle(u32, bool),
+    /// Delete an alarm (after the 5 s chip).
+    AlarmDelete(u32),
+    /// A due reminder is full screen (true) or not any more: the stop word acknowledges it.
+    Notice(bool),
+    /// A tile of the control center: "airplay" or "mic" (the others are the screen's own).
+    ControlTile(String),
+    /// The control center's pause/play of AirPlay (a local mute: the sender keeps playing).
+    MusicToggle,
+    /// The screen's next / previous track.
+    MusicNext,
+    /// "Interrompi" on the mirroring page.
+    MirrorStop,
+    /// The control center's do-not-disturb expiration, or None to clear it.
+    DoNotDisturb(Option<u64>),
+    MusicPrevious,
+}
+
+pub enum CoreEvent {
+    WakeWord(wakeword::Detection),
+    /// Multi-engine wake detection (`microWakeWord v2` or `Rustpotter` + optional language hint).
+    QuackWakeDetected(wakeword::WakeDetection),
+    /// The stop word ("basta", "stop"), while the character thinks, speaks or rings.
+    StopWord(wakeword::Detection),
+    /// Captured audio while streaming to the live voice session.
+    MicFrame(CaptureFrame),
+    Audio(AudioEvent),
+    Ui(UiEvent),
+    /// A volume key (the keys thread) or, later, Home Assistant (MQTT, M2b).
+    Volume(VolumeRequest),
+    QuackBrightness(u8),
+    QuackFocus(quack_agent::state::FocusMode),
+    QuackWakeWord {
+        manifest_path: Option<PathBuf>,
+        detector_cfg: wakeword::DetectorConfig,
+        phrase: String,
+    },
+    QuackWakeSlots {
+        slots: Vec<wakeword::WakeSlotSpec>,
+        sensitivity: wakeword::WakeSensitivityLevel,
+        summary_phrase: String,
+        apply_engine: bool,
+    },
+    /// Engage or release the 0 dB QA gate (MixBus digital zero plus hardware shadow mute).
+    QaSilence {
+        mute: bool,
+        tap_frames: usize,
+    },
+    /// QA loopback AirPlay mirror injection.
+    #[cfg(feature = "qa")]
+    QaMirror(Option<(String, PathBuf)>),
+    /// AirPlay: what plays (crates/quack/src/airplay.rs).
+    Music(crate::airplay::MusicEvent),
+    /// The microphone's switch on the device (the keys thread): on or muted; `initial` = how
+    /// it is at start (no card on screen). On the ThinkSmart View it cuts the microphones in
+    /// hardware: muted, they give only zeros.
+    MicSwitch {
+        on: bool,
+        initial: bool,
+    },
+    /// Project Quack direct-voice turn: the user finished speaking and the model is working
+    /// (end of speech, first tool call). Listening -> Thinking; the microphone keeps streaming
+    /// to the realtime session (server VAD and barge-in still need it).
+    QuackVoiceThinking,
+    /// Project Quack direct-voice turn began receiving model speech audio.
+    QuackVoiceSpeaking,
+    /// Project Quack multi-turn voice: pause microphone uplink while non-voice audio (e.g. a
+    /// Sound Pack) plays so it does not echo into the realtime session.
+    QuackVoicePauseMic,
+    /// Project Quack multi-turn voice: resume listening cleanly after a turn or Sound Pack
+    /// completes, starting the follow-up idle timeout (~10 s).
+    QuackVoiceResumeListening,
+    /// Project Quack Sound Pack playback started on `SourceId`; when `AudioEvent::Finished`
+    /// fires for this source during an active voice session, Core resumes follow-up listening.
+    QuackSoundStarted(SourceId),
+    /// A background `sounds.create` Pack finished installing and is ready to announce at a
+    /// safe audio boundary.
+    QuackPackReady {
+        subject: String,
+        title: String,
+    },
+    /// Project Quack direct-voice turn finished cleanly or with an error.
+    QuackVoiceDone {
+        ok: bool,
+        error: Option<String>,
+    },
+    /// SIGTERM/SIGINT, `--exit-after`, the window closed.
+    Quit,
+}
+
+/// The phases of the state machine; also what the screen shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Phase {
+    #[default]
+    Home,
+    Listening,
+    Thinking,
+    Speaking,
+    Error,
+    /// Offline pose used by the screen and the renderer demo.
+    Offline,
+    /// A timer rings: home with the timer_finished pose and an OK card.
+    Ringing,
+}
+
+impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Phase::Home => "home",
+            Phase::Listening => "listening",
+            Phase::Thinking => "thinking",
+            Phase::Speaking => "speaking",
+            Phase::Error => "error",
+            Phase::Offline => "offline",
+            Phase::Ringing => "ringing",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Phase> {
+        [
+            Phase::Home,
+            Phase::Listening,
+            Phase::Thinking,
+            Phase::Speaking,
+            Phase::Error,
+            Phase::Offline,
+            Phase::Ringing,
+        ]
+        .into_iter()
+        .find(|p| p.name() == s)
+    }
+
+    pub fn in_conversation(self) -> bool {
+        matches!(self, Phase::Listening | Phase::Thinking | Phase::Speaking)
+    }
+}
+
+/// What the core tells the screen (plain data: Slint objects stay on the UI thread).
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiCommand {
+    View(Phase),
+    Heard(String),
+    Answer(String),
+    /// The timers, soonest first.
+    Timers(Vec<TimerView>),
+    /// The alarms, by time of day.
+    Alarms(Vec<Alarm>),
+    /// (name, kind): what rings ("timer" or "alarm"), the first one on screen.
+    Messages(Vec<(String, String)>),
+    /// 72 bars, 0..1.
+    Wave(Vec<f32>),
+    Screenshot(PathBuf),
+    /// The volume as it is (at start): no bar.
+    VolumeNow(u8),
+    Brightness(u8),
+    QuackFocus(quack_agent::state::FocusMode),
+    QuackWakePhrase(String),
+    PackReady(String),
+    /// Do-not-disturb expiration, or None when it is off.
+    DoNotDisturb(Option<u64>),
+    /// "Stop" or "basta" over a due reminder: its OK.
+    NoticeStop,
+    /// Whether local voice stop-word detection ("Stop" without wake word) is active.
+    StopWordEnabled(bool),
+    /// What AirPlay plays (None: nothing); `playing` false while paused or muted here.
+    Music(Option<crate::airplay::NowPlaying>),
+    /// The music page's spectrum: band levels and peaks, 0..1.
+    MusicSpectrum(Vec<f32>, Vec<f32>),
+    /// AirPlay screen mirroring: the sender's name and the frames' socket (None = over).
+    MirrorVideo(Option<(String, std::path::PathBuf)>),
+    /// The mirrored picture's aspect ratio (the frames' padding is cropped).
+    MirrorAspect(f32),
+    /// What the control center's tiles of the core show: AirPlay (None = off or not installed,
+    /// Some(None) = on and waiting, Some(Some(sender)) = playing) and the microphone.
+    Control {
+        airplay: Option<Option<String>>,
+        mic_on: bool,
+        /// The device's switch is on mute (the tile cannot turn the microphone back on).
+        mic_switch_off: bool,
+    },
+    /// The microphone's switch was moved (or Talk pressed with it on mute): its card, on or off.
+    MicSwitch(bool),
+    /// A phone or a tablet mirrors its screen here (AirPlay): who and the frame's size; the
+    /// page opens when a session starts, a new size (the sender rotated) only re-lays it out.
+    /// None: the session is over, the page closes back to where it was. The frames themselves
+    /// do not come this way (the transport sets the image on the UI thread).
+    Mirror(Option<MirrorInfo>),
+}
+
+/// A screen-mirroring session (UiCommand::Mirror).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MirrorInfo {
+    /// The sender's name ("iPhone di Andrea").
+    pub source: String,
+    /// The video frame's size in pixels (at most 1280x800, the sender's aspect ratio).
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Where the microphone frames go (the wake word thread reads it for every frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MicMode {
+    /// Into the wake word detector.
+    Wake = 0,
+    /// To the core, which streams them to the live voice session.
+    Stream = 1,
+    Off = 2,
+    /// Into the on-device wake-word enrollment worker.
+    Enroll = 3,
+}
+
+#[derive(Debug, Default)]
+pub struct MicControl {
+    mode: AtomicU8,
+    reset: AtomicBool,
+    /// The stop word detector runs too (the character thinks, speaks, rings or announces).
+    stop: AtomicBool,
+    /// A wake word sensitivity to apply before the next frame (0: none; 1 + the stepper's -1..=1).
+    sensitivity: AtomicU8,
+    /// Pending Quack pluggable wake-word sensitivity level (0: none, 1: less, 2: normal, 3: more).
+    sensitivity_level: AtomicU8,
+    /// Pending live microWakeWord model hot-swap (manifest path + detector config).
+    wake_model: std::sync::Mutex<Option<(PathBuf, wakeword::DetectorConfig)>>,
+    /// Pending live multi-slot wake-word swap (1..=4 microWakeWord + Rustpotter slots).
+    wake_slots:
+        std::sync::Mutex<Option<(Vec<wakeword::WakeSlotSpec>, wakeword::WakeSensitivityLevel)>>,
+}
+
+impl MicControl {
+    pub fn mode(&self) -> MicMode {
+        match self.mode.load(Ordering::Acquire) {
+            1 => MicMode::Stream,
+            2 => MicMode::Off,
+            3 => MicMode::Enroll,
+            _ => MicMode::Wake,
+        }
+    }
+
+    pub fn set(&self, m: MicMode) {
+        self.mode.store(m as u8, Ordering::Release);
+    }
+
+    /// Asks the wake word thread to reset its detector before the next frame.
+    pub fn request_reset(&self) {
+        self.reset.store(true, Ordering::Release);
+    }
+
+    pub fn take_reset(&self) -> bool {
+        self.reset.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn set_stop_listening(&self, on: bool) {
+        self.stop.store(on, Ordering::Release);
+    }
+
+    pub fn stop_listening(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Asks the wake word thread to apply this sensitivity before the next frame.
+    pub fn set_wake_sensitivity(&self, s: WakeSensitivity) {
+        self.sensitivity
+            .store((s.step() + 2) as u8, Ordering::Release);
+    }
+
+    pub fn take_wake_sensitivity(&self) -> Option<WakeSensitivity> {
+        match self.sensitivity.swap(0, Ordering::AcqRel) {
+            0 => None,
+            v => Some(WakeSensitivity::from_step(v as i32 - 2)),
+        }
+    }
+
+    /// Asks the multi-slot wake manager to apply this sensitivity before the next frame.
+    pub fn set_wake_sensitivity_level(&self, level: wakeword::WakeSensitivityLevel) {
+        let v = match level {
+            wakeword::WakeSensitivityLevel::Less => 1,
+            wakeword::WakeSensitivityLevel::Normal => 2,
+            wakeword::WakeSensitivityLevel::More => 3,
+        };
+        self.sensitivity_level.store(v, Ordering::Release);
+    }
+
+    pub fn take_wake_sensitivity_level(&self) -> Option<wakeword::WakeSensitivityLevel> {
+        match self.sensitivity_level.swap(0, Ordering::AcqRel) {
+            1 => Some(wakeword::WakeSensitivityLevel::Less),
+            2 => Some(wakeword::WakeSensitivityLevel::Normal),
+            3 => Some(wakeword::WakeSensitivityLevel::More),
+            _ => None,
+        }
+    }
+
+    /// Asks the wake word thread to load and swap to a new microWakeWord manifest live.
+    pub fn set_wake_model(&self, manifest_path: PathBuf, detector_cfg: wakeword::DetectorConfig) {
+        if let Ok(mut guard) = self.wake_model.lock() {
+            *guard = Some((manifest_path, detector_cfg));
+        }
+    }
+
+    pub fn take_wake_model(&self) -> Option<(PathBuf, wakeword::DetectorConfig)> {
+        self.wake_model.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Asks the multi-slot wake thread to atomically swap active slots (1..=4) live.
+    pub fn set_wake_slots(
+        &self,
+        slots: Vec<wakeword::WakeSlotSpec>,
+        sensitivity: wakeword::WakeSensitivityLevel,
+    ) {
+        if let Ok(mut guard) = self.wake_slots.lock() {
+            *guard = Some((slots, sensitivity));
+        }
+    }
+
+    pub fn take_wake_slots(
+        &self,
+    ) -> Option<(Vec<wakeword::WakeSlotSpec>, wakeword::WakeSensitivityLevel)> {
+        self.wake_slots.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CoreConfig {
+    pub bell_repeats: u32,
+    pub bell_gap: Duration,
+    pub error_show: Duration,
+    pub fps: u32,
+    pub stats_every: Duration,
+    pub screenshot_dir: PathBuf,
+    /// The character's `sounds/` (missing files: plain tones).
+    pub sounds_dir: Option<PathBuf>,
+    /// True when playback-gated WebRTC AEC3 (`[audio] aec = true`) is active on capture, enabling
+    /// full-duplex voice barge-in during `Phase::Speaking` without speaker echo feedback.
+    pub aec_enabled: bool,
+    /// True when local stop-word models (e.g. "Stop") are loaded on the wake thread.
+    pub stop_word_enabled: bool,
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        CoreConfig {
+            bell_repeats: 6,
+            bell_gap: Duration::from_secs(1),
+            error_show: Duration::from_secs(3),
+            fps: 15,
+            stats_every: Duration::from_secs(60),
+            screenshot_dir: PathBuf::from("."),
+            sounds_dir: None,
+            aec_enabled: false,
+            stop_word_enabled: false,
+        }
+    }
+}
+
+/// What happened, for tests and the exit status.
+#[derive(Debug, Default, Clone)]
+pub struct Summary {
+    pub exit_code: i32,
+    /// Timer ids rung by us, in order.
+    pub rung: Vec<String>,
+    pub phases: Vec<Phase>,
+    /// The cues played, by name ("success", "wake"…), in order.
+    pub cues: Vec<&'static str>,
+}
+
+/// Everything the core drives.
+pub struct Deps {
+    pub player: Player,
+    pub ui: ChanSender<UiCommand>,
+    pub mic: Arc<MicControl>,
+    pub audio: Option<Arc<Mutex<Option<audio::Audio>>>>,
+    pub timers: Timers,
+    pub alarms: Alarms,
+    pub settings: Option<Settings>,
+    /// The speaker volume (None: the keys only show nothing; tests).
+    pub volume: Option<Volume>,
+    /// Updated by the wake word thread (for the stats line).
+    pub wake_stats: Arc<Mutex<Option<wakeword::Stats>>>,
+    /// Checked on every wake-up (the signal handler sets it).
+    pub stop_flag: Option<&'static AtomicBool>,
+    /// AirPlay (None: off).
+    pub music: Option<crate::airplay::Music>,
+}
+
+/// Idle follow-up listening window after a Quack turn or Sound Pack finishes before quietly
+/// closing the multi-turn voice session.
+const QUACK_FOLLOWUP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+const BARS: usize = 72;
+
+pub struct Core {
+    cfg: CoreConfig,
+    d: Deps,
+    cues: Cues,
+    phase: Phase,
+    bell: Option<SourceId>,
+    ringing: Vec<String>,
+    /// A due reminder is full screen (UiEvent::Notice).
+    noticing: bool,
+    error_until: Option<Instant>,
+    listen_deadline: Option<Instant>,
+    wave: VecDeque<f32>,
+    wave_t0: Instant,
+    last_rows: Vec<TimerView>,
+    /// Local timers that are alarms ringing (the screen says "Sveglia").
+    alarm_ids: Vec<String>,
+    last_stats: Instant,
+    last_cpu: f64,
+    quit: bool,
+    summary: Summary,
+    /// The control center's microphone switch: off, no wake word (Parla still works).
+    mic_muted: bool,
+    /// The device's switch is on mute (the microphones give zeros): it wins over the tile.
+    mic_switch_off: bool,
+    airplay_on: bool,
+    now_playing: Option<crate::airplay::NowPlaying>,
+    /// "Non disturbare" until then (seconds since the epoch): no card, reminder or announcement
+    /// sounds, no final ticks; timers and alarms still ring.
+    dnd_until: Option<u64>,
+    focus_mode: quack_agent::state::FocusMode,
+    /// Direct-voice controller and the return channel for voice events.
+    quack: Arc<crate::quack_bridge::QuackApplianceController>,
+    core_tx: ChanSender<CoreEvent>,
+    /// Active live direct-voice turn handle (streams PCM16 to Gemini Live and flushes on barge-in).
+    quack_voice: Option<crate::quack_bridge::LiveVoiceTurnHandle>,
+    /// True while mic frames are temporarily paused during an active Quack multi-turn session
+    /// (e.g. while a Sound Pack or model speech is playing).
+    quack_mic_paused: bool,
+    /// True while quietly awaiting an optional follow-up turn (`QUACK_FOLLOWUP_IDLE_TIMEOUT`),
+    /// so a due timer/alarm can preempt the idle window and ring immediately on time.
+    quack_followup: bool,
+    /// Active Sound Pack audio `SourceId` tracked for multi-turn follow-up resume on finish.
+    quack_active_sound: Option<SourceId>,
+    /// Pending background `sounds.create` ready announcements (`(subject, title)`).
+    quack_pending_ready: VecDeque<(String, String)>,
+}
+
+fn level_to_bar(db: f32) -> f32 {
+    ((db + 50.0) / 40.0).clamp(0.0, 1.0)
+}
+
+impl Core {
+    pub fn new(
+        cfg: CoreConfig,
+        d: Deps,
+        quack: Arc<crate::quack_bridge::QuackApplianceController>,
+        core_tx: ChanSender<CoreEvent>,
+    ) -> Core {
+        let cues = cfg.sounds_dir.as_deref().map_or_else(Cues::new, Cues::load);
+        Core {
+            cfg,
+            d,
+            cues,
+            phase: Phase::Home,
+            bell: None,
+            ringing: Vec::new(),
+            noticing: false,
+            error_until: None,
+            listen_deadline: None,
+            wave: VecDeque::with_capacity(BARS),
+            wave_t0: Instant::now(),
+            last_rows: Vec::new(),
+            alarm_ids: Vec::new(),
+            last_stats: Instant::now(),
+            last_cpu: audio::process_cpu_seconds(),
+            quit: false,
+            summary: Summary::default(),
+            mic_muted: false,
+            mic_switch_off: false,
+            airplay_on: true,
+            now_playing: None,
+            dnd_until: None,
+            focus_mode: Default::default(),
+            quack,
+            core_tx,
+            quack_voice: None,
+            quack_mic_paused: false,
+            quack_followup: false,
+            quack_active_sound: None,
+            quack_pending_ready: VecDeque::new(),
+        }
+    }
+
+    /// The event loop; returns when asked to quit (or every sender is gone).
+    pub fn run(mut self, rx: Receiver<CoreEvent>) -> Summary {
+        self.ui(UiCommand::View(self.phase));
+        self.ui(UiCommand::StopWordEnabled(self.cfg.stop_word_enabled));
+        self.summary.phases.push(self.phase);
+        if let Some(s) = &self.d.settings {
+            self.mic_muted = s.mic_muted();
+            self.airplay_on = s.airplay_on();
+        }
+        if let Some(m) = &self.d.music {
+            m.set_enabled(self.airplay_on);
+        }
+        self.mic_idle();
+        self.send_control();
+        self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
+        if let Some(v) = &self.d.volume {
+            self.ui(UiCommand::VolumeNow(v.percent()));
+        }
+        self.tick();
+        let second = Duration::from_secs(1);
+        let frame = Duration::from_secs_f64(1.0 / self.cfg.fps.max(1) as f64);
+        let mut next_tick = Instant::now() + second;
+        let mut next_wave = Instant::now() + frame;
+        while !self.quit {
+            let now = Instant::now();
+            let mut until = next_tick;
+            if self.phase.in_conversation() {
+                until = until.min(next_wave);
+            }
+            match rx.recv_timeout(
+                until
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1)),
+            ) {
+                Ok(ev) => self.handle(ev),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if self.d.stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                log::info!("signal received: shutting down");
+                self.quit = true;
+            }
+            let now = Instant::now();
+            if now >= next_tick {
+                self.tick();
+                next_tick += second;
+                if next_tick < now {
+                    next_tick = now + second;
+                }
+            }
+            if self.phase.in_conversation() && now >= next_wave {
+                self.wave_tick();
+                next_wave = now + frame;
+            }
+        }
+        self.shutdown();
+        self.summary
+    }
+
+    pub fn handle(&mut self, ev: CoreEvent) {
+        match ev {
+            CoreEvent::WakeWord(d) => self.on_wake(d),
+            CoreEvent::QuackWakeDetected(d) => self.on_quack_wake(d),
+            CoreEvent::StopWord(d) => self.on_stop_word(d),
+            CoreEvent::MicFrame(f) => self.on_mic(f),
+            CoreEvent::Audio(e) => self.on_audio(e),
+            CoreEvent::Ui(e) => self.on_ui(e),
+            CoreEvent::Volume(r) => self.on_volume(r),
+            CoreEvent::QuackBrightness(p) => self.ui(UiCommand::Brightness(p)),
+            CoreEvent::QuackFocus(mode) => {
+                self.focus_mode = mode;
+                self.ui(UiCommand::QuackFocus(mode));
+            }
+            CoreEvent::QuackWakeWord {
+                manifest_path,
+                detector_cfg,
+                phrase,
+            } => {
+                if let Some(path) = manifest_path {
+                    self.d.mic.set_wake_model(path, detector_cfg);
+                }
+                self.ui(UiCommand::QuackWakePhrase(phrase));
+            }
+            CoreEvent::QuackWakeSlots {
+                slots,
+                sensitivity,
+                summary_phrase,
+                apply_engine,
+            } => {
+                if apply_engine {
+                    self.d.mic.set_wake_slots(slots, sensitivity);
+                } else {
+                    self.d.mic.set_wake_sensitivity_level(sensitivity);
+                }
+                self.ui(UiCommand::QuackWakePhrase(summary_phrase));
+            }
+            CoreEvent::QaSilence { mute, tap_frames } => {
+                self.d.player.set_silent_tap(mute, tap_frames);
+                let restored_pct = self.d.volume.as_mut().and_then(|v| {
+                    v.set_shadow_mute(mute);
+                    (!mute).then(|| v.percent())
+                });
+                if let Some(pct) = restored_pct {
+                    self.ui(UiCommand::VolumeNow(pct));
+                }
+            }
+            #[cfg(feature = "qa")]
+            CoreEvent::QaMirror(m) => match m {
+                Some((source, path)) => {
+                    self.ui(UiCommand::MirrorVideo(Some((source.clone(), path))));
+                    self.ui(UiCommand::Mirror(Some(MirrorInfo {
+                        source,
+                        width: 1280,
+                        height: 720,
+                    })));
+                }
+                None => {
+                    self.ui(UiCommand::MirrorVideo(None));
+                    self.ui(UiCommand::Mirror(None));
+                }
+            },
+            CoreEvent::Music(e) => self.on_music(e),
+            CoreEvent::MicSwitch { on, initial } => self.on_mic_switch(on, initial),
+            CoreEvent::QuackVoiceThinking => {
+                if quack_voice_thinking_applies(self.phase, self.quack_voice.is_some()) {
+                    // No `mic_idle()` here: the turn is still live and the realtime session
+                    // keeps receiving microphone audio until the model starts speaking.
+                    self.quack_followup = false;
+                    self.listen_deadline = None;
+                    self.wave.clear();
+                    self.set_phase(Phase::Thinking);
+                }
+            }
+            CoreEvent::QuackVoiceSpeaking => {
+                if self.quack_voice.is_some() {
+                    self.quack_followup = false;
+                    if self.cfg.aec_enabled {
+                        // WebRTC AEC3 cancels speaker echo from capture: keep full-duplex
+                        // streaming open so the user can talk over Quack naturally for instant
+                        // server-side barge-in (`VoiceEvent::Interrupted`).
+                        self.quack_mic_paused = false;
+                        self.d.mic.set(MicMode::Stream);
+                    } else {
+                        self.quack_mic_paused = true;
+                        self.mic_idle();
+                        self.d.mic.request_reset();
+                    }
+                    self.listen_deadline = None;
+                    self.wave.clear();
+                    self.set_phase(Phase::Speaking);
+                }
+            }
+            CoreEvent::QuackVoicePauseMic => {
+                if self.quack_voice.is_some() {
+                    self.quack_mic_paused = true;
+                    self.quack_followup = false;
+                    self.listen_deadline = None;
+                    self.d.mic.set(MicMode::Off);
+                    self.wave.clear();
+                }
+            }
+            CoreEvent::QuackVoiceResumeListening => {
+                if self.quack_voice.is_some() {
+                    self.resume_quack_listening();
+                }
+            }
+            CoreEvent::QuackSoundStarted(source_id) => {
+                self.quack_active_sound = Some(source_id);
+                if self.quack_voice.is_some() {
+                    self.quack_mic_paused = true;
+                    self.quack_followup = false;
+                    self.listen_deadline = None;
+                    self.d.mic.set(MicMode::Off);
+                    self.wave.clear();
+                }
+            }
+            CoreEvent::QuackPackReady { subject, title } => {
+                log::info!(
+                    event = "quack_pack_ready",
+                    subject = subject.as_str(),
+                    title = title.as_str();
+                    "Sound Pack ready: {title} ({subject})"
+                );
+                if self.quack_pending_ready.len() >= 8 {
+                    self.quack_pending_ready.pop_front();
+                }
+                self.quack_pending_ready.push_back((subject, title));
+            }
+            CoreEvent::QuackVoiceDone { ok, error } => {
+                self.quack_voice = None;
+                self.quack_mic_paused = false;
+                self.quack_followup = false;
+                self.mic_idle();
+                self.d.mic.request_reset();
+                self.listen_deadline = None;
+                self.wave.clear();
+                if let Some(err) = error {
+                    log::warn!(event = "quack_voice_error", error = err.as_str(); "Project Quack direct voice error: {err}");
+                }
+                if !ok {
+                    self.cue("error");
+                    self.set_phase(Phase::Error);
+                } else {
+                    self.go_idle();
+                }
+            }
+            CoreEvent::Quit => self.quit = true,
+        }
+    }
+
+    // ---- helpers ------------------------------------------------------------------------
+
+    fn ui(&self, c: UiCommand) {
+        let _ = self.d.ui.send(c);
+    }
+
+    fn set_phase(&mut self, p: Phase) {
+        if p == Phase::Error {
+            self.error_until = Some(Instant::now() + self.cfg.error_show);
+        }
+        let stop = self.stop_wanted(p);
+        self.d.mic.set_stop_listening(stop);
+        if let Some(m) = &self.d.music {
+            // Music goes down under the character's voice, a ringing timer and the user's.
+            m.duck(p.in_conversation() || p == Phase::Ringing);
+        }
+        if p != self.phase {
+            log::info!(event = "phase", phase = p.name(), from = self.phase.name(); "phase {} -> {}", self.phase.name(), p.name());
+            self.phase = p;
+            self.summary.phases.push(p);
+            if p.in_conversation() && self.wave.is_empty() {
+                self.wave_t0 = Instant::now();
+            }
+        }
+        self.ui(UiCommand::View(p));
+    }
+
+    fn idle_phase(&self) -> Phase {
+        if self.ringing.is_empty() {
+            Phase::Home
+        } else {
+            Phase::Ringing
+        }
+    }
+
+    /// Back to waiting for the wake word.
+    fn go_idle(&mut self) {
+        self.mic_idle();
+        self.d.mic.request_reset();
+        self.listen_deadline = None;
+        self.wave.clear();
+        let p = self.idle_phase();
+        self.set_phase(p);
+        self.ring_due();
+    }
+
+    /// A cue by its name, recorded in the summary.
+    fn cue(&mut self, name: &'static str) {
+        if let Some(clip) = self.clip(name) {
+            self.d.player.play(&clip);
+            self.summary.cues.push(name);
+        }
+    }
+
+    fn clip(&self, name: &str) -> Option<Arc<audio::Clip>> {
+        let c = &self.cues;
+        Some(
+            match name {
+                "wake" => &c.wake,
+                "error" => &c.error,
+                "success" => &c.success,
+                "reminder" => &c.reminder,
+                "tap" => &c.tap,
+                "home" => &c.home,
+                "tick" => &c.tick,
+                _ => return None,
+            }
+            .clone(),
+        )
+    }
+
+    /// Starts a live voice turn, optionally using a language hint from the wake word.
+    fn start_conversation(&mut self, trigger: VoiceTrigger, wake_language_hint: Option<String>) {
+        if let Some(prev) = self.quack_voice.take() {
+            prev.cancel(&self.quack);
+        }
+        self.cue("wake");
+        self.ui(UiCommand::Heard(String::new()));
+        self.ui(UiCommand::Answer(String::new()));
+        match self.quack.start_live_voice_turn(
+            self.d.player.clone(),
+            self.core_tx.clone(),
+            self.d.ui.clone(),
+            wake_language_hint.clone(),
+        ) {
+            Ok(handle) => {
+                self.quack_voice = Some(handle);
+                self.quack_mic_paused = false;
+                self.quack_followup = false;
+                self.d.mic.set(MicMode::Stream);
+                self.listen_deadline = Some(Instant::now() + Duration::from_secs(45));
+                self.wave.clear();
+                self.set_phase(Phase::Listening);
+                log::info!(
+                    event = "quack_voice_start",
+                    trigger = trigger.name(),
+                    wake_lang = wake_language_hint.as_deref().unwrap_or("");
+                    "Project Quack direct voice turn started ({}, wake_lang={:?})",
+                    trigger.name(),
+                    wake_language_hint
+                );
+            }
+            Err(e) => {
+                log::warn!(event = "quack_voice_start_error", error = e.as_str(); "Project Quack direct voice unavailable: {e}");
+                self.cue("error");
+                self.set_phase(Phase::Error);
+            }
+        }
+    }
+
+    /// The stop word listens only while there is something to stop: an answer, a bell, a due
+    /// reminder on the screen.
+    fn stop_wanted(&self, p: Phase) -> bool {
+        matches!(p, Phase::Thinking | Phase::Speaking | Phase::Ringing)
+            || (self.noticing && matches!(p, Phase::Home | Phase::Offline))
+    }
+
+    /// The stop word detector follows [`Self::stop_wanted`] now.
+    fn refresh_stop_listening(&self) {
+        self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
+    }
+
+    fn on_stop_word(&mut self, d: wakeword::Detection) {
+        log::info!(event = "stop_word", name = d.name.as_str(), probability = d.probability as f64, phase = self.phase.name(); "stop word {} ({:.3}) in {}", d.name, d.probability, self.phase.name());
+        match self.phase {
+            Phase::Ringing => {
+                log::info!(
+                    event = "bell_stopped",
+                    by = "stop_word",
+                    word = d.name.as_str();
+                    "bell stopped by voice stop word {}" , d.name
+                );
+                self.on_stop();
+            }
+            Phase::Thinking | Phase::Speaking => self.on_stop(),
+            Phase::Home | Phase::Offline if self.noticing => self.ui(UiCommand::NoticeStop),
+            _ => {}
+        }
+    }
+
+    fn on_wake(&mut self, d: wakeword::Detection) {
+        log::info!(event = "wake_word", name = d.name.as_str(), probability = d.probability as f64, at_s = d.at.as_secs_f64(); "wake word {} ({:.3})", d.name, d.probability);
+        match self.phase {
+            Phase::Home | Phase::Offline | Phase::Error => {
+                self.start_conversation(VoiceTrigger::Wake, None)
+            }
+            Phase::Ringing => {
+                self.stop_bell();
+                self.start_conversation(VoiceTrigger::Wake, None);
+            }
+            _ => log::debug!("wake word ignored in {}", self.phase.name()),
+        }
+        // The wake thread already streams the frames after a detection: back to the detector
+        // when no conversation listens to them.
+        if self.phase != Phase::Listening {
+            self.mic_idle();
+            self.d.mic.request_reset();
+        }
+    }
+
+    fn on_quack_wake(&mut self, d: wakeword::WakeDetection) {
+        log::info!(
+            event = "wake_word",
+            name = d.id.as_str(),
+            phrase = d.phrase.as_str(),
+            engine = d.engine.as_str(),
+            probability = d.score as f64,
+            language_hint = d.language_hint.as_deref().unwrap_or(""),
+            at_s = d.at.as_secs_f64();
+            "wake word {} \"{}\" ({}, score {:.3}, lang={:?})",
+            d.id,
+            d.phrase,
+            d.engine.as_str(),
+            d.score,
+            d.language_hint
+        );
+        match self.phase {
+            Phase::Home | Phase::Offline | Phase::Error => {
+                self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
+            }
+            Phase::Ringing => {
+                self.stop_bell();
+                self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
+            }
+            Phase::Speaking | Phase::Thinking if quack_wake_barge_in_allowed(self.phase, true) => {
+                // Wake-word barge-in: cut current speech/sound immediately and capture the new
+                // one-shot prompt + pre-roll with zero wait.
+                if let Some(sid) = self.quack_active_sound.take() {
+                    self.d.player.stop(sid);
+                }
+                self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
+            }
+            _ => log::debug!("wake word {} ignored in {}", d.id, self.phase.name()),
+        }
+        if self.phase != Phase::Listening {
+            self.mic_idle();
+            self.d.mic.request_reset();
+        }
+    }
+
+    fn on_mic(&mut self, f: CaptureFrame) {
+        let Some(handle) = &self.quack_voice else {
+            return;
+        };
+        if self.quack_mic_paused {
+            return;
+        }
+        // Keep streaming while Thinking (server VAD / barge-in), and also while Speaking when
+        // WebRTC AEC3 (`aec_enabled`) cancels speaker echo for full-duplex barge-in.
+        let quack_bg_stream = quack_bg_mic_stream_allowed(self.phase, true, self.cfg.aec_enabled);
+        if self.phase != Phase::Listening && !quack_bg_stream {
+            return;
+        }
+        handle.push_pcm(&f.samples);
+        if !quack_bg_stream {
+            if self.wave.len() == BARS / 2 {
+                self.wave.pop_back();
+            }
+            self.wave.push_front(level_to_bar(f.level.rms_dbfs));
+        }
+    }
+
+    fn set_dnd(&mut self, until: Option<u64>) {
+        self.dnd_until = until;
+        log::info!(event = "do_not_disturb", until = until.map_or(-1, |u| u as i64); "do not disturb {}", until.map_or("off".to_string(), |u| format!("until {u}")));
+    }
+
+    fn dnd(&self) -> bool {
+        self.focus_mode.is_quiet()
+    }
+
+    fn night(&self) -> bool {
+        self.focus_mode.is_sleep()
+    }
+
+    fn on_audio(&mut self, e: AudioEvent) {
+        match e {
+            AudioEvent::Finished(id) => {
+                if self.bell == Some(id) {
+                    self.bell = None;
+                    self.clear_ringing();
+                } else if self.quack_active_sound == Some(id) {
+                    self.quack_active_sound = None;
+                    if self.quack_voice.is_some() {
+                        log::info!(
+                            event = "quack_sound_finished",
+                            source = id.0;
+                            "Quack Sound Pack finished; resuming follow-up listening"
+                        );
+                        self.resume_quack_listening();
+                    }
+                }
+            }
+            AudioEvent::Stopped(id) => {
+                if self.quack_active_sound == Some(id) {
+                    self.quack_active_sound = None;
+                    if self.quack_voice.is_some() {
+                        self.resume_quack_listening();
+                    }
+                }
+                log::debug!("source {} stopped", id.0);
+            }
+            AudioEvent::Underrun { total } => {
+                log::warn!(event = "underrun", total = total; "playback underrun ({total} so far)")
+            }
+            AudioEvent::Overrun { total } => {
+                log::warn!(event = "overrun", total = total; "capture overrun ({total} so far)")
+            }
+            AudioEvent::CaptureDropped { total } => {
+                log::warn!(event = "capture_dropped", total = total; "capture frames dropped ({total} so far)")
+            }
+            AudioEvent::Error(e) => {
+                log::error!(event = "audio_error", error = e.as_str(); "audio: {e}");
+                self.summary.exit_code = 2;
+                self.quit = true;
+            }
+        }
+    }
+
+    // ---- timers -------------------------------------------------------------------------
+
+    fn ring_due(&mut self) {
+        // Alarms become timers that are already over (they ring once the conversation ends).
+        let rung = self.d.alarms.due(crate::alarms::Now::local());
+        if !rung.is_empty() {
+            for a in &rung {
+                log::info!(event = "alarm_rung", id = a.id; "alarm {} rings", a.time());
+                let id = self.d.timers.start_local(Some(a.time()), 0, now_unix());
+                self.alarm_ids.push(id);
+            }
+            self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
+        }
+        // Voice / Web Companion / MCP timers (`quack-agent` TimerStore) hand off into the
+        // local ringing engine the moment they expire so they ring the bell and accept "Stop".
+        let quack_due = self.quack.runtime().ctx.timers.take_due();
+        if !quack_due.is_empty() {
+            let now = now_unix();
+            for t in quack_due {
+                log::info!(
+                    event = "quack_timer_due",
+                    id = t.id.as_str(),
+                    label = t.label.as_str();
+                    "quack timer {} ({}) due",
+                    t.id,
+                    t.label
+                );
+                self.d.timers.start_local(Some(t.label), 0, now);
+            }
+            self.quack.mark_ui_dirty();
+        }
+        let due = self.d.timers.due(now_unix());
+        if due.is_empty() {
+            return;
+        }
+        // If only waiting quietly in post-turn follow-up listening, close the idle follow-up
+        // immediately so short timers (e.g. "set a 5-second timer") ring right on time and
+        // activate local "Stop" listening.
+        if self.quack_followup && self.phase == Phase::Listening {
+            log::info!(
+                event = "quack_followup_preempted_by_timer";
+                "closing idle follow-up to ring due timer"
+            );
+            if self.quack_voice.is_some() {
+                self.finish_quack_idle();
+            } else {
+                self.quack_followup = false;
+                self.go_idle();
+            }
+            return;
+        }
+        if self.phase.in_conversation() {
+            return;
+        }
+        self.ring(due);
+    }
+
+    fn ring(&mut self, ids: Vec<String>) {
+        for id in ids {
+            self.d.timers.mark_rung(&id);
+            log::info!(event = "timer_rung", id = id.as_str(); "timer {id} rings");
+            self.summary.rung.push(id.clone());
+            if !self.ringing.contains(&id) {
+                self.ringing.push(id);
+            }
+        }
+        self.show_ringing();
+        self.refresh_rows(true);
+        self.set_phase(Phase::Ringing);
+        if self.bell.is_none() {
+            self.bell = Some(self.d.player.play_repeated(
+                &self.cues.bell,
+                self.cfg.bell_repeats.max(1),
+                self.cfg.bell_gap,
+            ));
+        }
+    }
+
+    fn show_ringing(&self) {
+        let cards = self
+            .ringing
+            .iter()
+            .map(|id| {
+                (
+                    self.d
+                        .timers
+                        .get(id)
+                        .map_or_else(|| "Timer".into(), |t| t.label()),
+                    if self.alarm_ids.contains(id) {
+                        "alarm"
+                    } else {
+                        "timer"
+                    }
+                    .to_string(),
+                )
+            })
+            .collect();
+        self.ui(UiCommand::Messages(cards));
+    }
+
+    fn stop_bell(&mut self) {
+        if let Some(b) = self.bell.take() {
+            self.d.player.stop(b);
+        }
+        self.clear_ringing();
+    }
+
+    /// The bell is over (stopped or played out): the rung timers are done.
+    fn clear_ringing(&mut self) {
+        if let Some(b) = self.bell.take() {
+            self.d.player.stop(b);
+        }
+        for id in std::mem::take(&mut self.ringing) {
+            self.alarm_ids.retain(|a| *a != id);
+            self.d.timers.remove(&id);
+            log::info!(event = "timer_removed", id = id.as_str(); "timer {id} done");
+        }
+        self.ui(UiCommand::Messages(Vec::new()));
+        self.refresh_rows(true);
+        if self.phase == Phase::Ringing {
+            self.go_idle();
+        }
+    }
+
+    fn refresh_rows(&mut self, force: bool) {
+        let rows = self.d.timers.rows(now_unix());
+        if force || rows != self.last_rows {
+            self.last_rows = rows.clone();
+            self.ui(UiCommand::Timers(rows));
+        }
+    }
+
+    // ---- the screen -----------------------------------------------------------------------
+
+    fn on_ui(&mut self, e: UiEvent) {
+        log::debug!("ui: {e:?}");
+        match e {
+            UiEvent::Talk if self.mic_switch_off => {
+                // It would listen to silence: the card says why.
+                self.ui(UiCommand::MicSwitch(false));
+            }
+            UiEvent::Talk => match self.phase {
+                Phase::Home | Phase::Offline | Phase::Error => {
+                    self.start_conversation(VoiceTrigger::Talk, None)
+                }
+                Phase::Ringing => {
+                    self.stop_bell();
+                    self.start_conversation(VoiceTrigger::Talk, None);
+                }
+                _ => {}
+            },
+            UiEvent::Stop => self.on_stop(),
+            UiEvent::FalseWake => {
+                log::info!(event = "false_wake", via = "button"; "false alarm reported");
+                self.on_stop();
+            }
+            UiEvent::MessageOk(_) => {
+                if !self.ringing.is_empty() {
+                    log::info!(event = "bell_stopped", by = "ok"; "bell stopped (OK)");
+                    self.stop_bell();
+                }
+            }
+            UiEvent::Language(code) => {
+                if let Some(s) = &self.d.settings {
+                    s.save_language(&code);
+                }
+            }
+            UiEvent::HomeAssistant => log::info!("Home Assistant button: dashboards are M6"),
+            UiEvent::WakeSensitivity(s) => {
+                if let Some(st) = &self.d.settings {
+                    st.save_wake_sensitivity(s);
+                }
+                self.d.mic.set_wake_sensitivity(s);
+            }
+            UiEvent::ControlTile(k) => self.on_control_tile(&k),
+            UiEvent::MusicToggle => self.on_music_toggle(),
+            UiEvent::MusicNext => self.music_remote(crate::airplay::Remote::Next),
+            UiEvent::MirrorStop => {
+                if let Some(m) = &self.d.music {
+                    m.drop_session();
+                }
+            }
+            UiEvent::MusicPrevious => self.music_remote(crate::airplay::Remote::Previous),
+            UiEvent::DoNotDisturb(until) => {
+                log::info!(event = "dnd", on = until.is_some(), by = "control"; "do not disturb {}", if until.is_some() { "on" } else { "off" });
+                self.set_dnd(until);
+                self.ui(UiCommand::DoNotDisturb(until));
+            }
+            UiEvent::TimerStart(secs, name) => {
+                let id = self.d.timers.start_local(name, secs, now_unix());
+                log::info!(event = "timer_started", id = id.as_str(), seconds = secs, by = "touch"; "timer {id}: {secs} s (touch)");
+                self.refresh_rows(true);
+            }
+            UiEvent::TimerPause(id) => {
+                self.d.timers.toggle_pause(&id, now_unix());
+                self.refresh_rows(true);
+            }
+            UiEvent::TimerCancel(id) => {
+                if self.d.timers.cancel(&id).is_some() {
+                    log::info!(event = "timer_cancelled", id = id.as_str(), by = "touch"; "timer {id} cancelled (touch)");
+                }
+                self.refresh_rows(true);
+            }
+            UiEvent::Snooze => {
+                if self.phase == Phase::Ringing {
+                    let name = self
+                        .ringing
+                        .first()
+                        .and_then(|id| self.d.timers.get(id))
+                        .map(|t| t.label());
+                    self.stop_bell();
+                    let id = self.d.timers.start_local(name, 60, now_unix());
+                    log::info!(event = "timer_snoozed", id = id.as_str(); "one more minute: {id}");
+                    self.refresh_rows(true);
+                }
+            }
+            UiEvent::AlarmSave(h, m, days) => {
+                let id = self.d.alarms.add(h, m, days);
+                log::info!(event = "alarm_set", id = id, days = days; "alarm {h:02}:{m:02} set");
+                self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
+            }
+            UiEvent::AlarmToggle(id, on) => {
+                self.d.alarms.set_on(id, on);
+                self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
+            }
+            UiEvent::Notice(on) => {
+                self.noticing = on;
+                self.refresh_stop_listening();
+            }
+            UiEvent::AlarmDelete(id) => {
+                self.d.alarms.remove(id);
+                self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
+            }
+            UiEvent::CountdownTick => {
+                if !self.speaker_busy() {
+                    self.cue("tick");
+                }
+            }
+            UiEvent::Tap => {
+                // Not over an answer, the bell or a stream (the speaker is busy then), and not
+                // with do not disturb (the buttons are silent then, as the cards).
+                if !self.speaker_busy()
+                    && !matches!(self.phase, Phase::Speaking | Phase::Ringing)
+                    && !self.dnd()
+                {
+                    self.cue("tap");
+                }
+            }
+            UiEvent::Home => {
+                if !self.speaker_busy()
+                    && !matches!(self.phase, Phase::Speaking | Phase::Ringing)
+                    && !self.dnd()
+                {
+                    self.cue("home");
+                }
+            }
+            UiEvent::Success => {
+                if !self.speaker_busy() && !matches!(self.phase, Phase::Speaking | Phase::Ringing) {
+                    self.cue("success");
+                }
+            }
+            UiEvent::Reminder => {
+                if self.dnd() {
+                    log::info!("card sound muted (do not disturb)");
+                } else if !self.speaker_busy() {
+                    self.cue("reminder");
+                }
+            }
+            UiEvent::Screenshot => {
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                // Keep the last 20 (SIGUSR2 on the device can be sent at any time).
+                if let Ok(rd) = std::fs::read_dir(&self.cfg.screenshot_dir) {
+                    let mut old: Vec<PathBuf> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.file_name().is_some_and(|n| {
+                                let s = n.to_string_lossy();
+                                s.starts_with("quack-") || s.starts_with("home-companion-")
+                            })
+                        })
+                        .collect();
+                    old.sort();
+                    let extra = old.len().saturating_sub(19);
+                    for p in old.into_iter().take(extra) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+                self.ui(UiCommand::Screenshot(
+                    self.cfg
+                        .screenshot_dir
+                        .join(format!("quack-{ms}.png")),
+                ));
+            }
+        }
+    }
+
+    /// Resume multi-turn Quack listening cleanly with the ~10 s follow-up idle timer.
+    fn resume_quack_listening(&mut self) {
+        self.quack_mic_paused = false;
+        self.quack_followup = true;
+        self.d.mic.set(MicMode::Stream);
+        self.listen_deadline = Some(Instant::now() + QUACK_FOLLOWUP_IDLE_TIMEOUT);
+        self.wave.clear();
+        self.set_phase(Phase::Listening);
+    }
+
+    /// Quietly end an idle Quack follow-up session while preserving `ResumeToken` for context
+    /// continuity on the next wake.
+    fn finish_quack_idle(&mut self) {
+        self.quack_followup = false;
+        if let Some(handle) = self.quack_voice.take() {
+            handle.finish_idle(&self.quack);
+            if let Some(sid) = self.quack_active_sound.take() {
+                self.d.player.stop(sid);
+            }
+            self.quack_mic_paused = false;
+            self.mic_idle();
+            self.d.mic.request_reset();
+            self.listen_deadline = None;
+            self.wave.clear();
+            self.ui(UiCommand::Heard(String::new()));
+            self.ui(UiCommand::Answer(String::new()));
+            self.go_idle();
+        }
+    }
+
+    fn on_stop(&mut self) {
+        log::info!(event = "stop", phase = self.phase.name(); "Stop pressed in {}", self.phase.name());
+        self.quack_followup = false;
+        if let Some(sid) = self.quack_active_sound.take() {
+            self.d.player.stop(sid);
+        }
+        if let Some(handle) = self.quack_voice.take() {
+            handle.cancel(&self.quack);
+            self.quack_mic_paused = false;
+            self.ui(UiCommand::Heard(String::new()));
+            self.ui(UiCommand::Answer(String::new()));
+            self.go_idle();
+            return;
+        }
+        match self.phase {
+            Phase::Ringing => self.stop_bell(),
+            Phase::Home | Phase::Offline => {
+                if let Some(m) = self.d.music.as_ref().filter(|m| m.playing()) {
+                    m.mute();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- music and the control center ----------------------------------------------------
+
+    /// Back to waiting for the wake word, or to nothing while the microphone is switched off.
+    /// Preserves `MicMode::Enroll` while the household is actively recording a custom wake word.
+    fn mic_idle(&self) {
+        if self.d.mic.mode() == MicMode::Enroll && !self.mic_muted && !self.mic_switch_off {
+            return;
+        }
+        self.d.mic.set(if self.mic_muted || self.mic_switch_off {
+            MicMode::Off
+        } else {
+            MicMode::Wake
+        });
+    }
+
+    fn send_control(&self) {
+        let airplay = self.d.music.as_ref().filter(|_| self.airplay_on).map(|_| {
+            self.now_playing
+                .as_ref()
+                .filter(|n| n.playing && !n.source.is_empty())
+                .map(|n| n.source.clone())
+        });
+        self.ui(UiCommand::Control {
+            airplay,
+            mic_on: !self.mic_muted && !self.mic_switch_off,
+            mic_switch_off: self.mic_switch_off,
+        });
+    }
+
+    /// The device's switch moved (or is read at start). Muted: whatever listens stops (Stop),
+    /// the wake word waits; on: back to the wake word, the detector reset (the switch's click
+    /// is in its window).
+    fn on_mic_switch(&mut self, on: bool, initial: bool) {
+        if self.mic_switch_off == !on && !initial {
+            return;
+        }
+        self.mic_switch_off = !on;
+        log::info!(event = "mic_hw_switch", on = on, initial = initial; "microphone switch {}", if on { "on" } else { "muted" });
+        if !on && self.phase == Phase::Listening {
+            self.on_stop();
+        }
+        if !self.phase.in_conversation() {
+            self.mic_idle();
+            self.d.mic.request_reset();
+        }
+        self.send_control();
+        if !initial {
+            self.ui(UiCommand::MicSwitch(on));
+        }
+    }
+
+    fn on_control_tile(&mut self, key: &str) {
+        match key {
+            "mic" if self.mic_switch_off => {
+                self.ui(UiCommand::MicSwitch(false));
+            }
+            "mic" => {
+                self.mic_muted = !self.mic_muted;
+                log::info!(event = "mic_switch", on = !self.mic_muted; "microphone {}", if self.mic_muted { "off" } else { "on" });
+                if let Some(s) = &self.d.settings {
+                    s.save_mic_muted(self.mic_muted);
+                }
+                if !self.phase.in_conversation() {
+                    self.mic_idle();
+                    self.d.mic.request_reset();
+                }
+            }
+            "airplay" => {
+                let Some(m) = &self.d.music else { return };
+                self.airplay_on = !self.airplay_on;
+                m.set_enabled(self.airplay_on);
+                if let Some(s) = &self.d.settings {
+                    s.save_airplay_on(self.airplay_on);
+                }
+                if !self.airplay_on {
+                    self.now_playing = None;
+                    self.ui(UiCommand::Music(None));
+                }
+            }
+            _ => return,
+        }
+        self.send_control();
+    }
+
+    fn music_remote(&mut self, cmd: crate::airplay::Remote) {
+        if let Some(m) = &self.d.music {
+            m.remote(cmd);
+        }
+    }
+
+    /// Pause/play: the sender's own (the track stops there too, the screen follows its
+    /// metadata). A local mute only while Alfred has muted it, or if the sender has no remote.
+    fn on_music_toggle(&mut self) {
+        let Some(m) = &self.d.music else { return };
+        if !m.muted() {
+            m.remote(crate::airplay::Remote::PlayPause);
+            return;
+        }
+        self.music_mute_toggle();
+    }
+
+    fn music_mute_toggle(&mut self) {
+        let Some(m) = &self.d.music else { return };
+        let muted = m.toggle_mute();
+        if let Some(n) = &mut self.now_playing {
+            n.playing = !muted;
+        }
+        if let Some(n) = self.now_playing.clone() {
+            self.ui(UiCommand::Music(Some(n)));
+        }
+        self.send_control();
+    }
+
+    fn on_music(&mut self, e: crate::airplay::MusicEvent) {
+        match e.clone() {
+            crate::airplay::MusicEvent::Now(mut n) => {
+                if self.d.music.as_ref().is_some_and(|m| m.muted()) {
+                    n.playing = false;
+                }
+                self.now_playing = Some(n.clone());
+                self.ui(UiCommand::Music(Some(n.clone())));
+                log::info!(event = "airplay_now", playing = n.playing, title = n.title.as_str(), artist = n.artist.as_str(), source = n.source.as_str(); "AirPlay: {} \"{}\" {} ({})", if n.playing { "playing" } else { "paused" }, n.title, n.artist, n.source)
+            }
+            crate::airplay::MusicEvent::Spectrum(b, p) => {
+                self.ui(UiCommand::MusicSpectrum(b.to_vec(), p.to_vec()));
+            }
+            crate::airplay::MusicEvent::Volume(p) => {
+                // The sender's slider is the volume: same steps, bar and saving as the keys.
+                log::info!(event = "airplay_volume", percent = p; "AirPlay: volume {p}% from the sender");
+                self.on_volume(VolumeRequest::Exact(p));
+                return;
+            }
+            crate::airplay::MusicEvent::RemoteFailed(cmd) => {
+                // No remote on this sender: pause/play becomes a local mute.
+                let muted = self.d.music.as_ref().is_some_and(|m| m.muted());
+                match cmd {
+                    crate::airplay::Remote::PlayPause => self.music_mute_toggle(),
+                    crate::airplay::Remote::Pause if !muted => self.music_mute_toggle(),
+                    crate::airplay::Remote::Play if muted => self.music_mute_toggle(),
+                    _ => {}
+                }
+                return;
+            }
+            crate::airplay::MusicEvent::MirrorAspect(a) => {
+                self.ui(UiCommand::MirrorAspect(a));
+                return;
+            }
+            crate::airplay::MusicEvent::Mirror(m) => {
+                // The mirroring page is wired with the screen (ui/mirror.rs).
+                self.ui(UiCommand::MirrorVideo(m));
+                return;
+            }
+            crate::airplay::MusicEvent::Gone => {
+                self.now_playing = None;
+                self.ui(UiCommand::Music(None));
+                log::info!(event = "airplay_now", playing = false; "AirPlay: session over")
+            }
+        }
+        self.send_control();
+    }
+
+    // ---- volume ---------------------------------------------------------------------------
+
+    /// Something else is using the speaker (or the microphone is streaming): no beep.
+    fn speaker_busy(&self) -> bool {
+        self.phase.in_conversation() || self.bell.is_some() || self.quack_active_sound.is_some()
+    }
+
+    fn on_volume(&mut self, r: VolumeRequest) {
+        let Some(v) = &mut self.d.volume else {
+            log::debug!("volume {r:?}: no volume control");
+            return;
+        };
+        let changed = v.apply(r, Instant::now());
+        let percent = v.percent();
+        // A beep at the new level; also at a fresh press at the end of the range (nothing
+        // changed, but the press is heard), never for Home Assistant's own changes.
+        let fresh = matches!(r, VolumeRequest::Step { repeat: false, .. });
+        let is_key = matches!(r, VolumeRequest::Step { .. });
+        self.ui(UiCommand::VolumeNow(percent));
+        // With AirPlay playing the keys also step the sender's slider, which sends its new
+        // value back (`MusicEvent::Volume`): the phone and the device show the same volume.
+        if let VolumeRequest::Step { dir, .. } = r {
+            if let Some(m) = self.d.music.as_ref().filter(|m| m.playing()) {
+                m.remote(if dir > 0 {
+                    crate::airplay::Remote::VolumeUp
+                } else {
+                    crate::airplay::Remote::VolumeDown
+                });
+            }
+        }
+        if changed && !matches!(r, VolumeRequest::Set(_)) {
+            let patch = quack_agent::state::SettingsPatch {
+                volume: Some(percent),
+                ..Default::default()
+            };
+            if let Err(err) = self.quack.runtime().ctx.settings.patch(patch) {
+                log::warn!("could not persist Quack volume: {err}");
+            }
+            self.quack.mark_ui_dirty();
+        }
+        if is_key && (changed || fresh) && !self.speaker_busy() {
+            self.d.player.play_if_idle(&audio::cues::volume_tick());
+        }
+    }
+
+    /// Saves the volume a second after the last change (`quiet` = 0: now).
+    fn save_volume(&mut self, quiet: Duration) {
+        let Some(v) = &mut self.d.volume else { return };
+        if let Some(p) = v.take_unsaved(Instant::now(), quiet) {
+            if let Some(s) = &self.d.settings {
+                s.save_volume(p);
+            }
+        }
+    }
+
+    // ---- clocks ---------------------------------------------------------------------------
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        self.ring_due();
+        self.refresh_rows(false);
+        let unix = now_unix();
+        if self.dnd_until.is_some_and(|until| unix >= until as f64) {
+            self.set_dnd(None);
+            self.ui(UiCommand::DoNotDisturb(None));
+        }
+        if (self.d.timers.in_final_seconds(unix)
+            || self
+                .quack
+                .runtime()
+                .ctx
+                .timers
+                .in_final_seconds(crate::timers::FINAL_SECONDS))
+            && final_tick_allowed(self.phase, self.speaker_busy(), self.dnd(), self.night())
+        {
+            self.cue("tick");
+        }
+        self.save_volume(Duration::from_secs(1));
+        if !self.speaker_busy()
+            && !self.dnd()
+            && let Some((_, announcement)) = self.quack_pending_ready.pop_front()
+        {
+            self.ui(UiCommand::PackReady(announcement.clone()));
+        }
+        if self.phase == Phase::Error && self.error_until.is_some_and(|t| now >= t) {
+            self.error_until = None;
+            self.go_idle();
+        }
+        if self.phase == Phase::Listening && self.listen_deadline.is_some_and(|t| now >= t) {
+            log::info!(event = "quack_followup_idle_timeout"; "Quack multi-turn follow-up timed out quietly");
+            self.finish_quack_idle();
+        }
+        if now.duration_since(self.last_stats) >= self.cfg.stats_every {
+            self.stats_line();
+        }
+    }
+
+    fn wave_tick(&mut self) {
+        let bars: Vec<f32> = match self.phase {
+            Phase::Speaking => {
+                let lvl = self.d.player.output_level();
+                if self.wave.len() == BARS / 2 {
+                    self.wave.pop_back();
+                }
+                self.wave.push_front(level_to_bar(lvl.rms_dbfs));
+                mirror(&self.wave)
+            }
+            Phase::Listening => mirror(&self.wave),
+            _ => thinking_wave(self.wave_t0.elapsed().as_secs_f64()),
+        };
+        self.ui(UiCommand::Wave(bars));
+    }
+
+    fn stats_line(&mut self) {
+        let wall = self.last_stats.elapsed().as_secs_f64().max(1e-3);
+        self.last_stats = Instant::now();
+        let cpu = audio::process_cpu_seconds();
+        let cpu_pct = (cpu - self.last_cpu) / wall * 100.0;
+        self.last_cpu = cpu;
+        let a = self
+            .d
+            .audio
+            .as_ref()
+            .and_then(|audio| {
+                audio
+                    .lock()
+                    .ok()
+                    .and_then(|a| a.as_ref().map(audio::Audio::stats))
+            })
+            .unwrap_or_default();
+        let w = self
+            .d
+            .wake_stats
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or_default();
+        log::info!(
+            target: "quack::stats",
+            event = "stats",
+            phase = self.phase.name(),
+            cpu_pct = (cpu_pct * 100.0).round() / 100.0,
+            rss_mb = rss_mb(),
+            underruns = a.underruns,
+            overruns = a.overruns,
+            recoveries = a.recoveries,
+            capture_dropped = a.capture_dropped,
+            playback_cpu_s = a.playback_cpu_s,
+            capture_cpu_s = a.capture_cpu_s,
+            queued_ms = a.queued_ms.unwrap_or(-1.0),
+            pcm_open = a.pcm_open,
+            wake_invocations = w.invocations,
+            wake_detections = w.detections,
+            wake_cpu_s = w.cpu_s,
+            wake_audio_s = w.samples as f64 / 16000.0,
+            timers = self.d.timers.len() as u64;
+            "stats"
+        );
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(handle) = self.quack_voice.take() {
+            handle.cancel(&self.quack);
+        }
+        self.d.mic.set(MicMode::Off);
+        self.save_volume(Duration::ZERO);
+        self.stats_line();
+        if let Some(m) = self.d.music.take() {
+            m.shutdown();
+        }
+        log::info!(event = "core_stopped"; "core stopped");
+    }
+}
+
+/// The morning do not disturb lasts until (local time).
+#[cfg(test)]
+const MORNING_HOUR: i64 = 7;
+
+/// The next 07:00 after `now`, given the local time of day `local` (seconds since midnight).
+/// A daylight saving change that night moves it by an hour: harmless for "until the morning".
+#[cfg(test)]
+fn next_morning(now: i64, local: i64) -> u64 {
+    let at = now - local + MORNING_HOUR * 3600;
+    (if at <= now { at + 86_400 } else { at }) as u64
+}
+
+/// Default expiration for do-not-disturb based on local time.
+#[cfg(test)]
+fn dnd_default_until(now: i64, local: i64) -> u64 {
+    let hour = local / 3600;
+    if !(MORNING_HOUR..21).contains(&hour) {
+        next_morning(now, local)
+    } else {
+        (now + 3600) as u64
+    }
+}
+
+/// The soft tick of a timer's last seconds: only on the quiet home (not over a conversation,
+/// the bell or anything else playing), never with do not disturb or at night.
+fn final_tick_allowed(phase: Phase, speaker_busy: bool, dnd: bool, night: bool) -> bool {
+    matches!(phase, Phase::Home | Phase::Offline) && !speaker_busy && !dnd && !night
+}
+
+/// Newest level in the centre, older ones outwards on both sides.
+fn mirror(hist: &VecDeque<f32>) -> Vec<f32> {
+    let half: Vec<f32> = (0..BARS / 2)
+        .map(|i| hist.get(i).copied().unwrap_or(0.0))
+        .collect();
+    half.iter().rev().chain(half.iter()).copied().collect()
+}
+
+/// A slow, low wobble while Home Assistant thinks (as companion-sim's).
+pub fn thinking_wave(t: f64) -> Vec<f32> {
+    let half: Vec<f32> = (0..BARS / 2)
+        .map(|i| {
+            let k = i as f64 / (BARS / 2) as f64;
+            let env = (1.0 - k).powf(1.5);
+            let wob = 0.5
+                + 0.5
+                    * (std::f64::consts::TAU * (t * 0.5) + i as f64 * 0.9).sin()
+                    * (t * 0.66 + i as f64).cos();
+            (0.12 * env * wob) as f32
+        })
+        .collect();
+    half.iter().rev().chain(half.iter()).copied().collect()
+}
+
+/// Resident memory from /proc/self/statm.
+pub fn rss_mb() -> f64 {
+    let pages = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<f64>().ok())
+        })
+        .unwrap_or(0.0);
+    // SAFETY: sysconf only reads a constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as f64;
+    (pages * page / 1048576.0 * 10.0).round() / 10.0
+}
+
+fn quack_voice_thinking_applies(phase: Phase, live_turn: bool) -> bool {
+    live_turn && phase == Phase::Listening
+}
+
+/// Whether `on_mic` keeps streaming mic frames outside `Phase::Listening` during a live Quack
+/// session: always while `Thinking` (server VAD / barge-in), and also while `Speaking` when
+/// playback-gated WebRTC AEC3 (`aec_enabled`) cancels speaker echo for full-duplex barge-in.
+fn quack_bg_mic_stream_allowed(phase: Phase, live_turn: bool, aec_enabled: bool) -> bool {
+    live_turn && (phase == Phase::Thinking || (phase == Phase::Speaking && aec_enabled))
+}
+
+/// Whether a wake word heard during `Speaking` or `Thinking` barges into a fresh Quack turn.
+fn quack_wake_barge_in_allowed(phase: Phase, quack_mode: bool) -> bool {
+    quack_mode && matches!(phase, Phase::Speaking | Phase::Thinking)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quack_bg_mic_stream_enables_full_duplex_speaking_only_with_aec() {
+        // Without AEC: Thinking streams, Speaking stays paused to prevent speaker echo feedback.
+        assert!(quack_bg_mic_stream_allowed(Phase::Thinking, true, false));
+        assert!(!quack_bg_mic_stream_allowed(Phase::Speaking, true, false));
+        // With WebRTC AEC3: Speaking stays full-duplex for instant human-style barge-in.
+        assert!(quack_bg_mic_stream_allowed(Phase::Thinking, true, true));
+        assert!(quack_bg_mic_stream_allowed(Phase::Speaking, true, true));
+        // Never streams without an active live voice turn or in idle phases.
+        assert!(!quack_bg_mic_stream_allowed(Phase::Speaking, false, true));
+        assert!(!quack_bg_mic_stream_allowed(Phase::Home, true, true));
+    }
+
+    #[test]
+    fn quack_wake_word_barges_in_during_speaking_and_thinking() {
+        assert!(quack_wake_barge_in_allowed(Phase::Speaking, true));
+        assert!(quack_wake_barge_in_allowed(Phase::Thinking, true));
+        assert!(!quack_wake_barge_in_allowed(Phase::Speaking, false));
+        assert!(!quack_wake_barge_in_allowed(Phase::Listening, true));
+    }
+
+    #[test]
+    fn quack_voice_thinking_only_from_listening_with_a_live_turn() {
+        assert!(quack_voice_thinking_applies(Phase::Listening, true));
+        assert!(!quack_voice_thinking_applies(Phase::Listening, false));
+        for p in [
+            Phase::Home,
+            Phase::Thinking,
+            Phase::Speaking,
+            Phase::Error,
+            Phase::Offline,
+            Phase::Ringing,
+        ] {
+            assert!(!quack_voice_thinking_applies(p, true), "{p:?}");
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn due_local_timer_rings_through_the_headless_mixer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, commands) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: player.clone(),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            quack,
+            core_tx,
+        );
+
+        core.handle(CoreEvent::Ui(UiEvent::TimerStart(0, Some("Timer".into()))));
+        core.tick();
+        assert!(
+            commands
+                .try_iter()
+                .any(|c| c == UiCommand::View(Phase::Ringing))
+        );
+        assert!(
+            player
+                .render_frames(12_000, 1)
+                .iter()
+                .any(|sample| *sample != 0)
+        );
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(core.d.timers.is_empty());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn quack_agent_voice_timer_rings_and_stops_on_stop_word_without_wake_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, commands) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                stop_word_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: player.clone(),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // Schedule a voice/agent timer that is already due in `TimerStore`.
+        let past_unix = now_unix() as i64 - 10;
+        quack
+            .runtime()
+            .ctx
+            .timers
+            .set_at_unix(5, Some("Pasta".into()), past_unix)
+            .unwrap();
+        assert!(!mic.stop_listening());
+
+        core.tick();
+
+        assert!(
+            quack.runtime().ctx.timers.list().is_empty(),
+            "due agent timer should be drained into core ringing"
+        );
+        assert_eq!(core.phase, Phase::Ringing);
+        assert!(
+            mic.stop_listening(),
+            "stop-word listening must turn on while timer rings"
+        );
+        assert_eq!(mic.mode(), MicMode::Wake);
+        let cmds: Vec<UiCommand> = commands.try_iter().collect();
+        assert!(cmds.contains(&UiCommand::View(Phase::Ringing)));
+        assert!(cmds.contains(&UiCommand::Messages(vec![(
+            "Pasta".into(),
+            "timer".into()
+        )])));
+        assert!(
+            player
+                .render_frames(12_000, 1)
+                .iter()
+                .any(|sample| *sample != 0),
+            "expected audible bell samples on headless mixer"
+        );
+
+        // Saying simply "stop" (without wake word) silences the bell and returns to idle home.
+        core.handle(CoreEvent::StopWord(wakeword::Detection {
+            name: "stop".into(),
+            probability: 0.94,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(
+            !mic.stop_listening(),
+            "stop-word listening must turn off once bell stops"
+        );
+        assert!(core.bell.is_none());
+        assert!(core.ringing.is_empty());
+        assert!(core.d.timers.is_empty());
+        let after: Vec<UiCommand> = commands.try_iter().collect();
+        assert!(after.contains(&UiCommand::View(Phase::Home)));
+        assert!(after.contains(&UiCommand::Messages(Vec::new())));
+
+        // Negative control: stray StopWord while idle home is a no-op.
+        core.handle(CoreEvent::StopWord(wakeword::Detection {
+            name: "stop".into(),
+            probability: 0.91,
+            at: Duration::from_secs(2),
+            at_samples: 32_000,
+        }));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(!mic.stop_listening());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn due_quack_timer_preempts_idle_followup_listening_to_ring_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // Simulate sitting in post-turn 10 s idle follow-up listening after setting a short timer.
+        core.resume_quack_listening();
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(core.quack_followup);
+        assert_eq!(mic.mode(), MicMode::Stream);
+
+        let past_unix = now_unix() as i64 - 6;
+        quack
+            .runtime()
+            .ctx
+            .timers
+            .set_at_unix(5, Some("Eggs".into()), past_unix)
+            .unwrap();
+
+        core.tick();
+
+        assert_eq!(core.phase, Phase::Ringing);
+        assert!(!core.quack_followup);
+        assert_eq!(mic.mode(), MicMode::Wake);
+        assert!(mic.stop_listening());
+
+        core.handle(CoreEvent::StopWord(wakeword::Detection {
+            name: "stop".into(),
+            probability: 0.92,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(!mic.stop_listening());
+    }
+
+    #[test]
+    fn phases_round_trip() {
+        for p in [
+            "home",
+            "listening",
+            "thinking",
+            "speaking",
+            "error",
+            "offline",
+            "ringing",
+        ] {
+            assert_eq!(Phase::parse(p).unwrap().name(), p);
+        }
+        assert!(Phase::parse("nope").is_none());
+    }
+
+    #[test]
+    fn wave_shapes() {
+        let mut h = VecDeque::new();
+        h.push_front(1.0);
+        let w = mirror(&h);
+        assert_eq!(w.len(), BARS);
+        assert_eq!(w[BARS / 2 - 1], 1.0);
+        assert_eq!(w[BARS / 2], 1.0);
+        assert_eq!(w[0], 0.0);
+        assert_eq!(thinking_wave(1.0).len(), BARS);
+        assert_eq!(level_to_bar(-60.0), 0.0);
+        assert_eq!(level_to_bar(0.0), 1.0);
+    }
+
+    #[test]
+    fn mic_control() {
+        let m = MicControl::default();
+        assert_eq!(m.mode(), MicMode::Wake);
+        m.set(MicMode::Stream);
+        assert_eq!(m.mode(), MicMode::Stream);
+        m.request_reset();
+        assert!(m.take_reset());
+        assert!(!m.take_reset());
+        assert_eq!(m.take_wake_sensitivity(), None);
+        for s in [
+            WakeSensitivity::Less,
+            WakeSensitivity::Normal,
+            WakeSensitivity::More,
+        ] {
+            m.set_wake_sensitivity(s);
+            assert_eq!(m.take_wake_sensitivity(), Some(s));
+            assert_eq!(m.take_wake_sensitivity(), None, "taken once");
+        }
+    }
+
+    #[test]
+    fn do_not_disturb_until() {
+        let day = 86_400 * 1000; // a midnight (local time of day is given apart)
+        // 22:30: until 07:00 tomorrow; 03:00: until 07:00 today; 10:00: an hour.
+        assert_eq!(
+            next_morning(day + 22 * 3600 + 1800, 22 * 3600 + 1800),
+            (day + 86_400 + 7 * 3600) as u64
+        );
+        assert_eq!(
+            next_morning(day + 3 * 3600, 3 * 3600),
+            (day + 7 * 3600) as u64
+        );
+        assert_eq!(
+            next_morning(day + 7 * 3600, 7 * 3600),
+            (day + 86_400 + 7 * 3600) as u64
+        );
+        assert_eq!(
+            dnd_default_until(day + 22 * 3600, 22 * 3600),
+            (day + 86_400 + 7 * 3600) as u64
+        );
+        assert_eq!(
+            dnd_default_until(day + 2 * 3600, 2 * 3600),
+            (day + 7 * 3600) as u64
+        );
+        assert_eq!(
+            dnd_default_until(day + 10 * 3600, 10 * 3600),
+            (day + 11 * 3600) as u64
+        );
+        assert_eq!(
+            dnd_default_until(day + 20 * 3600, 20 * 3600),
+            (day + 21 * 3600) as u64
+        );
+        assert_eq!(
+            dnd_default_until(day + 21 * 3600, 21 * 3600),
+            (day + 86_400 + 7 * 3600) as u64
+        );
+    }
+
+    #[test]
+    fn final_ticks_only_on_a_quiet_home() {
+        assert!(final_tick_allowed(Phase::Home, false, false, false));
+        assert!(final_tick_allowed(Phase::Offline, false, false, false));
+        assert!(
+            !final_tick_allowed(Phase::Home, false, true, false),
+            "do not disturb"
+        );
+        assert!(
+            !final_tick_allowed(Phase::Home, false, false, true),
+            "night"
+        );
+        assert!(
+            !final_tick_allowed(Phase::Home, true, false, false),
+            "speaker busy"
+        );
+        for p in [
+            Phase::Listening,
+            Phase::Thinking,
+            Phase::Speaking,
+            Phase::Ringing,
+        ] {
+            assert!(!final_tick_allowed(p, false, false, false), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn volume_request_set_uses_volume_now_while_step_uses_volume_hud() {
+        assert!(matches!(
+            VolumeRequest::Step {
+                dir: 1,
+                repeat: false
+            },
+            VolumeRequest::Step { .. }
+        ));
+        assert!(!matches!(
+            VolumeRequest::Set(55),
+            VolumeRequest::Step { .. }
+        ));
+        assert_eq!(QUACK_FOLLOWUP_IDLE_TIMEOUT, Duration::from_secs(10));
+    }
+}

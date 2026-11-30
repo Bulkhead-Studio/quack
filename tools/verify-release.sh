@@ -68,7 +68,7 @@ check_private() {
     fi
 }
 
-check reject_pattern 'let _ = .*invoke_sync' crates/home-companion/src/quack_bridge
+check reject_pattern 'let _ = .*invoke_sync' crates/quack/src/quack_bridge
 check reject_pattern 'TV code: 482-910' crates/spike-ui/ui/
 check reject_pattern 'satellite:[[:space:]]*true' crates/spike-ui/ui/design/
 check ./tools/check-spdx.sh
@@ -76,10 +76,10 @@ check check_private
 
 export QUACK_UI_QA_DIR=/target/quack-ui-qa
 # Default workspace members exclude legacy M0 spike crates and libvosk coupling.
-check cargo test --locked --no-fail-fast --no-default-features --features home-companion/fbdev -- --test-threads=1
+check cargo test --locked --no-fail-fast --no-default-features --features quack/fbdev -- --test-threads=1
 if "$QUACK_FULL"; then
-    check cargo test --locked --no-default-features --features home-companion/fbdev,home-companion/qa \
-        --no-fail-fast -p audio -p home-companion --test app_visibility --test sound_pcm_qa --test quack_visual_matrix \
+    check cargo test --locked --no-default-features --features quack/fbdev,quack/qa \
+        --no-fail-fast -p audio -p quack --test app_visibility --test sound_pcm_qa --test quack_visual_matrix \
         --test quack_touch_navigation --test quack_voice_multiturn_e2e -- --nocapture --test-threads=1
     chown -- "$QUACK_ARTIFACT_OWNER" /tmp/quack-qa-matrix/{manifest.json,[0-9][0-9]-*.png} 2>/dev/null || true
     chown -R -- "$QUACK_ARTIFACT_OWNER" /tmp/quack-qa-matrix/portrait 2>/dev/null || true

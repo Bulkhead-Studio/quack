@@ -4,7 +4,7 @@
 //! End-to-end integration tests for `quack-agent`, MCP (stdio + Streamable HTTP),
 //! `quackctl` CLI, `adk-plugin` safety gates, and the `sounds.create` pipeline.
 
-#[path = "../../home-companion/tests/support/character_fixtures.rs"]
+#[path = "../../quack/tests/support/character_fixtures.rs"]
 mod character_fixtures;
 
 use std::io::Write;

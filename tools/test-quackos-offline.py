@@ -2113,6 +2113,9 @@ def check_migration_0009_rename(tmp: Path) -> str:
     (sim_root / "etc" / "home-companion" / "quack-secrets.env").write_text("DUMMY=1\n", encoding="utf-8")
     (sim_root / "opt" / "home-companion").mkdir(parents=True, exist_ok=True)
     (sim_root / "opt" / "home-companion" / "VERSION").write_text("version=0.3.1\n", encoding="utf-8")
+    (sim_root / "opt" / "home-companion" / "home-companion").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (sim_root / "opt" / "home-companion" / "home-companion-web").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (sim_root / "opt" / "home-companion" / "home-companion-audio-reboot.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     (sim_root / "var" / "lib" / "home-companion").mkdir(parents=True, exist_ok=True)
     (sim_root / "var" / "lib" / "home-companion" / "settled-orientation").write_text("portrait\n", encoding="utf-8")
     (sim_root / "var" / "cache" / "home-companion" / "mesa_shader_cache").mkdir(parents=True, exist_ok=True)
@@ -2121,11 +2124,29 @@ def check_migration_0009_rename(tmp: Path) -> str:
     units_dir = sim_root / "etc" / "systemd" / "system"
     (units_dir / "home-companion.service.d").mkdir(parents=True, exist_ok=True)
     (units_dir / "home-companion.service.d" / "10-quack-turbo.conf").write_text("[Service]\nNice=-10\n", encoding="utf-8")
+    (units_dir / "home-companion.service.d" / "quack-secrets.conf").write_text(
+        "[Service]\nEnvironmentFile=-/etc/home-companion/quack-secrets.env\n", encoding="utf-8"
+    )
+    (units_dir / "home-companion.service.d" / "20-quack-camera-orientation.conf").write_text(
+        "[Service]\nExecStartPre=+/usr/bin/install -d -m 0750 -g home-companion /run/quack-camera\n", encoding="utf-8"
+    )
+    (units_dir / "home-companion.service.d" / "99-silent-startup.conf").write_text(
+        "[Service]\nEnvironment=QUACK_SILENT_STARTUP=1\n", encoding="utf-8"
+    )
+    (units_dir / "home-companion-web.service.d").mkdir(parents=True, exist_ok=True)
+    (units_dir / "home-companion-web.service.d" / "mesa-gmem.conf").write_text(
+        "[Service]\nEnvironment=FD_MESA_DEBUG=\n", encoding="utf-8"
+    )
     (units_dir / "home-companion.service").write_text("[Unit]\nDescription=Legacy\n", encoding="utf-8")
     (units_dir / "home-companion-web.service").write_text("[Unit]\nDescription=Legacy Web\n", encoding="utf-8")
+    (units_dir / "home-companion-update.path").write_text("[Path]\nPathExists=/tmp/x\n", encoding="utf-8")
+    (units_dir / "home-companion-update.service").write_text("[Service]\nExecStart=/bin/true\n", encoding="utf-8")
     (units_dir / "multi-user.target.wants").mkdir(parents=True, exist_ok=True)
     (units_dir / "multi-user.target.wants" / "home-companion.service").symlink_to(
         "/etc/systemd/system/home-companion.service"
+    )
+    (units_dir / "multi-user.target.wants" / "home-companion-update.path").symlink_to(
+        "/etc/systemd/system/home-companion-update.path"
     )
     (units_dir / "home-companion.service.wants").mkdir(parents=True, exist_ok=True)
     (units_dir / "home-companion.service.wants" / "home-companion-web.service").symlink_to(
@@ -2193,15 +2214,47 @@ def check_migration_0009_rename(tmp: Path) -> str:
     if not (units_dir / "quack.service.d" / "10-quack-turbo.conf").is_file():
         raise AssertionError("quack.service.d/10-quack-turbo.conf not installed by 0009")
 
+    # Verify custom drop-ins preserved (secrets, camera perms normalized to -g quack, silent startup, mesa-gmem)
+    secrets_dropin = units_dir / "quack.service.d" / "quack-secrets.conf"
+    cam_dropin = units_dir / "quack.service.d" / "20-quack-camera-orientation.conf"
+    silent_dropin = units_dir / "quack.service.d" / "99-silent-startup.conf"
+    gmem_dropin = units_dir / "quack-web.service.d" / "mesa-gmem.conf"
+    if not secrets_dropin.is_file() or "quack-secrets.env" not in secrets_dropin.read_text(encoding="utf-8"):
+        raise AssertionError("quack-secrets.conf drop-in not preserved into quack.service.d/")
+    if not cam_dropin.is_file() or "-g quack /run/quack-camera" not in cam_dropin.read_text(encoding="utf-8"):
+        raise AssertionError("20-quack-camera-orientation.conf not migrated with -g quack")
+    if not silent_dropin.is_file() or "QUACK_SILENT_STARTUP=1" not in silent_dropin.read_text(encoding="utf-8"):
+        raise AssertionError("99-silent-startup.conf not preserved into quack.service.d/")
+    if not gmem_dropin.is_file() or "FD_MESA_DEBUG=" not in gmem_dropin.read_text(encoding="utf-8"):
+        raise AssertionError("mesa-gmem.conf not preserved into quack-web.service.d/")
+
+    # Verify retired updater units disabled and removed
+    for retired in ("home-companion-update.path", "home-companion-update.service"):
+        if (units_dir / retired).exists() or (units_dir / retired).is_symlink():
+            raise AssertionError(f"retired unit {retired} was not removed by 0009")
+    if (units_dir / "multi-user.target.wants" / "home-companion-update.path").is_symlink():
+        raise AssertionError("retired home-companion-update.path wants symlink was not removed")
+
+    # Verify 203/EXEC fallback symlinks in /opt/quack when new binaries not yet deployed
+    for new_bin, old_bin in (
+        ("quack", "home-companion"),
+        ("quack-web", "home-companion-web"),
+        ("quack-audio-reboot.sh", "home-companion-audio-reboot.sh"),
+    ):
+        bp = sim_root / "opt" / "quack" / new_bin
+        if not bp.is_symlink() or os.readlink(bp) != old_bin:
+            raise AssertionError(f"expected 203/EXEC fallback symlink {bp} -> {old_bin}")
+
     calls = calls_log.read_text(encoding="utf-8").splitlines()
     for want_call in (
         f"systemctl --root={sim_root} enable quack.service",
         f"systemctl --root={sim_root} enable quack-web.service",
+        f"systemctl --root={sim_root} disable home-companion-update.path",
     ):
         if want_call not in calls:
             raise AssertionError(f"0009 missing expected call {want_call!r} in {calls}")
 
-    return "0009 migrated /etc+/opt+/var/lib+/var/cache + symlinks + quack*.service aliases idempotently"
+    return "0009 migrated /etc+/opt+/var/lib+/var/cache + drop-ins + aliases + retired updater + 203/EXEC fallbacks"
 
 
 def main() -> int:

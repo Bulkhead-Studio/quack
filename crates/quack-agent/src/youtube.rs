@@ -33,7 +33,7 @@ pub const YOUTUBE_PAIR_URL: &str = "https://www.youtube.com/pair";
 pub const DEFAULT_YOUTUBE_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Off-the-shelf Linux TV viewer backend reused by Quack (no custom video player).
-/// - `WpeTv`: reuses Alfred's existing WPE WebKit viewer (`crates/home-companion/src/ui/webview/`)
+/// - `WpeTv`: reuses Alfred's existing WPE WebKit viewer (`crates/quack/src/ui/webview/`)
 ///   pointed at `https://www.youtube.com/tv` (native TV-code pairing, search, browse, seek, cast).
 /// - `CatTube`: wraps external CatTube TV client.
 /// - `MpvYtDlp`: launches `mpv` with `yt-dlp` stream resolution.

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Guy Dahan
 #
-# Convergent migration from legacy `home-companion` paths, config, and systemd
-# units to `quack` while keeping compatibility symlinks and systemd aliases so
-# existing scripts and operator configs continue working without interruption.
+# Convergent migration from legacy `home-companion` paths, config, drop-ins, and
+# systemd units to `quack` while keeping compatibility symlinks and systemd
+# aliases so live devices upgrade cleanly without losing secrets or hitting 203/EXEC.
 
 TARGET_ROOT=""
 if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${QUACK_TARGET_ROOT:-}" ]; then
@@ -78,7 +78,56 @@ if [ -d "$ETC_QUACK" ]; then
     fi
 fi
 
-# 2. Refresh QuackOS drop-ins, udev rules, helpers, and units staged under /usr/share/quack/os.
+# Prevent 203/EXEC if 0009 runs before new binaries are installed into /opt/quack.
+# Relative fallback symlinks are atomically replaced when install.sh deploys binaries.
+OPT_QUACK="${TARGET_ROOT}/opt/quack"
+if [ -d "$OPT_QUACK" ]; then
+    for pair in "quack:home-companion" "quack-web:home-companion-web" "quack-audio-reboot.sh:home-companion-audio-reboot.sh"; do
+        new_bin="${pair%%:*}"
+        old_bin="${pair#*:}"
+        if [ ! -e "$OPT_QUACK/$new_bin" ] && [ ! -L "$OPT_QUACK/$new_bin" ] && [ -e "$OPT_QUACK/$old_bin" ]; then
+            ln -s "$old_bin" "$OPT_QUACK/$new_bin"
+        fi
+    done
+fi
+
+# 2. Preserve custom drop-ins from home-companion*.service.d/ before refreshing units
+#    so secrets (quack-secrets.conf), camera perms, Mesa GMEM, and QUACK_SILENT_STARTUP
+#    overrides are active before daemon-reload / service start.
+if [ -d "$UNITS_DIR/home-companion.service.d" ]; then
+    shopt -s nullglob
+    for dropin in "$UNITS_DIR/home-companion.service.d"/*.conf; do
+        base="$(basename "$dropin")"
+        if [ "$base" = "10-quack-turbo.conf" ]; then
+            continue
+        fi
+        dst="$UNITS_DIR/quack.service.d/$base"
+        if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+            mkdir -p "$UNITS_DIR/quack.service.d"
+            sed -e 's/-g home-companion/-g quack/g' \
+                -e 's/chgrp home-companion/chgrp quack/g' \
+                -e 's/chown home-companion/chown quack/g' \
+                "$dropin" > "$dst.tmp"
+            chmod 0644 "$dst.tmp"
+            mv -f "$dst.tmp" "$dst"
+        fi
+    done
+    shopt -u nullglob
+fi
+
+if [ -d "$UNITS_DIR/home-companion-web.service.d" ]; then
+    shopt -s nullglob
+    for dropin in "$UNITS_DIR/home-companion-web.service.d"/*.conf; do
+        base="$(basename "$dropin")"
+        dst="$UNITS_DIR/quack-web.service.d/$base"
+        if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+            install -D -m 0644 "$dropin" "$dst"
+        fi
+    done
+    shopt -u nullglob
+fi
+
+# Refresh QuackOS drop-ins, udev rules, helpers, and units staged under /usr/share/quack/os.
 if [ -f "$SHARE_OS/quack.service.d/10-quack-turbo.conf" ]; then
     copy_with_mode "$SHARE_OS/quack.service.d/10-quack-turbo.conf" \
         "$UNITS_DIR/quack.service.d/10-quack-turbo.conf" 0644
@@ -128,6 +177,19 @@ if [ -f "${TARGET_ROOT}/etc/nftables.d/quack.nft" ] \
     rm -f "${TARGET_ROOT}/etc/nftables.d/home-companion.nft"
 fi
 
+# Disable and remove retired upstream GitHub self-updater units if still present.
+for retired_u in home-companion-update.path home-companion-update.service; do
+    if [ -e "$UNITS_DIR/$retired_u" ] || [ -L "$UNITS_DIR/$retired_u" ] \
+        || [ -L "$UNITS_DIR/multi-user.target.wants/$retired_u" ]; then
+        if [ -n "$TARGET_ROOT" ]; then
+            systemctl --root="$TARGET_ROOT" disable "$retired_u" >/dev/null 2>&1 || true
+        elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl disable --now "$retired_u" >/dev/null 2>&1 || true
+        fi
+        rm -f "$UNITS_DIR/$retired_u" "$UNITS_DIR/multi-user.target.wants/$retired_u"
+    fi
+done
+
 # 3. Ensure Unix users/groups and ownership on live systems (skipped under offline TARGET_ROOT).
 if [ -z "$TARGET_ROOT" ]; then
     if ! getent passwd quack >/dev/null 2>&1 && command -v useradd >/dev/null 2>&1; then
@@ -145,9 +207,9 @@ if [ -z "$TARGET_ROOT" ]; then
         for d in /var/lib/quack /var/cache/quack; do
             [ -d "$d" ] && chown -R quack:quack "$d"
         done
-        if [ -f /etc/quack/quack.toml ]; then
-            chgrp quack /etc/quack/quack.toml 2>/dev/null || true
-        fi
+        for f in /etc/quack/quack.toml /etc/quack/quack-secrets.env; do
+            [ -f "$f" ] && chgrp quack "$f" 2>/dev/null || true
+        done
     fi
     if getent passwd quack-web >/dev/null 2>&1; then
         for d in /var/lib/quack-web /var/cache/quack-web; do
@@ -232,7 +294,7 @@ if [ -z "$TARGET_ROOT" ]; then
     fi
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
-        if [ "$WAS_HC_ACTIVE" -eq 1 ]; then
+        if [ "$WAS_HC_ACTIVE" -eq 1 ] && [ -x /opt/quack/quack ]; then
             systemctl start quack.service >/dev/null 2>&1 || true
         fi
     fi

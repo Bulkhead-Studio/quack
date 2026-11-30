@@ -196,7 +196,7 @@ casa_heavy_note = "Heavy view: it takes a while"
 
 # Sample data shown by the simulator only.
 
-# Local reflexes (crates/home-companion/src/core.rs): the body's answer on the
+# Local reflexes (crates/quack/src/core.rs): the body's answer on the
 # screen when it did a command by itself. {time} "07:30", {duration} and {left} "05:00".
 reflex_time = "It's {time}."
 reflex_timer_set = "Timer for {duration} started."
@@ -295,8 +295,8 @@ find_title = "Where is Home Assistant?"
 find_searching = "Looking for Home Assistant on this network…"
 find_found = "Found on this network: tap yours."
 find_none = "No Home Assistant found on this network."
-find_none_text = "Home Assistant must be on the same network as {name}. Otherwise give its address: with --ha-url in the installer, or in home-companion.toml under [home_assistant] url."
-find_missing = "Searching needs the avahi-utils package (the installer adds it). Or write Home Assistant's address: the installer's --ha-url, or [home_assistant] url in /etc/home-companion/home-companion.toml."
+find_none_text = "Home Assistant must be on the same network as {name}. Otherwise give its address: with --ha-url in the installer, or in quack.toml under [home_assistant] url."
+find_missing = "Searching needs the avahi-utils package (the installer adds it). Or write Home Assistant's address: the installer's --ha-url, or [home_assistant] url in /etc/quack/quack.toml."
 find_failed = "The search did not work ({error}). Is avahi-daemon running?"
 find_again = "Search again"
 find_saving = "Got it: {name} restarts to use this Home Assistant…"

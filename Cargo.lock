@@ -2214,40 +2214,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
-name = "home-companion"
-version = "0.3.1"
-dependencies = [
- "alsa",
- "async-trait",
- "audio",
- "character",
- "crc32fast",
- "fontique",
- "hound",
- "i-slint-backend-linuxkms",
- "i-slint-backend-testing",
- "i-slint-core",
- "image",
- "libc",
- "locale",
- "log",
- "memmap2",
- "png",
- "qrcodegen",
- "quack-agent",
- "serde",
- "serde_json",
- "sha2",
- "slint",
- "slint-build",
- "tempfile",
- "tokio",
- "toml",
- "wakeword",
- "webview-proto",
-]
-
-[[package]]
 name = "hound"
 version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4254,6 +4220,40 @@ name = "qrcodegen"
 version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
+name = "quack"
+version = "0.3.1"
+dependencies = [
+ "alsa",
+ "async-trait",
+ "audio",
+ "character",
+ "crc32fast",
+ "fontique",
+ "hound",
+ "i-slint-backend-linuxkms",
+ "i-slint-backend-testing",
+ "i-slint-core",
+ "image",
+ "libc",
+ "locale",
+ "log",
+ "memmap2",
+ "png",
+ "qrcodegen",
+ "quack-agent",
+ "serde",
+ "serde_json",
+ "sha2",
+ "slint",
+ "slint-build",
+ "tempfile",
+ "tokio",
+ "toml",
+ "wakeword",
+ "webview-proto",
+]
 
 [[package]]
 name = "quack-agent"

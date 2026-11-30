@@ -7,7 +7,7 @@ members = ["crates/*"]
 default-members = [
     "crates/audio",
     "crates/character",
-    "crates/home-companion",
+    "crates/quack",
     "crates/locale",
     "crates/quack-agent",
     "crates/quack-boot-splash",
@@ -17,7 +17,7 @@ default-members = [
     "crates/webview-proto",
 ]
 # crates/spike-ui is not a package: it only holds the companion screen's Slint sources, fonts and
-# fixtures, compiled by crates/home-companion/build.rs.
+# fixtures, compiled by crates/quack/build.rs.
 exclude = ["crates/spike-ui", "third_party/femtovg", "third_party/i-slint-backend-linuxkms"]
 
 [workspace.package]

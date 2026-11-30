@@ -11,7 +11,7 @@
 // The character gives the poses, its colours and its phrases; fonts, icons, words and the rest
 // belong to the body. Fonts: Inter (OFL 1.1), subsets in ../fixtures/fonts ("Inter Tnum": the
 // same with tabular digits). Icons: design/icons.slint (Material Design Icons, Apache-2.0).
-// Everything shown comes from Rust (crates/home-companion/src/ui/); the defaults are the live preview's.
+// Everything shown comes from Rust (crates/quack/src/ui/); the defaults are the live preview's.
 
 import "../fixtures/fonts/Inter-Light-subset.ttf";
 import "../fixtures/fonts/Inter-Regular-subset.ttf";
@@ -672,7 +672,7 @@ export component CompanionWindow inherits Window {
     // The cover (a sample drawing until something really plays).
     in property <image> music-cover: @image-url("design/cover-sample.png");
 
-    // ---- Screen mirroring (AirPlay from a phone or a tablet; crates/home-companion/src/ui/mirror.rs): a
+    // ---- Screen mirroring (AirPlay from a phone or a tablet; crates/quack/src/ui/mirror.rs): a
     // session is on, the sender's name, its video (set by the transport on the UI thread) and
     // that video's size in pixels (the sender's aspect ratio, at most 1280x800; it changes when
     // the sender rotates). The page is `page == "mirror"`.
@@ -714,13 +714,13 @@ export component CompanionWindow inherits Window {
     // Setup: what the body sees (Wi-Fi, where Home Assistant is).
     in property <string> setup-wifi: "";
     in property <string> setup-ha: "";
-    // The link's QR code (crates/home-companion/src/ha/link.rs), drawn by the body; until it is there (or
+    // The link's QR code (crates/quack/src/ha/link.rs), drawn by the body; until it is there (or
     // without Home Assistant's address) the sample picture.
     in property <image> setup-qr: @image-url("design/qr-setup.png");
     // A line under the steps: linked (gold) or what went wrong (danger); "" = none.
     in property <string> setup-status: "";
     in property <bool> setup-linked: false;
-    // ---- v0.2: what the brain's house commands show (crates/home-companion/src/ui/house.rs).
+    // ---- v0.2: what the brain's house commands show (crates/quack/src/ui/house.rs).
     // A command went through: its line ("Kitchen light: off") and Undo, for 8 s.
     in property <bool> done-shown: false;
     in property <string> done-line: "";
@@ -3496,7 +3496,7 @@ export component CompanionWindow inherits Window {
 
     // ---- Link Home Assistant (Settings → Home Assistant, or the first start without a token).
     // The code opens Home Assistant's authorisation page on the phone; once confirmed there, the
-    // body gets its tokens (crates/home-companion/src/ha/link.rs).
+    // body gets its tokens (crates/quack/src/ha/link.rs).
     if root.desk && root.desk-page == "setup": Rectangle {
         Text {
             x: Grid.col-x;
