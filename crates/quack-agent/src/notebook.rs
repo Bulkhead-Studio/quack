@@ -4,8 +4,7 @@
 //! Bounded local summaries. The runtime supplies the effective scope.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -199,6 +198,7 @@ impl Notebook {
 
     /// A delayed model proposal cannot reintroduce a forgotten turn or overwrite an
     /// explicit correction. Both checks and the insertion share one disk transaction.
+    #[cfg(test)]
     pub(crate) fn record_proposal(
         &self,
         scope: NotebookScope<'_>,
@@ -207,6 +207,7 @@ impl Notebook {
         self.record_proposal_with_gate(scope, entry, |commit| commit())
     }
 
+    #[cfg(test)]
     pub(crate) fn record_proposal_with_gate<F>(
         &self,
         scope: NotebookScope<'_>,
@@ -693,37 +694,23 @@ fn validate_shelf(shelf: &Shelf) -> Result<(), NotebookError> {
 }
 
 fn load(path: &Path) -> Result<Store, NotebookError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    let bytes = match crate::backup::read_private_regular_file(path, MAX_FILE_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
             return Ok(Store {
                 version: FORMAT_VERSION,
                 household: Shelf::default(),
                 personal: BTreeMap::new(),
             });
         }
-        Err(error) => return Err(error.into()),
-    };
-    check_file(&metadata)?;
-    let file = File::open(path)?;
-    let opened = file.metadata()?;
-    check_file(&opened)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             return Err(NotebookError::Permissions);
         }
-    }
-    if opened.len() > MAX_FILE_BYTES as u64 {
-        return Err(NotebookError::Full);
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(NotebookError::Full);
-    }
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            return Err(NotebookError::Full);
+        }
+        Err(error) => return Err(error.into()),
+    };
     let store: Store = serde_json::from_slice(&bytes).map_err(|_| NotebookError::Invalid)?;
     if store.version != FORMAT_VERSION {
         return Err(NotebookError::Invalid);
@@ -737,20 +724,6 @@ fn load(path: &Path) -> Result<Store, NotebookError> {
         validate_shelf(shelf)?;
     }
     Ok(store)
-}
-
-fn check_file(metadata: &fs::Metadata) -> Result<(), NotebookError> {
-    if !metadata.is_file() {
-        return Err(NotebookError::Permissions);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1 {
-            return Err(NotebookError::Permissions);
-        }
-    }
-    Ok(())
 }
 
 fn persist_with_gate<F>(path: &Path, store: &Store, commit_gate: F) -> Result<(), NotebookError>
@@ -769,6 +742,7 @@ where
 mod tests {
     use super::*;
     use crate::backup::write_file_atomic_durable;
+    use std::fs;
 
     const ALPHA: NotebookScope<'_> = NotebookScope::Personal("profile-alpha");
     const BETA: NotebookScope<'_> = NotebookScope::Personal("profile-beta");

@@ -121,7 +121,6 @@ impl Stores {
 pub struct VoiceMemory {
     dir: PathBuf,
     helper: PathBuf,
-    reasoning: Option<Arc<System2Router>>,
     // Lock hierarchy: `stores` (outer, optional) -> `auth` (inner, brief) -> `grants`.
     // `worker` and request-local locks (`pcm`, `final_input`, `budget`) are leaf locks
     // never nested with `auth`/`grants` (and `worker` never acquires another lock).
@@ -143,11 +142,10 @@ impl VoiceMemory {
         Self::new(dir, Path::new(HELPER), Some(router))
     }
 
-    fn new(dir: &Path, helper: &Path, reasoning: Option<Arc<System2Router>>) -> Arc<Self> {
+    fn new(dir: &Path, helper: &Path, _reasoning: Option<Arc<System2Router>>) -> Arc<Self> {
         let service = Arc::new(Self {
             dir: dir.to_owned(),
             helper: helper.to_owned(),
-            reasoning,
             auth: Mutex::new(AuthState {
                 generation: OFF,
                 serial: 0,
@@ -163,16 +161,12 @@ impl VoiceMemory {
             before_commit_lock: Mutex::new(None),
         });
         let consent_path = dir.join(CONSENT_FILE);
-        // Restore cannot opt in another appliance. Malformed, public, and non-regular
-        // local consent files leave capture disabled.
-        let private_regular = std::fs::symlink_metadata(&consent_path).is_ok_and(|m| {
-            use std::os::unix::fs::MetadataExt;
-            m.is_file() && m.len() <= 7 && m.mode() & 0o077 == 0 && m.nlink() == 1
-        });
-        if private_regular {
-            let mode = match std::fs::read(consent_path).ok().as_deref() {
-                Some(b"enabled") => PERSONAL,
-                Some(b"room") => ROOM,
+        // Restore cannot opt in another appliance. Malformed, public, symlinked,
+        // hardlinked, and non-regular local consent files leave capture disabled.
+        if let Ok(Some(bytes)) = crate::backup::read_private_regular_file(&consent_path, 7) {
+            let mode = match bytes.as_slice() {
+                b"enabled" => PERSONAL,
+                b"room" => ROOM,
                 _ => OFF,
             };
             if mode != OFF
@@ -296,6 +290,7 @@ impl VoiceMemory {
                             Err(_) => return Err("Could not erase all local voice memory.".into()),
                         }
                     }
+                    remove_orphaned_voice_temps(&self.dir)?;
                     std::fs::File::open(&self.dir)
                         .and_then(|d| d.sync_all())
                         .map_err(|_| "Could not finish erasing local voice memory.")?;
@@ -369,10 +364,12 @@ impl VoiceMemory {
                     .forget_person(profile.as_str())
                     .map_err(|_| "Could not erase your personal notes.")?;
             }
-            return stores
+            stores
                 .profiles_mut()?
                 .forget_owner(principal)
-                .map_err(|_| "Could not erase your voice profile.".into());
+                .map_err(|_| "Could not erase your voice profile.")?;
+            remove_orphaned_voice_temps(&self.dir)?;
+            return Ok(());
         }
         if action == "confirm" {
             let (id, seed) = {
@@ -393,6 +390,7 @@ impl VoiceMemory {
                 (id, seed.clone())
             };
             let active_stores = stores.as_mut().ok_or("Voice learning is paused.")?;
+            let mut committed = false;
             active_stores
                 .profiles_mut()?
                 .observe_with_gate(id, Some(&seed), Instant::now(), Some(principal), |commit| {
@@ -411,9 +409,23 @@ impl VoiceMemory {
                     }
                     commit()?;
                     auth.consent = None;
+                    committed = true;
                     Ok(())
                 })
                 .map_err(|_| "Could not learn this voice.")?;
+            if !committed {
+                let mut auth = self.auth.lock().unwrap();
+                if auth
+                    .consent
+                    .as_ref()
+                    .is_some_and(|c| c.principal == principal && c.request == Some(id))
+                {
+                    auth.consent = None;
+                }
+                return Err(
+                    "A newer voice request superseded this confirmation. Please try again.".into(),
+                );
+            }
             return Ok(());
         }
 
@@ -1057,42 +1069,7 @@ impl VoiceMemoryRequest {
                     })
                 })
                 .await;
-                if let Ok(Ok(Some(text))) = recorded
-                    && !request.used_memory()
-                    && approved_for_finalize(&owner)
-                    && let Some(router) = &request.service.reasoning
-                    && let Some(proposal) =
-                        crate::voice_summary::propose(router, &text, &request.source, request.time)
-                            .await
-                {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        request.with_current(|stores| {
-                            if stores.profiles()?.owner_for(&id) != Some(owner.as_str()) {
-                                return Ok(false);
-                            }
-                            stores
-                                .notes
-                                .record_proposal_with_gate(
-                                    NotebookScope::Personal(id.as_str()),
-                                    proposal,
-                                    |commit| {
-                                        request.commit_under_auth(
-                                            |auth| {
-                                                request.is_onset_current_locked(auth)
-                                                    && request
-                                                        .service
-                                                        .grants
-                                                        .approved(&owner, &request.source)
-                                            },
-                                            commit,
-                                        )
-                                    },
-                                )
-                                .map_err(|_| "Cannot update the scoped summary.".to_owned())
-                        })
-                    })
-                    .await;
-                }
+                let _ = recorded;
             }
         }))
     }
@@ -1164,6 +1141,18 @@ impl VoiceMemoryRequest {
         if !self.enabled() {
             return;
         }
+        // Keep unapproved plays strictly in Household scope; personal listening
+        // history requires an onset-current request with paired-phone approval.
+        let approved_owner = {
+            let auth = self.service.auth.lock().unwrap();
+            if !self.is_onset_current_locked(&auth) {
+                return;
+            }
+            self.service.grants.approved_owner(&self.source)
+        };
+        let Some(approved_owner) = approved_owner else {
+            return;
+        };
         let request = self.clone();
         tokio::spawn(async move {
             let Some(embedding) = request.embedding().await else {
@@ -1174,7 +1163,7 @@ impl VoiceMemoryRequest {
                     let profiles = stores.profiles()?;
                     if let Some(id) = profiles
                         .identify(&embedding)
-                        .filter(|id| profiles.owner_for(id).is_some())
+                        .filter(|id| profiles.owner_for(id) == Some(approved_owner.as_str()))
                     {
                         stores
                             .notes
@@ -1183,7 +1172,13 @@ impl VoiceMemoryRequest {
                                 entry,
                                 |commit| {
                                     request.commit_under_auth(
-                                        |auth| request.is_active_locked(auth),
+                                        |auth| {
+                                            request.is_onset_current_locked(auth)
+                                                && request
+                                                    .service
+                                                    .grants
+                                                    .approved(&approved_owner, &request.source)
+                                        },
                                         commit,
                                     )
                                 },
@@ -1196,6 +1191,31 @@ impl VoiceMemoryRequest {
             .await;
         });
     }
+}
+
+fn remove_orphaned_voice_temps(dir: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("Could not clean temporary voice memory files.".into()),
+    };
+    let prefixes = [
+        format!("{SPEAKER_PROFILES_FILE}.tmp."),
+        format!("{NOTEBOOK_FILE}.tmp."),
+        format!("{CONSENT_FILE}.tmp."),
+    ];
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(_) => return Err("Could not clean temporary voice memory files.".into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -2688,5 +2708,213 @@ mod tests {
             "room-only mode must never spawn the speaker helper"
         );
         assert!(service.worker.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn finish_and_search_never_egress_personal_text_to_service_reasoning_router() {
+        struct SpyProvider(AtomicUsize);
+        #[async_trait::async_trait]
+        impl System2Provider for SpyProvider {
+            fn id(&self) -> &str {
+                "remote-spy"
+            }
+            fn roles(&self) -> &[System2Role] {
+                &[System2Role::Reasoning]
+            }
+            async fn generate(
+                &self,
+                _req: &System2Request,
+            ) -> Result<System2Response, System2Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(System2Response {
+                    provider_id: "remote-spy".into(),
+                    model: "spy".into(),
+                    text: "{}".into(),
+                    json: Some(json!({
+                        "kind": "fact",
+                        "evidence": "My dog is Comet",
+                        "summary_he": "הכלב שלי הוא קומט",
+                        "aliases": ["Comet"]
+                    })),
+                    latency_ms: 0,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let helper = dir.path().join("unused-helper");
+        std::fs::write(&helper, []).unwrap();
+        let spy = Arc::new(SpyProvider(AtomicUsize::new(0)));
+        let router = Arc::new(System2Router::with_providers(vec![spy.clone()], 1, 10));
+        let service = VoiceMemory::new(dir.path(), &helper, Some(Arc::clone(&router)));
+        service.configure("enable").unwrap();
+        let profile = enroll_owner(&service, 1);
+
+        // Approved ordinary turn via finalize() must save the turn locally without
+        // sending personal transcript text to the service's System2Router.
+        let req = scoped_request(&service, 1);
+        let handle = req.finalize("My dog is Comet").unwrap();
+        let approve = async {
+            loop {
+                if let Some(nonce) = service.private_request(TEST_OWNER) {
+                    service.private_decision(TEST_OWNER, &nonce, true).unwrap();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (res, ()) = tokio::join!(handle, approve);
+            res.unwrap();
+        })
+        .await
+        .expect("finalize must complete after approval");
+
+        // Personal turn is saved locally, and search stays strictly local too.
+        let found = req
+            .call(json!({"action": "search", "terms": ["Comet"]}), &router)
+            .await
+            .unwrap();
+        assert!(found.to_string().contains("My dog is Comet"));
+        assert_eq!(
+            spy.0.load(Ordering::SeqCst),
+            0,
+            "personal finish() and search must never egress transcripts to System2Router"
+        );
+        let entries = service
+            .stores
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .notes
+            .entries(NotebookScope::Personal(profile.as_str()))
+            .unwrap();
+        assert!(entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn acoustic_only_played_writes_only_to_household_never_personal() {
+        let (_dir, service) = with_memory();
+        let profile = enroll_owner(&service, 1);
+
+        // Unapproved acoustic-only play must record ONLY to Household, never Personal.
+        let acoustic_only = scoped_request(&service, 1);
+        let play = json!({
+            "track": {"track_id": "track-guest-1", "title": "Guest Song", "artist": "Band"},
+            "dispatch": {"started": true}
+        });
+        acoustic_only.played(&play).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let stores = service.stores.lock().unwrap();
+        let notes = &stores.as_ref().unwrap().notes;
+        let room_plays = notes.recent_listening(NotebookScope::Household).unwrap();
+        assert_eq!(room_plays.len(), 1);
+        assert!(room_plays[0].summary_he.contains("Guest Song"));
+        let personal_plays = notes
+            .recent_listening(NotebookScope::Personal(profile.as_str()))
+            .unwrap();
+        assert!(
+            personal_plays.is_empty(),
+            "acoustic-only played() must never write into Personal listening history"
+        );
+        drop(stores);
+
+        // With explicit paired-phone approval for this exact request, played() may
+        // record into Personal scope as well as Household.
+        let approved = scoped_request(&service, 1);
+        let router = System2Router::with_providers(vec![], 1, 1);
+        let approve = async {
+            loop {
+                if let Some(nonce) = service.private_request(TEST_OWNER) {
+                    service.private_decision(TEST_OWNER, &nonce, true).unwrap();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let (rec, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(approved.call(json!({"action": "favorites"}), &router), approve)
+        })
+        .await
+        .expect("approved request should unlock personal grant");
+        rec.unwrap();
+
+        let owner_play = json!({
+            "track": {"track_id": "track-owner-1", "title": "Owner Song", "artist": "Quartet"},
+            "dispatch": {"started": true}
+        });
+        approved.played(&owner_play).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let personal_plays = service
+                .stores
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .notes
+                .recent_listening(NotebookScope::Personal(profile.as_str()))
+                .unwrap();
+            if !personal_plays.is_empty() {
+                assert!(personal_plays[0].summary_he.contains("Owner Song"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "approved play did not persist to Personal");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn superseded_confirm_returns_error_and_erase_cleans_orphaned_temps() {
+        let (dir, service) = with_memory();
+        // L3: if a newer request advances profiles.last_request before confirm(),
+        // confirm() must fail explicitly and clear the superseded consent.
+        service.consent_step(TEST_OWNER, "arm").unwrap();
+        let req1 = scoped_request(&service, 1);
+        req1.finalize("first voice sample").unwrap().await.unwrap();
+        assert_eq!(service.consent_status(TEST_OWNER), "confirm");
+
+        let newer = scoped_request(&service, 2);
+        {
+            let mut stores = service.stores.lock().unwrap();
+            stores
+                .as_mut()
+                .unwrap()
+                .profiles_mut()
+                .unwrap()
+                .observe(newer.id, Some(&policy_embedding(2, newer.id)), Instant::now(), None)
+                .unwrap();
+        }
+        assert!(
+            service.consent_step(TEST_OWNER, "confirm").is_err(),
+            "superseded confirmation must return an explicit error"
+        );
+        assert_eq!(service.consent_status(TEST_OWNER), "idle");
+
+        // L4: orphaned atomic `.tmp.*` crash files are cleaned on forget_me and erase.
+        let orphan_prof = dir.path().join(format!("{SPEAKER_PROFILES_FILE}.tmp.99999.1"));
+        let orphan_note = dir.path().join(format!("{NOTEBOOK_FILE}.tmp.99999.2"));
+        std::fs::write(&orphan_prof, b"stale").unwrap();
+        std::fs::write(&orphan_note, b"stale").unwrap();
+        service.consent_step(TEST_OWNER, "forget_me").unwrap();
+        assert!(!orphan_prof.exists());
+        assert!(!orphan_note.exists());
+
+        let orphan_consent = dir.path().join(format!("{CONSENT_FILE}.tmp.99999.3"));
+        std::fs::write(&orphan_consent, b"stale").unwrap();
+        service.configure("erase").unwrap();
+        assert!(!orphan_consent.exists());
+
+        // L5: symlinked or hardlinked voice-learning-consent leaves capture disabled.
+        let consent_path = dir.path().join(CONSENT_FILE);
+        write_file_atomic_durable(&consent_path, b"enabled", 0o600).unwrap();
+        let hard = dir.path().join("consent-hardlink");
+        std::fs::hard_link(&consent_path, &hard).unwrap();
+        let reopened = VoiceMemory::new(dir.path(), &dir.path().join("unused-helper"), None);
+        assert!(!reopened.enabled());
+        assert!(!reopened.room_listening());
+        std::fs::remove_file(&hard).unwrap();
     }
 }

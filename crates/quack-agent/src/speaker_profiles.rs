@@ -4,8 +4,7 @@
 //! Local anonymous profiles for voice personalization. Access to private facts remains
 //! per request and requires a match against an already established profile.
 
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -146,22 +145,9 @@ pub struct SpeakerProfiles {
 impl SpeakerProfiles {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SpeakerProfileError> {
         let path = path.as_ref();
-        let profiles = match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() && meta.len() <= MAX_FILE_BYTES => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if meta.permissions().mode() & 0o077 != 0 {
-                        return Err(SpeakerProfileError::InvalidState);
-                    }
-                }
-                let mut bytes = Vec::new();
-                File::open(path)?
-                    .take(MAX_FILE_BYTES + 1)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > MAX_FILE_BYTES {
-                    return Err(SpeakerProfileError::InvalidState);
-                }
+        let profiles = match crate::backup::read_private_regular_file(path, MAX_FILE_BYTES as usize)
+        {
+            Ok(Some(bytes)) => {
                 let disk: ProfileFile<&str, Vec<Profile>> = serde_json::from_slice(&bytes)
                     .map_err(|_| SpeakerProfileError::InvalidState)?;
                 if disk.version != DISK_VERSION
@@ -173,8 +159,15 @@ impl SpeakerProfiles {
                 }
                 disk.profiles
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Ok(_) => return Err(SpeakerProfileError::InvalidState),
+            Ok(None) => Vec::new(),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Err(SpeakerProfileError::InvalidState);
+            }
             Err(err) => return Err(err.into()),
         };
         Ok(Self {
@@ -526,6 +519,7 @@ fn rank(scores: impl Iterator<Item = RankedScore>) -> (Option<RankedScore>, f32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER_OWNER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -917,5 +911,36 @@ mod tests {
             assert!(SpeakerProfiles::open(&path).is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_rejects_symlinks_hardlinks_and_non_0600_modes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let now = Instant::now();
+        {
+            let mut store = SpeakerProfiles::open(&path).unwrap();
+            promote(&mut store, 1, 1.0, 0.0, now);
+        }
+        assert!(SpeakerProfiles::open(&path).is_ok());
+
+        // Reject hardlink (nlink == 2).
+        let hard_link = dir.path().join("profiles-hardlink.json");
+        fs::hard_link(&path, &hard_link).unwrap();
+        assert!(SpeakerProfiles::open(&path).is_err());
+        fs::remove_file(&hard_link).unwrap();
+        assert!(SpeakerProfiles::open(&path).is_ok());
+
+        // Reject symlink.
+        let link = dir.path().join("profiles-symlink.json");
+        symlink(&path, &link).unwrap();
+        assert!(SpeakerProfiles::open(&link).is_err());
+        fs::remove_file(&link).unwrap();
+
+        // Reject non-0600 mode (0644).
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(SpeakerProfiles::open(&path).is_err());
     }
 }

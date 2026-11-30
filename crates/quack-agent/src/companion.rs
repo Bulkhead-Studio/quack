@@ -185,6 +185,15 @@ pub struct CompanionUiSnapshot {
     pub pending_request: Option<PendingPairRequest>,
 }
 
+#[derive(Debug, Clone)]
+struct AuthenticatedDevice {
+    voice_owner: String,
+}
+
+fn voice_owner_principal(token_sha256: &str) -> String {
+    sha256_hex(format!("voice-owner-v1:{token_sha256}").as_bytes())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredSessionRecord {
     id: String,
@@ -328,17 +337,22 @@ impl CompanionServerHandle {
     }
 
     pub fn revoke_all_devices(&self) -> Result<usize, String> {
-        let count = self.state.revoke_all_devices()?;
+        let owners = self.state.revoke_all_devices()?;
+        let count = owners.len();
+        self.state.forget_revoked_owners(&owners)?;
         self.state.mark_ui_dirty();
         Ok(count)
     }
 
     pub fn revoke_device(&self, device_id: &str) -> Result<bool, String> {
-        let ok = self.state.revoke_device(device_id)?;
-        if ok {
+        let revoked = self.state.revoke_device(device_id)?;
+        if let Some(owner) = revoked {
+            self.state.forget_revoked_owners(&[owner])?;
             self.state.mark_ui_dirty();
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(ok)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -600,23 +614,42 @@ impl CompanionState {
             .collect()
     }
 
-    fn revoke_all_devices(&self) -> Result<usize, String> {
+    fn revoke_all_devices(&self) -> Result<Vec<String>, String> {
         let mut guard = self.sessions.lock().unwrap();
-        let count = guard.len();
+        let owners: Vec<String> = guard
+            .iter()
+            .map(|s| voice_owner_principal(&s.token_sha256))
+            .collect();
         guard.clear();
         save_sessions(&self.sessions_path, &guard)?;
-        Ok(count)
+        Ok(owners)
     }
 
-    fn revoke_device(&self, device_id: &str) -> Result<bool, String> {
+    fn revoke_device(&self, device_id: &str) -> Result<Option<String>, String> {
         let mut guard = self.sessions.lock().unwrap();
-        let before = guard.len();
-        guard.retain(|s| s.id != device_id);
-        let removed = guard.len() < before;
-        if removed {
+        let mut revoked_owner = None;
+        guard.retain(|s| {
+            if s.id == device_id {
+                revoked_owner = Some(voice_owner_principal(&s.token_sha256));
+                false
+            } else {
+                true
+            }
+        });
+        if revoked_owner.is_some() {
             save_sessions(&self.sessions_path, &guard)?;
         }
-        Ok(removed)
+        Ok(revoked_owner)
+    }
+
+    fn forget_revoked_owners(&self, owners: &[String]) -> Result<(), String> {
+        for owner in owners {
+            self.runtime
+                .ctx
+                .voice_memory
+                .consent_step(owner, "forget_me")?;
+        }
+        Ok(())
     }
 
     fn mint_session(&self, device_name: &str, client_kind: &str) -> Result<(String, PairedDeviceSummary), String> {
@@ -658,7 +691,7 @@ impl CompanionState {
         ))
     }
 
-    fn authenticate_token(&self, token: &str) -> Option<PairedDeviceSummary> {
+    fn authenticate_token(&self, token: &str) -> Option<AuthenticatedDevice> {
         if token.is_empty() || token.len() > 256 || token.bytes().any(|b| b.is_ascii_control()) {
             return None;
         }
@@ -674,17 +707,11 @@ impl CompanionState {
         let idx = matched_idx?;
         let should_persist = now.saturating_sub(guard[idx].last_seen_at) >= 60;
         guard[idx].last_seen_at = now;
-        let summary = PairedDeviceSummary {
-            id: guard[idx].id.clone(),
-            device_name: guard[idx].device_name.clone(),
-            client_kind: guard[idx].client_kind.clone(),
-            paired_at: guard[idx].paired_at,
-            last_seen_at: guard[idx].last_seen_at,
-        };
+        let voice_owner = voice_owner_principal(&guard[idx].token_sha256);
         if should_persist {
             let _ = save_sessions(&self.sessions_path, &guard);
         }
-        Some(summary)
+        Some(AuthenticatedDevice { voice_owner })
     }
 
     fn is_pair_rate_limited(&self, peer_ip: IpAddr) -> bool {
@@ -1412,7 +1439,7 @@ async fn dispatch_request(
         ("POST", "/api/backup/restore") => handle_backup_restore(state, req).await,
         ("GET", "/api/voice-memory") => {
             let runtime = state.runtime.clone();
-            let principal = sha256_hex(device.id.as_bytes());
+            let principal = device.voice_owner.clone();
             match tokio::task::spawn_blocking(move || voice_memory_status(&runtime, &principal))
                 .await
             {
@@ -1434,11 +1461,23 @@ async fn dispatch_request(
                 return HttpResponse::json("400 Bad Request", json!({ "error": "missing id" }));
             };
             match state.revoke_device(id) {
-                Ok(true) => {
+                Ok(Some(owner)) => {
+                    let runtime = state.runtime.clone();
+                    let forget = tokio::task::spawn_blocking(move || {
+                        runtime.ctx.voice_memory.consent_step(&owner, "forget_me")
+                    })
+                    .await;
                     state.mark_ui_dirty();
-                    HttpResponse::json("200 OK", json!({ "revoked": true, "id": id }))
+                    match forget {
+                        Ok(Ok(())) => HttpResponse::json("200 OK", json!({ "revoked": true, "id": id })),
+                        Ok(Err(e)) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+                        Err(_) => HttpResponse::json(
+                            "500 Internal Server Error",
+                            json!({ "error": "voice memory cleanup failed" }),
+                        ),
+                    }
                 }
-                Ok(false) => HttpResponse::json("404 Not Found", json!({ "error": "device not found" })),
+                Ok(None) => HttpResponse::json("404 Not Found", json!({ "error": "device not found" })),
                 Err(e) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
             }
         }
@@ -1779,11 +1818,11 @@ async fn handle_pair_status(
 
 async fn handle_get_state(
     state: &Arc<CompanionState>,
-    device: &PairedDeviceSummary,
+    device: &AuthenticatedDevice,
 ) -> HttpResponse {
     let rt = &state.runtime;
     let memory_rt = rt.clone();
-    let principal = sha256_hex(device.id.as_bytes());
+    let principal = device.voice_owner.clone();
     let (
         device_status,
         settings,
@@ -1870,7 +1909,7 @@ struct VoiceMemoryRequest {
 async fn handle_voice_memory(
     state: &CompanionState,
     req: &ParsedRequest,
-    device: &PairedDeviceSummary,
+    device: &AuthenticatedDevice,
 ) -> HttpResponse {
     let mut content_types = req
         .headers
@@ -1914,7 +1953,7 @@ async fn handle_voice_memory(
     }
 
     let runtime = state.runtime.clone();
-    let principal = sha256_hex(device.id.as_bytes());
+    let principal = device.voice_owner.clone();
     match tokio::task::spawn_blocking(move || {
         let memory = &runtime.ctx.voice_memory;
         match change.action {
@@ -5312,7 +5351,7 @@ mod tests {
             assert_eq!(response.json::<Value>().await.unwrap()["consent"], "idle");
 
             let owner = handle.state.authenticate_token(&token).unwrap();
-            let principal = sha256_hex(owner.id.as_bytes());
+            let principal = owner.voice_owner;
             let request = runtime.ctx.voice_memory.fixture_private_request(&principal);
             let owner_status = client
                 .get(&endpoint)
@@ -6128,6 +6167,157 @@ mod tests {
                 "{path} payload missing expected magic prefix"
             );
         }
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn revoking_paired_device_invalidates_grants_and_erases_voice_memory() {
+        use crate::notebook::{Notebook, NotebookScope, NotebookTurn};
+        let dir = tempdir().unwrap();
+        let (runtime, handle, _dirty) = spawn_test_server(dir.path()).await;
+        assert!(
+            runtime.ctx.voice_memory.available(),
+            "test expects speaker helper mounted at /opt/quack/speaker"
+        );
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+        let token_a = pair_via_qr(&handle, &client).await;
+        let token_b = pair_via_qr(&handle, &client).await;
+        let devices = handle.state.paired_device_summaries();
+        let device_a_id = devices[0].id.clone();
+        let owner_a = handle.state.authenticate_token(&token_a).unwrap().voice_owner;
+        let owner_b = handle.state.authenticate_token(&token_b).unwrap().voice_owner;
+        // M3: voice owner principal is bound to the non-public session token hash,
+        // never derivable from the public device ID listed in /api/pair/devices.
+        assert_ne!(owner_a, sha256_hex(device_a_id.as_bytes()));
+        assert_ne!(owner_a, owner_b);
+
+        // Seed established speaker profiles + personal notes for BOTH devices on disk
+        // before enabling personal voice learning so VoiceMemory loads both.
+        let runtime_dir = dir.path().join("runtime");
+        let profiles_path = runtime_dir.join(crate::speaker_profiles::SPEAKER_PROFILES_FILE);
+        let notebook_path = runtime_dir.join(crate::voice_memory::NOTEBOOK_FILE);
+        let make_emb = |axis: usize, delta: f32| {
+            let mut vals = vec![0.0_f32; crate::speaker_profiles::EMBEDDING_DIMENSIONS];
+            vals[axis] = 1.0;
+            vals[0] = delta;
+            crate::speaker_profiles::SpeakerEmbedding::new(&vals).unwrap()
+        };
+        let (profile_a, profile_b) = {
+            let mut profiles = crate::speaker_profiles::SpeakerProfiles::open(&profiles_path).unwrap();
+            let now = std::time::Instant::now();
+            profiles.observe(1, Some(&make_emb(1, 0.0)), now, Some(&owner_a)).unwrap();
+            profiles.observe(2, Some(&make_emb(1, 0.01)), now, None).unwrap();
+            profiles.observe(3, Some(&make_emb(1, -0.01)), now, None).unwrap();
+            let pa = profiles.identify(&make_emb(1, 0.0)).unwrap();
+            profiles.observe(4, Some(&make_emb(2, 0.0)), now, Some(&owner_b)).unwrap();
+            profiles.observe(5, Some(&make_emb(2, 0.01)), now, None).unwrap();
+            profiles.observe(6, Some(&make_emb(2, -0.01)), now, None).unwrap();
+            let pb = profiles.identify(&make_emb(2, 0.0)).unwrap();
+            (pa, pb)
+        };
+        {
+            let nb = Notebook::open(&notebook_path).unwrap();
+            nb.record_turn(
+                NotebookScope::Personal(profile_a.as_str()),
+                NotebookTurn {
+                    text: "Device A secret note".into(),
+                    source: "turn-a".into(),
+                    unix_time: 10,
+                },
+            )
+            .unwrap();
+            nb.record_turn(
+                NotebookScope::Personal(profile_b.as_str()),
+                NotebookTurn {
+                    text: "Device B secret note".into(),
+                    source: "turn-b".into(),
+                    unix_time: 11,
+                },
+            )
+            .unwrap();
+        }
+
+        // Enable personal voice learning, arm consent, and offer a pending private grant on device A.
+        let enable = client
+            .post(format!("{base}/api/voice-memory"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "action": "enable" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enable.status().as_u16(), 200);
+        let arm = client
+            .post(format!("{base}/api/voice-memory"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "action": "arm" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(arm.status().as_u16(), 200);
+        assert_eq!(arm.json::<Value>().await.unwrap()["consent"], "armed");
+        let pending_req = runtime.ctx.voice_memory.fixture_private_request(&owner_a);
+        assert_eq!(
+            runtime.ctx.voice_memory.private_request(&owner_a).as_deref(),
+            Some(pending_req.as_str())
+        );
+
+        // While device A holds enrollment consent, device B cannot arm (409).
+        let blocked = client
+            .post(format!("{base}/api/voice-memory"))
+            .bearer_auth(&token_b)
+            .json(&json!({ "action": "arm" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status().as_u16(), 409);
+
+        // Revoke device A via HTTP DELETE /api/pair/devices?id=...
+        let revoke = client
+            .delete(format!("{base}/api/pair/devices?id={device_a_id}"))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke.status().as_u16(), 200);
+
+        // Device A's pending private grant, enrollment consent, speaker profile,
+        // and personal notebook must all be immediately revoked/erased, while device B stays intact.
+        assert!(runtime.ctx.voice_memory.private_request(&owner_a).is_none());
+        assert!(
+            runtime
+                .ctx
+                .voice_memory
+                .private_decision(&owner_a, &pending_req, true)
+                .is_err()
+        );
+        let arm_b = client
+            .post(format!("{base}/api/voice-memory"))
+            .bearer_auth(&token_b)
+            .json(&json!({ "action": "arm" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            arm_b.status().as_u16(),
+            200,
+            "revoking device A must immediately clear its active consent/grants"
+        );
+        let reloaded_profiles =
+            crate::speaker_profiles::SpeakerProfiles::open(&profiles_path).unwrap();
+        assert!(reloaded_profiles.owned_profiles(&owner_a).is_empty());
+        assert_eq!(reloaded_profiles.owned_profiles(&owner_b), vec![profile_b.clone()]);
+        let reloaded_nb = Notebook::open(&notebook_path).unwrap();
+        let a_found = reloaded_nb
+            .lookup(NotebookScope::Personal(profile_a.as_str()), &[], true)
+            .unwrap();
+        assert!(a_found.turns.is_empty() && a_found.entries.is_empty());
+        let b_found = reloaded_nb
+            .lookup(NotebookScope::Personal(profile_b.as_str()), &[], true)
+            .unwrap();
+        assert_eq!(b_found.turns.len(), 1);
+        assert_eq!(b_found.turns[0].text, "Device B secret note");
 
         handle.shutdown();
     }
