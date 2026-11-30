@@ -108,6 +108,8 @@ source "$BOARD_DIR/board.env"
 
 [ "${BOARD_NAME:-}" = "$BOARD" ] || die "BOARD_NAME mismatch in $BOARD_DIR/board.env"
 
+bash "$OS_DIR/migrations/0010-disable-raw-splash-watcher.sh" "$ROOTFS"
+
 # 1. Install os/common/ base configs and manifest
 install -D -m 0644 "$OS_DIR/common/packages.txt" \
     "$ROOTFS/usr/share/quack/os/packages.txt"
@@ -251,7 +253,6 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --root="$ROOTFS" enable quack-zram.service >/dev/null 2>&1
     systemctl --root="$ROOTFS" enable quack-perf-tune.service >/dev/null 2>&1
     systemctl --root="$ROOTFS" enable quack-boot-splash.service >/dev/null 2>&1
-    systemctl --root="$ROOTFS" enable quack-splash-sync.path >/dev/null 2>&1
 else
     ln -sf /dev/null "$ROOTFS/etc/systemd/system/getty@tty1.service"
     ln -sf /dev/null "$ROOTFS/etc/systemd/system/NetworkManager-wait-online.service"
@@ -264,8 +265,6 @@ else
         "$ROOTFS/etc/systemd/system/multi-user.target.wants/quack-perf-tune.service"
     ln -sf /etc/systemd/system/quack-boot-splash.service \
         "$ROOTFS/etc/systemd/system/sysinit.target.wants/quack-boot-splash.service"
-    ln -sf /etc/systemd/system/quack-splash-sync.path \
-        "$ROOTFS/etc/systemd/system/multi-user.target.wants/quack-splash-sync.path"
 fi
 
 # 5. Apply board-specific overlay
@@ -396,7 +395,6 @@ required_symlinks=(
     "$ROOTFS/etc/systemd/system/multi-user.target.wants/quack-zram.service"
     "$ROOTFS/etc/systemd/system/multi-user.target.wants/quack-perf-tune.service"
     "$ROOTFS/etc/systemd/system/sysinit.target.wants/quack-boot-splash.service"
-    "$ROOTFS/etc/systemd/system/multi-user.target.wants/quack-splash-sync.path"
 )
 
 if [ "$BOARD" = "thinksmart-view" ]; then

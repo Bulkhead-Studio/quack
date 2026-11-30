@@ -11,6 +11,3 @@ ConditionPathIsDirectory=/usr/share/quack/boot
 [Path]
 PathChanged=/var/lib/quack/settled-orientation
 Unit=quack-splash-sync.service
-
-[Install]
-WantedBy=multi-user.target

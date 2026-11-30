@@ -18,7 +18,7 @@ Runs entirely offline without Unit 01 hardware:
   6. Exercises quack-os-migrate ordering/75-defer/idempotency/--first-install
      and build-quackos.sh --dry-run across boards.
   7. Verifies duck.ascii, quackfetch (plain/24-bit/256-color), and SSH MOTD guard.
-  8. Replays real migrations 0001..0009 against staged QUACK_TARGET_ROOT, tests
+  8. Replays real migrations against staged QUACK_TARGET_ROOT, tests
      flock/filename/symlink/stdin-isolation safety, and checks root EUID guard.
   9. Scans os/ and packaging/quack-* for unsafe heredoc expansions, verifies
      thinksmart-view vs qemu-virt overlay divergence, and runs shellcheck.
@@ -567,7 +567,7 @@ def check_systemd_and_sysctl() -> str:
     sync_path.read(REPO_ROOT / "packaging" / "quack-splash-sync.path")
     assert sync_path.get("Path", "PathChanged") == "/var/lib/quack/settled-orientation"
     assert sync_path.get("Path", "Unit") == "quack-splash-sync.service"
-    assert sync_path.get("Install", "WantedBy") == "multi-user.target"
+    assert not sync_path.has_section("Install")
 
     sync_svc = configparser.ConfigParser(interpolation=None)
     sync_svc.optionxform = str
@@ -1231,13 +1231,13 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
         raise AssertionError(f"expected neofetch -> quackfetch symlink, got {neofetch_link}")
 
     calls_after_1 = calls_log.read_text(encoding="utf-8").splitlines()
+    assert f"systemctl --root={target_root} enable quack-splash-sync.path" not in calls_after_1
     for expected_sub in (
         f"systemctl --root={target_root} mask getty@tty1.service",
         f"systemctl --root={target_root} enable quack-zram.service",
         f"systemctl --root={target_root} disable msm-firmware-loader.service",
         f"systemctl --root={target_root} enable quack-fw-loader.service",
         f"systemctl --root={target_root} enable quack-boot-splash.service",
-        f"systemctl --root={target_root} enable quack-splash-sync.path",
         f"systemctl --root={target_root} mask NetworkManager-wait-online.service",
         f"systemctl --root={target_root} mask systemd-networkd-wait-online.service",
         f"systemctl --root={target_root} mask ModemManager.service",
@@ -1405,7 +1405,7 @@ def check_migrations_replay_and_root_safety(tmp: Path) -> str:
             unshare_note = "unshare-euid0=ok"
 
     return (
-        f"replay 0001..0009 + idempotent ({len(calls_after_1)} calls), "
+        f"replay {len(real_migrations)} migrations + idempotent ({len(calls_after_1)} calls), "
         f"flock/badname/symlink/stdin-iso ok, {unshare_note}"
     )
 
@@ -1495,6 +1495,9 @@ def check_static_shell_and_privilege_guards(tmp: Path) -> str:
     ts_root = tmp / "board-check-thinksmart"
     qv_root = tmp / "board-check-qemu"
     for board, root_dir in (("thinksmart-view", ts_root), ("qemu-virt", qv_root)):
+        watcher = root_dir / "etc/systemd/system/multi-user.target.wants/quack-splash-sync.path"
+        watcher.parent.mkdir(parents=True)
+        watcher.symlink_to("../quack-splash-sync.path")
         rb = subprocess.run(
             ["bash", str(build_script), "--board", board, "--rootfs", str(root_dir), "--skip-splash"],
             capture_output=True,
@@ -1503,6 +1506,8 @@ def check_static_shell_and_privilege_guards(tmp: Path) -> str:
         )
         if rb.returncode != 0:
             raise AssertionError(f"build-quackos.sh --board {board} failed: {rb.stderr or rb.stdout}")
+
+        assert not watcher.is_symlink(), "overlay enabled raw splash watcher"
 
     qcom_rel = Path("etc/systemd/system.conf.d/60-quack-qcom-watchdog.conf")
     fw_rel = Path("etc/systemd/system/quack-fw-loader.service")
