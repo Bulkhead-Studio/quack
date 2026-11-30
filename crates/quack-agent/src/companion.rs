@@ -1808,7 +1808,7 @@ async fn handle_get_state(
             "wake": wake.output,
             "auth": auth,
             "paired_devices": paired_devices,
-            "voice_memory": voice_memory.unwrap_or_else(|_| json!({ "enabled": false, "available": false, "consent": "idle" })),
+            "voice_memory": voice_memory.unwrap_or_else(|_| json!({ "enabled": false, "available": false, "consent": "idle", "private_request": null })),
             "family": {
                 "unit_id": fl.unit_id(),
                 "unit_name": fl.unit_name(),
@@ -1824,7 +1824,7 @@ async fn handle_get_state(
 
 fn voice_memory_status(runtime: &QuackRuntime, principal: &str) -> Value {
     let memory = &runtime.ctx.voice_memory;
-    json!({ "enabled": memory.enabled(), "available": memory.available(), "consent": memory.consent_status(principal) })
+    json!({ "enabled": memory.enabled(), "available": memory.available(), "consent": memory.consent_status(principal), "private_request": memory.private_request(principal) })
 }
 
 #[derive(Deserialize)]
@@ -1836,12 +1836,15 @@ enum VoiceMemoryAction {
     Arm,
     Confirm,
     Cancel,
+    AllowPrivate,
+    DenyPrivate,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VoiceMemoryRequest {
     action: VoiceMemoryAction,
+    request: Option<String>,
 }
 
 async fn handle_voice_memory(
@@ -1871,11 +1874,40 @@ async fn handle_voice_memory(
             json!({ "error": "Invalid voice memory action." }),
         );
     };
+    let is_private_decision = matches!(
+        change.action,
+        VoiceMemoryAction::AllowPrivate | VoiceMemoryAction::DenyPrivate
+    );
+    let is_valid_request = match change.request.as_deref() {
+        Some(request) => {
+            is_private_decision
+                && request.len() == 36
+                && uuid::Uuid::parse_str(request).is_ok_and(|uuid| uuid.to_string() == request)
+        }
+        None => !is_private_decision,
+    };
+    if !is_valid_request {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "A private memory decision needs its exact request." }),
+        );
+    }
+
     let runtime = state.runtime.clone();
     let principal = sha256_hex(device.id.as_bytes());
     match tokio::task::spawn_blocking(move || {
         let memory = &runtime.ctx.voice_memory;
         match change.action {
+            VoiceMemoryAction::AllowPrivate | VoiceMemoryAction::DenyPrivate => {
+                memory.private_decision(
+                    &principal,
+                    change.request.as_deref().unwrap_or_default(),
+                    matches!(change.action, VoiceMemoryAction::AllowPrivate),
+                ).map_err(|_| (
+                    "409 Conflict",
+                    "This memory request is unavailable or expired.",
+                ))?;
+            }
             VoiceMemoryAction::Arm | VoiceMemoryAction::Confirm | VoiceMemoryAction::Cancel => {
                 let action = match change.action {
                     VoiceMemoryAction::Arm => "arm",
@@ -4929,6 +4961,8 @@ mod tests {
         for invalid in [
             json!({ "action": "download" }),
             json!({ "action": "enable", "person": "untrusted" }),
+            json!({ "action": "allow_private" }),
+            json!({ "action": "deny_private", "request": "untrusted" }),
             json!({}),
         ] {
             let response = post().json(&invalid).send().await.unwrap();
@@ -4957,10 +4991,21 @@ mod tests {
                 "enabled": false,
                 "available": runtime.ctx.voice_memory.available(),
                 "consent": "idle",
+                "private_request": null,
             })
         );
 
         assert_eq!(standalone, snapshot["voice_memory"]);
+
+        let stale = "e8d75a2a-88dd-4c91-9376-154d5a5744a1";
+        for action in ["allow_private", "deny_private"] {
+            let response = post()
+                .json(&json!({ "action": action, "request": stale }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 409);
+        }
 
         let notebook_path = dir
             .path()
@@ -5020,6 +5065,49 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status().as_u16(), 200);
             assert_eq!(response.json::<Value>().await.unwrap()["consent"], "idle");
+
+            let owner = handle.state.authenticate_token(&token).unwrap();
+            let principal = sha256_hex(owner.id.as_bytes());
+            let request = runtime.ctx.voice_memory.fixture_private_request(&principal);
+            let owner_status = client
+                .get(&endpoint)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                owner_status.json::<Value>().await.unwrap()["private_request"],
+                request
+            );
+            let foreign_status = client
+                .get(&endpoint)
+                .bearer_auth(&other_token)
+                .send()
+                .await
+                .unwrap();
+            assert!(foreign_status.json::<Value>().await.unwrap()["private_request"].is_null());
+
+            let foreign = client
+                .post(&endpoint)
+                .bearer_auth(&other_token)
+                .json(&json!({ "action": "allow_private", "request": &request }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(foreign.status().as_u16(), 409);
+            let first = post()
+                .json(&json!({ "action": "deny_private", "request": &request }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(first.status().as_u16(), 200);
+            assert!(first.json::<Value>().await.unwrap()["private_request"].is_null());
+            let replay = post()
+                .json(&json!({ "action": "allow_private", "request": &request }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(replay.status().as_u16(), 409);
         } else {
             assert_eq!(response.status().as_u16(), 503);
             assert_eq!(
@@ -5038,7 +5126,7 @@ mod tests {
             assert_eq!(response.status().as_u16(), 200, "{action}");
             assert_eq!(
                 response.json::<Value>().await.unwrap(),
-                json!({ "enabled": false, "available": runtime.ctx.voice_memory.available(), "consent": "idle" })
+                json!({ "enabled": false, "available": runtime.ctx.voice_memory.available(), "consent": "idle", "private_request": null })
             );
             assert_eq!(notebook_path.exists(), action == "pause");
         }

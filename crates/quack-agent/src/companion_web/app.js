@@ -10,8 +10,9 @@
     snapshot: null,
     backupStatus: null,
     voiceMemoryBusy: false,
-    voiceConsentTimer: null,
+    voiceMemoryTimer: null,
     voiceConsentDeadline: 0,
+    decidedVoiceRequest: null,
     pollTimer: null,
     activeTab: "home",
     pendingLinkCode: null,
@@ -1114,8 +1115,13 @@
     };
     const consentButton = $("btn-voice-consent");
     const erasing = !$("voice-memory-confirm").classList.contains("hidden");
-    $("voice-memory-actions").classList.toggle("hidden", awaiting || erasing);
-    $("voice-consent-panel").classList.toggle("hidden", !enabled || !available || erasing);
+    const request = enabled ? memory.private_request : null;
+    const privatePending = Boolean(request) && request !== state.decidedVoiceRequest && !erasing;
+    $("voice-memory-actions").classList.toggle("hidden", awaiting || privatePending || erasing);
+    $("voice-consent-panel").classList.toggle("hidden", !enabled || !available || privatePending || erasing);
+    $("voice-private-panel").classList.toggle("hidden", !privatePending);
+    $("btn-voice-private-allow").disabled = state.voiceMemoryBusy;
+    $("btn-voice-private-deny").disabled = state.voiceMemoryBusy;
     $("voice-consent-status").textContent = messages[consent] || messages.idle;
     consentButton.textContent = consent === "confirm" ? "That was me" : "Learn my voice";
     consentButton.classList.toggle("hidden", awaiting && consent !== "confirm");
@@ -1124,43 +1130,50 @@
     cancel.classList.toggle("hidden", !awaiting);
     cancel.disabled = state.voiceMemoryBusy;
 
-    if (awaiting) {
-      if (!state.voiceConsentDeadline) state.voiceConsentDeadline = Date.now() + 95000;
-      if (!state.voiceConsentTimer && !state.voiceMemoryBusy) {
-        state.voiceConsentTimer = setTimeout(readVoiceConsent, 1500);
+    if (awaiting && !state.voiceConsentDeadline) {
+      state.voiceConsentDeadline = Date.now() + 95000;
+    } else if (!awaiting) {
+      state.voiceConsentDeadline = 0;
+    }
+
+    if (shouldPollVoiceMemory() && !state.voiceMemoryBusy) {
+      if (!state.voiceMemoryTimer) {
+        state.voiceMemoryTimer = setTimeout(refreshVoiceMemory, 1500);
       }
     } else {
-      clearTimeout(state.voiceConsentTimer);
-      state.voiceConsentTimer = null;
-      state.voiceConsentDeadline = 0;
+      clearTimeout(state.voiceMemoryTimer);
+      state.voiceMemoryTimer = null;
     }
   }
 
-  async function readVoiceConsent() {
-    state.voiceConsentTimer = null;
-    if (state.voiceMemoryBusy || !state.voiceConsentDeadline) return;
-    if (Date.now() >= state.voiceConsentDeadline) {
-      state.snapshot.voice_memory = { ...state.snapshot.voice_memory, consent: "idle" };
-      renderVoiceMemory(state.snapshot.voice_memory);
-      showToast("Voice learning expired. Try again when you're ready.");
-      return;
-    }
+  function shouldPollVoiceMemory() {
+    return state.paired && !document.hidden && (
+      state.voiceConsentDeadline
+      || (state.activeTab === "accounts" && state.snapshot?.voice_memory?.enabled)
+    );
+  }
+
+  async function refreshVoiceMemory() {
+    state.voiceMemoryTimer = null;
+    if (state.voiceMemoryBusy || !shouldPollVoiceMemory()) return;
     const previous = state.snapshot?.voice_memory;
     try {
       const memory = await apiFetch("/api/voice-memory");
-      if (state.voiceMemoryBusy || !state.voiceConsentDeadline || previous !== state.snapshot?.voice_memory) return;
+      if (state.voiceMemoryBusy || previous !== state.snapshot?.voice_memory) return;
+      if (state.voiceConsentDeadline && (memory.consent === "idle" || Date.now() >= state.voiceConsentDeadline)) {
+        memory.consent = "idle";
+        showToast("Voice learning ended. Try again when you're ready.");
+      }
       state.snapshot.voice_memory = memory;
       renderVoiceMemory(memory);
-      if (memory.enabled && memory.consent === "idle") {
-        showToast("Voice learning expired. Try again when you're ready.");
-      }
     } catch (err) {
       if (err.status === 401) {
         setPairedUi(false);
-        clearTimeout(state.voiceConsentTimer);
+        clearTimeout(state.voiceMemoryTimer);
         state.voiceConsentDeadline = 0;
-      } else {
-        renderVoiceMemory(state.snapshot?.voice_memory);
+      } else if (!state.voiceMemoryBusy && previous === state.snapshot?.voice_memory) {
+        state.snapshot.voice_memory = { ...previous, private_request: null };
+        renderVoiceMemory(state.snapshot.voice_memory);
       }
     }
   }
@@ -1173,20 +1186,24 @@
     (show ? $("btn-voice-memory-cancel") : erase).focus();
   }
 
-  async function changeVoiceMemory(action) {
-    if (state.voiceMemoryBusy) return;
+  async function changeVoiceMemory(action, request) {
+    if (state.voiceMemoryBusy || (request && request === state.decidedVoiceRequest)) return;
     state.voiceMemoryBusy = true;
     renderVoiceMemory(state.snapshot?.voice_memory);
     try {
       const memory = await apiFetch("/api/voice-memory", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, request }),
       });
+      if (request) state.decidedVoiceRequest = request;
       state.snapshot.voice_memory = memory;
       if (action === "erase") showToast("Voice memory erased");
       if (action === "confirm") showToast("Voice learning confirmed");
+      if (action === "allow_private") showToast("Memory allowed for this request");
+      if (action === "deny_private") showToast("Memory declined for this request");
     } catch (err) {
+      if (request && err.status === 409) state.decidedVoiceRequest = request;
       showToast(err.message);
       await loadAppState();
     } finally {
@@ -1370,6 +1387,10 @@
 
   function switchTab(name) {
     state.activeTab = name;
+    if (name !== "accounts" && state.snapshot?.voice_memory) {
+      state.snapshot.voice_memory = { ...state.snapshot.voice_memory, private_request: null };
+    }
+    renderVoiceMemory(state.snapshot?.voice_memory);
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("hidden", p.id !== "tab-" + name);
     });
@@ -1696,6 +1717,19 @@
     $("btn-sounds-close").addEventListener("click", async () => {
       await invokeTool("sounds.close", {});
     });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && state.snapshot?.voice_memory) {
+        state.snapshot.voice_memory = { ...state.snapshot.voice_memory, private_request: null };
+      }
+      renderVoiceMemory(state.snapshot?.voice_memory);
+    });
+    for (const [button, action] of [["btn-voice-private-allow", "allow_private"], ["btn-voice-private-deny", "deny_private"]]) {
+      $(button).addEventListener("click", () => {
+        const request = state.snapshot?.voice_memory?.private_request;
+        if (request) changeVoiceMemory(action, request);
+      });
+    }
 
     $("btn-voice-consent").addEventListener("click", () => {
       const action = state.snapshot?.voice_memory?.consent === "confirm" ? "confirm" : "arm";

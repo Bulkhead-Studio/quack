@@ -416,7 +416,7 @@
           </div>
           <div class="stack-sm">
             <p class="muted small m-0">Each person chooses whether to teach the display their voice. Guests can make requests without joining.</p>
-            <p class="muted small m-0">This display stores voiceprints, matched request text, short summaries, and shared room music history. The assistant may use a voice match to recall that person's requests. Encrypted backups include this data.</p>
+            <p class="muted small m-0">This display stores voiceprints and shared room music history. With your phone's approval, it can save your request text and short summaries. Encrypted backups include this data.</p>
             <p class="muted small m-0">Pausing stops voice memory and keeps what's saved.</p>
             <div id="voice-memory-actions" class="row wrap gap-sm">
               <button id="btn-voice-memory-toggle" class="btn btn-secondary btn-sm" type="button" disabled>Turn on</button>
@@ -427,6 +427,13 @@
               <div class="row wrap gap-sm">
                 <button id="btn-voice-consent" class="btn btn-secondary btn-sm" type="button">Learn my voice</button>
                 <button id="btn-voice-consent-cancel" class="btn btn-ghost btn-sm hidden" type="button">Cancel voice learning</button>
+              </div>
+            </div>
+            <div id="voice-private-panel" class="backup-section stack-sm hidden">
+              <p class="small m-0" role="status">Allow Quack to save what you said and use personal memories in the room. This request expires.</p>
+              <div class="row wrap gap-sm">
+                <button id="btn-voice-private-allow" class="btn btn-secondary btn-sm" type="button">Allow memory for this request</button>
+                <button id="btn-voice-private-deny" class="btn btn-ghost btn-sm" type="button">Don't allow</button>
               </div>
             </div>
             <div id="voice-memory-confirm" class="backup-section stack-sm hidden">
