@@ -339,7 +339,7 @@ impl<S: Screen> Ui<S> {
         self.screen.on_chat_clear(move || {
             if let Some(ui) = ui.upgrade() {
                 ui.history.borrow_mut().clear();
-                ui.desk.borrow_mut().last_answer = None;
+                ui.clear_dialogue();
                 log::info!(event = "conversations_cleared"; "conversations cleared");
                 ui.refresh_desk();
             }
@@ -394,8 +394,8 @@ impl<S: Screen> Ui<S> {
         self.screen.on_save_chat_toggled(move |keep| {
             if let Some(ui) = ui.upgrade() {
                 ui.history.borrow_mut().set_keep(keep);
-                if let Some(s) = &ui.settings {
-                    s.save_keep_conversations(keep);
+                if !keep {
+                    ui.clear_dialogue();
                 }
                 ui.refresh_desk();
             }

@@ -189,6 +189,11 @@ impl VoiceInbox {
     }
 
     fn push_event_at(&self, event: VoiceInboxEvent, now: Instant) {
+        if let VoiceInboxEvent::JobReady { kind, .. } | VoiceInboxEvent::JobFailed { kind, .. } = &event
+            && !crate::jobs::household_job(kind)
+        {
+            return;
+        }
         {
             let mut inner = self.inner.lock().unwrap();
             match event {
@@ -627,7 +632,7 @@ mod tests {
             .expect("matching and turn_id=0 events should deliver");
         assert!(!drained.contains("Stale sound"));
         assert!(drained.contains("Job ready (sounds.create): Current sound — Active turn | commands: [sounds.play]"));
-        assert!(drained.contains("Job failed (character.create): Owl — Timed out"));
+        assert!(!drained.contains("Owl"));
     }
 
     #[test]

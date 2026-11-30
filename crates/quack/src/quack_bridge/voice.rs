@@ -4,7 +4,11 @@
 
 //! Direct and live voice turn execution, audio draining, and VoiceFacade helpers.
 
+use quack_agent::jobs::JobEvent;
+use quack_agent::voice::VoiceToolCallIds;
+
 use super::*;
+use crate::core::DialogueUpdate;
 
 /// 20 ms of 16 kHz mono 16-bit PCM = 320 samples = 640 bytes.
 pub(super) const VOICE_PCM16_CHUNK_BYTES: usize = 640;
@@ -12,6 +16,17 @@ pub(super) const VOICE_PCM16_CHUNK_BYTES: usize = 640;
 /// Default timeout while awaiting the next `VoiceEvent` during a direct voice turn.
 pub(super) const DIRECT_VOICE_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+
+// Keep live transcript snapshots small even when a provider sends a very long reply.
+const LIVE_CAPTION_BYTES: usize = 16 * 1024;
+
+fn append_live_caption(caption: &mut String, delta: &str) {
+    let mut end = delta.len().min(LIVE_CAPTION_BYTES.saturating_sub(caption.len()));
+    while !delta.is_char_boundary(end) {
+        end -= 1;
+    }
+    caption.push_str(&delta[..end]);
+}
 
 /// Structured outcome of one direct voice turn (bypassing Wyoming and Vosk reflexes).
 #[derive(Debug, Clone)]
@@ -25,6 +40,63 @@ pub struct DirectVoiceTurnOutcome {
     pub audio_pcm24k_bytes: usize,
     pub tool_calls: Vec<ToolInvocationResult>,
     pub stale_events_dropped: usize,
+}
+
+struct PendingSoundJob {
+    subject: String,
+    qualifier: Option<String>,
+    lang: String,
+    job_id: Option<String>,
+    presentation_id: u64,
+    original_app: String,
+}
+
+impl PendingSoundJob {
+    fn from_cache_miss(output: &Value, lang: String, original_app: String) -> Option<Self> {
+        Some(Self {
+            subject: output["subject"].as_str()?.into(),
+            qualifier: output["qualifier"].as_str().map(str::to_owned),
+            lang,
+            job_id: output["create_job"]["job"]["job_id"]
+                .as_str()
+                .map(str::to_owned),
+            presentation_id: output["presentation_id"].as_u64()?,
+            original_app,
+        })
+    }
+
+    fn apply_creation_result(&mut self, arguments: &Value, result: &Value) -> bool {
+        let job = &result["job"];
+        let matches = job["subject"].as_str() == Some(self.subject.as_str())
+            && job["qualifier"].as_str() == self.qualifier.as_deref()
+            && arguments["add_take"] != true;
+        if matches {
+            self.job_id = job["job_id"].as_str().map(str::to_owned);
+        }
+        matches && arguments["ready_preference"] == "quiet"
+    }
+
+    fn ready_pack(
+        &self,
+        runtime: &QuackRuntime,
+        turn_id: u64,
+    ) -> Option<quack_agent::state::SoundPackEntry> {
+        let ctx = &runtime.ctx;
+        let settings = ctx.settings.get();
+        if settings.focus_mode.is_quiet()
+            || settings.active_app != self.original_app
+            || !ctx
+                .sessions
+                .can_surface_async_result(turn_id, self.presentation_id)
+        {
+            return None;
+        }
+        let job = ctx.jobs.get(self.job_id.as_deref()?)?;
+        if job.status != JobStatus::Ready {
+            return None;
+        }
+        ctx.sounds.get_pack(job.result_ref.as_deref()?)
+    }
 }
 
 pub(super) struct VoiceActivity {
@@ -91,7 +163,6 @@ impl LiveVoiceTurnHandle {
         controller.runtime().ctx.sessions.barge_in();
         controller.runtime().ctx.clear_resume_token();
         if let Some(stream) = self.voice_stream.lock().unwrap().take() {
-            let _ = stream.flush();
             stream.abort();
         }
         controller.mark_ui_dirty();
@@ -112,7 +183,6 @@ impl LiveVoiceTurnHandle {
         self.cancel_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
         if let Some(stream) = self.voice_stream.lock().unwrap().take() {
-            let _ = stream.flush();
             stream.abort();
         }
         controller.mark_ui_dirty();
@@ -168,6 +238,14 @@ impl QuackApplianceController {
 
         let runtime = Arc::clone(&self.runtime);
         let initial_turn_id = runtime.ctx.sessions.begin_turn();
+        let dialogue_tx = ui_tx.clone();
+        let dialogue = move |update| {
+            let _ = dialogue_tx.send(UiCommand::Dialogue {
+                session_id: initial_turn_id,
+                update,
+            });
+        };
+        dialogue(DialogueUpdate::Start);
         let presentation_id = runtime.ctx.sessions.current_presentation_id();
         let model = self.model.clone();
         let ui_dirty = self.ui_dirty.clone();
@@ -188,6 +266,7 @@ impl QuackApplianceController {
         }
         self.tokio_rt.spawn(async move {
             struct CompletedToolCall {
+                provider_turn: u64,
                 call_id: String,
                 wire_name: String,
                 started_ms: u64,
@@ -202,31 +281,21 @@ impl QuackApplianceController {
                 Voice(Result<Option<VoiceEvent>, String>),
                 ToolDone(CompletedToolCall),
                 AudioDrained,
+                PlaybackComplete,
+                Job(Result<JobEvent, tokio::sync::broadcast::error::RecvError>),
                 InboxWake,
                 Cancelled,
             }
 
             let mut turn_id = initial_turn_id;
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
-            let lead_id = runtime
-                .ctx
-                .settings
-                .get()
-                .effective_lead_character_id()
-                .to_string();
-            let voice = runtime.ctx.characters.resolve_voice(
-                &lead_id,
-                quack_agent::voice::GEMINI_LIVE_VOICES,
-                quack_agent::voice::DEFAULT_GEMINI_LIVE_VOICE,
-            );
             let system_instruction =
                 runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint.as_deref());
             let tools = voice_tool_definitions(&runtime);
-            log::info!("quack voice turn {turn_id}: lead={lead_id} voice={voice}");
             let cfg = VoiceSessionConfig {
                 model: model.clone(),
                 system_instruction,
-                voice,
+                voice: quack_agent::voice::DEFAULT_GEMINI_LIVE_VOICE.to_owned(),
                 tools,
                 manual_vad: false,
             };
@@ -243,15 +312,11 @@ impl QuackApplianceController {
             };
             let session = match connection {
                 Ok(session) => session,
-                Err(err) => {
-                    timer.trace.reply_summary = Some(err.clone());
-                    runtime.ctx.traces.push(timer.finish("error"));
+                Err(_) => {
+                    runtime.ctx.traces.push(timer.finish("connection_error"));
                     drop(activity);
                     if runtime.ctx.sessions.is_turn_current(turn_id) {
-                        let _ = core_tx.send(CoreEvent::QuackVoiceDone {
-                            ok: false,
-                            error: Some(err),
-                        });
+                        let _ = core_tx.send(CoreEvent::QuackVoiceDone { ok: false });
                     }
                     return;
                 }
@@ -296,20 +361,11 @@ impl QuackApplianceController {
             });
 
             let mut job_rx = runtime.ctx.jobs.subscribe();
-            let job_inbox_runtime = Arc::clone(&runtime);
-            let job_inbox_task = tokio::spawn(async move {
-                loop {
-                    match job_rx.recv().await {
-                        Ok(ev) => job_inbox_runtime.ctx.voice_inbox.push_job_event(ev),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
 
             let (tool_res_tx, mut tool_res_rx) =
                 tokio::sync::mpsc::unbounded_channel::<CompletedToolCall>();
             let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+            let mut seen_tool_calls = VoiceToolCallIds::default();
             let mut restart_confirmation_requested = false;
             let inbox_notify = runtime.ctx.voice_inbox.notify_handle();
 
@@ -317,14 +373,19 @@ impl QuackApplianceController {
             let mut audio_drain_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
             let mut audio_drain_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut go_away_received = false;
+            let mut turn_complete_pending = false;
+            let mut provider_turn = 0u64;
 
             let mut heard = String::new();
             let mut answer = String::new();
             let mut speaking_notified = false;
             let mut thinking_notified = false;
+            let mut next_input_complete = false;
             let mut pending_sound = None;
+            let mut draining_sound = None;
+            let mut voice_sound = None;
+            let mut sound_job: Option<PendingSoundJob> = None;
             let mut outcome_ok = true;
-            let mut outcome_err: Option<String> = None;
 
             let mark_setup_ready = || {
                 if !setup_ready.swap(true, Ordering::AcqRel) {
@@ -343,17 +404,24 @@ impl QuackApplianceController {
                     && audio_drain_rx.is_none()
                     && in_flight_tools.is_empty();
                 let has_pending_inbox = runtime.ctx.voice_inbox.pending_count() > 0;
-                let action = tokio::select! {
-                    event = session.next_event(Duration::from_secs(25)) => LoopAction::Voice(event),
-                    Some(completed) = tool_res_rx.recv() => LoopAction::ToolDone(completed),
-                    _ = async {
-                        if let Some(rx) = audio_drain_rx.as_mut() {
-                            let _ = rx.await;
-                        }
-                    }, if audio_drain_rx.is_some() => LoopAction::AudioDrained,
-                    _ = inbox_notify.notified(), if turn_idle => LoopAction::InboxWake,
-                    _ = tokio::time::sleep(Duration::from_millis(80)), if turn_idle && has_pending_inbox => LoopAction::InboxWake,
-                    _ = wake_bg.notified() => LoopAction::Cancelled,
+                let action = if turn_complete_pending && in_flight_tools.is_empty() {
+                    turn_complete_pending = false;
+                    LoopAction::PlaybackComplete
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = wake_bg.notified() => LoopAction::Cancelled,
+                        event = session.next_event(Duration::from_secs(25)) => LoopAction::Voice(event),
+                        Some(completed) = tool_res_rx.recv() => LoopAction::ToolDone(completed),
+                        _ = async {
+                            if let Some(rx) = audio_drain_rx.as_mut() {
+                                let _ = rx.await;
+                            }
+                        }, if audio_drain_rx.is_some() => LoopAction::AudioDrained,
+                        _ = inbox_notify.notified(), if turn_idle => LoopAction::InboxWake,
+                        _ = tokio::time::sleep(Duration::from_millis(80)), if turn_idle && has_pending_inbox => LoopAction::InboxWake,
+                        job = job_rx.recv() => LoopAction::Job(job),
+                    }
                 };
                 if cancel_bg.load(Ordering::Acquire) || !runtime.ctx.sessions.is_turn_current(turn_id) {
                     break;
@@ -363,24 +431,20 @@ impl QuackApplianceController {
                     LoopAction::AudioDrained => {
                         audio_drain_rx = None;
                         audio_drain_task = None;
-                        if cancel_bg.load(Ordering::Acquire)
-                            || !runtime.ctx.sessions.is_turn_current(turn_id)
-                        {
-                            break;
-                        }
-                        timer.trace.reply_summary = (!answer.is_empty()).then(|| answer.clone());
-                        runtime.ctx.traces.push(timer.finish("ok"));
-                        timer = ActiveTurnTimer::start(
-                            turn_id,
-                            runtime.ctx.sessions.current_presentation_id(),
-                        );
-                        timer.mark_ws_ready();
-                        heard.clear();
-                        answer.clear();
-                        thinking_notified = false;
+                        dialogue(DialogueUpdate::PlaybackSettled);
+                        turn_complete_pending = true;
+                    }
+                    LoopAction::PlaybackComplete => {
                         speaking_notified = false;
                         restart_confirmation_requested = false;
-                        if let Some(id) = pending_sound.take().filter(|id| {
+                        thinking_notified = std::mem::take(&mut next_input_complete);
+                        if (thinking_notified || !heard.is_empty())
+                            && let Some(id) = draining_sound.take()
+                        {
+                            runtime.ctx.sounds.stop_presentation(id);
+                            ui_dirty.mark();
+                        }
+                        if let Some(id) = draining_sound.take().filter(|id| {
                             runtime.ctx.sounds.active().is_some_and(|sound| {
                                 sound.playing && sound.presentation_id == *id
                             })
@@ -389,6 +453,9 @@ impl QuackApplianceController {
                             sound_boundary.store(id, Ordering::Release);
                         } else if !go_away_received {
                             let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                            if thinking_notified {
+                                let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                            }
                         }
                         if go_away_received {
                             log::info!(
@@ -398,7 +465,7 @@ impl QuackApplianceController {
                             );
                             break;
                         }
-                        if in_flight_tools.is_empty()
+                        if !thinking_notified && in_flight_tools.is_empty()
                             && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
                                 runtime.ctx.settings.get().focus_mode,
                                 Some(turn_id),
@@ -407,6 +474,14 @@ impl QuackApplianceController {
                             let _ = session.send_text(&msg).await;
                         }
                     }
+                    LoopAction::Job(event) => match event {
+                        // Sounds readiness already has its own passive UI notification. Pushing a
+                        // second provider prompt can elicit a second spoken introduction.
+                        Ok(JobEvent::Ready(job)) if job.kind == "sounds.create" => {}
+                        Ok(event) => runtime.ctx.voice_inbox.push_job_event(event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
                     LoopAction::InboxWake => {
                         if !thinking_notified
                             && !speaking_notified
@@ -421,34 +496,68 @@ impl QuackApplianceController {
                         }
                     }
                     LoopAction::ToolDone(completed) => {
-                        if in_flight_tools.remove(&completed.call_id).is_none() {
+                        let tracked = in_flight_tools.remove(&completed.call_id).is_some();
+                        let late = completed.provider_turn != provider_turn;
+                        let presentation_id = completed.res.output["presentation"]["presentation_id"]
+                            .as_u64()
+                            .filter(|_| {
+                                completed.res.ok
+                                    && matches!(
+                                        completed.res.tool.as_str(),
+                                        "sounds.play" | "sounds.replay" | "sounds.different"
+                                    )
+                                    && completed.res.output["presentation"]["playing"] == true
+                            });
+                        if !tracked
+                            || (late && (next_input_complete || !heard.is_empty()
+                                || (!turn_complete_pending && audio_drain_rx.is_none())
+                                || completed.provider_turn.checked_add(1) != Some(provider_turn)))
+                        {
+                            if let Some(id) = presentation_id {
+                                runtime.ctx.sounds.stop_presentation(id);
+                                ui_dirty.mark();
+                            }
                             continue;
                         }
-                        timer.mark_tool_done();
-                        ui_dirty.mark();
-                        if completed.res.ok
-                            && matches!(
-                                completed.res.tool.as_str(),
-                                "sounds.play" | "sounds.replay" | "sounds.different"
-                            )
-                        {
-                            pending_sound = runtime
-                                .ctx
-                                .sounds
-                                .active()
-                                .filter(|s| s.playing)
-                                .map(|s| s.presentation_id);
-                            timer.mark_first_frame();
+                        if !late {
+                            timer.mark_tool_done();
                         }
-                        timer.trace.tools.push(ToolTraceEntry {
-                            tool: completed.res.tool.clone(),
-                            principal: CallerPrincipal::FamilyVoice.as_str().to_string(),
-                            started_ms: completed.started_ms,
-                            duration_ms: completed.res.duration_ms,
-                            ok: completed.res.ok,
-                            input_summary: completed.arguments,
-                            output_summary: completed.res.output.clone(),
-                        });
+                        ui_dirty.mark();
+                        if let Some(id) = presentation_id
+                            && runtime.ctx.sounds.active().is_some_and(|sound| sound.presentation_id == id)
+                        {
+                            if late {
+                                draining_sound = Some(id);
+                            } else {
+                                pending_sound = Some(id);
+                            }
+                            voice_sound = Some(id);
+                            if !late {
+                                timer.mark_first_frame();
+                            }
+                        }
+                        if completed.res.ok && completed.res.tool == "sounds.close" {
+                            sound_job = None;
+                        } else if completed.res.ok && completed.res.tool == "sounds.play"
+                            && completed.res.output["status"] == "cache_miss"
+                        {
+                            let lang = completed.arguments["lang"].as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| runtime.ctx.locale().ui_language);
+                            sound_job = PendingSoundJob::from_cache_miss(
+                                &completed.res.output,
+                                lang,
+                                runtime.ctx.settings.get().active_app,
+                            );
+                        } else if completed.res.ok && completed.res.tool == "sounds.create"
+                            && let Some(request) = sound_job.as_mut()
+                            && request.apply_creation_result(&completed.arguments, &completed.res.output)
+                        {
+                            sound_job = None;
+                        }
+                        if !late {
+                            timer.trace.tools.push(runtime.voice_tool_trace(&completed.res, completed.started_ms));
+                        }
                         if !cancel_bg.load(Ordering::Acquire)
                             && runtime.ctx.sessions.is_turn_current(turn_id)
                         {
@@ -481,19 +590,33 @@ impl QuackApplianceController {
                             runtime.ctx.sessions.set_resume_token(tok);
                         }
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
+                            if (!thinking_notified && !speaking_notified)
+                                || audio_drain_rx.is_some() || turn_complete_pending
+                            {
+                                sound_job = None;
+                            }
                             mark_setup_ready();
-                            heard.push_str(&delta);
-                            timer.trace.utterance_summary = Some(heard.clone());
-                            let _ = ui_tx.send(UiCommand::Heard(heard.clone()));
+                            append_live_caption(&mut heard, &delta);
+
+                            dialogue(DialogueUpdate::Heard(heard.clone()));
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
+                            if (!thinking_notified && !speaking_notified)
+                                || audio_drain_rx.is_some() || turn_complete_pending
+                            {
+                                sound_job = None;
+                            }
                             mark_setup_ready();
                             if let Some(transcript) = transcript {
-                                heard = transcript;
-                                timer.trace.utterance_summary = Some(heard.clone());
-                                let _ = ui_tx.send(UiCommand::Heard(heard.clone()));
+                                heard.clear();
+                                append_live_caption(&mut heard, &transcript);
+
+                                dialogue(DialogueUpdate::Heard(heard.clone()));
                             }
-                            if !thinking_notified && !speaking_notified {
+                            if audio_drain_rx.is_some() || turn_complete_pending {
+                                next_input_complete = true;
+                                timer.mark_end_of_speech();
+                            } else if !thinking_notified && !speaking_notified {
                                 thinking_notified = true;
                                 timer.mark_end_of_speech();
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
@@ -504,13 +627,16 @@ impl QuackApplianceController {
                             if !runtime.ctx.sessions.is_turn_current(turn_id) {
                                 continue;
                             }
-                            if !thinking_notified && !speaking_notified {
+                            if audio_drain_rx.is_some() || turn_complete_pending {
+                                next_input_complete = true;
+                                timer.mark_end_of_speech();
+                            } else if !thinking_notified && !speaking_notified {
                                 thinking_notified = true;
                                 timer.mark_end_of_speech();
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                             }
-                            answer.push_str(event.spoken_caption_delta().unwrap());
-                            let _ = ui_tx.send(UiCommand::Answer(answer.clone()));
+                            append_live_caption(&mut answer, event.spoken_caption_delta().unwrap());
+                            dialogue(DialogueUpdate::Answer(answer.clone()));
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
                             mark_setup_ready();
@@ -525,7 +651,19 @@ impl QuackApplianceController {
                             if let Some(handle) = audio_drain_task.take() {
                                 handle.abort();
                             }
-                            audio_drain_rx = None;
+                            let was_draining = audio_drain_rx.take().is_some();
+                            let was_waiting_for_tools = std::mem::take(&mut turn_complete_pending);
+                            if was_draining || was_waiting_for_tools {
+                                dialogue(DialogueUpdate::PlaybackSettled);
+                                next_input_complete = false;
+                                if let Some(stream) = stream_bg.lock().unwrap().take() {
+                                    stream.abort();
+                                }
+                                if let Some(id) = draining_sound.take() {
+                                    runtime.ctx.sounds.stop_presentation(id);
+                                    ui_dirty.mark();
+                                }
+                            }
                             timer.mark_first_audio();
                             if !speaking_notified {
                                 speaking_notified = true;
@@ -566,7 +704,21 @@ impl QuackApplianceController {
                             {
                                 continue;
                             }
-                            if !thinking_notified && !speaking_notified {
+                            // A repeated provider call ID cannot reopen the same effect,
+                            // change listening state, or provoke another response generation.
+                            match seen_tool_calls.accept(&call_id) {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(_) => {
+                                    outcome_ok = false;
+                                    break;
+                                }
+                            }
+                            if audio_drain_rx.is_some() || turn_complete_pending {
+                                sound_job = None;
+                                next_input_complete = true;
+                            } else if !thinking_notified && !speaking_notified {
+                                sound_job = None;
                                 thinking_notified = true;
                                 timer.mark_end_of_speech();
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
@@ -607,6 +759,7 @@ impl QuackApplianceController {
                                     .invoke(CallerPrincipal::FamilyVoice, &wire_name_bg, args_bg.clone())
                                     .await;
                                 let _ = tx_bg.send(CompletedToolCall {
+                                    provider_turn,
                                     call_id: call_id_bg,
                                     wire_name: wire_name_bg,
                                     started_ms,
@@ -638,6 +791,8 @@ impl QuackApplianceController {
                             // <1 ms, advance monotonic turn fencing, and keep the live WebSocket
                             // session open so Gemini answers the user's interruption seamlessly.
                             timer.mark_barge_in();
+                            turn_complete_pending = false;
+                            provider_turn = provider_turn.wrapping_add(1);
                             for (_, handle) in in_flight_tools.drain() {
                                 handle.abort();
                             }
@@ -650,10 +805,9 @@ impl QuackApplianceController {
                                 feeder.task.abort();
                             }
                             if let Some(st) = stream_bg.lock().unwrap().take() {
-                                let _ = st.flush();
                                 st.abort();
                             }
-                            timer.trace.reply_summary = (!answer.is_empty()).then(|| answer.clone());
+
                             runtime.ctx.traces.push(timer.finish("interrupted"));
                             turn_id = runtime.ctx.sessions.barge_in();
                             timer = ActiveTurnTimer::start(
@@ -667,14 +821,45 @@ impl QuackApplianceController {
                             speaking_notified = false;
                             restart_confirmation_requested = false;
                             pending_sound = None;
-                            let _ = ui_tx.send(UiCommand::Heard(String::new()));
-                            let _ = ui_tx.send(UiCommand::Answer(String::new()));
-                            let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                            draining_sound = None;
+                            sound_job = None;
+                            sound_boundary.store(0, Ordering::Release);
+                            if let Some(id) = voice_sound.take() {
+                                runtime.ctx.sounds.stop_presentation(id);
+                            }
+                            next_input_complete = false;
+                            dialogue(DialogueUpdate::Clear);
+                            let _ = core_tx.send(CoreEvent::QuackVoiceInterrupted);
                             ui_dirty.mark();
                         }
                         Ok(Some(VoiceEvent::TurnComplete)) => {
                             mark_setup_ready();
-                            if audio_feeder.is_some() || stream_bg.lock().unwrap().is_some() {
+                            provider_turn = provider_turn.wrapping_add(1);
+                            let playback_pending =
+                                audio_feeder.is_some() || stream_bg.lock().unwrap().is_some();
+
+                            runtime.ctx.traces.push(timer.finish("ok"));
+                            timer = ActiveTurnTimer::start(
+                                turn_id,
+                                runtime.ctx.sessions.current_presentation_id(),
+                            );
+                            timer.mark_ws_ready();
+                            let (heard, answer) =
+                                (std::mem::take(&mut heard), std::mem::take(&mut answer));
+                            if !heard.trim().is_empty() || !answer.trim().is_empty() {
+                                dialogue(DialogueUpdate::Complete {
+                                    heard,
+                                    answer,
+                                    playback_pending: playback_pending || audio_drain_rx.is_some(),
+                                });
+                            }
+                            next_input_complete = false;
+                            if audio_drain_rx.is_some() {
+                                draining_sound = pending_sound.take().or(draining_sound);
+                                continue;
+                            }
+                            if playback_pending {
+                                draining_sound = pending_sound.take();
                                 // Drain buffered playback asynchronously so `select!` stays 100%
                                 // responsive to barge-in (`Interrupted`) and `cancel` while the
                                 // tail of the spoken reply plays out.
@@ -698,75 +883,69 @@ impl QuackApplianceController {
                                 audio_drain_task = Some(handle);
                                 audio_drain_rx = Some(done_rx);
                             } else {
-                                // Silent/tool-only turn: complete immediately on the hot path.
-                                if cancel_bg.load(Ordering::Acquire)
-                                    || !runtime.ctx.sessions.is_turn_current(turn_id)
-                                {
-                                    break;
-                                }
-                                timer.trace.reply_summary =
-                                    (!answer.is_empty()).then(|| answer.clone());
-                                runtime.ctx.traces.push(timer.finish("ok"));
-                                timer = ActiveTurnTimer::start(
-                                    turn_id,
-                                    runtime.ctx.sessions.current_presentation_id(),
-                                );
-                                timer.mark_ws_ready();
-                                heard.clear();
-                                answer.clear();
-                                thinking_notified = false;
-                                speaking_notified = false;
-                                restart_confirmation_requested = false;
-                                if let Some(id) = pending_sound.take().filter(|id| {
-                                    runtime.ctx.sounds.active().is_some_and(|sound| {
-                                        sound.playing && sound.presentation_id == *id
-                                    })
-                                }) {
-                                    let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
-                                    sound_boundary.store(id, Ordering::Release);
-                                } else if !go_away_received {
-                                    let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
-                                }
-                                if go_away_received {
-                                    log::info!(
-                                        event = "quack_voice_go_away_rotate",
-                                        turn_id = turn_id;
-                                        "rotating Gemini Live session cleanly at idle boundary after GoAway"
-                                    );
-                                    break;
-                                }
-                                if in_flight_tools.is_empty()
-                                    && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
-                                        runtime.ctx.settings.get().focus_mode,
-                                        Some(turn_id),
-                                    )
-                                {
-                                    let _ = session.send_text(&msg).await;
-                                }
+                                draining_sound = pending_sound.take();
+                                turn_complete_pending = true;
                             }
                         }
                         Ok(None) => break,
-                        Ok(Some(VoiceEvent::Error(e))) => {
+                        Ok(Some(VoiceEvent::Error(_))) => {
                             outcome_ok = false;
-                            outcome_err = Some(e);
                             break;
                         }
                         Ok(Some(_)) => {}
-                        Err(e) => {
+                        Err(_) => {
                             if !cancel_bg.load(Ordering::Acquire) {
                                 outcome_ok = false;
-                                outcome_err = Some(e);
                             }
                             break;
                         }
                     },
                 }
+                if !thinking_notified && !speaking_notified
+                    && audio_drain_rx.is_none() && in_flight_tools.is_empty()
+                    && let Some(request) = sound_job.as_ref()
+                    && let Some(pack) = request.ready_pack(&runtime, turn_id)
+                    && let Some(id) = runtime.ctx.sessions
+                        .begin_presentation_if_current(request.presentation_id)
+                {
+                    let request = sound_job.take().unwrap();
+                    let parent = if request.original_app == "sounds" { "sounds" } else { "clock" };
+                    if let Ok(presentation) = runtime.ctx.sounds.play_pack_entry_with_options(
+                        id, pack, &request.lang, parent, true,
+                    ) {
+                        let settings = runtime.ctx.settings.get();
+                        if cancel_bg.load(Ordering::Acquire)
+                            || !runtime.ctx.sessions.can_surface_async_result(turn_id, id)
+                            || settings.focus_mode.is_quiet()
+                            || settings.active_app != request.original_app
+                        {
+                            runtime.ctx.sounds.stop_presentation(id);
+                        } else {
+                            voice_sound = Some(id);
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let _ = runtime.ctx.pack_index.mark_played(&presentation.pack_id, now);
+                            let _ = runtime.ctx.youtube.stop();
+                            let _ = runtime.ctx.settings.set_active_app("sounds");
+                            let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                            sound_boundary.store(id, Ordering::Release);
+                            ui_dirty.mark();
+                        }
+                    }
+                }
             }
 
             uplink_task.abort();
-            job_inbox_task.abort();
             for (_, handle) in in_flight_tools.drain() {
                 handle.abort();
+            }
+            if let Some(id) = pending_sound.or(draining_sound).or_else(|| {
+                cancel_bg.load(Ordering::Acquire).then_some(voice_sound).flatten()
+            }) {
+                runtime.ctx.sounds.stop_presentation(id);
+                ui_dirty.mark();
             }
             let preserve_idle = preserve_resume_bg.load(Ordering::Acquire);
             if runtime.ctx.sessions.is_turn_current(turn_id) {
@@ -790,7 +969,6 @@ impl QuackApplianceController {
                     f.task.abort();
                 }
                 if let Some(st) = stream_bg.lock().unwrap().take() {
-                    let _ = st.flush();
                     st.abort();
                 }
             } else {
@@ -814,9 +992,6 @@ impl QuackApplianceController {
                 );
             }
 
-            timer.trace.reply_summary = outcome_err
-                .clone()
-                .or_else(|| (!answer.is_empty()).then_some(answer));
             let status = if cancel_bg.load(Ordering::Acquire) && !preserve_idle {
                 "interrupted"
             } else if outcome_ok {
@@ -828,10 +1003,7 @@ impl QuackApplianceController {
             ui_dirty.mark();
             drop(activity);
             if !cancel_bg.load(Ordering::Acquire) && runtime.ctx.sessions.is_turn_current(turn_id) {
-                let _ = core_tx.send(CoreEvent::QuackVoiceDone {
-                    ok: outcome_ok,
-                    error: outcome_err,
-                });
+                let _ = core_tx.send(CoreEvent::QuackVoiceDone { ok: outcome_ok });
             }
         });
 
@@ -863,9 +1035,6 @@ impl QuackApplianceController {
             let turn_id = sessions.begin_turn();
             let presentation_id = sessions.current_presentation_id();
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
-            if !user_input.trim().is_empty() {
-                timer.trace.utterance_summary = Some(user_input.to_string());
-            }
 
             // Stream optional 16 kHz PCM16 audio fixture directly (zero Vosk reflex buffering).
             if let Some(pcm) = pcm_fixture {
@@ -885,6 +1054,7 @@ impl QuackApplianceController {
             let mut text_deltas = Vec::new();
             let mut audio_pcm24k_bytes = 0usize;
             let mut tool_calls = Vec::new();
+            let mut seen_tool_calls = VoiceToolCallIds::default();
             let mut stale_events_dropped = 0usize;
 
             loop {
@@ -902,14 +1072,11 @@ impl QuackApplianceController {
                     }
                     VoiceEvent::InputTranscript(s) => {
                         input_transcript.push_str(&s);
-                        if timer.trace.utterance_summary.is_none() && !input_transcript.is_empty() {
-                            timer.trace.utterance_summary = Some(input_transcript.clone());
-                        }
                     }
                     VoiceEvent::InputTranscriptComplete(transcript) => {
                         if let Some(transcript) = transcript {
                             input_transcript = transcript;
-                            timer.trace.utterance_summary = Some(input_transcript.clone());
+
                         }
                     }
                     VoiceEvent::OutputTranscript(s) => {
@@ -944,26 +1111,26 @@ impl QuackApplianceController {
                             stale_events_dropped += 1;
                             continue;
                         }
+                        match seen_tool_calls.accept(&call_id) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                let _ = session.close().await;
+                                return Err(error.to_owned());
+                            }
+                        }
                         timer.mark_tool_call();
                         let started_ms = timer.elapsed_ms();
                         remove_model_confirmation(&mut arguments);
                         let res = self
                             .runtime
-                            .invoke(CallerPrincipal::FamilyVoice, &name, arguments.clone())
+                            .invoke(CallerPrincipal::FamilyVoice, &name, arguments)
                             .await;
                         timer.mark_tool_done();
                         if res.tool == "sounds.play" && res.ok {
                             timer.mark_first_frame();
                         }
-                        timer.trace.tools.push(ToolTraceEntry {
-                            tool: res.tool.clone(),
-                            principal: CallerPrincipal::FamilyVoice.as_str().to_string(),
-                            started_ms,
-                            duration_ms: res.duration_ms,
-                            ok: res.ok,
-                            input_summary: arguments,
-                            output_summary: res.output.clone(),
-                        });
+                        timer.trace.tools.push(self.runtime.voice_tool_trace(&res, started_ms));
                         // Only deliver tool output back if this turn has not been superseded.
                         if sessions.is_turn_current(turn_id) {
                             session
@@ -992,21 +1159,12 @@ impl QuackApplianceController {
                         break;
                     }
                     VoiceEvent::Error(err_msg) => {
-                        timer.trace.reply_summary = Some(err_msg.clone());
                         self.runtime.ctx.traces.push(timer.finish("error"));
                         return Err(err_msg);
                     }
                 }
             }
 
-            let reply_summary = if !output_transcript.is_empty() {
-                Some(output_transcript.clone())
-            } else if !text_deltas.is_empty() {
-                Some(text_deltas.join(""))
-            } else {
-                None
-            };
-            timer.trace.reply_summary = reply_summary;
             let status = if interrupted { "interrupted" } else { "ok" };
             self.runtime.ctx.traces.push(timer.finish(status));
 
@@ -1030,16 +1188,24 @@ pub(super) async fn drain_voice_audio(
     player: &Player,
     cancel: &AtomicBool,
 ) {
-    let taken = stream.lock().unwrap().take();
-    if let Some(stream) = taken {
-        stream.finish();
-        let deadline = Instant::now() + stream.queued() + Duration::from_secs(2);
-        while player.is_active(stream.id()) {
+    // Keep the shared handle reachable by Stop and barge-in until playback retires.
+    let draining = stream.lock().unwrap().clone();
+    if let Some(draining) = draining {
+        draining.finish();
+        let deadline = Instant::now() + draining.queued() + Duration::from_secs(2);
+        while player.is_active(draining.id()) {
             if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-                stream.abort();
+                draining.abort();
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut current = stream.lock().unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &draining))
+        {
+            current.take();
         }
     }
 }

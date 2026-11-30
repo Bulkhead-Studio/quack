@@ -331,8 +331,8 @@ pub struct WakeWordCfg {
     pub model: String,
     /// Local stop words ("stop", plus language-matched built-ins like "basta" and any
     /// `<state_dir>/stopwords/` mWW `.json` or Rustpotter `.rpw` drop-ins), heard only while
-    /// ringing, thinking, speaking, or showing a due reminder: "" = auto-discover (falling back
-    /// to `alfred/stopword/` for characters without their own pack); "off" = none; else manifest
+    /// a timer or alarm rings: "" = auto-discover (including the standalone Stop model);
+    /// "off" = none; else manifest
     /// or `.rpw` paths separated by commas.
     pub stop_model: String,
     /// 0.0 = the manifest's.

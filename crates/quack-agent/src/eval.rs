@@ -359,9 +359,9 @@ pub fn default_golden_cases() -> Vec<GoldenCase> {
             confirmed: false,
             expected_tool: "character.list".into(),
             expected_args: json!({}),
-            expected_ok: true,
+            expected_ok: false,
             expected_status: None,
-            expected_error_code: None,
+            expected_error_code: Some("quack.policy.principal_denied".into()),
             max_latency_ms: 500,
             attach_silent_wav: false,
         },
@@ -372,9 +372,9 @@ pub fn default_golden_cases() -> Vec<GoldenCase> {
             confirmed: false,
             expected_tool: "character.set".into(),
             expected_args: json!({ "id": "alfred", "visible": true }),
-            expected_ok: true,
+            expected_ok: false,
             expected_status: None,
-            expected_error_code: None,
+            expected_error_code: Some("quack.policy.principal_denied".into()),
             max_latency_ms: 500,
             attach_silent_wav: false,
         },
@@ -385,9 +385,9 @@ pub fn default_golden_cases() -> Vec<GoldenCase> {
             confirmed: false,
             expected_tool: "character.set_enabled".into(),
             expected_args: json!({ "id": "alex", "enabled": false }),
-            expected_ok: true,
+            expected_ok: false,
             expected_status: None,
-            expected_error_code: None,
+            expected_error_code: Some("quack.policy.principal_denied".into()),
             max_latency_ms: 500,
             attach_silent_wav: false,
         },
@@ -981,9 +981,9 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             json!({ "action": "orientation", "orientation": "portrait" }),
             json!({ "mode": "portrait" }),
             "display.orientation_set",
-            true,
+            false,
             None,
-            None,
+            Some("quack.policy.principal_denied"),
             true,
         ),
         ab_case(
@@ -1207,9 +1207,9 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             json!({ "action": "list" }),
             json!({}),
             "character.list",
-            true,
+            false,
             None,
-            None,
+            Some("quack.policy.principal_denied"),
             true,
         ),
         ab_case(
@@ -1220,9 +1220,9 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             json!({ "action": "set", "id": "alfred", "visible": true }),
             json!({ "id": "alfred", "visible": true }),
             "character.set",
-            true,
+            false,
             None,
-            None,
+            Some("quack.policy.principal_denied"),
             true,
         ),
         // --- Jobs ---
@@ -1790,7 +1790,7 @@ mod tests {
         );
         assert!(report.policy_parity_ok);
         assert!(report.total >= 24);
-        assert_eq!(report.facade_metrics.tool_count, 20);
+        assert_eq!(report.facade_metrics.tool_count, 19);
         assert!(
             report.facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
             "facade schema {} > {}",

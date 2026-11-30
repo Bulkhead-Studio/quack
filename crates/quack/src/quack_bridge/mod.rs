@@ -36,7 +36,7 @@ use quack_agent::state::{
     SoundPackEntry,
 };
 use quack_agent::tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
-use quack_agent::trace::{ActiveTurnTimer, ToolTraceEntry};
+use quack_agent::trace::ActiveTurnTimer;
 use quack_agent::voice::{
     VoiceConnectOptions, VoiceEvent, VoiceSession, VoiceSessionConfig, connect_voice_session,
     voice_tool_definitions,

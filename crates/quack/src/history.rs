@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! What was said to the brain and what it answered, for the Conversazioni page: text only (never
-//! audio), on the device in `<state_dir>/conversations.json` (readable by
-//! the `home-companion` user only), the last 7 days or 50 exchanges, whichever is less. Settings → "Salva
-//! le conversazioni" off keeps nothing (and deletes the file). The brain keeps its own history
-//! regardless.
+//! Opt-in local history of finalized voice exchanges. Live partials stay in the conversation UI.
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
 
@@ -32,10 +31,88 @@ pub struct Exchange {
 #[derive(Debug, Default)]
 pub struct History {
     list: Vec<Exchange>,
-    path: Option<PathBuf>,
+    writer: Option<HistoryWriter>,
     keep: bool,
     /// The next exchange starts a new session ("Da capo").
     fresh: bool,
+}
+
+/// Persist only the latest bounded snapshot. A slow disk never queues additional copies or
+/// blocks a caption or touch. One writer orders saves, opt-outs and clears.
+#[derive(Debug)]
+struct HistoryWriter {
+    pending: Arc<Mutex<Option<(bool, Vec<Exchange>)>>>,
+    wake: Option<mpsc::SyncSender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HistoryWriter {
+    fn new(path: PathBuf, mut saved_keep: bool) -> Self {
+        let pending = Arc::new(Mutex::new(None));
+        let next = Arc::clone(&pending);
+        let (wake, rx) = mpsc::sync_channel(1);
+        let thread = std::thread::spawn(move || {
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let settings = crate::settings::Settings::in_dir(dir);
+            while rx.recv().is_ok() {
+                let snapshot = next.lock().unwrap().take();
+                let Some((keep, list)): Option<(bool, Vec<Exchange>)> = snapshot else {
+                    continue;
+                };
+                // Record opt-in before writing any text. On revocation always erase the
+                // existing file, even when saving the preference fails.
+                let consent = if keep == saved_keep {
+                    Ok(())
+                } else {
+                    settings
+                        .save_keep_conversations(keep)
+                        .inspect(|_| saved_keep = keep)
+                };
+                let result = if !keep || list.is_empty() {
+                    remove_file(&path).and(consent)
+                } else {
+                    consent.and_then(|_| {
+                        let bytes = serde_json::to_vec(&list).map_err(io::Error::other)?;
+                        quack_agent::backup::write_file_atomic_durable(&path, &bytes, 0o600)
+                    })
+                };
+                if let Err(err) = result {
+                    log::warn!("Conversation storage update failed ({:?})", err.kind());
+                }
+            }
+        });
+        Self {
+            pending,
+            wake: Some(wake),
+            thread: Some(thread),
+        }
+    }
+
+    fn submit(&self, keep: bool, list: &[Exchange]) {
+        *self.pending.lock().unwrap() = Some((keep, list.to_vec()));
+        if let Some(wake) = &self.wake {
+            // A full mailbox already guarantees the worker will read our replacement snapshot.
+            if matches!(wake.try_send(()), Err(mpsc::TrySendError::Disconnected(_))) {
+                log::warn!("Conversation storage worker stopped");
+            }
+        }
+    }
+}
+
+impl Drop for HistoryWriter {
+    fn drop(&mut self) {
+        self.wake.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn remove_file(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 impl History {
@@ -50,20 +127,26 @@ impl History {
     pub fn load(path: &Path, keep: bool, now: i64) -> History {
         let mut h = History {
             list: Vec::new(),
-            path: Some(path.to_path_buf()),
+            writer: Some(HistoryWriter::new(path.to_path_buf(), keep)),
             keep,
             fresh: false,
         };
         if keep {
             if let Ok(s) = std::fs::read_to_string(path) {
                 h.list = serde_json::from_str(&s).unwrap_or_else(|e| {
-                    log::warn!("{}: {e}: conversations ignored", path.display());
+                    log::warn!("Invalid conversation history at line {}", e.line());
                     Vec::new()
                 });
             }
             h.prune(now);
         } else {
-            let _ = std::fs::remove_file(path);
+            if let Err(err) = remove_file(path) {
+                log::warn!("Could not delete disabled history ({:?})", err.kind());
+            }
+        }
+        // Earlier versions used this fixed temporary path when writing a transcript.
+        if let Err(err) = remove_file(&path.with_extension("json.tmp")) {
+            log::warn!("Could not remove old history scratch ({:?})", err.kind());
         }
         h
     }
@@ -80,8 +163,9 @@ impl History {
     pub fn set_keep(&mut self, keep: bool) {
         self.keep = keep;
         if !keep {
-            self.clear();
+            self.list.clear();
         }
+        self.save();
     }
 
     pub fn push(&mut self, at: i64, brain: &str, said: &str, answer: &str) {
@@ -106,9 +190,7 @@ impl History {
 
     pub fn clear(&mut self) {
         self.list.clear();
-        if let Some(p) = &self.path {
-            let _ = std::fs::remove_file(p);
-        }
+        self.save();
     }
 
     fn prune(&mut self, now: i64) {
@@ -144,23 +226,8 @@ impl History {
     }
 
     fn save(&self) {
-        let Some(path) = &self.path else { return };
-        let r = (|| -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = path.with_extension("json.tmp");
-            let text = serde_json::to_string(&self.list).map_err(std::io::Error::other)?;
-            std::fs::write(&tmp, text)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-            }
-            std::fs::rename(&tmp, path)
-        })();
-        if let Err(e) = r {
-            log::warn!("{}: {e}: conversations not saved", path.display());
+        if let Some(writer) = &self.writer {
+            writer.submit(self.keep, &self.list);
         }
     }
 }
@@ -210,12 +277,31 @@ mod tests {
     }
 
     #[test]
+    fn revoking_history_discards_pending_writes_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.json");
+        let settings = crate::settings::Settings::in_dir(dir.path());
+        let mut h = History::load(&path, settings.keep_conversations(), 0);
+        h.set_keep(true);
+        for at in 0..50 {
+            h.push(at, "Quack", "sample question", "sample reply");
+        }
+        h.set_keep(false);
+        h.push(60, "Quack", "after opt-out", "reply");
+        assert!(h.exchanges().is_empty());
+        drop(h);
+        assert!(!settings.keep_conversations());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn nothing_kept_when_off() {
         let dir =
             std::env::temp_dir().join(format!("home-companion-history-{}", std::process::id()));
         let path = dir.join("conversations.json");
         let mut h = History::load(&path, true, 0);
         h.push(10, "HA", "hello", "hi");
+        drop(h); // Flush the ordered writer before simulating a process restart.
         assert!(path.exists());
         assert_eq!(History::load(&path, true, 20).exchanges().len(), 1);
         let h2 = History::load(&path, false, 20);

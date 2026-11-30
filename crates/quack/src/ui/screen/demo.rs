@@ -519,7 +519,6 @@ impl<S: Screen> Ui<S> {
             self.screen.set_mirror(true, &info.source, w, h);
             self.screen
                 .set_mirror_frame(crate::ui::mirror::placeholder(w, h));
-            self.screen.set_face(self.face());
             self.screen.set_mirror_freeze(d.mirror_at.unwrap_or(-1.0));
             // The bar over a landscape sender as it is in its first seconds; the tablet clean.
             self.screen.set_mirror_chrome(w == 1280);

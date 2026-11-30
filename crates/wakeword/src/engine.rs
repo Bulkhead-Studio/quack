@@ -956,7 +956,7 @@ mod tests {
     #[test]
     fn four_concurrent_slots_and_corrupt_slot_isolation() {
         let alfred = fixture_root().join("../../characters/alfred/wakeword/okay_alfred.json");
-        let stop = fixture_root().join("../../characters/alfred/stopword/stop.json");
+        let stop = fixture_root().join("../../wakewords/en/stop.json");
         let basta = fixture_root().join("../../characters/alfred/stopword/basta.json");
         let wav_path = fixture_root().join("fixtures/alfred/amy_okay_alfred.wav");
         if !alfred.is_file() || !stop.is_file() || !basta.is_file() || !wav_path.is_file() {

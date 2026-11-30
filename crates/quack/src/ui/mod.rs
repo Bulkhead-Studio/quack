@@ -553,6 +553,10 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_notice(&self, shown: bool, title: &str, text: &str, when: &str, later: &str);
     /// (kind, text): "sep", "user", "character".
     fn set_chat(&self, rows: &[(String, String)]);
+    /// Live user/character captions for the current session, separate from saved Conversations.
+    fn set_dialogue_thread(&self, rows: &[(String, String)]);
+    fn set_voice_thread_open(&self, open: bool);
+    fn set_voice_keep_reading(&self, keep: bool);
     fn set_timer_rows(&self, rows: &[TimerLineView]);
     /// Agent-owned timers, displayed alongside native timers but cancelled through Quack.
     fn set_quack_timer_rows(&self, rows: &[TimerLineView]);
@@ -618,7 +622,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     /// A touch on the mirroring page (its controls stay a while longer).
     fn on_mirror_poked(&self, f: impl Fn() + 'static);
     /// The character's face (the conversation bar over the mirrored video).
-    fn set_face(&self, face: Image);
     fn on_music_toggle(&self, f: impl Fn() + 'static);
     fn on_music_next(&self, f: impl Fn() + 'static);
     /// "Interrompi" on the mirroring page: the sender's session is closed.
@@ -1406,6 +1409,9 @@ macro_rules! impl_screen {
                     stop,
                     ok,
                     conversations,
+                    current_thread,
+                    read_thread,
+                    keep_reading,
                     music,
                     timers_alarms,
                     new_timer,
@@ -1422,6 +1428,7 @@ macro_rules! impl_screen {
                     later,
                     start_over,
                     clear,
+                    clear_conversations,
                     clear_question,
                     clear_text,
                     chat_empty,
@@ -1438,6 +1445,8 @@ macro_rules! impl_screen {
                     section_device,
                     brains,
                     save_conversations,
+                    save_conversations_help,
+                    chat_saving_off,
                     volume,
                     screen,
                     info,
@@ -1625,6 +1634,22 @@ macro_rules! impl_screen {
                     })
                     .collect();
                 $m::CompanionWindow::set_chat(self, model!(v))
+            }
+            fn set_dialogue_thread(&self, rows: &[(String, String)]) {
+                let v: Vec<$m::ChatRow> = rows
+                    .iter()
+                    .map(|(kind, text)| $m::ChatRow {
+                        kind: kind.into(),
+                        text: text.into(),
+                    })
+                    .collect();
+                $m::CompanionWindow::set_dialogue_thread(self, model!(v))
+            }
+            fn set_voice_thread_open(&self, open: bool) {
+                $m::CompanionWindow::set_voice_thread_open(self, open);
+            }
+            fn set_voice_keep_reading(&self, keep: bool) {
+                $m::CompanionWindow::set_voice_keep_reading(self, keep);
             }
             fn set_timer_rows(&self, rows: &[TimerLineView]) {
                 set_timer_model!($m, self, rows, get_timer_rows, set_timer_rows)
@@ -1869,9 +1894,6 @@ macro_rules! impl_screen {
             }
             fn on_mirror_poked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_mirror_poked(self, f)
-            }
-            fn set_face(&self, face: Image) {
-                $m::CompanionWindow::set_face(self, face)
             }
             fn on_music_toggle(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_music_toggle(self, f)

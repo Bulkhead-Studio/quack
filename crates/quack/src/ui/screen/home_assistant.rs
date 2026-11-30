@@ -259,10 +259,6 @@ impl<S: Screen> Ui<S> {
             .notice
             .as_ref()
             .and_then(|n| d.reminders.iter().find(|r| r.0 == n.id).map(|r| (n, r)));
-        let on = shown.is_some();
-        if self.notice_told.replace(on) != on {
-            self.send(UiEvent::Notice(on));
-        }
         match shown {
             Some((n, (_, title, text))) => {
                 let when = if n.when.is_empty() {

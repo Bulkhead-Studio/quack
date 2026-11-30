@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import runpy
 import shlex
 import shutil
 import socket
@@ -2627,6 +2628,12 @@ def run_workflows(
                 "09-voice-barge-in-stop",
                 barge_res["closed"] is True and not barge_snap.get("voice_error_visible", False),
                 f"closed={barge_res['closed']} error_visible={barge_snap.get('voice_error_visible')}",
+            )
+
+            conversation_checks = runpy.run_path(str(Path(__file__).with_name("quack-e2e-voice.py")))
+            conversation_checks["run_conversation_checks"](
+                client, dispatch, check, grab, record_clip,
+                negative_control=feature_negative_control, verify_history=not unit01,
             )
 
             run_volume_hud_checks(client, check, grab, record_clip)

@@ -436,6 +436,12 @@ if [ -d "$HERE/opt/wakewords" ]; then
         put "$HERE/opt/wakewords/$file" "$PREFIX/wakewords/$file" 0644
     done
 fi
+if [ -d "$HERE/opt/stopwords" ]; then
+    run install -d -m 0755 "$PREFIX/stopwords"
+    for file in stop.json stop.tflite LICENSE-stop; do
+        put "$HERE/opt/stopwords/$file" "$PREFIX/stopwords/$file" 0644
+    done
+fi
 if [ ! -e /opt/home-companion ] && [ ! -L /opt/home-companion ]; then
     run ln -s "$PREFIX" /opt/home-companion
 fi

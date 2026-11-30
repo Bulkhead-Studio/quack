@@ -450,7 +450,9 @@ impl EnhancedPlugin for QuackPolicyPlugin {
                         | "events.recent"
                         | "events.moment_action"
                 ));
-        if denied_for_principal {
+        let retired_voice_control = principal == CallerPrincipal::FamilyVoice
+            && (tool_name.starts_with("character.") || tool_name == "display.orientation_set");
+        if denied_for_principal || retired_voice_control {
             self.traces.record_policy_denial();
             return Err(AdkError::new(
                 ErrorComponent::Guardrail,

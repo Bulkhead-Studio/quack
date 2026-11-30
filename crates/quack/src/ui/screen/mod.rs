@@ -9,7 +9,7 @@
 //! made generic over [`Screen`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
@@ -28,7 +28,7 @@ use super::house::{self, Dnd, HouseCards};
 use super::light::{Auto, Curve};
 use super::{AlarmLineView, MusicView, Screen, SettingsView, TimerLineView};
 use crate::alarms::Alarm;
-use crate::core::{CoreEvent, MirrorInfo, Phase, UiCommand, UiEvent};
+use crate::core::{CoreEvent, DialogueUpdate, MirrorInfo, Phase, UiCommand, UiEvent};
 use crate::ha::hub::{HubCmd, HubMsg};
 use crate::ha::weather::Weather;
 use crate::history::History;
@@ -93,8 +93,6 @@ pub const COUNTDOWN: u64 = 3;
 pub const SHOT_SHOWN: Duration = Duration::from_secs(4);
 /// The "Annulla" chip after a timer or an alarm is removed.
 pub const UNDO: Duration = Duration::from_secs(5);
-/// The last long answer stays as a card this long.
-pub const ANSWER_CARD: Duration = Duration::from_secs(5 * 60);
 /// The next alarm shows at night if it rings within this many minutes.
 pub const NIGHT_ALARM_MINUTES: u32 = 12 * 60;
 /// The character at night without a pose of its own: its idle pose this bright on the
@@ -218,7 +216,86 @@ pub const NOTICE_BRIGHT: Duration = Duration::from_secs(60);
 pub const NOTICE_AGAIN: Duration = Duration::from_secs(15);
 pub const NOTICE_AGAIN_FOR: Duration = Duration::from_secs(5 * 60);
 pub const NOTICE_AGAIN_LATER: Duration = Duration::from_secs(3 * 60);
-/// "In 10 min".
+
+const LIVE_DIALOGUE_EXCHANGES: usize = 8;
+
+#[derive(Default)]
+struct LiveDialogue {
+    session_id: Option<u64>,
+    heard: String,
+    answer: String,
+    finalized: VecDeque<(String, String)>,
+    playing_finalized: bool,
+}
+
+impl LiveDialogue {
+    fn clear_caption(&mut self) {
+        self.heard.clear();
+        self.answer.clear();
+        self.playing_finalized = false;
+    }
+
+    fn update(&mut self, session_id: u64, update: DialogueUpdate) -> Option<(String, String)> {
+        if update == DialogueUpdate::Start {
+            *self = Self {
+                session_id: Some(session_id),
+                ..Self::default()
+            };
+            return None;
+        }
+        if self.session_id != Some(session_id) {
+            return None;
+        }
+        match update {
+            DialogueUpdate::Heard(text) => {
+                self.playing_finalized = false;
+                self.heard = text;
+            }
+            DialogueUpdate::Answer(text) => {
+                self.playing_finalized = false;
+                self.answer = text;
+            }
+            DialogueUpdate::PlaybackSettled => self.playing_finalized = false,
+            DialogueUpdate::Clear => self.clear_caption(),
+            DialogueUpdate::Complete { heard, answer, playback_pending } => {
+                self.clear_caption();
+                if !heard.trim().is_empty() || !answer.trim().is_empty() {
+                    if self.finalized.len() == LIVE_DIALOGUE_EXCHANGES {
+                        self.finalized.pop_front();
+                    }
+                    self.finalized.push_back((heard.clone(), answer.clone()));
+                    self.playing_finalized = playback_pending;
+                    return Some((heard, answer));
+                }
+            }
+            DialogueUpdate::Start => unreachable!(),
+        }
+        None
+    }
+
+    fn caption(&self) -> (&str, &str) {
+        if self.playing_finalized && let Some((heard, answer)) = self.finalized.back() {
+            return (heard, answer);
+        }
+        (&self.heard, &self.answer)
+    }
+
+    fn end(&mut self) {
+        self.session_id = None;
+        self.clear_caption();
+    }
+
+    fn rows(&self) -> Vec<(String, String)> {
+        self.finalized
+            .iter()
+            .map(|(heard, answer)| (heard, answer))
+            .chain(std::iter::once((&self.heard, &self.answer)))
+            .flat_map(|(heard, answer)| [("user", heard), ("character", answer)])
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(role, text)| (role.to_owned(), text.trim().to_owned()))
+            .collect()
+    }
+}
 
 /// What the desk shows besides the core's phase.
 #[derive(Default)]
@@ -229,10 +306,7 @@ struct Desk {
     timers: Vec<TimerView>,
     alarms: Vec<Alarm>,
     undo: Option<Undo>,
-    /// The sentence heard in the conversation going on, and the answer.
-    heard: String,
-    answer: String,
-    last_answer: Option<(String, Instant)>,
+    dialogue: LiveDialogue,
     /// When a page was last touched (a page left alone goes home).
     touched: Option<Instant>,
     night: (bool, u32, u32),
@@ -284,8 +358,6 @@ pub struct Ui<S: Screen> {
     night_pose: RefCell<Option<Image>>,
     /// The memory of the start-up animation given back once (give_back_memory).
     trimmed: Cell<bool>,
-    /// The core knows a reminder is full screen (UiEvent::Notice, for the stop word).
-    notice_told: Cell<bool>,
     view: Cell<Phase>,
     core: Sender<CoreEvent>,
     motion: RefCell<Motion>,
@@ -517,7 +589,6 @@ impl<S: Screen> Ui<S> {
             poses: RefCell::default(),
             night_pose: RefCell::new(None),
             trimmed: Cell::new(false),
-            notice_told: Cell::new(false),
             view: Cell::new(Phase::Offline),
             core,
             motion: RefCell::new(motion),
@@ -709,8 +780,11 @@ impl<S: Screen> Ui<S> {
                 m.awake.end_sleep();
             }
         }
-        if !p.in_conversation() {
-            self.end_exchange();
+        if prev.in_conversation() && !p.in_conversation() {
+            let mut desk = self.desk.borrow_mut();
+            desk.dialogue.end();
+            drop(desk);
+            self.project_dialogue();
         }
         {
             let mut d = self.desk.borrow_mut();
@@ -783,13 +857,7 @@ impl<S: Screen> Ui<S> {
         self.character.name.clone()
     }
 
-    /// The answer being spoken does not fit the conversation bar over Home Assistant's view.
-    pub fn long_answer(&self) -> bool {
-        self.desk.borrow().answer.chars().count() > BAR_ANSWER
-    }
-
-    /// The character's face: a square around the mouth of the idle pose (the swipe chip, the
-    /// conversation bar).
+    /// The character's face: a square around the mouth of the idle pose for the swipe chip.
     pub fn face(&self) -> Image {
         let c = &self.character;
         let (path, _) = c.pose(State::Idle);
@@ -1222,6 +1290,27 @@ impl<S: Screen> Ui<S> {
         self.screen.set_mirror_frame(img);
     }
 
+    fn project_dialogue(&self) {
+        let desk = self.desk.borrow();
+        let (heard, answer) = desk.dialogue.caption();
+        self.screen.set_heard(heard);
+        self.screen.set_answer(answer);
+        self.screen.set_dialogue_thread(&desk.dialogue.rows());
+    }
+
+    fn close_dialogue_thread(&self) {
+        self.screen.set_voice_keep_reading(false);
+        self.screen.set_voice_thread_open(false);
+    }
+
+    fn clear_dialogue(&self) {
+        let mut desk = self.desk.borrow_mut();
+        desk.dialogue = LiveDialogue::default();
+        drop(desk);
+        self.close_dialogue_thread();
+        self.project_dialogue();
+    }
+
     pub fn apply(&self, cmd: UiCommand) {
         if self.opts.demo.is_some() && !matches!(cmd, UiCommand::Screenshot(_)) {
             return;
@@ -1229,25 +1318,24 @@ impl<S: Screen> Ui<S> {
         match cmd {
             UiCommand::View(p) => self.show(p),
             UiCommand::QuackRestartRequested => self.screen.request_quack_restart(),
-            UiCommand::Heard(s) => {
-                if !s.trim().is_empty() {
-                    self.desk.borrow_mut().heard = s.clone();
+            UiCommand::Dialogue { session_id, update } => {
+                let started = update == DialogueUpdate::Start;
+                let mut desk = self.desk.borrow_mut();
+                if !started && desk.dialogue.session_id != Some(session_id) {
+                    return;
                 }
-                self.screen.set_heard(&s);
-            }
-            UiCommand::Answer(s) => {
-                self.screen.set_answer(&s);
-                self.desk.borrow_mut().answer = s.clone();
-                if !s.trim().is_empty() {
-                    let heard = std::mem::take(&mut self.desk.borrow_mut().heard);
+                let finalized = desk.dialogue.update(session_id, update);
+                drop(desk);
+                if started {
+                    self.close_dialogue_thread();
+                }
+                if let Some((heard, answer)) = finalized {
                     self.history
                         .borrow_mut()
-                        .push(now_unix() as i64, BRAIN, &heard, &s);
-                    if s.chars().count() > cards::LONG_ANSWER {
-                        self.desk.borrow_mut().last_answer = Some((s, Instant::now()));
-                    }
+                        .push(now_unix() as i64, BRAIN, &heard, &answer);
                     self.refresh_chat();
                 }
+                self.project_dialogue();
             }
             UiCommand::Timers(rows) => {
                 self.desk.borrow_mut().timers = rows;
@@ -1316,10 +1404,6 @@ impl<S: Screen> Ui<S> {
                 if !self.opts.quack_managed_character {
                     self.set_dnd(until);
                 }
-            }
-            UiCommand::NoticeStop => {
-                log::info!(event = "reminder_notice"; "reminder: stop word, as its OK");
-                self.notice_done(false);
             }
             UiCommand::StopWordEnabled(on) => {
                 self.screen.set_stop_word_enabled(on);
@@ -1423,7 +1507,6 @@ impl<S: Screen> Ui<S> {
                 log::info!(event = "mirror"; "mirroring {} {}x{}", i.source, i.width, i.height);
                 if !was {
                     self.desk.borrow_mut().mirror_back = super::mirror::back_page(&page);
-                    self.screen.set_face(self.face());
                     self.screen.set_control_open(false);
                     if super::webview::visible() {
                         super::webview::request_home();
@@ -1578,16 +1661,6 @@ impl<S: Screen> Ui<S> {
             .is_some_and(|n| now.duration_since(n.sounded) < NOTICE_BRIGHT);
         if bright {
             self.motion.borrow_mut().awake.wake(now);
-        }
-        let expired = self
-            .desk
-            .borrow()
-            .last_answer
-            .as_ref()
-            .is_some_and(|(_, t)| now.duration_since(*t) >= ANSWER_CARD);
-        if expired {
-            self.desk.borrow_mut().last_answer = None;
-            self.refresh_home();
         }
     }
 }

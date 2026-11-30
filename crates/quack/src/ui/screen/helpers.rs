@@ -220,10 +220,8 @@ pub(super) fn character_state(screen: &str) -> State {
     }
 }
 
-/// An answer longer than this leaves the bar over Home Assistant's view for Alfred's layout.
-pub(super) const BAR_ANSWER: usize = 70;
-/// Who answers (one brain for now: Home Assistant's Assist pipeline).
-pub(super) const BRAIN: &str = "Home Assistant";
+/// Attribution for locally saved Quack conversations.
+pub(super) const BRAIN: &str = "Quack";
 /// "Now" in demo mode: 2026-11-03 14:25 UTC (tools/shoot-golden.sh runs with TZ=UTC).
 pub(super) const DEMO_NOW: f64 = 1_793_715_900.0;
 /// The demo conversation's second session (seconds after the first).

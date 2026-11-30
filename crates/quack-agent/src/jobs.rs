@@ -64,6 +64,11 @@ pub struct JobRecord {
     pub updated_at_ms: u64,
 }
 
+/// Creator pack work is visible to its maintainer and stays off household surfaces.
+pub fn household_job(kind: &str) -> bool {
+    kind != "character.create"
+}
+
 /// Broadcast lifecycle event emitted whenever a job transitions state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum JobEvent {
@@ -236,9 +241,13 @@ impl JobRegistry {
 
     /// Signal cancellation for a queued or running job. Refuses already-terminal jobs cleanly.
     pub fn cancel(&self, job_id: &str) -> Result<JobRecord, String> {
+        self.cancel_visible(job_id, true)
+    }
+
+    pub fn cancel_visible(&self, job_id: &str, include_creator: bool) -> Result<JobRecord, String> {
         let record = {
             let mut map = self.entries.lock().unwrap();
-            let Some(entry) = map.get_mut(job_id) else {
+            let Some(entry) = map.get_mut(job_id).filter(|e| include_creator || household_job(&e.record.kind)) else {
                 return Err(format!("job '{job_id}' not found"));
             };
             if entry.record.status.is_terminal() {
@@ -280,6 +289,15 @@ impl JobRegistry {
         status_filter: Option<JobStatus>,
         kind_filter: Option<&str>,
     ) -> JobListResponse {
+        self.list_visible(status_filter, kind_filter, true)
+    }
+
+    pub fn list_visible(
+        &self,
+        status_filter: Option<JobStatus>,
+        kind_filter: Option<&str>,
+        include_creator: bool,
+    ) -> JobListResponse {
         let map = self.entries.lock().unwrap();
         let mut active_count = 0usize;
         let mut ready_count = 0usize;
@@ -287,6 +305,9 @@ impl JobRegistry {
 
         for entry in map.values() {
             let rec = &entry.record;
+            if !include_creator && !household_job(&rec.kind) {
+                continue;
+            }
             if rec.status.is_active() {
                 active_count += 1;
             } else if rec.status == JobStatus::Ready {
@@ -325,7 +346,7 @@ impl JobRegistry {
 
     /// Compact summary lines for injecting into the live device prompt.
     pub fn prompt_summaries(&self, limit: usize) -> Vec<String> {
-        let resp = self.list(None, None);
+        let resp = self.list_visible(None, None, false);
         resp.jobs
             .into_iter()
             .take(limit)

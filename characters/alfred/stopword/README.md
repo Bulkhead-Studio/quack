@@ -3,15 +3,14 @@
 
 # Alfred's stop words: "basta" and "stop"
 
-microWakeWord v2 models (int8, streaming) that the body runs **only while Alfred thinks (a wrong transcript
-on the screen), speaks, rings or makes an announcement** (`[wake_word] stop_model`; by default every `*.json` here, and any of them stops). A detection works
-as the Stop button. Because they listen only a few minutes a day, the operating points favour recall over a very
+Optional microWakeWord v2 models for ringing timers and alarms. The standalone
+[English Stop](https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop) also works without a character kit. Because they listen only a few minutes a day, the operating points favour recall over a very
 low false-accept rate. Trained and measured on the DGX Spark, 2026-11-05/06; the full curves (every sliding window
 1-10 and cutoff 0.30-0.99) are in `curves/*.csv`.
 
 | Model | What | Window / cutoff | Recall clean / noisy | False accepts per hour: Italian speech / English party / Alfred's voice |
 |---|---|---|---|---|
-| `stop.*` | ESPHome's official "Stop" (Kevin Ahrendt), unmodified, recalibrated | 10 / 0.80 | 0.71 / 0.58 | 1.92 / 0.27 / 0.95 |
+| [`stop.*`](https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop) | Kevin Ahrendt's "Stop", with Quack calibration | 10 / 0.80 | 0.71 / 0.58 | 1.92 / 0.27 / 0.95 |
 | `stop_alfred.*` | trained here (stop3) | 10 / 0.89 | 0.68 / 0.57 | 1.92 / 0 / 0 |
 | `basta.*` | trained here (basta2) | 2 / 0.90 | 0.49 / 0.31 | 4.81 / 0.13 / 0.95 |
 
@@ -42,8 +41,7 @@ models fired by mistake. No household data: only synthetic voices and public dat
 
 ## Licences
 
-- `stop.tflite` / `stop.json`: Apache-2.0 (ESPHome / Kevin Ahrendt), see `LICENSE-stop`; the manifest's window and
-  cutoff are changed.
+- The standalone [English Stop](https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop) carries its own Apache-2.0 license.
 - `basta.*`, `stop_alfred.*`, the curves: CC0 like the rest of Alfred, **but check before any redistribution**:
   some Piper voices used for training come from datasets for non-commercial use only (e.g. `en_US-lessac`), the MIT
   impulse responses are for research use, AudioSet and FMA clips have mixed licences, LibriTTS-R and MLS are

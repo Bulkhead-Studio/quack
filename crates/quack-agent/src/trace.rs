@@ -5,8 +5,8 @@
 //!
 //! Records timing milestones (`wake_ms`, `ws_ready_ms`, `end_of_speech_ms`,
 //! `tool_call_ms`, `tool_done_ms`, `first_frame_ms`, `first_audio_ms`, `barge_in_ms`),
-//! structured tool I/O summaries, and audio/transport counters without persisting
-//! raw family audio long-term.
+//! tool names, outcomes, and audio/transport counters. Speech and tool payloads
+//! stay outside diagnostics.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -15,7 +15,6 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// Summary of one tool call inside a turn trace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,8 +24,6 @@ pub struct ToolTraceEntry {
     pub started_ms: u64,
     pub duration_ms: u64,
     pub ok: bool,
-    pub input_summary: Value,
-    pub output_summary: Value,
 }
 
 /// Structured monotonic per-turn trace record.
@@ -36,8 +33,6 @@ pub struct TurnTrace {
     pub presentation_id: u64,
     pub started_at: DateTime<Utc>,
     pub language_hint: Option<String>,
-    pub utterance_summary: Option<String>,
-    pub reply_summary: Option<String>,
     pub wake_ms: Option<u64>,
     pub ws_ready_ms: Option<u64>,
     pub end_of_speech_ms: Option<u64>,
@@ -85,8 +80,6 @@ impl ActiveTurnTimer {
                 presentation_id,
                 started_at: Utc::now(),
                 language_hint: None,
-                utterance_summary: None,
-                reply_summary: None,
                 wake_ms: Some(0),
                 ws_ready_ms: None,
                 end_of_speech_ms: None,
