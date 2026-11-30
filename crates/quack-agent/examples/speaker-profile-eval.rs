@@ -84,7 +84,9 @@ impl Counts {
 #[derive(Default, Serialize)]
 struct Phase {
     readers: usize,
+    eligible_seed_embeddings: usize,
     promoted_after_three: usize,
+    enrollment_misses: usize,
     mixed_profiles: usize,
     member_probes: Counts,
     nonmember_probes: Counts,
@@ -183,7 +185,12 @@ fn evaluate(
             for reader in group {
                 id += 1;
                 let embedding = decode(&reader.clips[clip].embedding)?;
-                store.observe(id, embedding.as_ref(), now)?;
+                // Each reader consents on their first request. A rejected seed
+                // is an enrollment miss, so later requests cannot recreate it.
+                let consented_seed = clip == 0;
+                phase.eligible_seed_embeddings +=
+                    usize::from(consented_seed && embedding.is_some());
+                store.observe(id, embedding.as_ref(), now, consented_seed)?;
             }
         }
         let owners = enrolled_owners(&path, group)?;
@@ -211,6 +218,7 @@ fn evaluate(
                 .record(embedding.as_ref(), &store, None, &owners);
         }
     }
+    phase.enrollment_misses = phase.readers - phase.promoted_after_three;
     Ok(phase)
 }
 

@@ -191,13 +191,16 @@ impl SpeakerProfiles {
         self.established_match(best?, runner)
     }
 
-    /// Call once per ordinary request with a fresh monotonic ID. Absence, ambiguity,
-    /// stale request IDs and the request that completes a promotion all resolve to None.
+    /// Call once per request with a fresh monotonic ID. Only the request carrying
+    /// explicit speaker consent may seed a candidate. Later ordinary requests
+    /// may confirm an existing candidate. Absence, ambiguity, stale request IDs
+    /// and the request that completes a promotion all resolve to None.
     pub fn observe(
         &mut self,
         request_id: u64,
         embedding: Option<&SpeakerEmbedding>,
         now: Instant,
+        allow_seed: bool,
     ) -> Result<Option<SpeakerProfileId>, SpeakerProfileError> {
         if self.write_failed {
             return Err(SpeakerProfileError::InvalidState);
@@ -231,7 +234,7 @@ impl SpeakerProfiles {
                 return Ok(None);
             }
         }
-        if self.profiles.len() < MAX_PROFILES && self.pending.len() < MAX_PENDING {
+        if allow_seed && self.profiles.len() < MAX_PROFILES && self.pending.len() < MAX_PENDING {
             self.pending.push(Candidate {
                 started: now,
                 samples: vec![embedding.clone()],
@@ -391,7 +394,16 @@ mod tests {
         sample: Option<&SpeakerEmbedding>,
         now: Instant,
     ) -> Option<SpeakerProfileId> {
-        store.observe(id, sample, now).unwrap()
+        store.observe(id, sample, now, false).unwrap()
+    }
+
+    fn seed(
+        store: &mut SpeakerProfiles,
+        id: u64,
+        sample: &SpeakerEmbedding,
+        now: Instant,
+    ) -> Option<SpeakerProfileId> {
+        store.observe(id, Some(sample), now, true).unwrap()
     }
 
     fn promote(
@@ -401,11 +413,12 @@ mod tests {
         y: f32,
         now: Instant,
     ) -> SpeakerProfileId {
-        for (offset, variation) in [0.0, 0.02, -0.02].into_iter().enumerate() {
+        assert_eq!(seed(store, first, &voice(x, y, 0.0), now), None);
+        for (offset, variation) in [0.02, -0.02].into_iter().enumerate() {
             assert_eq!(
                 observe(
                     store,
-                    first + offset as u64,
+                    first + 1 + offset as u64,
                     Some(&voice(x, y, variation)),
                     now
                 ),
@@ -416,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn promotes_passively_then_recognizes_after_reopen() {
+    fn consented_seed_then_two_ordinary_requests_promote_and_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profiles.json");
         let mut store = SpeakerProfiles::open(&path).unwrap();
@@ -471,7 +484,7 @@ mod tests {
         let mut store = SpeakerProfiles::open(&path).unwrap();
         let now = Instant::now();
         let sample = voice(1.0, 0.0, 0.0);
-        assert_eq!(observe(&mut store, 2, Some(&sample), now), None);
+        assert_eq!(seed(&mut store, 2, &sample, now), None);
         assert_eq!(
             observe(&mut store, 2, Some(&voice(1.0, 0.0, 0.01)), now),
             None
@@ -494,8 +507,25 @@ mod tests {
             ),
             None
         );
+        assert!(store.pending.is_empty());
+        assert!(!path.exists());
+        assert_eq!(seed(&mut store, 6, &sample, now + QUARANTINE_TTL), None);
         assert_eq!(store.pending.len(), 1);
         assert_eq!(store.pending[0].samples.len(), 1);
+    }
+
+    #[test]
+    fn one_hundred_ordinary_guest_requests_cannot_seed_or_promote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = SpeakerProfiles::open(&path).unwrap();
+        let now = Instant::now();
+        for id in 1..=100 {
+            let guest = voice(1.0, 0.0, 0.0001 * id as f32);
+            assert_eq!(observe(&mut store, id, Some(&guest), now), None);
+            assert_eq!(store.identify(&guest), None);
+            assert!(store.pending.is_empty());
+        }
         assert!(!path.exists());
     }
 
@@ -514,7 +544,7 @@ mod tests {
         .iter()
         .enumerate()
         {
-            assert_eq!(observe(&mut store, request as u64, Some(sample), now), None);
+            assert_eq!(seed(&mut store, request as u64, sample, now), None);
         }
         assert_eq!(store.pending.len(), 2);
         assert!(
@@ -540,7 +570,7 @@ mod tests {
         };
         for index in 0..MAX_PENDING + 1 {
             assert_eq!(
-                observe(&mut store, index as u64, Some(&sample(index, 0.0)), now),
+                seed(&mut store, index as u64, &sample(index, 0.0), now),
                 None
             );
         }
@@ -557,7 +587,7 @@ mod tests {
         }
         assert_eq!(store.profiles.len(), MAX_PROFILES);
         assert_eq!(
-            observe(&mut store, request, Some(&sample(MAX_PENDING, 0.0)), now),
+            seed(&mut store, request, &sample(MAX_PENDING, 0.0), now),
             None
         );
         assert!(store.pending.is_empty());
@@ -577,20 +607,21 @@ mod tests {
         let moved_path = dir.path().join("displaced.json");
         fs::rename(&path, &moved_path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert_eq!(
-            observe(&mut store, 5, Some(&voice(0.0, 1.0, 0.01)), now),
-            None
-        );
+        assert_eq!(seed(&mut store, 5, &voice(0.0, 1.0, 0.01), now), None);
         assert_eq!(
             observe(&mut store, 6, Some(&voice(0.0, 1.0, 0.02)), now),
             None
         );
         assert!(
             store
-                .observe(7, Some(&voice(0.0, 1.0, -0.02)), now)
+                .observe(7, Some(&voice(0.0, 1.0, -0.02)), now, false)
                 .is_err()
         );
-        assert!(store.observe(8, Some(&voice(1.0, 0.0, 0.0)), now).is_err());
+        assert!(
+            store
+                .observe(8, Some(&voice(1.0, 0.0, 0.0)), now, false)
+                .is_err()
+        );
     }
 
     #[test]
@@ -601,7 +632,7 @@ mod tests {
         let now = Instant::now();
         let sample = voice(1.0, 0.0, 0.0);
 
-        assert_eq!(observe(&mut store, 1, Some(&sample), now), None);
+        assert_eq!(seed(&mut store, 1, &sample, now), None);
         assert_eq!(store.identify(&sample), None);
         assert_eq!(store.pending[0].samples.len(), 1);
         assert_eq!(
