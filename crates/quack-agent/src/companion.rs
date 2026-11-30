@@ -91,10 +91,6 @@ const ALLOWED_COMPANION_TOOLS: &[&str] = &[
     "focus.get",
     "focus.set",
     "display.orientation_get",
-    "display.orientation_set",
-    "character.list",
-    "character.set",
-    "character.set_enabled",
     "sounds.search",
     "sounds.play",
     "sounds.pin",
@@ -1748,7 +1744,6 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
         device_status,
         settings,
         focus,
-        characters,
         screensaver,
         timers,
         music,
@@ -1757,7 +1752,6 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
         rt.invoke(CallerPrincipal::TouchUi, "device.status", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "settings.get", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "focus.get", json!({})),
-        rt.invoke(CallerPrincipal::TouchUi, "character.list", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "screensaver.status", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "timer.list", json!({})),
         rt.invoke(CallerPrincipal::TouchUi, "music.status", json!({})),
@@ -1780,7 +1774,6 @@ async fn handle_get_state(state: &Arc<CompanionState>) -> HttpResponse {
             "device": device_status.output,
             "settings": settings.output,
             "focus": focus.output,
-            "characters": characters.output,
             "screensaver": screensaver.output,
             "timers": timers.output,
             "music": music.output,
@@ -4236,7 +4229,17 @@ mod tests {
         let tok = pair_via_qr(&handle, &client).await;
         let auth_hdr = format!("Bearer {tok}");
 
-        for blocked in ["agent.turn", "home.set", "qa.screenshot", "device.diagnostics"] {
+        for blocked in [
+            "agent.turn",
+            "home.set",
+            "qa.screenshot",
+            "device.diagnostics",
+            "character.list",
+            "character.set",
+            "character.set_enabled",
+            "character.create",
+            "display.orientation_set",
+        ] {
             let r = client
                 .post(format!("{base}/api/tool"))
                 .header("Authorization", &auth_hdr)
@@ -4246,6 +4249,33 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status().as_u16(), 403, "{blocked} must be forbidden");
         }
+
+        let state: Value = client
+            .get(format!("{base}/api/state"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(state["settings"]["settings"]["volume"].is_number());
+        assert!(state.get("characters").is_none());
+        assert!(state["device"].get("active_character_id").is_none());
+        assert!(
+            state["settings"]["settings"]
+                .get("character_visible")
+                .is_none()
+        );
+
+        let legacy_patch = client
+            .post(format!("{base}/api/tool"))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({"tool": "settings.patch", "args": {"character_visible": true}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy_patch.status().as_u16(), 400);
 
         let r_get = client
             .post(format!("{base}/api/tool"))

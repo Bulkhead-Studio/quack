@@ -658,6 +658,27 @@ fn default_true() -> bool {
     true
 }
 
+// Installation settings and legacy pack controls remain available to maintenance tools.
+pub(crate) const MAINTENANCE_SETTINGS: &[&str] = &[
+    "active_character_id",
+    "lead_character_id",
+    "disabled_characters",
+    "character_visible",
+    "presence_auto_sync",
+    "custom_family_group",
+    "character_order",
+    "character_order_move",
+    "character_heights_cm",
+    "family_group_member",
+    "orientation_mode",
+];
+
+pub(crate) fn retired_character_app(app: &str) -> bool {
+    ["characters", "character-library", "library"]
+        .iter()
+        .any(|id| app.trim().eq_ignore_ascii_case(id))
+}
+
 impl DeviceSettings {
     /// Dedicated Assistant Lead voice character ID (falls back to `active_character_id` when unset).
     pub fn effective_lead_character_id(&self) -> &str {
@@ -734,9 +755,11 @@ fn load_persisted_settings_file(path: &Path) -> Result<PersistedSettings, String
     }
     let mut persisted: PersistedSettings =
         serde_json::from_value(json).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    sanitize_character_selection(&mut persisted.current);
-    for prev in &mut persisted.undo_stack {
-        sanitize_character_selection(prev);
+    for settings in std::iter::once(&mut persisted.current).chain(&mut persisted.undo_stack) {
+        sanitize_character_selection(settings);
+        if retired_character_app(&settings.active_app) {
+            settings.active_app = "clock".into();
+        }
     }
     Ok(persisted)
 }
@@ -1170,6 +1193,9 @@ impl SettingsStore {
     }
 
     pub fn set_active_app(&self, app: &str) -> Result<DeviceSettings, String> {
+        if retired_character_app(app) {
+            return Err("the character library has been retired".into());
+        }
         self.update(|g| {
             g.current.active_app = app.to_string();
             Ok(())
@@ -1177,10 +1203,21 @@ impl SettingsStore {
     }
 
     pub fn undo(&self) -> Result<DeviceSettings, String> {
+        self.undo_with_maintenance_access(true)
+    }
+
+    pub(crate) fn undo_with_maintenance_access(&self, maintainer: bool) -> Result<DeviceSettings, String> {
         self.update(|g| {
             let Some(mut previous) = g.undo_stack.pop() else {
                 return Err("nothing to undo".into());
             };
+            if !maintainer {
+                let current = json!(g.current);
+                let previous = json!(previous);
+                if MAINTENANCE_SETTINGS.iter().any(|key| current.get(*key) != previous.get(*key)) {
+                    return Err("restoring installation or pack settings requires a maintainer".into());
+                }
+            }
             // Preserve monotonic revision counter while restoring all settings values.
             previous.revision = g.current.revision + 1;
             g.current = previous;
@@ -1269,6 +1306,16 @@ impl SettingsStore {
         direct_proposal: Option<LayoutProposal>,
         expected_revision: Option<u64>,
     ) -> Result<(DeviceSettings, LayoutValidation), String> {
+        self.apply_layout_with_pack_access(preview_id, direct_proposal, expected_revision, true)
+    }
+
+    pub(crate) fn apply_layout_with_pack_access(
+        &self,
+        preview_id: Option<&str>,
+        direct_proposal: Option<LayoutProposal>,
+        expected_revision: Option<u64>,
+        allow_pack_settings: bool,
+    ) -> Result<(DeviceSettings, LayoutValidation), String> {
         let proposal = if let Some(p) = direct_proposal {
             p
         } else if let Some(pid) = preview_id {
@@ -1285,6 +1332,9 @@ impl SettingsStore {
             }
         };
 
+        if proposal.character_visible && !allow_pack_settings {
+            return Err("applying a character layout requires a maintainer".into());
+        }
         let validation = self.validate_layout(&proposal);
         if !validation.valid {
             return Err(format!(
@@ -1297,7 +1347,7 @@ impl SettingsStore {
             expected_revision,
             clock_face: Some(proposal.clock_face),
             launcher: Some(proposal.launcher),
-            character_visible: Some(proposal.character_visible),
+            character_visible: allow_pack_settings.then_some(proposal.character_visible),
             clock_scale: Some(proposal.clock_scale),
             night_mode: proposal.night_mode,
             focus_mode: proposal.focus_mode,
@@ -2959,7 +3009,6 @@ pub fn available_apps(home_configured: bool) -> Vec<&'static str> {
         "play",
         "settings",
         "timers",
-        "characters",
         "apps",
     ]);
     apps
@@ -2969,6 +3018,35 @@ pub fn available_apps(home_configured: bool) -> Vec<&'static str> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn legacy_character_routes_reopen_and_undo_to_clock() {
+        let dir = tempdir().unwrap();
+        let legacy = DeviceSettings {
+            active_app: "characters".into(),
+            character_visible: true,
+            volume: 42,
+            ..Default::default()
+        };
+        let previous = DeviceSettings {
+            active_app: "character-library".into(),
+            volume: 24,
+            ..legacy.clone()
+        };
+        std::fs::write(
+            dir.path().join("settings.json"),
+            json!({"current": legacy, "undo_stack": [previous]}).to_string(),
+        )
+        .unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        assert_eq!(store.get().active_app, "clock");
+        assert_eq!(store.get().volume, 42);
+        assert!(store.get().character_visible);
+        assert!(store.set_active_app("library").is_err());
+        let previous = store.undo().unwrap();
+        assert_eq!(previous.active_app, "clock");
+        assert_eq!(previous.volume, 24);
+    }
 
     #[test]
     fn legacy_focus_migrates_current_and_undo_and_mirrors_night() {

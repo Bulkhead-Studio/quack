@@ -74,6 +74,14 @@ impl CallerPrincipal {
     }
 }
 
+pub(crate) fn maintainer_only_tool(name: &str) -> bool {
+    name.starts_with("character.")
+        || matches!(
+            name,
+            "agent.turn" | "device.diagnostics" | "device.snapshot" | "display.orientation_set"
+        )
+}
+
 /// Gate classification for Home Assistant entities and commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -433,11 +441,18 @@ impl EnhancedPlugin for QuackPolicyPlugin {
             ));
         }
 
-        // 1. Principal restrictions (never widen grants from prompt or room strings).
-        let denied_for_principal = (matches!(
+        // Compare normalized keys, exactly as they will reach tool execution.
+        let clean_args = sanitize_json(args, 2048);
+        let maintenance_setting = matches!(
             tool_name,
-            "agent.turn" | "device.diagnostics" | "device.snapshot"
-        ) && !principal.is_maintainer())
+            "settings.patch" | "layout.preview" | "layout.apply"
+        ) && crate::state::MAINTENANCE_SETTINGS
+            .iter()
+            .any(|key| clean_args.get(*key).is_some());
+
+        // 1. Principal restrictions (never widen grants from prompt or room strings).
+        let denied_for_principal = (!principal.is_maintainer()
+            && (maintainer_only_tool(tool_name) || maintenance_setting))
             || (tool_name == crate::voice_facade::REQUEST_RESTART_TOOL
                 && principal != CallerPrincipal::FamilyVoice)
             || (principal == CallerPrincipal::FamilyVoice
@@ -462,9 +477,6 @@ impl EnhancedPlugin for QuackPolicyPlugin {
                 ),
             ));
         }
-
-        // Sanitize incoming string arguments to strip hidden Unicode prompt-injection tags.
-        let clean_args = sanitize_json(args, 2048);
 
         // 2. Home Assistant allowlist + never-by-voice + confirmation gate.
         if matches!(tool_name, "home.get" | "home.set" | "home.scene") {
